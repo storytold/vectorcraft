@@ -53,7 +53,8 @@ pub use ai_editing::{
     private_data as ai_private_data,
 };
 pub use legacy_ai::{
-    HIDDEN, HiddenObjects, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, keep_hidden_members, writes_image_mask,
+    HIDDEN, HiddenObjects, LIVE as LEGACY_AI_LIVE, LegacyAiOptions, LegacyAiOutput, can_copy_legacy_paths, export_legacy_ai, keep_hidden_members,
+    writes_image_mask,
 };
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
 pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print, print_preparing};

@@ -114,8 +114,8 @@ const MAX_DECODE_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } else
 const MAX_NO_ROOM: usize = 4096;
 
 thread_local! {
-    /// Images that couldn't be decoded (and so drew nothing) on this thread, counted for exports to
-    /// report.
+    /// Images that couldn't be decoded, or whose pixels the document doesn't hold (and so drew
+    /// nothing), on this thread, counted for exports to report.
     static DECODE_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Images decoded, or tried, on this thread ([`image_decodes`]).
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -159,9 +159,10 @@ pub(crate) enum Undecoded {
     NoRoom,
 }
 
-/// How many images have failed to decode on this thread so far: an export compares the count
-/// before and after it draws to say it left images out. Images that other threads (another export,
-/// the canvas, thumbnails) fail to decode meanwhile are not counted.
+/// How many images have failed to decode on this thread so far, with those drawn whose pixels the
+/// document doesn't hold: an export compares the count before and after it draws to say it left
+/// images out. Images that other threads (another export, the canvas, thumbnails) fail to decode
+/// meanwhile are not counted.
 pub fn decode_failures() -> u64 {
     DECODE_FAILURES.with(std::cell::Cell::get)
 }
@@ -769,8 +770,9 @@ pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixm
 }
 
 /// Count `n` images that couldn't be decoded on this thread ([`decode_failures`]).
-/// [`decode_pixmap_or_why`] and [`decode_pixmap_fit`] count each failure, and a raster kept in a cache
-/// counts the failures it was drawn with again each time it is drawn ([`DecodeFailures::count_again`]).
+/// [`decode_pixmap_or_why`] and [`decode_pixmap_fit`] count each failure, the renderer counts an image
+/// whose pixels the document doesn't hold, and a raster kept in a cache counts the failures it was
+/// drawn with again each time it is drawn ([`DecodeFailures::count_again`]).
 pub(crate) fn add_decode_failures(n: u64) {
     DECODE_FAILURES.with(|c| c.set(c.get() + n));
 }
@@ -907,6 +909,28 @@ impl DecodeMark {
         let failed = DecodeFailures::since(self.count);
         self.restore();
         failed
+    }
+}
+
+/// What drawing has counted on this thread for the warnings of an export ([`decode_failures`],
+/// [`rasterize_band_fallbacks`](crate::rasterize_band_fallbacks) and
+/// [`uncut_strokes`](crate::addons::halftone::uncut_strokes)) when art that may be discarded is started.
+pub struct DrawMark {
+    decoded: DecodeMark,
+    bands: u64,
+    strokes: u64,
+}
+
+impl DrawMark {
+    pub fn now() -> Self {
+        Self { decoded: DecodeMark::now(), bands: crate::rasterize_band_fallbacks(), strokes: crate::addons::halftone::uncut_strokes() }
+    }
+
+    /// Take back what was counted since, for art that is discarded.
+    pub fn restore(self) {
+        self.decoded.restore();
+        crate::fx::restore_rasterize_band_fallbacks(self.bands);
+        crate::addons::halftone::restore_uncut_strokes(self.strokes);
     }
 }
 

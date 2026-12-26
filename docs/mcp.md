@@ -3010,6 +3010,10 @@ names in the interface language. Variable data that `variable.loadLibrary` would
 is left out with the warning "the file's variable data wasn't read", and the art opens. `svgz` takes the same options and writes the SVG gzipped (`.svgz` files also open,
 place and paste). `run_command document.save {path: "x.svg", svg: {…}}` saves as SVG (or `.svgz`).
 Colorized grayscale and 1-bit images export in their fill color; linked mode writes a coverage PNG, and Tiny 1.2 writes a colorized PNG.
+When an effect that the file holds as an image (Radial Blur, for example) was drawn without an image that can't be decoded
+or whose pixels the document doesn't hold, or when an image has neither pixels nor a linked file to name,
+`warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such images. An effect
+that reaches the artboard only with the padding around its image gives no such note.
 
 Symbols export as one `<symbol>` with a `<use>` per instance. An instance the def can't stand for is written as its
 own art: one stained by its fill; one scaled while the symbol has strokes (their weight doesn't scale), or rotated or
@@ -3249,6 +3253,13 @@ one, and an instance with effects that holds one counts itself. The objects that
 blend, envelope or repeat twice. The art of a 3D effect on an object that can draw brush art counts with the copies that
 later Transform effects make of it. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
 it has an effect that reshapes it.
+`artboard.fitToArt` measures only the objects whose bounds overlap the artboard, each of them whole. A group counts as
+one object, and so does a clipping layer without a Pathfinder effect. An object entirely beside the artboard, in no
+such group or layer that overlaps it, makes the page of such an export larger, and not the fitted artboard.
+`artboard.fitToArt` measures the objects' strokes and effects as the export does, but not the fills, strokes and
+effects of a layer itself, unless the layer clips or has a Pathfinder effect. It measures brushed strokes as HP-GL,
+DXF and DWG do (below), and also leaves room for the brush art in a group that has a fill, a stroke or an effect of its
+own.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -3287,10 +3298,11 @@ around it, one that its boundary's effects distort, one that repeats a symbol wh
 the art of a dynamic symbol, of a symbol with 9-slice guides or of a symbol that such a Repeater or an effect uses, and one that would take the page past 100,000 copied objects are measured with the whole
 art of those symbols, so the page can be larger than the plot.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
-dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin;
-only with `useArtboards: true` do they omit the objects wholly outside the artboard. All three measure the art or
-selection by its plain paths and strokes, except that they hold the brush art of the brushed strokes in a blend,
-envelope or repeat.
+dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin.
+With `useArtboards: true` each drawing leaves out the objects whose bounds, with the type and brush art that paint past
+them, do not overlap its artboard; a single drawing leaves out no object for where it is. All three measure the art or selection with its
+strokes and effects, and a brushed stroke by the stroke's width. In a blend, envelope or repeat, and on the path of
+type, they also leave room for the brush art, so the page or crop can be larger than the strokes there.
 A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
@@ -3876,7 +3888,20 @@ its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
 `outlineText: true` to write type as outlines instead of text objects. A layer's or group's own fills, strokes and
 effects are written without the art of the template sublayers inside it, and that art is written on its own. The
-effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. With
+effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. A layer
+stays a layer when its own effects are expanded: Crop Marks become a group above its art, outside its clipping. The
+format has no layer transparency, so a layer with opacity, a blending mode or an opacity mask is written opaque, with a
+warning. A layer at 0% opacity is written without its art, and neither it nor a transparent layer without art to write
+gives that warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in
+nested symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
+another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
+up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
+discarded art, and all the pixels of a Rasterize image that is drawn in bands. An instance past one of these limits, in
+a blend, repeat or other live object, or with a random Transform effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
+so. Symbols in pattern tiles that are written as vector art become their art without this expansion.
+Effects in that art and the fills and strokes of its groups can be missing there, and this warning is not given. Apart from these limits, one file keeps up to 1,024 images and 256 megapixels of raster effects, those of its layers
+included. An object whose raster effect goes past that is left unexpanded with its members, with a warning, and the
+instance's other objects are still expanded. Another warning says when art more than 8 deep in symbols and live objects is left out. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without
@@ -17479,8 +17504,10 @@ Fit to Artwork Bounds and the crop of Export Selection and exported assets measu
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
 of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
 instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
-their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
-brushed stroke by its width, and holds the brush art of the brushed strokes in a blend, envelope or repeat.
+their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds and
+the crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a blend, envelope or repeat, and on the path
+of type, they also leave room for its brush art. Fit to Artwork Bounds does so in a group that has a fill, a stroke or
+an effect of its own too.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -20969,7 +20996,8 @@ as a [binary DXF](http://images.autodesk.com/adsk/files/autocad_2012_pdf_dxf-ref
 with the values of the ASCII file. It is refused when a curve written as a spline has more than 10,920 segments, whose
 counts don't fit in the format's 16 bits. A DWG export doesn't use `binary` and notes that in `warnings`. `selectedOnly` writes only the
 selected objects in their layers (every export takes it), and `useArtboards: true` writes one drawing per chosen
-artboard holding the art over it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
+artboard holding the art over it. Type whose bounds are off the artboard is still
+written when the miter spikes of its outlined character strokes, or the glyphs of its text entity, reach it. `dxfPreset: "cnc"` (CNC / CAM; default `"custom"`) sets the options for cutting
 software that the call does not give: version `2000` (the oldest version that has both lightweight polylines and lineweights), `unit:
 "mm"` and `scale: 1`, `colors: 256` (all version 2000 holds), `preserve: "editability"` with `alterPaths: false` (every
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
@@ -21904,8 +21932,9 @@ past them counts as drawing. PICT, CMX and DXF export follow the same rule. EPS 
 effects of a fill or stroke, and give the warning for the effects of any visible object, group or layer above 0%
 opacity on the page.
 
-When the picture would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image
-couldn't be decoded and is missing from the picture" once for all such images.
+When the picture would hold an image that can't be decoded or whose pixels the document doesn't hold, also inside a
+raster effect, the image is left out, and `warnings` carries "an image couldn't be decoded and is missing from the
+picture" once for all such images.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,
@@ -22801,10 +22830,10 @@ contour gradient is too complex to draw. The outlines that these gradients follo
 one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
-exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
+exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
-stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+stretched or sheared type is exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
@@ -22820,7 +22849,8 @@ applies to the side and its graphics together too. glTF embeds the PNG as a data
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces of one asset with the same paint, opacity, graphics and bounds share one texture. Different assets share none: each
+Faces of one asset with the same paint, opacity, graphics and bounds share one texture. A side, wall or bevel with a
+gradient or pattern under its graphics or mapped art has a texture of its own. Different assets share none: each
 asset's textures count toward the limits below. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
 textures of the gradients, patterns and graphics of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG
@@ -22828,8 +22858,19 @@ files. The maps of library surfaces do not count toward these limits: each asset
 its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
-says so. Graphics on Revolve's side are a texture
-of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
+says so. A gradient or pattern under the graphics or the mapped art of a side is first drawn flat and then laid out on the
+side's triangles. When the art has a separate outline for the paint, that outline is drawn over the flat paint's pixels to
+mark coverage. The flat paint, its outline picture and the laid-out paint all count toward the gradient and pattern half
+of the pixel limit. For a gradient with transparent stops or freeform points, both the original and opaque versions of
+the flat and laid-out paint count. The outline picture counts once. The encoded picture of such a side, its graphics
+included, counts toward the gradient and pattern half of the byte limit. Laying out takes at most 67,108,864 steps in one
+export, about one for each pixel that a triangle covers (VectorCraft's own value). Past either limit, or
+when that keeps the graphics or library materials from being refused, the graphics lie over the side's one color, and
+`warnings` says so. A gradient or pattern under the graphics of a flat face is part of that face's picture: its pixels
+and bytes count as those of graphics do, and these limits do not turn it into one color. The limit on outlines given
+above still applies to it.
+Graphics on Revolve's side are a texture of the side unrolled as the canvas lays it out (around the axis, the angle
+times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the
@@ -22837,15 +22878,15 @@ canvas lays them out ([three-d.md](three-d.md#graphics)), on a mesh of those wal
 in glTF, USDA and USDZ shows the texture from both sides, so on a hollow object the graphics also show on the inside. OBJ
 has no such setting: there they show on the inside only in an app that draws both sides of a face. As on the canvas, they
 go once, around the longest contour that is not a hole of the solid with the longest outline; the walls of its holes and other contours,
-its caps and the other solids stay plain, or carry the graphics of their own caps. The texture of a side is as long as
+its caps and the other solids stay plain, or carry the graphics of their own caps. Under the graphics of a side, its
+gradient or pattern lies as it does on a side without graphics: every point of the side shows the point of the art it is
+made from. The texture of a side is as long as
 its outline, so a small graphic on a large object needs a larger `textureSize` there than on a cap.
 The [Map Art](#map-art) of Extrude & Bevel (Classic) and Revolve (Classic) is exported the same way: each cap, wall, bevel
 or Revolve's side with a map is a mesh of its own (in glTF, a primitive of its own in the object's one mesh), and its
 texture is that surface laid out flat, the face's paint under the symbol, at the place the canvas gives it.
 In glTF, USDA and USDZ the material shows the texture from both sides. As on
-the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. A
-wall, a bevel or Revolve's side that shows mapped art takes one color under it, the average of its gradient's stops or
-gray for a pattern. These rules are VectorCraft's own:
+the canvas, the opacity of the fill or stroke and the transparent stops of a gradient apply to the face and its mapped art together. These rules are VectorCraft's own:
 
 - The files hold no lights, so Shade Artwork is left out: the mapped art keeps the symbol's own colors.
 - With Invisible Geometry only the surfaces that a map's art overlaps are written, clear around the art. An object is
@@ -22885,8 +22926,8 @@ surface. The pictures of one
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
-drawn for different colors or factors included. An export past these limits that drew gradients or patterns without
-graphics is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
+drawn for different colors or factors included. An export past these limits that drew gradients or patterns
+is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
 past these limits is refused.
 `material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
 applied copy, and a deleted entry cannot be exported by name.
@@ -22916,9 +22957,9 @@ fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its str
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has
-`left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. For rasterized art
-these are the position and size of the picture, effects and brush art included; `left` and `top` start at the artboard
-that holds the center of the object's art, measured without brush art.
+`left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. A rule with such a
+picture is positioned and sized by the picture, effects and brush art included; its `left` and
+`top` start at the artboard that holds the center of the object's art, effects included, measured without brush art.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With

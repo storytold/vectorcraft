@@ -43,7 +43,7 @@ pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
 
         match &n.kind {
             NodeKind::Compound { .. } => note_baked_compound_lobe_fallback(n),
-            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|child| note(child)),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().into_iter().for_each(|child| note(child)),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for child in children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible) {
                     note(child);
@@ -244,14 +244,17 @@ pub(crate) fn with_clip_effects_applied_reserving(n: &Node, take: fn() -> bool, 
 /// group or layer clips by its visible members after its shaper, a compound path by all of its
 /// paths, and a nested clip group by its clipping path, shown or hidden ([`Node::clip_shapes`]).
 pub fn clip_members(n: &Node) -> impl Iterator<Item = (usize, &std::sync::Arc<Node>)> {
-    let members: &[std::sync::Arc<Node>] = match &n.kind {
-        NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => children,
-        _ => &[],
+    // The members to take, from index `base` among `n`'s children.
+    let (base, members): (usize, &[std::sync::Arc<Node>]) = match &n.kind {
+        NodeKind::Group { children, clip: true } => {
+            vectorcraft_doc::clipping_path_in(children).map_or((0, &[][..]), |k| (k, children.get(k..=k).unwrap_or_default()))
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => (0, children),
+        _ => (0, &[]),
     };
     let all = matches!(n.kind, NodeKind::Compound { .. } | NodeKind::Group { clip: true, .. });
     let skip = usize::from(matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. }) && n.extras().shaper.is_some());
-    members.iter().enumerate().skip(skip).filter(move |(_, c)| all || c.visible)
+    members.iter().enumerate().skip(skip).map(move |(i, c)| (base + i, c)).filter(move |(_, c)| all || c.visible)
 }
 
 /// Has `clip`, the clipping path of a clip group, or anything it clips by an effect of its own or
@@ -306,7 +309,7 @@ pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
             || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
             || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected(c)))
     }
-    let clip = n.children().filter(|_| n.clips() && !crate::has_pathfinder(n)).and_then(|c| c.first()).filter(|c| c.visible);
+    let clip = n.clipping_path().filter(|c| c.visible && !crate::has_pathfinder(n));
     let Some(clip) = clip.filter(|c| effected(c) || c.type_path_shape().is_some_and(|p| effected(&p))) else { return Vec::new() };
     let paint = clip.clip_paint();
     [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
@@ -342,13 +345,15 @@ pub fn without_clipped_raster(clip: &Node) -> std::borrow::Cow<'_, Node> {
 /// an outline clips to an empty path, so the art it clips stays hidden. `None` when the clipping
 /// path neither paints nor has effects, or `n` does not clip. The new pieces can share an id.
 pub fn expand_clipping(n: &Node) -> Option<Node> {
-    let (first, rest) = n.children().filter(|_| n.clips())?.split_first()?;
+    let at = n.clipping_path_index()?;
+    let (first, rest) = vectorcraft_doc::split_clipping_path(n.children()?)?;
+    let rest: Vec<_> = rest.cloned().collect();
     let clipped_to = |mut clip: Node| {
-        if matches!(clip.kind, NodeKind::Path { .. }) {
+        if first.is_clipping_path() || matches!(clip.kind, NodeKind::Path { .. }) {
             clip.set_clipping_path(true);
         }
         let mut m = n.clone();
-        *m.children_mut()?.first_mut()? = std::sync::Arc::new(clip);
+        *m.children_mut()?.get_mut(at)? = std::sync::Arc::new(clip);
         Some(m)
     };
     if !clip_paints(first) {
@@ -364,7 +369,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // An empty path is within the outline limit.
     let _ = empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
-    let guides = Node::guide_run_start(rest);
+    let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
     if matches!(first.kind, NodeKind::Text(_)) {
         pieces.drain(background..pieces.len() - (rest.len() - guides));
@@ -613,7 +618,10 @@ pub(crate) fn live_clip_region_reserving(n: &Node, reserve: Option<&dyn Fn(usize
 /// Remove the art that clip group `n` clips, which adds neither to the region `n` clips to nor to
 /// its bounds. A clipping layer keeps its members: it clips by all the visible ones.
 fn keep_clipping_path(n: &mut Node) {
-    if let NodeKind::Group { children, clip: true } = &mut n.kind {
+    if let NodeKind::Group { children, clip: true } = &mut n.kind
+        && let Some(at) = vectorcraft_doc::clipping_path_in(children)
+    {
+        children.swap(0, at);
         children.truncate(1);
     }
 }
@@ -687,6 +695,17 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
     Some(art)
 }
 
+/// [`effects_applied`], where what takes the place of `n`, a clipping path, stays its clip's
+/// clipping path ([`Node::is_clipping_path`]): the group of the pieces its fills and strokes draw,
+/// or the path its effects make of it, clips as `n` did wherever it lies among the clip's members.
+fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    let mut m = effects_applied(n, items, take, reshaped, reserve)?;
+    if n.is_clipping_path() && !m.is_clipping_path() {
+        m.set_clipping_path(true);
+    }
+    Some(m)
+}
+
 /// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
@@ -699,7 +718,7 @@ fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node
 /// hooks. With `reserve`, the live art this generates is charged, that of hidden members included,
 /// and a refusal gives `None`: live members without geometry effects then expand before the container
 /// evaluates them, and nested clip groups lose the art they clip ([`keep_clipping_path`]).
-fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     if reserve.is_some_and(|charge| !charge(0)) {
@@ -734,10 +753,10 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
     if crate::group::cuts_members(n) {
         fn visited(n: &Node, take: fn() -> bool) -> bool {
             let clipped = match &n.kind {
-                NodeKind::Group { children, clip: true } => children.get(1..).unwrap_or_default(),
-                _ => &[],
+                NodeKind::Group { children, clip: true } => vectorcraft_doc::split_clipping_path(children).map(|(_, clipped)| clipped),
+                _ => None,
             };
-            clip_members(n).map(|(_, c)| c).chain(clipped.iter().filter(|c| c.visible)).all(|c| take() && visited(c, take))
+            clip_members(n).map(|(_, c)| c).chain(clipped.into_iter().flatten().filter(|c| c.visible)).all(|c| take() && visited(c, take))
         }
         if !visited(n, take) {
             crate::reshape::note_inline_art_left(|| true);
@@ -832,7 +851,6 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
         // The path's transparency and raster effects stay on the group of its pieces.
         p.appearance.items.clear();
         p.kind = NodeKind::Group { children, clip: false };
-        p.set_clipping_path(n.is_clipping_path());
         return Some(p);
     }
     if !crate::has_geometry(&n.appearance.effects) {

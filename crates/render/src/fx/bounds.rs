@@ -6,6 +6,7 @@ use super::{
     effects,
 };
 use crate::view_items::ViewItems;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::ArtChange;
 use vectorcraft_doc::symbol_overrides::{
     SymbolOverride, art_to_measure, changed_parts, dynamic_art, reach_past_art, reach_past_scaled_art, scales_art_strokes,
@@ -1691,42 +1692,94 @@ fn sizes_image(n: &Node) -> bool {
 /// image by the layout box of the type, which the outlines of type that shows the symbol as an
 /// inline graphic do not have.
 fn holds_sized_image(symbols: &SymbolBoxes, name: &str) -> bool {
-    symbol_art_holds(symbols, name, &|c| sizes_image(c) && draws_type(symbols, c))
+    symbol_art_holds(symbols, name, "sized image", &|c| sizes_image(c) && draws_type(symbols, c))
 }
 
 /// Is `wanted` true of an object in the art of the symbol named `name`, or in the art of the symbols
-/// that its instances and inline graphics show? The art of each symbol is searched once.
-fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, wanted: &dyn Fn(&Node) -> bool) -> bool {
-    let mut seen = std::collections::HashSet::from([name]);
+/// that its instances and inline graphics show, at any depth? `kind` names what `wanted` looks for.
+/// The art of each symbol is searched once per `kind` for `symbols`, however many symbols show it and
+/// also when symbols hold each other: a search keeps the answer of every symbol it searches, and ends
+/// at the first one that holds such an object.
+pub(super) fn symbol_art_holds<'a>(symbols: &'a SymbolBoxes, name: &'a str, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    let kept = |name: &str| symbols.kept_width(kind, name).map(|v| v.is_some_and(|v| v > 0.0));
+    if let Some(known) = kept(name) {
+        return known;
+    }
+    // The symbols searched so far, and those whose art shows each symbol.
+    let mut found: HashMap<&str, bool> = HashMap::new();
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut holding = Vec::new();
+    // The symbols still to search. What a symbol shows goes on top, also when it is listed below
+    // already, so all that a symbol shows is searched before what is listed under it.
     let mut names = vec![name];
-    while let Some(art) = names.pop() {
-        let Some(symbol) = symbols.symbol(art) else { continue };
-        let mut holds = false;
-        symbol.art.walk(&mut |c| {
-            holds |= wanted(c);
-            let mut show = |name: &'a str| names.extend(seen.insert(name).then_some(name));
-            match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => show(symbol),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| show(&i.symbol)),
-                _ => {}
-            }
-        });
-        if holds {
-            return true;
+    while let Some(outer) = names.pop() {
+        if found.contains_key(outer) {
+            continue;
+        }
+        found.insert(outer, false);
+        let mut shows = Vec::new();
+        if kept(outer).unwrap_or_else(|| own_art_holds(symbols, outer, wanted, &mut shows)) {
+            holding.push(outer);
+            break;
+        }
+        for inner in shows {
+            shown_in.entry(inner).or_default().push(outer);
+            names.push(inner);
         }
     }
-    false
+    // A symbol that shows one that holds the object holds it too. That takes in every symbol with some
+    // of what it shows still to search, as it led to the last one searched. The others hold none.
+    while let Some(inner) = holding.pop() {
+        holding.extend(shown_in.remove(inner).unwrap_or_default());
+        found.insert(inner, true);
+    }
+    for (name, holds) in &found {
+        symbols.measured_width(kind, name, || Some(if *holds { 1.0 } else { 0.0 }));
+    }
+    found.get(name).is_some_and(|holds| *holds)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects in the art of symbols [`own_art_holds`] has looked at on this thread.
+    pub(super) static SYMBOL_OBJECTS_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Is `wanted` true of an object in the art of the symbol named `name`, the art of other symbols left
+/// out? When it is false, `shows` gets the name of each symbol that the instances and inline graphics
+/// in that art show, once each, in the order of the art.
+fn own_art_holds<'a>(symbols: &'a SymbolBoxes, name: &str, wanted: &dyn Fn(&Node) -> bool, shows: &mut Vec<&'a str>) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    let Some(symbol) = symbols.symbol(name) else { return false };
+    let mut listed = HashSet::new();
+    let held = symbol.art.try_walk(&mut |c| {
+        #[cfg(test)]
+        SYMBOL_OBJECTS_SEARCHED.set(SYMBOL_OBJECTS_SEARCHED.get() + 1);
+        if wanted(c) {
+            return Break(());
+        }
+        let mut show = |name: &'a str| shows.extend(listed.insert(name).then_some(name));
+        match &c.kind {
+            NodeKind::SymbolInstance { symbol, .. } => show(symbol),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| show(&i.symbol)),
+            _ => {}
+        }
+        Continue(())
+    });
+    held.is_break()
 }
 
 /// Does the art of a symbol shown by `n` as an instance or inline graphic hold an object that
-/// `wanted` accepts? The art of each referenced symbol is searched once per `kind` for `symbols`.
-fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
-    let holds = |name: &str| {
-        symbols.measured_width(kind, name, || Some(if symbol_art_holds(symbols, name, wanted) { 1.0 } else { 0.0 })).is_some_and(|v| v > 0.0)
-    };
+/// `wanted` accepts ([`symbol_art_holds`])?
+pub(super) fn shown_symbol_art_holds(symbols: &SymbolBoxes, n: &Node, kind: &'static str, wanted: &dyn Fn(&Node) -> bool) -> bool {
+    any_shown_symbol(n, |name| symbol_art_holds(symbols, name, kind, wanted))
+}
+
+/// Does `wanted` accept the name of any symbol that `n` shows as an instance or inline graphic?
+pub(super) fn any_shown_symbol(n: &Node, wanted: impl Fn(&str) -> bool) -> bool {
     match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => holds(symbol),
-        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| holds(&i.symbol)),
+        NodeKind::SymbolInstance { symbol, .. } => wanted(symbol),
+        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| wanted(&i.symbol)),
         _ => false,
     }
 }
@@ -2495,8 +2548,8 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 /// them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            let Some(c) = children.first() else { return b };
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+            let Some(c) = n.clipping_path() else { return b };
             let plain = effects::without_bars(c);
             let past = if drawn { letters_reach(symbols, &plain) } else { type_reach_past(symbols, &plain) };
             let b = b.inflate(past, past);
@@ -3313,7 +3366,7 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
                     (None, Some(keys)) => keys.max(instances),
                     (None, None) => {
                         let place = TypePlace { stretched: true, ..place };
-                        let spikes = effects::blend_type_reach(n, true, joined);
+                        let spikes = effects::blend_type_reach(symbols, n, true, joined);
                         turned(children.iter().map(|c| drawn_type_reach_in(symbols, c, place)).fold(spikes, f64::max)).max(instances)
                     }
                 }
@@ -3337,21 +3390,27 @@ fn drawn_type_reach_in(symbols: &SymbolBoxes, n: &Node, place: TypePlace) -> f64
 /// symbol art in such an envelope are measured as Preview draws them ([`art_effects_reach_in`]).
 /// With `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as
 /// it can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too, and objects
-/// with effects count with the room culling leaves them. `type_art` is how the art around `n` draws
+/// with effects count with the room culling leaves them. Brush art along glyphs starts where they
+/// end, so the room of brushed type is the two together. `type_art` is how the art around `n` draws
 /// the type in it.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
     if !vectorcraft_doc::live::is_live(n) || is_clipped_repeater(n) {
         return 0.0;
     }
     let baking = Baking::of(n);
-    let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let type_reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
+    let mut reach = type_reach;
     walk_shown_art(n, culls, baking, false, &mut |c, baked| {
+        let glyphs = if matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }) { type_reach } else { 0.0 };
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
                 _ => 0.0,
             },
-            None => art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)) + crate::brush_fx::pad(symbols, c),
+            None => {
+                art_effects_reach_in(symbols, c, culls, baked).max(path_effects_reach(symbols, c, culls)).max(glyphs)
+                    + crate::brush_fx::pad(symbols, c)
+            }
         };
         reach = reach.max(own);
     });
@@ -4141,6 +4200,150 @@ mod tests {
         let plain = measure(line.clone());
         line.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
         assert_eq!(measure(line), plain);
+    }
+
+    /// A square, object `id`.
+    fn plain_square(id: u64) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
+    }
+
+    fn instance_of(id: u64, symbol: &str) -> Node {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// Type whose inline graphic shows the symbol named `symbol`.
+    fn type_showing(id: u64, symbol: &str) -> Node {
+        use vectorcraft_doc::{InlineArt, TextRun};
+        let mut n = stroked_type(id, "A");
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let style = t.runs[0].style.clone();
+        t.runs.push(TextRun::inline(InlineArt::new(symbol), style));
+        n
+    }
+
+    /// Adds the symbol named `name`, whose art is a group of `members`.
+    fn add_symbol(doc: &mut Document, name: &str, members: Vec<Node>) {
+        let art = Arc::new(Node::group(NodeId(900), members.into_iter().map(Arc::new).collect()));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+    }
+
+    /// Ten symbols show one symbol of 20 squares, five of them as an inline graphic. Searching them all
+    /// looks at the group and the object in each of the ten, and once at the group and the 20 squares,
+    /// both when no object is what is searched for and when the last square is.
+    #[test]
+    fn a_symbol_that_many_symbols_show_is_searched_once() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Shared", (1..=20).map(plain_square).collect());
+        let names: Vec<String> = (0..10).map(|i| format!("Outer {i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            let member = if i % 2 == 0 { instance_of(100, "Shared") } else { type_showing(100, "Shared") };
+            add_symbol(&mut doc, name, vec![member]);
+        }
+        for (id, held) in [(999, false), (20, true)] {
+            let symbols = doc.symbol_boxes();
+            let looked = std::cell::Cell::new(0);
+            let wanted = |n: &Node| {
+                looked.set(looked.get() + 1);
+                n.id == NodeId(id)
+            };
+            for name in &names {
+                assert_eq!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), held, "{name}, object {id}");
+            }
+            assert_eq!(looked.get(), 41, "object {id}: 2 objects in each of 10 symbols, and 21 in the one they show");
+        }
+    }
+
+    /// `Loop` shows `Found` and `Other`, `Other` shows `Loop`, and only `Found` has the object searched
+    /// for. Every one of them holds it, whichever is asked about first, and each is searched once.
+    /// `Bare`, which shows itself and a symbol the document does not have, does not hold it.
+    #[test]
+    fn symbols_that_hold_each_other_keep_the_right_answers_in_any_order() {
+        let mut doc = Document::new(200.0, 200.0);
+        // The search looks at the last symbol that art shows first: at "Other" before "Found".
+        add_symbol(&mut doc, "Loop", vec![instance_of(1, "Found"), instance_of(2, "Other")]);
+        add_symbol(&mut doc, "Other", vec![instance_of(3, "Loop")]);
+        add_symbol(&mut doc, "Found", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Bare", vec![instance_of(5, "Bare"), instance_of(6, "Missing")]);
+        for order in [["Loop", "Other", "Found"], ["Other", "Loop", "Found"], ["Found", "Other", "Loop"], ["Other", "Found", "Loop"]] {
+            let symbols = doc.symbol_boxes();
+            let looked = std::cell::Cell::new(0);
+            let wanted = |n: &Node| {
+                looked.set(looked.get() + 1);
+                n.id == NodeId(4)
+            };
+            let holds = |name: &str| shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted);
+            for name in order {
+                assert!(holds(name), "{name} in {order:?}");
+            }
+            assert_eq!(looked.get(), 7, "{order:?}: 3 objects in Loop, 2 in Other and 2 in Found");
+            assert!(!holds("Bare"));
+            assert_eq!(looked.get(), 10, "{order:?}: 3 objects in Bare");
+        }
+    }
+
+    /// `Top` shows `Above`, `Found` and `Past`. The search looks at `Past`, ends at `Found`, which has the
+    /// object, and leaves `Above` for a search that asks about it. The answer about `Past` is kept. The
+    /// square after the object in `Found` is never looked at.
+    #[test]
+    fn a_symbol_search_ends_at_the_object_and_keeps_what_it_learned() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Top", vec![instance_of(101, "Above"), instance_of(102, "Found"), instance_of(103, "Past")]);
+        add_symbol(&mut doc, "Above", (1..=20).map(plain_square).collect());
+        add_symbol(&mut doc, "Found", vec![plain_square(21), plain_square(23)]);
+        add_symbol(&mut doc, "Past", vec![plain_square(22)]);
+        let symbols = doc.symbol_boxes();
+        let looked = std::cell::Cell::new(0);
+        let wanted = |n: &Node| {
+            looked.set(looked.get() + 1);
+            n.id == NodeId(21)
+        };
+        for (name, held, count) in [("Top", true, 8), ("Past", false, 8), ("Found", true, 8), ("Above", false, 29)] {
+            assert_eq!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), held, "{name}");
+            assert_eq!(looked.get(), count, "after {name}");
+        }
+    }
+
+    /// `Top` shows `Hidden`, `Found` and `Past`, and `Past` shows `Hidden` too. `Hidden` and `Found` have
+    /// the object. The search looks at `Past` first, then at the `Hidden` that `Past` shows, and ends
+    /// there, before `Found`. The answer kept about `Past` is that it holds the object.
+    #[test]
+    fn a_symbol_listed_twice_is_searched_before_the_answer_of_the_symbol_that_shows_it_is_kept() {
+        let mut doc = Document::new(200.0, 200.0);
+        add_symbol(&mut doc, "Top", vec![instance_of(1, "Hidden"), instance_of(2, "Found"), instance_of(3, "Past")]);
+        add_symbol(&mut doc, "Hidden", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Found", vec![plain_square(4)]);
+        add_symbol(&mut doc, "Past", vec![instance_of(5, "Hidden")]);
+        let symbols = doc.symbol_boxes();
+        let looked = std::cell::Cell::new(0);
+        let wanted = |n: &Node| {
+            looked.set(looked.get() + 1);
+            n.id == NodeId(4)
+        };
+        for (name, count) in [("Top", 8), ("Past", 8), ("Hidden", 8), ("Found", 10)] {
+            assert!(shown_symbol_art_holds(&symbols, &instance_of(200, name), "test", &wanted), "{name}");
+            assert_eq!(looked.get(), count, "after {name}");
+        }
+    }
+
+    /// The search for type whose image is sized by its box keeps the answers of the symbols it reaches,
+    /// apart from those of the other searches.
+    #[test]
+    fn the_search_for_a_sized_image_keeps_the_answers_of_nested_symbols() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut rasterized = stroked_type(1, "A");
+        rasterized.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+        add_symbol(&mut doc, "Rasterized", vec![rasterized]);
+        add_symbol(&mut doc, "Square", vec![plain_square(2)]);
+        // The search looks at the last symbol that art shows first: at "Square" before "Rasterized".
+        add_symbol(&mut doc, "Holder", vec![type_showing(3, "Rasterized"), instance_of(4, "Square")]);
+        let symbols = doc.symbol_boxes();
+        assert!(holds_sized_image(&symbols, "Holder"));
+        // What is not kept yet is `None`.
+        let kept = |kind, name| symbols.measured_width(kind, name, || None);
+        assert_eq!(kept("sized image", "Holder"), Some(1.0));
+        assert_eq!(kept("sized image", "Rasterized"), Some(1.0));
+        assert_eq!(kept("sized image", "Square"), Some(0.0));
+        assert_eq!(kept("live brush room", "Rasterized"), None);
     }
 
     /// A hard drop shadow `x` pt to the right.

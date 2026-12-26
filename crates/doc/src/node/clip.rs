@@ -72,7 +72,7 @@ impl Node {
     pub fn clips_by_overlap(&self) -> bool {
         match &self.kind {
             NodeKind::Group { clip: false, .. } => self.extras().clip_intersect,
-            NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.clips_by_overlap()),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().is_some_and(|c| c.clips_by_overlap()),
             _ => false,
         }
     }
@@ -88,8 +88,8 @@ impl Node {
 
     fn clip_parts_with(&self, hooks: ClipHooks) -> Vec<Vec<(BezPath, FillRule)>> {
         match &self.kind {
-            NodeKind::Group { children, clip: true } if self.clips_by_overlap() => {
-                children.first().map(|c| c.clip_parts_with(hooks)).unwrap_or_default()
+            NodeKind::Group { clip: true, .. } if self.clips_by_overlap() => {
+                self.clipping_path().map(|c| c.clip_parts_with(hooks)).unwrap_or_default()
             }
             NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
                 children.iter().filter(|c| c.visible).map(|c| c.clip_shapes_with(hooks)).collect()
@@ -113,8 +113,8 @@ impl Node {
                 }
                 out.push((bp, *rule));
             }
-            NodeKind::Group { children, clip: true } => {
-                if let Some(c) = children.first() {
+            NodeKind::Group { clip: true, .. } => {
+                if let Some(c) = self.clipping_path() {
                     c.push_clip_shapes(hooks, out);
                 }
             }
@@ -341,7 +341,7 @@ impl Node {
     /// objects.
     fn clip_members(&self) -> impl Iterator<Item = &Arc<Node>> {
         let members: &[Arc<Node>] = match &self.kind {
-            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            NodeKind::Group { clip: true, .. } => self.clipping_path().map(std::slice::from_ref).unwrap_or_default(),
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 children.get(usize::from(self.extras().shaper.is_some())..).unwrap_or_default()
             }

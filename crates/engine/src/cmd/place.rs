@@ -1009,7 +1009,8 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, placed: bool, warnings: 
 fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<()> {
     /// Does `n` hold a visible object besides clipping paths?
     fn holds_art(n: &Node) -> bool {
-        n.visible && n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| holds_art(c)))
+        let clip = n.clipping_path_index();
+        n.visible && n.children().is_none_or(|held| held.iter().enumerate().any(|(i, c)| Some(i) != clip && holds_art(c)))
     }
     let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(()) };
     // Placing only empty groups, or the frame that clips the art, is no use.

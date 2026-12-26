@@ -43,11 +43,13 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
 mod inks;
+mod lost;
 mod masks;
 mod report;
 mod shadow_cache;
 mod spots;
 pub(super) use inks::InkPixels;
+pub(super) use lost::{LostImages, any_undecodable};
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
 pub(super) use spots::{FlattenedSpots, blends_inks, coverage, stops_need_color_mix};
@@ -179,13 +181,13 @@ impl Default for Stored {
 /// Render `node` alone over transparency with the anti-aliasing and the kinds of art that `how`
 /// asks for: premultiplied pixels. Templates are left out.
 fn render(doc: &mut Document, node: Node, region: Rect, scale: f64, how: RenderOptions) -> vectorcraft_render::Rendered {
-    render_with(doc, node, how, |r, doc, opts| r.render_region_with(doc, region, scale, opts))
+    render_with(doc, node, (region, scale), how, |r, doc, opts| r.render_region_with(doc, region, scale, opts))
 }
 
 /// [`render`] in a CMYK document, with the ink amounts of the pixels; `None` when they are not drawn
 /// by ink.
 fn render_inks(doc: &mut Document, node: Node, region: Rect, scale: f64, how: RenderOptions) -> Option<Inked> {
-    let drawn = render_with(doc, node, how, |r, doc, opts| r.render_region_sample(doc, region, scale, opts));
+    let drawn = render_with(doc, node, (region, scale), how, |r, doc, opts| r.render_region_sample(doc, region, scale, opts));
     let alpha = drawn.display.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
     Some(Inked { width: drawn.display.width, height: drawn.display.height, inks: drawn.inks?, alpha })
 }
@@ -208,10 +210,12 @@ impl Inked {
 }
 
 /// What `draw` returns for a renderer, `doc` with `node` as its only art and the options raster
-/// effect images are drawn with, `how` among them.
+/// effect images are drawn with, `how` among them. `draw` draws the region at the scale of `frame`: a
+/// render allowance was charged for that image of `node`'s own raster effects before.
 fn render_with<R>(
     doc: &mut Document,
     node: Node,
+    frame: (Rect, f64),
     how: RenderOptions,
     draw: impl FnOnce(&mut vectorcraft_render::Renderer, &Document, &RenderOptions) -> R,
 ) -> R {
@@ -227,6 +231,7 @@ fn render_with<R>(
     }
 
     let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
+    let root = (effects::render_allowance::is_active() && !raster_fx(&node).is_empty()).then_some(node.id);
     if let Some(ch) = layer.children_mut() {
         *ch = vec![Arc::new(node)];
     }
@@ -236,6 +241,10 @@ fn render_with<R>(
     let scoped = RestoreLayers { doc, original };
     let mut r = vectorcraft_render::Renderer::new();
     r.threads = 0;
+    if let Some(root) = root {
+        let (w, h) = vectorcraft_render::region_pixels(frame.0, frame.1);
+        r.prepay_effect_image(root, u64::from(w) * u64::from(h));
+    }
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
     let opts = RenderOptions { skip_templates: true, supersample: true, rasterize_bands: true, ..how };
     draw(&mut r, scoped.doc, &opts)
@@ -472,6 +481,9 @@ fn effect_image_with_cache(
     {
         return Some(images);
     }
+    if effects::render_allowance::refused() {
+        return None;
+    }
     let shadows_only = matches!(holds, Holds::Shadows);
     #[cfg(test)]
     if shadows_only {
@@ -484,17 +496,29 @@ fn effect_image_with_cache(
     let how = RenderOptions { anti_alias, shadows_only, ..Default::default() };
     if ink_amounts {
         let mut px = render_inks(out, whole.clone(), region, scale, how)?;
+        if effects::render_allowance::refused() {
+            return None;
+        }
         if let Some(art) = covered(out) {
             knock_out::<4>(&mut px.inks, &art);
             knock_out::<1>(&mut px.alpha, &art);
+        }
+        if effects::render_allowance::refused() {
+            return None;
         }
         let image = ink_node(out, &px.finished(&look), stored.png, region, scale)?;
         // The object that the image replaces keeps an opacity mask of its own.
         return Some(if matches!(holds, Holds::Everything) { nest_masked(out, image) } else { image });
     }
     let mut img = render(out, whole.clone(), region, scale, how);
+    if effects::render_allowance::refused() {
+        return None;
+    }
     if let Some(art) = covered(out) {
         knock_out::<4>(&mut img.pixels, &art);
+    }
+    if effects::render_allowance::refused() {
+        return None;
     }
     // Document Raster Effects Settings: colour model, background.
     look.finish_pixels(&mut img.pixels);
@@ -563,20 +587,27 @@ fn effect_images_in_spots(
     // colors are, so each plate and the process image sample the same art.
     let fine_images = out.color_mode == ColorMode::Cmyk;
     let how = RenderOptions { anti_alias, fine_images, overprint_preview: found.overprints(), ..Default::default() };
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, art, region, scale, how.clone());
+    let raster = |(mut doc, art): (Document, Node)| {
+        let img = render(&mut doc, art, region, scale, how.clone());
+        (!effects::render_allowance::refused()).then_some(img)
+    };
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
         vectorcraft_doc::cancel::check().ok()?;
-        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink)).pixels)));
+        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink))?.pixels)));
     }
     let (mut doc, art) = found.process(out, whole);
     let (process, size) = if ink_amounts {
-        let px = render_inks(&mut doc, art, region, scale, how.clone())?.finished(&out.raster_effects);
+        let px = render_inks(&mut doc, art, region, scale, how.clone())?;
+        if effects::render_allowance::refused() {
+            return None;
+        }
+        let px = px.finished(&out.raster_effects);
         let size = px.size();
         (spots::Process::Inks(px), size)
     } else {
-        let mut px = raster((doc, art));
+        let mut px = raster((doc, art))?;
         out.raster_effects.finish_pixels(&mut px.pixels);
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
@@ -1686,25 +1717,58 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         out.layers = layers;
         changed = true;
     }
-    for i in 0..out.symbols.len() {
-        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
-        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report)))
-            && let Some(s) = out.symbols.get_mut(i)
-        {
-            s.art = Arc::new(art);
-            changed = true;
-        }
-    }
-    for i in 0..out.patterns.len() {
-        let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
-        if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| staged_all(&mut out, &a, report)))
-            && let Some(p) = out.patterns.get_mut(i)
-        {
-            p.art = art;
-            changed = true;
-        }
-    }
+    changed |= replace_definitions(&mut out, report, staged, (staged, None));
     changed.then_some(out)
+}
+
+/// Prepares the art of a definition: [`staged`], [`walk`] or [`walk_baked`].
+type Prepare = fn(&mut Document, &Node, &mut FlattenReport) -> Option<Node>;
+
+/// Replace the art of the symbols of `out` with what `symbol` makes of it, and that of the pattern
+/// tiles with what `tile` makes of it; `true` when any changed. All of it is made while `out` still
+/// has the definitions as they were, and only then replaced: an image of one definition shows the
+/// live art of the symbols in it, whatever the order of the definitions, and counts the images they
+/// place. Definitions that opacity masks draw are made as [`FlattenReport::in_definition`] says.
+/// `masks`: the tiles of the patterns that the art with its new symbols does not paint with keep
+/// their geometry effects live ([`FlattenReport::keeps_live`]), and whether opacity masks paint.
+fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: Prepare, (tile, masks): (Prepare, Option<bool>)) -> bool {
+    fn put(symbols: &mut [vectorcraft_doc::Symbol], art: &[Option<Arc<Node>>]) {
+        for (symbol, art) in symbols.iter_mut().zip(art) {
+            if let Some(art) = art {
+                symbol.art = art.clone();
+            }
+        }
+    }
+
+    let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
+    let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
+    let symbols: Vec<Option<Arc<Node>>> =
+        symbols.iter().map(|(name, art)| report.in_definition(name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
+    let painted = masks.map(|masks| {
+        let held = out.symbols.clone();
+        put(&mut out.symbols, &symbols);
+        let painted = effects::drawn_patterns(out, masks);
+        out.symbols = held;
+        painted
+    });
+    let tiles: Vec<Option<Node>> = tiles
+        .iter()
+        .map(|(name, art)| {
+            if let Some(painted) = &painted {
+                report.keeps_live = !painted.contains(name);
+            }
+            report.in_definition(name, |report| tile(&mut *out, art, report))
+        })
+        .collect();
+    let mut changed = symbols.iter().any(Option::is_some);
+    put(&mut out.symbols, &symbols);
+    for (slot, prepared) in out.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).zip(tiles) {
+        if let Some(art) = prepared {
+            *slot = Arc::new(art);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// `nodes` with [`staged`] applied, `None` when none changes.
@@ -1740,10 +1804,8 @@ pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::P
 }
 
 /// [`flatten_raster_effects`], or [`flatten_raster_effects_for_print`] with the settings `print`,
-/// with the images that failed to decode in the effects of each object that lost any, and the
-/// images that staging makes for later effects. A piece the flattening makes is listed as the
-/// innermost object of `doc` around it.
-pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, RasterImageNotes) {
+/// with the images that failed to decode in the effects.
+pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
     let mut report = FlattenReport::new(Which::All, doc);
@@ -1751,27 +1813,28 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
-    let flat = match masked {
+    match masked {
         Some((masked, names)) => {
             report.mask_definitions = names;
-            flatten(&masked, &mut report)
+            flatten_noting(&masked, &mut report)
         }
-        None => flatten(doc, &mut report),
-    };
-    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+        None => flatten_noting(doc, &mut report),
+    }
 }
 
-/// [`flatten_raster_effects`] for a file that holds RGB images alone: those of a CMYK document hold
-/// screen colors with their transparency.
-pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> Option<Document> {
+/// [`flatten_raster_effects_noting`] for a file that holds RGB images alone: those of a CMYK document
+/// hold screen colors with their transparency.
+pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     report.stored.inks = false;
-    flatten(doc, &mut report)
+    flatten_noting(doc, &mut report)
 }
 
-pub(super) struct RasterImageNotes {
-    pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
-    pub staged_images: Vec<ImageBlob>,
+/// [`flatten`], with the images that failed to decode in the effects it drew.
+fn flatten_noting(doc: &Document, report: &mut FlattenReport) -> (Option<Document>, LostImages) {
+    let before = vectorcraft_render::decode_failures();
+    let flat = flatten(doc, report);
+    (flat, LostImages::take(report, before))
 }
 
 #[cfg(test)]
@@ -1790,15 +1853,21 @@ pub fn flatten_pixel_effects(doc: &Document) -> Option<Document> {
 /// [`flatten_pixel_effects`] for SVG that has filters (`filters`) or not (SVG Tiny 1.2): without
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image.
 pub fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> Option<Document> {
-    flatten(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+    flatten_pixel_effects_noting(doc, filters).0
 }
 
-/// SVG Images: Link still uses saved pixels when effects turn artwork into generated images.
-pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>) {
+/// [`flatten_pixel_effects_for`], with the images that failed to decode in the effects.
+pub(super) fn flatten_pixel_effects_noting(doc: &Document, filters: bool) -> (Option<Document>, LostImages) {
+    flatten_noting(doc, &mut FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc))
+}
+
+/// [`flatten_pixel_effects_noting`] for SVG Images: Link, which still uses saved pixels when effects
+/// turn artwork into generated images: with those previews.
+pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> (Option<Document>, Option<report::SvgPreviews>, LostImages) {
     let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
     report.track_svg_previews(doc);
-    let flat = flatten(doc, &mut report);
-    (flat, report.svg_previews)
+    let (flat, lost) = flatten_noting(doc, &mut report);
+    (flat, report.svg_previews, lost)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -1825,30 +1894,9 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         out.layers = layers;
     }
     report.keeps_live = true;
-    for i in 0..out.symbols.len() {
-        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
-        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| walk(&mut out, &a, report)))
-            && let Some(s) = out.symbols.get_mut(i)
-        {
-            s.art = Arc::new(art);
-        }
-    }
     // SVG Tiny has no masks.
-    let painted = effects::drawn_patterns(&out, !matches!(which, Which::Pixel { filters: false, .. }));
-    for i in 0..out.patterns.len() {
-        let Some((name, mut art)) = out.patterns.get(i).filter(|p| any(&p.art)).map(|p| (p.name.clone(), p.art.clone())) else { continue };
-        report.keeps_live = !painted.contains(&name);
-        report.in_definition(&name, |report| {
-            for n in &mut art {
-                if let Some(m) = walk_baked(&mut out, n, report) {
-                    *n = Arc::new(m);
-                }
-            }
-        });
-        if let Some(p) = out.patterns.get_mut(i) {
-            p.art = art;
-        }
-    }
+    let masks = !matches!(which, Which::Pixel { filters: false, .. });
+    replace_definitions(&mut out, report, walk, (walk_baked, Some(masks)));
     // Staging keeps shared source IDs while geometry is pending. Repair those duplicates
     // only after baking and raster rendering have consumed the original seeds.
     let mut layers = std::mem::take(&mut out.layers);
@@ -1900,11 +1948,19 @@ pub fn export_pdf_with_report(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+    export_pdf_noting(doc, opts).map(|(r, _)| r)
+}
+
+/// [`export_pdf_with_report`], with the images that failed to decode in the raster effects.
+pub(super) fn export_pdf_noting(
+    doc: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
     report.stored.png = PngCompression::Fast;
     report.shadow_cache = Some(ShadowCache::new());
-    let (flat, fallback) = effects::stroke::with_lobe_fallback(|| flatten(doc, &mut report));
+    let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(|| flatten_noting(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
     let mut exported = vectorcraft_pdf::export_with_report(flat.as_ref().unwrap_or(doc), opts)?;
@@ -1913,7 +1969,7 @@ pub fn export_pdf_with_report(
     if fallback && !exported.warnings.iter().any(|w| w == warning) {
         exported.warnings.push(warning.into());
     }
-    Ok(exported)
+    Ok((exported, lost))
 }
 
 #[cfg(test)]

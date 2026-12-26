@@ -1196,16 +1196,16 @@ impl<'a> Walk<'a> {
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }
 
-    /// A container's children. A clipping container's first child cuts the rest; it is drawn
+    /// A container's children. A clipping container's clipping path cuts the rest; it is drawn
     /// itself, once and whole, when it paints: where its stroke paints (over the clipped art) when
     /// it has one, else where its fill paints (below it). Nothing to clip by hides the clipped art,
     /// as on the canvas.
     fn children(&mut self, children: &[Arc<Node>], clip: bool) {
-        let Some((first, rest)) = children.split_first().filter(|_| clip) else {
+        let Some((clip_path, rest)) = clip.then(|| vectorcraft_doc::split_clipping_path(children)).flatten() else {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        let mut paint = first.clip_paint();
+        let mut paint = clip_path.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
@@ -1216,7 +1216,7 @@ impl<'a> Walk<'a> {
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
-        let outline = vectorcraft_effects::clip_outline(first);
+        let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
         if let Some(fill) = &paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
@@ -1224,7 +1224,7 @@ impl<'a> Walk<'a> {
             let outer = std::mem::replace(&mut self.fill_clip, clip);
             if paint.stroke.is_none() {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !matches!(clip_path.kind, NodeKind::Text(_)) && clip_path.visible && clip_path.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1237,7 +1237,7 @@ impl<'a> Walk<'a> {
                 if let Some(region) = Region::new(rings, rule) {
                     self.mask_points += held;
                     self.clips.push(region);
-                    rest.iter().for_each(|c| self.node(c, false));
+                    rest.for_each(|c| self.node(c, false));
                     self.clips.pop();
                     self.mask_points -= held;
                 }
@@ -1245,7 +1245,7 @@ impl<'a> Walk<'a> {
             // A mask past the budget isn't built: the art it would clip is drawn unclipped by it.
             Some((None, _)) => {
                 self.warn(MASK_POINTS);
-                rest.iter().for_each(|c| self.node(c, false));
+                rest.for_each(|c| self.node(c, false));
             }
             None => {}
         }
@@ -1253,12 +1253,12 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if first.extras().clip_pieces {
+            if clip_path.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(first.kind, NodeKind::Text(_)) {
-                let mut foreground = (**first).clone();
+            } else if matches!(clip_path.kind, NodeKind::Text(_)) {
+                let mut foreground = (**clip_path).clone();
                 if let NodeKind::Text(t) = &mut foreground.kind {
                     t.type_path_paint = None;
                 }
@@ -1268,7 +1268,7 @@ impl<'a> Walk<'a> {
                     self.spread_warning(stroke, true);
                 }
                 let asked = std::mem::replace(&mut self.spread_asked, spread_asked);
-                self.node(first, false);
+                self.node(clip_path, false);
                 self.spread_asked = asked;
             }
         }
@@ -1570,6 +1570,7 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
 fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
     let mut changed = false;
     let mut out = Vec::with_capacity(nodes.len());
+    let clip = clipping.then(|| vectorcraft_doc::clipping_path_in(nodes)).flatten();
     for (i, n) in nodes.iter().enumerate() {
         match &n.kind {
             NodeKind::Layer { printable, template, .. } if !(n.visible && n.opacity > 0.0 && *printable && !*template) => {
@@ -1578,7 +1579,7 @@ fn plotted(nodes: &[Arc<Node>], clipping: bool) -> Option<Vec<Arc<Node>>> {
             }
             NodeKind::Path { guide: true, .. } => {
                 changed = true;
-                if clipping && i == 0 {
+                if Some(i) == clip {
                     let mut g = (**n).clone();
                     g.appearance.effects.clear();
                     out.push(Arc::new(g));

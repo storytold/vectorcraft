@@ -1475,10 +1475,12 @@ impl<'a> SymbolBoxes<'a> {
             group.appearance = n.appearance.clone();
             *n = group;
         }
-        let clip = usize::from(n.clips());
+        let clip = n.clipping_path_index();
         let mut all = true;
-        for c in n.children_mut().into_iter().flatten().skip(clip) {
-            all &= self.expand_instances(Arc::make_mut(c), work);
+        for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+            if Some(i) != clip {
+                all &= self.expand_instances(Arc::make_mut(c), work);
+            }
         }
         all
     }
@@ -2563,6 +2565,12 @@ impl<'a> SymbolBoxes<'a> {
         w
     }
 
+    /// The width these boxes keep for the symbol named `name` and `kind` ([`Self::measured_width`]), or
+    /// `None` when it has not been measured.
+    pub fn kept_width(&self, kind: &'static str, name: &str) -> Option<Option<f64>> {
+        self.widths.borrow().get(&(kind, name.to_string())).copied()
+    }
+
     /// How far the visual box of instance `inst` of the symbol named `name` grows in boxes made by
     /// [`Self::with_brush_art`]: `16 × max(w, 1) + 8` for the widest brushed stroke `w` it draws
     /// ([`Self::instance_brush_width`]).
@@ -3050,10 +3058,8 @@ impl<'a> SymbolBoxes<'a> {
     fn sort_sliced(&self, n: &Node, painted: bool, depth: u32, parts: &mut SlicedArt) {
         match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } if depth < MAX_SLICE_DEPTH && n.clips() => {
-                let Some(mut clip) = n.children().and_then(|c| c.first()) else { return };
-                while clip.clips()
-                    && let Some(nested) = clip.children().and_then(|c| c.first())
-                {
+                let Some(mut clip) = n.clipping_path() else { return };
+                while let Some(nested) = clip.clipping_path() {
                     clip = nested;
                 }
                 let sort = |clip: &Arc<Node>, parts: &mut SlicedArt| {
@@ -3071,9 +3077,7 @@ impl<'a> SymbolBoxes<'a> {
                 let members: Vec<SlicedArt> = members.collect();
                 if members.iter().all(|m| m.pieces.is_empty()) {
                     parts.cut = craft_geom::union_opt(parts.cut, n.geometric(Some(self)));
-                } else if let (Some(slicing), Some(drawn), Some(mask)) =
-                    (self.slicing_box(n), n.geometric(Some(self)), n.children().and_then(|c| c.first()))
-                {
+                } else if let (Some(slicing), Some(drawn), Some(mask)) = (self.slicing_box(n), n.geometric(Some(self)), n.clipping_path()) {
                     let mask = Node::new(crate::NodeId(0), NodeKind::Group { children: vec![Arc::clone(mask)], clip: true });
                     parts.overlaps.push(SlicedOverlap { mask, slicing, drawn, members });
                 }
@@ -3468,7 +3472,8 @@ pub(crate) fn without_undrawn_members<const N: usize>(copies: [&Node; N], painte
     let count = n.children()?.len();
     let paints = |n: &&Node| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && n.appearance.paints_members();
     let painted = painted || copies.iter().any(paints);
-    let kept = usize::from(n.clips() || n.extras().shaper.is_some() || n.extras().trace.is_some());
+    let clip_at = n.clipping_path_index();
+    let kept = clip_at.or_else(|| (n.extras().shaper.is_some() || n.extras().trace.is_some()).then_some(0));
     let mut changed = false;
     let mut members: [Vec<Arc<Node>>; N] = std::array::from_fn(|_| Vec::with_capacity(count));
     for i in 0..count {
@@ -3476,13 +3481,13 @@ pub(crate) fn without_undrawn_members<const N: usize>(copies: [&Node; N], painte
         for (c, copy) in here.iter_mut().zip(copies) {
             *c = copy.children()?.get(i)?;
         }
-        if i >= kept && here.iter().all(|c| !c.visible) {
+        if Some(i) != kept && here.iter().all(|c| !c.visible) {
             changed = true;
             continue;
         }
-        let pruned = without_undrawn_members(here, painted || (i == 0 && n.clips()), may_copy);
+        let pruned = without_undrawn_members(here, painted || Some(i) == clip_at, may_copy);
         let left = pruned.as_ref().map_or(here, |p| p.each_ref());
-        if i >= kept && !painted && left.iter().all(|c| c.is_clip_without_art()) {
+        if Some(i) != kept && !painted && left.iter().all(|c| c.is_clip_without_art()) {
             changed = true;
             continue;
         }
@@ -3626,8 +3631,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
         art.walk(&mut |n| {
             let b = match &n.kind {
                 NodeKind::SymbolInstance { symbol, .. } if symbols.art(symbol).is_some_and(|a| a.reshaped.is_some()) => n.reach(Some(symbols)),
-                _ if n.clips() => n.children().and_then(|c| c.first()).and_then(|c| crate::hit::reshaped_clip_box(c)),
-                _ => None,
+                _ => n.clipping_path().and_then(|c| crate::hit::reshaped_clip_box(c)),
             };
             reshaped = craft_geom::union_opt(reshaped, b.filter(finite));
         });

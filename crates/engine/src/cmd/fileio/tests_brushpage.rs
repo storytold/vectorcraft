@@ -1,7 +1,7 @@
 //! Exports whose page or crop is the size of their art hold the brush art of brushed strokes: EPS,
 //! PNG, PDF and SVG of the art's bounds, Export for Screens of the full document, Save for Web,
-//! Export Selection and the pictures of copied objects. HP-GL, DXF and DWG measure their pages by
-//! plain paths and strokes.
+//! Export Selection and the pictures of copied objects. HP-GL, DXF and DWG measure their pages with
+//! strokes and effects, and leave room for brush art only in live objects and on the path of type.
 
 use std::sync::Arc;
 
@@ -494,7 +494,33 @@ fn a_css_picture_has_the_size_of_its_rule() {
     assert_eq!(selection["css"].as_str().unwrap(), css.trim_end());
 }
 
-/// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.
+/// HP-GL, DXF and DWG measure the document or selection where its effects draw it: a line at x 50
+/// with a Transform effect that moves it by 30 pt is measured at x 80.
+#[test]
+fn a_cad_page_holds_what_effects_draw() {
+    let (s, id, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let line = doc.node_mut(id).unwrap();
+    line.appearance.stroke_mut().unwrap().brush = None;
+    line.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true });
+    let mut s = Session::new();
+    s.add_document(doc.clone(), None);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // A 1 pt stroke reaches up to 5 pt past the line with its miter limit.
+    let drawn = |x0: f64, x1: f64| x0 >= at.x + 74.5 && x1 <= at.x + 85.5;
+    for format in ["hpgl", "dxf", "dwg"] {
+        let b = export_art_bounds(&doc, format).unwrap();
+        assert!(drawn(b.x0, b.x1), "{format}: {b:?}");
+        // DWG writing is unavailable in some builds.
+        if format != "dwg" {
+            let r = s.execute("document.exportSelection", &json!({"format": format})).unwrap();
+            let (x, w) = (r["bounds"][0].as_f64().unwrap(), r["bounds"][2].as_f64().unwrap());
+            assert!(drawn(x, x + w), "{format}: {r}");
+        }
+    }
+}
+
+/// HP-GL, DXF and DWG measure a brushed stroke of the document or selection by its width.
 #[test]
 fn a_cad_page_leaves_out_brush_art() {
     let (mut s, _, at) = nib_session();
@@ -535,4 +561,45 @@ fn a_cad_page_holds_the_brush_art_in_a_blend() {
             assert!(x <= at.x + 40.5 && x + w >= at.x + 69.5, "{format}: {r}");
         }
     }
+}
+
+/// HP-GL, DXF and DWG, and Fit to Artwork Bounds, leave room for the brush art of a blend's lines.
+/// Fit to Artwork Bounds leaves out a square beside the artboard, which the pages hold.
+#[test]
+fn a_cad_page_and_a_fitted_artboard_leave_room_for_the_brush_art_of_a_blend() {
+    let (s, line, at) = nib_session();
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let look = Appearance::clone(&doc.node(line).unwrap().appearance);
+    // The blend's lines are at x 50 and 60, so its brush art ends at x 70.
+    let children = [50.0, 60.0]
+        .map(|x| {
+            let path = shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0));
+            Arc::new(Node::path(doc.alloc_id(), path, look.clone()))
+        })
+        .to_vec();
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec: Box::default() });
+    let blend = doc.insert(Some(layer), 0, blend).unwrap();
+    let square = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(at.x + 200.0, at.y + 40.0, at.x + 220.0, at.y + 60.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), 0, square).unwrap();
+    let mut s = Session::new();
+    s.add_document(doc.clone(), None);
+    s.execute("select.set", &json!({"ids": [blend]})).unwrap();
+    for format in ["hpgl", "dxf", "dwg"] {
+        let b = export_art_bounds(&doc, format).unwrap();
+        assert!(b.x1 >= at.x + 220.0, "{format}: the page holds the square: {b:?}");
+        // DWG writing is unavailable in some builds.
+        if format != "dwg" {
+            let r = s.execute("document.exportSelection", &json!({"format": format})).unwrap();
+            let (x, w) = (r["bounds"][0].as_f64().unwrap(), r["bounds"][2].as_f64().unwrap());
+            assert!(x + w >= at.x + 69.5, "{format}: the crop leaves room for the brush art: {r}");
+        }
+    }
+    s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+    let fitted = s.doc().unwrap().doc.artboards[0].rect;
+    assert!(fitted.x1 >= at.x + 69.5 && fitted.x1 < at.x + 200.0, "{fitted:?}");
 }

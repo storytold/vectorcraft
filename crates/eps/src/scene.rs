@@ -892,9 +892,10 @@ impl<'a> Scene<'a> {
         }
         // Off the region, an object is still written when brush art painted along its brushed
         // strokes, or those of the objects in it, can reach the region, or when its type can
-        // paint past its box onto the region.
+        // paint past its box onto the region. Brush art along glyphs starts where they end, so the
+        // two add up.
         let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
-        let reach = || vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
+        let reach = || vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, reach()) => return,
             None if !n.is_container() => return,
@@ -1067,10 +1068,10 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A clipping group: the art inside its first child's outline. The clipping path's fills
+    /// A clipping group: the art inside its clipping path's outline. The clipping path's fills
     /// paint behind the art (clipped) and its strokes over it (not clipped).
     fn clip_group(&mut self, children: &[Arc<Node>]) {
-        let Some((clip, rest)) = children.split_first() else { return };
+        let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
         let paint = clip.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
@@ -1083,7 +1084,7 @@ impl<'a> Scene<'a> {
         if let Some(fill) = &paint.fill {
             self.node(fill, false);
         }
-        rest.iter().for_each(|c| self.node(c, false));
+        rest.for_each(|c| self.node(c, false));
         self.line("Q");
         if let Some(stroke) = &paint.stroke {
             self.node(stroke, false);

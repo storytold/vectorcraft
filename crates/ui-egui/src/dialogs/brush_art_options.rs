@@ -477,7 +477,7 @@ pub(super) fn edited_def(f: &DialogFields) -> Value {
                 && let Some(pattern) = json_field(f, "__patterns").and_then(Value::as_array).and_then(|a| a.iter().find(|p| p["name"] == name))
                 && let Ok(pattern) = serde_json::from_value::<PatternDef>(pattern.clone())
             {
-                def[art] = serde_json::to_value(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false })).unwrap_or_default();
+                def[art] = vectorcraft_brush::art_json(Node::new(NodeId(0), NodeKind::Group { children: pattern.art, clip: false }));
                 def[format!("{art}_frame")] = json!(pattern.tile);
                 def[format!("{art}_swatch")] = json!(name);
                 if art.ends_with("corner") {

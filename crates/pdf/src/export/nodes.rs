@@ -873,12 +873,13 @@ impl Exporter<'_> {
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
-    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it.
+    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
+    /// starts where they end, so the box grows by both together.
     fn measure(&self, n: &Node) -> Measured {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
+            let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
             return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
@@ -924,15 +925,17 @@ impl Exporter<'_> {
 
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
-        let Some((clip, rest)) = children.split_first() else { return };
-        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
+        let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+        // The clipped members, bottom to top, wherever the clipping path sits among them.
+        let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
+        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, &rest, page) else { return };
         if let Some(clip) = open {
             // Opacity mask art shows only in the clip, so only what the page shows there matters. An
             // object whose brush art can reach into the clip from outside it isn't left out.
             let mask_art = self.image_left_out.is_some();
             if !mask_art || rects_overlap(clip, page) {
                 let narrow = mask_art && !rest.iter().any(|n| self.brushed(n));
-                self.children(s, rest, if narrow { page.intersect(clip) } else { page });
+                self.children(s, &rest, if narrow { page.intersect(clip) } else { page });
             }
             self.art_clips.pop();
             s.pop();

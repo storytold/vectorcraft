@@ -1793,12 +1793,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                if let Some((clip, members)) = children.split_first() {
+                if let Some((clip, members)) = vectorcraft_doc::split_clipping_path(children) {
                     let parts = clip.clip_paint();
                     if whole {
                         // The clipping path's fill and the members paint inside the clip.
                         let region = crate::clip_outline(clip).and_then(|(g, rule)| ClipRegion::new(&g, rule, a));
-                        let inside = parts.fill.iter().chain(members.iter().map(|c| &**c));
+                        let inside = parts.fill.iter().chain(members.map(|c| &**c));
                         let limited = || self.symbols.mark_preview_work_limit();
                         let shown = region.and_then(|r| inside.filter_map(|c| r.shown(paint(c).bounds?, limited)).reduce(|x, y| x.union(y)));
                         out.add(Painted { bounds: shown, raster: false });
@@ -2177,7 +2177,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return 0.0;
         }
         if n.clips() {
-            let clip = n.children().and_then(|c| c.first()).filter(|c| self.holds_reshaped_intertwine(c));
+            let clip = n.clipping_path().filter(|c| self.holds_reshaped_intertwine(c));
             return self.reach_past(clip.and_then(|c| clip_region_box(c)), n);
         }
         let members = art_members(n).iter().filter(|c| c.visible && !has_object_effects(c));
@@ -2338,10 +2338,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
             // The frame or path of clipping type and the clipping path's strokes paint outside the
             // clip with their own effects. In symbol art and in a live object, the renderer's image also has
             // the room of a clipping path that geometry effects reshape, with the path's own raster effects.
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => self.bending(false, || {
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => self.bending(false, || {
                 let mut b = self.visual_bounds(n);
                 let whole = self.in_symbol_art.get() || self.in_live_object.get();
-                if let Some(clip) = children.first().filter(|c| whole && needs_bake(c)) {
+                if let Some(clip) = art.clipping_path().filter(|c| whole && needs_bake(c)) {
                     let outset = clip.appearance.outset();
                     let region = clip_region_box(clip).map(|r| r.inflate(outset, outset));
                     let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
@@ -3070,10 +3070,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// paint parts remain alongside reshaped parts. `None` for any other object, when the clipping
     /// path is hidden or when neither its frame nor its strokes needs plain art.
     fn clip_art(&self, n: &Node) -> Option<Node> {
-        if !n.clips() {
-            return None;
-        }
-        let clip = n.children()?.first().filter(|c| c.visible)?;
+        let clip = n.clipping_path().filter(|c| c.visible)?;
         let paint = clip.clip_paint();
         let background = paint.background.as_ref().and_then(|part| self.drawn_art(part));
         let strokes = paint.stroke.as_ref().and_then(|part| self.drawn_art(part));
@@ -3210,7 +3207,8 @@ fn raised_group(n: &Node, children: &[Arc<Node>]) -> Node {
 /// more stays as it is.
 fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
     let mut raised = Vec::new();
-    for (i, c) in n.children()?.iter().enumerate().skip(usize::from(n.clips())) {
+    let clip = n.clipping_path_index();
+    for (i, c) in n.children()?.iter().enumerate().filter(|(i, _)| Some(*i) != clip) {
         let art = match &c.kind {
             NodeKind::Intertwine { children } => {
                 let made = children.iter().fold(0usize, |made, m| {

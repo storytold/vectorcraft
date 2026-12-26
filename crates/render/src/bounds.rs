@@ -259,7 +259,7 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     }
     let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
     r.stats.three_d_built += solids;
-    if !Arc::ptr_eq(n, &art) {
+    if !Arc::ptr_eq(n, &art) && !crate::effects::render_allowance::refused() {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
     art
@@ -338,10 +338,11 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
             && !crate::effects::has_pathfinder(art)
             && !art.clips()
             && !art.appearance.items.iter().any(crate::effects::paints);
-        let preserved = usize::from(art.clips() || art.extras().shaper.is_some());
+        let preserved = usize::from(!art.clips() && art.extras().shaper.is_some());
+        let clip = art.clipping_path_index();
         let Some(children) = art.children_mut() else { return };
-        // Preserve positional source slots: clipping geometry and Shaper source geometry.
-        for child in children.iter_mut().skip(preserved) {
+        // Preserve source members: clipping geometry and Shaper source geometry.
+        for (_, child) in children.iter_mut().enumerate().skip(preserved).filter(|(i, _)| Some(*i) != clip) {
             if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 retain(doc, Arc::make_mut(child), operations, result);
             }

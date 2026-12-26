@@ -249,13 +249,16 @@ fn pass_transparency(n: &Node, held: &mut [Arc<Node>]) {
 ///
 /// Merge what is deeper than [`MAX_DEPTH`] in `nodes` (each `depth` deep) into the group around
 /// it: a container at the cap is replaced by what it holds (a clipping group's clipping path and
-/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. Returns
-/// whether anything changed. Recurses no deeper than the cap. With `clips`, the first of `nodes` is
-/// the clipping path of the object that holds them.
-fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut ShapeLimits) -> bool {
+/// an opacity mask too deep are left out); what it held stays hidden or locked as it was. The
+/// first object of a container marked as a clipping path takes its mark. Returns whether anything
+/// changed. Recurses no deeper than the cap. With `clips`, one of `nodes` is the clipping path of
+/// the object that holds them: the marked one, else the first. With `file`, a clip's clipping path
+/// is its first member whatever is marked.
+fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, file: bool, limits: &mut ShapeLimits) -> bool {
     if !nested_deeper(nodes, depth) {
         return false;
     }
+    let by_mark = !file && nodes.iter().any(|c| c.is_clipping_path());
     // The list is rebuilt in order rather than spliced in place: replacing one container of many
     // by what it holds would move all the siblings after it each time.
     let mut out = Vec::with_capacity(nodes.len());
@@ -291,17 +294,27 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
         if depth < MAX_DEPTH {
             let clips = n.clips();
             if let Some(ch) = n.children_mut() {
-                limit(ch, depth + 1, clips, limits);
+                limit(ch, depth + 1, clips, file, limits);
             }
             out.push(a);
             continue;
         }
-        let clip = n.clips();
+        let clip = if file { n.clips().then_some(0) } else { n.clipping_path_index() };
         let (visible, locked) = (n.visible, n.locked);
         let area = compound_shape_area(n, limits);
+        let clipping = !file && n.is_clipping_path();
+        let clips_holder = clips && if by_mark { clipping && !out.iter().any(|c| c.is_clipping_path()) } else { out.is_empty() };
         let mut held = n.children_mut().map(std::mem::take).unwrap_or_default();
-        if clip && !held.is_empty() {
-            held.remove(0);
+        if let Some(k) = clip.filter(|&k| k < held.len()) {
+            held.remove(k);
+        }
+        // The first object of a clipping path that is merged clips in its place. A compound shape
+        // that becomes a path keeps the mark.
+        if clipping
+            && area.is_none()
+            && let Some(first) = held.iter_mut().find(|c| !c.is_ruler_guide())
+        {
+            Arc::make_mut(first).set_clipping_path(true);
         }
         let stays = area.is_some();
         if let Some(area) = area {
@@ -312,11 +325,11 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
             n.appearance.contents_index = None;
             // A clipping path paints its fills and strokes when it is a path, and not when it is a
             // compound shape ([`Node::clip_paint`]).
-            if clips && out.is_empty() {
+            if clips_holder {
                 n.appearance.items.clear();
             }
             n.extras_mut().compound_shape = false;
-        } else if !clip {
+        } else if clip.is_none() {
             pass_transparency(n, &mut held);
         }
         for c in &mut held {
@@ -345,9 +358,9 @@ fn limit(nodes: &mut Vec<Arc<Node>>, depth: usize, clips: bool, limits: &mut Sha
 
 /// [`limit`] for art that is one object (a symbol's, a graph design's). The object itself is 1
 /// deep, so it stays the one object it is.
-fn limit_one(art: &mut Arc<Node>, limits: &mut ShapeLimits) -> bool {
+fn limit_one(art: &mut Arc<Node>, file: bool, limits: &mut ShapeLimits) -> bool {
     let mut held = vec![art.clone()];
-    if limit(&mut held, 1, false, limits)
+    if limit(&mut held, 1, false, file, limits)
         && let Some(one) = held.pop()
     {
         *art = one;
@@ -604,16 +617,17 @@ impl Document {
     }
 
     /// [`Self::limit_depth`] → whether objects were merged, and whether uses of symbols and
-    /// patterns were left out.
-    fn limit_depths(&mut self) -> (bool, bool) {
+    /// patterns were left out. With `file`, the first member of each clip is its clipping path
+    /// ([`Self::limit_file_depth_noting`]).
+    fn limit_depths(&mut self, file: bool) -> (bool, bool) {
         let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas };
-        let mut merged = limit(&mut self.layers, 1, false, &mut limits);
+        let mut merged = limit(&mut self.layers, 1, false, file, &mut limits);
         for art in self.symbols.iter_mut().map(|s| &mut s.art).chain(self.graph_designs.iter_mut().map(|g| &mut g.art)) {
-            merged |= limit_one(art, &mut limits);
+            merged |= limit_one(art, file, &mut limits);
         }
         let original = self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut());
         for p in self.patterns.iter_mut().chain(original) {
-            merged |= limit(&mut p.art, 1, false, &mut limits);
+            merged |= limit(&mut p.art, 1, false, file, &mut limits);
         }
         if self.symbols.is_empty() && self.patterns.is_empty() {
             return (merged, false);
@@ -658,14 +672,23 @@ impl Document {
     /// drawn (inside their own symbol or pattern, or deeper than [`MAX_DRAWN_DEPTH`]). What an
     /// importer does to what it read. Returns whether anything changed.
     pub fn limit_depth(&mut self) -> bool {
-        let (merged, left_out) = self.limit_depths();
+        let (merged, left_out) = self.limit_depths(false);
         merged || left_out
     }
 
     /// [`Self::limit_depth`], adding [`merged_note`] and [`symbols_note`] to an importer's
     /// `warnings` for what it did, each once however often an import does it.
     pub fn limit_depth_noting(&mut self, warnings: &mut Vec<String>) {
-        let (merged, left_out) = self.limit_depths();
+        self.limit_depth_noting_order(warnings, false);
+    }
+
+    /// Recover file trees using the first member as the mask, before stale marks are cleared.
+    pub fn limit_file_depth_noting(&mut self, warnings: &mut Vec<String>) {
+        self.limit_depth_noting_order(warnings, true);
+    }
+
+    fn limit_depth_noting_order(&mut self, warnings: &mut Vec<String>, file: bool) {
+        let (merged, left_out) = self.limit_depths(file);
         note_once(merged, left_out, warnings);
     }
 
@@ -673,7 +696,7 @@ impl Document {
     /// deep (at most [`MAX_DEPTH`]), as [`Self::limit_depth`] does to what the layers hold. The
     /// notes of what it did go to `warnings`, each once. Returns whether anything changed.
     pub fn limit_art_noting(&self, nodes: &mut Vec<Arc<Node>>, depth: usize, warnings: &mut Vec<String>) -> bool {
-        let merged = limit(nodes, depth, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
+        let merged = limit(nodes, depth, false, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: self.canvas });
         let left_out = !(self.symbols.is_empty() && self.patterns.is_empty()) && {
             let heights = heights(&self.symbols, &self.patterns);
             strip(nodes, depth, &|used: Def, at: usize| undrawable(&heights, used, at))
@@ -709,6 +732,37 @@ mod tests {
         let (here, there) = cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || (green.to_rgb(), with_deep_stack(|| green.to_rgb())));
         assert_ne!(here, usual);
         assert_eq!(there, here);
+    }
+
+    /// A clip merged at the depth cap loses its first member when read from a file, where a mark
+    /// on another member can be stale, and its marked member otherwise.
+    #[test]
+    fn depth_recovery_uses_file_order_only_for_files() {
+        let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Standard };
+        for file in [false, true] {
+            let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+            let mut marked = leaf(2);
+            Arc::make_mut(&mut marked).set_clipping_path(true);
+            let mut nodes = vec![Arc::new(Node::new(NodeId(3), NodeKind::Group { children: vec![leaf(1), marked], clip: true }))];
+            assert!(limit(&mut nodes, MAX_DEPTH, false, file, &mut limits));
+            assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [if file { 2 } else { 1 }]);
+            assert!(!limit(&mut nodes, MAX_DEPTH, false, file, &mut limits), "recovery is stable");
+        }
+    }
+
+    /// A clipping path at the depth cap is merged into its clip, and its first object clips there
+    /// though the art lies under it.
+    #[test]
+    fn what_replaces_a_deep_clipping_path_still_clips() {
+        let leaf = |id| Arc::new(Node::path(NodeId(id), craft_geom::PathData::default(), crate::Appearance::default()));
+        let mut mask = Node::group(NodeId(2), vec![leaf(3), leaf(4)]);
+        mask.set_clipping_path(true);
+        let mut nodes = vec![Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![leaf(1), Arc::new(mask)], clip: true }))];
+        let mut limits = ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Standard };
+        assert!(limit(&mut nodes, MAX_DEPTH - 1, false, false, &mut limits));
+        let ids: Vec<u64> = nodes[0].children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(ids, [1, 3, 4]);
+        assert_eq!(nodes[0].clipping_path().map(|n| n.id), Some(NodeId(3)));
     }
 
     /// One path in `levels` groups, each holding a second path beside the next group.
@@ -1019,7 +1073,7 @@ mod tests {
     fn compound_shapes_at_the_cap_share_the_room_for_their_areas() {
         let shape = || Arc::new(compound_shape(vec![bar(701, 0.0, 10.0), bar(702, 5.0, 15.0)]));
         let (mut nodes, mut limits) = (vec![shape(), shape()], ShapeLimits { room: 60, canvas: CanvasKind::Standard });
-        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut limits));
+        assert!(limit(&mut nodes, MAX_DEPTH, false, false, &mut limits));
         assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700, 701, 702]);
         assert_eq!(limits.room, 15);
     }
@@ -1037,7 +1091,7 @@ mod tests {
 
         // On an infinite canvas the member is within it, and the shape becomes one path.
         let mut nodes = vec![Arc::new(shape)];
-        assert!(limit(&mut nodes, MAX_DEPTH, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Infinite }));
+        assert!(limit(&mut nodes, MAX_DEPTH, false, false, &mut ShapeLimits { room: MAX_SHAPE_WORK, canvas: CanvasKind::Infinite }));
         assert_eq!(nodes.iter().map(|n| n.id.0).collect::<Vec<_>>(), [700]);
     }
 

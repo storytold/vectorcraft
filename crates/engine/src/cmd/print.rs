@@ -18,7 +18,6 @@ use vectorcraft_pdf::{
     Choice as _, DocumentColors, MAX_PAPER_SIDE, MIN_PAPER_SIDE, Media, PostScriptLevel, PrintDataFormat, PrintLayers, PrintOptions, PrintPreview,
     PrintSettings,
 };
-use vectorcraft_render::DecodeFailures;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 use vectorcraft_text::FontDb;
 
@@ -29,6 +28,7 @@ use super::flatten::{
 };
 use super::fonts::PrintedImage;
 use super::printadvanced::JobFormat;
+use super::rasterfx::{LostImages, any_undecodable};
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, bool_or, bristle_strokes, cmd, has_doc, str_param, switch_or, text_param, u64_req,
 };
@@ -668,43 +668,6 @@ struct ArtWarnings {
     objects: HashSet<NodeId>,
 }
 
-/// The images that failed to decode while the raster effects of the document were rendered.
-struct LostImages {
-    /// Whether any image failed to decode.
-    any: bool,
-    /// Those of each object ([`super::rasterfx::flatten_raster_effects_noting`]).
-    by_object: Vec<(NodeId, DecodeFailures)>,
-    /// The images that staging makes for later effects to draw.
-    staged_images: Vec<ImageBlob>,
-}
-
-impl LostImages {
-    /// Whether a raster effect had no room to decode an image that prints, one that staging makes
-    /// for later effects, or one outside `art`'s images. Count losses of objects that print and
-    /// pieces that the flattening cannot attribute to an object of `art`.
-    fn no_room(&self, art: &Document, printed: &ArtWarnings) -> bool {
-        let first_new_id = art.peek_next_id();
-        // An object that lost only unreadable images doesn't need the search through the images.
-        let mut no_room = self.by_object.iter().filter(|(id, lost)| lost.any_no_room() && (printed.objects.contains(id) || id.0 >= first_new_id));
-        no_room.any(|(_, lost)| {
-            printed.images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
-                || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
-                || lost.no_room_outside(art.images.values())
-        })
-    }
-}
-
-/// Whether one of `images` can't be decoded, so the art it belongs to prints without it.
-fn any_undecodable<'a>(images: impl IntoIterator<Item = &'a PrintedImage>) -> Result<bool> {
-    for image in images {
-        vectorcraft_doc::cancel::check()?;
-        if !vectorcraft_render::image_decodable(&image.blob) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// What the art of `doc` over the printed `areas` warns of. `omits`: the output leaves out the
 /// overprinting colorized images that put no ink down, as a PDF whose art is neither flattened nor
 /// printed as a bitmap does, and as PostScript separations do, whose plates are made before they
@@ -1119,11 +1082,9 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let left_out = super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
-    let undecoded = vectorcraft_render::decode_failures();
     let flatten = || super::rasterfx::flatten_raster_effects_noting(warning_art, Some(&set));
     let separations = set.output.mode == vectorcraft_pdf::OutputMode::Separations;
-    let (flat, notes) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
-    let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
+    let (flat, lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);
     // Print as Bitmap and the flattener preset (Advanced) render and flatten it first.
@@ -1315,15 +1276,14 @@ fn printed_left_out(art: &Document, areas: &[Rect], before: super::rasterfx::Lef
 }
 
 /// Add the undecoded image note to `losses` when an image prints whose pixels the document doesn't
-/// hold (drawing one counts no decode failure), when an image that prints with raster effects
-/// cannot be decoded and the effects lose an image, or when a raster effect runs out of room to
-/// decode an image as described by [`LostImages::no_room`]. The effects of all of `art` are rendered,
-/// also where nothing prints, and the writer finds only the finished pixels.
+/// hold, or when the raster effects of the art that prints miss an image
+/// ([`LostImages::missing_from`]). The effects of all of `art` are rendered, also where nothing
+/// prints, and the writer finds only the finished pixels.
 fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, losses: &mut Vec<String>) -> Result<()> {
     if losses.iter().any(|w| w == super::rasterfx::UNDECODED) {
         return Ok(());
     }
-    if printed.missing_image || lost.no_room(art, printed) || (lost.any && any_undecodable(printed.images.iter().filter(|image| image.in_effect))?) {
+    if printed.missing_image || lost.missing_from(art, &printed.images, &printed.objects)? {
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
