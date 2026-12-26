@@ -535,7 +535,7 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         let ids: Vec<u64> = kept.iter().map(|i| i.0).collect();
         return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
-    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
+    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops_if_changed("Flatten Transparency", |d, sel, placed| {
         let before = d.clone();
         let threaded = crate::cmd::threads::frames(d);
         // The same groups, with the same ids, as in `src`, which the plan is made of.
@@ -570,7 +570,9 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
         drop_costly_wraps(&before, d, &out.0);
-        Ok(out)
+        // Type that can't become outlines stays as it is.
+        let changed = !before.same_outside_layers(d) || !crate::cmd::plugin::same_art(&before.layers, &d.layers);
+        Ok((out, changed))
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
     if !linked.is_empty() {

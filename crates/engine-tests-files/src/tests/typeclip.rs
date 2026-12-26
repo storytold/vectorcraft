@@ -1034,6 +1034,10 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     let id = |v: serde_json::Value| v["id"].as_u64().unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    // Make Clipping Mask clips to the topmost object: the rectangle goes below the frames.
+    let art = id(s.execute("shape.rectangle", &json!({"x": 430, "y": 240, "width": 200, "height": 90})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [art]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [art]})).unwrap();
     let area = json!({"x": 400, "y": 250, "text": "HEO HEO HEO", "size": 48, "area": {"width": 140, "height": 70}});
     let a = id(s.execute("text.create", &area).unwrap());
     let b = id(s.execute("shape.rectangle", &json!({"x": 560, "y": 250, "width": 140, "height": 70})).unwrap());
@@ -1041,9 +1045,6 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     s.execute("text.thread.create", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
     let story = NodeId(id(s.execute("object.group", &json!({})).unwrap()));
-    let art = id(s.execute("shape.rectangle", &json!({"x": 430, "y": 240, "width": 200, "height": 90})).unwrap());
-    s.execute("paint.setFill", &json!({"color": "#0000ff", "ids": [art]})).unwrap();
-    s.execute("paint.setStroke", &json!({"none": true, "ids": [art]})).unwrap();
     let mask = NodeId(id(s.execute("object.clippingMask.make", &json!({"ids": [art, story.0]})).unwrap()));
     let frames = [NodeId(a), NodeId(b)];
     s.edit("Painted story", |d, _| {
@@ -1058,6 +1059,32 @@ fn story_clip(change: Change) -> (Session, NodeId, [NodeId; 2]) {
     })
     .unwrap();
     (s, mask, frames)
+}
+
+#[test]
+fn releasing_a_clip_group_keeps_clip_pieces_on_its_clipped_story() {
+    let _fonts = adding_fonts();
+    let (mut s, mask, _) = story_clip(painted);
+    let (group, story) = s
+        .edit("Clip the painted story", |d, sel| {
+            let original = d.remove(mask)?;
+            let mut children = original.children().unwrap().clone();
+            children.swap(0, 1);
+            Arc::make_mut(&mut children[0]).set_clipping_path(true);
+            Arc::make_mut(&mut children[1]).set_clipping_path(false);
+            let story = children[1].id;
+            let group = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::new(group, NodeKind::Group { children, clip: true }))?;
+            sel.set([group]);
+            Ok((group, story))
+        })
+        .unwrap();
+
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.node(group).unwrap().clips());
+    assert!(doc.node(story).unwrap().extras().clip_pieces);
 }
 
 /// Outlining the painted type of a story that clips leaves the clip group looking as it did, in Create Outlines of the clip
@@ -1221,9 +1248,53 @@ fn creating_outlines_of_one_overlapping_clipping_frame_requires_all_linked_type(
 
     let result = s.execute("object.flattenTransparency", &json!({"ids": [first.0], "textToOutlines": true})).unwrap();
     assert_eq!(result["warning"], "Some clipping type could not be converted to outlines.");
-    let doc = &s.doc().unwrap().doc;
-    assert_eq!(doc.node(first), before.0.node(first));
-    assert_eq!(doc.node(second), before.0.node(second));
+    assert_eq!(result["ids"], json!([first.0]));
+    assert_eq!(state(&s), before, "nothing changed, so there is no undo step");
+}
+
+/// The group of a painted story can be a clipping path again after Release Clipping Mask, and when it is moved out of its clip
+/// group. It then clips without paint, as any group does.
+#[test]
+fn a_painted_story_that_no_longer_clips_can_be_made_a_mask_again() {
+    let _fonts = adding_fonts();
+    for released in [true, false] {
+        let (mut s, mask, [first, second]) = story_clip(framed);
+        let story = s.doc().unwrap().doc.parent_of(first).unwrap();
+        if released {
+            s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+            s.execute("object.clippingMask.release", &json!({})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.node(mask).is_none(), "the clip group is taken apart");
+            assert!(!doc.node(story).unwrap().extras().clip_pieces);
+        } else {
+            s.edit("Move the story out", |d, _| {
+                let layer = d.layers[0].id;
+                d.move_node(story, Some(layer), usize::MAX)?;
+                Ok(())
+            })
+            .unwrap();
+            s.execute("select.set", &json!({"ids": [mask.0, story.0]})).unwrap();
+        }
+        let again = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let clip = &s.doc().unwrap().doc.node(again).unwrap().children().unwrap()[0];
+        assert_eq!(clip.id, story, "released: {released}");
+        let marks = clip.extras();
+        assert!(marks.clip_intersect && !marks.clip_pieces && clip.is_clipping_path(), "released: {released}");
+        let paint = clip.clip_paint();
+        assert!(paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none(), "released: {released}");
+
+        s.execute("select.set", &json!({"ids": [again.0]})).unwrap();
+        s.execute("object.clippingMask.release", &json!({})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(again).is_none(), "released: {released}: the remade mask is taken apart");
+        for frame in [first, second] {
+            let NodeKind::Text(t) = &doc.node(frame).unwrap().kind else { panic!("type") };
+            assert!(t.type_path_paint.is_none(), "released: {released}: frame {frame:?} has no frame paint");
+        }
+        let mut hidden = Document::clone(doc);
+        hidden.node_mut(story).unwrap().visible = false;
+        assert!(picture(doc).pixels == picture(&hidden).pixels, "released: {released}: the story paints nothing");
+    }
 }
 
 /// The members of the clip group keep their ids, and one undo brings the type back.

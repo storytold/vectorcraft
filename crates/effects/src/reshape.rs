@@ -2998,6 +2998,29 @@ fn resolved(
     resolved_with(doc, paint_doc, n, outline, (nodes, shown, reserve), effects)
 }
 
+/// Type `n`, or a group that holds type, with the inline graphics at the current size of their symbols
+/// ([`InlineBounds::resolve`]). `None` when that changes nothing.
+fn with_inline_resolved(bounds: &InlineBounds<'_>, n: &Node) -> Option<Node> {
+    match &n.kind {
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => match bounds.resolve(t) {
+            Cow::Owned(t) => Some(Node { kind: NodeKind::Text(Box::new(t)), ..n.clone() }),
+            Cow::Borrowed(_) => None,
+        },
+        NodeKind::Group { children, clip: false } => {
+            let mut out: Option<Node> = None;
+            for (i, child) in children.iter().enumerate() {
+                if let Some(new) = with_inline_resolved(bounds, child)
+                    && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+                {
+                    *slot = Arc::new(new);
+                }
+            }
+            out
+        }
+        _ => None,
+    }
+}
+
 /// [`resolved`], with `effects` for the instances outside the envelopes in `n`.
 fn resolved_with(
     doc: Option<&Document>,
@@ -3020,15 +3043,10 @@ fn resolved_with(
     // What the type paints is laid out as its region is.
     let separate = |n: &Node| {
         let first = n.children()?.first()?;
-        let NodeKind::Text(t) = &first.kind else { return separate_type_paint(n) };
-        if t.runs.iter().any(|r| r.inline.is_some())
-            && let Some(Cow::Owned(t)) = doc.map(|d| d.inline_resolved(t))
-        {
-            let mut n = n.clone();
-            *n.children_mut()?.first_mut()? = Arc::new(Node { kind: NodeKind::Text(Box::new(t)), ..(**first).clone() });
-            return separate_type_paint(&n);
-        }
-        separate_type_paint(n)
+        let Some(first) = doc.and_then(|d| with_inline_resolved(&d.inline_bounds(), first)) else { return separate_type_paint(n) };
+        let mut n = n.clone();
+        *n.children_mut()?.first_mut()? = Arc::new(first);
+        separate_type_paint(&n)
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
     // The instances left in the art of the live objects inside `n`, which `outline` has nothing more
@@ -10118,10 +10136,11 @@ mod inline_frame_tests {
 
     /// Clipping type in an envelope in an inline graphic clips to its letters, not to the inline
     /// graphics it holds, alone and in a group that clips. The letters after a graphic keep the room
-    /// its symbol takes.
+    /// its symbol takes, and so do their fills, which the type paints alone and in a group marked with
+    /// [`vectorcraft_doc::NodeExtras::clip_pieces`].
     #[test]
     fn clipping_type_in_an_inline_envelope_clips_to_its_letters() {
-        for grouped in [false, true] {
+        for (grouped, paints) in [(false, true), (true, false), (true, true)] {
             let (doc, n) = type_with_envelope(|doc| {
                 let mut text = TextObject::point(Point::new(0.0, 40.0), "H", CharStyle { size: 40.0, ..Default::default() });
                 let last = text.runs[0].clone();
@@ -10129,6 +10148,7 @@ mod inline_frame_tests {
                 let mut clip = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
                 if grouped {
                     clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
+                    clip.extras_mut().clip_pieces = paints;
                 }
                 let shape = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
                 let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(shape)]);
@@ -10150,11 +10170,11 @@ mod inline_frame_tests {
                 }
                 graphics += usize::from(c.extras().inline_art);
             });
-            assert_eq!((letters.len(), graphics), (2, 0), "grouped: {grouped}");
+            assert_eq!((letters.len(), graphics), (2, 0), "grouped: {grouped}, paints: {paints}");
             // A graphic of unknown size would take 12 pt, less than half a letter.
             let gap = letters[1].x0 - letters[0].x1;
-            assert!(gap > letters[0].width(), "grouped: {grouped}, {letters:?}");
-            if grouped {
+            assert!(gap > letters[0].width(), "grouped: {grouped}, paints: {paints}, {letters:?}");
+            if !paints {
                 continue;
             }
             // The fill of the letters has the same room between them.
@@ -10162,9 +10182,17 @@ mod inline_frame_tests {
             let art = evaluated(Some(&doc), envelope);
             let group = &art.children().unwrap()[0];
             let [clip, fill, _shape] = group.children().unwrap().as_slice() else { panic!("the letters, their fill and the shape: {group:?}") };
-            let boxes = |n: &Node| n.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap()).collect::<Vec<_>>();
-            assert_eq!(boxes(clip).len(), 2);
-            assert_eq!(boxes(fill), boxes(clip));
+            let boxes = |n: &Node| {
+                let mut letters = vec![];
+                n.walk(&mut |c| {
+                    if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                        letters.push(c.geometric_bounds().unwrap());
+                    }
+                });
+                letters
+            };
+            assert_eq!(boxes(clip).len(), 2, "grouped: {grouped}");
+            assert_eq!(boxes(fill), boxes(clip), "grouped: {grouped}");
         }
     }
 
