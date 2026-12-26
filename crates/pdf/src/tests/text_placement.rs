@@ -509,6 +509,10 @@ fn type3_with_actual_text() {
     assert_eq!(t.len(), 1, "Type 3 with ActualText should import as live text");
     assert_eq!(t[0].plain_text(), "XYZ");
 
+    // Two pieces of type on one baseline take a word each.
+    let d = open_as(&page("/Span << /ActualText (XY Z) >> BDC BT /T3U 20 Tf 20 50 Td (a) Tj 150 0 Td (b) Tj ET EMC", ""), TextAs::Text);
+    assert_eq!(plain(&d), ["XY ", "Z"]);
+
     // Empty ActualText suppresses mapped text while keeping both glyphs' artwork.
     let empty = page("/Span << /ActualText () >> BDC BT /T3U 20 Tf 20 50 Td (ab) Tj ET EMC", "");
     let d_empty = open_as(&empty, TextAs::Text);

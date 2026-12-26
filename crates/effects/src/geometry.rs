@@ -6,6 +6,7 @@ use super::{
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use vectorcraft_doc::{Document, open_fills};
 use vectorcraft_plugins::effect::{Overlay, Paints};
 
@@ -143,6 +144,12 @@ impl Budget {
         cost.anchors <= self.anchors && cost.lines <= self.lines
     }
 
+    /// What each of `shapes` shapes may make for all of them to fit this budget.
+    pub(crate) fn shared_by(self, shapes: usize) -> Self {
+        let shapes = shapes.max(1);
+        Self { anchors: self.anchors / shapes, lines: self.lines / shapes }
+    }
+
     /// What is left of this budget once `cost` is spent.
     pub(crate) fn minus(self, cost: Self) -> Self {
         Self { anchors: self.anchors.saturating_sub(cost.anchors), lines: self.lines.saturating_sub(cost.lines) }
@@ -207,6 +214,18 @@ pub(crate) fn optimize_geometry_effects<'a>(effects: &[&'a Effect], style_safe: 
         }
     }
     out
+}
+
+/// Is the effective style of `ctx` one whose Offset Path effects [`optimize_geometry_effects`] may
+/// run before a Transform effect's copies: a NonZero fill and no stroke?
+pub(crate) fn offsets_first(ctx: &GeomContext) -> bool {
+    let drawn = |s: &StrokeLayer| !s.paint.is_none() && s.width > 0.0;
+    let has_stroke = match ctx.item.and_then(|i| ctx.appearance?.items.get(i)) {
+        Some(AppearanceItem::Stroke(s)) => drawn(s),
+        Some(AppearanceItem::Fill(_)) => false,
+        None => ctx.stroke.is_some_and(drawn),
+    };
+    ctx.rule == FillRule::NonZero && !has_stroke
 }
 
 /// [`apply_geometry_with`] whose effects keep to `budget`, raised to what `path` costs where that
@@ -328,7 +347,7 @@ impl Carry {
 
     /// The first step that fixes gradients fitted to the object: a map a refit would not
     /// reproduce, on geometry whose bounds are known.
-    fn pin(&self) -> Option<usize> {
+    pub(crate) fn pin(&self) -> Option<usize> {
         self.0.iter().position(|s| matches!(s, CarryStep::Affine { m, from: Some(_) } if fixes_fit(*m)))
     }
 
@@ -847,21 +866,12 @@ fn run(
     (mut carry, mut showing): (Option<&mut Carry>, Option<Showing<'_>>),
 ) -> Option<(PathData, Option<Part>)> {
     let again = part.is_some();
-    // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
-    // effects.
-    let has_stroke = match (ctx.item, ctx.appearance) {
-        (Some(idx), Some(app)) => match app.items.get(idx) {
-            Some(AppearanceItem::Stroke(s)) => !s.paint.is_none() && s.width > 0.0,
-            Some(AppearanceItem::Fill(_)) => false,
-            None => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-        },
-        _ => ctx.stroke.is_some_and(|s| !s.paint.is_none() && s.width > 0.0),
-    };
-    let style_safe = ctx.rule == FillRule::NonZero && !has_stroke;
     let visible_fx: Vec<&Effect> = effects.iter().filter(|e| e.visible && is_geometry(&e.id)).collect();
-    let fx = optimize_geometry_effects(&visible_fx, style_safe);
+    let fx = optimize_geometry_effects(&visible_fx, offsets_first(ctx));
     // What the object's own Transform effects do to the raster effects of the fill or stroke.
     let owner = ctx.item.and(ctx.appearance).and_then(|a| ctx.ran.or_else(|| crate::raster::contents_step(&a.effects, ctx.seed)));
+    // `budget` raised to what `path` costs, measured once, and only for a path that has geometry
+    // effects.
     let mut limit = None;
     let mut cur = path.clone();
     let mut b = bounds;
@@ -886,7 +896,8 @@ fn run(
         }
         first = false;
         let index = effects.iter().position(|x| std::ptr::eq(x, e));
-        let p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        let mut p = crate::raster::geometry_params(&ran, index.and_then(|i| ran.get(i)).unwrap_or(e), owner, ctx.seed);
+        distort::pin_reference(&e.id, &mut p, ctx.seed, |back| cur.transformed(back).bounds());
         let limit = *limit.get_or_insert_with(|| budget.at_least(Budget::of(path)));
         let place = StepAt { list: ctx.item, again, part: false, effect: at };
         let link = Link { e, p: &p, bounds: b, limit, ctx: &ctx.at(effects, e), at: place };
@@ -932,9 +943,12 @@ pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &Geo
     out
 }
 
-/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for, for
+/// another reason than that there is no room for them ([`vectorcraft_doc::live::copies_left_out`])?
 fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
-    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+    id == "distort.transform"
+        && !vectorcraft_doc::live::copies_left_out()
+        && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
 }
 
 /// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
@@ -991,6 +1005,22 @@ pub fn requires_complete_outlines() -> bool {
 /// Evaluate live geometry for an edit that requires complete outlines. Report failures from the
 /// geometry pass itself, including effects evaluated inside transformed copies.
 pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::TooComplex> {
+    match with_outline_state(Some(false), evaluate) {
+        (_, Some(true)) => Err(stroke::TooComplex),
+        (output, _) => Ok(output),
+    }
+}
+
+/// Evaluate live geometry as the canvas draws it, inside an evaluation that requires complete
+/// outlines too: a stroke too complex to outline completely has the outline it is drawn with, and
+/// does not fail the enclosing evaluation ([`try_live_outlines`]).
+pub(crate) fn with_drawn_outlines<T>(evaluate: impl FnOnce() -> T) -> T {
+    with_outline_state(None, evaluate).0
+}
+
+/// `evaluate` with [`LIVE_OUTLINE_FAILED`] at `state`, and what it leaves there. The state before is
+/// put back.
+fn with_outline_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T, Option<bool>) {
     struct Restore(Option<bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -998,9 +1028,9 @@ pub fn try_live_outlines<T>(evaluate: impl FnOnce() -> T) -> Result<T, stroke::T
         }
     }
 
-    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(Some(false)));
+    let _restore = Restore(LIVE_OUTLINE_FAILED.replace(state));
     let output = evaluate();
-    if LIVE_OUTLINE_FAILED.get() == Some(true) { Err(stroke::TooComplex) } else { Ok(output) }
+    (output, LIVE_OUTLINE_FAILED.get())
 }
 
 thread_local! {
@@ -1037,6 +1067,17 @@ pub fn live_outlines_failed() -> bool {
     LIVE_OUTLINE_FAILED.get() == Some(true)
 }
 
+/// Run `attempt`, whose result is dropped when it is `Err`: the stroke outlines that failed in it are then
+/// not reported to the enclosing evaluation that requires complete outlines ([`try_live_outlines`]).
+pub(crate) fn dropping_failed_outlines<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let before = LIVE_OUTLINE_FAILED.get();
+    let out = attempt();
+    if out.is_err() {
+        LIVE_OUTLINE_FAILED.set(before);
+    }
+    out
+}
+
 /// The filled outline of stroke `st` along `path`. When the caller requires complete outlines
 /// ([`try_live_outlines`]), a stroke too complex to outline completely gives an empty path and
 /// is reported as a failure of the enclosing evaluation.
@@ -1048,6 +1089,23 @@ pub(crate) fn live_outline_region(path: &PathData, rule: FillRule, st: &StrokeLa
         LIVE_OUTLINE_FAILED.set(Some(true));
         PathData::default()
     })
+}
+
+/// [`live_outline_region`] of a stroke that is shown enlarged by `scale` (finite and over 1), in the
+/// space of `path`. Outlining fits curves to a fixed tolerance and drops shapes thinner than a fixed
+/// width, so the stroke is outlined at the size it is shown at and the region is scaled back. The
+/// inner lobes it loses at its own size, where the canvas trims them, are trimmed, and its other
+/// lobes stay ([`stroke::EnlargedStroke`]). A stroke too complex to outline completely at the size it
+/// is shown at is outlined at its own size. When nothing of it is left there, the result is what
+/// [`live_outline_region`] gives at the size it is shown at.
+pub(crate) fn live_outline_region_enlarged(path: &PathData, rule: FillRule, st: &StrokeLayer, scale: f64) -> PathData {
+    let enlarged = stroke::EnlargedStroke::new(&path.to_bezpath(), st, scale);
+    let shown = PathData::from_bezpath(&enlarged.path);
+    let region = enlarged.outlined(|| stroke::try_outline_region(&shown, rule, &enlarged.stroke)).unwrap_or_else(|_| {
+        let own = live_outline_region(path, rule, st).transformed(Affine::scale(scale));
+        if own.is_empty() { enlarged.outlined(|| live_outline_region(&shown, rule, &enlarged.stroke)) } else { own }
+    });
+    region.transformed(Affine::scale(scale.recip()))
 }
 
 thread_local! {
@@ -1078,7 +1136,8 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
 /// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it.
+/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
     let (output, state) = with_effect_state(Some(false), evaluate);
     if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }

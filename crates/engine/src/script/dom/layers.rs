@@ -12,9 +12,15 @@
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - `layers` lists layers top first, as the Layers panel shows them. A layer's or group's
-//!   `pageItems`, `groupItems`, `compoundPathItems`, `pathItems` and `textFrames`, and a compound path's
-//!   `pathItems`, list the objects directly in it, topmost first. The document's `groupItems` and `compoundPathItems`
-//!   hold every group or compound path at any depth, in the order of the document's `pageItems`.
+//!   `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `textFrames`, `symbolItems`, `placedItems` and
+//!   `rasterItems`, and a compound path's `pathItems`, list the objects directly in it, topmost first. The document's
+//!   `groupItems` and `compoundPathItems` hold every group or compound path at any depth, in the order of the
+//!   document's `pageItems`.
+//! - `add()` of a layer's or group's `symbolItems` and `placedItems` puts the object on top of its contents. A hidden
+//!   or locked layer or group, and a group that draws its art from a source of its own (such as a Live Paint or
+//!   Shaper group, a compound shape, a dimension or a graph's groups), take none.
+//! - `Layer.artworkKnockout` takes `KnockoutState.ENABLED`, `DISABLED` and `INHERITED`, the three states of the
+//!   Transparency panel's Knockout Group.
 //! - `layers.add()` on the document makes a layer above every top-level layer; on a layer it makes
 //!   a sublayer on top of that layer's contents. The new layer becomes the current one.
 //! - `locked` true means the layer is locked.
@@ -50,9 +56,10 @@ use vectorcraft_js::{Data, HostClass, HostError, MemberInfo, host_ref, host_ref_
 use super::{
     Answer, Described, Doc, Item, MAX_LISTED, MAX_TEXT_BYTES, NOT_FOUND, ON_LOCKED_ARTBOARD, Placement, STALE_DOCUMENT, STALE_ITEM, active_artboard,
     arg, boolean, command, command_value, doc_of, doc_ref, editable, find_doc, float, frame, get, handle_of, id_of, is_sliced, item_of, item_ref,
-    later, method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns,
-    slice_command, text, typed, typename, whole, with_doc,
+    method, named, named_text, num, number, on_doc, on_doc_layer, page_items, placement_of, property, reported_opacity, returns, slice_command, text,
+    typed, typename, whole, with_doc,
 };
+use crate::doc::Knockout;
 use crate::script::{Host, Link};
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -76,6 +83,12 @@ enum Kind {
     Compound,
     /// Type (`TextFrame`), whose collection's other members are in `text.rs`.
     Text,
+    /// Symbol instances (`SymbolItem`), whose collection's other members are in `resources.rs`.
+    Symbol,
+    /// Linked images (`PlacedItem`), whose collection's other members are in `images.rs`.
+    Placed,
+    /// Embedded images (`RasterItem`), whose collection's other members are in `images.rs`.
+    Raster,
 }
 
 impl Kind {
@@ -85,6 +98,9 @@ impl Kind {
             Kind::Group => "GroupItems",
             Kind::Compound => "CompoundPathItems",
             Kind::Text => "TextFrames",
+            Kind::Symbol => "SymbolItems",
+            Kind::Placed => "PlacedItems",
+            Kind::Raster => "RasterItems",
         }
     }
 
@@ -94,6 +110,9 @@ impl Kind {
             Kind::Group => typename(n) == Some("GroupItem"),
             Kind::Compound => typename(n) == Some("CompoundPathItem"),
             Kind::Text => typename(n) == Some("TextFrame"),
+            Kind::Symbol => typename(n) == Some("SymbolItem"),
+            Kind::Placed => typename(n) == Some("PlacedItem"),
+            Kind::Raster => typename(n) == Some("RasterItem"),
         }
     }
 }
@@ -258,6 +277,40 @@ fn layer_set_opacity(h: &Host, a: &[Data]) -> Answer {
     set_layer(h, a, "object.setProps", |n| reported_opacity(n.opacity) == v || n.opacity == (v / 100.0) as f32, json!({"opacity": v}))
 }
 
+fn layer_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    read_layer(h, a, |_, n| Ok(super::blend_mode_value(n.blend)))
+}
+
+/// `blendingMode = BlendModes.<MODE>`: the layer's own blend mode, as the Transparency panel sets
+/// it on a layer.
+fn layer_set_blending_mode(h: &Host, a: &[Data]) -> Answer {
+    this_layer(h, a)?;
+    let mode = super::blend_mode_of(arg(a, 1))?;
+    set_layer(h, a, "object.setProps", |n| n.blend == mode, json!({"blend": mode.label()}))
+}
+
+/// The members of `KnockoutState` a layer takes, with the Knockout Group state each one names.
+const KNOCKOUT_STATES: [(&str, Knockout); 3] =
+    [("KnockoutState.DISABLED", Knockout::Off), ("KnockoutState.ENABLED", Knockout::On), ("KnockoutState.INHERITED", Knockout::Neutral)];
+
+fn layer_knockout(h: &Host, a: &[Data]) -> Answer {
+    read_layer(h, a, |_, n| {
+        let name = KNOCKOUT_STATES.iter().find(|(_, k)| *k == n.knockout).map_or("KnockoutState.Unknown", |(name, _)| name);
+        Ok(text(name))
+    })
+}
+
+/// `artworkKnockout = KnockoutState.<STATE>`: the layer's Knockout Group state. `Unknown` is refused.
+fn layer_set_knockout(h: &Host, a: &[Data]) -> Answer {
+    this_layer(h, a)?;
+    let state = match arg(a, 1) {
+        Data::String(s) => KNOCKOUT_STATES.iter().find(|(name, _)| *name == s.as_str()).map(|(_, k)| *k),
+        _ => None,
+    };
+    let state = state.ok_or_else(|| HostError::Type("artworkKnockout needs KnockoutState.ENABLED, DISABLED or INHERITED".into()))?;
+    set_layer(h, a, "object.setProps", |n| n.knockout == state, json!({"knockout": state.label()}))
+}
+
 fn layer_sliced(h: &Host, a: &[Data]) -> Answer {
     read_layer(h, a, |_, n| Ok(Data::Bool(is_sliced(n))))
 }
@@ -365,10 +418,12 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
 /// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
-/// and no command runs when there is nothing to deselect or add.
+/// and no command runs when there is nothing to deselect or add. `true` on a layer whose art is
+/// selected already still ends the selection of text, as `selected = true` on one object does.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
+    let mut had = false;
     let (ids, over) = with_doc(h, doc, |s, st| {
         let inside = |o: &NodeId| st.doc.ancestry(*o).is_some_and(|a| a.contains(&id));
         let selected = &st.selection.objects;
@@ -403,10 +458,11 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
         let mut ids = Vec::new();
         for o in candidates {
-            if have.contains(&o)
-                || !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
-                || (s.guides_locked() && crate::is_guide_path(&st.doc, o))
-            {
+            if have.contains(&o) {
+                had = true;
+                continue;
+            }
+            if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) || (s.guides_locked() && crate::is_guide_path(&st.doc, o)) {
                 continue;
             }
             // Only art that would be added counts toward the limit.
@@ -422,10 +478,14 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a selection takes at most {MAX_LISTED} objects")));
     }
     if ids.is_empty() {
+        if had {
+            super::text::selection::end_in(h, doc.uid);
+        }
         return Ok(Data::Undefined);
     }
     let command_id = if on { "select.add" } else { "select.toggle" };
     on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    super::text::selection::end_in(h, doc.uid);
     Ok(Data::Undefined)
 }
 
@@ -721,7 +781,7 @@ fn layers_remove_all(h: &Host, a: &[Data]) -> Answer {
 
 /// The document and the layer, group or compound path (`None`: the whole document) an art
 /// collection of `class` lists.
-fn art_scope(h: &Host, d: &Data, class: &str) -> Result<(Doc, Option<NodeId>)> {
+pub(super) fn art_scope(h: &Host, d: &Data, class: &str) -> Result<(Doc, Option<NodeId>)> {
     let Some(handle) = handle_of(d, class) else { return Err(type_error(class)) };
     match handle.as_slice() {
         [run, uid] => Ok((find_doc(h, *run, *uid).ok_or_else(|| HostError::Error(STALE_DOCUMENT.into()))?, None)),
@@ -971,6 +1031,65 @@ pub(super) fn scoped_remove_all(h: &Host, a: &[Data]) -> Answer {
     art_remove_all(h, a, Kind::Any)
 }
 
+/// The `SymbolItems`, `PlacedItems` or `RasterItems` of a layer or group, which those classes'
+/// members hand over to when their handle names a container.
+pub(super) struct ScopedArt(Kind);
+
+/// [`ScopedArt`] when `this` is a collection of `class` whose handle names a layer or group.
+pub(super) fn scoped_art(a: &[Data], class: &str) -> Option<ScopedArt> {
+    let kind = [Kind::Symbol, Kind::Placed, Kind::Raster].into_iter().find(|k| k.class() == class)?;
+    host_ref_parts(arg(a, 0)).is_some_and(|(c, handle)| c == class && handle.len() == 5).then_some(ScopedArt(kind))
+}
+
+impl ScopedArt {
+    pub(super) fn length(&self, h: &Host, a: &[Data]) -> Answer {
+        art_length(h, a, self.0)
+    }
+
+    pub(super) fn typename(&self, h: &Host, a: &[Data]) -> Answer {
+        art_typename(h, a, self.0)
+    }
+
+    pub(super) fn parent(&self, h: &Host, a: &[Data]) -> Answer {
+        art_parent(h, a, self.0)
+    }
+
+    pub(super) fn at(&self, h: &Host, a: &[Data]) -> Answer {
+        art_at(h, a, self.0)
+    }
+
+    pub(super) fn by_name(&self, h: &Host, a: &[Data]) -> Answer {
+        art_by_name(h, a, self.0)
+    }
+
+    pub(super) fn index(&self, h: &Host, a: &[Data]) -> Answer {
+        art_index(h, a, self.0)
+    }
+
+    pub(super) fn remove_all(&self, h: &Host, a: &[Data]) -> Answer {
+        art_remove_all(h, a, self.0)
+    }
+}
+
+/// Refuses `container`, a layer or group the collection's `add()` puts an object in, before anything
+/// is made: one that was deleted, one that is hidden or locked or is in a hidden or locked layer or
+/// group, a compound path, a Live Paint group, and any other group that takes no new art
+/// ([`crate::cmd::create::refuses_art`]).
+pub(super) fn check_container(h: &Host, doc: Doc, container: NodeId) -> Result<()> {
+    let refused = with_doc(h, doc, |_, st| match st.doc.node(container).map(|n| &n.kind) {
+        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) if super::paths::is_live_paint_group(st, container) => {
+            Some(super::paths::LIVE_PAINT_CONTAINER.into())
+        }
+        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) if !editable(&st.doc, container) => {
+            Some("the layer or group is hidden or locked".into())
+        }
+        Some(NodeKind::Layer { .. } | NodeKind::Group { .. }) => crate::cmd::create::refuses_art(&st.doc, container, false),
+        Some(NodeKind::Compound { .. }) => Some("a compound path holds only paths".into()),
+        _ => Some(STALE_ITEM.into()),
+    });
+    refused.map_or(Ok(()), |e| Err(HostError::Error(e)))
+}
+
 fn groups_length(h: &Host, a: &[Data]) -> Answer {
     art_length(h, a, Kind::Group)
 }
@@ -1155,6 +1274,18 @@ fn held_text(h: &Host, a: &[Data]) -> Answer {
     held(h, a, Kind::Text)
 }
 
+fn held_symbols(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Symbol)
+}
+
+fn held_placed(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Placed)
+}
+
+fn held_rasters(h: &Host, a: &[Data]) -> Answer {
+    held(h, a, Kind::Raster)
+}
+
 /// The document and the layer or group (`None`: the whole document) a `TextFrames` lists.
 pub(super) fn text_scope(h: &Host, d: &Data) -> Result<(Doc, Option<NodeId>)> {
     art_scope(h, d, Kind::Text.class())
@@ -1220,18 +1351,17 @@ pub(super) fn page_item_members(l: &Link) -> Vec<Described> {
 /// The members a page item class adds to `PageItem`'s.
 pub(super) fn members(class: &str, l: &Link) -> Vec<Described> {
     match class {
-        "GroupItem" => {
-            let mut m = named(vec![
-                ("clipped", property(l, group_clipped, group_set_clipped), typed("boolean")),
-                ("pageItems", get(l, held_page_items), listed("PageItems")),
-                ("groupItems", get(l, held_groups), listed("GroupItems")),
-                ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
-                ("pathItems", get(l, held_paths), listed("PathItems")),
-                ("textFrames", get(l, held_text), listed("TextFrames")),
-            ]);
-            m.extend(["symbolItems", "placedItems", "rasterItems"].map(|m| later(l, "GroupItem", m)));
-            m
-        }
+        "GroupItem" => named(vec![
+            ("clipped", property(l, group_clipped, group_set_clipped), typed("boolean")),
+            ("pageItems", get(l, held_page_items), listed("PageItems")),
+            ("groupItems", get(l, held_groups), listed("GroupItems")),
+            ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
+            ("pathItems", get(l, held_paths), listed("PathItems")),
+            ("textFrames", get(l, held_text), listed("TextFrames")),
+            ("symbolItems", get(l, held_symbols), listed("SymbolItems")),
+            ("placedItems", get(l, held_placed), listed("PlacedItems")),
+            ("rasterItems", get(l, held_rasters), listed("RasterItems")),
+        ]),
         "CompoundPathItem" => named(vec![("pathItems", get(l, compound_paths), listed("PathItems"))]),
         _ => Vec::new(),
     }
@@ -1749,7 +1879,7 @@ pub(crate) fn active_artboards(moved: &[u64], start: &[(u64, usize)], docs: &[Do
 /// The classes of layers, art collections and artboards.
 pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     let class = super::class;
-    let mut layer = named(vec![
+    let layer = named(vec![
         ("typename", get(l, layer_typename), typed("string")),
         ("name", property(l, layer_name, layer_set_name), typed("string")),
         ("visible", property(l, layer_visible, layer_set_visible), typed("boolean")),
@@ -1767,6 +1897,11 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("compoundPathItems", get(l, held_compounds), listed("CompoundPathItems")),
         ("pathItems", get(l, held_paths), listed("PathItems")),
         ("textFrames", get(l, held_text), listed("TextFrames")),
+        ("symbolItems", get(l, held_symbols), listed("SymbolItems")),
+        ("placedItems", get(l, held_placed), listed("PlacedItems")),
+        ("rasterItems", get(l, held_rasters), listed("RasterItems")),
+        ("blendingMode", property(l, layer_blending_mode, layer_set_blending_mode), typed("BlendModes")),
+        ("artworkKnockout", property(l, layer_knockout, layer_set_knockout), typed("KnockoutState")),
         ("zOrderPosition", get(l, layer_z_position), typed("number")),
         ("hasSelectedArtwork", property(l, layer_has_selected, layer_set_has_selected), typed("boolean")),
         ("isIsolated", get(l, layer_is_isolated), typed("boolean")),
@@ -1775,7 +1910,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("zOrder", method(l, layer_z_order), returns("undefined", &[("zOrderCmd", "ZOrderMethod")])),
         ("toString", method(l, layer_to_string), returns("string", &[])),
     ]);
-    layer.extend(["symbolItems", "placedItems", "rasterItems", "blendingMode", "artworkKnockout"].map(|m| later(l, "Layer", m)));
     vec![
         class("Layer", None, layer, None),
         class(

@@ -63,11 +63,15 @@ pub struct Services {
     pub clipboard: Option<Box<dyn ClipboardBackend>>,
     /// Takes a clipboard snapshot whose data can be read on the paste worker.
     pub clipboard_read_later: Option<crate::sysclip::PrepareClipboardRead>,
+    /// Reads the first of the formats on the UI thread, without making an offer that
+    /// `clipboard_read_later` captured look changed (Windows). Without it, `clipboard` reads them.
+    pub clipboard_check: Option<crate::sysclip::CheckClipboard>,
     /// The system clipboard's change counter, sampled around a paste of a picture beside its address,
-    /// and after a Copy that could not be written to notice a later copy of the same text.
+    /// after a Copy that could not be written to notice a later copy of the same text, and after a
+    /// `clipboard.import*` command to notice a later copy.
     /// The check beside a picture allows for a counter that also moves when an app supplies a format
-    /// on demand. The check after a failed Copy needs one that moves only when an app takes the
-    /// clipboard, as the macOS pasteboard's change count does.
+    /// on demand. The checks after a failed Copy and after an import need one that moves only when an
+    /// app takes the clipboard, as the macOS pasteboard's change count does.
     pub clipboard_changes: Option<Box<dyn Fn() -> Option<u64>>>,
     /// Makes a second clipboard connection on the paste probe's own thread (Linux), so an
     /// unresponsive clipboard owner never stalls a frame. Without it Paste checks the clipboard in
@@ -76,9 +80,9 @@ pub struct Services {
     /// The pen the host reads itself (tablet APIs the window system doesn't route): the same
     /// handle the host installs for the framework's pointer feed ([`crate::stylus::share_pen`]).
     pub pen: Option<PenSource>,
-    /// Told whether the active tool reads an airbrush pen's finger wheel (Windows: the host opens
-    /// the tablet driver's Wintab context only while it does). Without it nothing is told.
-    pub stylus_wheel: Option<Box<dyn FnMut(bool)>>,
+    /// Told what the active tool takes from a pen (Windows: the host opens the tablet driver's
+    /// Wintab context only while the tool takes what the context reads). Without it nothing is told.
+    pub pen_use: Option<Box<dyn FnMut(crate::stylus::PenUse)>>,
     pub read: Option<ReadFn>,
     pub open_reader: Option<OpenReaderFn>,
     /// Read at most a number of bytes from a file (desktop). A file with a size limit is read one
@@ -165,6 +169,10 @@ pub struct Services {
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
     pub troubleshooting: Option<Box<dyn Fn() -> String>>,
+    /// Preferences › ArtCraft Account: the account service, where the sign-in is kept, and what opens the approval page
+    /// (desktop). Without it the window has no such page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub artcraft: Option<crate::artcraft_account::ArtCraftHost>,
 }
 
 /// The density of a display as far as the host has read it ([`Services::screen_ppi`]).

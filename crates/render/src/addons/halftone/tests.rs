@@ -16,7 +16,7 @@ use vectorcraft_effects::{
     try_live_outlines,
 };
 
-use super::{SAMPLED, art, drafted_art};
+use super::{KEPT, SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -99,6 +99,77 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// Art made on another thread, as other tests make it, leaves the art kept on this one, while as
+/// much new art on this thread pushes it out.
+#[test]
+fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
+    let fill_cache = || {
+        for k in 0..KEPT {
+            let (other, m) = doc(60.0 + k as f64, 20.0, json!({"frequency": 12}));
+            assert!(art(&other, &m).is_some(), "halftone {k} is made");
+        }
+    };
+    let (d, n) = doc(35.0, 50.0, json!({"frequency": 12}));
+    let first = art(&d, &n);
+    assert!(first.is_some());
+    std::thread::scope(|s| {
+        s.spawn(fill_cache);
+    });
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before, "the art is still kept");
+    fill_cache();
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
+}
+
+/// Dots made while bounds are measured without brush art are kept for drawing, so they cover the
+/// brush art too.
+#[test]
+fn dots_made_while_measuring_without_brush_art_cover_the_brush_art() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 100.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = shapes::line(craft_geom::Point::new(100.0, 90.0), craft_geom::Point::new(100.0, 110.0));
+    for clip in [false, true] {
+        let mut look = look.clone();
+        look.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 18, "clip": clip}), visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        let dots = crate::brush_fx::without_brush_art(|| art(&d, &n)).unwrap().visual_bounds().unwrap();
+        assert!(dots.width() > 80.0, "the 100 pt nib's dots, not those of the 1 pt stroke, clip {clip}: {dots:?}");
+    }
+}
+
+/// A straight line encloses no area, so Clip to Art clips its dots to what its stroke covers. The
+/// dots of a black stroke fill it, with and without a fill on the line, and inverted dots stay in it.
+#[test]
+fn the_dots_of_a_stroked_line_are_clipped_to_its_stroke() {
+    let mut d = Document::new(200.0, 200.0);
+    let stroked = Rect::new(40.0, 90.0, 160.0, 110.0);
+    let line = shapes::line(craft_geom::Point::new(40.0, 100.0), craft_geom::Point::new(160.0, 100.0));
+    let mut dots = |paint: Color, filled: bool, params: Value| {
+        let fill = if filled { Paint::solid(Color::WHITE) } else { Paint::None };
+        let mut look = Appearance::basic(fill, Paint::solid(paint), 20.0);
+        look.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
+        let n = Node::path(d.alloc_id(), line.clone(), look);
+        art(&d, &n).unwrap().geometric_bounds()
+    };
+    for filled in [false, true] {
+        let b = dots(Color::BLACK, filled, json!({"frequency": 18})).expect("the line keeps its dots");
+        let near = |a: f64, b: f64| (a - b).abs() < 0.5;
+        assert!(near(b.x0, stroked.x0) && near(b.y0, stroked.y0) && near(b.x1, stroked.x1) && near(b.y1, stroked.y1), "filled {filled}: {b:?}");
+    }
+    let b = dots(Color::rgb(0.5, 0.5, 0.5), false, json!({"frequency": 18, "invert": true})).expect("the line keeps its inverted dots");
+    assert!(b.width() > 100.0 && stroked.inflate(0.5, 0.5).union(b) == stroked.inflate(0.5, 0.5), "{b:?}");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
@@ -405,6 +476,26 @@ fn inverted_dots_in_the_empty_part_of_a_clip_group_do_not_hide_a_white_stroke() 
     }
 }
 
+/// Inverted dots fill the stroke of an unfilled line, so a white stroke that only meets that stroke,
+/// and not the path of the line, is drawn above them.
+#[test]
+fn inverted_dots_in_the_stroke_of_a_line_do_not_hide_a_white_stroke() {
+    let mut wide = white_stroke();
+    if let AppearanceItem::Stroke(s) = &mut wide {
+        (s.paint, s.width) = (Paint::solid(Color::BLACK), 40.0);
+    }
+    let node = |id: u64, path, item| Node::path(NodeId(id), path, Appearance { items: vec![item], ..Default::default() });
+    let line = node(1, shapes::line(craft_geom::Point::new(0.0, 100.0), craft_geom::Point::new(100.0, 100.0)), wide);
+    let white = node(2, shapes::rectangle(Rect::new(10.0, 70.0, 30.0, 90.0)), white_stroke());
+    let d = Document::new(200.0, 200.0);
+    for (invert, below, above) in [(true, 0, 1), (false, 1, 0)] {
+        let ht = Halftone::from_params(&json!({"clip": true, "invert": invert}));
+        let (region, scale) = ht.plan(Rect::new(0.0, 60.0, 100.0, 120.0)).unwrap();
+        let read = super::read(&d, vec![white.clone(), line.clone()], &ht, region, scale, false).unwrap();
+        assert_eq!((read.below.len(), read.above.len()), (below, above), "invert {invert}");
+    }
+}
+
 #[test]
 fn art_that_is_only_a_white_stroke_draws_that_stroke() {
     let d = Document::new(200.0, 200.0);
@@ -520,6 +611,27 @@ fn live_halftone_rerenders_after_a_brush_colorization_edit() {
     let after = pixels(&mut r, &d);
     assert!(after != before, "the brush edit changes the rendered halftone");
     assert!(after == pixels(&mut Renderer::new(), &d), "the reused renderer draws the updated halftone");
+}
+
+/// The dots are made from the art as an export draws it, on screen too: a clipping layer whose Preview
+/// is off, with a clip at x 0 to 50 and a square at x 500 to 550, gets no dots past the clip. Inverted,
+/// the white paper there would take full dots.
+#[test]
+fn a_layer_whose_preview_is_off_gets_no_dots_past_its_clip_on_screen() {
+    let square = |id, x: f64, fill| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut layer = Node::layer(NodeId(910), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let vectorcraft_doc::NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = vec![square(911, 0.0, Paint::None), square(912, 500.0, Paint::solid(Color::BLACK))];
+    (*clip, *preview) = (true, false);
+    let mut group = Node::group(NodeId(913), vec![Arc::new(layer)]);
+    group.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 6, "invert": true, "clip": false}), visible: true });
+    let d = Document::new(600.0, 100.0);
+    let ht = Halftone::of(&group).unwrap();
+    let _screen = crate::placed_document::LayerMode { options: true, outline: false, images: false }.enter();
+    let dots = super::make(&d, &group, &ht, false).and_then(|art| art.visual_bounds()).unwrap();
+    assert!(dots.x1 < 100.0, "{dots:?} stays at the clip");
 }
 
 #[test]

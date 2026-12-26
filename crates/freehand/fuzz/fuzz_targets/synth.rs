@@ -12,7 +12,7 @@ use libfuzzer_sys::fuzz_target;
 // paths whose combined geometry is large, and one compound path whose child list repeats a path.
 #[cfg(not(test))]
 fuzz_target!(|bytes: &[u8]| {
-    let tight = vectorcraft_freehand::Limits { max_items: 4_096, max_geometry: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let tight = vectorcraft_freehand::Limits { max_entries: 4_096, max_items: 4_096, max_geometry: 4_096, ..vectorcraft_freehand::Limits::default() };
     let shared = vectorcraft_freehand::synth::shared_groups(63);
     let _ = vectorcraft_freehand::is_freehand(&shared);
     let _ = vectorcraft_freehand::read(&shared, tight);

@@ -709,8 +709,7 @@ pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label
 fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let field = weight_row(app, ui, label, side, weight);
-    let open_id = field.output.id.with("stroke_popover_open");
-    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) };
+    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { app.ui.bar_popovers.stroke };
     if let Some(out) = field.inner {
         open ^= out.link;
     }
@@ -718,7 +717,8 @@ fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, we
         Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     if !properties {
-        ui.data_mut(|d| d.insert_temp(open_id, open));
+        app.ui.bar_popovers.stroke = open;
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::Stroke);
     }
     open
 }
@@ -1823,7 +1823,7 @@ mod tests {
     fn a_brushed_stroke_takes_uniform_from_the_keyboard() {
         for (end, kept) in [(egui::Key::Enter, false), (egui::Key::Escape, true)] {
             let (mut app, path) = profiled_line(Some(json!("lens")));
-            app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+            app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
             let before = current_stroke(&app).unwrap();
             let mut panel = Panel::new(app, show);
             panel.focus(tl!("Profile"));
@@ -1887,7 +1887,7 @@ mod tests {
         app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
         let path = app.run("shape.line", json!({"x1": 10, "y1": 50, "x2": 90, "y2": 50})).unwrap();
         app.run("stroke.set", json!({"weight": 4, "profile": "lens"})).unwrap();
-        app.run("brush.apply", json!({"ids": [path["id"]], "name": "3 pt. Round"})).unwrap();
+        app.run("brush.apply", json!({"ids": [path["id"]], "name": "Bristle Round"})).unwrap();
 
         let mut panel = Panel::new(app, show);
         assert_eq!(panel.value_role(tl!("Profile"), Role::COMBO_BOX).as_deref(), Some(tl!("Lens")), "the face names the profile");

@@ -165,6 +165,39 @@ fn solid_effects_on_a_group_draw_as_exported_within_their_drawn_bounds() {
     }
 }
 
+/// A 3D effect on a compound shape, or on a group holding one, builds from the area the shape's
+/// members make, in the shape's own fill: a Subtract member cuts a hole and builds no solid.
+#[test]
+fn solid_effects_on_a_compound_shape_build_its_area_in_its_own_paint() {
+    let (green, red, blue) = (Color::rgb(0.1, 0.8, 0.2), Color::rgb(0.9, 0.1, 0.1), Color::rgb(0.1, 0.1, 0.9));
+    let square = |id: u64, from: f64, to: f64, c: Color| {
+        Node::path(NodeId(id), shapes::rectangle(craft_geom::Rect::new(from, from, to, to)), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    for (effect, params) in [
+        ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+        ("threeD.rotate", json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+    ] {
+        for grouped in [false, true] {
+            let mut cutter = square(11, 35.0, 65.0, blue);
+            cutter.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+            let mut n = Node::group(NodeId(12), vec![Arc::new(square(10, 20.0, 80.0, red)), Arc::new(cutter)]);
+            n.extras_mut().compound_shape = true;
+            n.appearance = Appearance::basic(Paint::solid(green), Paint::None, 0.0).into();
+            if grouped {
+                n = Node::group(NodeId(13), vec![Arc::new(n)]);
+            }
+            n.appearance.effects.push(fx(effect, params.clone()));
+            let d = doc_with(Document::new(100.0, 100.0), n);
+            let live = render(&d);
+            let at = |x: usize, y: usize| live.pixels.as_chunks::<4>().0[y * 100 + x];
+            let ring = at(27, 50);
+            assert!(ring[1] > ring[0].max(ring[2]), "{effect}, grouped {grouped}: the ring takes the shape's fill, not {ring:?}");
+            assert_eq!(at(50, 50), at(5, 5), "{effect}, grouped {grouped}: the page shows through the hole");
+            assert_eq!(live.pixels, render(&vectorcraft_effects::bake_document(&d).unwrap()).pixels, "{effect}, grouped {grouped}: as exported");
+        }
+    }
+}
+
 #[test]
 fn smooth_revolve_reduces_banding_without_changing_radial_resolution() {
     let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M70 20 L70 80").unwrap());
@@ -597,6 +630,485 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
+/// A black square at 20 to 40 points in both directions, as the only thing a blend, an envelope, a
+/// repeat and an Intertwine group draw, for the content of another envelope.
+fn live_squares() -> [(&'static str, Node); 4] {
+    let square = |id| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), black))
+    };
+    let blend = NodeKind::Blend { children: vec![square(501), square(502)], spec: Default::default() };
+    let envelope = envelope_doc((*square(501)).clone(), false).layers[0].children().unwrap()[0].kind.clone();
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![square(501)], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 1);
+    let woven = NodeKind::Intertwine { children: vec![square(501), square(502)] };
+    [("blend", blend), ("envelope", envelope), ("repeat", NodeKind::Repeat(grid)), ("intertwine", woven)]
+        .map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
+}
+
+/// A Transform effect that doubles a blend, envelope, repeat or Intertwine group scales the shadows of
+/// the objects in it too: a square drawn from x 10 to 50 has its shadow from x 60 to 100, which also
+/// draws in a view that holds only the shadow.
+#[test]
+fn a_scaled_live_object_draws_its_members_shadow_in_a_view_of_it_alone() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 25, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    for (name, mut live) in live_squares() {
+        for c in live.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).appearance.effects.push(shadow.clone());
+        }
+        live.appearance.effects.push(fx("distort.transform", json!({"scaleH": 200, "scaleV": 200})));
+        let d = doc_with(Document::new(100.0, 100.0), live);
+        let img = render(&d);
+        assert!(lum(img.pixel(15, 30)) < 100, "{name}: the scaled square is drawn");
+        assert!(lum(img.pixel(90, 30)) < 100, "{name}: its scaled shadow is drawn");
+        // The view holds 85 to 95 points across and 25 to 35 down.
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let part = Renderer::new().render(&d, 10, 10, Affine::translate((-85.0, -25.0)), &opts);
+        assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow is drawn in a view of it alone");
+    }
+}
+
+/// The effects of a blend, envelope, repeat or Intertwine group in an envelope draw, with Distort
+/// Appearance off and on: a drop shadow 40 points to the right shows, also in a view that holds only
+/// the shadow, where a group's shadow shows as well.
+#[test]
+fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let mut contents = live_squares().to_vec();
+    let member = contents[0].1.children().unwrap()[0].clone();
+    contents.push(("group", Node::group(NodeId(500), vec![member])));
+    for (name, mut content) in contents {
+        content.appearance.effects.push(shadow.clone());
+        for distort in [false, true] {
+            let d = envelope_doc(content.clone(), distort);
+            let img = render(&d);
+            assert!(lum(img.pixel(30, 30)) < 100, "{name}, distort {distort}: the square is drawn");
+            assert!(lum(img.pixel(70, 30)) < 100, "{name}, distort {distort}: its shadow is drawn");
+            assert_eq!(lum(img.pixel(50, 30)), WHITE, "{name}, distort {distort}: nothing is drawn between them");
+            // The view holds 65 to 75 points across and 25 to 35 down.
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+            assert!(lum(part.pixel(5, 5)) < 100, "{name}, distort {distort}: the shadow is drawn in a view of it alone");
+        }
+    }
+}
+
+/// An envelope makes a 4 point square 80 points wide and high, from 20 to 100 points. A zoom Radial
+/// Blur on the square paints past the bent square, farther than it would past the 4 point one, and
+/// draws in a view that holds only that part.
+#[test]
+fn an_envelope_draws_the_zoom_blur_of_the_art_it_enlarges() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut square = Node::path(NodeId(1), shapes::rectangle(Rect::new(58.0, 58.0, 62.0, 62.0)), black);
+    square.appearance.effects.push(fx("blur.radial", json!({"method": "zoom", "amount": 100})));
+    let points = vectorcraft_doc::live::grid_points(Rect::new(20.0, 20.0, 100.0, 100.0), 1, 1);
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square)],
+        kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+        fidelity: 50.0,
+        editing: false,
+        options: Default::default(),
+        frame: Box::new(Affine::IDENTITY),
+    };
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), envelope));
+    assert!(lum(render(&d).pixel(10, 60)) < 700, "the blur paints 10 points past the bent square");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 4, 4, Affine::translate((-8.0, -58.0)), &opts);
+    assert!(lum(part.pixel(2, 2)) < 700, "it is drawn in a view of it alone");
+}
+
+/// The shadow of an Intertwine group deeper in an envelope draws in a view that holds only the
+/// shadow: in a group, in a repeat and in a symbol's art. With a second shadow 40 points down on the
+/// object around the Intertwine group, the shadow's own shadow draws there too.
+#[test]
+fn an_envelope_draws_the_shadow_of_an_intertwine_group_deeper_in_it() {
+    let shadow = |x: i32, y: i32| fx("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let [_, _, (_, repeat), (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(shadow(40, 0));
+    let mut in_repeat = repeat;
+    *Arc::make_mut(&mut in_repeat.children_mut().unwrap()[0]) = woven.clone();
+    let instance = NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY };
+    let contents = [
+        ("group", Node::group(NodeId(600), vec![Arc::new(woven.clone())])),
+        ("repeat", in_repeat),
+        ("symbol instance", Node::new(NodeId(600), instance)),
+    ];
+    for (name, content) in contents {
+        // The view is 10 points wide and high, around `at`, with `own` on the outer object.
+        for (own, at) in [(None, (70.0, 30.0)), (Some(shadow(0, 40)), (70.0, 70.0))] {
+            let mut content = content.clone();
+            content.appearance.effects.extend(own);
+            let mut d = envelope_doc(content, false);
+            d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(woven.clone()) });
+            assert!(lum(render(&d).pixel(at.0 as u32, at.1 as u32)) < 100, "{name}: the shadow at {at:?} is drawn");
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let part = Renderer::new().render(&d, 10, 10, Affine::translate((5.0 - at.0, 5.0 - at.1)), &opts);
+            assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow at {at:?} is drawn in a view of it alone");
+        }
+    }
+}
+
+/// Outline view draws a template layer in a symbol's art in Preview, in an envelope too: the shadow
+/// of an Intertwine group in that layer draws in a view that holds only the shadow.
+#[test]
+fn an_outline_view_draws_the_shadow_of_an_intertwine_group_in_an_envelopes_template_layer() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"})));
+    let mut layer = Node::layer(NodeId(600), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template, children, .. } = &mut layer.kind else { panic!("a layer") };
+    (*template, *children) = (true, vec![Arc::new(woven)]);
+    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(Node::group(NodeId(601), vec![Arc::new(layer)])) });
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(lum(whole.pixel(70, 30)) < 100, "the shadow is drawn");
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "the shadow is drawn in a view of it alone");
+}
+
+/// `member` after a clipping path that covers x 0 to 50 and y 0 to 100.
+fn after_clipping_path(member: Node) -> Vec<Arc<Node>> {
+    let clip = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    vec![Arc::new(clip), Arc::new(member)]
+}
+
+/// A clip group whose clipping path covers x 0 to 50 and whose black rectangle covers x 500 to 600.
+fn far_clip_group() -> Node {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let far = Node::path(NodeId(701), shapes::rectangle(Rect::new(500.0, 0.0, 600.0, 100.0)), black);
+    Node::new(NodeId(702), NodeKind::Group { children: after_clipping_path(far), clip: true })
+}
+
+/// The members of [`far_clip_group`] in a clipping layer whose Preview is off.
+fn far_outlined_layer() -> Node {
+    let mut layer = Node::layer(NodeId(703), "Outlined", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { children, clip, preview, .. } = &mut layer.kind else { panic!("a layer") };
+    *children = far_clip_group().children().unwrap().to_vec();
+    (*clip, *preview) = (true, false);
+    layer
+}
+
+/// `content`, art of [`far_clip_group`], in each kind of live object, with an x where the object
+/// draws a left edge of the rectangle past the clip.
+fn live_with_far_art(content: &Node) -> [(&'static str, Node, f64); 5] {
+    let envelope = |distort| envelope_doc(content.clone(), distort).layers[0].children().unwrap()[0].kind.clone();
+    // The copies are 55 points apart, so the rectangle in the third one starts at x 610.
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(content.clone())], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 3);
+    [
+        ("envelope", envelope(false), 500.0),
+        ("envelope with Distort Appearance", envelope(true), 500.0),
+        ("blend", NodeKind::Blend { children: vec![Arc::new(content.clone())], spec: Default::default() }, 500.0),
+        ("repeat", NodeKind::Repeat(grid), 610.0),
+        ("intertwine", NodeKind::Intertwine { children: vec![Arc::new(content.clone())] }, 500.0),
+    ]
+    .map(|(name, kind, x)| (name, Node::new(NodeId(500), kind), x))
+}
+
+/// Whether `d` draws an upright edge at `x`, around y 50: in a frame of the whole document, and in a
+/// view 20 points wide and high around that point alone.
+fn draws_edge_at(d: &Document, x: f64, outline: bool) -> (bool, bool) {
+    let opts = RenderOptions { background: None, outline, dim_templates: true, ..Default::default() };
+    let whole = Renderer::new().render(d, 800, 100, Affine::IDENTITY, &opts);
+    let part = Renderer::new().render(d, 20, 20, Affine::translate((10.0 - x, -40.0)), &opts);
+    let edge = x as u32;
+    ((edge - 2..=edge + 1).any(|x| whole.pixel(x, 50)[3] > 0), (8..=11).any(|x| part.pixel(x, 10)[3] > 0))
+}
+
+/// Outline view draws the members of a clip group in a live object whole, past the clip that the
+/// object's own box stops at, so a view that holds only a member past the clip draws it.
+#[test]
+fn a_narrow_outline_view_draws_a_live_objects_clipped_member_past_the_clip() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        assert_eq!(draws_edge_at(&d, x, true), (true, true), "{name}: the whole frame and the view at x {x} draw the rectangle's edge");
+        assert_eq!(draws_edge_at(&d, x, false), (false, false), "{name}: Preview clips it");
+    }
+}
+
+/// The same in Preview for a clipping layer whose own Preview is off, in a live object with and
+/// without a Transform effect that moves the object 20 points right.
+#[test]
+fn a_narrow_view_draws_a_live_objects_outlined_layer_past_its_clip() {
+    for (name, live, x) in live_with_far_art(&far_outlined_layer()) {
+        let d = doc_with(Document::new(800.0, 100.0), live.clone());
+        assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}: the rectangle's edge at x {x}");
+        let mut moved = live;
+        moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+        let d = doc_with(Document::new(800.0, 100.0), moved);
+        assert_eq!(draws_edge_at(&d, x + 20.0, false), (true, true), "{name}: the moved rectangle's edge at x {}", x + 20.0);
+    }
+}
+
+/// The same for a symbol instance whose art has no effects and holds the clipping layer.
+#[test]
+fn a_narrow_view_draws_a_symbols_outlined_layer_past_its_clip() {
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Outlined".into(), xf: Affine::IDENTITY });
+    let mut d = doc_with(Document::new(800.0, 100.0), instance);
+    let art = Node::group(NodeId(704), vec![Arc::new(far_outlined_layer())]);
+    d.symbols.push(Symbol { dynamic: false, name: "Outlined".into(), art: Arc::new(art) });
+    assert_eq!(draws_edge_at(&d, 500.0, false), (true, true), "the rectangle's edge at x 500");
+}
+
+/// The same with a Rasterize effect on the object that holds the clipping layer, a group, a layer or a
+/// live object, alone and after a Transform effect: its image on screen holds the art past the clip. A
+/// frame without the Layer Options, as an export draws, clips it.
+#[test]
+fn a_rasterize_effect_holds_an_outlined_layers_art_past_its_clip() {
+    let content = Arc::new(far_outlined_layer());
+    let mut layer = Node::layer(NodeId(500), "Holder", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { children, .. } = &mut layer.kind else { panic!("a layer") };
+    children.push(content.clone());
+    let containers = [("group", Node::group(NodeId(500), vec![content.clone()]), 500.0), ("layer", layer, 500.0)];
+    for (name, holder, x) in containers.into_iter().chain(live_with_far_art(&content)) {
+        for moved in [0.0, 20.0] {
+            let (mut holder, x) = (holder.clone(), x + moved);
+            if moved > 0.0 {
+                holder.appearance.effects.push(fx("distort.transform", json!({"moveH": moved})));
+            }
+            holder.appearance.effects.push(fx("rasterize", json!({})));
+            let d = doc_with(Document::new(800.0, 100.0), holder);
+            assert_eq!(draws_edge_at(&d, x, false), (true, true), "{name}, moved {moved}: the rectangle's edge at x {x}");
+            let opts = RenderOptions { background: None, skip_templates: true, ..Default::default() };
+            let exported = Renderer::new().render(&d, 800, 100, Affine::IDENTITY, &opts);
+            assert!((400..800).all(|x| exported.pixel(x, 50)[3] == 0), "{name}, moved {moved}: an export clips the rectangle");
+        }
+    }
+}
+
+/// The white image of a Rasterize effect ends at what the frame draws: with View › Hide Guides, View ›
+/// Hide Template or an export, the guide or the template layer in the object does not make it wider,
+/// whether the object is a group or an instance of a symbol that holds the group. An object that holds
+/// nothing else draws no image. The same renderer draws every view of a document.
+#[test]
+fn a_rasterize_image_leaves_out_the_guides_and_template_layers_its_view_hides() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 100.0)), black.clone());
+    let mut guide = square(730, 500.0);
+    let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+    *is_guide = true;
+    let mut template = Node::layer(NodeId(731), "Template", vectorcraft_doc::LayerColor::Preset(0));
+    let NodeKind::Layer { template: is_template, children, .. } = &mut template.kind else { panic!("a layer") };
+    (*is_template, *children) = (true, vec![Arc::new(square(732, 500.0))]);
+    let plain = RenderOptions { background: None, ..Default::default() };
+    let no_guides = RenderOptions { hide_guides: true, ..plain.clone() };
+    let no_templates = RenderOptions { hide_templates: true, ..plain.clone() };
+    let export = RenderOptions { skip_templates: true, ..plain.clone() };
+    for (what, item, hidden, other) in [("guide", guide, &no_guides, &no_templates), ("template", template, &no_templates, &no_guides)] {
+        let group = Node::group(NodeId(733), vec![Arc::new(square(734, 0.0)), Arc::new(item.clone())]);
+        let instance = Node::new(NodeId(735), NodeKind::SymbolInstance { symbol: "Held".into(), xf: Affine::IDENTITY });
+        let alone = Node::group(NodeId(736), vec![Arc::new(item)]);
+        for (name, mut holder) in [("group", group.clone()), ("instance", instance), ("alone", alone)] {
+            holder.appearance.effects.push(fx("rasterize", json!({"background": "white"})));
+            let mut d = doc_with(Document::new(800.0, 100.0), holder);
+            d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(group.clone()) });
+            let mut renderer = Renderer::new();
+            for (view, opts, wide) in [("shown", &plain, true), ("hidden", hidden, false), ("other hidden", other, true), ("export", &export, false)]
+            {
+                let drawn = renderer.render(&d, 800, 100, Affine::IDENTITY, opts);
+                // Between the square and the item there is only the image, and in the item alone too.
+                let x = if name == "alone" { 525 } else { 300 };
+                assert_eq!(drawn.pixel(x, 50)[3] > 0, wide, "{what}, {name}, {view}: the image at x {x}");
+                assert_eq!(drawn.pixel(25, 50)[3] > 0, name != "alone", "{what}, {name}, {view}: the square");
+            }
+            // The export measured the image last: the same view again uses that box, and the view that
+            // hides the item alone measures its own.
+            let measured = renderer.shown_measured;
+            renderer.render(&d, 800, 100, Affine::translate((-3.0, 0.0)), &export);
+            assert_eq!(renderer.shown_measured, measured, "{what}, {name}: the box is kept from frame to frame");
+            renderer.render(&d, 800, 100, Affine::IDENTITY, hidden);
+            assert_eq!(renderer.shown_measured, measured + 1, "{what}, {name}: another view measures its box");
+        }
+    }
+}
+
+/// An envelope with Distort Appearance bakes the effects in the art of the symbol instances in it:
+/// Outline view draws the art of an instance in a clip group where its Transform effect moves it,
+/// past the clip, in a view of it alone too. The instance is 300 points from the clip's left side
+/// and its effect moves the art 200 more, so the effect's reach past the clip ends at x 250.
+#[test]
+fn a_narrow_outline_view_draws_moved_symbol_art_past_the_clip_of_an_envelopes_clip_group() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut art = Node::path(NodeId(710), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), black);
+    art.appearance.effects.push(fx("distort.transform", json!({"moveH": 200})));
+    let instance = Node::new(NodeId(711), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::translate((300.0, 0.0)) });
+    let group = Node::new(NodeId(712), NodeKind::Group { children: after_clipping_path(instance), clip: true });
+    let mut d = envelope_doc(group, true);
+    d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(Node::group(NodeId(713), vec![Arc::new(art)])) });
+    assert_eq!(draws_edge_at(&d, 500.0, true), (true, true), "the moved art's edge at x 500");
+}
+
+/// A clipped Repeater draws its copies in a clip group: Outline view draws a copy on the boundary
+/// whole, past the boundary. The boundary ends at x 50, and the copy on its right side at x 77.5.
+#[test]
+fn a_narrow_outline_view_draws_a_clipped_repeaters_copy_past_the_boundary() {
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = |id, side: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), black.clone()));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(720, 30.0)], square(721, 50.0));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+    let d = doc_with(Document::new(100.0, 100.0), Node::new(NodeId(0), NodeKind::Repeat(spec)));
+    let drawn = |outline: bool| {
+        let opts = RenderOptions { background: None, outline, ..Default::default() };
+        let part = Renderer::new().render(&d, 20, 20, Affine::translate((-68.0, -15.0)), &opts);
+        (7..=11).any(|x| part.pixel(x, 10)[3] > 0)
+    };
+    assert!(drawn(true), "Outline view draws the copy's right edge");
+    assert!(!drawn(false), "Preview clips the copy to the boundary");
+}
+
+/// In Preview a live object that holds a clip group is measured by its clip box, and in Outline view
+/// by the members past the clip, whichever is measured first.
+#[test]
+fn a_live_objects_box_takes_in_clipped_members_only_where_they_draw() {
+    for (name, live, x) in live_with_far_art(&far_clip_group()) {
+        let d = doc_with(Document::new(800.0, 100.0), live);
+        let n = &d.layers[0].children().unwrap()[0];
+        let symbols = d.symbol_boxes();
+        for outline in [true, false, true] {
+            let _mode = crate::placed_document::LayerMode { options: true, outline, images: false }.enter();
+            let b = crate::fx::cull_bounds(&symbols, n).unwrap();
+            assert_eq!(b.x1 > x, outline, "{name}: Outline view {outline}, {b:?}");
+        }
+    }
+}
+
+/// The outline box of a Grid Repeat grows only on the sides where its copies draw past their clip,
+/// which Flip Column makes both the left and the right: the copies' rectangles then lie to the left
+/// of the second copy as well.
+#[test]
+fn a_grid_repeats_outline_box_grows_on_the_sides_its_copies_draw_past() {
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&far_clip_group());
+    for flipped in [false, true] {
+        let mut n = repeat.clone();
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a repeat") };
+        let vectorcraft_doc::RepeatKind::Grid { flip_cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+        *flip_cols = flipped;
+        let d = Document::new(800.0, 100.0);
+        let symbols = d.symbol_boxes();
+        let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+        let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+        assert!(b.x1 >= 710.0 && b.y0 > -50.0 && b.y1 < 150.0, "flipped {flipped}: {b:?} reaches right, not up or down");
+        assert_eq!(b.x0 < -400.0, flipped, "flipped {flipped}: {b:?} reaches left only with flipped copies");
+    }
+}
+
+/// Outline view draws the copies of a Grid Repeat whose clip group has an empty clipping group, so
+/// its box holds them although the Repeat has no visual bounds.
+#[test]
+fn a_grid_repeat_whose_clip_has_no_region_is_measured_in_outline_view() {
+    let mut clipped = far_clip_group();
+    clipped.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(705), vec![]));
+    let [_, _, _, (_, repeat, _), _] = live_with_far_art(&clipped);
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    assert!(repeat.visual_bounds_with(&symbols).is_none(), "the clip leaves no visual bounds");
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &repeat);
+    assert!(b.is_some_and(|b| b.x0 <= 500.0 && b.x1 >= 600.0), "{b:?} holds the first copy's rectangle");
+}
+
+/// A flipped copy of a Grid Repeat lays out the Repeat in it again. Here a Radial Repeat turns its
+/// second copy 90 degrees, so its far rectangle lies below the first tile and above the flipped
+/// second one, and the outline box holds both.
+#[test]
+fn a_grid_repeats_outline_box_holds_the_repeats_its_flipped_copies_lay_out_again() {
+    let kind = vectorcraft_doc::RepeatKind::Radial {
+        instances: 2,
+        radius: 100.0,
+        center: Point::new(25.0, 150.0),
+        reverse_overlap: false,
+        start_angle: 0.0,
+        end_angle: 90.0,
+    };
+    let radial = vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(far_clip_group())] };
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(706), NodeKind::Repeat(radial)))], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, flip_cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols, *flip_cols) = (1, 2, true);
+    let n = Node::new(NodeId(500), NodeKind::Repeat(grid));
+    let d = Document::new(800.0, 100.0);
+    let symbols = d.symbol_boxes();
+    let _mode = crate::placed_document::LayerMode { options: true, outline: true, images: false }.enter();
+    let b = crate::fx::cull_bounds(&symbols, &n).unwrap();
+    assert!(b.y1 > 500.0, "{b:?} reaches down to the first tile's turned copy");
+    assert!(b.y0 < -200.0, "{b:?} reaches up to the flipped tile's turned copy");
+}
+
+/// The effects of an Intertwine group in the art of a symbol with 9-slice guides reach as far as the
+/// guides stretch the group. The instance is twice as high as its symbol, whose middle cell then
+/// stretches three times: the group is 60 points high around y 60, and a Transform effect that
+/// scales it to 900% draws it down to y 330. At twice its height it would end at y 240.
+#[test]
+fn an_envelope_draws_an_intertwine_group_as_far_as_nine_slice_guides_stretch_it() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"scaleV": 900})));
+    let frame = Node::path(NodeId(600), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());
+    let xf = Affine::scale_non_uniform(1.0, 2.0);
+    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf }), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(Node::group(NodeId(601), vec![Arc::new(frame), Arc::new(woven)])) });
+    d.set_symbol_nine_slice("Woven", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let whole = Renderer::new().render(&d, 60, 400, Affine::IDENTITY, &opts);
+    assert!(lum(whole.pixel(30, 315)) < 100, "the group is drawn down to y 330");
+    assert_eq!(lum(whole.pixel(30, 340)), WHITE, "and no farther");
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-25.0, -310.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "it is drawn in a view of its lower end alone");
+}
+
+/// The area of a compound shape in an envelope follows the Transform effect of an Intertwine group
+/// in it, so a view that holds only where the effect moves the group draws the area there.
+#[test]
+fn an_envelope_draws_a_compound_shape_where_its_moved_intertwine_group_is() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 40})));
+    let mut shape = Node::group(NodeId(600), vec![Arc::new(woven)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let d = envelope_doc(shape, false);
+    assert!(lum(render(&d).pixel(70, 30)) < 100, "the area is drawn 40 points right");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "the area is drawn in a view of it alone");
+}
+
+/// The effects around an Intertwine group in an envelope reshape what its own effects draw: with a
+/// group scaled to 300% around a repeat of one that a Transform effect moves 20 points right, a view
+/// of the right end of the scaled art draws it.
+#[test]
+fn an_envelope_scales_a_moved_intertwine_group_with_the_group_around_it() {
+    let [_, _, (_, mut repeat), (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+    *Arc::make_mut(&mut repeat.children_mut().unwrap()[0]) = woven;
+    let mut content = Node::group(NodeId(600), vec![Arc::new(repeat)]);
+    content.appearance.effects.push(fx("distort.transform", json!({"scaleH": 300})));
+    let d = envelope_doc(content, false);
+    let img = render(&d);
+    let end = (0..100).rev().find(|&x| lum(img.pixel(x, 30)) < 100).unwrap();
+    assert!(end > 65, "the scaled art ends at {end}");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 4, 4, Affine::translate((3.0 - f64::from(end), -28.0)), &opts);
+    assert!(lum(part.pixel(3, 2)) < 100, "drawn in a view of its right end alone");
+}
+
+/// A Transform effect that moves a blend, envelope, repeat or Intertwine group in an envelope 40
+/// points right moves it once, on the canvas and in the baked document an export writes.
+#[test]
+fn an_envelope_moves_a_live_object_in_it_once_by_its_transform_effect() {
+    for (name, mut content) in live_squares() {
+        content.appearance.effects.push(fx("distort.transform", json!({"moveH": 40})));
+        for distort in [false, true] {
+            let d = envelope_doc(content.clone(), distort);
+            for (output, d) in [("canvas", d.clone()), ("export", vectorcraft_effects::bake_document(&d).unwrap())] {
+                let img = render(&d);
+                assert!(lum(img.pixel(70, 30)) < 100, "{name}, distort {distort}, {output}: drawn where the effect moves it");
+                assert_eq!(lum(img.pixel(30, 30)), WHITE, "{name}, distort {distort}, {output}: not where it was");
+            }
+        }
+    }
+}
+
 /// Outline view draws no effects on the sources of an envelope, with Distort Appearance off and on:
 /// a path at x 10 to 40 whose Transform effect moves it 50 points right is drawn where it is, and
 /// so is the same path as the art of a symbol whose instance the envelope holds with Distort
@@ -653,6 +1165,30 @@ fn an_outline_thumbnail_fits_an_envelopes_source_moved_by_its_effects_where_it_i
     let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
     let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
     assert!(drawn >= 30, "the source fills the thumbnail's width: {drawn} columns drawn");
+}
+
+/// So is the thumbnail of an envelope that holds an instance of a symbol whose art is an Intertwine
+/// group with that effect. Outline view draws the envelope at the same place without the effect.
+#[test]
+fn an_outline_thumbnail_fits_an_envelopes_symbol_art_without_its_intertwine_effects() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    let doc_of = |art: &Node| {
+        let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
+        d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(art.clone()) });
+        d
+    };
+    let plain = doc_of(&woven);
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 1000})));
+    let d = doc_of(&woven);
+    let view = |d: &Document| Renderer::new().render(d, 100, 100, Affine::IDENTITY, &RenderOptions { outline: true, ..Default::default() }).pixels;
+    let unmoved = view(&plain);
+    assert!(unmoved.chunks(4).any(|p| p[3] > 0), "Outline view draws the art");
+    assert!(view(&d) == unmoved, "the effect does not move the art in Outline view");
+    let envelope = d.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
+    let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
+    assert!(drawn >= 30, "the art fills the thumbnail's width: {drawn} columns drawn");
 }
 
 #[test]
@@ -1480,6 +2016,38 @@ fn each_copy_of_a_transform_effect_draws_its_own_shadow() {
     assert!(b.x1 >= 70.0 - 1e-9, "{b:?}");
 }
 
+/// Each copy of a path's or group's Transform effect draws the SVG filter listed before the effect
+/// in its own place: a filter that casts a green shadow 20 pt to the right of the red square
+/// (10..30) casts it 40 pt to the right of a copy scaled 200 % (0..40 across, 60..100 down), and
+/// 20 pt above a copy turned 90° counterclockwise (10..30 across, 70..90 down).
+#[test]
+fn each_copy_of_a_transform_effect_draws_its_own_svg_filter() {
+    let xml = r##"<filter id="Cast" x="0" y="0" width="3" height="1" color-interpolation-filters="sRGB"><feFlood flood-color="#00ff00"/><feComposite in2="SourceGraphic" operator="in"/><feOffset dx="20"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>"##;
+    let scaled = json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1});
+    let turned = json!({"rotate": 90, "moveV": 60, "copies": 1});
+    let is = |p: [u8; 4], want: [u8; 4]| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+    let (red, green, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]);
+    for (params, at, clear) in [(scaled, (70, 80), (85, 80)), (turned, (20, 60), (40, 80))] {
+        for grouped in [false, true] {
+            let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+            let mut d = Document::new(100.0, 100.0);
+            if grouped {
+                n.id = d.alloc_id();
+                n = Node::group(NodeId(0), vec![Arc::new(n)]);
+            }
+            n.appearance.effects = vec![fx("svg.filter", json!({"xml": xml})), fx("distort.transform", params.clone())];
+            let img = render(&doc_with(d, n));
+            let what = format!("{params}, grouped {grouped}");
+            assert!(is(img.pixel(20, 20), red), "{what}: the square {:?}", img.pixel(20, 20));
+            assert!(is(img.pixel(45, 20), green), "{what}: the square's shadow {:?}", img.pixel(45, 20));
+            assert!(is(img.pixel(20, 80), red), "{what}: the copy {:?}", img.pixel(20, 80));
+            assert!(is(img.pixel(at.0, at.1), green), "{what}: the copy's shadow {:?}", img.pixel(at.0, at.1));
+            assert!(is(img.pixel(clear.0, clear.1), white), "{what}: beside the copy {:?}", img.pixel(clear.0, clear.1));
+        }
+    }
+}
+
 /// Each copy of a fill's own Transform effect, and each copy of its object's Transform effect,
 /// draws the fill's drop shadow under itself, scaled with it: as for the object's own shadow
 /// above, the copy's green shadow is 40 pt to its right. The fill's own Transform effect scales
@@ -1559,6 +2127,222 @@ fn each_copy_of_a_groups_or_layers_transform_effect_draws_its_own_shadow() {
         let n = if layer { d.layers[0].clone() } else { d.layers[0].children().unwrap()[0].clone() };
         let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &n).unwrap();
         assert!((b.x1 - 70.0).abs() < 1e-9, "layer {layer}: {b:?}");
+    }
+}
+
+/// The copies that a Transform effect makes of the solids of a 3D effect each draw the drop shadow
+/// listed before the Transform effect, once: a shadow at half opacity is as dark under the object and
+/// under its copy, 50 pt down, as without the copy, whichever of the 3D effect and the shadow is
+/// listed first. This holds for a path, a group, a symbol instance and type, each in the top half of
+/// the page with its shadow, and in the art written for export.
+#[test]
+fn the_shadow_of_a_copied_solid_is_drawn_once() {
+    let solid = || fx("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0}));
+    let shadow = || fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 50, "mode": "normal", "color": "#000000"}));
+    let copied = || fx("distort.transform", json!({"moveV": 50, "copies": 1}));
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let path = square(0, Rect::new(10.0, 15.0, 30.0, 35.0));
+    let members = [Rect::new(10.0, 15.0, 20.0, 35.0), Rect::new(20.0, 15.0, 30.0, 35.0)];
+    let group = Node::group(NodeId(0), members.into_iter().zip(501u64..).map(|(r, id)| Arc::new(square(id, r))).collect());
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((20.0, 25.0)) });
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 35.0), "II", style))));
+    for (what, n) in [("a path", path), ("a group", group), ("an instance", instance), ("type", text)] {
+        let made = |effects: Vec<Effect>| {
+            let mut d = Document::new(100.0, 100.0);
+            d.raise_next_id(1000);
+            let art = square(500, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+            let mut n = n.clone();
+            n.appearance.effects = effects;
+            doc_with(d, n)
+        };
+        for solid_first in [true, false] {
+            let what = format!("{what}, the solid first {solid_first}");
+            let two = if solid_first { [solid(), shadow()] } else { [shadow(), solid()] };
+            let alone = render(&made(two.to_vec()));
+            let with_copy = made(two.into_iter().chain([copied()]).collect());
+            let (canvas, exported) = (render(&with_copy), render(&vectorcraft_effects::bake_document(&with_copy).unwrap()));
+            let mut shaded = 0;
+            for (x, y) in (0..50).flat_map(|y| (0..100).map(move |x| (x, y))) {
+                let want = alone.pixel(x, y);
+                // Half black on the white page, inside the shadow.
+                shaded += usize::from((120..=136).contains(&want[0]));
+                for (drawn, img) in [("the canvas", &canvas), ("the export", &exported)] {
+                    for down in [0, 50] {
+                        let got = img.pixel(x, y + down);
+                        // A second shadow would be 64 levels darker; the edges of type can differ by less.
+                        assert!(got[0].abs_diff(want[0]) <= 32, "{what}, {drawn} at {x}, {}: {got:?}, not {want:?}", y + down);
+                    }
+                }
+            }
+            assert!(shaded >= 20, "{what}: {shaded} pixels in the shadow alone");
+        }
+    }
+}
+
+/// Each copy of the Transform effect of a group, an image or a symbol instance draws the drop shadow
+/// of the object's own fill, scaled with it. The group's red fill paints the square (10..30) with
+/// its green shadow 20 pt to its right, and its copy scaled 200 % and moved 60 pt down (0..40 across,
+/// 60..100 down) has its own 40 pt to its right. The image's fill, in the shape of its frame
+/// (20..50), has its shadow 10 pt to its right, and its copy scaled 50 % and moved 40 pt down
+/// (27.5..42.5 across) has its own 5 pt to its right. The instance's square (40..60) has its
+/// shadow 10 pt to its right, and its copy scaled 150 % and moved 30 pt down (35..65 across) has its
+/// own 15 pt to its right. The bounds reach as far as the shadows.
+#[test]
+fn each_copy_of_a_containers_or_placed_objects_transform_draws_its_fills_shadow() {
+    let shadow = |x: f64| fx("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = |scale: f64, v: f64| fx("distort.transform", json!({"scaleH": scale, "scaleV": scale, "moveV": v, "copies": 1}));
+    let red = |effects: Vec<Effect>| {
+        let mut f = FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        f.effects = effects;
+        AppearanceItem::Fill(f)
+    };
+    let with_fill = |mut d: Document, fill: AppearanceItem| {
+        let l = Arc::make_mut(&mut d.layers[0]);
+        if let Some(n) = l.children_mut().and_then(|ch| ch.first_mut()) {
+            Arc::make_mut(n).appearance.items.push(fill);
+        }
+        d
+    };
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::default());
+    let mut g = Node::group(NodeId(0), vec![Arc::new(square)]);
+    g.appearance.effects = vec![copies(200.0, 60.0)];
+    let group = with_fill(doc_with(d, g), red(vec![shadow(20.0)]));
+    let frame = fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0}));
+    let image = with_fill(image_doc(vec![copies(50.0, 40.0)]), red(vec![frame, shadow(10.0)]));
+    let instance = with_fill(symbol_doc(vec![copies(150.0, 30.0)]), red(vec![shadow(10.0)]));
+    let green = [0, 255, 0, 255];
+    let white = [255, 255, 255, 255];
+    // The object's shadow, its copy's shadow, past the copy's shadow, and where the shadows end.
+    let cases = [
+        ("group", group, (45, 20), (70, 80), (85, 80), 80.0),
+        ("image", image, (55, 35), (45, 75), (50, 75), 60.0),
+        ("instance", instance, (65, 50), (77, 80), (85, 80), 80.0),
+    ];
+    for (what, d, original, copy, past, end) in cases {
+        let img = render(&d);
+        assert_eq!(img.pixel(original.0, original.1), green, "{what}: the object's shadow");
+        assert_eq!(img.pixel(copy.0, copy.1), green, "{what}: the copy's shadow");
+        assert_eq!(img.pixel(past.0, past.1), white, "{what}: past the copy's shadow");
+        let n = &d.layers[0].children().unwrap()[0];
+        let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
+        assert!(b.x1 >= end - 1e-9, "{what}: {b:?}");
+    }
+}
+
+/// A group's drop shadow is cast by all the brush art of its members: a line with a 5 pt stroke that
+/// a 3 pt round brush draws 15 pt wide (12.5..27.5 down) has a shadow as wide 40 pt below it.
+#[test]
+fn a_groups_shadow_is_cast_by_the_whole_width_of_its_members_brush_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 5.0);
+    ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = Node::path(d.alloc_id(), shapes::line(Point::new(20.0, 20.0), Point::new(80.0, 20.0)), ap);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    g.appearance.effects = vec![fx("stylize.dropShadow", json!({"x": 0, "y": 40, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}))];
+    let img = render(&doc_with(d, g));
+    for y in [14, 25] {
+        assert_eq!(img.pixel(50, y), [255, 0, 0, 255], "the brush art at {y}");
+        assert_eq!(img.pixel(50, y + 40), [0, 255, 0, 255], "its shadow at {}", y + 40);
+    }
+    for y in [50, 70] {
+        assert_eq!(img.pixel(50, y), [255, 255, 255, 255], "past the shadow at {y}");
+    }
+}
+
+/// Each copy of the area that a compound shape or a Pathfinder effect makes draws the drop shadow
+/// listed before the Transform effect under itself: red squares 10..30 and 20..40 across intersect
+/// in 20..30, whose green shadow is 20 pt to its right, and the copy scaled 200 % about the center
+/// of the intersection with its shadow and moved 60 pt down (5..25 across, 60..100 down) has its own
+/// 40 pt to its right. The bounds reach as far as the copy's shadow, and no further.
+#[test]
+fn each_copy_of_an_intersection_draws_its_own_shadow() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1}));
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    for compound in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let members: Vec<Arc<Node>> = [10.0, 20.0]
+            .into_iter()
+            .map(|x| {
+                let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), red.clone());
+                if compound {
+                    n.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Intersect;
+                }
+                Arc::new(n)
+            })
+            .collect();
+        let mut g = Node::group(d.alloc_id(), members);
+        if compound {
+            g.extras_mut().compound_shape = true;
+            g.appearance.items = red.items.clone();
+        } else {
+            g.appearance.effects.push(fx("pathfinder.intersect", json!({})));
+        }
+        g.appearance.effects.extend([shadow.clone(), copies.clone()]);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, g).unwrap();
+        let img = render(&d);
+        assert_eq!(img.pixel(25, 20), [255, 0, 0, 255], "compound {compound}: the intersection");
+        assert_eq!(img.pixel(15, 20), [255, 255, 255, 255], "compound {compound}: outside the intersection");
+        assert_eq!(img.pixel(45, 20), [0, 255, 0, 255], "compound {compound}: its shadow");
+        assert_eq!(img.pixel(15, 80), [255, 0, 0, 255], "compound {compound}: the copy");
+        assert_eq!(img.pixel(30, 80), [255, 255, 255, 255], "compound {compound}: between the copy and its shadow");
+        assert_eq!(img.pixel(55, 80), [0, 255, 0, 255], "compound {compound}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "compound {compound}: past the copy's shadow");
+        let n = &d.layers[0].children().unwrap()[0];
+        let b = crate::brush_fx::cull_bounds(&d.symbol_boxes(), n).unwrap();
+        assert!((b.x1 - 65.0).abs() < 0.1, "compound {compound}: {b:?}");
+        let b = crate::drawn_bounds(&d, n).unwrap();
+        assert!((64.9..70.0).contains(&b.x1), "compound {compound}: the shadow's reach is added once: {b:?}");
+    }
+}
+
+/// Each copy of a Shaper group's Transform effect draws the drop shadow listed before the effect
+/// under itself, and its original shapes draw nothing: two red faces side by side (10..30 together)
+/// have one green shadow 20 pt to their right, and their copy scaled 200 % about the center of the
+/// faces with their shadow and moved 60 pt down (-10..30 across, 60..100 down) has its own 40 pt to
+/// its right. Without the shadow, the copy is scaled about the center of the faces (0..40 across).
+/// The bounds take in the lowest copy and leave out the original shape, 60..90 across, with the
+/// shadow and without it.
+#[test]
+fn each_copy_of_a_shaper_group_draws_its_own_shadow() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1}));
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    for shadowed in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut bar = |x0: f64, x1: f64| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x0, 10.0, x1, 30.0)), red.clone()));
+        let (original, left, right) = (bar(60.0, 90.0), bar(10.0, 20.0), bar(20.0, 30.0));
+        let mut sources = Node::group(d.alloc_id(), vec![original]);
+        sources.opacity = 0.0;
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(sources), left, right]);
+        g.extras_mut().shaper = Some(Box::default());
+        g.appearance.effects = shadowed.then(|| shadow.clone()).into_iter().chain([copies.clone()]).collect();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, g).unwrap();
+        let img = render(&d);
+        let green = if shadowed { [0, 255, 0, 255] } else { [255, 255, 255, 255] };
+        assert_eq!(img.pixel(20, 20), [255, 0, 0, 255], "shadowed {shadowed}: the faces");
+        assert_eq!(img.pixel(45, 20), green, "shadowed {shadowed}: the faces' shadow");
+        assert_eq!(img.pixel(75, 20), [255, 255, 255, 255], "shadowed {shadowed}: the original shape");
+        assert_eq!(img.pixel(20, 80), [255, 0, 0, 255], "shadowed {shadowed}: the copy");
+        let right_end = if shadowed { green } else { [255, 0, 0, 255] };
+        assert_eq!(img.pixel(35, 80), right_end, "shadowed {shadowed}: the copy is scaled about the faces with their shadow");
+        assert_eq!(img.pixel(60, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(75, 80), [255, 255, 255, 255], "shadowed {shadowed}: past the copy's shadow");
+        let n = &d.layers[0].children().unwrap()[0];
+        let right = if shadowed { 70.0 } else { 40.0 };
+        for (what, b) in [
+            ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
+            ("drawn", crate::drawn_bounds(&d, n)),
+            ("exported", crate::encode::drawn_bounds(&d.symbol_boxes(), n)),
+        ] {
+            let b = b.unwrap();
+            assert!((right - 0.1..right + 5.0).contains(&b.x1) && b.y1 >= 99.9, "shadowed {shadowed}, {what}: {b:?}");
+        }
     }
 }
 
