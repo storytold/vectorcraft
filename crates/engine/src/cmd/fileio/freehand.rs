@@ -9,7 +9,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, FillLayer, StrokeLayer};
 use vectorcraft_doc::geom::{FillRule, PathData, shapes};
-use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, hash_bytes, missing_placeholder};
+use vectorcraft_doc::links::{MISSING_SIDE, PROXY_MIME, hash_bytes, see_through_placeholder};
 use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject, TextRun};
 use vectorcraft_doc::{Artboard, Document, ImageBlob, ImageObject, Knockout, LayerColor, LinkInfo, MAX_DEPTH, Node, NodeKind};
@@ -219,13 +219,14 @@ impl Builder {
         Ok(Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Image(Box::new(object)))))
     }
 
-    /// An image linked to `file` that fills the unit square under `place`. It shows a placeholder until
-    /// [`crate::cmd::links::resolve`] reads the file, which keeps the image's corners.
+    /// An image linked to `file` that fills the unit square under `place`. It shows a placeholder, with
+    /// the art under it visible, until [`crate::cmd::links::resolve`] reads the file, which keeps the
+    /// image's corners.
     fn linked_node(&mut self, file: &fh::LinkedFile, place: Affine, color: Option<Rgba>) -> std::result::Result<Arc<Node>, &'static str> {
         let (bytes, hash) = match &self.placeholder {
             Some(made) => made.clone(),
             None => {
-                let bytes = missing_placeholder().ok_or("linked images were left out")?;
+                let bytes = see_through_placeholder().ok_or("linked images were left out")?;
                 let hash = hash_bytes(&bytes);
                 self.placeholder.insert((Arc::new(bytes), hash)).clone()
             }
@@ -711,6 +712,10 @@ mod tests {
         assert!(matches!(shape.kind, NodeKind::Path { clipping: true, .. }), "{:?}", shape.kind);
         let [AppearanceItem::Fill(fill)] = shape.appearance.items.as_slice() else { panic!("{:?}", shape.appearance) };
         assert_eq!(fill.paint, Paint::solid(color(red)));
+        // The fill shows between the lines of the placeholder.
+        let [blob] = builder.doc.images.values().collect::<Vec<_>>()[..] else { panic!("one stored image") };
+        let shown = image::load_from_memory(&blob.bytes).unwrap().into_rgba8();
+        assert_eq!(shown.get_pixel(MISSING_SIDE / 2, MISSING_SIDE / 4)[3], 0);
     }
 
     #[test]
