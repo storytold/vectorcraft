@@ -368,6 +368,14 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
   scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
   translation compares with the catalog lookup (`tr(lang, "English")`).
+- `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
+  sources and the catalogs, without building the interface. It also reads the words and menu paths written in
+  `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
+  no row for it, for example after the English text of a row is respelled or a language is added. A feature that adds
+  English text only does not fail it: the step reads the lists that `LISTS` in `xtask/src/test_lint/catalog_rows.rs`
+  names, and a new test that needs a row in every catalog gets an entry there. The strings of these lists have to be
+  written out as literals. The step does not see strings that a test collects while it runs, such as the menus of
+  palette results that share a name, or a banner message that is not the argument of a `bad` call.
 - Translations are clean-room: written from the meaning of the English text in ordinary vocabulary, never
   from another product's localisation resources. Product and technology names stay in Latin letters.
 - Status-bar messages and errors stay English where they are made (`app.ui.status`, `EngineError`: the

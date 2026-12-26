@@ -263,6 +263,7 @@ use std::process::{Command, Stdio};
 
 mod bare_refusal;
 mod cache_key;
+pub mod catalog_rows;
 mod clock_step;
 mod color_presence;
 mod command_params;
