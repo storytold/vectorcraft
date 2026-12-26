@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::cmyk::oversized_tiff;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
     SymbolBoxes, TextKind, TextObject,
 };
 
+use crate::gradients::GivenGradients;
 use crate::{Error, InputKind, Result};
 
 /// Coordinates a plug-in may return, in points (the document's own canvas limit).
@@ -667,7 +668,8 @@ pub(crate) fn clamp_color(c: Color) -> Color {
 }
 
 /// A paint from plug-in output (`null`: none), with colors, process plates, opacities and
-/// offsets clamped and gradient and pattern placements checked.
+/// offsets clamped and gradient and pattern placements checked. A gradient's aspect and contour
+/// distance stay as returned: [`GivenGradients::admit`] checks them against the input's.
 pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
     if v.is_null() {
         return Ok(Paint::None);
@@ -697,8 +699,7 @@ pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
             stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
             g.angle = g.angle.rem_euclid(360.0);
             g.gradient.repeats = g.gradient.repeat_count();
-            let conic = g.gradient.kind == vectorcraft_color::GradientKind::Conic;
-            let no_focal = conic || g.gradient.kind == vectorcraft_color::GradientKind::Diamond;
+            let no_focal = matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond);
             if let Some(geom) = &mut g.geom {
                 check_point(geom.start, at)?;
                 check_point(geom.end, at)?;
@@ -709,13 +710,6 @@ pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
                 if no_focal {
                     geom.focal = None;
                 }
-                let a = geom.aspect;
-                // A conic's negative aspect mirrors its sweep, so its sign stays.
-                geom.aspect = match (a.is_finite(), conic) {
-                    (false, _) => 1.0,
-                    (true, true) => a.abs().clamp(0.01, 100.0).copysign(a),
-                    (true, false) => a.clamp(0.01, 100.0),
-                };
             }
             if let Some(ff) = &mut g.freeform {
                 if ff.points.len() > MAX_ITEMS || ff.lines.len() > MAX_ITEMS || ff.lines.iter().any(|l| l.len() > MAX_ITEMS) {
@@ -1170,14 +1164,30 @@ pub(crate) fn unlinked(mut p: Paint) -> Paint {
     p
 }
 
+/// The paints of input object `n` that a plug-in is given: its fills and strokes, and those of its
+/// characters.
+pub(crate) fn given_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    let runs = match &n.kind {
+        NodeKind::Text(t) => t.runs.as_slice(),
+        _ => &[],
+    };
+    n.appearance.items.iter().map(AppearanceItem::paint).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+}
+
 /// `p` as it may enter `doc`: unchanged from `was` (the paint in the same slot before), or
-/// without swatch links; a pattern must exist in the document.
-fn admit_paint(doc: &Document, p: Paint, was: Option<&Paint>, at: &str) -> Result<Paint> {
+/// without swatch links; a pattern must exist in the document, and a gradient's aspect and contour
+/// distance are in range or as one of the input's was (`given`).
+fn admit_paint(doc: &Document, mut p: Paint, was: Option<&Paint>, given: &GivenGradients, at: &str) -> Result<Paint> {
     if let Paint::Pattern { pattern, .. } = &p
         && doc.pattern(pattern).is_none()
     {
         return Err(out_err(at, format!("the document has no pattern {pattern:?}")));
     }
+    // The document's own copy keeps the sign of a -0 aspect, which JavaScript drops.
+    if let Some(was) = was.filter(|was| **was == p) {
+        return Ok(was.clone());
+    }
+    given.admit(&mut p, at)?;
     Ok(if was == Some(&p) { p } else { unlinked(p) })
 }
 
@@ -1252,8 +1262,8 @@ fn check_members_replaceable(n: &Node, children: &[Arc<Node>], sets_guide: bool,
 }
 
 /// Writes `o` into `n` (an input object, or a fresh node for a new one); its effect records once
-/// `admit` lets them in.
-fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitEffects) -> Result<()> {
+/// `admit` lets them in. `given` holds the gradient settings of the input.
+fn write(doc: &mut Document, n: &mut Node, o: OutObject, given: &GivenGradients, at: &str, admit: AdmitEffects) -> Result<()> {
     let (cur_path, cur_rule, cur_compound) = geometry(n).unwrap_or((PathData::default(), FillRule::NonZero, false));
     let compound = o.compound.unwrap_or(cur_compound);
     let rule = o.rule.unwrap_or(cur_rule);
@@ -1293,8 +1303,8 @@ fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitE
             .into_iter()
             .enumerate()
             .map(|(i, s)| {
-                let at = format!("{at}.{}[{i}]", if fill { "fills" } else { "strokes" });
-                Ok(OutStroke { paint: admit_paint(doc, s.paint.clone(), was.get(i).copied(), &at)?, ..s })
+                let at = if fill { format!("{at}.fills[{i}]") } else { format!("{at}.strokes[{i}].paint") };
+                Ok(OutStroke { paint: admit_paint(doc, s.paint.clone(), was.get(i).copied(), given, &at)?, ..s })
             })
             .collect::<Result<Vec<_>>>()?;
         set_items(&mut n.appearance, fill, admitted);
@@ -1511,7 +1521,7 @@ pub fn new_object(doc: &mut Document, o: OutObject, at: &str, admit: AdmitEffect
         return Err(out_err(at, "a new object needs a `path`"));
     }
     let mut n = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
-    write(doc, &mut n, o, at, admit)?;
+    write(doc, &mut n, o, &GivenGradients::default(), at, admit)?;
     Ok(n)
 }
 
@@ -1526,6 +1536,21 @@ pub fn new_object(doc: &mut Document, o: OutObject, at: &str, admit: AdmitEffect
 /// in. Type, images and symbol instances must be explicitly returned to keep, edit or delete. Returns the resulting objects in output order
 /// (to select).
 pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, parent: Option<NodeId>, admit: AdmitEffects) -> Result<Vec<NodeId>> {
+    let given = GivenGradients::of_objects(inputs.iter().filter_map(|id| doc.node(*id)));
+    apply_output_given(doc, inputs, &given, out, parent, admit)
+}
+
+/// [`apply_output`] for a plug-in whose given gradients, which its output may return, are not
+/// exactly those that `inputs` have in `doc`: it was given other objects too, or `doc` has changed
+/// since.
+pub fn apply_output_given(
+    doc: &mut Document,
+    inputs: &[NodeId],
+    given: &GivenGradients,
+    out: Vec<OutObject>,
+    parent: Option<NodeId>,
+    admit: AdmitEffects,
+) -> Result<Vec<NodeId>> {
     let wanted: HashSet<NodeId> = inputs.iter().copied().collect();
     let mut originals: HashMap<NodeId, Node> = HashMap::new();
     doc.walk(|n| {
@@ -1567,11 +1592,11 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                     plan.delete.insert(id);
                 } else if input_kind(&n).is_some() && !kept {
                     let Some(edit) = &o.edit else { return Err(out_err(&at, format!("{} is read-only", id.0))) };
-                    writes::apply(doc, &mut n, edit, &format!("{at} (id {})", id.0))?;
+                    writes::apply(doc, &mut n, edit, given, &format!("{at} (id {})", id.0))?;
                 } else if o.edit.is_some() {
                     return Err(out_err(&at, format!("{} is not type, an image or a symbol instance", id.0)));
                 } else if !kept {
-                    write(doc, &mut n, o, &at, admit)?;
+                    write(doc, &mut n, o, given, &at, admit)?;
                 }
                 if !run.is_empty() {
                     let nodes = std::mem::take(&mut run);
@@ -1593,7 +1618,7 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                     return Err(out_err(&at, "a new object needs a `path`"));
                 }
                 let mut n = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
-                write(doc, &mut n, o, &at, admit)?;
+                write(doc, &mut n, o, given, &at, admit)?;
                 result.push(n.id);
                 run.push(n);
             }

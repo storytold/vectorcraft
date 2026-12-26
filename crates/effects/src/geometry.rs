@@ -598,9 +598,12 @@ pub(crate) fn apply_one(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &Geo
     out
 }
 
-/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for, for
+/// another reason than that there is no room for them ([`vectorcraft_doc::live::copies_left_out`])?
 fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
-    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+    id == "distort.transform"
+        && !vectorcraft_doc::live::copies_left_out()
+        && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
 }
 
 /// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
@@ -788,7 +791,8 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
 /// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it.
+/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
     let (output, state) = with_effect_state(Some(false), evaluate);
     if state == Some(true) { Err(IncompleteEffect) } else { Ok(output) }
