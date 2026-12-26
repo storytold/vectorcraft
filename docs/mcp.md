@@ -3181,7 +3181,8 @@ number from 2 to 1000 (an empty field, or text that is not a number, sends 4). T
 Ellipse tool's `anchors` option (`tool.setOption`): the next Ellipse dialog opens on it, and a drag with the Ellipse
 tool draws with it. Under it, `live` (Keep Ellipses with Other Anchor Counts Live) shows the `keepEllipseAnchorsLive`
 preference: OK draws an ellipse with another count than 4 with it and then stores it when it changed. Ellipse Tool Options
-(`tool.options {tool: "ellipse"}`) has the same two fields; its OK sets them and draws nothing.
+(`tool.options {tool: "ellipse"}`) has the same two fields. Its OK sets the ones changed in the dialog and draws nothing: a field
+left alone keeps the value it has by then, for example one a script set while the dialog was open.
 
 ```json
 {"name":"run_command","arguments":{"command":"shape.ellipse","params":{"x":100,"y":100,"width":120,"height":80,"anchors":6}}}
