@@ -120,14 +120,6 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
-    if let (Some(source), Some(path)) = (&lossy, path) {
-        // Every file this writes, resolved before any is written: a linked image whose file holds its
-        // bytes already is not ([`write_encoded`]).
-        let files = enc.named(doc, path);
-        let images = enc.files.len()..enc.files.len() + enc.linked.len();
-        let written = files.iter().enumerate().filter(|(i, (name, bytes))| !(images.contains(i) && super::export_names::holds_bytes(name, bytes)));
-        super::check_files_not_lossy_overwrite(source, written.map(|(_, (name, _))| name.as_str()), "document.export")?;
-    }
     if path.is_none() && f.raster {
         check_encoded_reply(&enc)?;
     }

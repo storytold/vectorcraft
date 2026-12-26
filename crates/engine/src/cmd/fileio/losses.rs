@@ -131,9 +131,8 @@ impl LossySource {
         self.lost_in(target).map(|(_, losses)| losses)
     }
 
-    /// The file that writing `target` would replace, by the path to name in `acknowledgeLoss`, and
-    /// what that would lose. It is the real path of the file read, so that it does not lead to
-    /// another file when `target` or a link to it does later.
+    /// The file that writing `target` would replace, and what the write would lose.
+    /// `acknowledgeLoss` names the resolved path of that file.
     pub fn lost(&self, target: &str) -> Option<FileLosses> {
         let (listed, losses) = self.lost_in(target)?;
         Some(FileLosses { file: real_path(listed.unwrap_or(target)), losses: losses.to_vec() })
@@ -170,8 +169,7 @@ fn lossy_files(st: &DocState) -> impl Iterator<Item = (&str, &[String])> {
 /// `replaced`, which are real paths. Nothing for a file of `acknowledged`, or with that list for a
 /// file that is gone since: its real path, which the list may name, can't be found any more.
 ///
-/// `replaced` and `acknowledged` can be long, and a save checks each file it writes, so a real path
-/// is looked for as text before the files of a list are looked up.
+/// A canonical name in `acknowledged` counts only while it still resolves to itself.
 fn lost_in<'a>(
     files: impl Iterator<Item = (&'a str, &'a [String])>,
     unlisted: &'a [String],
@@ -186,13 +184,25 @@ fn lost_in<'a>(
     let target = ResolvedFile::new(target);
     let real = target.real().and_then(Path::to_str);
     let names_it = |files: &[String]| real.is_some_and(|real| files.iter().any(|file| file == real));
-    let lost = match files.find(|(file, _)| target.is(file)) {
+    // Prefer a source's own losses when another source path links to it.
+    let mut linked = None;
+    let listed = files.find(|entry| {
+        if !target.is(entry.0) {
+            return false;
+        }
+        if std::fs::symlink_metadata(entry.0).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            linked.get_or_insert(*entry);
+            return false;
+        }
+        true
+    });
+    let lost = match listed.or(linked) {
         Some((file, losses)) => (Some(file), losses),
         None if unlisted.is_empty() || target.real().is_none() || names_it(replaced) => return None,
         None => (None, unlisted),
     };
     let gone = !acknowledged.is_empty() && target.real().is_none();
-    let accepted = gone || names_it(acknowledged) || acknowledged.iter().any(|file| target.is(file));
+    let accepted = gone || names_it(acknowledged) || acknowledged.iter().any(|file| target.is_canonical(file));
     (!accepted).then_some(lost)
 }
 
@@ -278,6 +288,38 @@ mod tests {
         assert_eq!(source.lost(&path("link.svg")).map(|lost| lost.file), Some(real("b.svg")));
         std::fs::remove_file(path("a.svg")).unwrap();
         assert_eq!(source.lost(&path("a.svg")), None, "nothing is left to lose");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_acknowledged_path_that_becomes_a_symlink_asks_again() {
+        let dir = TempDir::new("losses-acknowledged-symlink");
+        let first = dir.join("a.svg");
+        let second = dir.join("b.svg");
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&second, b"b").unwrap();
+        let path = first.to_str().unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(path.into());
+        st.import_losses = vec!["hidden layers".into()];
+        st.other_losses.read(second.to_str().unwrap(), vec!["hidden text".into()]);
+
+        let lost = LossySource::of(st, &json!({})).unwrap().lost(path).unwrap();
+        let answer = json!({"acknowledgeLoss": [lost.file]});
+        assert_eq!(document_losses(st, path, &answer), None);
+        std::fs::remove_file(&first).unwrap();
+        std::os::unix::fs::symlink(&second, &first).unwrap();
+
+        let source = LossySource::of(st, &answer).unwrap();
+        let fresh = source.lost(path).unwrap();
+        assert_eq!(Path::new(&fresh.file), std::fs::canonicalize(&second).unwrap().as_path());
+        assert_eq!(fresh.losses, ["hidden text"]);
+        assert_eq!(document_losses(st, path, &answer), Some(fresh.losses.as_slice()));
+        assert!(source.lost(second.to_str().unwrap()).is_some());
+        let fresh_answer = json!({"acknowledgeLoss": [fresh.file]});
+        assert_eq!(document_losses(st, path, &fresh_answer), None);
     }
 
     /// The files of one save all count as replaced, the document's own among them.

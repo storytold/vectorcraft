@@ -3552,6 +3552,12 @@ impl<'a> ResolvedFile<'a> {
             _ => self.path == other,
         }
     }
+
+    /// Is `other` still a canonical name for this file?
+    pub(super) fn is_canonical(&self, other: &str) -> bool {
+        let other = std::path::Path::new(other);
+        self.real().is_some_and(|real| real_file(other).as_deref() == Some(other) && (real == other || same_identity(real, other)))
+    }
 }
 
 /// Some files that are there, resolved once so that many others can be compared with them as
