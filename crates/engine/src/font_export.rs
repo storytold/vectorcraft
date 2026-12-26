@@ -2401,7 +2401,14 @@ fn letter_boxes(node: &Node, text: &TextObject) -> Vec<Rect> {
     boxes
 }
 
-/// The box of the frame or path of the type `node` when it has a fill or stroke, so that Create Outlines keeps it.
+/// The box of the letters of `text` in one step from its measured ink, or `None` when only some of its art counts or it is
+/// in perspective, where [`letter_boxes`] measures it. Blank type gives `Some(None)`.
+fn whole_ink(node: &Node, text: &TextObject) -> Option<Option<Rect>> {
+    let whole = node.projection().is_none() && text.runs.iter().all(|run| run_has_paint(&run.style));
+    whole.then(|| vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY))
+}
+
+/// The box of the frame or path of the type `node` when it has a visible fill or stroke, as font artwork needs.
 fn painted_frame_bounds(node: &Node) -> Option<Rect> {
     node.type_path_shape().filter(|frame| outline_paint(&frame.appearance).1).and_then(|frame| frame.geometric_bounds())
 }
@@ -2409,14 +2416,12 @@ fn painted_frame_bounds(node: &Node) -> Option<Rect> {
 /// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
 /// when it has no painted letters. Blank type without a painted frame has no box.
 pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject) -> Option<Rect> {
-    let letters = if let Some(projection) = node.projection() {
-        letter_boxes(node, text)
-            .into_iter()
-            .reduce(|a, b| a.union(b))
-            .or_else(|| vectorcraft_text::envelope_ink(text, text.xf, Some((projection, Affine::IDENTITY))))
-    } else {
-        vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY)
-    };
+    let letters = whole_ink(node, text).unwrap_or_else(|| {
+        letter_boxes(node, text).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
+            let projection = node.projection().map(|projection| (projection, Affine::IDENTITY));
+            vectorcraft_text::envelope_ink(text, text.xf, projection)
+        })
+    });
     craft_geom::union_opt(letters, painted_frame_bounds(node))
 }
 
@@ -2429,13 +2434,9 @@ fn type_boxes(doc: &Document, node: &Node, text: &TextObject, layout: Rect) -> V
             shared != letters && shared.width() > 0. && shared.height() > 0.
         })
     };
-    let mut boxes = if node.projection().is_none() && text.runs.iter().all(|run| run_has_paint(&run.style)) {
-        match vectorcraft_render::effects::preview::text_ink_in(text, Affine::IDENTITY) {
-            Some(letters) if crossed(letters) => letter_boxes(node, text),
-            letters => letters.into_iter().collect(),
-        }
-    } else {
-        letter_boxes(node, text)
+    let mut boxes = match whole_ink(node, text) {
+        Some(letters) if !letters.is_some_and(crossed) => letters.into_iter().collect(),
+        _ => letter_boxes(node, text),
     };
     boxes.extend(painted_frame_bounds(node));
     if boxes.is_empty() {

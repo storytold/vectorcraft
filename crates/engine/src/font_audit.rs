@@ -1151,11 +1151,14 @@ mod tests {
             let holds = letters.inflate(1., 1.);
             assert_ne!(holds.union(layout), holds, "{case}: the layout box {layout:?} reaches past {holds:?}");
             let cuts = Rect { x1: letters.x1 - 1., ..holds };
+            let node = live.layers[0].children().and_then(|children| children.first()).ok_or_else(|| bad("audit", "Expected type."))?;
+            assert_eq!(node.projection().is_some(), case == "perspective", "{case}");
             for (state, doc) in [("live", &live), ("outlined", &outlined)] {
-                let outside =
-                    |board| audit(&with_board(doc, board), false, &Features::default()).map(|found| messages(&found, 'O').contains(&OUTSIDE));
-                assert!(!outside(holds)?, "{case}, {state}: the letters fit {holds:?}");
-                assert!(outside(cuts)?, "{case}, {state}: the letters pass the right edge of {cuts:?}");
+                let fits = audit(&with_board(doc, holds), false, &Features::default())?;
+                assert!(!messages(&fits, 'O').contains(&OUTSIDE), "{case}, {state}: the letters fit {holds:?}");
+                assert_eq!(messages(&fits, 'O').contains(&"Convert the artwork to paths."), state == "live", "{case}, {state}");
+                let passes = audit(&with_board(doc, cuts), false, &Features::default())?;
+                assert!(messages(&passes, 'O').contains(&OUTSIDE), "{case}, {state}: the letters pass the right edge of {cuts:?}");
             }
         }
         Ok(())

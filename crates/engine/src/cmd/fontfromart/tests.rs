@@ -1,4 +1,5 @@
 use super::*;
+use craft_geom::PathData;
 
 /// A document of `width` by `height` points with one empty artboard.
 fn session(width: f64, height: f64) -> Session {
@@ -170,6 +171,28 @@ fn turned_type_stands_on_the_baseline_after_create_outlines() {
     s.execute("type.createOutlines", &json!({})).unwrap();
     let letters = doc(&s).layers.iter().find_map(|layer| layer.geometric_bounds()).unwrap();
     assert!((letters.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letters:?} on {board:?}");
+}
+
+/// Letters without paint do not become art, so they do not move the painted ones off the baseline.
+#[test]
+fn unpainted_letters_do_not_place_the_type() {
+    let mut s = session(600., 400.);
+    let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "O\nO", "size": 100})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Clear a letter", |d, _| {
+        if let Some(NodeKind::Text(text)) = d.node_mut(NodeId(id)).map(|node| &mut node.kind) {
+            let painted = text.first_style();
+            let unpainted = vectorcraft_doc::CharStyle { fill: vectorcraft_color::Paint::None, ..painted.clone() };
+            text.runs = vec![vectorcraft_doc::TextRun::new("O", painted), vectorcraft_doc::TextRun::new("\nO", unpainted)];
+        }
+        Ok(())
+    })
+    .unwrap();
+    let reply = s.execute(ADD, &json!({"characters": "O", "ids": [id]})).unwrap();
+    let (_, board) = placed(&s, &reply, 'O');
+    let NodeKind::Text(text) = &doc(&s).node(NodeId(id)).unwrap().kind else { panic!("the art is still type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    let letter = PathData::from_bezpath(&layout.glyphs[0].outline).transformed(text.xf).bounds().unwrap();
+    assert!((letter.y1 - (board.y0 + 0.8 * board.height())).abs() < 0.01, "{letter:?} on {board:?}");
 }
 
 #[test]
