@@ -1,0 +1,17 @@
+//! What the engine's commands share with the feature crates below the engine: the layout refresh of edited
+//! type, and helpers that make, place and paint art.
+//!
+//! Nothing here knows a session or reads a command's params. The engine re-exports each item where its
+//! commands use it.
+#![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
+
+mod art;
+mod text_file;
+pub mod type_layout;
+
+pub use art::{
+    char_stroke_scale, clip_group, default_black, default_white, doc_cms, doc_profiles, each_mut, is_tiled, overrides_tiles, place_override_tiles,
+    placed, plain_shape, scale_layer, unplaced,
+};
+pub use text_file::utf16_order_without_mark;

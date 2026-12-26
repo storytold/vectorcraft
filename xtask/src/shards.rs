@@ -143,6 +143,7 @@ pub const GROUPS: &[Group] = &[
             "vectorcraft-mcp",
             "xtask",
             "vectorcraft-eps",
+            "vectorcraft-eps-read",
             "vectorcraft-render",
             "vectorcraft-three-d",
             "vectorcraft-engine-tests-files",

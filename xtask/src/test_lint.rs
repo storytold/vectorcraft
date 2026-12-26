@@ -326,7 +326,7 @@ pub const SOURCE_AUDITS: &[&str] = &[
     "crates/plugins/tests/grant_sites.rs",
     "crates/ui-egui/src/i18n/tests.rs",
     "crates/ui-egui/src/icons.rs",
-    "crates/eps/src/import/tests_generators.rs",
+    "crates/eps-read/src/import/tests_generators.rs",
 ];
 
 /// Variables the shared gate workflow and its setup action set on every leg, besides those named
