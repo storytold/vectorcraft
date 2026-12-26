@@ -4213,14 +4213,25 @@ fn blends_as_compound_shape(a: &Node, b: &Node) -> bool {
 /// left out of it, as a hidden member and a guide are.
 type MemberMode = Option<ShapeMode>;
 
-/// The modes of the members of compound shape `n`. The first one that is not left out starts the
-/// area, whatever its own mode is, so it is added.
+/// Can shown member `n` of a compound shape give a shape to the area of a step? An image and a plain
+/// group of images give none. A compound shape gives its area, also an empty one, and the hidden objects
+/// and guides in a plain group count, since the steps draw them.
+fn member_gives_shape(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Image(_) => false,
+        NodeKind::Group { children, .. } => n.is_compound_shape() || children.iter().any(|child| member_gives_shape(child)),
+        _ => true,
+    }
+}
+
+/// The modes of the members of compound shape `n`. The first one that gives a shape starts the area,
+/// whatever its own mode is, so it is added, as are the shown members below it.
 fn member_modes(n: &Node) -> Vec<MemberMode> {
     let mut started = false;
     let mode = |m: &Arc<Node>| {
         let shown = m.visible && !m.is_guide();
         let mode = if started { m.extras().shape_mode } else { ShapeMode::Add };
-        started |= shown;
+        started |= shown && member_gives_shape(m);
         shown.then_some(mode)
     };
     n.children().into_iter().flatten().map(mode).collect()
@@ -17664,8 +17675,8 @@ mod tests {
         assert_eq!((step_modes(&lerp.at(0.25)), step_modes(&lerp.at(0.75))), (vec![Some(Add), None], vec![Some(Add), Some(Subtract)]));
     }
 
-    /// The backmost shown member of a compound shape starts its area whatever its mode is, so the
-    /// steps add it: with the member below it hidden, a subtracting member cuts no hole in them.
+    /// With the square below it hidden, a subtracting square starts the compound shape's area.
+    /// The steps add it, so it cuts no hole.
     #[test]
     fn the_first_shown_member_of_a_compound_shape_is_added_in_the_steps() {
         use ShapeMode::Subtract;
@@ -17675,6 +17686,30 @@ mod tests {
         let lerp = Lerp::new(&shape, &one, (None, None));
         assert_eq!(step_modes(&lerp.at(0.25)), [None, Some(ShapeMode::Add)]);
         assert_eq!(step_modes(&lerp.at(0.75)), [Some(ShapeMode::Add); 2]);
+    }
+
+    /// An image and a group containing only an image stay shown without starting the area.
+    #[test]
+    fn the_first_shown_member_that_gives_a_shape_is_added_in_the_steps() {
+        use ShapeMode::{Add, Intersect};
+        let image = Node::new(
+            NodeId(1),
+            NodeKind::Image(Box::new(crate::ImageObject {
+                key: "image".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        let image_group = group_of(vec![image.clone()]);
+        let shape = compound_shape_of(vec![(image, Intersect), (image_group, Intersect), (filled_square(20.0, 20.0, 40.0), Intersect)], Color::BLACK);
+        let one = compound_shape_of(vec![(filled_square(200.0, 0.0, 40.0), Add)], Color::BLACK);
+        let lerp = Lerp::new(&shape, &one, (None, None));
+        assert_eq!(step_modes(&lerp.at(0.75)), [Some(Add), Some(Add), Some(Add)]);
+        assert_eq!(step_modes(&lerp.at(0.25)), [Some(Add), Some(Add), Some(Add)]);
     }
 
     /// Smooth Color compares the paint of the compound shapes, which the steps show, and not that of
