@@ -39,6 +39,9 @@ pub(super) struct MeshPlates {
     process: [bool; 4],
     /// A stop that prints each spot ink.
     spots: Vec<vectorcraft_color::GradientStop>,
+    /// Whether the mesh is Registration tints and paper white ([`registration_tints`]): its white
+    /// pieces print 0% of Registration, which is on every plate.
+    registration: bool,
 }
 
 /// The points of the patches of valid mesh `m` that show: those with a corner above 0% opacity.
@@ -564,20 +567,22 @@ impl Exporter<'_> {
 
     /// The plates that the flat pieces `art` of gradient mesh `m` set where the mesh overprints: those of
     /// the inks of its points, as in the shading of an opaque mesh ([`Self::mesh_spots`]), so that a piece
-    /// without one of the inks knocks it out. Patches at 0% opacity do not count ([`shown_points`]). Every
-    /// process plate where that shading knocks out, and where the inks fit in no DeviceN space. A piece
-    /// whose mixed color separates into other inks adds them, and it warns, as it does for a piece written
-    /// in RGB or Lab. `None` where the mesh does not overprint, and in PDF/A, where flat process colors set
-    /// every process plate.
+    /// without one of the inks knocks it out. Patches at 0% opacity do not count ([`shown_points`]). The
+    /// white pieces of a mesh of Registration set every plate, spot ones included. Every process plate
+    /// where that shading knocks out, and where the inks fit in no DeviceN space. A piece whose mixed
+    /// color separates into other inks adds them, and it warns, as it does for a piece written in RGB or
+    /// Lab. `None` where the mesh does not overprint, and in PDF/A, where flat process colors set every
+    /// process plate.
     #[inline(never)]
     pub(super) fn mesh_plates(&mut self, m: &vectorcraft_doc::live::GradientMesh, art: &Node) -> Option<MeshPlates> {
         if !self.keeps_inks_below() || self.out.standard == Standard::PdfA2b || !m.is_valid() {
             return None;
         }
-        let every = MeshPlates { process: [true; 4], spots: vec![] };
         let shown = shown_points(m);
+        let registration = registration_tints(&shown).is_some();
+        let every = MeshPlates { process: [true; 4], spots: vec![], registration };
         let points = mesh_points(&shown);
-        if registration_tints(&shown).is_some() || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
+        if registration || self.spot_stops(&points).or_else(|| self.overprinting_stops(&points)).is_none() {
             return Some(every);
         }
         let doc = self.doc;
@@ -616,7 +621,7 @@ impl Exporter<'_> {
         if knocks_out || process != own {
             self.warn_gradient_knocks_out();
         }
-        let plates = MeshPlates { process, spots };
+        let plates = MeshPlates { process, spots, registration };
         // The inks that mixed pieces add can be more than a DeviceN space holds.
         let white = self.piece_color(&Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), &plates);
         Some(if white.is_some() { plates } else { every })
@@ -642,6 +647,9 @@ impl Exporter<'_> {
         let link = swatch.as_deref();
         if link == Some(REGISTRATION) {
             return None;
+        }
+        if plates.registration && paper(color) {
+            return Some(self.solid(&Color::BLACK, Some(REGISTRATION), 0.0));
         }
         let spot = link.is_some_and(|n| self.doc.swatch(n).is_some_and(|w| w.spot));
         if !spot {

@@ -763,6 +763,19 @@ fn the_white_pieces_of_a_see_through_mesh_of_one_spot_ink_print_no_tint_of_it() 
     assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
 }
 
+/// Every piece of a mesh of Registration and paper white is in the Separation space of every plate, the white
+/// ones at 0% of it.
+#[test]
+fn the_white_pieces_of_a_see_through_registration_mesh_set_every_plate() {
+    let art = two_patches(&Paint::solid(NONE), &Paint::registration(), 0.5);
+    let r = export_with_report(&brushed(art, |st| st.overprint = true), &options()).unwrap();
+    let pdf = text(&r);
+    assert!(pdf.contains("/Separation/All"), "{pdf}");
+    assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{pdf}");
+    assert!(!pdf.contains("0 0 0 0 k"), "{pdf}");
+    assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{:?}", r.warnings);
+}
+
 #[test]
 fn the_pieces_of_a_see_through_mesh_that_does_not_overprint_stay_in_cmyk() {
     let art = two_patches(&Paint::solid(NONE), &Paint::solid(CYAN), 0.5);
