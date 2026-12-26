@@ -253,7 +253,7 @@ impl ReadText {
     fn texts_with(
         &mut self,
         data: &[u8],
-        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        paints: std::collections::HashMap<String, Arc<ai::TypePaint>>,
         mode: vectorcraft_doc::ColorMode,
         page_widths: &vectorcraft_pdf::PageWidths,
     ) -> Option<&Texts> {
@@ -989,6 +989,8 @@ pub(super) fn build_weighing(
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
+        // A style's swatch link takes the room that the type left.
+        texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
@@ -4126,6 +4128,7 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
+            in_symbol: false,
         };
         let held = |key_text: usize, own_text: usize, pieces: usize| {
             let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
@@ -6714,6 +6717,7 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
+            in_symbol: false,
         };
         let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
         assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);

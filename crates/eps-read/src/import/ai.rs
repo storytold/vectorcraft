@@ -31,6 +31,7 @@ mod paint;
 mod palette;
 mod read;
 mod style;
+mod type_paint;
 
 use std::io::Read as _;
 
@@ -83,7 +84,7 @@ pub(crate) use read::with_image_limits;
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
     MAX_ON_PATH_RECORDS, MAX_ON_PATH_TAGGED, MAX_PATTERNS, MAX_SYMBOLS, ON_PATH_NAME, ParsedStyle, designs_read_within, parse_art_style,
-    parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
+    parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, read_parsed_style, read_style_list, symbol_art_member,
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
@@ -97,6 +98,11 @@ pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
 pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
+#[cfg(test)]
+pub(crate) use type_paint::MAX_TYPE_PAINT;
+#[cfg(any(test, feature = "work-count"))]
+pub use type_paint::with_type_paint_limit;
+pub use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};
 
 #[cfg(test)]
 pub(super) mod tests;

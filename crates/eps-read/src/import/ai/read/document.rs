@@ -5,8 +5,8 @@ use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
-    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
-    Structure, Swatch, Tok, Unit, Unread, V, obj,
+    Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, FilePaints, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point,
+    Reader, Rect, Structure, Swatch, Tok, TypePaint, Unit, Unread, V, obj,
 };
 use crate::import::ai::NameEncoding;
 use vectorcraft_doc::graph::{MAX_GRAPH_CATEGORIES, MAX_GRAPH_CSV, MAX_GRAPH_SERIES, drop_blank_data, value_csv};
@@ -2289,7 +2289,7 @@ impl<'a> Reader<'a> {
         // the document and type in a symbol into the symbol's space, each as its own place goes.
         // With them, those styles' swatch colors.
         let art = Affine::IDENTITY;
-        let text_paints = self
+        let type_paints: Vec<(String, Paint)> = self
             .styles
             .iter()
             .filter_map(|(style, st)| {
@@ -2299,6 +2299,10 @@ impl<'a> Reader<'a> {
             })
             .chain(type_colors)
             .collect();
+        // With them, those styles' gradients, each read only for characters that name its style.
+        let file = Arc::new(FilePaints::new(self.gradients, self.global_names, renamed, art));
+        let type_gradients = self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
+        let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         let mut envelopes_drawn = self.envelopes_drawn;
         take_envelope_properties(&mut envelopes_drawn, &doc);
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);

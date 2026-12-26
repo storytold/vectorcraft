@@ -135,11 +135,11 @@
 //!   for area type and type on a path with its frame's path (`/Art :` … `; /ConfiningPath ,`), and
 //!   the text document after the document data (`%AI11_BeginTextDocument`, see
 //!   `writer::texts`), in the form the reader's `ate.rs` reads: the characters, the fonts, sizes,
-//!   leading, tracking, kerning, language, baseline shift, scales, solid and pattern fills and
-//!   strokes and capitals of each run (a pattern as black that names an art style of one paint,
-//!   `/SimpleStyle :`, which holds the pattern and its place in the document or in the symbol the
-//!   type is in), the alignment, indents, spacing, hyphenation, justification options, tab
-//!   stops and direction of each paragraph, and the frame:
+//!   leading, tracking, kerning, language, baseline shift, scales, solid, pattern and gradient fills
+//!   and strokes and capitals of each run (a pattern or gradient as black that names an art style of
+//!   one paint, `/SimpleStyle :`, which holds the pattern or gradient and its place in the document,
+//!   a pattern's in the symbol the type is in), the alignment, indents, spacing, hyphenation,
+//!   justification options, tab stops and direction of each paragraph, and the frame:
 //!   point type's point and matrix, area type's frame, rows, columns, gutters and first baseline,
 //!   type on a path's path and span, vertical type, and the frames a threaded story flows through.
 //! - Symbols, as the reader reads them ([`crate::import`]'s `.ai` reader, `read.rs`): every symbol
@@ -242,8 +242,9 @@
 //! loss a warning: type the text document can't hold (threaded in opacity masks or there with
 //! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
 //! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
-//! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
-//! as a pattern, an appearance of its own that no art style holds or
+//! and type on a path, inline graphics, ruby, gradient paint in a symbol's definition or an envelope's
+//! contents, paint of a pattern that can't be written as a pattern or of a gradient that can't be
+//! written as a gradient, an appearance of its own that no art style holds or
 //! that is on type in perspective, a graph, an envelope, an opacity mask or a symbol or on a large canvas, a thread with
 //! such a frame) as its outlines and its inline graphics'
 //! art, the character and paragraph attributes the text document doesn't hold, freeform gradients as

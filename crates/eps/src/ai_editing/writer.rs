@@ -1,5 +1,6 @@
 //! The program's art and swatches (see [`super`] for the form).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
@@ -101,7 +102,7 @@ pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), gradient-painted type in a symbol's definition or an envelope's contents, type painted with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), type with inline graphics or ruby, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -3022,22 +3023,27 @@ impl<'a> Writer<'a> {
             self.outlined += 1;
             return self.outlined_text(n, xy);
         }
-        // The art styles that hold the swatch links of its colors and its patterns, those of a whole
-        // thread with the first of its frames written ([`Self::plan_thread`]). Type with a pattern
-        // that no style holds is written as its outlines.
+        // The art styles that hold the swatch links of its colors, its patterns and its gradients, those
+        // of a whole thread with the first of its frames written ([`Self::plan_thread`]). Type with a
+        // pattern or gradient that no style holds is written as its outlines ([`Self::held_texts`]).
+        let paint_bytes = self.texts.paint_bytes;
         let placed = if let Some(thread) = thread {
             self.placed_in_thread(thread, n.id)
-        } else if !self.paints_held(&[t]) {
-            None
-        } else if in_mask {
-            // Type whose attributes the text document can't all hold (a painted frame, say) would
-            // change what its mask shows.
-            self.texts.add_whole(t, self.canvas).map(|story| ((story, 0), false))
+        } else if let Some(own) = self.held_texts(&[t]).and_then(|held| held.into_iter().next()) {
+            if in_mask {
+                // Type whose attributes the text document can't all hold (a painted frame, say) would
+                // change what its mask shows.
+                self.texts.add_whole(&own, self.canvas).map(|story| ((story, 0), false))
+            } else {
+                self.texts.add(&own, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(&own)))
+            }
         } else {
-            self.texts.add(t, self.canvas).map(|story| ((story, 0), self.texts.take_lost() || self.texts.loses(t)))
+            None
         };
         let Some(((story, frame), lost)) = placed else {
-            // The text document can't hold it: the outlines count their own objects.
+            // The text document can't hold it: the outlines count their own objects, and leave the
+            // room for the paints of type to other type.
+            self.texts.paint_bytes = paint_bytes;
             self.objects -= stub;
             self.painted -= stub;
             self.copied_anchors -= copied_anchors;

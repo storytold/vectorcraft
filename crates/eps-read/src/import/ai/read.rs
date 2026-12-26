@@ -167,6 +167,7 @@ use super::super::graphics::HAIRLINE;
 use super::lex::{Lexer, Tok};
 use super::obj::{self, NameEncoding, Obj, V};
 use super::paint::{self, Global, GradientDef, Instance, Named, ShownNames};
+use super::type_paint::{FilePaints, TypePaint};
 use crate::ps;
 
 mod art;
@@ -204,7 +205,9 @@ pub(crate) use on_path::on_path_measured;
 pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, read_parsed_style, read_style_list,
+};
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
@@ -293,10 +296,10 @@ pub struct Structure {
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
-    /// of the art style that gives each: the styles that are one paint, a pattern this read,
-    /// placed in art space, or a color linked to its swatch at its tint (see
+    /// of the art style that gives each: the styles that are one paint, a pattern this read or a
+    /// gradient, placed in art space, or a color linked to its swatch at its tint (see
     /// `ate::Texts::with_paints`).
-    pub text_paints: HashMap<String, Paint>,
+    pub text_paints: HashMap<String, Arc<TypePaint>>,
     /// The widths a `.ai`'s PDF part gives the characters of its fonts, which tell installed copies
     /// of a font apart for type whose font record keeps no version (see
     /// `ate::Texts::with_page_widths`): none until the importer sets them.

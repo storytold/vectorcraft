@@ -888,7 +888,8 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
     );
     for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
         let r = read_ok(&format!("{model}{styles}{}", layer("")));
-        assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(ink), "{model}");
+        let taken = r.text_paints.get("Inked").and_then(|p| p.copy(Affine::IDENTITY));
+        assert_eq!(taken.as_ref().and_then(Paint::color), Some(ink), "{model}");
     }
 }
 
