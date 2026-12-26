@@ -2628,11 +2628,13 @@ fn placed_repeater(d: &mut Document, key: &str, id: u64, xf: Affine) -> Node {
     placed_in(d, key, id, xf, (Document::new(100.0, 100.0), distorted_repeater(900)))
 }
 
-/// The boxes of the paths that a writer expands `n`, an object of `d`, into.
+/// The boxes of the painted paths that a writer expands `n`, an object of `d`, into.
 fn written_boxes(d: &Document, n: &Node) -> Vec<Rect> {
     let mut boxes = vec![];
     crate::expand_live_deep(Some(d), n).walk(&mut |c| {
-        if let NodeKind::Path { path, .. } = &c.kind {
+        if let NodeKind::Path { path, .. } = &c.kind
+            && (c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke())
+        {
             boxes.extend(path.bounds());
         }
     });
