@@ -88,13 +88,18 @@ fn tiny_stretched_type_keeps_a_far_tiling_pattern_on_its_stroke() {
     assert_similar(&canvas, &render_artboard(&import(&report.bytes).unwrap()), 24.0, 0.003);
 }
 
-/// A pattern placed past the PDF number limits is written as its tiles, and the stroke they fill
-/// keeps its shape too.
+/// A pattern whose tile is past the PDF number limits is written as its tiles, and the stroke they
+/// fill keeps its shape too.
 #[test]
 fn tiny_stretched_type_keeps_a_pattern_stroke_written_as_tiles() {
-    // A whole number of 6-unit tiles away: more than 1e9 in the space of the tiny type.
-    let far = Some(Affine::translate((1.2e12, 0.0)));
-    let report = export_with_report(&stretched_o(0.014, far), &PdfOptions::default()).unwrap();
+    // The same dots from a tile 6e9 units wide, which no whole period brings within the limits.
+    let unit = 1e9;
+    let mut d = stretched_o(0.014, Some(Affine::scale(unit.recip())));
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let dot = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 3.0 * unit, 3.0 * unit)), black);
+    let dots = &mut d.patterns[0];
+    (dots.art, dots.tile) = (vec![Arc::new(dot)], Rect::new(0.0, 0.0, 6.0 * unit, 6.0 * unit));
+    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
     assert!(report.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", report.warnings);
     let canvas = render_artboard(&stretched_o(14.0, Some(Affine::IDENTITY)));
     assert!(canvas.ink() > 200, "the stroke shows on the canvas");

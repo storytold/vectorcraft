@@ -18,32 +18,42 @@ use super::{
 /// and disabled opacity masks do not count. The root of a symbol's or mask's art is drawn when it is
 /// hidden too, and so can the objects of a blend be.
 fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
+    use std::borrow::Cow;
+
     let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
-    let (mut left, mut symbols, mut masks) = (vec![(n, n.visible)], HashSet::new(), HashSet::new());
-    while let Some((n, shown)) = left.pop() {
-        if !shown {
-            continue;
+    // The art left to look at, and the symbols looked at: each once as it is and once for each instance
+    // that changes its art, so that symbols that hold one another end.
+    let (mut arts, mut symbols) = (vec![Cow::Borrowed(n)], HashSet::new());
+    let mut root_shown = n.visible;
+    while let Some(art) = arts.pop() {
+        let (mut left, mut masks) = (vec![(&*art, root_shown)], HashSet::new());
+        root_shown = true;
+        while let Some((n, shown)) = left.pop() {
+            if !shown {
+                continue;
+            }
+            if n.appearance.items.iter().any(shows)
+                || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)))
+            {
+                return true;
+            }
+            let changed = !n.extras().symbol_overrides.is_empty();
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && let Some(s) = doc.symbols.iter().find(|s| s.name == *symbol)
+                && symbols.insert((s.name.as_str(), changed.then_some(n.id)))
+            {
+                arts.push(if changed { Cow::Owned(vectorcraft_doc::symbol_overrides::dynamic_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) });
+            }
+            if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled && masks.insert(address(&m.art))) {
+                left.push((&*m.art, true));
+            }
+            // A compound path paints its members' shapes with its own fills and strokes.
+            if matches!(n.kind, NodeKind::Compound { .. }) {
+                continue;
+            }
+            let in_blend = matches!(n.kind, NodeKind::Blend { .. });
+            left.extend(n.children().into_iter().flatten().map(|c| (&**c, c.visible || in_blend)));
         }
-        if n.appearance.items.iter().any(shows)
-            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)))
-            || n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none()))
-        {
-            return true;
-        }
-        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && symbols.insert(symbol.as_str())
-        {
-            left.extend(doc.symbols.iter().find(|s| s.name == *symbol).map(|s| (&*s.art, true)));
-        }
-        if let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled && masks.insert(address(&m.art))) {
-            left.push((&*m.art, true));
-        }
-        // A compound path paints its members' shapes with its own fills and strokes.
-        if matches!(n.kind, NodeKind::Compound { .. }) {
-            continue;
-        }
-        let in_blend = matches!(n.kind, NodeKind::Blend { .. });
-        left.extend(n.children().into_iter().flatten().map(|c| (&**c, c.visible || in_blend)));
     }
     false
 }
@@ -2578,6 +2588,20 @@ mod tests {
         d.symbols.push(Symbol { name: "S".into(), art: Arc::new(line(false)), dynamic: false });
         let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
         assert!(shows_stroke(&d, &instance));
+        // An instance can take the stroke away, or give one to another symbol's art.
+        let plain = Node::path(NodeId(6), shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)), {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().paint = Paint::None;
+            look
+        });
+        d.symbols.push(Symbol { name: "Plain".into(), art: Arc::new(plain), dynamic: true });
+        let repainted = |symbol: &str, stroke: Paint| {
+            let mut n = Node::new(NodeId(7), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { stroke: Some(stroke), ..Default::default() }];
+            n
+        };
+        assert!(!shows_stroke(&d, &repainted("S", Paint::None)));
+        assert!(shows_stroke(&d, &repainted("Plain", Paint::solid(vectorcraft_color::Color::BLACK))));
     }
 
     #[test]
