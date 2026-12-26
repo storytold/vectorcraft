@@ -3652,7 +3652,10 @@ symbols and Calligraphic and Scatter brushes stay as they are in the newer form.
 are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray).
 In `"15"` and `"14"`, strokes with a gradient are written as filled outlines. In `"14"`, artboard names of your own are
 left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
-and gradient meshes with see-through points as their drawn look. Each of these gives a warning. An older version is refused with
+and gradient meshes with see-through points as their drawn look. Each of these gives a warning. In a CMYK document,
+the newer form and those of `"16"` and `"15"` too write a stroke with an Art brush in Tints or in Tints
+and Shades as the brush's art, with a warning, where its RGB or Lab colors would mix to other colors when
+the editing copy holds them in CMYK. An older version is refused with
 `editingData: false`, for a `.ait` file, and for more than 100 artboards or artboards that don't fit together in
 16,381 pt by 16,381 pt. An export and `serialize` also refuse a choice that leaves artboards out; a save writes
 every artboard. VectorCraft opens the document it carries, which is unchanged.
