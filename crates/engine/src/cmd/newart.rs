@@ -22,8 +22,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint, cms};
+use vectorcraft_color::{BlendMode, Paint, cms};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeKind, StrokeLayer};
+pub(crate) use vectorcraft_engine_art::default_black;
 use vectorcraft_tools::PaintDefaults;
 
 /// The object new art takes its appearance from, with that appearance
@@ -744,22 +745,6 @@ pub(crate) fn reset(s: &mut Session) {
     if let Some(g) = style {
         s.paint.patterns.look_taken(true, true);
         s.take_new_art(style_look(&g), 1.0, BlendMode::Normal, None, false);
-    }
-}
-
-/// The shipped black for this color mode: process black in a print document.
-pub(crate) fn default_black(mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::BLACK,
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
-    }
-}
-
-/// The shipped white for this color mode: no ink in a print document.
-pub(crate) fn default_white(mode: ColorMode) -> Color {
-    match mode {
-        ColorMode::Rgb => Color::WHITE,
-        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 0.0),
     }
 }
 

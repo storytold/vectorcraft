@@ -1,13 +1,4 @@
-use super::edit::{regenerate, spec_of, target};
-use super::series::{switch_xy, transpose};
-use super::{Document, EngineError, GraphKind, GraphSpec, NodeId, Result, Session, Value, bad, json, switch_or, text_param};
-pub(crate) use vectorcraft_doc::graph::parse_csv;
-
-// ---------- data ----------
-
-pub(super) fn to_csv(g: &GraphSpec) -> String {
-    g.to_csv()
-}
+use super::{GraphSpec, Value, json};
 
 // ---------- graph data files ----------
 
@@ -23,7 +14,7 @@ const SHEET_CELL: usize = 256;
 
 /// A graph data file's bytes as text: UTF-16 with its byte-order mark (spreadsheets' "Unicode
 /// Text"), else UTF-16 without one when the bytes hold NUL bytes and Import Data Sets' rule gives
-/// them a byte order ([`crate::cmd::utf16_order_without_mark`]), else UTF-8 with or without one.
+/// them a byte order ([`super::utf16_order_without_mark`]), else UTF-8 with or without one.
 /// UTF-16 is read as it is after a byte-order mark: an odd last byte is left out, and an unpaired
 /// surrogate reads as U+FFFD.
 pub fn graph_data_text(bytes: &[u8]) -> String {
@@ -35,7 +26,7 @@ pub fn graph_data_text(bytes: &[u8]) -> String {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
         [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => match bytes.contains(&0).then(|| crate::cmd::utf16_order_without_mark(bytes)).flatten() {
+        _ => match bytes.contains(&0).then(|| super::utf16_order_without_mark(bytes)).flatten() {
             Some(le) => utf16(bytes, le),
             None => String::from_utf8_lossy(bytes).into_owned(),
         },
@@ -214,102 +205,15 @@ pub fn graph_data_from_grid(grid: &[Vec<String>]) -> Value {
     json!({ "series": series, "categories": categories, "rows": values })
 }
 
-/// The graph value (the CSV form [`apply_csv`] reads) of a graph data file's bytes, read as Graph
-/// Data's Import Data reads the file into its sheet and Apply sends the sheet: so applying the
-/// value gives a graph the data that Import Data and Apply give it.
-pub(crate) fn graph_csv_from_file(bytes: &[u8]) -> Result<String> {
-    let data = graph_data_from_grid(&graph_grid_from_text(&graph_data_text(bytes)));
-    let mut spec = GraphSpec::default();
-    apply_data(&mut spec, &data, "dataset.import")?;
-    Ok(spec.to_csv())
-}
-
-/// Apply CSV graph data to the graph root `id` and rebuild its art (Variables data merge), as `graph.setData` with
-/// `csv` does. Data the graph already holds leaves the graph as it is.
-pub(crate) fn apply_csv(d: &mut Document, id: NodeId, csv: &str) -> Result<()> {
-    let Some(node) = d.node(id) else {
-        return Err(EngineError::NoNode(id));
-    };
-    let Some(current) = node.extras().graph.as_deref() else {
-        return Err(bad("graph.applyCsv", format!("node {} is not a graph", id.0)));
-    };
-    let mut spec = current.clone();
-    apply_data(&mut spec, &json!({ "csv": csv }), "graph.applyCsv")?;
-    keep_right_series(&mut spec);
-    if spec == *current {
-        return Ok(());
-    }
-    regenerate(d, id, spec)
-}
-
 /// Drop right-axis series the data no longer has, so a series added later starts on the left.
-fn keep_right_series(g: &mut GraphSpec) {
+pub fn keep_right_series(g: &mut GraphSpec) {
     let count = g.rows.iter().map(Vec::len).max().unwrap_or(0);
     g.right_series.retain(|i| *i < count);
 }
 
-/// Apply the data `p` gives (`csv`, `series`, `categories`, `rows`) to `g`; true when it gave any. A null is read as a
-/// key left out. A `csv` that is not a string, a `series` or `categories` that is not a list, and `rows` that are not
-/// lists of numbers and nulls are errors, and `g` is left as it was.
-pub(super) fn apply_data(g: &mut GraphSpec, p: &Value, cmd: &str) -> Result<bool> {
-    let list = |key: &str| -> Result<Option<&Vec<Value>>> {
-        match p.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::Array(a)) => Ok(Some(a)),
-            Some(v) => Err(bad(cmd, format!("`{key}` must be a list, not {v}"))),
-        }
-    };
-    let csv = text_param(p, "csv", cmd)?;
-    let strings = |a: &Vec<Value>| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>();
-    let series = list("series")?.map(strings);
-    let categories = list("categories")?.map(strings);
-    // A null is a blank cell.
-    let rows = list("rows")?
-        .map(|rows| {
-            rows.iter()
-                .map(|r| {
-                    let bad_row = || bad(cmd, format!("`rows` must be lists of numbers or nulls, not {r}"));
-                    r.as_array()
-                        .ok_or_else(bad_row)?
-                        .iter()
-                        .map(|v| if v.is_null() { Ok(None) } else { v.as_f64().map(|v| Some(v).filter(|v| v.is_finite())).ok_or_else(bad_row) })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
-    let mut changed = false;
-    if let Some(csv) = csv {
-        let (s, c, r) = parse_csv(csv);
-        g.series = s;
-        // Series labels up to the last one given, as Graph Data's sheet keeps them
-        // ([`graph_data_from_grid`]): `to_csv` writes a blank label for each series without one.
-        while g.series.last().is_some_and(String::is_empty) {
-            g.series.pop();
-        }
-        g.categories = c;
-        g.set_cells(r);
-        changed = true;
-    }
-    if let Some(s) = series {
-        g.series = s;
-        changed = true;
-    }
-    if let Some(c) = categories {
-        g.categories = c;
-        changed = true;
-    }
-    if let Some(rows) = rows {
-        g.set_cells(rows);
-        changed = true;
-    }
-    drop_empty_rows(g);
-    Ok(changed)
-}
-
 /// Drop rows with neither a value nor a label; a label-only row stays, its values blank. Each kept row keeps its own
 /// width, so a dropped row wider than the rest adds no blank series.
-fn drop_empty_rows(g: &mut GraphSpec) {
+pub fn drop_empty_rows(g: &mut GraphSpec) {
     let blank: std::collections::HashSet<[usize; 2]> = g.blanks.iter().copied().collect();
     let mut cells: Vec<Vec<Option<f64>>> = g
         .rows
@@ -340,38 +244,4 @@ pub(super) fn fmt_value(v: f64) -> String {
         // A tiny negative rounds to "-0.00"; show it as plain zero like -0.0.
         if s == "-0" { "0".to_string() } else { s }
     }
-}
-
-pub(super) fn set_data(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "graph.setData";
-    let id = target(s, p, C)?;
-    let mut spec = spec_of(s, id)?;
-    let flip = switch_or(p, "transpose", false, C)?;
-    let swap = switch_or(p, "switchXY", false, C)?;
-    if swap && spec.kind != GraphKind::Scatter {
-        return Err(bad(C, "Switch x/y is for scatter graphs"));
-    }
-    // Transpose and Switch x/y act after any new data in the same call.
-    let changed = apply_data(&mut spec, p, C)?;
-    if flip {
-        // The categories become series: at most as many as a graph has series.
-        if spec.cells().len() > vectorcraft_doc::MAX_GRAPH_SERIES {
-            return Err(bad(
-                C,
-                format!("a graph has at most {} series, so it transposes with at most that many categories", vectorcraft_doc::MAX_GRAPH_SERIES),
-            ));
-        }
-        transpose(&mut spec);
-        drop_empty_rows(&mut spec);
-    }
-    if swap {
-        switch_xy(&mut spec);
-    }
-    if !(changed || flip || swap) {
-        // Blank cells come back as null, so the rows can be edited and sent back as they are.
-        return Ok(json!({ "csv": to_csv(&spec), "series": spec.series, "categories": spec.categories, "rows": spec.cells() }));
-    }
-    keep_right_series(&mut spec);
-    s.edit("Graph Data", |d, _| regenerate(d, id, spec))?;
-    Ok(json!({ "id": id.0 }))
 }

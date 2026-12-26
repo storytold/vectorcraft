@@ -30,7 +30,7 @@ pub(crate) enum Role {
 
 /// The color a graph draws a part with by default, in an RGB document and in a CMYK one.
 #[derive(Clone, Copy)]
-pub(crate) struct Defaults {
+pub struct Defaults {
     rgb: Color,
     cmyk: Color,
 }
@@ -41,12 +41,12 @@ impl Defaults {
     }
 
     /// The default that `paint` is, in either color mode.
-    pub(crate) fn shown(self, paint: &Paint) -> Option<Color> {
+    pub fn shown(self, paint: &Paint) -> Option<Color> {
         [self.rgb, self.cmyk].into_iter().find(|c| *paint == Paint::solid(*c))
     }
 
     /// The default of the color mode that `color`'s model is for.
-    pub(crate) fn like(self, color: &Color) -> Option<Color> {
+    pub fn like(self, color: &Color) -> Option<Color> {
         match color {
             Color::Rgb { .. } => Some(self.rgb),
             Color::Cmyk { .. } => Some(self.cmyk),
@@ -58,7 +58,7 @@ impl Defaults {
 /// `visit` each paint graph `g` keeps for its series, labels and lines, with the default colors of the part it paints. A
 /// kept paint equal to one of them can be there only because the graph keeps a size, a weight or an opacity with it. Paints
 /// that have no default, and a legend fill of the labels' own, come without.
-pub(crate) fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Paint, Option<Defaults>)) {
+pub fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Paint, Option<Defaults>)) {
     let kinds: Vec<GraphKind> = (0..g.series_paints.len()).map(|i| g.series_kind(i)).collect();
     for ((i, p), kind) in g.series_paints.iter_mut().enumerate().zip(kinds) {
         let gray = Defaults::of(|mode| default_series_color(i, mode));
@@ -103,7 +103,7 @@ pub(crate) fn each_kept_paint(g: &mut GraphSpec, visit: &mut dyn FnMut(&mut Pain
 /// about to draw `g` again. Every way a graph with the other mode's defaults comes to be in a document goes through here:
 /// a paste, a placed file or a library, also in the art of a symbol, pattern, brush or graph design; Document Color Mode
 /// without a conversion; and a file saved before the defaults followed the color mode.
-pub(super) fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
+pub fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
     each_kept_paint(g, &mut |paint, defaults| {
         if let Some(d) = defaults
             && d.shown(paint).is_some()
@@ -143,7 +143,7 @@ pub(super) fn label_style(g: &GraphSpec, role: Role, mode: ColorMode) -> CharSty
     let within = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
     let stretch = type_stretch(g);
     let least = (MIN_SHOWN_SIZE / stretch).min(MIN_SHOWN_SIZE);
-    let widest = (10000.0 * stretch).min(crate::MAX_COORD);
+    let widest = (10000.0 * stretch).min(vectorcraft_doc::MAX_COORD);
     st.size = within(st.size, least, 1296.0, LABEL_SIZE);
     st.leading = st.leading.map(|l| within(l, least, 5000.0, LABEL_SIZE * 1.2));
     st.tracking = within(st.tracking, -1000.0, 10000.0, 0.0);

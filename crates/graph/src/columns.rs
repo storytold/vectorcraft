@@ -1,12 +1,8 @@
 use super::data::fmt_value;
-use super::designs::{bring_in_for, design_names, from_library, libraries_json};
-use super::edit::{regenerate, spec_of, target};
-use super::generate::generate_with;
 use super::markers::fit_affine;
-use super::series::{picked_series, reselect_series};
 use super::{
-    Affine, Arc, ColumnDesign, ColumnType, Document, FillRule, Fractions, GraphDesign, GraphSpec, Node, NodeKind, Point, Rect, Result, Session,
-    TextObject, Value, bad, json, refresh_bounds, shapes,
+    Affine, Arc, ColumnDesign, ColumnType, Document, FillRule, Fractions, GraphDesign, GraphSpec, Node, NodeKind, Point, Rect, TextObject,
+    refresh_bounds, shapes,
 };
 
 /// Most objects a graph's column designs may add (each column, repeated copy and legend swatch draws a copy, and each
@@ -31,7 +27,7 @@ pub(super) struct ColumnArt {
 impl ColumnArt {
     /// A copy of `art` with the design's frame fitted to `cell`, as [`fit_design`] fits it. Fresh ids.
     pub(super) fn fit(&self, d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-        let art = crate::cmd::place::placed(art.clone(), fit_affine(self.frame?, cell));
+        let art = super::placed(art.clone(), fit_affine(self.frame?, cell));
         Some(Arc::new(d.reid(&art)))
     }
 }
@@ -113,7 +109,7 @@ pub(super) fn fill_totals(t: &mut TextObject, v: f64) -> bool {
 }
 
 /// Is `n` type that holds a total ([`total_spans`])?
-pub(crate) fn holds_total(n: &Node) -> bool {
+pub fn holds_total(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if !total_spans(&t.plain_text()).is_empty())
 }
 
@@ -270,7 +266,7 @@ pub(super) fn column_art(
     // by `a` and clipped to what it paints, cut at `at` (an x when `along_x`, else a y) with the side below `at` kept when
     // `keep_low` (two objects more).
     let copy = |d: &mut Document, a: Affine| {
-        let mut art = d.reid(&crate::cmd::place::placed(c.art.clone(), a));
+        let mut art = d.reid(&super::placed(c.art.clone(), a));
         if c.in_place {
             fill_in_place(&mut art, value);
         }
@@ -295,7 +291,7 @@ pub(super) fn column_art(
             (false, true) => Rect::new(b.x0, b.y0, b.x1, at.max(b.y0)),
             (false, false) => Rect::new(b.x0, at.min(b.y1), b.x1, b.y1),
         };
-        Some(Arc::new(crate::cmd::rasterfx::clip_group(d, shapes::rectangle(keep), FillRule::NonZero, art)))
+        Some(Arc::new(super::clip_group(d, shapes::rectangle(keep), FillRule::NonZero, art)))
     };
     // The part of the column from `a` to `b` points out from its zero end.
     let piece = |a: f64, b: f64| match (horizontal, far_low) {
@@ -331,7 +327,7 @@ pub(super) fn column_art(
                 fill_totals(text, value);
                 by = Affine::translate(a * p - p);
             }
-            parts.push(Arc::new(d.reid(&crate::cmd::place::placed(n, by))));
+            parts.push(Arc::new(d.reid(&super::placed(n, by))));
         }
         let mut n = Node::group(d.alloc_id(), parts);
         n.extras_mut().graph_design_art = true;
@@ -354,7 +350,8 @@ pub(super) fn column_art(
         ColumnType::Repeating => {
             // When the value per copy is unusable, too small to draw or makes one copy longer than the canvas, the design
             // is drawn vertically scaled.
-            let Some(unit) = repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= crate::coord_limit())
+            let Some(unit) =
+                repeat_each(&c.options).map(|e| e * per_unit).filter(|u| u.is_finite() && *u > 1e-9 && *u <= vectorcraft_doc::canvas::coord_limit())
             else {
                 parts.push(fit(d, rect, left)?);
                 return group(d, parts, label, None, left);
@@ -437,85 +434,4 @@ fn slide(frame: Rect, guides: &[Rect], rect: Rect, horizontal: bool) -> Option<(
         let stretched_map = Affine::new([s, 0.0, 0.0, k, rect.x0 - frame.x0 * s, rect.y1 - frame.y1 * k]);
         Some((kept_map, stretched_map, rect.y0 + kept * s))
     }
-}
-
-pub(super) fn set_column(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "graph.column";
-    let id = target(s, p, C)?;
-    let mut spec = spec_of(s, id)?;
-    let count = spec.rows.iter().map(Vec::len).max().unwrap_or(0).min(vectorcraft_doc::MAX_GRAPH_SERIES);
-    let picked = picked_series(s, p, id, count, C)?;
-    let mut names = design_names(&s.doc()?.doc);
-    let all: Vec<usize> = if picked.is_empty() { (0..count).collect() } else { picked.clone() };
-    // The column design the picked series (all of them with none picked) share; a design deleted since doesn't count,
-    // as those series draw plain columns.
-    let used: Vec<Option<&ColumnDesign>> =
-        all.iter().map(|i| spec.series_columns.get(*i).and_then(Option::as_ref).filter(|c| names.contains(&c.design))).collect();
-    let shared = used.first().copied().flatten().filter(|c| used.iter().all(|x| *x == Some(*c))).cloned();
-    let Some(v) = p.get("design") else {
-        let options = shared.clone().unwrap_or_default();
-        let mut out = json!({
-            "designs": names,
-            "design": shared.map(|c| c.design),
-            "columnType": options.column_type.id(),
-            "each": options.each,
-            "fractions": options.fractions.id(),
-        });
-        if let Some(libs) = libraries_json(s) {
-            out["libraries"] = libs;
-        }
-        return Ok(out);
-    };
-    // A design of a loaded library comes into the document in the same undo step.
-    let library = from_library(s, p, C)?;
-    names.extend(library.as_ref().map(|(_, n)| n.clone()));
-    let design = match v {
-        Value::Null => None,
-        Value::String(n) if names.contains(n) => Some(n.clone()),
-        Value::String(n) => return Err(bad(C, format!("no design named `{n}`"))),
-        _ => return Err(bad(C, "`design` is a design name, or null for plain columns")),
-    };
-    let mut options = shared.unwrap_or_default();
-    if let Some(t) = p.get("columnType") {
-        options.column_type =
-            t.as_str().and_then(ColumnType::parse).ok_or_else(|| bad(C, "`columnType` is vertical, uniform, repeating or sliding"))?;
-    }
-    if let Some(e) = p.get("each") {
-        options.each =
-            e.as_f64().filter(|e| e.is_finite() && *e > 0.0).ok_or_else(|| bad(C, "`each` is the value one design stands for, more than 0"))?;
-    }
-    if let Some(f) = p.get("fractions") {
-        options.fractions = f.as_str().and_then(Fractions::parse).ok_or_else(|| bad(C, "`fractions` is chop or scale"))?;
-    }
-    let reselect: Vec<u32> = if p.get("seriesIndexes").is_none() { picked.iter().filter_map(|i| u32::try_from(*i).ok()).collect() } else { vec![] };
-    spec.series_columns.truncate(count);
-    spec.series_columns.resize(count, None);
-    for i in all {
-        if let Some(c) = spec.series_columns.get_mut(i) {
-            *c = design.clone().map(|design| ColumnDesign { design, ..options.clone() });
-        }
-    }
-    while spec.series_columns.last().is_some_and(Option::is_none) {
-        spec.series_columns.pop();
-    }
-    // Drawn once on a copy of the document, to refuse designs past the budget before the edit.
-    let mut probe = (*s.doc()?.doc).clone();
-    if let Some((lib, name)) = &library {
-        bring_in_for(&mut probe, lib, name, id, &mut spec)?;
-    }
-    let looks = column_designs(&probe, &spec);
-    if generate_with(&mut probe, &spec, &looks).is_none() {
-        return Err(bad(C, "the design is too big to draw in every column of this graph"));
-    }
-    s.edit("Graph Column", |d, sel| {
-        if let Some((lib, name)) = &library {
-            bring_in_for(d, lib, name, id, &mut spec)?;
-        }
-        regenerate(d, id, spec)?;
-        if !reselect.is_empty() {
-            reselect_series(d, sel, id, &reselect);
-        }
-        Ok(())
-    })?;
-    Ok(json!({ "id": id.0 }))
 }
