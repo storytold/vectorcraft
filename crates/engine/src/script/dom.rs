@@ -107,6 +107,7 @@ mod defaults;
 mod gradients;
 mod images;
 pub(super) mod layers;
+mod links;
 mod matrix;
 mod paths;
 mod patterns;

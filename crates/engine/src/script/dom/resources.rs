@@ -53,8 +53,8 @@
 //!   at a `tint` of 100. A `GradientColor` gives the swatch a copy of its gradient, and any color
 //!   assigned to a swatch that holds a tint, a gradient or a pattern replaces it. A swatch that
 //!   stops being a spot or global color unlinks the art that used it, which keeps its color.
-//! - A `SpotColor` assigned to a path's `fillColor` or `strokeColor` links the paint to its `spot`,
-//!   a Spot of the path's document, at its `tint` (VectorCraft's own defaults: 100 from
+//! - A `SpotColor` assigned to the `fillColor` or `strokeColor` of a path or of text links the paint
+//!   to its `spot`, a Spot of the same document, at its `tint` (VectorCraft's own defaults: 100 from
 //!   `new SpotColor()`, 0 for a color object without a `tint`);
 //!   reading the paint back gives that `spot`. A paint linked to a global process swatch reads as
 //!   a `SpotColor` without a `spot`, which does not name the swatch, so assigning it throws an

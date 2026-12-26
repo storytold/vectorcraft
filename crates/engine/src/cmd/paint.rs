@@ -1138,6 +1138,11 @@ pub(crate) fn names_pattern(p: &Value) -> bool {
     p.get("pattern").is_some_and(|v| !v.is_null())
 }
 
+/// How many of `swatch`, `gradient` and `pattern` the params `p` give; null counts as not given.
+pub(super) fn named_paint_count(p: &Value) -> usize {
+    ["swatch", "gradient", "pattern"].into_iter().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).count()
+}
+
 /// `paint`, given by the params `p`, as a graph keeps it for all of its labels of a kind: without a
 /// placement in the document, which each label drawn again would read in its own text space.
 fn label_paint(paint: &Paint, p: &Value) -> Paint {

@@ -37,8 +37,11 @@
 //!   value; set on an empty range it changes nothing. A paragraph attribute reads the first
 //!   paragraph the range touches and sets every one of them. A text range has the members of
 //!   both its `characterAttributes` and its `paragraphAttributes`.
-//! - `fillColor` and `strokeColor` take and give color objects as a path's do; a `NoColor` takes
-//!   the paint away. `strokeWeight` is 0 to 1000 points.
+//! - `fillColor` and `strokeColor` take and give color objects as a path's do, a `SpotColor`,
+//!   `GradientColor` or `PatternColor` of the text's document among them; a `NoColor` takes the
+//!   paint away. A stroke color other than the one the characters have gives characters without
+//!   a stroke weight 1 point.
+//!   `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -50,10 +53,12 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextObject};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
+use super::links::Linked;
+use super::resources::paint_color;
 use super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, all_editable, arg, boolean, class, colors, command, doc_of,
     doc_ref, edit_item, editable, float, frame, function, get, handle_of, id_parts, item_of, item_ref, method, named, num, number, on_doc,
-    page_items, point, property, returns, text, typed, typename_of, whole, with_doc,
+    page_items, patterns, point, property, returns, text, typed, typename_of, whole, with_doc,
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
@@ -917,6 +922,18 @@ enum Attr {
     StrokeWeight,
 }
 
+impl Attr {
+    /// Whether this is the color of the fill (`true`) or of the stroke, or `None` when it is no
+    /// color.
+    fn color_of_fill(self) -> Option<bool> {
+        match self {
+            Self::FillColor => Some(true),
+            Self::StrokeColor => Some(false),
+            _ => None,
+        }
+    }
+}
+
 const ATTRS: [(&str, Attr); 14] = [
     ("size", Attr::Size),
     ("leading", Attr::Leading),
@@ -1143,10 +1160,56 @@ fn attr_span(h: &Host, a: &[Data], class: &str) -> std::result::Result<Span, Hos
     this_text(h, a, class)
 }
 
+/// The color object of the first character in bytes `a..b` of `item`, naming the Spot, Gradient or
+/// Pattern it is painted with.
+fn read_color(h: &Host, item: Item, (a, b): (usize, usize), fill: bool) -> Answer {
+    let paint = with_doc(h, item.doc, |_, st| {
+        let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        let first = styles_in(t, a, b, true)?.into_iter().next();
+        Ok::<_, HostError>(first.map(|(s, _)| patterns::on_page_from(if fill { &s.fill } else { &s.stroke }, t.xf)))
+    })?;
+    paint.map_or(Ok(Data::Undefined), |p| paint_color(h, item.doc, &p))
+}
+
+/// Paints the characters in `bytes` of `item` with `color`, keeping matching paints in place.
+/// A range with no characters (`empty`) changes nothing.
+fn write_color(h: &Host, item: Item, bytes: (usize, usize), empty: bool, fill: bool, color: &Linked) -> Answer {
+    if empty || bytes.0 == bytes.1 {
+        return Ok(Data::Undefined);
+    }
+    let (start, end) = bytes;
+    let paint = with_doc(h, item.doc, |_, st| {
+        let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
+        let mut at = 0;
+        for run in &t.runs {
+            let next = at + run.text.len();
+            if at >= end {
+                break;
+            }
+            if start.max(at) < end.min(next) {
+                let now = if fill { &run.style.fill } else { &run.style.stroke };
+                if let Some(paint) = color.params(h, item.doc, now, t.xf)? {
+                    return Ok::<_, HostError>(Some(paint));
+                }
+            }
+            at = next;
+        }
+        Ok(None)
+    })?;
+    if let Some(paint) = paint {
+        let key = if fill { "fill" } else { "stroke" };
+        edit_text(h, item, "text.setRangeStyle", &json!({"id": item.id.0, "start": start, "end": end, key: paint, "keepSame": true}))?;
+    }
+    Ok(Data::Undefined)
+}
+
 fn read_attr(h: &Host, a: &[Data], attr: Attr) -> Answer {
     let r = attr_span(h, a, "CharacterAttributes")?;
     let (index, s, e, _) = resolve(h, r)?;
     let (ba, bb) = (index.byte(s, false), index.byte(e, true));
+    if let Some(fill) = attr.color_of_fill() {
+        return read_color(h, r.item, (ba, bb), fill);
+    }
     with_doc(h, r.item.doc, |_, st| {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         Ok(styles_in(t, ba, bb, true)?.first().map_or(Data::Undefined, |(st, p)| attr_value(h, attr, t, st, *p)))
@@ -1157,6 +1220,11 @@ fn write_attr(h: &Host, a: &[Data], attr: Attr, name: &str) -> Answer {
     let r = attr_span(h, a, "CharacterAttributes")?;
     let (index, s, e, _) = resolve(h, r)?;
     let (ba, bb) = (index.byte(s, false), index.byte(e, true));
+    if let Some(fill) = attr.color_of_fill()
+        && let Some(color) = Linked::assigned(h, r.item.doc, arg(a, 1))?
+    {
+        return write_color(h, r.item, (ba, bb), s == e, fill, &color);
+    }
     let (param, unchanged, fixed) = with_doc(h, r.item.doc, |_, st| {
         let t = text_of(st, r.item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let styles = styles_in(t, ba, bb, false)?;

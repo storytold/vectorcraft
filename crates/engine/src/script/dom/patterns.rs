@@ -17,10 +17,11 @@
 //! - `reflect`, `reflectAngle`, `rotation`, `scaleFactor`, `shearAngle`, `shearAxis`, `shiftAngle`
 //!   and `shiftDistance` always read as `false`, 0 and `[100, 100]`. Any other value given to one
 //!   throws an error that says to use `matrix`.
-//! - The `pattern` of a `PatternColor` read from a path or a swatch is null when the document does
-//!   not have the pattern; one read from text or from the default colors of a document is always
-//!   null, and has no `matrix`. Assigning a `PatternColor` whose `pattern` is null or was never given
-//!   throws.
+//! - The `matrix` of a color read from text places the pattern on the page too, whatever moved or
+//!   turned the text.
+//! - The `pattern` of a `PatternColor` read from an object or from the default colors is null when the
+//!   document does not have the pattern. Assigning a `PatternColor` whose `pattern` is null or was
+//!   never given throws.
 //! - A swatch holds its pattern without a placement, so `Swatch.color` keeps the `pattern` of the
 //!   color and not its `matrix`.
 
@@ -32,6 +33,7 @@ use vectorcraft_js::{Data, HostError};
 use super::matrix::{self, IDENTITY, Matrix};
 use super::transform::on_page;
 use super::{Coords, Doc, Host, colors, frame, num, text, with_doc};
+use crate::cmd::gradient::same_placement;
 
 /// The result of a function that can throw.
 type Outcome<T> = std::result::Result<T, HostError>;
@@ -110,12 +112,32 @@ pub(super) fn parts(d: &Data) -> Outcome<Option<(&Data, Matrix)>> {
 /// The params `paint.setFill` and `paint.setStroke` take to paint with the pattern `name` of `doc`
 /// placed by `m`, or `None` when the paint `now` is that already.
 pub(super) fn paint_params(h: &Host, doc: Doc, name: &str, m: Matrix, now: &Paint) -> Outcome<Option<Value>> {
+    paint_params_in(h, doc, name, m, now, Affine::IDENTITY)
+}
+
+/// [`paint_params`] for a paint in text or page coordinates. Returns `None` when the pattern
+/// matches and the placement agrees in page or script coordinates, or in both spaces after
+/// allowing for rounding in the text-to-page round trip.
+pub(super) fn paint_params_in(h: &Host, doc: Doc, name: &str, m: Matrix, now: &Paint, space: Affine) -> Outcome<Option<Value>> {
     let o = origin(h, doc)?;
     let to = on_page(m, o);
-    if matches!(now, Paint::Pattern { pattern, xf } if pattern == name && (*xf == to || in_script(*xf, o) == m)) {
-        return Ok(None);
+    if let Paint::Pattern { pattern, xf } = now
+        && pattern == name
+    {
+        let at = space * *xf;
+        if at.is_finite() && to.is_finite() && (at == to || in_script(at, o) == m || same_placement(space, *xf, to, at)) {
+            return Ok(None);
+        }
     }
     Ok(Some(placed(name, to)))
+}
+
+/// `paint`, which lies in a space `space` maps to the page, with its pattern placed on the page.
+pub(super) fn on_page_from(paint: &Paint, space: Affine) -> Paint {
+    match paint {
+        Paint::Pattern { pattern, xf } => Paint::Pattern { pattern: pattern.clone(), xf: space * *xf },
+        _ => paint.clone(),
+    }
 }
 
 /// The pattern `name` placed by `xf`, as `paint.setFill` and `paint.setStroke` take it.

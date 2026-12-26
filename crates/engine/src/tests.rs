@@ -233,6 +233,7 @@ mod script_save_open;
 mod script_screens;
 mod script_scriptui;
 mod script_styles;
+mod script_swatch_colors;
 mod script_tags;
 mod script_text;
 mod script_threads;

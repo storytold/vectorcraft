@@ -384,7 +384,7 @@ fn bad_text_paint_is_refused_without_a_change() {
     for (src, want) in [
         ("r.fillColor = 'red';", "fillColor must be a color object"),
         ("var c = new RGBColor(); c.red = 300; r.strokeColor = c;", "RGBColor.red"),
-        ("r.fillColor = new GradientColor();", "not available yet"),
+        ("var c = new GradientColor(); c.gradient = null; r.fillColor = c;", "GradientColor.gradient is null"),
         ("r.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
         ("r.characterAttributes.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
     ] {

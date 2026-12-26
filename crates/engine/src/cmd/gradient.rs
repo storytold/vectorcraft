@@ -1778,6 +1778,83 @@ pub(crate) fn place_run_paint(paint: &Paint, p: &Value, xf: Affine, bounds: Rect
     out
 }
 
+/// Maximum absolute difference per coefficient of a page placement.
+const PAGE_PLACEMENT_TOLERANCE: f64 = 1e-6;
+
+/// Whether storing `to` agrees with `stored` in text space and with `at` on the page, within rounding.
+pub(crate) fn same_placement(space: Affine, stored: Affine, to: Affine, at: Affine) -> bool {
+    let det = space.determinant();
+    if space == Affine::IDENTITY || !det.is_finite() || det == 0.0 {
+        return false;
+    }
+    let inverse = space.inverse();
+    let candidate = inverse * to;
+    let page = space * candidate;
+    nearly(inverse, to, candidate, stored)
+        && nearly(space, candidate, page, at)
+        && page.as_coeffs().into_iter().zip(at.as_coeffs()).all(|(a, b)| (a - b).abs() <= PAGE_PLACEMENT_TOLERANCE)
+}
+
+/// Whether `product` and `expected` differ by at most four machine epsilons times the sum of the
+/// magnitudes of the terms in each coefficient of `left * right`.
+fn nearly(left: Affine, right: Affine, product: Affine, expected: Affine) -> bool {
+    let [a, b, c, d, e, f] = left.as_coeffs();
+    let right = right.as_coeffs();
+    let product = product.as_coeffs();
+    let expected = expected.as_coeffs();
+    [0, 2, 4].into_iter().all(|i| {
+        let (x, y) = (right[i], right[i + 1]);
+        let (tx, ty) = if i == 4 { (e, f) } else { (0.0, 0.0) };
+        let close = |j: usize, scale: f64| scale.is_finite() && (product[j] - expected[j]).abs() <= (4.0 * f64::EPSILON) * scale;
+        close(i, (a * x).abs() + (c * y).abs() + tx.abs()) && close(i + 1, (b * x).abs() + (d * y).abs() + ty.abs())
+    })
+}
+
+/// Whether a paint's placement and lengths are finite.
+pub(super) fn paint_placement_finite(paint: &Paint) -> bool {
+    match paint {
+        Paint::Pattern { xf, .. } => xf.is_finite(),
+        Paint::Gradient(g) => {
+            g.geom.as_ref().is_none_or(|v| [Some(v.start), Some(v.end), v.focal].iter().flatten().all(|p| p.is_finite()) && v.aspect.is_finite())
+                && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.at.is_finite() && p.spread.is_finite()))
+                && g.contour().is_none_or(|c| c.distance.is_finite())
+        }
+        Paint::None | Paint::Solid { .. } => true,
+    }
+}
+
+/// Whether the place `p` gives `paint` on the page stays finite in the text space `xf` maps from,
+/// and a pattern's matrix can be undone there and maps back to that place. True without a place.
+pub(crate) fn places_on_run(paint: &Paint, p: &Value, xf: Affine) -> bool {
+    let placed = match paint {
+        Paint::Pattern { .. } => super::paint::names_pattern(p),
+        Paint::Gradient(g) => (g.geom.is_some() || g.freeform.is_some()) && !applies_swatch(p),
+        _ => false,
+    };
+    if !placed {
+        return true;
+    }
+    if invert(xf).is_none() {
+        return false;
+    }
+    // An explicit placement does not depend on the run bounds.
+    let placed = place_run_paint(paint, p, xf, Rect::ZERO);
+    match (paint, &placed) {
+        (Paint::Pattern { xf: at, .. }, Paint::Pattern { xf: local, .. }) => {
+            let det = local.determinant();
+            det.is_finite()
+                && det != 0.0
+                && local.inverse().is_finite()
+                && (xf * *local)
+                    .as_coeffs()
+                    .into_iter()
+                    .zip(at.as_coeffs())
+                    .all(|(a, b)| (a - b).abs() <= PAGE_PLACEMENT_TOLERANCE.max(b.abs() * 1e-11))
+        }
+        _ => paint_placement_finite(&placed),
+    }
+}
+
 /// The inverse of `a`, unless it flattens what it maps ([`flattens`]): also of a very small scale,
 /// such as that of type scaled down to a ten-millionth.
 fn invert(a: Affine) -> Option<Affine> {

@@ -19,8 +19,9 @@
 //! to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it to
 //! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>),
 //! a `GradientColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/>) and a
-//! `PatternColor` (the `patterns` module) can be assigned to a path's `fillColor` and `strokeColor`
-//! and to a swatch's `color`.
+//! `PatternColor` (the `patterns` module) can be assigned to the `fillColor` and `strokeColor` of a
+//! path or of text, to a document's `defaultFillColor` and `defaultStrokeColor` and to a swatch's
+//! `color`.
 
 use std::rc::Rc;
 
@@ -30,9 +31,9 @@ use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
 use super::{Link, current, num, patterns, text};
 
-/// The classes whose objects [`assigned`] refuses as not available yet. A path's `fillColor` and
-/// `strokeColor` and a swatch's `color` take them before [`assigned`] runs; a spot's `color`, a text
-/// color and the default colors of a document do not.
+/// The classes whose objects [`assigned`] refuses as not available yet. The colors of paths, text
+/// and swatches and the default colors of a document take them before [`assigned`] runs; a spot's
+/// `color` does not.
 const LATER: &[&str] = &["GradientColor", "SpotColor", "PatternColor"];
 
 /// The components of each color class, with the value `new` gives them.
@@ -86,7 +87,8 @@ pub(in crate::script) fn of_color(c: &Color) -> Data {
     }
 }
 
-/// What reading `fillColor` or `strokeColor` gives for `paint`: a new color object, a `SpotColor`
+/// The color object for `paint` without the object it names, which
+/// [`super::resources::paint_color`] adds: a new color object, a `SpotColor`
 /// with its `tint` for a color linked to a global or spot swatch, a `GradientColor` whose `gradient`
 /// is null for a gradient and a `PatternColor` whose `pattern` is null for a pattern.
 pub(super) fn of_paint(paint: &Paint) -> Data {
