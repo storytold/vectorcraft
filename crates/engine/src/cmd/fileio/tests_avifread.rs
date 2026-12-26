@@ -9,13 +9,14 @@ use super::avifread::{is_avif, quarter_turned};
 use super::heifread::is_heif;
 use super::*;
 
-const QUADRANTS: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants.avif");
+include!("../../tests/support/cmd/fileio/tests_avifread.rs");
+
 const ALPHA: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants-alpha.avif");
 const TEN_BIT: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants-10bit.avif");
 const LOSSY_420: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants-420.avif");
 const GRID: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants-grid.avif");
 const PPI300: &[u8] = include_bytes!("../../../tests/fixtures/avif/quadrants-300ppi.avif");
-const ROTATED: &[u8] = include_bytes!("../../../tests/fixtures/avif/wide-rotated.avif");
+
 const ROTATED_300X150: &[u8] = include_bytes!("../../../tests/fixtures/avif/wide-rotated-300x150.avif");
 const MIRRORED: &[u8] = include_bytes!("../../../tests/fixtures/avif/wide-mirrored.avif");
 const TONES: &[u8] = include_bytes!("../../../tests/fixtures/avif/tones.avif");
@@ -30,35 +31,10 @@ const EVERY_FIXTURE: [&[u8]; 13] =
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 const TONE_VALUES: [[u8; 3]; 4] = [[200, 100, 50], [60, 160, 90], [90, 80, 200], [128, 128, 128]];
 
-/// Red, green, blue and white: the top-left, top-right, bottom-left and bottom-right quadrants.
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-const COLORS: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]];
-
-/// The centers of the four quadrants of a square image `side` pixels wide.
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-fn centers(side: u32) -> [(u32, u32); 4] {
-    let (a, b) = (side / 4, side * 3 / 4);
-    [(a, a), (b, a), (a, b), (b, b)]
-}
-
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn decoded(bytes: &[u8]) -> image::RgbaImage {
     let raster = load::raster_image(bytes).unwrap();
     image::load_from_memory(&raster.blob.bytes).unwrap().to_rgba8()
-}
-
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-fn close(got: [u8; 4], want: [u8; 4], tolerance: u8) -> bool {
-    got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= tolerance)
-}
-
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-fn assert_quadrants(img: &image::RgbaImage, side: u32, tolerance: u8, what: &str) {
-    assert_eq!(img.dimensions(), (side, side), "{what}");
-    for ((x, y), want) in centers(side).into_iter().zip(COLORS) {
-        let got = img.get_pixel(x, y).0;
-        assert!(close(got, want, tolerance), "{what} at ({x}, {y}): {got:?} != {want:?}");
-    }
 }
 
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
@@ -549,47 +525,6 @@ fn an_alpha_image_of_a_grids_tile_is_not_decoded() {
     assert_eq!(image.get_pixel(24, 24).0[3], 255);
 }
 
-/// Only Open and Place convert an AVIF file's colors and orientation, so its bytes are refused
-/// where a stored image is read, even with the decoder in the build.
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-#[test]
-fn avif_bytes_are_not_read_as_a_stored_image() {
-    use vectorcraft_doc::decode::{decode_image, decode_stored, decode_within};
-    assert!(craft_image_codecs::decode(QUADRANTS).is_ok(), "the build has the decoder");
-    assert_eq!(vectorcraft_doc::header_size(QUADRANTS), None);
-    let errors = [
-        decode_within(QUADRANTS, MAX_RASTER_ALLOC).err(),
-        decode_image(craft_image_codecs::Format::Avif, QUADRANTS, MAX_RASTER_ALLOC).err(),
-        decode_stored(QUADRANTS, &Default::default()).err(),
-    ];
-    for e in errors {
-        assert!(matches!(e, Some(craft_image_codecs::CodecError::Unsupported { .. })), "{e:?}");
-    }
-    assert!(matches!(vectorcraft_trace::Raster::decode(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
-    assert!(matches!(vectorcraft_trace::Raster::decode_to_fit(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
-    assert!(matches!(vectorcraft_trace::decode_alpha(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
-}
-
-/// SVG import itself leaves a linked AVIF file as a placeholder and says so.
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-#[test]
-fn an_svg_link_to_an_avif_file_becomes_a_placeholder() {
-    use vectorcraft_doc::{LinkInfo, NodeKind};
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="turned.avif" width="16" height="32"/></svg>"#;
-    let read = |path: &str| path.ends_with("turned.avif").then(|| (ROTATED.to_vec(), LinkInfo::new(path)));
-    let options = vectorcraft_svg::ImportOptions { folder: Some("art"), read: Some(&read) };
-    let (doc, warnings) = vectorcraft_svg::import_with(svg, &options).unwrap();
-    assert!(warnings.iter().any(|w| w.contains("turned.avif") && w.contains("placeholder")), "{warnings:?}");
-    let mut keys = vec![];
-    doc.walk(|n| {
-        if let NodeKind::Image(im) = &n.kind {
-            keys.push(im.key.clone());
-        }
-    });
-    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
-    assert!(doc.images[key].is_proxy(), "a placeholder, not the file's pixels");
-}
-
 /// Opening or placing an SVG file reads the links its import left as placeholders, an AVIF file
 /// with its own reader: the image is upright, in the box the SVG gives it.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
@@ -706,20 +641,6 @@ fn embedded_and_linked_avif_files_survive_a_save_and_a_relink() {
     open(&mut s, &saved);
     assert!(placed_image(&s, id).link.is_none());
     assert_quadrants(&shown(&s, id), 32, 1, "embedded, saved and reopened");
-}
-
-#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
-#[test]
-fn a_copied_avif_file_pastes_as_its_image() {
-    use crate::cmd::clipboard::{FILE_HEAD, PASTE_ORDER, file_flavour};
-    let mime = file_flavour("copied.avif", &QUADRANTS[..QUADRANTS.len().min(FILE_HEAD)], &PASTE_ORDER);
-    assert_eq!(mime, Some("image/avif"));
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    s.execute("clipboard.importImage", &json!({"dataBase64": vectorcraft_format::base64_encode(QUADRANTS), "mime": mime})).unwrap();
-    s.execute("edit.paste", &json!({})).unwrap();
-    let blob = s.doc().unwrap().doc.images.values().next().unwrap();
-    assert_quadrants(&image::load_from_memory(&blob.bytes).unwrap().to_rgba8(), 32, 1, "pasted");
 }
 
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
