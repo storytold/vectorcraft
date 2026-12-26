@@ -1524,7 +1524,7 @@ impl WarpedType {
             } else if let Some(n) = doc.node_mut(id) {
                 *n = look;
                 replaced += 1;
-                let left_out = left_out.filter(|_| !undrawn.contains(&id));
+                let left_out = left_out.filter(|_| shows && !undrawn.contains(&id));
                 if let Some(at) = left_out.and_then(|b| restyled.iter().position(|r| *r == b)) {
                     restyled.remove(at);
                 }
@@ -1701,37 +1701,42 @@ pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Re
             let shown = n.editing_children().iter().filter(|c| c.visible && (painted || c.opacity > 0.0));
             return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, plain, painted))), symbols);
         }
-        let whole = match symbols {
+        let whole = whole(n, symbols);
+        if plain && !painted && n.clips() { through(n, symbols, whole?) } else { whole }
+    }
+    fn whole(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        match symbols {
             Some(symbols) => n.visual_bounds_with(symbols),
             None => n.visual_bounds(),
-        };
-        if plain && !painted && n.clips() { through(n, whole?) } else { whole }
+        }
     }
     /// The box of what `region` shows of plain art `n`.
-    fn through(n: &Node, region: Rect) -> Option<Rect> {
+    fn through(n: &Node, symbols: Option<&SymbolBoxes>, region: Rect) -> Option<Rect> {
         let bare = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !paints(n);
         let (members, region) = match &n.kind {
             // A path that paints nothing has a box all the same.
             _ if bare(n) => return None,
             NodeKind::Group { children, clip: false } if !paints(n) => (children.as_slice(), region),
             NodeKind::Group { children, clip: true } if !paints(n) && children.first().is_some_and(|c| bare(c)) => {
-                (&children[1..], region.intersect(n.visual_bounds()?))
+                (&children[1..], region.intersect(whole(n, symbols)?))
             }
-            _ => return Some(n.visual_bounds()?.intersect(region)).filter(|b| b.area() > 0.0),
+            _ => return Some(whole(n, symbols)?.intersect(region)).filter(|b| b.area() > 0.0),
         };
         let shown = members.iter().filter(|c| c.visible && c.opacity > 0.0);
-        shown.filter_map(|c| through(c, region)).reduce(|a, b| a.union(b))
+        shown.filter_map(|c| through(c, symbols, region)).reduce(|a, b| a.union(b))
     }
     let shown = without_templates(n);
     let n = shown.as_ref().unwrap_or(n);
-    within(n, symbols, plain_art(n), false)
+    within(n, symbols, plain_art(n, symbols.is_some()), false)
 }
 
-/// Is `n` art whose box holds all that it draws: paths, compound paths, images and groups of these, with
-/// no live effects, brushes or slots of type?
-fn plain_art(n: &Node) -> bool {
+/// Is `n` art whose box holds all that it draws: paths, compound paths, images, symbol instances where
+/// their art is `placed` to be measured, and groups of these, with no live effects, brushes or slots of
+/// type?
+fn plain_art(n: &Node, placed: bool) -> bool {
     let measured = match n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => true,
+        NodeKind::SymbolInstance { .. } => placed,
         NodeKind::Group { .. } => !n.is_compound_shape() && super::slot_of(n.name.as_deref()).is_none(),
         _ => false,
     };
@@ -1739,7 +1744,7 @@ fn plain_art(n: &Node) -> bool {
     measured
         && !n.appearance.effects.iter().any(|e| e.visible)
         && !n.appearance.items.iter().any(reaches)
-        && n.children().is_none_or(|c| c.iter().all(|c| plain_art(c)))
+        && n.children().is_none_or(|c| c.iter().all(|c| plain_art(c, placed)))
 }
 
 /// Add to `out` the ids of `n` and what is in it, unless hidden or on a layer that the page doesn't draw
@@ -1888,8 +1893,9 @@ pub(super) fn can_go(holder: &Node, at: usize) -> bool {
 /// Cuts the boxes of a document's objects to the clipping objects round them, measuring each once.
 pub(crate) struct ClipBoxes<'a> {
     doc: &'a Document,
-    /// The boxes measured, by the clipping object.
-    clips: HashMap<*const Node, Option<Rect>>,
+    /// The boxes measured, by the clipping object: `None` for one whose shape its box may not hold, and
+    /// `Some(None)` for one that shows nothing.
+    clips: HashMap<*const Node, Option<Option<Rect>>>,
 }
 
 impl<'a> ClipBoxes<'a> {
@@ -1924,9 +1930,9 @@ impl<'a> ClipBoxes<'a> {
             let outer = members.get(outer)?;
             members = outer.children()?;
             let Some(clip) = members.first().filter(|_| at > 0 && outer.clips()) else { continue };
-            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| clip.clip_box(None).filter(|_| plain(clip)));
+            let measured = self.clips.entry(Arc::as_ptr(clip)).or_insert_with(|| plain(clip).then(|| clip.clip_box(None)));
             if let Some(clip) = *measured {
-                left = left.intersect(clip);
+                left = left.intersect(clip?);
                 if left.area() <= 0.0 {
                     return None;
                 }
@@ -2626,6 +2632,12 @@ mod tests {
             assert_eq!(shown_bounds(&group, None), shown, "{i}");
             assert_eq!(shown_bounds(&Node::group(NodeId(4), vec![group]), None), shown, "{i} in a group");
         }
+        // A symbol instance counts as its art does, once that is measured.
+        let mut doc = Document::new(400.0, 400.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), art: square(390.0, 20.0, 20.0, true), dynamic: false });
+        let placed = Arc::new(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }));
+        let group = clipping(square(0.0, 0.0, 400.0, false), &[placed]);
+        assert_eq!(shown_bounds(&group, Some(&doc.symbol_boxes())), Some(small.intersect(all)));
     }
 
     /// Type in a layer or a group at 0% opacity takes the place of its look, whose box isn't left out of
