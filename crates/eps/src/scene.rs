@@ -2511,6 +2511,9 @@ impl<'a> Scene<'a> {
         let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
             return Ok(());
         };
+        if raster.is_reduced || finest.as_ref().is_some_and(|finest| finest.is_reduced) {
+            self.warn(ContourRaster::REDUCED_WARNING);
+        }
         let coarser = raster.coarser_side();
         if self.plate && overprint {
             for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {

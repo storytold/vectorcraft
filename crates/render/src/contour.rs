@@ -5,6 +5,11 @@
 //! render target can show are sampled. A picture is kept: a move of the shape draws it again, a pan
 //! samples only the cells that come into view, and a zoom samples again once the scale passes a
 //! step. The edge of the paint is a path, so it is as sharp as that of any other fill.
+//!
+//! A view of a dense outline can take too long to sample ([`MAX_WORK`]). Its picture then has at most
+//! a quarter of the cells, mixed bilinearly. For an outline with the most edges that are sampled, the
+//! first retry has 8,000 cells over the view, or 2,000 in a frame of an interaction, and for one with
+//! fewer edges more. The edge of the paint is still the one for a cell for each pixel.
 
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,7 +25,8 @@ use vello_cpu::{Image, ImageSource, Pixmap, RenderContext};
 
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
-use crate::{FillRule, Frame, FrameStats, Renderer};
+use crate::renderer::view_cut_tolerance;
+use crate::{FillRule, Frame, FrameStats, Renderer, guard};
 
 /// Most cells of a picture. Past it, cells grow beyond a pixel and are mixed bilinearly.
 const MAX_CELLS: usize = 4096 * 4096;
@@ -29,7 +35,19 @@ const MAX_CELLS: usize = 4096 * 4096;
 /// may change the paint or its path from frame to frame. The still frame after it samples them all.
 const DRAFT_CELLS: usize = 2048 * 1024;
 
-/// The cells in view snap out to multiples of this, so a small pan samples nothing.
+/// Most work to sample a picture ([`ContourField::colors`]). A few hundred circles that fill the
+/// largest view take a small part of it. Each retry with larger cells has half the work of the
+/// attempt before it, so all the attempts at a picture never take more than three times this.
+const MAX_WORK: usize = 1 << 27;
+
+/// [`MAX_WORK`] for a frame of an interaction.
+const DRAFT_WORK: usize = 1 << 25;
+
+/// Fewest cells to try before the paint falls back to its first stop.
+const LEAST_CELLS: usize = 64;
+
+/// The cells in view snap out to multiples of this, so a small pan samples nothing. A picture of
+/// few cells snaps to a quarter of its side instead.
 const TILE: f64 = 256.0;
 
 /// Path elements up to which the outer edge of an outward gradient is worked out as a path. The
@@ -58,7 +76,12 @@ thread_local! {
     static PICTURES: RefCell<FrameCache<u64, ContourArt>> = RefCell::new(FrameCache::new(lru::contour_budget(), usize::MAX));
     /// The number of the frame being drawn.
     static FRAME: Cell<u64> = const { Cell::new(0) };
+    /// The most cells for the pictures ([`request`]) that took too much work with more.
+    static LIMITS: RefCell<FrameCache<u64, usize>> = RefCell::new(FrameCache::new(LIMIT_BYTES * 1024, usize::MAX));
 }
+
+/// About how many bytes an entry of [`LIMITS`] takes.
+const LIMIT_BYTES: usize = 64;
 
 /// Start a frame: the pictures it draws keep their cells until the next one.
 pub(crate) fn begin_frame() {
@@ -70,6 +93,17 @@ thread_local! {
     static SAMPLED_CELLS: Cell<usize> = const { Cell::new(0) };
     /// [`max_cells`] on this thread.
     static CELL_LIMIT: Cell<usize> = const { Cell::new(MAX_CELLS) };
+    /// [`max_work`] on this thread, for still frames and for frames of an interaction.
+    static WORK_LIMITS: Cell<(usize, usize)> = const { Cell::new((MAX_WORK, DRAFT_WORK)) };
+}
+
+/// [`DRAFT_WORK`] for a draft and [`MAX_WORK`] otherwise, or the lower limits that a test sets.
+fn max_work(draft: bool) -> usize {
+    #[cfg(test)]
+    let (still, moving) = WORK_LIMITS.get();
+    #[cfg(not(test))]
+    let (still, moving) = (MAX_WORK, DRAFT_WORK);
+    if draft { moving } else { still }
 }
 
 /// [`MAX_CELLS`], or the lower limit that a test sets.
@@ -94,6 +128,8 @@ struct Grid {
     to_cells: Affine,
     /// Cells along a unit of the path's space, along its larger axis in the view.
     scale: f64,
+    /// `scale` with a cell for each pixel, which the edge of the paint is worked out for.
+    edge_scale: f64,
     /// The cells the view shows.
     cells: Cells,
     /// The cells the paint has.
@@ -120,9 +156,11 @@ impl Grid {
         let [p, q, r, s] = rounded;
         let turn = if p * s == q * r { exact } else { rounded };
         let finest = (4.0 * zoom.log2()).ceil();
+        let scale_of = |step: f64| 2.0f64.powf(step / 4.0);
+        let tile = TILE.min((max_cells as f64).sqrt() / 4.0).floor().max(1.0);
         let mut step = finest;
         loop {
-            let scale = 2.0f64.powf(step / 4.0);
+            let scale = scale_of(step);
             let [a, b, c, d] = turn.map(|v| v * scale);
             let to_cells = Affine::new([a, b, c, d, 0.0, 0.0]);
             // A cell more each way, for the bilinear mix.
@@ -131,8 +169,8 @@ impl Grid {
             if !(to_cells.inverse().is_finite() && seen.is_finite() && all.is_finite()) {
                 return None;
             }
-            let down = |v: f64| (v / TILE).floor() * TILE;
-            let up = |v: f64| (v / TILE).ceil() * TILE;
+            let down = |v: f64| (v / tile).floor() * tile;
+            let up = |v: f64| (v / tile).ceil() * tile;
             let (x0, y0) = (down(seen.x0).max(all.x0), down(seen.y0).max(all.y0));
             let (x1, y1) = (up(seen.x1).min(all.x1), up(seen.y1).min(all.y1));
             if x0 >= x1 || y0 >= y1 {
@@ -140,7 +178,8 @@ impl Grid {
             }
             let cells = Cells::covering(Rect::new(x0, y0, x1, y1));
             if cells.width().max(cells.height()) <= usize::from(u16::MAX) && count(cells) <= max_cells {
-                return Some(Self { to_cells, scale, cells, all: Cells::covering(all), max_cells, lowered: step < finest });
+                let (edge_scale, all) = (scale_of(finest), Cells::covering(all));
+                return Some(Self { to_cells, scale, edge_scale, cells, all, max_cells, lowered: step < finest });
             }
             step -= 1.0;
         }
@@ -169,9 +208,10 @@ fn count(cells: Cells) -> usize {
     cells.width() * cells.height()
 }
 
-fn key(g: &GradientPaint, path: &BezPath, to_cells: Affine, sampling: Sampling, cms: &Arc<cms::Cms>) -> u64 {
+/// The key of a paint's pictures on `grid`, whichever of its cells they have.
+fn key(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling, cms: &Arc<cms::Cms>) -> u64 {
     let mut key = DefaultHasher::new();
-    (to_cells.as_coeffs().map(f64::to_bits), sampling, Arc::as_ptr(cms)).hash(&mut key);
+    (grid.to_cells.as_coeffs().map(f64::to_bits), grid.edge_scale.to_bits(), sampling, Arc::as_ptr(cms)).hash(&mut key);
     if let Some(c) = g.contour() {
         (c.direction as u8, c.distance.to_bits()).hash(&mut key);
     }
@@ -236,35 +276,111 @@ fn draw(ctx: &mut RenderContext, f: &Frame, g: &GradientPaint, path: &BezPath, m
     let place = Affine::translate(bounds.origin().to_vec2());
     let own = place.inverse() * path;
     let grid_of = |max_cells| Grid::new(view * place, bounds - bounds.origin().to_vec2(), target, max_cells);
-    let Some(mut grid) = grid_of(max_cells()) else { return false };
-    if f.opts.interacting && count(grid.cells) > DRAFT_CELLS && !shows(g, &own, &grid, sampling) {
-        let Some(draft) = grid_of(DRAFT_CELLS) else { return false };
-        grid = draft;
+    // The grid with at most `cells` cells, or with fewer when that many took too much work before,
+    // and the key of what was asked for.
+    let within = |cells: usize, draft: bool| {
+        let grid = grid_of(cells)?;
+        let asked = request(key(g, &own, &grid, sampling, &cms::active()), &grid, draft);
+        match limit_of(asked) {
+            Some(fewer) => Some((grid_of(fewer)?, asked, true)),
+            None => Some((grid, asked, false)),
+        }
+    };
+    let Some((mut grid, mut asked, _)) = within(max_cells(), false) else { return false };
+    let mut drafted = false;
+    let draft = f.opts.interacting && !shows(g, &own, &grid, sampling);
+    if draft {
+        let coarse = grid_of(max_cells()).is_some_and(|finest| count(finest.cells) > DRAFT_CELLS);
+        let Some((cells, key, fewer)) = within(if coarse { DRAFT_CELLS } else { max_cells() }, true) else { return false };
+        (grid, asked, drafted) = (cells, key, coarse || fewer);
+    }
+    let mut limit = None;
+    let mut work = max_work(draft);
+    let art = loop {
+        let fewer = match art(g, &own, &grid, sampling, work) {
+            Ok(Some(art)) => break art,
+            Ok(None) => return false,
+            Err(NoPicture::TooMuchWork { fewer }) => fewer.min(count(grid.cells) / 4),
+            Err(NoPicture::Failed) => 0,
+        };
+        let Some(coarser) = (fewer >= LEAST_CELLS).then(|| grid_of(fewer)).flatten() else {
+            return fallback(ctx, g, path, sampling.ink, sampling.even_odd);
+        };
+        (grid, limit, drafted) = (coarser, Some(fewer), draft);
+        work /= 2;
+    };
+    if let Some(limit) = limit {
+        keep_limit(asked, limit);
+        static WARNING: Once = Once::new();
+        WARNING.call_once(|| {
+            log::warn!("A contour gradient on a dense outline is drawn at a lower resolution, and thin parts of it may be missing.");
+        });
+    }
+    if drafted {
         stats.drafted += 1;
         stats.moved += 1;
     } else if grid.lowered {
         stats.view_sized += 1;
     }
-    let art = match art(g, &own, &grid, sampling) {
-        Ok(Some(art)) => art,
-        Ok(None) => return false,
-        Err(_) => return fallback(ctx, g, path, sampling.ink, sampling.even_odd),
-    };
     let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Medium, alpha: 1.0 };
     ctx.set_paint(Image { image: ImageSource::Pixmap(art.pixels), sampler });
     ctx.set_paint_transform(place * grid.to_cells.inverse() * Affine::translate((art.cells.x0 as f64, art.cells.y0 as f64)));
     if let Some(edge) = &art.outer_edge {
         ctx.set_fill_rule(Fill::NonZero);
-        ctx.fill_path(&(place * edge.as_ref()));
+        fill_near(ctx, &(place * edge.as_ref()));
     } else if art.field.is_outward() {
         ctx.set_fill_rule(Fill::NonZero);
-        ctx.fill_path(&bounds.to_path(0.0));
+        fill_near(ctx, &bounds.to_path(0.0));
     } else {
         ctx.set_fill_rule(if sampling.even_odd { Fill::EvenOdd } else { Fill::NonZero });
-        ctx.fill_path(path);
+        fill_near(ctx, path);
     }
     ctx.reset_paint_transform();
     false
+}
+
+/// Fill `path` in the space that `ctx` draws in, with the paint and the fill rule it has. A path
+/// that reaches far past the target is cut to the band around it first ([`guard`]).
+fn fill_near(ctx: &mut RenderContext, path: &BezPath) {
+    let view = *ctx.transform();
+    let control = path.control_box();
+    let target = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
+    let visible = view.inverse().transform_rect_bbox(target);
+    if guard::needs_cut(control, view)
+        && crate::node_checks::device_bounds(view.transform_rect_bbox(control))
+        && visible.is_finite()
+        && let Some(tolerance) = view_cut_tolerance(view)
+    {
+        ctx.fill_path(&guard::clip_fill(path, guard::band(visible, 0.0), tolerance));
+    } else {
+        ctx.fill_path(path);
+    }
+}
+
+/// The key of a picture of paint `k` ([`key`]) with the cells of `grid`, and whether it is a draft.
+fn request(k: u64, grid: &Grid, draft: bool) -> u64 {
+    let mut key = DefaultHasher::new();
+    let Cells { x0, y0, x1, y1 } = grid.cells;
+    (k, [x0, y0, x1, y1], draft).hash(&mut key);
+    key.finish()
+}
+
+/// The most cells for what `asked` asks for ([`request`]), when it took too much work with more.
+fn limit_of(asked: u64) -> Option<usize> {
+    LIMITS.with(|limits| {
+        let mut limits = limits.borrow_mut();
+        let tick = limits.tick();
+        limits.get(&asked, tick).copied()
+    })
+}
+
+/// Keep `cells` as the most cells for what `asked` asks for ([`request`]).
+fn keep_limit(asked: u64, cells: usize) {
+    LIMITS.with(|limits| {
+        let mut limits = limits.borrow_mut();
+        let tick = limits.tick();
+        limits.insert(asked, cells, LIMIT_BYTES, tick);
+    });
 }
 
 /// The kept picture of paint `k` that has every one of `cells`.
@@ -313,14 +429,29 @@ fn replaced(k: u64, cells: Cells) -> (u64, Option<ContourArt>, Option<ContourArt
 
 /// Whether a kept picture of `g` on `path` has every cell of `grid`.
 fn shows(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> bool {
-    showing(key(g, path, grid.to_cells, sampling, &cms::active()), grid.cells).is_some()
+    showing(key(g, path, grid, sampling, &cms::active()), grid.cells).is_some()
 }
 
-/// The picture of `g` on `path` for the cells of `grid`, from the kept one where it has them.
-/// `Ok(None)` when the path fills nothing.
-fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> Result<Option<ContourArt>, ContourRasterError> {
+/// Why there is no picture.
+#[derive(Debug)]
+enum NoPicture {
+    /// The contour cannot be sampled.
+    Failed,
+    /// Its cells take more work than allowed; about `fewer` take less than half of it.
+    TooMuchWork { fewer: usize },
+}
+
+impl From<ContourRasterError> for NoPicture {
+    fn from(_: ContourRasterError) -> Self {
+        Self::Failed
+    }
+}
+
+/// The picture of `g` on `path` for the cells of `grid`, from the kept one where it has them, made
+/// with at most `max_work`. `Ok(None)` when the path fills nothing.
+fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling, max_work: usize) -> Result<Option<ContourArt>, NoPicture> {
     let cms = cms::active();
-    let k = key(g, path, grid.to_cells, sampling, &cms);
+    let k = key(g, path, grid, sampling, &cms);
     if let Some(art) = showing(k, grid.cells) {
         art.drawn.set(FRAME.get());
         return Ok(Some(art));
@@ -333,17 +464,22 @@ fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> Re
                 return Ok(None);
             };
             let wanted = field.is_outward() && (sampling.hard_edges || path.elements().len() <= MAX_EDGE_ELEMENTS);
-            let outer_edge = if wanted { field.outer_edge(grid.scale) } else { None };
+            let outer_edge = if wanted { field.outer_edge(grid.edge_scale) } else { None };
             // Cells that the edge fades over are not hard ones.
             if outer_edge.is_none() && field.is_outward() && sampling.hard_edges {
-                return Err(ContourRasterError);
+                return Err(NoPicture::Failed);
             }
             (Arc::new(field), outer_edge.map(Arc::new))
         }
     };
     let soft = field.is_outward() && outer_edge.is_none();
-    let cells = kept.as_ref().map_or(grid.cells, |art| grid.window(art.cells));
-    let pixels = sample(&field, grid.to_cells, cells, soft, kept.as_ref());
+    let take = |cells, max_work| sample(&field, grid.to_cells, (cells, soft), kept.as_ref(), max_work).map(|pixels| (cells, pixels));
+    let window = kept.as_ref().map_or(grid.cells, |art| grid.window(art.cells));
+    // Cells past the view, which join it to what the picture had, get half the work. Without them
+    // the view alone may be within the limit.
+    let joined = (window != grid.cells).then(|| take(window, max_work / 2).ok()).flatten();
+    let taken = joined.map_or_else(|| take(grid.cells, max_work), Ok);
+    let (cells, pixels) = taken.map_err(|fewer| NoPicture::TooMuchWork { fewer })?;
     let bytes = std::mem::size_of_val(pixels.data()) + field.bytes() + outer_edge.as_deref().map_or(0, lru::path_bytes);
     let art = ContourArt { field, outer_edge, cells, pixels: Arc::new(pixels), drawn: Rc::new(FRAME.get().into()), _cms: Arc::downgrade(&cms) };
     PICTURES.with(|pictures| {
@@ -355,8 +491,9 @@ fn art(g: &GradientPaint, path: &BezPath, grid: &Grid, sampling: Sampling) -> Re
 }
 
 /// `cells` of the grid `to_cells` as pixels. The ones that `kept`, a picture on the same grid, has
-/// are copied.
-fn sample(field: &ContourField, to_cells: Affine, cells: Cells, soft: bool, kept: Option<&ContourArt>) -> Pixmap {
+/// are copied. With `soft`, the edge of the paint fades over the cells it crosses. The error, when
+/// the others take more than `max_work`, is how many cells to take instead with half of it.
+fn sample(field: &ContourField, to_cells: Affine, (cells, soft): (Cells, bool), kept: Option<&ContourArt>, max_work: usize) -> Result<Pixmap, usize> {
     let mut data = vec![PremulRgba8 { r: 0, g: 0, b: 0, a: 0 }; count(cells)];
     let shared = kept.map(|art| (art, art.cells.intersect(cells))).filter(|(_, shared)| !shared.is_empty());
     let missing = if let Some((art, shared)) = shared {
@@ -377,8 +514,11 @@ fn sample(field: &ContourField, to_cells: Affine, cells: Cells, soft: bool, kept
         let none = Cells { x1: cells.x0, ..cells };
         [cells, none, none, none]
     };
+    let mut given = 0usize;
+    let mut left = max_work;
     for part in missing {
-        field.colors(to_cells, part, soft, |x, y, cell| {
+        let work = field.colors(to_cells, part, soft, left, |x, y, cell| {
+            given += 1;
             #[cfg(test)]
             SAMPLED_CELLS.with(|n| n.set(n.get() + 1));
             let [r, g, b, a] = cell.rgba;
@@ -387,9 +527,15 @@ fn sample(field: &ContourField, to_cells: Affine, cells: Cells, soft: bool, kept
                 *pixel = PremulRgba8 { r: premul(r), g: premul(g), b: premul(b), a };
             }
         });
+        let Some(work) = work else {
+            let all: usize = missing.into_iter().map(count).sum();
+            // The next attempt has half the work.
+            return Err(field.fewer_cells(count(cells), 0.5 * given as f64 / all.max(1) as f64, max_work / 2));
+        };
+        left = left.saturating_sub(work);
     }
     // `Grid::new` keeps both sides within `u16`, and `Grid::window` takes each from one of its grids.
-    Pixmap::from_parts(data, cells.width() as u16, cells.height() as u16)
+    Ok(Pixmap::from_parts(data, cells.width() as u16, cells.height() as u16))
 }
 
 fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink, even_odd: bool) -> bool {
@@ -401,7 +547,7 @@ fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink
     WARNING.call_once(|| log::warn!("A contour gradient could not be rasterized. The canvas uses its first stop."));
     ctx.set_paint(ink.color(&stop.color, stop.opacity));
     ctx.set_fill_rule(if even_odd { Fill::EvenOdd } else { Fill::NonZero });
-    ctx.fill_path(path);
+    fill_near(ctx, path);
     true
 }
 
@@ -428,7 +574,8 @@ mod tests {
         let grid = Grid::new(Affine::IDENTITY, shape, Rect::new(0.0, 0.0, 50.0, 50.0), MAX_CELLS).unwrap();
         let first = Arc::new(cms::Cms::default());
         let second = Arc::new(cms::Cms::default());
-        let render = |context: &Arc<cms::Cms>| cms::with_active(context.clone(), || art(&paint, &path, &grid, SAMPLING).unwrap().unwrap().pixels);
+        let render =
+            |context: &Arc<cms::Cms>| cms::with_active(context.clone(), || art(&paint, &path, &grid, SAMPLING, MAX_WORK).unwrap().unwrap().pixels);
         let image = render(&first);
         assert!(Arc::ptr_eq(&image, &render(&first)), "the same color context reuses the image");
         assert!(!Arc::ptr_eq(&image, &render(&second)), "a different context gets a new image");
@@ -458,7 +605,7 @@ mod tests {
             let sampled = |x: f64| {
                 begin_frame();
                 let before = sampled_cells();
-                let art = art(&paint, &path, &enlarged(&paint, x, 700.0), SAMPLING).unwrap().unwrap();
+                let art = art(&paint, &path, &enlarged(&paint, x, 700.0), SAMPLING, MAX_WORK).unwrap().unwrap();
                 (art, sampled_cells() - before)
             };
             let forget = || PICTURES.with(|c| c.borrow_mut().clear());
@@ -484,7 +631,7 @@ mod tests {
         let draw = |grid: &Grid| {
             begin_frame();
             let before = sampled_cells();
-            art(&paint, &path, grid, SAMPLING).unwrap().unwrap();
+            art(&paint, &path, grid, SAMPLING, MAX_WORK).unwrap().unwrap();
             sampled_cells() - before
         };
         let view = draw(&enlarged(&paint, 20.0, 1400.0));
@@ -499,15 +646,54 @@ mod tests {
 
     /// A document with a square of 400 pt, its corner at `at`, painted with a contour gradient.
     fn square(at: craft_geom::Point) -> vectorcraft_doc::Document {
+        filled(craft_geom::shapes::rectangle(Rect::from_origin_size(at, (400.0, 400.0))))
+    }
+
+    /// A document with `shape` painted with a contour gradient.
+    fn filled(shape: craft_geom::PathData) -> vectorcraft_doc::Document {
         use vectorcraft_color::Paint;
         use vectorcraft_doc::{Appearance, Document, Node};
 
         let mut doc = Document::new(400.0, 400.0);
         let look = Appearance::basic(Paint::Gradient(Box::new(paint(ContourDirection::Inward))), Paint::None, 0.0);
         let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
-        let shape = craft_geom::shapes::rectangle(Rect::from_origin_size(at, (400.0, 400.0)));
         doc.insert(Some(layer), 0, Node::path(id, shape, look)).unwrap();
         doc
+    }
+
+    /// Long bars that the view squeezes along their length, all about as near to every cell, take
+    /// larger cells and not the first color. The next frame knows how many cells it can take, and a
+    /// frame of a drag takes fewer.
+    #[test]
+    fn a_dense_outline_past_the_work_limit_takes_larger_cells() {
+        let bar = |i: u32| Rect::from_origin_size((0.0, 2.0 * f64::from(i)), (1e6, 1.0)).to_path(0.1);
+        let bars: BezPath = (0..500).flat_map(bar).collect();
+        let doc = filled(craft_geom::PathData::from_bezpath(&bars));
+        let view = Affine::scale_non_uniform(512e-6, 0.256);
+        let frame = |interacting| {
+            let before = sampled_cells();
+            let options = crate::RenderOptions { interacting, ..Default::default() };
+            let mut renderer = Renderer::new();
+            renderer.render(&doc, 512, 256, view, &options);
+            let stats = renderer.stats;
+            (sampled_cells() - before, [stats.view_sized, stats.drafted, stats.moved, stats.contour_fallbacks])
+        };
+        let forget = || PICTURES.with(|c| c.borrow_mut().clear());
+        forget();
+        WORK_LIMITS.with(|l| l.set((1 << 21, 1 << 20)));
+        let (first, stats) = frame(false);
+        assert!(first > 0 && first < 512 * 256 / 10, "a still frame sampled {first} cells");
+        assert_eq!(stats, [1, 0, 0, 0], "a still frame");
+        assert_eq!(frame(false), (0, [1, 0, 0, 0]), "the picture is kept");
+        assert_eq!(frame(true), (0, [1, 0, 0, 0]), "a drag that leaves the paint as it is");
+        forget();
+        let (again, _) = frame(false);
+        assert!(again > 0 && again < first, "a frame that knows the limit sampled {again} cells, the first one {first}");
+        forget();
+        let (drag, stats) = frame(true);
+        assert!(drag > 0, "a drag samples a picture of its own");
+        assert_eq!(stats, [0, 1, 1, 0], "a drag");
+        WORK_LIMITS.with(|l| l.set((MAX_WORK, DRAFT_WORK)));
     }
 
     /// A shape that moved by any distance is drawn from the picture it had.
@@ -604,6 +790,22 @@ mod tests {
         assert!(Grid::new(nearly_flat, bounds, target, MAX_CELLS).is_some(), "a nearly flat view still shows a strip");
     }
 
+    /// A grid of few cells spends them on the part in view, and keeps the scale of the finest grid
+    /// for the edge of the paint.
+    #[test]
+    fn a_grid_of_few_cells_still_follows_the_view() {
+        let bounds = Rect::new(-2000.0, -2000.0, 2000.0, 2000.0);
+        let grid = |max_cells| {
+            let view = Affine::translate((600.0, 400.0)) * Affine::scale(100.0);
+            Grid::new(view, bounds, Rect::new(0.0, 0.0, 1200.0, 800.0), max_cells).unwrap()
+        };
+        let (fine, coarse) = (grid(MAX_CELLS), grid(10_000));
+        // The view is 12 points wide.
+        assert!(count(coarse.cells) <= 10_000 && coarse.scale * 12.0 > 40.0, "{} cells a point", coarse.scale);
+        assert!(coarse.scale < fine.scale && coarse.lowered);
+        assert_eq!(coarse.edge_scale, fine.scale);
+    }
+
     /// A picture that is extended stays within the limit of its grid, so drafts stay small however
     /// the parts in view of the frames of a drag combine.
     #[test]
@@ -611,7 +813,10 @@ mod tests {
         let kept = Cells { x0: 0, y0: 0, x1: 1900, y1: 1000 };
         let seen = Cells { x0: 0, y0: 0, x1: 1000, y1: 2000 };
         let all = Cells { x0: 0, y0: 0, x1: 4000, y1: 4000 };
-        let window = |max_cells| Grid { to_cells: Affine::IDENTITY, scale: 1.0, cells: seen, all, max_cells, lowered: false }.window(kept);
+        let window = |max_cells| {
+            let grid = Grid { to_cells: Affine::IDENTITY, scale: 1.0, edge_scale: 1.0, cells: seen, all, max_cells, lowered: false };
+            grid.window(kept)
+        };
         assert_eq!(window(MAX_CELLS), Cells { x0: 0, y0: 0, x1: 1900, y1: 2000 }, "a still picture keeps what it had");
         assert_eq!(window(DRAFT_CELLS), seen, "a draft that keeps it would pass its limit");
     }

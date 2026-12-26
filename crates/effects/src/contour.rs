@@ -3,7 +3,10 @@
 //! [`ContourField`] measures how far a point is from the region's outline. The canvas samples the
 //! cells its view shows ([`ContourField::colors`]), and an export samples one bounded image of the
 //! whole shape ([`ContourRaster`]). A block of cells only measures the edges that can be the nearest
-//! to one of its cells, so the work follows the cells and hardly the number of edges.
+//! to one of its cells, so the work mostly follows the cells and not the number of edges. Where many
+//! edges are about as near to every cell, as in a stack of thin bars stretched along one axis, a
+//! limit on the work stops the sampling and the caller takes fewer cells
+//! ([`ContourField::fewer_cells`]).
 
 use craft_geom::kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use craft_geom::{FillRule, PathData};
@@ -21,6 +24,9 @@ const LEAST_SIDE: f64 = 32.0;
 const BLOCKS: [i64; 3] = [128, 32, 8];
 /// Distances a smallest block may measure before it measures fewer points and mixes between them.
 const MAX_BLOCK_WORK: usize = 2048;
+/// Most work for one exported image ([`ContourField::colors`]). An outline of 4000 edges spread over
+/// an image of 4096 by 4096 cells stays within it.
+const MAX_IMAGE_WORK: usize = 1 << 28;
 
 /// The contour could not be sampled within the geometry or raster limits.
 #[derive(Debug)]
@@ -85,6 +91,7 @@ pub struct ContourField {
     ramp: Ramp,
     contour: ContourGradient,
     dither: bool,
+    has_translucent_stops: bool,
 }
 
 impl ContourField {
@@ -131,7 +138,8 @@ impl ContourField {
         let edges = flattened(&path, tolerance(cells_per_point.recip()), tolerance(bounds.width().max(bounds.height()) / COARSE_SIDE));
         let edges = edges.ok_or(ContourRasterError)?;
         let ramp = Ramp::new(&g.gradient, rgb);
-        Ok(Some(Self { bounds, region, edges, ramp, contour, dither: fill && g.gradient.dither }))
+        let has_translucent_stops = g.gradient.stops.iter().any(|stop| stop.opacity < 1.0);
+        Ok(Some(Self { bounds, region, edges, ramp, contour, dither: fill && g.gradient.dither, has_translucent_stops }))
     }
 
     /// The box around what the gradient paints.
@@ -159,7 +167,64 @@ impl ContourField {
     /// About how many bytes the field holds.
     pub fn bytes(&self) -> usize {
         let anchors: usize = self.region.subpaths.iter().map(|s| s.anchors.len()).sum();
-        std::mem::size_of::<Self>() + std::mem::size_of_val(self.edges.as_slice()) + anchors * std::mem::size_of::<craft_geom::Anchor>()
+        let region = std::mem::size_of_val(self.region.subpaths.as_slice()) + anchors * std::mem::size_of::<craft_geom::Anchor>();
+        std::mem::size_of::<Self>() + std::mem::size_of_val(self.edges.as_slice()) + region + self.ramp.heap_bytes()
+    }
+
+    /// How many cells to sample in place of `cells`, once `max_work` stopped [`Self::colors`] after
+    /// this `share` of them: at most a quarter, and at least as many as can measure every edge.
+    pub fn fewer_cells(&self, cells: usize, share: f64, max_work: usize) -> usize {
+        // Larger cells have more edges near them: with half the cells along a side, half the work
+        // may be left.
+        let expected = (cells as f64 * share * share) as usize;
+        // Finding the edges near a block takes less than measuring them for its cells.
+        let sure = max_work / (2 * self.edges.len().max(1));
+        expected.max(sure).min(cells / 4)
+    }
+
+    /// The image of the whole paint at `pixels_per_point`, with at most `max_side` cells along a
+    /// side, and with larger cells when those would take more than `max_work`.
+    fn image(&self, pixels_per_point: f64, max_side: f64, max_work: usize) -> Result<ContourRaster, ContourRasterError> {
+        let bounds = self.bounds;
+        let mut max_side = max_side.clamp(1.0, ContourRaster::MAX_SIDE);
+        let mut is_reduced = false;
+        loop {
+            let (width, height) = raster_size(bounds, pixels_per_point, self.contour, max_side);
+            let (columns, rows) = (f64::from(width), f64::from(height));
+            let to_cells =
+                Affine::scale_non_uniform(columns / bounds.width(), rows / bounds.height()) * Affine::translate(-bounds.origin().to_vec2());
+            if !to_cells.is_finite() || !to_cells.inverse().is_finite() {
+                return Err(ContourRasterError);
+            }
+            let cells = Cells { x0: 0, y0: 0, x1: width.into(), y1: height.into() };
+            let count = cells.width() * cells.height();
+            let mut rgba = vec![0; count * 4];
+            let mut given = 0usize;
+            let mut has_stop_transparency = is_reduced && self.has_translucent_stops;
+            let mut has_visible_samples = false;
+            let work = self.colors(to_cells, cells, true, max_work, |x, y, cell| {
+                given += 1;
+                has_stop_transparency |= cell.coverage > 0.0 && cell.opacity < 1.0;
+                has_visible_samples |= cell.coverage > 0.0 && cell.opacity > 0.0;
+                if let Some(pixel) = rgba.as_chunks_mut::<4>().0.get_mut(cells.index(x, y)) {
+                    *pixel = cell.rgba;
+                }
+            });
+            if work.is_some() {
+                // Larger cells that step over all of the paint are no picture of it. The caller
+                // reports an error, and leaves out paint that is known to show nothing.
+                if is_reduced && !has_visible_samples {
+                    return Err(ContourRasterError);
+                }
+                return Ok(ContourRaster { bounds, width, height, rgba, has_stop_transparency, has_visible_samples, is_reduced });
+            }
+            let fewer = self.fewer_cells(count, given as f64 / count as f64, max_work);
+            max_side = (columns.max(rows) * (fewer as f64 / count as f64).sqrt()).floor();
+            if max_side < 1.0 {
+                return Err(ContourRasterError);
+            }
+            is_reduced = true;
+        }
     }
 
     /// Give `put` the column, row and color of each of `cells`, in no set order. `to_cells` maps the
@@ -168,14 +233,15 @@ impl ContourField {
     /// outer edge. With `soft`, the alpha fades over the cells that the edge of the paint crosses;
     /// without it, the caller clips the cells to that edge.
     ///
-    /// A cell has the same color whatever `cells` it is sampled with. Returns how many distances to
-    /// an edge were measured.
-    pub fn colors(&self, to_cells: Affine, cells: Cells, soft: bool, mut put: impl FnMut(i64, i64, ContourCell)) -> usize {
+    /// A cell has the same color whatever `cells` it is sampled with. Returns the work: how many
+    /// distances to an edge were measured, and how often an edge was looked up for a row. `None` when
+    /// that passed `max_work`, and then `put` did not get every cell.
+    pub fn colors(&self, to_cells: Affine, cells: Cells, soft: bool, max_work: usize, mut put: impl FnMut(i64, i64, ContourCell)) -> Option<usize> {
         let [a, b, c, d, _, _] = to_cells.inverse().as_coeffs();
         let (across, down) = (Vec2::new(a, b), Vec2::new(c, d));
         let outward = self.is_outward();
         let mut last = (f32::NAN, [0.0; 4]);
-        self.distances(to_cells, cells, |x, y, signed, normal| {
+        self.distances(to_cells, cells, max_work, |x, y, signed, normal| {
             let (depth, inside) = if outward { (-signed, signed + self.contour.distance) } else { (signed, signed) };
             let t = (depth / self.contour.distance).clamp(0.0, 1.0) as f32;
             if t != last.0 {
@@ -196,10 +262,11 @@ impl ContourField {
 
     /// Give `put` each of `cells` with the distance of its center from the outline, positive inside
     /// the region, and the direction across the nearest edge. Past the reach of the gradient the
-    /// distance is only known to be past it. Returns how many distances to an edge were measured.
-    fn distances(&self, to_cells: Affine, cells: Cells, put: impl FnMut(i64, i64, f64, Vec2)) -> usize {
+    /// distance is only known to be past it. Returns the work, or `None` past `max_work`, as
+    /// [`Self::colors`] does.
+    fn distances(&self, to_cells: Affine, cells: Cells, max_work: usize, put: impl FnMut(i64, i64, f64, Vec2)) -> Option<usize> {
         if cells.is_empty() {
-            return 0;
+            return Some(0);
         }
         let to_path = to_cells.inverse();
         let [a, b, c, d, _, _] = to_path.as_coeffs();
@@ -216,12 +283,13 @@ impl ContourField {
             first_row: 0,
             crossings: Vec::new(),
             work: 0,
+            max_work,
             put,
         };
         // Blocks start at multiples of their side, so a cell is in the same block in every range.
         let [side, ..] = BLOCKS;
         let mut y = cells.y0.div_euclid(side) * side;
-        while y < cells.y1 {
+        while y < cells.y1 && sampler.work <= max_work {
             sampler.cross(&placed, y.max(cells.y0)..(y + side).min(cells.y1));
             let mut x = cells.x0.div_euclid(side) * side;
             while x < cells.x1 {
@@ -230,7 +298,7 @@ impl ContourField {
             }
             y += side;
         }
-        sampler.work
+        (sampler.work <= max_work).then_some(sampler.work)
     }
 }
 
@@ -251,7 +319,10 @@ struct Sampler<F> {
     first_row: i64,
     /// Where each row passes into or out of the region, from right to left.
     crossings: Vec<Vec<f64>>,
+    /// The work so far ([`ContourField::colors`]).
     work: usize,
+    /// The work past which no other block is sampled.
+    max_work: usize,
     put: F,
 }
 
@@ -270,6 +341,7 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
                 }
             }
         }
+        self.work += edges.len() + found.iter().map(Vec::len).sum::<usize>();
         self.first_row = rows.start;
         self.crossings.clear();
         self.crossings.extend(found.into_iter().map(|mut row| {
@@ -294,7 +366,7 @@ impl<F: FnMut(i64, i64, f64, Vec2)> Sampler<F> {
     fn block(&mut self, level: usize, x: i64, y: i64) {
         let (Some(&side), Some(&radius)) = (BLOCKS.get(level), self.radius.get(level)) else { return };
         let cells = Cells { x0: x, y0: y, x1: x + side, y1: y + side }.intersect(self.cells);
-        if cells.is_empty() {
+        if cells.is_empty() || self.work > self.max_work {
             return;
         }
         let half = 0.5 * side as f64;
@@ -414,16 +486,23 @@ pub struct ContourRaster {
     /// Unpremultiplied RGBA, top to bottom, with the coverage of the shape in its alpha.
     pub rgba: Vec<u8>,
     /// Whether any covered cell sampled ramp opacity below one, before applying coverage.
+    /// A reduced image also flags any stop below full opacity because larger cells may miss it.
     pub has_stop_transparency: bool,
     /// Whether any covered cell sampled positive ramp opacity, before quantizing alpha.
     pub has_visible_samples: bool,
+    /// Whether the cells are larger than asked for because a dense outline takes too long to sample.
+    /// Parts of it that are thinner than a cell may be missing.
+    pub is_reduced: bool,
 }
 
 impl ContourRaster {
+    /// The warning of a file that holds a [`Self::is_reduced`] image.
+    pub const REDUCED_WARNING: &str = "a contour gradient on a dense outline is exported at a lower resolution, and thin parts of it may be missing";
+
     /// Most cells along a side of an image, as for the other gradients that are exported as images.
     pub const MAX_SIDE: f64 = 4096.0;
     /// The least that a limit on the size of one image leaves along a side. Only an image that its
-    /// file has no room for has fewer cells ([`Self::coarser_side`]).
+    /// file has no room for ([`Self::coarser_side`]) or that takes too long has fewer cells.
     pub const MIN_SIDE_LIMIT: f64 = COARSE_SIDE;
 
     /// Cheap rejection before doing any work on an oversized outline.
@@ -434,8 +513,9 @@ impl ContourRaster {
     /// Sample the fill-rule interior of the path. Outward paints the first stop inside
     /// the shape and reaches the last stop just before the outer edge.
     ///
-    /// The image has `pixels_per_point`, or fewer when a side would pass [`Self::MAX_SIDE`]. An
-    /// empty filled region returns `Ok(None)`.
+    /// The image has `pixels_per_point`, or fewer when a side would pass [`Self::MAX_SIDE`] or when
+    /// the distances to a dense outline would take too long. An empty filled region returns
+    /// `Ok(None)`.
     pub fn new(
         g: &GradientPaint,
         path: &BezPath,
@@ -460,25 +540,7 @@ impl ContourRaster {
         let Some(field) = ContourField::new(g, path, even_odd, pixels_per_point, fill, rgb)? else {
             return Ok(None);
         };
-        let bounds = field.bounds;
-        let (width, height) = raster_size(bounds, pixels_per_point, field.contour, max_side.clamp(1.0, Self::MAX_SIDE));
-        let (columns, rows) = (f64::from(width), f64::from(height));
-        let to_cells = Affine::scale_non_uniform(columns / bounds.width(), rows / bounds.height()) * Affine::translate(-bounds.origin().to_vec2());
-        if !to_cells.is_finite() || !to_cells.inverse().is_finite() {
-            return Err(ContourRasterError);
-        }
-        let cells = Cells { x0: 0, y0: 0, x1: width.into(), y1: height.into() };
-        let mut rgba = vec![0; cells.width() * cells.height() * 4];
-        let mut has_stop_transparency = false;
-        let mut has_visible_samples = false;
-        field.colors(to_cells, cells, true, |x, y, cell| {
-            has_stop_transparency |= cell.coverage > 0.0 && cell.opacity < 1.0;
-            has_visible_samples |= cell.coverage > 0.0 && cell.opacity > 0.0;
-            if let Some(pixel) = rgba.as_chunks_mut::<4>().0.get_mut(cells.index(x, y)) {
-                *pixel = cell.rgba;
-            }
-        });
-        Ok(Some(Self { bounds, width, height, rgba, has_stop_transparency, has_visible_samples }))
+        field.image(pixels_per_point, max_side, MAX_IMAGE_WORK).map(Some)
     }
 
     /// The area covered by cells at or above `alpha`, for output formats without soft masks.
@@ -735,11 +797,78 @@ mod tests {
     /// The colors of `cells`, row by row, and how many distances they took.
     fn sampled(field: &ContourField, to_cells: Affine, cells: Cells) -> (Vec<ContourCell>, usize) {
         let mut out = vec![None; cells.width() * cells.height()];
-        let work = field.colors(to_cells, cells, true, |x, y, cell| {
+        let work = field.colors(to_cells, cells, true, usize::MAX, |x, y, cell| {
             let old = out[cells.index(x, y)].replace(cell);
             assert!(old.is_none(), "cell ({x}, {y}) is given once");
         });
-        (out.into_iter().map(|c| c.expect("every cell is given")).collect(), work)
+        (out.into_iter().map(|c| c.expect("every cell is given")).collect(), work.expect("no limit"))
+    }
+
+    /// Horizontal bars half a `pitch` high, `pitch` apart and `width` long.
+    fn bars(count: u32, pitch: f64, width: f64) -> BezPath {
+        let bar = |i| Rect::from_origin_size((0.0, f64::from(i) * pitch), (width, 0.5 * pitch));
+        (0..count).flat_map(|i| bar(i).to_path(0.1)).collect()
+    }
+
+    /// Long bars that a view squeezes along their length are all about as near to every cell. The
+    /// limit on the work stops them early, and the number of cells to take instead stays within it.
+    #[test]
+    fn a_stretched_dense_outline_stops_at_the_work_limit() {
+        let field = field(&bars(500, 2.0, 1e6), 5.0, ContourDirection::Inward, 0.256);
+        let limit = 1 << 20;
+        let sampled = |k: f64| {
+            let cells = Cells::covering(Rect::new(0.0, 0.0, 512.0 * k, 256.0 * k));
+            let mut given = 0;
+            let work = field.colors(Affine::scale_non_uniform(512e-6 * k, 0.256 * k), cells, false, limit, |_, _, _| given += 1);
+            (cells.width() * cells.height(), given, work)
+        };
+        let (cells, given, work) = sampled(1.0);
+        assert!(work.is_none() && given < cells / 10, "{given} of {cells} cells, {work:?}");
+        let fewer = field.fewer_cells(cells, given as f64 / cells as f64, limit);
+        assert!(fewer > 0 && fewer <= cells / 4, "{fewer} of {cells} cells");
+        let (coarse, given, work) = sampled((fewer as f64 / cells as f64).sqrt());
+        assert!(given == coarse && work.is_some_and(|work| work <= limit), "{given} of {coarse} cells, {work:?}");
+    }
+
+    /// An image whose cells would take more than the limit has larger ones and still shows the shape.
+    #[test]
+    fn an_image_past_the_work_limit_has_larger_cells() {
+        let mut g = paint(5.0, ContourDirection::Inward);
+        // The translucent band is deeper than any part of the bars.
+        g.gradient.stops = vec![
+            GradientStop::new(0.0, Color::BLACK),
+            GradientStop::new(0.49, Color::BLACK),
+            GradientStop { opacity: 0.5, ..GradientStop::new(0.5, Color::BLACK) },
+            GradientStop::new(0.51, Color::BLACK),
+            GradientStop::new(1.0, Color::WHITE),
+        ];
+        let bars = bars(200, 1.0, 200.0);
+        let field = ContourField::new(&g, &bars, true, 2.0, true, &Color::to_rgb).unwrap().expect("the bars fill an area");
+        let fine = field.image(2.0, ContourRaster::MAX_SIDE, usize::MAX).unwrap();
+        let coarse = field.image(2.0, ContourRaster::MAX_SIDE, 400_000).unwrap();
+        assert!(coarse.width < fine.width && coarse.height < fine.height, "{} by {}", coarse.width, coarse.height);
+        assert!(coarse.has_visible_samples);
+        assert!(coarse.is_reduced && !fine.is_reduced, "a writer can report the larger cells");
+        assert!(!fine.has_stop_transparency && coarse.has_stop_transparency);
+        assert_eq!(coarse.bounds, fine.bounds);
+        assert!(field.image(2.0, ContourRaster::MAX_SIDE, 10).is_err(), "no image is within so little work");
+        let mut unseen = paint(5.0, ContourDirection::Inward);
+        unseen.gradient.stops.iter_mut().for_each(|stop| stop.opacity = 0.0);
+        let unseen = ContourField::new(&unseen, &bars, true, 2.0, true, &Color::to_rgb).unwrap().expect("the bars fill an area");
+        assert!(!unseen.image(2.0, ContourRaster::MAX_SIDE, usize::MAX).unwrap().has_visible_samples);
+        assert!(unseen.image(2.0, ContourRaster::MAX_SIDE, 400_000).is_err(), "larger cells that show nothing may have missed the paint");
+    }
+
+    /// The size that a cache counts for a field includes the stops of its ramp.
+    #[test]
+    fn the_size_of_a_field_counts_its_stops() {
+        let square = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+        let bytes = |count: u16| {
+            let stops = (0..count).map(|i| GradientStop::new(f32::from(i) / f32::from(count - 1), Color::BLACK)).collect();
+            let g = GradientPaint { gradient: Gradient::new(GradientKind::Contour, stops), ..paint(5.0, ContourDirection::Inward) };
+            ContourField::new(&g, &square, false, 1.0, true, &Color::to_rgb).unwrap().expect("the square fills an area").bytes()
+        };
+        assert!(bytes(1000) - bytes(2) > 900 * std::mem::size_of::<(f32, [f32; 4])>());
     }
 
     /// An ellipse with a square hole.
@@ -760,7 +889,7 @@ mod tests {
             let outline = field.region.to_bezpath();
             let to_path = to_cells.inverse();
             let mut compared = 0;
-            field.distances(to_cells, cells, |x, y, signed, _| {
+            field.distances(to_cells, cells, usize::MAX, |x, y, signed, _| {
                 let p = to_path * Point::new(x as f64 + 0.5, y as f64 + 0.5);
                 let nearest = field.edges.iter().map(|e| e.offset(p).hypot()).fold(f64::INFINITY, f64::min);
                 // The edges stay within a sixteenth of a point of the curves they stand for.
@@ -784,7 +913,8 @@ mod tests {
             let top = -250.0 - 0.1 * f64::from(step);
             let field = field(&Rect::new(100.0, top, 300.0, 0.5).to_path(0.1), 20.0, ContourDirection::Outward, 1.0);
             let left = Cells { x0: 60, y0: -8, x1: 100, y1: 8 };
-            field.distances(Affine::IDENTITY, left, |x, y, signed, _| assert!(signed < 0.0, "top {top}: ({x}, {y}) is outside, not {signed}"));
+            let outside = |x: i64, y: i64, signed: f64, _: Vec2| assert!(signed < 0.0, "top {top}: ({x}, {y}) is outside, not {signed}");
+            field.distances(Affine::IDENTITY, left, usize::MAX, outside);
         }
     }
 
@@ -823,7 +953,7 @@ mod tests {
         path.close_path();
         let field = field(&path, 40.0, ContourDirection::Inward, 1.0);
         let mut deepest = 0.0f64;
-        field.distances(Affine::IDENTITY, Cells { x0: 0, y0: 0, x1: 88, y1: 88 }, |_, _, signed, _| deepest = deepest.max(signed));
+        field.distances(Affine::IDENTITY, Cells { x0: 0, y0: 0, x1: 88, y1: 88 }, usize::MAX, |_, _, signed, _| deepest = deepest.max(signed));
         // The nearest cell centers are 0.71 cells from the middle.
         assert!(deepest > 39.0, "the deepest cell is {deepest} from the outline");
     }

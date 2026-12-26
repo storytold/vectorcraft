@@ -85,6 +85,37 @@ fn the_rim_of_a_huge_circle_lands_on_its_pixel_row() {
     }
 }
 
+/// The edge of a contour gradient on a shape of millions of points lands on its pixel row at the
+/// closest zoom: the rim of a circle for an inward one, and the outer edge past a turned rectangle
+/// for an outward one.
+#[test]
+fn the_edge_of_a_huge_contour_gradient_lands_on_its_pixel_row() {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let r = 3.0e6;
+    let turn = Affine::rotate(0.01);
+    let circle = turn * kurbo::Circle::new((0.0, 0.0), r).to_path(1e-4);
+    let block = turn * kurbo::Rect::new(-r, 0.0, r, 2.0 * r).to_path(0.1);
+    let inward = (circle, ContourDirection::Inward, 1000.0, Point::new(0.0, -r));
+    let outward = (block, ContourDirection::Outward, 10.0, turn * Point::new(0.0, -10.0));
+    for (path, direction, distance, edge) in [inward, outward] {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb8(40, 40, 40))];
+        let paint = GradientPaint {
+            contour: Some(ContourGradient { direction, distance }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        };
+        let d = doc_with(&path, vec![AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(paint))))]);
+        let mut renderer = Renderer::new();
+        let img = render(&mut renderer, &d, edge, false);
+        assert_eq!(renderer.stats.contour_fallbacks, 0, "{direction:?}: the gradient is drawn");
+        let mid = SIZE / 2;
+        for x in [10, mid, SIZE - 10] {
+            assert!(!inked(&img, x, mid - 3), "{direction:?}: ({x}, {}) above the edge: {:?}", mid - 3, rgba(&img, x, mid - 3));
+            assert!(inked(&img, x, mid + 3), "{direction:?}: ({x}, {}) below the edge: {:?}", mid + 3, rgba(&img, x, mid + 3));
+        }
+    }
+}
+
 /// How many shapes a render of `d` at `at` cut to the guard band.
 fn cuts(d: &Document, at: Point, zoom: f64) -> usize {
     SHAPES_CUT.with(|c| c.set(0));
