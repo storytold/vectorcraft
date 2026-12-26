@@ -915,6 +915,9 @@ struct Placing {
     layers: WrittenLayers,
     /// The art of the opacity masks baked so far ([`baked_mask_art`]).
     masks: std::cell::RefCell<HashMap<MaskKey, BakedMask>>,
+    /// Whether the art of each opacity mask looked at so far is baked ([`Placing::bakes_mask`]), by the
+    /// address of the art. The art is kept so that its address stays its own.
+    live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
 }
 
 /// The art of an opacity mask, and what baking it depends on.
@@ -1067,22 +1070,25 @@ fn placed_fits(baked: &Node, spent: u64, dropped: u64) -> Option<u64> {
 /// art of its enabled opacity masks too), and of those whose art holds an instance of one of them at
 /// any depth, in the art of enabled opacity masks too.
 fn drawn_symbols(d: &Document, masks: bool) -> HashSet<String> {
-    fn live_mask(n: &Node) -> bool {
-        n.extras().mask.as_ref().is_some_and(|m| !m.disabled && (needs_bake(&m.art) || live_mask(&m.art)))
-            || n.children().is_some_and(|ch| ch.iter().any(|c| live_mask(c)))
+    // Objects can share a mask, also inside one they share: the art of each is looked into once.
+    type Seen = HashSet<*const Node>;
+    fn live_mask(n: &Node, seen: &mut Seen) -> bool {
+        let mask = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art)));
+        mask.is_some_and(|m| needs_bake(&m.art) || live_mask(&m.art, seen)) || n.children().is_some_and(|ch| ch.iter().any(|c| live_mask(c, seen)))
     }
-    fn used(n: &Node, names: &mut Vec<String>) {
+    fn used(n: &Node, names: &mut Vec<String>, seen: &mut Seen) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
             names.push(symbol.clone());
         }
-        if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-            used(&m.art, names);
+        if let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && seen.insert(Arc::as_ptr(&m.art))) {
+            used(&m.art, names, seen);
         }
         for c in n.children().into_iter().flatten() {
-            used(c, names);
+            used(c, names, seen);
         }
     }
-    symbols_drawing(d, |art| needs_bake(art) || (masks && live_mask(art)), used)
+    let live = |art: &Node| needs_bake(art) || (masks && live_mask(art, &mut Seen::new()));
+    symbols_drawing(d, live, |art, names| used(art, names, &mut Seen::new()))
 }
 
 /// The names of the symbols of `d` whose art shows a distorted Repeater
@@ -1159,9 +1165,15 @@ impl Placing {
     /// Is the art of `n`'s opacity mask baked? A disabled mask and a ruler guide's mask are not. The
     /// root of a mask's art is drawn even when it is hidden.
     fn bakes_mask(&self, n: &Node) -> bool {
-        let baked = |art: &Node| (self.layers.masks && !unwritten(art) && needs_bake(art)) || self.bakes_in(art, true);
-        !n.is_ruler_guide()
-            && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && with_blend(false, || baked(&symbol_overrides::root_shown(&m.art))))
+        let Some(m) = n.extras().mask.as_ref().filter(|m| !m.disabled && !n.is_ruler_guide()) else { return false };
+        let key = Arc::as_ptr(&m.art) as usize;
+        if let Some((_, baked)) = self.live_masks.borrow().get(&key) {
+            return *baked;
+        }
+        let art = symbol_overrides::root_shown(&m.art);
+        let baked = with_blend(false, || (self.layers.masks && !unwritten(&art) && needs_bake(&art)) || self.bakes_in(&art, true));
+        self.live_masks.borrow_mut().insert(key, (m.art.clone(), baked));
+        baked
     }
 
     /// The art baked for `key` before, for one more object with that mask, with the objects placed
@@ -1231,12 +1243,14 @@ fn tiles_to_bake(d: &Document) -> Vec<(usize, usize)> {
 }
 
 /// How deep the art of the symbols (`false`) and patterns (`true`) of `d` that its written art uses
-/// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. `masks`:
+/// draws, at the deepest use of each, up to [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`]. Tiles nested
+/// past [`vectorcraft_doc::pattern::MAX_TILE_DEPTH`] are written as one color and not used. `masks`:
 /// whether the art of enabled opacity masks is written. The art of brushes is stored outside the
 /// document's trees, where any text can be such a name: those count as used
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] deep.
 fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), usize> {
     use vectorcraft_doc::depth::{MAX_DEPTH, MAX_DRAWN_DEPTH};
+    use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
     use vectorcraft_doc::swatches::{node_paints, override_paints};
     /// Whether an object is drawn when it is hidden.
     #[derive(Clone, Copy, PartialEq)]
@@ -1247,9 +1261,31 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         /// So is what a blend holds: its steps can show it.
         InBlend,
     }
-    // What is left to look at, with how deep it draws. Art is looked at again only when it draws
-    // deeper.
-    type Left<'a> = Vec<(&'a Node, usize, Hidden)>;
+    /// How deep art draws, and in how many tiles one inside another.
+    #[derive(Clone, Copy)]
+    struct At {
+        level: usize,
+        tiles: u32,
+    }
+    impl At {
+        fn deeper(self, by: usize) -> Self {
+            Self { level: self.level + by, ..self }
+        }
+
+        /// Is the art deeper, or in fewer tiles, than in all of `seen`? Takes it in there then.
+        fn adds_to<K: Eq + std::hash::Hash>(self, seen: &mut HashMap<K, Self>, key: K) -> bool {
+            let Some(at) = seen.get_mut(&key) else {
+                seen.insert(key, self);
+                return true;
+            };
+            let adds = self.level > at.level || self.tiles < at.tiles;
+            (at.level, at.tiles) = (at.level.max(self.level), at.tiles.min(self.tiles));
+            adds
+        }
+    }
+    // What is left to look at, with where it draws. Art is looked at again only when it draws deeper
+    // or in fewer tiles.
+    type Left<'a> = Vec<(&'a Node, At, Hidden)>;
     let mut arts: HashMap<(bool, &str), &[Arc<Node>]> = HashMap::new();
     for s in &d.symbols {
         arts.entry((false, s.name.as_str())).or_insert(std::slice::from_ref(&s.art));
@@ -1257,37 +1293,40 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
     for p in &d.patterns {
         arts.entry((true, p.name.as_str())).or_insert(&p.art);
     }
-    let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, 1, Hidden::LeftOut)).collect();
-    let mut levels: HashMap<(bool, &'a str), usize> = HashMap::new();
-    let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, level: usize| {
-        if level > MAX_DRAWN_DEPTH || levels.get(&(pattern, name)).is_some_and(|deepest| *deepest >= level) {
+    let mut stack: Left<'a> = d.layers.iter().map(|l| (&**l, At { level: 1, tiles: 0 }, Hidden::LeftOut)).collect();
+    let mut levels: HashMap<(bool, &'a str), At> = HashMap::new();
+    let mut drawn = |stack: &mut Left<'a>, pattern: bool, name: &'a str, at: At| {
+        let at = At { tiles: at.tiles + u32::from(pattern), ..at };
+        if at.level > MAX_DRAWN_DEPTH || at.tiles > MAX_TILE_DEPTH {
             return;
         }
-        if let Some(art) = arts.get(&(pattern, name)) {
-            levels.insert((pattern, name), level);
+        if let Some(art) = arts.get(&(pattern, name))
+            && at.adds_to(&mut levels, (pattern, name))
+        {
             let hidden = if pattern { Hidden::LeftOut } else { Hidden::Root };
-            stack.extend(art.iter().map(|n| (&**n, level, hidden)));
+            stack.extend(art.iter().map(|n| (&**n, at, hidden)));
         }
     };
+    let brush = At { level: MAX_DEPTH, tiles: 0 };
     let mut values: Vec<&serde_json::Value> = d.unknown.values().collect();
     while let Some(v) = values.pop() {
         match v {
-            serde_json::Value::String(name) => [false, true].into_iter().for_each(|pattern| drawn(&mut stack, pattern, name.as_str(), MAX_DEPTH)),
+            serde_json::Value::String(name) => [false, true].into_iter().for_each(|pattern| drawn(&mut stack, pattern, name.as_str(), brush)),
             serde_json::Value::Array(a) => values.extend(a),
             serde_json::Value::Object(o) => values.extend(o.values()),
             _ => {}
         }
     }
-    let mut masked: HashMap<*const Node, usize> = HashMap::new();
-    while let Some((n, level, hidden)) = stack.pop() {
+    let mut masked: HashMap<*const Node, At> = HashMap::new();
+    while let Some((n, at, hidden)) = stack.pop() {
         if n.is_ruler_guide() || (hidden == Hidden::LeftOut && unwritten(n)) {
             continue;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-            drawn(&mut stack, false, symbol.as_str(), level + 1);
+            drawn(&mut stack, false, symbol.as_str(), at.deeper(1));
         }
         if let NodeKind::Text(t) = &n.kind {
-            t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), level + 1));
+            t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| drawn(&mut stack, false, i.symbol.as_str(), at.deeper(1)));
         }
         let members = if hidden == Hidden::InBlend || matches!(n.kind, NodeKind::Blend { .. }) { Hidden::InBlend } else { Hidden::LeftOut };
         // Hidden fills and strokes and strokes without a width are not written, except that the steps
@@ -1297,7 +1336,7 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
         let own = node_paints(n).enumerate().filter(|(i, _)| written(*i)).map(|(_, paint)| paint);
         for paint in own.chain(override_paints(n)) {
             if let Paint::Pattern { pattern, .. } = paint {
-                drawn(&mut stack, true, pattern.as_str(), level + 1);
+                drawn(&mut stack, true, pattern.as_str(), at.deeper(1));
             }
         }
         // A Repeater's copies leave its boundary out, and a clipped one's clip path is unpainted.
@@ -1308,18 +1347,16 @@ fn drawn_levels<'a>(d: &'a Document, masks: bool) -> HashMap<(bool, &'a str), us
             }
             _ => (n.children().map_or(&[][..], Vec::as_slice), None),
         };
-        stack.extend(children.iter().map(|c| (&**c, level + 1, members)));
+        stack.extend(children.iter().map(|c| (&**c, at.deeper(1), members)));
         // Objects can share a mask, also inside one they share.
-        for (n, level) in std::iter::once((n, level + 1)).chain(clip.map(|c| (&**c, level + 2))) {
+        for (n, at) in std::iter::once((n, at.deeper(1))).chain(clip.map(|c| (&**c, at.deeper(2)))) {
             let Some(m) = n.extras().mask.as_ref().filter(|m| masks && !m.disabled) else { continue };
-            let deepest = masked.entry(Arc::as_ptr(&m.art)).or_default();
-            if level > *deepest {
-                *deepest = level;
-                stack.push((&*m.art, level, Hidden::Root));
+            if at.adds_to(&mut masked, Arc::as_ptr(&m.art)) {
+                stack.push((&*m.art, at, Hidden::Root));
             }
         }
     }
-    levels
+    levels.into_iter().map(|(art, at)| (art, at.level)).collect()
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
@@ -3113,7 +3150,8 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
                 symbol_ids.insert(n.id);
             });
         }
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers, masks: Default::default() }
+        let (masks, live_masks) = Default::default();
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers, masks, live_masks }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
@@ -3162,15 +3200,29 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
         let Some(art) = d.patterns.get(i).map(|p| p.art.clone()) else { continue };
         LEVEL.with(|c| c.set(level));
         let mut bake_tile = |n: &Arc<Node>| bake_node(&mut d, n).map(Arc::new).unwrap_or_else(|| n.clone());
-        let art = crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect());
+        let baked: Vec<Arc<Node>> = crate::drawing_three_d_members(false, || art.iter().map(&mut bake_tile).collect());
+        // Only art that draws other tiles can change how deep those draw.
+        let again = places && art.iter().zip(&baked).any(|(old, new)| !Arc::ptr_eq(old, new) && (draws_tiles(old) || draws_tiles(new)));
         if let Some(p) = d.patterns.get_mut(i) {
-            p.art = art;
+            p.art = baked;
         }
-        if places {
+        if again {
             tiles = tiles_to_bake(&d);
         }
     }
     Some(d)
+}
+
+/// Can the art of `n` draw pattern tiles: with a pattern of its own, or as the art of a symbol?
+fn draws_tiles(n: &Node) -> bool {
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    let mut draws = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        draws |= matches!(n.kind, NodeKind::SymbolInstance { .. })
+            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+            || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
+    });
+    draws
 }
 
 #[cfg(test)]

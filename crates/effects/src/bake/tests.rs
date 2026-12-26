@@ -1750,6 +1750,7 @@ fn a_mask_with_an_instance_left_out_is_not_kept() {
         heights: Default::default(),
         layers: ALL,
         masks: Default::default(),
+        live_masks: Default::default(),
     };
     let _restore = Restore(PLACING.with(|p| p.replace(Some(Rc::new(placing)))), 0, 0, 1, false, false, false);
     let art = d.node(NodeId(700)).unwrap().extras().mask.as_ref().unwrap().art.clone();
@@ -1757,6 +1758,35 @@ fn a_mask_with_an_instance_left_out_is_not_kept() {
     assert!(baked_mask_art(&mut d, &art).is_none(), "no room");
     PLACED_NODES.with(|c| c.set(0));
     assert!(baked_mask_art(&mut d, &art).is_some(), "room");
+}
+
+/// The art of a mask that objects share is looked into once: with two objects sharing the mask at each
+/// of 50 levels, looking into it for each object would not end.
+#[test]
+fn masks_shared_at_many_levels_are_looked_into_once() {
+    for (innermost, live) in [(moved_square(800), true), (patterned(800, "None"), false)] {
+        let mut art = innermost;
+        for i in 0..50 {
+            let one = masked_square(1000 + 2 * i, art, false);
+            let two = Node { id: NodeId(1001 + 2 * i), ..one.clone() };
+            art = Node::group(NodeId(2000 + i), vec![Arc::new(one), Arc::new(two)]);
+        }
+        let mut d = doc_with(patterned(700, "None"));
+        add_symbol(&mut d, "S", art.clone());
+        assert_eq!(drawn_symbols(&d, true).len(), usize::from(live));
+        let placing = Placing {
+            symbols: HashSet::new(),
+            repeaters: HashSet::new(),
+            symbol_ids: HashSet::new(),
+            clip_slices: true,
+            most_nodes: 1_000,
+            heights: Default::default(),
+            layers: ALL,
+            masks: Default::default(),
+            live_masks: Default::default(),
+        };
+        assert_eq!(placing.bakes_in(&art, true), live);
+    }
 }
 
 /// A 10 pt square with id `id`, filled with pattern `name`.
@@ -1837,6 +1867,27 @@ fn exports_that_write_tiles_bake_the_live_art_of_the_patterns_they_use() {
     let mut brushed = tiled(patterned(700, "None"));
     brushed.unknown.insert("brushes".into(), json!([{"art": {"fill": {"pattern": "Tile"}}}]));
     assert!(bake_document_placing_symbols(&brushed, true, ALL).is_some_and(|d| tile_moved(&d, "Tile")), "a brush");
+}
+
+/// Writers draw tiles nested four deep and paint the ones inside as one color, so the art of a fifth
+/// tile stays as it is, unless a use that is nested less draws it.
+#[test]
+fn tiles_past_the_nesting_limit_are_not_baked() {
+    let names = ["T1", "T2", "T3", "T4", "T5"];
+    let nested = |objects: &[Node]| {
+        let mut d = doc_with(Node::group(NodeId(700), objects.iter().cloned().map(Arc::new).collect()));
+        for (i, name) in names.iter().enumerate() {
+            let id = 800 + 10 * i as u64;
+            let mut art = vec![Arc::new(moved_square(id))];
+            art.extend(names.get(i + 1).map(|next| Arc::new(patterned(id + 1, next))));
+            d.patterns.push(vectorcraft_doc::PatternDef::new(name, art));
+        }
+        let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+        names.iter().filter(|name| tile_moved(&out, name)).count()
+    };
+    assert_eq!(nested(&[patterned(701, "T1")]), 4);
+    assert_eq!(nested(&[patterned(701, "T1"), patterned(702, "T5")]), 5);
+    assert_eq!(nested(&[patterned(701, "T5"), patterned(702, "T1")]), 5);
 }
 
 /// The live art in the mask of an object in a pattern's tile, and the symbol instances in the tile,
