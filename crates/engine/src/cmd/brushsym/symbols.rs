@@ -1026,6 +1026,136 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name, "id": id.map(|i| i.0) }))
 }
 
+/// Is `n` an instance of one of the symbols `names`?
+fn instance_of(n: &Node, names: &[String]) -> bool {
+    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if names.contains(symbol))
+}
+
+/// Does `n`, or a node under it, place one of the symbols `names`?
+fn places_any(n: &Node, names: &[String]) -> bool {
+    let mut found = false;
+    n.walk(&mut |m| found |= instance_of(m, names));
+    found
+}
+
+/// The stored brushes of `d` that parse (the default ones show no symbols).
+fn stored_brushes(d: &Document) -> Vec<brush::Brush> {
+    let stored = d.unknown.get(brush::DOC_KEY).and_then(Value::as_array);
+    stored.into_iter().flatten().filter_map(|raw| brush::Brush::from_json(raw.clone()).ok()).collect()
+}
+
+/// Calls `f` with each tree of stored art of `d` that Delete Symbol of `names` reaches besides the
+/// layers: the art of the symbols that stay, graph designs, pattern tiles (with the tile that
+/// pattern editing's Cancel puts back) and the art of the stored brushes.
+fn each_stored_art(d: &Document, names: &[String], f: &mut impl FnMut(&Node)) {
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    let kept = d.symbols.iter().filter(|sym| !names.contains(&sym.name)).map(|sym| &*sym.art);
+    kept.chain(d.graph_designs.iter().map(|g| &*g.art)).chain(patterns.flat_map(|p| p.art.iter().map(|n| &**n))).for_each(&mut *f);
+    stored_brushes(d).iter().flat_map(|b| b.art()).for_each(f);
+}
+
+/// Does stored art of `d` ([`each_stored_art`]) place one of the symbols `names`?
+fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
+    let mut found = false;
+    each_stored_art(d, names, &mut |n| found |= places_any(n, names));
+    found
+}
+
+/// Delete Symbol in the stored art of `d` ([`each_stored_art`]): its instances of `names` replaced
+/// by their art as [`break_links`] places it, or taken out when `expand` is false. One level of
+/// nesting: instances that the placed art holds stay. Fails before any edit when the instances
+/// together would make more than [`MAX_EXPAND_NODES`] objects.
+fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool) -> Result<()> {
+    if expand {
+        let mut found = vec![];
+        each_stored_art(d, names, &mut |n| {
+            n.walk(&mut |m| {
+                if instance_of(m, names) {
+                    found.push(m.clone());
+                }
+            });
+        });
+        if !expansion_fits(found.iter().map(|n| expanded_bound(d, n))) {
+            return Err(EngineError::Other("Too many pieces to make at once".into()));
+        }
+    }
+    for i in 0..d.symbols.len() {
+        if !names.contains(&d.symbols[i].name) && places_any(&d.symbols[i].art, names) {
+            let art = Arc::clone(&d.symbols[i].art);
+            d.symbols[i].art = Arc::new(art_without_instances(d, &art, names, expand));
+        }
+    }
+    for i in 0..d.graph_designs.len() {
+        if places_any(&d.graph_designs[i].art, names) {
+            let art = Arc::clone(&d.graph_designs[i].art);
+            d.graph_designs[i].art = Arc::new(art_without_instances(d, &art, names, expand));
+        }
+    }
+    for i in 0..d.patterns.len() {
+        let art = std::mem::take(&mut d.patterns[i].art);
+        d.patterns[i].art = list_without_instances(d, art, names, expand);
+    }
+    if let Some(art) = d.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()).map(|p| std::mem::take(&mut p.art)) {
+        let art = list_without_instances(d, art, names, expand);
+        if let Some(p) = d.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()) {
+            p.art = art;
+        }
+    }
+    // A changed brush is merged into its entry, which keeps the fields the brush definition does
+    // not read, as [`rename_in_brushes`] does.
+    let Some(mut stored) = d.unknown.get(brush::DOC_KEY).and_then(Value::as_array).cloned() else { return Ok(()) };
+    let mut changed = false;
+    for raw in &mut stored {
+        let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
+        if !b.art().into_iter().any(|n| places_any(n, names)) {
+            continue;
+        }
+        let base = json!(b);
+        for art in b.art_mut() {
+            *art = art_without_instances(d, art, names, expand);
+        }
+        *raw = crate::cmd::swatch::merge_stored(raw.take(), &base, json!(b));
+        changed = true;
+    }
+    if changed {
+        d.unknown.insert(brush::DOC_KEY.into(), Value::Array(stored));
+    }
+    Ok(())
+}
+
+/// `art` with its instances of `names` expanded or taken out ([`without_instances`]); an empty
+/// group when the whole art was an instance that goes.
+fn art_without_instances(d: &mut Document, art: &Node, names: &[String], expand: bool) -> Node {
+    without_instances(d, art.clone(), names, expand).unwrap_or_else(|| Node::group(d.alloc_id(), vec![]))
+}
+
+/// The objects `list` with their instances of `names` expanded or taken out ([`without_instances`]).
+fn list_without_instances(d: &mut Document, list: Vec<Arc<Node>>, names: &[String], expand: bool) -> Vec<Arc<Node>> {
+    list.into_iter()
+        .filter_map(|c| if places_any(&c, names) { without_instances(d, Arc::unwrap_or_clone(c), names, expand).map(Arc::new) } else { Some(c) })
+        .collect()
+}
+
+/// `n` with its instances of `names` expanded or taken out ([`take_from_stored_art`]); `None` when
+/// `n` itself goes. An instance whose art can't be placed stays.
+fn without_instances(d: &mut Document, mut n: Node, names: &[String], expand: bool) -> Option<Node> {
+    if instance_of(&n, names) {
+        if !expand {
+            return None;
+        }
+        let Some(mut art) = expanded_instance(d, &n) else { return Some(n) };
+        take_instance_wrap(&mut art, &n);
+        art.visible &= n.visible;
+        art.locked |= n.locked;
+        return Some(art);
+    }
+    if let Some(children) = n.children_mut() {
+        let old = std::mem::take(children);
+        *children = list_without_instances(d, old, names, expand);
+    }
+    Some(n)
+}
+
 /// How many levels of nested instances Delete Symbol expands before it gives up.
 const MAX_DELETE_ROUNDS: usize = 256;
 
@@ -1090,9 +1220,11 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
             });
             v
         };
+        // Instances in stored art (the symbols that stay, patterns, brushes) expand or go too.
         for _ in 0..=MAX_DELETE_ROUNDS {
             let inst = of_names(d);
-            if inst.is_empty() {
+            let nested = placed_in_stored_art(d, &names);
+            if inst.is_empty() && !nested {
                 break;
             }
             if expand {
@@ -1100,8 +1232,11 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 remove_each(d, &inst)?;
             }
+            if nested {
+                take_from_stored_art(d, &names, expand)?;
+            }
         }
-        if !of_names(d).is_empty() {
+        if !of_names(d).is_empty() || placed_in_stored_art(d, &names) {
             return Err(EngineError::Other("the symbols are nested too deeply to expand their instances".into()));
         }
         remove_symbols(d, &names.iter().cloned().collect());
