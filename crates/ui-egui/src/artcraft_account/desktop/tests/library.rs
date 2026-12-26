@@ -8,6 +8,7 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use super::super::library::no_side_over;
 use super::*;
+use crate::artcraft_generate::ID as GENERATE;
 use crate::panels::ARTCRAFT_LIBRARY_ID;
 
 /// The first two pages of mira's pictures, her pictures in no folder, her folders and the pictures of one of them.
@@ -156,22 +157,33 @@ impl Rig {
         crate::panel_docking::panel_body_shown(&self.app, ARTCRAFT_LIBRARY_ID)
     }
 
-    /// An AI agent clicks where the control named `name` is.
-    #[track_caller]
-    fn agent_clicks_at(&mut self, name: &str) {
-        let tree = self.settle();
-        let (_, at) = named(&tree).into_iter().rfind(|(label, _)| label == name).expect("the control");
-        self.agent_sends("ui.click", json!({"x": at.x, "y": at.y}));
+    fn generate_showing(&self) -> bool {
+        crate::panel_docking::panel_body_shown(&self.app, GENERATE)
     }
 
-    /// An AI agent sends input.
+    /// The tabs of the group that holds the library.
+    fn library_group(&self) -> Vec<String> {
+        let layout = self.app.ui.dock_workspace.layout();
+        let place = layout.place(&ARTCRAFT_LIBRARY_ID.to_owned()).expect("the open library");
+        layout.group(&place).expect("its group").panels.clone()
+    }
+
+    /// An AI agent clicks where the control named `name` is.
     #[track_caller]
-    fn agent_sends(&mut self, method: &str, params: Value) {
+    fn agent_clicks_at(&mut self, name: &str) -> Vec<String> {
+        let tree = self.settle();
+        let (_, at) = named(&tree).into_iter().rfind(|(label, _)| label == name).expect("the control");
+        self.agent_sends("ui.click", json!({"x": at.x, "y": at.y}))
+    }
+
+    /// An AI agent sends input. The words of every frame until the layout holds still.
+    #[track_caller]
+    fn agent_sends(&mut self, method: &str, params: Value) -> Vec<String> {
         let ctx = self.app.ui_ctx.clone().expect("a window context");
         let (request, _reply) = ControlRequest::new(method, params);
         let answered = self.app.with_control_origin(|app| crate::control::handle(app, &ctx, &request));
         assert!(matches!(answered, Ok(Answered::AfterInput)), "`{method}` is refused");
-        self.settle();
+        (0..6).flat_map(|_| named(&self.frame(0.1, true, vec![]))).map(|(name, _)| name).collect()
     }
 
     /// The library docked at the right edge of the window, in front and in view.
@@ -302,6 +314,45 @@ fn a_picture_that_fails_after_the_panel_closed_is_reported_in_the_status_bar() {
     file.send(status(404, json!({}))).unwrap();
     rig.until(|rig| rig.app.ui.status.contains("was not placed"));
     assert!(!rig.app.ui.status.contains("Lake"));
+}
+
+#[test]
+fn a_closed_panel_forgets_its_pictures_while_one_is_being_placed() {
+    let mut rig = Rig::library(1);
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.settle();
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 2")], 0, 1));
+    rig.open_library();
+    assert!(!rig.says("Lake 1"));
+    rig.see("Lake 2");
+    file.send(Some((200, png(100, 60)))).unwrap();
+    rig.until(|rig| rig.undo_steps() == before + 1);
+}
+
+#[test]
+fn an_answer_that_comes_after_the_panel_closed_asks_for_nothing_more() {
+    let mut rig = Rig::library(1);
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    let folder = rig.service.hold_at(FOXES);
+    rig.list("Foxes");
+    rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    folder.send(status(404, json!({"success": false}))).unwrap();
+    // The answer waits for the next frame, which is the first one after the panel closed.
+    let runtime = &mut rig.app.artcraft_account;
+    let answer = loop {
+        let update = runtime.updates.1.recv_timeout(GIVE_UP).expect("the folder's answer");
+        if update.job == runtime.last_job && matches!(update.news, News::Library(_)) {
+            break update;
+        }
+    };
+    runtime.updates.0.send(answer).unwrap();
+    let last = runtime.last_job;
+    rig.settle();
+    assert_eq!(rig.app.artcraft_account.last_job, last);
 }
 
 #[test]
@@ -821,12 +872,13 @@ fn automation_does_not_uncover_a_library_that_is_behind_a_tab_or_minimized() {
 
 #[test]
 fn an_injected_click_on_the_tab_does_not_uncover_the_library() {
-    let mut rig = Rig::with_lakes(1);
-    rig.open_library();
+    let mut rig = Rig::library(1);
     rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
     rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
-    rig.agent_clicks_at("ArtCraft Library");
+    let words = rig.agent_clicks_at("ArtCraft Library");
     assert!(!rig.library_showing());
+    // Not for one frame either.
+    assert!(!words.iter().any(|word| word.contains("Lake 1")), "{words:?}");
     // The person's own click on it does.
     rig.click("ArtCraft Library");
     assert!(rig.library_showing());
@@ -932,6 +984,63 @@ fn a_workspace_that_automation_switches_to_does_not_bring_the_panel() {
     rig.agent_runs("window.workspace", json!({"name": home}));
     assert_eq!(crate::workspaces::current_name(&rig.app.ui), home);
     assert!(!rig.library_showing());
+}
+
+#[test]
+fn the_empty_library_opens_generate_image_in_its_group() {
+    let mut rig = Rig::with_lakes(0);
+    rig.open_library();
+    rig.see("No pictures yet.");
+    rig.click("Open Generate Image");
+    assert!(rig.generate_showing() && !rig.library_showing());
+    assert_eq!(rig.library_group(), [ARTCRAFT_LIBRARY_ID, GENERATE]);
+    // It brings the panel that is open already to the front, and does not put it away.
+    rig.app.run("window.panel.activate", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    assert!(rig.library_showing() && !rig.generate_showing());
+    rig.click("Open Generate Image");
+    assert!(rig.generate_showing());
+    // In a window of its own it stays there.
+    rig.app.run("window.panel.float", json!({"panel": GENERATE, "x": 600, "y": 100, "width": 300, "height": 640})).unwrap();
+    rig.app.run("window.panel.activate", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.click("Open Generate Image");
+    assert!(rig.generate_showing() && rig.library_showing());
+}
+
+#[test]
+fn a_folder_without_pictures_does_not_offer_generate_image() {
+    let mut rig = Rig::with_lakes(0);
+    rig.service.always(LOOSE, marked(&[]));
+    rig.open_library();
+    rig.see("Open Generate Image");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.list("Not in a Folder");
+    rig.until(|rig| rig.app.artcraft_account.library.is_listed());
+    assert!(!rig.says("Open Generate Image"));
+}
+
+#[test]
+fn the_library_opens_in_the_group_of_generate_image() {
+    let mut rig = Rig::with_lakes(1);
+    rig.app.run("window.panel", json!({"panel": GENERATE})).unwrap();
+    rig.open_library();
+    rig.settle();
+    assert_eq!(rig.library_group(), [GENERATE, ARTCRAFT_LIBRARY_ID]);
+    assert!(rig.library_showing() && !rig.generate_showing());
+}
+
+#[test]
+fn automation_opens_generate_image_without_the_library() {
+    let mut rig = Rig::with_lakes(1);
+    rig.agent_runs("window.panel", json!({"panel": GENERATE}));
+    assert!(rig.generate_showing() && !rig.library_open());
+
+    // In the group of an open library it covers the library, and automation cannot close it to uncover the library.
+    let mut rig = Rig::library(1);
+    rig.agent_runs("window.panel", json!({"panel": GENERATE}));
+    assert!(rig.generate_showing() && !rig.library_showing());
+    let answered = rig.agent_runs("window.panel.close", json!({"panel": GENERATE}));
+    assert!(answered.contains("Only the person using the app can open their ArtCraft library."), "{answered}");
+    assert!(rig.generate_showing() && !rig.library_showing());
 }
 
 #[test]

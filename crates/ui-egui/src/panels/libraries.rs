@@ -25,8 +25,8 @@ use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, ListDrag, Props as _, ReorderRule, Scroll, SelectMode, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, Trigger,
+    ActivateOn, Bind, BodyCx, CollectionEvent, DropAt, DropKind, DropPlace, Entry, Gap, ListDrag, Props as _, ReorderRule, Scroll, SelectMode,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -933,7 +933,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let search = (!view.empty).then_some(&mut state.library_search);
             header(ui, &session.libraries, &lib_id, &mut state.libraries_list_view, search, &acts);
             if artcraft {
-                artcraft_line(ui);
+                Text::new(artcraft_line()).shade(Shade::Muted).show(ui);
             }
             view.show(ui, &mut state.library_groups_closed, &acts);
         });
@@ -954,8 +954,8 @@ fn dragged_type(app: &VectorcraftApp, ui: &Ui) -> Option<NodeId> {
 }
 
 /// Where the pictures of the person's ArtCraft account are: they are in no library here.
-fn artcraft_line(ui: &mut Ui) {
-    Text::new(tl!("For pictures in your ArtCraft account, open ArtCraft Library.")).shade(Shade::Muted).show(ui);
+fn artcraft_line() -> &'static str {
+    tl!("For pictures in your ArtCraft account, open ArtCraft Library.")
 }
 
 /// The panel with no library: what libraries are, and Create New Library. → whether it was pressed. `artcraft` adds the
@@ -963,22 +963,25 @@ fn artcraft_line(ui: &mut Ui) {
 fn no_library(ui: &mut Ui, artcraft: bool) -> bool {
     let shown = Panel::new(tl!("Libraries")).show(ui, |ui, _| {
         super::notice_frame(ui, |ui| {
-            let create = Notice::new(
-                Tone::Neutral,
-                tl!(
-                    "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
-                ),
-            )
-            .title(tl!("Local Libraries"))
-            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
-            .layout(NoticeLayout::Centred)
-            .action(NoticeAction::new(tl!("Create New Library")))
-            .show(ui)
-            .action
-            .is_some();
-            if artcraft {
-                artcraft_line(ui);
-            }
+            let mut create = false;
+            Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+                create = Notice::new(
+                    Tone::Neutral,
+                    tl!(
+                        "Keep graphics, colors and text styles here to use them in any document. Libraries are stored on this machine — no account required."
+                    ),
+                )
+                .title(tl!("Local Libraries"))
+                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("library"))))
+                .layout(NoticeLayout::Centred)
+                .action(NoticeAction::new(tl!("Create New Library")))
+                .show(ui)
+                .action
+                .is_some();
+                if artcraft {
+                    Notice::new(Tone::Neutral, artcraft_line()).layout(NoticeLayout::Centred).id_salt("artcraft").show(ui);
+                }
+            });
             create
         })
         .unwrap_or_default()

@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
 use vectorcraft_engine::cmd::place::PlaceRead;
 
-use super::{News, Runtime, Who, act_from_panel, by_person, host, read_anew, read_if_due, start_reading};
+use super::{News, Place, Runtime, Seen, Who, act_from_panel, by_person, host, read_anew, read_when_due, start_reading};
 use crate::artcraft_account::PAGE;
 use crate::panels::ARTCRAFT_LIBRARY_ID;
 use crate::placing::{Insertion, Placed};
@@ -142,9 +142,8 @@ pub(super) struct Shelf {
     folders: Option<Task>,
     small: Vec<(LibraryPictureId, Task)>,
     placing: Option<Placing>,
-    /// The pass the panel was last drawn in, and whether its window had the focus.
-    drawn: Option<u64>,
-    focused: bool,
+    /// When the panel was last drawn.
+    pub(super) seen: Seen,
     /// Where the panel stands in the main window. `None` in a window of its own.
     body: Option<(LayerId, Rect)>,
     lead: Lead,
@@ -192,8 +191,8 @@ impl Shelf {
 
     /// Gives up every request and forgets the lists and the small pictures.
     fn clear(&mut self) {
-        let Self { of, opened, refused, drawn, focused, body, lead, .. } = std::mem::take(self);
-        *self = Self { of, opened, refused, drawn, focused, body, lead, ..Self::default() };
+        let Self { of, opened, refused, seen, body, lead, .. } = std::mem::take(self);
+        *self = Self { of, opened, refused, seen, body, lead, ..Self::default() };
     }
 
     /// Makes the shelf about the account `signed_in`.
@@ -454,7 +453,7 @@ pub(crate) fn panels_drawn(app: &mut VectorcraftApp) {
 /// Whether the window's access tree can hold the panel: it is in view, or it was a moment ago.
 fn is_in_tree(app: &VectorcraftApp) -> bool {
     let shelf = &app.artcraft_account.library;
-    let drawn = shelf.body.is_some() && shelf.drawn.is_some_and(|at| main_pass(app) <= at + TAKES_EFFECT);
+    let drawn = shelf.body.is_some() && shelf.seen.drawn.is_some_and(|at| main_pass(app) <= at + TAKES_EFFECT);
     drawn || crate::panel_docking::panel_body_shown(app, ARTCRAFT_LIBRARY_ID)
 }
 
@@ -591,6 +590,12 @@ fn with(target: &Value, field: &str, value: Value) -> Value {
 
 /// Draws the panel.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let shelf = &mut app.artcraft_account.library;
+    // Injected input on its tab or icon brings the panel up in the same pass, after which the change is taken back.
+    if shelf.lead.automated && !shelf.lead.showed {
+        shelf.body = None;
+        return;
+    }
     let in_main_window = ui.ctx().viewport_id() == egui::ViewportId::ROOT;
     app.artcraft_account.library.body = in_main_window.then(|| (ui.layer_id(), ui.max_rect()));
     if host(app).is_none() {
@@ -598,11 +603,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let ctx = ui.ctx().clone();
     follow(app);
-    let (pass, focused) = (ctx.cumulative_pass_nr(), ctx.input(|input| input.focused));
-    let shelf = &mut app.artcraft_account.library;
-    let opened = shelf.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
-    let back = focused && !std::mem::replace(&mut shelf.focused, focused);
-    read_if_due(app, &ctx, opened || back);
+    read_when_due(app, &ctx, Place::Library);
     load_first(app, &ctx);
     let (document_open, can_generate) = (app.session.active().is_some(), crate::artcraft_generate::listed(app));
     let runtime = &mut app.artcraft_account;
@@ -693,15 +694,26 @@ fn load_first(app: &mut VectorcraftApp, ctx: &Context) {
     }
 }
 
-/// Once a frame: follows the account, forgets the lists of a closed panel and goes on with a picture that is being placed.
+/// Before the jobs' news is taken: a closed panel forgets its lists and gives up their requests, so that no late answer
+/// asks for more. A picture that is being placed goes on.
+pub(super) fn forget_closed(app: &mut VectorcraftApp) {
+    if crate::panel_docking::open(&app.ui, ARTCRAFT_LIBRARY_ID) {
+        return;
+    }
+    let shelf = &mut app.artcraft_account.library;
+    let listed = shelf.list.is_some() || shelf.folders.is_some() || shelf.view.stage != LibraryStage::Loading;
+    let told = shelf.placing.is_none() && shelf.view.placing != LibraryPlacing::No;
+    if told {
+        shelf.clear();
+    } else if listed {
+        shelf.clear_lists();
+    }
+}
+
+/// Once a frame: follows the account and goes on with a picture that is being placed.
 pub(super) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     app.artcraft_account.library.lead.injected |= !by_person(app);
     follow(app);
-    let shelf = &app.artcraft_account.library;
-    let used = shelf.list.is_some() || shelf.view.stage != LibraryStage::Loading;
-    if used && shelf.placing.is_none() && !crate::panel_docking::open(&app.ui, ARTCRAFT_LIBRARY_ID) {
-        app.artcraft_account.library.clear();
-    }
     go_on_placing(app, ctx);
 }
 

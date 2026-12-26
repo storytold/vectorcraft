@@ -386,11 +386,12 @@ struct SigningOut {
     tried: Option<SavedSignIn>,
 }
 
-/// A place that shows the account: the Preferences page or the Generate Image panel.
+/// A place that shows the account: the Preferences page, the Generate Image panel or the ArtCraft Library panel.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
     Page,
     Panel,
+    Library,
 }
 
 /// When a place was last drawn.
@@ -1218,6 +1219,7 @@ pub(crate) fn tick(app: &mut VectorcraftApp, ctx: &Context) {
     if app.services.artcraft.is_none() {
         return;
     }
+    library::forget_closed(app);
     prefs_dialog::with_nested(app, |app, mut nested| {
         if nested.is_none() {
             // The next Preferences window counts its passes from the start.
@@ -1520,6 +1522,7 @@ pub(crate) fn read_when_due(app: &mut VectorcraftApp, ctx: &Context, place: Plac
     let seen = match place {
         Place::Page => &mut runtime.page,
         Place::Panel => &mut runtime.panel,
+        Place::Library => &mut runtime.library.seen,
     };
     let opened = seen.drawn.replace(pass).is_none_or(|drawn| pass > drawn + 1);
     let was_focused = std::mem::replace(&mut seen.focused, focused);
