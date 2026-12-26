@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, MASK_HIDES_BELOW, MASK_SHARED, MAX_NESTED,
-    OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART, MASK_HIDES_BELOW, MASK_SHARED,
+    MAX_NESTED, OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
     TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
@@ -12,8 +12,8 @@ use super::state::{
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
-    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, MaskSpec, MaskType, Native, Node, NodeId,
-    NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
+    FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Native, Node,
+    NodeId, NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs,
     TextKnockout, TextLine, TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity,
     function_paint, gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec,
     mesh_shading, shading_gradient,
@@ -169,7 +169,6 @@ impl<'p> Builder<'p> {
             line_pairs_left: crate::import_reach::MAX_LINE_PAIRS,
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
-            image_masks: HashSet::new(),
             stencil_masks: HashSet::new(),
             scan: Scan::default(),
             tag_at: 0,
@@ -787,7 +786,7 @@ impl<'p> Builder<'p> {
     }
 
     /// Is something of `n`, or of an object in it, less than opaque: an opacity, a gradient stop or a soft
-    /// mask? The masks of images count as opaque, as they can bound the shape (ISO 32000-1, 8.9.6). Art
+    /// mask? A mask that bounds the shape of what is painted (ISO 32000-1, 8.9.6) counts as opaque. Art
     /// deeper than a document can nest counts as see-through. `depth`: the objects `n` is in.
     fn is_see_through(&self, n: &Node, depth: usize) -> bool {
         let faint = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 0.999));
@@ -797,9 +796,9 @@ impl<'p> Builder<'p> {
             || n.children().is_some_and(|c| depth >= vectorcraft_doc::MAX_DEPTH || c.iter().any(|c| self.is_see_through(c, depth + 1)))
     }
 
-    /// Does `n` have an opacity mask other than the mask of an image?
+    /// Does `n` have an opacity mask that is not one of [`Self::stencil_masks`]?
     fn has_soft_mask(&self, n: &Node) -> bool {
-        n.extras().mask.as_ref().is_some_and(|m| !self.image_masks.contains(&m.art.id))
+        n.extras().mask.as_ref().is_some_and(|m| !self.stencil_masks.contains(&m.art.id))
     }
 
     /// The art below that may show through the see-through art `children` of a form that ends now straight
@@ -1447,7 +1446,7 @@ impl<'p> Builder<'p> {
                 copy.id = self.id();
                 (self.id(), Arc::new(copy))
             };
-            out.push(Arc::new(clip_element(id, path, art.by_ref().take(len).collect(), &self.image_masks)));
+            out.push(Arc::new(clip_element(id, path, art.by_ref().take(len).collect(), &self.stencil_masks)));
         }
     }
 
@@ -2581,7 +2580,7 @@ impl<'p> Builder<'p> {
         use vectorcraft_doc::separated::Separated;
 
         let key = key ^ 0xf183_5fd4_52cf_a495_d59b_ea39_86e3_1c79;
-        let mkey = key ^ 0x5_3a5c;
+        let mkey = key ^ ALPHA_KEY;
         // The interpreter wraps each draw in a group for the image's fill opacity and blend.
         // Check that group and any enclosing transparency groups before consulting the cache.
         let plain = self.nested == 0
@@ -2686,7 +2685,7 @@ impl<'p> Builder<'p> {
         h: u32,
         transform: Affine,
     ) -> Result<Option<OpacityMask>, ()> {
-        let mkey = key ^ 0x5_3a5c;
+        let mkey = key ^ ALPHA_KEY;
         if self.opaque.contains(&mkey) {
             return Ok(None);
         }
@@ -2694,24 +2693,7 @@ impl<'p> Builder<'p> {
             let mut alpha = None;
             r.with_rgba(|_, a| alpha = Some(a), None);
             let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
-            let Some(a) = alpha.filter(|a| a.data.iter().any(|v| *v < 255)) else {
-                self.opaque.insert(mkey);
-                return Ok(None);
-            };
-            let png = craft_image_codecs::Image::from_raw(
-                a.width,
-                a.height,
-                craft_image_codecs::ChannelLayout::Gray,
-                craft_image_codecs::SampleType::U8,
-                a.data,
-            )
-            .ok()
-            .and_then(|raw| super::state::png(&raw))
-            .ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
-            let blob = ImageBlob::new("image/png", png);
-            let k = blob.content_key();
-            self.images.insert(k.clone(), blob);
-            self.image_keys.insert(mkey, (k, a.width, a.height));
+            self.keep_alpha(mkey, alpha)?;
         }
         let mask = self.placed_alpha_mask(mkey, w, h, transform);
         if let Some(m) = &mask
@@ -2722,14 +2704,34 @@ impl<'p> Builder<'p> {
         Ok(mask)
     }
 
-    fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
+    /// Keeps the decoded `alpha` of an image as a grayscale image of key `mkey`, which
+    /// [`Self::placed_alpha_mask`] places, or notes that it is opaque. One kept already is not encoded
+    /// again. `Err(())` means that it could not be stored.
+    pub(super) fn keep_alpha(&mut self, mkey: u128, alpha: Option<LumaData>) -> Result<(), ()> {
+        if self.image_keys.contains_key(&mkey) {
+            return Ok(());
+        }
+        let Some(a) = alpha.filter(|a| a.data.iter().any(|v| *v < 255)) else {
+            self.opaque.insert(mkey);
+            return Ok(());
+        };
+        let png = gray_png(a.data, a.width, a.height).ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
+        let blob = ImageBlob::new("image/png", png);
+        let k = blob.content_key();
+        self.images.insert(k.clone(), blob);
+        self.image_keys.insert(mkey, (k, a.width, a.height));
+        Ok(())
+    }
+
+    /// The opacity mask that [`Self::keep_alpha`] kept with key `mkey`, over an image of `w` × `h` pixels
+    /// (`transform`). `None`: the alpha is opaque.
+    pub(super) fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
         let (k, mw, mh) = self.image_keys.get(&mkey).cloned()?;
         let xf = transform * Affine::scale_non_uniform(f64::from(w) / f64::from(mw.max(1)), f64::from(h) / f64::from(mh.max(1)));
         let art = Node::new(
             self.id(),
             NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
         );
-        self.image_masks.insert(art.id);
         Some(OpacityMask::new(art, true))
     }
 
@@ -2738,6 +2740,7 @@ impl<'p> Builder<'p> {
     /// overprints when the interpreter says the image does ([`Self::image_overprint`]). With
     /// `opaque` the colorized image is opaque ([`vectorcraft_doc::NodeExtras::colorize_opaque`]), as
     /// an image in one ink is; without it, its white pixels are clear, as a stencil mask's are.
+    /// The opacity mask counts as an additional object after the image is added.
     pub(super) fn add_image_masked(
         &mut self,
         key: u128,
@@ -2750,11 +2753,15 @@ impl<'p> Builder<'p> {
         let opaque = opaque && colorize.is_some();
         let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
         let Some(mut n) = self.image_node(key, make, xf) else { return };
+        let has_mask = mask.is_some();
         n.extras_mut().mask = mask.map(Box::new);
         n.extras_mut().colorize = colorize.map(Box::new);
         n.extras_mut().colorize_overprint = overprint;
         n.extras_mut().colorize_opaque = opaque;
         self.push_node(n);
+        if has_mask {
+            self.objects_left = self.objects_left.saturating_sub(1);
+        }
     }
 
     /// The image of key `key` (its blob made by `make` the first time), placed by `xf`. `None`,
@@ -2805,7 +2812,6 @@ impl<'p> Builder<'p> {
                 return;
             };
             art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
-            self.image_masks.insert(art.id);
             self.stencil_masks.insert(art.id);
             Some(OpacityMask::new(art, true))
         };
@@ -3579,14 +3585,14 @@ fn holds_mask(n: &Arc<Node>, stencils: &HashSet<NodeId>) -> bool {
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
 /// the blend mode that all of `art` has, and the soft mask of an object alone in it. On the objects in
 /// it, an opacity and a mask lessen what the clip group knocks out, and a blend mode does not reach the
-/// art below the knockout group. An image keeps a mask of its own (`image_masks` has the art of those):
-/// it can be a stencil or a color key, which leave parts of an image unpainted (ISO 32000-1, 8.9.6).
-fn clip_element(id: NodeId, path: Arc<Node>, mut art: Vec<Arc<Node>>, image_masks: &HashSet<NodeId>) -> Node {
+/// art below the knockout group. An object keeps a mask of `stencils`, such as a color key, which leaves
+/// parts of an image unpainted (ISO 32000-1, 8.9.6).
+fn clip_element(id: NodeId, path: Arc<Node>, mut art: Vec<Arc<Node>>, stencils: &HashSet<NodeId>) -> Node {
     let (opacity, blend) = art.first().map_or((1.0, BlendMode::Normal), |c| (c.opacity, c.blend));
     let mut mask = None;
     for c in art.iter_mut().map(Arc::make_mut) {
         (c.opacity, c.blend) = (1.0, BlendMode::Normal);
-        if c.extras().mask.as_ref().is_some_and(|m| !image_masks.contains(&m.art.id)) {
+        if c.extras().mask.as_ref().is_some_and(|m| !stencils.contains(&m.art.id)) {
             mask = c.extras_mut().mask.take();
         }
     }
@@ -4186,18 +4192,20 @@ mod tests {
         assert_eq!(clip_elements(0, 0, own), (vec![(0.25, NORMAL, 1)], 0, 0));
     }
 
-    /// The clip group of a masked object takes its mask, also one whose art is one image. The mask of an
-    /// image itself stays on it: the clip group hides nothing where a stencil leaves out parts.
+    /// The clip group of a masked object takes its mask, also the soft mask of an image. A mask that bounds
+    /// the shape of an image stays on it when there is no room for a group round the image: the clip group
+    /// hides nothing where such a mask leaves out parts.
     #[test]
-    fn an_image_in_a_clip_of_a_knockout_group_keeps_its_own_mask() {
-        let masks = |own: bool| {
+    fn an_image_in_a_clip_of_a_knockout_group_keeps_a_mask_that_bounds_its_shape() {
+        let masks = |shape: bool| {
             with_builder(0, usize::MAX, |b| {
                 let mut n = clip_group(b, &[(0.5, BlendMode::Normal)]);
                 b.image_keys.insert(1, ("mask".into(), 1, 1));
                 let mask = b.placed_alpha_mask(1, 1, 1, Affine::IDENTITY).unwrap();
                 assert!(matches!(mask.art.kind, NodeKind::Image(_)));
-                // A soft mask of the graphics state is copied for each object it masks.
-                let mask = if own { mask } else { b.fresh_mask(mask) };
+                if shape {
+                    b.stencil_masks.insert(mask.art.id);
+                }
                 let object = Arc::make_mut(n.children_mut().unwrap().last_mut().unwrap());
                 object.extras_mut().mask = Some(Box::new(mask));
                 let elements = b.knockout_elements(vec![Arc::new(n)], 0);

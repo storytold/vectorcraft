@@ -769,12 +769,9 @@ pub(super) struct Builder<'p> {
     /// their objects may show through each other, and the optional content group of each object
     /// ([`Builder::knockout_elements`]).
     pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
-    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
-    /// not a soft mask of the graphics state.
-    pub(super) image_masks: HashSet<NodeId>,
-    /// Those of the masks of `image_masks` that bound the shape of what is painted: the image mask of an
-    /// area filled with a pattern ([`Builder::fill_stencil`]), and the color key or explicit mask of an
-    /// image ([`Builder::alpha_mask`]). A soft mask of an image is an opacity.
+    /// The art of the opacity masks that bound the shape of what is painted: the image mask of an area
+    /// filled with a pattern ([`Builder::fill_stencil`]), and the color key or explicit mask of an image
+    /// ([`Builder::alpha_mask`]). A soft mask, of an image or of the graphics state, is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,

@@ -19,6 +19,13 @@ pub(super) const WHITE_KEY: u128 = 0x7717_e000_a1fa;
 /// Mixed into an image's cache key when a DeviceCMYK image there takes the output intent's profile.
 pub(super) const INTENT_KEY: u128 = 0x1e7e_0c3c_0b5a;
 
+/// Mixed into the cache key of an image's decoded samples when they leave out its soft mask, which is then
+/// the opacity mask of the image.
+pub(super) const SOFT_MASK_KEY: u128 = 0x50f7_3a5c_00a9;
+
+/// Mixed into an image's cache key for the grayscale image of its alpha.
+pub(super) const ALPHA_KEY: u128 = 0x5_3a5c;
+
 /// The name of the paths text imports as.
 pub(super) const TEXT_OUTLINES: &str = "<Text Outlines>";
 
