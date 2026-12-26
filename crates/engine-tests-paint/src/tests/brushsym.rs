@@ -4031,6 +4031,159 @@ fn symbol_unused_lists_the_symbols_nothing_places_and_delete_takes_several() {
     assert_eq!(names(&s).len(), 6);
 }
 
+/// Does `n`, or a node under it, place symbol `name`?
+fn places_symbol(n: &Node, name: &str) -> bool {
+    let mut found = false;
+    n.walk(&mut |m| found |= matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == name));
+    found
+}
+
+/// Make the selection a symbol called `name` and return its instance.
+fn symbol_of_selection(s: &mut Session, name: &str) -> NodeId {
+    NodeId(s.execute("symbol.new", &json!({"name": name})).unwrap()["id"].as_u64().unwrap())
+}
+
+/// Symbols nested one in the next, `names[0]` holding a square: the instance of the last one
+/// stays on the artboard.
+fn nested_symbols(s: &mut Session, names: &[&str]) -> NodeId {
+    let mut inst = rect(s, 20.0, 20.0, 30.0, 30.0);
+    for name in names {
+        select(s, &[inst]);
+        inst = symbol_of_selection(s, name);
+    }
+    inst
+}
+
+/// The symbol definitions of `s` that place a symbol not in the document.
+fn dangling_in_symbols(s: &Session) -> Vec<String> {
+    let d = &s.doc().unwrap().doc;
+    let mut out = vec![];
+    for sym in &d.symbols {
+        sym.art.walk(&mut |m| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &m.kind
+                && d.symbol(symbol).is_none()
+            {
+                out.push(format!("{} places {symbol}", sym.name));
+            }
+        });
+    }
+    out
+}
+
+/// Delete Symbol expands the deleted symbol's instances inside the art of the symbols that stay,
+/// not only those on layers: the instances of a kept symbol still show the art, in the same place,
+/// at every depth of nesting. Undo brings the deleted symbol and the nested instance back.
+#[test]
+fn deleting_a_symbol_expands_its_instance_inside_another_symbol() {
+    let mut s = session();
+    let outer = nested_symbols(&mut s, &["Inner", "Outer"]);
+    let before = s.doc().unwrap().doc.bounds_of(&[outer], false).expect("Outer shows the square");
+    s.execute("symbol.delete", &json!({"name": "Inner"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol("Inner").is_none() && d.symbol("Outer").is_some());
+    assert!(!places_symbol(&d.symbol("Outer").unwrap().art, "Inner"), "Outer's art still places Inner");
+    let after = d.bounds_of(&[outer], false).expect("Outer still shows the square");
+    assert!(close(before, after, 1e-6), "{before:?} became {after:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(d.symbol("Inner").is_some() && places_symbol(&d.symbol("Outer").unwrap().art, "Inner"), "Undo puts Inner back in Outer");
+
+    // Two levels: deleting the innermost or the middle symbol leaves the outer ones whole.
+    for gone in ["A", "B"] {
+        let mut s = session();
+        let c = nested_symbols(&mut s, &["A", "B", "C"]);
+        let before = s.doc().unwrap().doc.bounds_of(&[c], false).unwrap();
+        s.execute("symbol.delete", &json!({"name": gone})).unwrap();
+        assert_eq!(dangling_in_symbols(&s), Vec::<String>::new(), "deleting {gone}");
+        let after = s.doc().unwrap().doc.bounds_of(&[c], false).expect("C still shows the square");
+        assert!(close(before, after, 1e-6), "deleting {gone}: {before:?} became {after:?}");
+    }
+
+    // Deleting two nested symbols at once leaves the symbol placing them whole.
+    let mut s = session();
+    let top = nested_symbols(&mut s, &["Inner", "Outer", "Top"]);
+    let before = s.doc().unwrap().doc.bounds_of(&[top], false).unwrap();
+    s.execute("symbol.delete", &json!({"names": ["Outer", "Inner"]})).unwrap();
+    assert_eq!(dangling_in_symbols(&s), Vec::<String>::new());
+    let after = s.doc().unwrap().doc.bounds_of(&[top], false).expect("Top still shows the square");
+    assert!(close(before, after, 1e-6), "{before:?} became {after:?}");
+
+    // Without Expand Instances the nested instance goes from the art too.
+    let mut s = session();
+    nested_symbols(&mut s, &["Inner", "Outer"]);
+    s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": false})).unwrap();
+    assert_eq!(dangling_in_symbols(&s), Vec::<String>::new());
+}
+
+/// Delete Symbol leaves no instance of the deleted symbol in a pattern tile or a brush's art.
+#[test]
+fn deleting_a_symbol_leaves_no_instance_in_pattern_or_brush_art() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 30.0, 30.0);
+    let inst = symbol_of_selection(&mut s, "Inner");
+    s.execute("object.pattern.make", &json!({"ids": [inst.0], "edit": false})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "B", "ids": [inst.0]})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Inner"})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let in_pattern = d.patterns.iter().flat_map(|p| p.art.iter()).any(|n| places_symbol(n, "Inner"));
+    let brushes = vectorcraft_brush::library(d);
+    let in_brush = brushes.iter().flat_map(|b| b.art()).any(|n| places_symbol(n, "Inner"));
+    assert!(!in_pattern && !in_brush, "Inner is still placed in a pattern tile ({in_pattern}) or a brush ({in_brush})");
+    assert!(d.patterns.iter().all(|p| !p.art.is_empty()), "the tile keeps the expanded art");
+}
+
+/// Delete Symbol reaches the instances in opacity masks: on an object of a symbol that stays, and on
+/// an object of a layer.
+#[test]
+fn deleting_a_symbol_leaves_no_instance_in_opacity_masks() {
+    for (expand, nested) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = session();
+        let masked = rect(&mut s, 20.0, 20.0, 60.0, 60.0);
+        rect(&mut s, 30.0, 30.0, 20.0, 20.0);
+        let inst = symbol_of_selection(&mut s, "Inner");
+        select(&mut s, &[masked, inst]);
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        if nested {
+            symbol_of_selection(&mut s, "Outer");
+        }
+        s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": expand})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let (mut masks, mut paths, mut left) = (0, 0, 0);
+        let mut look = |root: &Node| {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                left += usize::from(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"));
+                if let Some(mask) = n.extras().mask.as_deref() {
+                    masks += 1;
+                    mask.art.walk(&mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+                }
+            });
+        };
+        match nested {
+            true => look(&d.symbol("Outer").unwrap().art),
+            false => d.layers.iter().for_each(|l| look(l)),
+        }
+        assert_eq!((left, masks, paths), (0, 1, usize::from(expand)), "expand {expand}, nested {nested}");
+    }
+}
+
+/// A scaled and rotated instance inside another symbol keeps its scale and turn when Delete
+/// Symbol expands it.
+#[test]
+fn deleting_a_symbol_keeps_the_transform_of_its_nested_instance() {
+    let mut s = session();
+    rect(&mut s, 20.0, 20.0, 60.0, 20.0);
+    let inner = symbol_of_selection(&mut s, "Inner");
+    select(&mut s, &[inner]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("object.scale", &json!({"sx": 150, "sy": 50})).unwrap();
+    let outer = symbol_of_selection(&mut s, "Outer");
+    let before = s.doc().unwrap().doc.bounds_of(&[outer], false).unwrap();
+    s.execute("symbol.delete", &json!({"name": "Inner"})).unwrap();
+    assert_eq!(dangling_in_symbols(&s), Vec::<String>::new());
+    let after = s.doc().unwrap().doc.bounds_of(&[outer], false).expect("Outer still shows the art");
+    assert!(close(before, after, 1e-6), "{before:?} became {after:?}");
+}
+
 /// Symbols panel › Sort by Name: the document's symbols in name order, ignoring case, with names
 /// that differ only in case kept in their order, as one undo step that keeps the current symbol
 /// and every instance; sorting symbols already in order adds no undo step.

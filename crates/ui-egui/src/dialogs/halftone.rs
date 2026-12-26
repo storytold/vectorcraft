@@ -38,6 +38,8 @@ pub(crate) struct Open {
     document: (u64, u64),
     /// The temporary dots the dialog shows while it previews.
     pub preview: LivePreview,
+    /// When opened from Action Studio's Effect Settings…, the entry id updated on OK.
+    action_studio_entry: Option<u64>,
 }
 
 impl Open {
@@ -203,19 +205,32 @@ fn ink_params(scattered: bool) -> Vec<Param> {
 
 /// Opens Object › Vector Halftone, previewing from its first frame.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
+    open_with(app, None, None)
+}
+
+/// Opens Vector Halftone seeded from an Action Studio entry's recorded params: OK updates that
+/// entry in place via `actionStudio.setParams` instead of applying or recording a new step.
+pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, params: Value) -> Result<Value, String> {
+    let seed = params.as_object().cloned().unwrap_or_default();
+    open_with(app, Some(entry_id), Some(seed))
+}
+
+fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: Option<serde_json::Map<String, Value>>) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let document = app.session.active().map(|doc| (doc.uid, doc.reverts)).ok_or("no document")?;
-    let defaults = fields();
+    let mut defaults = fields().as_object().cloned().unwrap_or_default();
+    if let Some(seed) = seed {
+        defaults.extend(seed);
+        canonical_choices(&mut defaults);
+    }
     let rows = screen_params(false, &DialogFields::new());
-    let initial = fields_of(&rows, defaults.as_object().unwrap_or(&Default::default()));
+    let initial = fields_of(&rows, &defaults);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let keep_last = action_studio_entry.is_none();
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
         let rows = screen_params(false, fields);
-        let dialog = ParamDialog::command(CMD, tl!("Vector Halftone"), rows)
-            .previews(true)
-            .values(Bind::bound(fields))
-            .remember(REMEMBER)
-            .remember_for(Lifetime::Run);
+        let dialog = ParamDialog::command(CMD, tl!("Vector Halftone"), rows).previews(true).values(Bind::bound(fields));
+        let dialog = if keep_last { dialog.remember(REMEMBER).remember_for(Lifetime::Run) } else { dialog };
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -232,9 +247,25 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             };
             return Err(why.into());
         }
-        let params = Value::Object(command_params(&result.fields));
+        let params = command_params(&result.fields);
+        if let Some(entry_id) = open.action_studio_entry {
+            let mut merged = app
+                .session
+                .active()
+                .and_then(|st| st.action_studio.find_entry(entry_id))
+                .and_then(|e| e.params.as_object().cloned())
+                .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+            merged.extend(params);
+            app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(merged) }))?;
+            if let Some(open) = app.effect_dialogs.halftone.take()
+                && open.in_source(app)
+            {
+                open.preview.cancel(app);
+            }
+            return Ok(());
+        }
         let mut open = app.effect_dialogs.halftone.take().ok_or("the dialog is closed")?;
-        let done = std::mem::take(&mut open.preview).commit(app, CMD, params);
+        let done = std::mem::take(&mut open.preview).commit(app, CMD, Value::Object(params));
         match done {
             Ok(_) => {
                 // The next open starts from these values; a failed OK leaves the earlier ones.
@@ -257,7 +288,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         }
     });
     let id = open_held_with(app, dialog, ok, HeldOptions { cancel: Some(cancel), ..Default::default() }).ok_or("no window")?;
-    app.effect_dialogs.halftone = Some(Open { id, document, preview: LivePreview::default() });
+    app.effect_dialogs.halftone = Some(Open { id, document, preview: LivePreview::default(), action_studio_entry });
     Ok(Value::Null)
 }
 

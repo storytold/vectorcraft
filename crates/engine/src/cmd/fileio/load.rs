@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
@@ -10,11 +11,14 @@ use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, NodeId, NodeKind
 pub use vectorcraft_engine_base::file_name;
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
-    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata, raster_doc,
+    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata,
     samples_png, size_note, stored,
 };
+use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
-use vectorcraft_import::load::{image_doc, noted_raster_doc};
+pub(crate) use vectorcraft_import::load::{psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
+pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
@@ -434,12 +438,26 @@ pub(super) fn without_pdf_part(bytes: &[u8], opts: &LoadOptions, e: EngineError)
     vectorcraft_doc::cancel::check()?;
     match read {
         Ok(Some((doc, warnings))) => {
-            let notes =
-                std::iter::once(format!("the PDF part couldn't be read ({e}): the file opened from its editing data")).chain(warnings).collect();
+            let notes = std::iter::once(unread_pdf_part(&e)).chain(warnings).collect();
             Ok(outlined_if_asked(doc, notes, opts))
         }
         Ok(None) => Err(e),
         Err(why) => Err(err(format!("{e}; its editing data couldn't be read either ({why})"))),
+    }
+}
+
+/// The note on a file opened from its editing data because its PDF part can't be read (`e`).
+fn unread_pdf_part(e: &EngineError) -> String {
+    format!("the PDF part couldn't be read ({e}): the file opened from its editing data")
+}
+
+/// `doc`, read from the layers of the editor's copy alone, with what the PDF part `opened` says of
+/// them: the `bleed` of its pages, and the CMYK profile its colours carry, which is the editing
+/// data's too.
+fn with_page_setup(doc: &mut Document, warnings: &mut Vec<String>, opened: &vectorcraft_pdf::Opened, bleed: [f64; 4]) {
+    doc.setup.bleed = bleed;
+    if doc.color_profiles.cmyk.is_none() {
+        opened.adopt_cmyk_profile(doc, warnings);
     }
 }
 
@@ -1197,11 +1215,7 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                             {
                                 (doc, warnings) = refitted;
                             }
-                            doc.setup.bleed = pages.bleed;
-                            // The CMYK profile the PDF part's colours carry is the editing data's too.
-                            if doc.color_profiles.cmyk.is_none() {
-                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
-                            }
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
                             vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
@@ -1209,9 +1223,57 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                         Err(read) => layers = Some(read),
                     }
                 }
-                match imported() {
+                let page = imported();
+                // Layers that only waited on a PDF part that can't be imported open as they would
+                // have without it. A placeholder is no loss to note.
+                if let Err(e) = &page
+                    && !matches!(e, EngineError::Cancelled)
+                    && let Ok(o) = &opened
+                    && let Some((mut doc, mut warnings)) = layers.take().and_then(|l| l.open_alone(None))
+                {
+                    with_page_setup(&mut doc, &mut warnings, o, o.trim_pages().bleed);
+                    if !is_placeholder(e) {
+                        warnings.insert(0, unread_pdf_part(e));
+                    }
+                    vectorcraft_doc::cancel::check()?;
+                    editing_data = true;
+                    return Ok((doc, warnings));
+                }
+                match page {
                     Ok(r) => {
                         vectorcraft_doc::cancel::check()?;
+                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
+                        // Layers that only waited on a page that has nothing for them (below) open as
+                        // they would have without it, in the fonts it carries.
+                        if (r.only_text || empty)
+                            && let Ok(o) = &opened
+                            && let Some(mut read) = layers.take_if(|l| l.opens_alone()).and_then(|l| l.open_alone(None))
+                        {
+                            let pages = o.trim_pages();
+                            if opts.embedded_fonts
+                                && vectorcraft_eps::PageFonts::wanted_by(&read.0, widths().embedded())
+                                && let Some(refitted) = refit_ai_layers(&read.0, &r.document, |fonts| {
+                                    let copy = editing_copy(o, opts)?;
+                                    vectorcraft_eps::ai_layers_alone_decoded_with_fonts(
+                                        copy,
+                                        &pages.sizes,
+                                        pages.user_unit,
+                                        opts.legacy_names,
+                                        widths(),
+                                        Some(fonts),
+                                    )
+                                    .or_else(|layers| layers.open_alone(Some(fonts)).ok_or(()))
+                                    .ok()
+                                })
+                            {
+                                read = refitted;
+                            }
+                            let (mut doc, mut warnings) = read;
+                            with_page_setup(&mut doc, &mut warnings, o, pages.bleed);
+                            vectorcraft_doc::cancel::check()?;
+                            editing_data = true;
+                            return Ok((doc, warnings));
+                        }
                         // The editor's copy, read once the import is done with the pages, unless
                         // its layers were read before it.
                         let private = layers.is_none().then(|| opened.as_ref().ok().and_then(|o| editing_copy(o, opts))).flatten();
@@ -1221,7 +1283,6 @@ fn load_through(name: &str, bytes: &[u8], opts: &LoadOptions, through: Option<&s
                         // against, and the empty page would lose all of it.
                         // A page is empty only when nothing on it was skipped (an image that can't be
                         // decoded draws nothing either): its notes are at most the page's own.
-                        let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || {
                             let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
@@ -1867,14 +1928,15 @@ struct Rest {
 /// `warnings` only while some linked artwork of `doc` still shows that kind of preview, after the
 /// files have been read.
 pub(crate) fn clear_resolved_preview_notices(doc: &Document, warnings: &mut Vec<String>) {
-    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    use vectorcraft_eps::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !warnings.iter().any(|w| matches!(w.as_str(), LINKED_PAGE_PICTURES | LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(doc);
+    let shows = crate::cmd::links::linked_import_previews(doc);
     warnings.retain(|w| match w.as_str() {
-        LINKED_PLACEHOLDERS => shows_placeholder,
-        LINKED_PREVIEWS => shows_preview,
+        LINKED_PLACEHOLDERS => shows.placeholder,
+        LINKED_PREVIEWS => shows.preview,
+        LINKED_PAGE_PICTURES => shows.page_picture,
         _ => true,
     });
 }
@@ -2887,24 +2949,72 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`Loaded::layers_unread`]). A `layerComp` the file doesn't list is an error.
 fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>, bool)> {
     let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+    let ppi = super::ppi::resolution(bytes);
+    let mut notes = Vec::new();
+    let mut merged_error = None;
+    if comp.is_none() {
+        let has_layers = || super::psd_info(bytes).is_ok_and(|info| info.layers > 0);
+        match psd_spot_image(bytes, ppi, &vectorcraft_color::cms::active()) {
+            Ok(Some(mut img)) => {
+                if has_layers() {
+                    notes.push(PSD_KEEP_SPOTS.into());
+                }
+                notes.extend(img.note.take());
+                return Ok((image_doc(name, img)?, notes, false));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                notes.push(error.note());
+                if matches!(error, SpotError::Damaged(_)) {
+                    let layered = has_layers();
+                    let merged = if layered { psd_composite_before_layers(bytes, ppi) } else { psd_composite(bytes, ppi) };
+                    match merged {
+                        Ok(mut img) => {
+                            if layered {
+                                notes.push(PSD_MERGED_AFTER_SPOT_DAMAGE.into());
+                            }
+                            notes.extend(img.note.take());
+                            return Ok((image_doc(name, img)?, notes, false));
+                        }
+                        Err(e) => merged_error = Some(e),
+                    }
+                }
+            }
+        }
+    }
     let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
     // A canceled read isn't layers that can't be read.
     vectorcraft_doc::cancel::check()?;
+    let unread = layers.is_err();
     match layers {
-        Ok(Some((doc, warnings))) => Ok((doc, warnings, false)),
-        Ok(None) => {
-            let (doc, note) = noted_raster_doc(name, bytes)?;
-            Ok((doc, note.into_iter().collect(), false))
+        Ok(Some((doc, warnings))) => {
+            if comp.is_some() {
+                notes.extend(psd_comp_spot_note(bytes));
+            }
+            if let Some(e) = merged_error {
+                notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
+            }
+            notes.extend(warnings);
+            return Ok((doc, notes, false));
         }
-        // The merged image shows the layers as the file stores them, not as the comp does.
-        Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
+        Ok(None) if comp.is_some() => return Err(bad("document.open", "no layers for the layer comp")),
+        Ok(None) => {}
+        Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
+        Err(e) => notes.push(format!("the layers can't be read ({e}): the file opened as its merged image")),
     }
+    let mut img = psd_composite(bytes, ppi)?;
+    notes.extend(img.note.take());
+    Ok((image_doc(name, img)?, notes, unread))
 }
 
-/// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
+        || note == PSD_KEEP_SPOTS
+        || note.starts_with(PSD_SPOTS_LEFT_OUT)
+        || note.starts_with(PSD_CLIP_LEFT_OUT)
+        || note == psdread::PSD_UNKNOWN_CHANNELS
+        || note == psdread::MULTICHANNEL_NOTE
+        || vectorcraft_eps::is_loss(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its
