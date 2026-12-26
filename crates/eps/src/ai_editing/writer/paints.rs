@@ -938,10 +938,12 @@ impl Writer<'_> {
             self.short_patterns.insert(name.to_string(), short);
             return false;
         }
+        let page_doc = std::mem::replace(&mut self.doc, doc);
         let (cell, folded) = match &fold {
             Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
             None => (def.tile, None),
         };
+        self.doc = page_doc;
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);

@@ -2782,11 +2782,11 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The pieces of the stroke `st` of `path` with brush `b` of `doc`. Those of a brush with art of
-    /// its own are made only as far as there is room for them, with a warning past that, and
-    /// `None` is given when they are left out before any is made: there is no room for the group they
-    /// go in, or for the anchors of their art ([`Self::copy_in_room`]). `None` is given without a warning where the
-    /// region the art is cut to has nothing left, so that none would show.
+    /// The pieces of the stroke `st` of `path`, an object at the scale of `doc`, with brush `b`. Those
+    /// of a brush with art of its own are made only as far as there is room for them, with a warning past
+    /// that, and `None` is given when they are left out before any is made: there is no room for the group
+    /// they go in, or for the anchors of their art ([`Self::copy_in_room`]). `None` is given without a
+    /// warning where the region the art is cut to has nothing left, so that none would show.
     fn brush_pieces(&mut self, doc: &Document, b: &vectorcraft_brush::Brush, path: &PathData, st: &StrokeLayer) -> Option<Vec<Node>> {
         if !b.has_art() {
             return Some(vectorcraft_brush::stroke_pieces(doc, b, &path.to_bezpath(), st));
@@ -2827,8 +2827,8 @@ impl<'a> Writer<'a> {
         let (doc, reduced) = (self.doc, self.writes_reduced_art());
         let brushes = self.brushes.take().unwrap_or_else(|| vectorcraft_brush::library(doc));
         let found = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name));
-        // The strokes of the other brushes are outlines made from the path, not copies of art.
         let made = found.and_then(|b| {
+            // The strokes of the other brushes are outlines made from the path, not copies of art.
             let copies = u32::from(b.has_art());
             if !reduced {
                 return Some((self.brush_pieces(doc, b, path, st), copies));
@@ -2920,8 +2920,12 @@ impl<'a> Writer<'a> {
                     }
                     return;
                 }
-                let Some(anchors) = self.copy_in_room(def.art.iter().map(|a| &**a), true) else { return };
-                if !self.tiles_fit(def, offsets.len()) {
+                let page_doc = std::mem::replace(&mut self.doc, doc);
+                let anchors = self.copy_in_room(def.art.iter().map(|a| &**a), true);
+                let fit = anchors.is_some() && self.tiles_fit(def, offsets.len());
+                self.doc = page_doc;
+                let Some(anchors) = anchors else { return };
+                if !fit {
                     return self.one_paint_pattern(path, rule, f, def, xy, PATTERN_DETAIL);
                 }
                 let state = self.state;

@@ -29452,8 +29452,8 @@ fn a_large_canvas_pattern_definition_keeps_its_strokes() {
     }
 }
 
-/// A pattern whose tiles make no grid is written as its tiles, with its strokes as filled outlines: on
-/// a large canvas they are as wide as on a plain one, those of a tile's opacity mask too.
+/// A pattern that no definition can hold is written as its tiles, with its strokes as filled outlines:
+/// on a large canvas they are as wide as on a plain one, those of a tile's opacity mask too.
 #[test]
 fn strokes_in_a_patterns_tiles_written_as_art_take_the_patterns_scale() {
     for linked in [true, false] {
@@ -29467,8 +29467,8 @@ fn strokes_in_a_patterns_tiles_written_as_art_take_the_patterns_scale() {
         let mut filled = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
         filled.appearance = Appearance::basic(patterned("Brick", Affine::scale(1.5)), Paint::None, 0.0).into();
         put(&mut doc, filled);
-        let plain = read_back(&doc);
-        let large = read_back(&on_large_canvas(doc));
+        let plain = as_tiles(|| read_back(&doc));
+        let large = as_tiles(|| read_back(&on_large_canvas(doc)));
         for (canvas, back) in [("plain", &plain), ("large", &large)] {
             let mut widths = vec![];
             back.layers[0].walk(&mut |n| widths.extend(n.extras().mask.as_ref().map(|m| m.art.geometric_bounds().unwrap().width())));
