@@ -755,8 +755,8 @@ fn an_opaque_stroke_over_type_after_a_see_through_stroke_of_a_span_is_kept() {
     for (show, over) in [
         ("(B) Tj".to_string(), "B"),
         ("(BC D) Tj".to_string(), "BC D"),
-        (format!("{} (C) Tj", span("B")), "BC"),
         // Spaced so that the corners of the first stroke reach the second one, not the fill below it.
+        (format!("3 Tc {} (C) Tj", span("B")), "BC"),
         (format!("3 Tc (B) Tj {}", span("C")), "BC"),
     ] {
         let content = format!("/G gs 1 w BT /F1 48 Tf 20 80 Td 2 Tr {} /O gs {show} 0 Tr ET", span("A"));
@@ -1064,12 +1064,16 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     turns.insert(0, (1.0, vec![]));
     turns.push((EIGHTH, vec![8]));
     let last_apart: &[usize] = &[20, 35, 160];
+    // Near enough for the boxes round the letters to overlap, though the slanted letters are apart.
+    let blank = [span("Q", 20, "A"), in_a_span(" ", &show("H", 47, "V")), span("Q", 74, "A")].concat();
     let first = span("H", 20, "A") + &wider("O", 53);
     let all_wider = [wider("Q", 20), wider("H", 35), wider("Q", 50)].concat();
-    let cases: [(String, &[usize], Layers); 12] = [
+    let cases: [(String, &[usize], Layers); 13] = [
         (one(&["Q", "H", "Q"], touching), touching, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"]), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
         (spaced.map(|(state, x, text)| span(state, x, text)).concat(), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        // A space in place of a `V` shows nothing: its stroke is over no other, and has no object.
+        (blank, &[20, 74], vec![(1.0, vec![]), (QUARTER, vec![0, 1])]),
         // Over the first stroke, the opaque one would cover the fill of the glyph after it too.
         (one(&["H", "O", "H"], touching), touching, vec![(1.0, vec![1]), (HALF, vec![0, 2])]),
         (one(&["H", "O", "P"], touching), touching, vec![(1.0, vec![1]), (HALF, vec![0]), (1.0, vec![2])]),
