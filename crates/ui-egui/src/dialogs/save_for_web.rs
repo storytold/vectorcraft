@@ -470,7 +470,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         s.clip_to_artboard,
         s.artboard,
         s.include_artboard_fill,
-        (!s.clip_to_artboard).then_some(s.slices)
+        (!s.clip_to_artboard && !s.without_slices()).then_some(s.slices)
     ))
 }
 

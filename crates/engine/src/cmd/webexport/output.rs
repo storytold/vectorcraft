@@ -169,6 +169,8 @@ const MAX_NAME: usize = 100;
 /// The most bytes a pattern's tokens make a file name take: file systems hold 255, with the extension and the number of
 /// a name that is there twice.
 const MAX_RENDERED: usize = 200;
+/// The most bytes the images folder's name takes: file systems hold 255.
+const MAX_FOLDER: usize = 255;
 /// The largest background file copied, in bytes.
 const MAX_BACKGROUND: usize = 64 * 1024 * 1024;
 /// The extensions of the background files a browser shows.
@@ -195,6 +197,9 @@ impl OutputSettings {
             if text.chars().count() > MAX_NAME {
                 return Err(format!("outputSettings.{key}: at most {MAX_NAME} characters"));
             }
+        }
+        if self.images_folder.len() > MAX_FOLDER {
+            return Err(format!("outputSettings.imagesFolder: at most {MAX_FOLDER} bytes"));
         }
         if safe_file_name(&self.images_folder) != self.images_folder {
             return Err(format!("outputSettings.imagesFolder `{}`: one folder name, or empty for the page's own folder", self.images_folder));
@@ -783,9 +788,11 @@ impl Html<'_> {
 
 /// The file `name`, relative to the page, as a URL: the characters that end or escape a path are encoded, and a name
 /// with a colon does not read as a scheme. A backslash is a character of the name, which a browser would read as `/`,
-/// and it would read `C|` as a drive.
+/// it would read `C|` as a drive, and it leaves out the spaces an address starts with.
 fn relative_url(name: &str) -> String {
-    let url = name.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace('\\', "%5C").replace('|', "%7C");
+    let mut url = name.replace('%', "%25").replace('#', "%23").replace('?', "%3F").replace('\\', "%5C").replace('|', "%7C");
+    let spaces = url.bytes().take_while(|b| *b == b' ').count();
+    url.replace_range(..spaces, &"%20".repeat(spaces));
     if url.split('/').next().is_some_and(|first| first.contains(':')) { format!("./{url}") } else { url }
 }
 
@@ -854,6 +861,10 @@ impl Page<'_> {
         let tiled = o.page_view == PageView::Background;
         let cells: Vec<Placed> =
             if tiled { vec![] } else { self.placed.iter().enumerate().map(|(i, c)| self.cell(&html, doc, s, i + 1, c)).collect() };
+        // XML is read as UTF-8 unless its first line names another encoding.
+        if o.xhtml && o.encoding != PageEncoding::Utf8 {
+            html.line(&format!("<?xml version=\"1.0\" encoding=\"{}\"?>", o.encoding.charset()));
+        }
         html.line(if o.xhtml {
             "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"
         } else {

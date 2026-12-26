@@ -517,6 +517,12 @@ impl Default for WebSettings {
 }
 
 impl WebSettings {
+    /// Whether an export saves one image without looking at the slices: with No Slices, and for a page that repeats the
+    /// image as its background.
+    pub fn without_slices(&self) -> bool {
+        self.slices == SliceScope::None || (self.output == WebOutput::Html && self.output_settings.page_view == PageView::Background)
+    }
+
     /// `self` with the settings keys of `p` (other keys are ignored: params carry `path`, `kbps`…). `outputSettings`
     /// changes only the keys it holds.
     pub fn merged(&self, p: &Value) -> std::result::Result<Self, String> {
@@ -675,7 +681,7 @@ fn region(doc: &Document, drawn: &Document, s: &WebSettings) -> std::result::Res
         doc.artboards.get(i).map(|a| a.rect).ok_or_else(|| format!("no artboard {i} (0-based; the document has {})", doc.artboards.len()))?
     } else {
         // The auto slices of `doc` can reach template art, which the image leaves out.
-        let slices = if s.slices == SliceScope::None {
+        let slices = if s.without_slices() {
             vec![]
         } else {
             drawn.slice_layout().into_iter().chain(doc.slice_layout().into_iter().filter(|a| a.id.is_some())).collect()
@@ -1140,17 +1146,18 @@ struct Cell<'a> {
 }
 
 /// The slices of `doc` as laid out ([`vectorcraft_render::encode::slice_layout`]) for [`cells`]; none
-/// when `s` saves one image. Taken before [`render`], whose drawing can read placed files that change
-/// the layout: the image's region and `slice.list` are measured without them.
+/// when `s` saves one image ([`WebSettings::without_slices`]). Taken before [`render`], whose
+/// drawing can read placed files that change the layout: the image's region and `slice.list` are
+/// measured without them.
 fn areas(doc: &Document, s: &WebSettings) -> Vec<SliceArea> {
-    if s.slices == SliceScope::None { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
+    if s.without_slices() { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
 }
 
 /// The slices of `doc` that get cells (`selected`: the selected slice ids for
 /// [`SliceScope::Selected`]), in pixels of `r`. Empty when the document has none, `s` says none, or
 /// the page shows the whole image as its background.
 fn cells<'a>(areas: &'a [SliceArea], selected: &[NodeId], s: &WebSettings, r: &WebRender) -> std::result::Result<Vec<Cell<'a>>, String> {
-    if s.slices == SliceScope::None || (s.output == WebOutput::Html && s.output_settings.page_view == PageView::Background) {
+    if s.without_slices() {
         return Ok(vec![]);
     }
     let edge = |v: f64, o: f64, max: u32| ((v - o) * r.scale).round().clamp(0.0, f64::from(max)) as u32;

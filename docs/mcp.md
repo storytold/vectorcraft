@@ -21783,7 +21783,8 @@ background. The defaults write the page described above.
   `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
   without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
   `spaces8`; `lineEndings` is `lf` (default), `crlf` or `cr`; `encoding` is `utf8` (default) or `latin1`, which writes
-  the characters ISO 8859-1 has no byte for as numeric references. `comments: true` marks where the exported image
+  the characters ISO 8859-1 has no byte for as numeric references and starts an XHTML page with an XML declaration that
+  names the encoding. `comments: true` marks where the exported image
   starts and ends (default false), and `zeroMargins: false` leaves the browser's own body margins (default true).
 - Slices: `positions` is where the CSS that places the slices is: `inline` (default, in each `style` attribute), `id` or
   `class` (in the style sheet). `sliceName` is a name pattern for slices without a name of their own.
@@ -21795,7 +21796,7 @@ background. The defaults write the page described above.
   file on a Windows network share is given with backslashes; without a host (`///`) or with `localhost` it names a file
   of this computer, which is never copied. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
 - Files: `fileName` is a name pattern for the slice images and the image beside a page, and `imagesFolder` (default
-  `images`) is the one folder they go to; an empty name puts them beside the page.
+  `images`, at most 255 bytes) is the one folder they go to; an empty name puts them beside the page.
 
 The name patterns take the tokens Export for Screens' names take: `<document>`, `<name>`, `<index>`, `####`, `<format>`,
 `YYYYMMDD` and the others. `<scale>` and `<suffix>` are empty here, also when `percent` changes the image size. An empty

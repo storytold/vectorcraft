@@ -206,6 +206,23 @@ fn the_art_can_be_the_pages_background() {
         |s: &mut Session, output: &str| run(s, "document.exportForWeb.preview", json!({"output": output, "outputSettings": o}))["slices"].clone();
     // Images only: there is no page to be the background of.
     assert_eq!((count(&mut s, "html"), count(&mut s, "images")), (json!(1), json!(2)));
+    // At the art's size, a slice that reaches past the art does not make the image larger.
+    let mut s = two_colours();
+    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 200, "height": 100}));
+    let p = json!({"output": "html", "clipToArtboard": false, "outputSettings": o});
+    let files = files(&run(&mut s, "document.exportForWeb", p));
+    assert_eq!(pixels(&files[1].1).dimensions(), (40, 30));
+}
+
+/// A browser leaves out the spaces an address starts with, and XML is UTF-8 unless its first line says otherwise.
+#[test]
+fn a_page_names_a_folder_with_a_space_first_and_an_xml_encoding() {
+    let mut s = two_colours();
+    let html = page(&mut s, json!({"imagesFolder": " my art"}));
+    assert!(html.contains("src=\"%20my art/Untitled-1.gif\""), "{html}");
+    let html = page(&mut s, json!({"xhtml": true, "encoding": "latin1"}));
+    assert!(html.starts_with("<?xml version=\"1.0\" encoding=\"iso-8859-1\"?>\n<!DOCTYPE html PUBLIC"), "{html}");
+    assert!(page(&mut s, json!({"encoding": "latin1"})).starts_with("<!DOCTYPE html>"));
 }
 
 #[test]
@@ -585,6 +602,7 @@ fn bad_output_settings_are_refused() {
         (json!({"folder": "x"}), "has no `folder`"),
         (json!({"indent": "spaces3"}), "spaces3"),
         (json!({"sliceName": "x".repeat(101)}), "sliceName: at most 100"),
+        (json!({"imagesFolder": "絵".repeat(86)}), "imagesFolder: at most 255 bytes"),
         (json!({"imagesFolder": "../art"}), "imagesFolder `../art`"),
         (json!({"imagesFolder": "a/b"}), "imagesFolder `a/b`"),
         (json!({"imagesFolder": ".."}), "imagesFolder `..`"),
