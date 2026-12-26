@@ -200,7 +200,7 @@ fn find(app: &VectorcraftApp, uid: u64) -> Option<&ClosedDocument> {
 /// changes, or the file has changed. On the web `path` is only a name, which two files can share.
 fn show_open(app: &mut VectorcraftApp, uid: u64, path: &str) -> Result<Option<Value>, String> {
     let canonical = std::fs::canonicalize(path).ok();
-    let Some(index) = io::document_index_for_path(app, path, canonical.as_deref()) else { return Ok(None) };
+    let Some(index) = io::document_index_for_path(app, path, canonical.as_deref(), &Value::Null) else { return Ok(None) };
     let Some(r) = app.session.activated_reply(index) else { return Ok(None) };
     let differs = |c: &&ClosedDocument| c.is_dirty() || io::is_web(app) || app.saves.changed_on_disk(uid, std::path::Path::new(path));
     let stays = find(app, uid).filter(|c| c.is_kept()).filter(differs).map(|c| c.title().to_owned());
