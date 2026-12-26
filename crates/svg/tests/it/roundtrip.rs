@@ -649,6 +649,30 @@ fn text_over_the_start_point_of_a_closed_path_with_an_end_bracket_is_outlined() 
     }
 }
 
+/// Right-aligned type that ends at the start point of a closed path is anchored at the path's end,
+/// from a start bracket at either end of the path. Tracking that runs on past the start point
+/// outlines it.
+#[test]
+fn right_aligned_text_that_ends_at_a_closed_paths_start_is_anchored_at_its_end() {
+    use vectorcraft_doc::Justify;
+    let written = |at: f64, end: Option<f64>, tracking: f64| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut t = TextObject::point(Point::ZERO, "Round", CharStyle { size: 14.0, tracking, ..CharStyle::default() });
+        t.para.justify = Justify::Right;
+        t.kind = TextKind::OnPath { path: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), start: at, end };
+        let id = d.alloc_id();
+        export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default())
+    };
+    for at in [0.0, 1.0] {
+        for end in [None, Some(at)] {
+            let svg = written(at, end, 0.0);
+            assert!(svg.contains("startOffset=\"100%\"") && svg.contains("text-anchor=\"end\""), "{at} {end:?}: {svg}");
+        }
+        let svg = written(at, Some(at), 100.0);
+        assert!(!svg.contains("<textPath") && svg.contains("<path"), "{at}: {svg}");
+    }
+}
+
 /// Type that overflows an end bracket once round a closed path is outlined: a reader would cut a
 /// `<textPath>` by its glyphs' middles, and align the whole text.
 #[test]
