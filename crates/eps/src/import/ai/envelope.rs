@@ -1065,6 +1065,12 @@ impl WarpedTypeSave {
         Self { pages, spent, paths: own, tried: None, tried_path: None, left: MAX_CHECKED, room, compared: 0, brushes: Brushes::default() }
     }
 
+    /// How many more objects of type may be written live.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> usize {
+        self.room
+    }
+
     /// The object of type last compared was written live.
     pub(crate) fn written(&mut self) {
         self.room = self.room.saturating_sub(1);

@@ -416,7 +416,7 @@ private editing data. VectorCraft:
   is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
   and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
   Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
-  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images and
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or Transforms,
   type objects with a Warp and paths with a Warp or an effect on a fill or stroke it compares, or past 2,048 comparisons with artboards), gradients on strokes
   in version 14 and 15 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no
   length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke or a stroke beside a Warp, lie at more
