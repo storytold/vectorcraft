@@ -86,12 +86,32 @@ fn three_clicks_draw_the_arc_and_the_tool_shows_it_on_the_way() {
     let b = preview(&o).expect("the arc");
     assert!((b.x0 - 300.0).abs() < 0.1 && (b.x1 - 380.0).abs() < 0.1 && (b.y0 - 260.0).abs() < 0.1 && (b.y1 - 300.0).abs() < 1e-9, "{b:?}");
     let radius = format!("R: {}", cx.len(40.0));
-    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { text, .. } if *text == radius)), "{o:?}");
+    // Below and right of the pointer, clear of the mark beside its crosshair.
+    let clear = |p: &Point| p.x > 340.0 && p.y > 260.0;
+    assert!(o.iter().any(|o| matches!(o, Overlay::Measure { p, text } if *text == radius && clear(p))), "{o:?}");
     // The center cross at (340, 300).
     assert!(o.iter().any(|o| matches!(o, Overlay::Line { a, b, dashed: false, .. } if a.midpoint(*b).distance(Point::new(340.0, 300.0)) < 1e-9)));
     let quiet = ToolContext { measurement_labels: false, ..cx };
     assert!(!t.overlays(&quiet).iter().any(|o| matches!(o, Overlay::Measure { .. })));
     assert_eq!(click(&mut t, &cx, (340.0, 260.0)), through((300.0, 300.0), (380.0, 300.0), (340.0, 260.0)));
+}
+
+/// A third point that snaps to a gridline crossing up and left of the pointer shapes the arc, while
+/// the radius stays right of and below the pointer, where the crosshair is.
+#[test]
+fn the_radius_stays_by_the_pointer_when_the_third_point_snaps_away() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 1 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, measurement_labels: true, snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+    let mut t = ThreePointArcTool::default();
+    assert!(click(&mut t, &cx, (100.0, 300.0)).is_empty());
+    assert!(click(&mut t, &cx, (300.0, 300.0)).is_empty());
+    hover(&mut t, &cx, (226.0, 226.0), Mods::default());
+    let o = t.overlays(&cx);
+    let label = o.iter().find_map(|o| if let Overlay::Measure { p, text } = o { Some((*p, text.clone())) } else { None });
+    // The half circle through (200, 200).
+    assert_eq!(label, Some((past_mark(&cx, Point::new(226.0, 226.0)), format!("R: {}", cx.len(100.0)))));
 }
 
 /// A third point on the line through the ends, an arc reaching past the canvas, or a third point

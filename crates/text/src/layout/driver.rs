@@ -4,8 +4,8 @@ use super::region::Region;
 use super::ruby::{ruby_layout, work_limit_for_base_glyphs};
 use super::vertical::{EM_CENTER, QUARTER_TURN, align_vertically, finish_bounds};
 use super::{
-    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, Point, Rect, Shape, TextKind, TextLayout, TextObject, VerticalAlign,
-    keep_lone_ligature_carets,
+    Affine, BezPath, CharStyle, Ctx, FontDb, LayoutOptions, OtFeatures, PathData, Point, Rect, Shape, TextKind, TextLayout, TextObject,
+    VerticalAlign, keep_lone_ligature_carets,
 };
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
@@ -85,39 +85,200 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
 /// made taller, from its bottom, by its lines' deepest descent plus 0.05 pt, when that lays out
 /// more of the source's lines and no more than it has. Horizontal type only. Whether it was.
 pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
-    let TextKind::Area { frame } = &t.kind else { return false };
+    lines_missing(db, t, lines).is_some_and(|laid| grow_by_descent(db, t, lines, &laid).is_some())
+}
+
+/// Is `laid` without lines its source sets: fewer than `lines`, with text left over for them?
+fn misses_lines(laid: &TextLayout, lines: usize) -> bool {
+    laid.overflow && laid.lines.len() < lines
+}
+
+/// The layout of horizontal area type that shows fewer than its source's `lines` lines while text is
+/// left over. `None` for any other type.
+fn lines_missing(db: &FontDb, t: &TextObject, lines: usize) -> Option<TextLayout> {
+    let TextKind::Area { frame } = &t.kind else { return None };
     if t.vertical {
-        return false;
+        return None;
     }
-    let Some(b) = frame.bounds().filter(|b| b.height() > 1e-6) else { return false };
+    frame.bounds().filter(|b| b.height() > 1e-6 && b.height().is_finite())?;
     let laid = layout(db, t);
-    let have = laid.lines.len();
-    if !laid.overflow || have == 0 || have >= lines {
-        return false;
-    }
+    misses_lines(&laid, lines).then_some(laid)
+}
+
+/// `frame`, whose bounds are `b`, made `height` tall from its bottom.
+fn frame_of_height(frame: &PathData, b: Rect, height: f64) -> PathData {
+    let by = height / b.height();
+    frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
+}
+
+/// [`fit_source_lines`] for type laid out as `laid`: its layout in the taller frame, when it got one.
+/// Type that shows no line has no descent to grow by.
+fn grow_by_descent(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayout) -> Option<TextLayout> {
+    let TextKind::Area { frame } = &t.kind else { return None };
+    let b = frame.bounds()?;
     // The deepest descent of its lines (a little more, for the rounding of the layout).
-    let Some(descent) = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0) else { return false };
-    let by = (b.height() + descent + 0.05) / b.height();
-    if !(by.is_finite() && by > 1.0) {
+    let descent = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0)?;
+    let taller = frame_of_height(frame, b, b.height() + descent + 0.05);
+    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let now = layout(db, t);
+    if now.lines.len() > laid.lines.len() && now.lines.len() <= lines {
+        return Some(now);
+    }
+    t.kind = short;
+    None
+}
+
+/// Area type whose source lays out `lines` lines in its frame, more than fit here. For importers:
+/// the frame is made taller as [`fit_source_lines`] makes it, and when lines are still missing, by
+/// the least that lays the source's lines out (or all of the text, when it has fewer). Each line
+/// here can be a little taller than the source's (a font shown in a fallback, CJK line heights), so
+/// the last line of a paragraph can end more than a descent past the frame's bottom (#2769). The
+/// least height gets 0.05 pt more, for the rounding of the layout, unless that shows more lines than
+/// the source; when even the least height does, only the growth by the descent stays. Type that shows
+/// no line, which [`fit_first_line`] can leave so in a frame of rows, is fitted too. The search adds
+/// at most twice the room for the missing lines and one more, in each row. Horizontal type only.
+/// Whether the frame was made taller.
+pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
+    let Some(mut laid) = lines_missing(db, t, lines) else { return false };
+    let mut deeper = false;
+    if let Some(now) = grow_by_descent(db, t, lines, &laid) {
+        deeper = true;
+        if !misses_lines(&now, lines) {
+            return true;
+        }
+        laid = now;
+    }
+    grow_to_lines(db, t, lines, &laid) || deeper
+}
+
+/// The most that one line of `t`, laid out as `laid`, takes down its frame: the tallest line or the
+/// largest leading of its characters (Auto is their own paragraph's Auto Leading share), with the
+/// largest space around a paragraph. Leading under 120% of a character's size, or of its height at a
+/// larger Vertical Scale, counts as that much: the first line of a frame or row takes its height
+/// whatever its leading. At least 1 pt. The distance between two lines doesn't count: it can hold the
+/// gap between rows, or a part of a shaped frame too narrow for a line.
+pub(crate) fn line_pitch(t: &TextObject, laid: &TextLayout) -> f64 {
+    let height = |style: &CharStyle| style.size * 1.2 * (style.v_scale / 100.0).max(1.0);
+    let room = |para: usize, style: &CharStyle| t.para_at(para).effective_leading(style).max(height(style));
+    let mut tallest = laid.lines.iter().map(|l| l.ascent + l.descent).fold(0.0, f64::max);
+    let mut para = 0;
+    for run in &t.runs {
+        for part in run.text.split_inclusive('\n') {
+            tallest = tallest.max(room(para, &run.style));
+            para += usize::from(part.ends_with('\n'));
+        }
+    }
+    // An empty last paragraph has a line of the last run's style.
+    if let Some(run) = t.runs.last() {
+        tallest = tallest.max(room(para, &run.style));
+    }
+    let space = t.paras.iter().chain([&t.para]).map(|p| p.space_before + p.space_after).fold(0.0, f64::max);
+    (tallest + space).max(1.0)
+}
+
+/// The search of [`fit_lines`]: the least height that lays out `lines` lines of type laid out as
+/// `laid`, which shows fewer with text left over.
+fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayout) -> bool {
+    let TextKind::Area { frame } = &t.kind else { return false };
+    let frame = frame.clone();
+    let Some(b) = frame.bounds() else { return false };
+    let at = |height: f64| TextKind::Area { frame: frame_of_height(&frame, b, height) };
+    let mut probe = t.clone();
+    let mut fits_at = |height: f64| {
+        probe.kind = at(height);
+        !misses_lines(&layout(db, &probe), lines)
+    };
+    // Room for the missing lines and one more, in each row, then twice that. No further: a frame that
+    // isn't a rectangle can go on stretching until its sides are steep enough for a line, many times
+    // as tall as the file has it.
+    let rows = t.area.rows.clamp(1, vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS);
+    let room = line_pitch(t, laid) * (lines.saturating_sub(laid.lines.len()) + 1) as f64 * rows as f64;
+    let (mut lo, mut hi) = (b.height(), b.height() + room);
+    if !(b.height() + 2.0 * room).is_finite() {
         return false;
     }
-    let taller = frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)));
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
-    let now = layout(db, t).lines.len();
-    if now > have && now <= lines {
-        return true;
+    if !fits_at(hi) {
+        (lo, hi) = (hi, b.height() + 2.0 * room);
+        if !fits_at(hi) {
+            return false;
+        }
+    }
+    // The least height that fits, to a hundredth of a point.
+    for _ in 0..32 {
+        if hi - lo < 0.01 {
+            break;
+        }
+        let mid = (lo + hi) / 2.0;
+        if fits_at(mid) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // A frame of columns can gain a line in each at one height, so the least height that shows the
+    // source's lines can show more of them: lines the file keeps overset. Such a height isn't kept
+    // (with the rounding margin or without), and the frame stays as it was.
+    let short = t.kind.clone();
+    for height in [hi + 0.05, hi] {
+        t.kind = at(height);
+        let laid = layout(db, t);
+        if !misses_lines(&laid, lines) && laid.lines.len() <= lines {
+            return true;
+        }
     }
     t.kind = short;
     false
 }
 
+/// Makes the outlines of `out` run one way, when `t` laid out as `out` has bars ([`decorations`])
+/// and the outlines run both ways (`glyf` and `CFF` fonts together): the fewer glyphs, or those
+/// that run against a [`Rect`]'s path when there are as many of each, are turned round, strokes
+/// too. The canvas and the exporters fill outlines and bars as one nonzero path, where contours
+/// that run opposite ways cancel, and the type object's own fills paint every run in one such path.
+/// Type whose outlines run one way keeps them: its bars run the way they do. So does type whose
+/// underlined and struck runs draw no bar, such as one that holds only a line break.
+fn align_outline_directions(out: &mut TextLayout, db: &FontDb, t: &TextObject) {
+    if !t.runs.iter().any(|r| r.style.underline || r.style.strikethrough) {
+        return;
+    }
+    let (mut forward, mut backward) = (0_usize, 0_usize);
+    for area in out.glyphs.iter().chain(&out.ruby).map(|g| g.outline.area()) {
+        forward += usize::from(area > 0.0);
+        backward += usize::from(area < 0.0);
+    }
+    if forward == 0 || backward == 0 || bar_rects(out, db, t).is_empty() {
+        return;
+    }
+    let turned = if backward > forward { 1.0 } else { -1.0 };
+    for g in out.glyphs.iter_mut().chain(&mut out.ruby).filter(|g| g.outline.area() * turned > 0.0) {
+        g.outline = g.outline.reverse_subpaths();
+    }
+}
+
+/// Do the outlines of `layout` run against a [`Rect`]'s path, as those of `CFF` fonts do? The first
+/// glyph with an outline tells: type with bars has them all run one way
+/// ([`align_outline_directions`]).
+fn outlines_run_backward(layout: &TextLayout) -> bool {
+    layout.glyphs.iter().chain(&layout.ruby).map(|g| g.outline.area()).find(|a| *a != 0.0).is_some_and(|a| a < 0.0)
+}
+
 /// The underline and strikethrough bars of `t` laid out as `layout` (#847): per run and line, a
 /// bar from the stretch's first glyph to its last one's advance, placed and sized by the font's
 /// own underline and strikeout metrics through the glyph's transform (so the size, baseline shift
-/// and scaling follow) → (run, bar in text space). Type on a path and vertical type have none yet.
+/// and scaling follow) → (run, bar in text space). The bars run the way the glyph outlines do, so
+/// that a nonzero fill of both as one path has no hole where they cross. Type on a path and
+/// vertical type have none yet.
 pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, BezPath)> {
     #[cfg(any(test, feature = "test-fonts"))]
     crate::test_fonts::count_decorations();
+    let bars = bar_rects(layout, db, t);
+    let backward = !bars.is_empty() && outlines_run_backward(layout);
+    let path = |bar: Rect| if backward { bar.to_path(0.1).reverse_subpaths() } else { bar.to_path(0.1) };
+    bars.into_iter().map(|(run, bar)| (run, path(bar))).collect()
+}
+
+/// The boxes of the bars [`decorations`] gives, with their runs.
+fn bar_rects(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usize, Rect)> {
     let mut out = vec![];
     if layout.on_path || layout.vertical {
         return out;
@@ -156,7 +317,7 @@ pub fn decorations(layout: &TextLayout, db: &FontDb, t: &TextObject) -> Vec<(usi
             let (top, bottom) = ((g.xf * Point::new(0.0, -offset)).y, (g.xf * Point::new(0.0, -offset + thickness)).y);
             let bar = Rect::new(x0, top.min(bottom), x1, top.max(bottom));
             if bar.width() > 0.0 && bar.height() > 0.0 && bar.width().is_finite() && bar.height().is_finite() {
-                out.push((g.run, bar.to_path(0.1)));
+                out.push((g.run, bar));
             }
         }
     }
@@ -207,24 +368,25 @@ pub fn envelope_ink(t: &TextObject, m: Affine, projection: Option<(craft_geom::H
     glyphs.chain(bars.filter_map(|bar| projected(&bar))).chain(boxes).fold(None, union)
 }
 
-/// Make envelopes map type from [`envelope_ink`], measured again when the fonts or the hyphenation
-/// exceptions change (the first registration stays, see `vectorcraft_doc::live::set_type_ink`).
+/// Make envelopes map type from [`envelope_ink`], measured again when the [`layout_inputs`] change
+/// (the first registration stays, see `vectorcraft_doc::live::set_type_ink`).
 pub fn register_envelope_ink() {
     vectorcraft_doc::live::set_type_ink(envelope_ink, layout_inputs);
 }
 
-/// A number that changes when the fonts ([`FontDb::generation`]) or the hyphenation exceptions
-/// (Preferences › Hyphenation › Exceptions) change. Caches of layouts made with the global font
+/// A number that changes when the fonts ([`FontDb::generation`]), the hyphenation exceptions
+/// (Preferences › Hyphenation › Exceptions) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]) change. Caches of layouts made with the global font
 /// database, and of art made from them, key on it.
 pub fn layout_inputs() -> u64 {
-    FontDb::global().generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+    FontDb::global().generation().rotate_left(32) ^ crate::hyphen::generation()
 }
 
 /// [`layout_inputs`] without the composite fonts that guards on this thread lend
 /// ([`FontDb::lend_composite_fonts`]): the same on every thread. Caches shared between threads
 /// whose entries are drawn with their own documents' composite fonts key on it.
 pub fn shared_layout_inputs() -> u64 {
-    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::exceptions_generation()
+    FontDb::global().own_generation().rotate_left(32) ^ crate::hyphen::generation()
 }
 
 /// Most layout passes Shrink Text to Fit runs past the first (bisection plus the final pass).
@@ -627,6 +789,7 @@ fn layout_runs(db: &FontDb, t: &TextObject, opts: &LayoutOptions, set: Option<&T
         cx.out.line_xf = line_xf;
     }
     keep_lone_ligature_carets(&mut cx.out.glyphs);
+    align_outline_directions(&mut cx.out, db, t);
     let ink = finish_bounds(&mut cx.out, t.runs.len());
     MeasuredLayout { layout: cx.out, ink }
 }

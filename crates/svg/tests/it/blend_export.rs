@@ -97,8 +97,8 @@ fn clip_and_invert_masks_match_the_canvas() {
 }
 
 /// A knockout group of opaque art draws its elements plainly: each covers what it knocks out, and
-/// masks of their shapes would leave seams along the antialiased edges. Translucent art still knocks
-/// out through masks.
+/// masks of their shapes would leave seams along the antialiased edges. An element below full
+/// opacity still knocks out through a mask.
 #[test]
 fn a_knockout_group_of_opaque_art_needs_no_masks() {
     let knockout = |opacity: f32| {
@@ -157,10 +157,513 @@ fn a_knockout_group_keeps_its_hidden_members_in_place() {
     }
 }
 
-/// A brushed stroke is no opaque art: its pieces carry their own opacity (a bristle brush's vary),
-/// so the knockout group keeps its masks.
+/// Hidden members of a knockout group whose masks nest are written in their place too: one between
+/// two elements is in the masks around both, and knocks out nothing.
 #[test]
-fn a_knockout_group_with_a_brushed_stroke_keeps_its_masks() {
+fn hidden_members_keep_their_place_under_nested_knockout_masks() {
+    let mut d = Document::new(20.0, 20.0);
+    let mut hidden = |name: &str| {
+        let mut n = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0; 3]);
+        (n.name, n.visible) = (Some(name.into()), false);
+        n
+    };
+    let (first, mid, high, last) = (hidden("First"), hidden("Mid"), hidden("High"), hidden("Last"));
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+    let green = half_opaque_group(&mut d, [0, 160, 0], 0.5);
+    let blue = half_opaque_group(&mut d, [0, 0, 200], 0.6);
+    let elements = [first, below, mid, green, high, blue, last].map(std::sync::Arc::new);
+    let mut group = Node::group(d.alloc_id(), elements.to_vec());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let svg = |hidden_layers: bool| export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+    let (left_out, kept) = (svg(false), svg(true));
+    let xml = roxmltree::Document::parse_with_options(&kept, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let masks_around = |name: &str| {
+        let member = xml.descendants().find(|n| n.attribute("id") == Some(name));
+        member.map(|n| (n.range().start, n.ancestors().filter(|a| a.has_attribute("mask")).count()))
+    };
+    let places = ["First", "Mid", "High", "Last"].map(masks_around);
+    assert_eq!(places.map(|p| p.map(|(_, masks)| masks)), [Some(2), Some(1), Some(0), Some(0)], "{kept}");
+    assert!(places.is_sorted_by_key(|p| p.map(|(at, _)| at)), "{places:?} {kept}");
+    // One mask for each of the two half-opaque groups.
+    assert_eq!(left_out.matches("<mask ").count(), 2, "{left_out}");
+    assert_eq!(kept.matches("<mask ").count(), left_out.matches("<mask ").count(), "{kept}");
+    let canvas = render_artboard(&d).over_white(10, 10);
+    for svg in [&left_out, &kept] {
+        let got = resvg_render(svg, 20, 20).over_white(10, 10);
+        assert!(within(got, canvas, 4), "{got:?}, canvas {canvas:?}\n{svg}");
+    }
+}
+
+/// A 20 × 20 square in `rgb` at 50% opacity, in a group at `opacity` whose members don't knock each
+/// other out: the group's knockout shape is half opaque.
+fn half_opaque_group(d: &mut Document, rgb: [u8; 3], opacity: f32) -> Node {
+    half_opaque(d, Rect::new(0.0, 0.0, 20.0, 20.0), rgb, opacity)
+}
+
+/// [`half_opaque_group`] with the square `r`.
+fn half_opaque(d: &mut Document, r: Rect, rgb: [u8; 3], opacity: f32) -> Node {
+    let mut square = rect(d, r, rgb);
+    square.opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), vec![square.into()]);
+    (group.opacity, group.knockout) = (opacity, vectorcraft_doc::Knockout::Off);
+    group
+}
+
+/// An element of a knockout group with a partly transparent knockout shape leaves as much of the
+/// art below as its shape lets through, whatever its own opacity, as on the canvas. One that paints
+/// as its shape does needs no mask for it.
+#[test]
+fn a_translucent_knockout_shape_keeps_the_art_below_as_on_the_canvas() {
+    let (red, green, blue, yellow) = ([200, 0, 0], [0, 160, 0], [0, 0, 200], [200, 200, 0]);
+    /// A group's color and opacity (`None` for a plain opaque square).
+    type Element = ([u8; 3], Option<f32>);
+    // The elements over the red square, bottom first, the color they show and the masks they need.
+    let cases: [(&[Element], [u8; 3], usize); 5] = [
+        // Half of the red, half blue.
+        (&[(blue, Some(1.0))], [100, 0, 100], 0),
+        // Half of the red, a quarter blue.
+        (&[(blue, Some(0.5))], [164, 64, 114], 1),
+        // The green covers the red, and half of it shows.
+        (&[(green, None), (blue, Some(0.5))], [64, 144, 114], 1),
+        // A quarter of the red, an eighth green, a quarter blue.
+        (&[(green, Some(0.5)), (blue, Some(0.5))], [146, 116, 146], 2),
+        // An eighth of the red, a sixteenth green, a quarter blue, a tenth yellow.
+        (&[(green, Some(0.5)), (blue, Some(1.0)), (yellow, Some(0.2))], [163, 148, 168], 2),
+    ];
+    for (over, want, masks) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let mut elements = vec![rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), red).into()];
+        for (rgb, opacity) in over {
+            let element = match opacity {
+                Some(o) => half_opaque_group(&mut d, *rgb, *o),
+                None => rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), *rgb),
+            };
+            elements.push(element.into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let svg = export(&d, &ExportOptions::default());
+        for (what, image) in [("file", resvg_render(&svg, 20, 20)), ("canvas", render_artboard(&d))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, want, 4), "{over:?}, {what}: {got:?}, want {want:?}\n{svg}");
+        }
+        assert_eq!(svg.matches("<mask ").count(), masks, "{over:?}:\n{svg}");
+    }
+}
+
+/// Object opacity fades an element with its effects: it is on the group of the effect's filter, or
+/// on the element when SVG omits the effect. The knockout mask allows for it with any effect.
+#[test]
+fn a_knockout_mask_allows_for_the_opacity_of_an_element_with_an_effect() {
+    let flood = r##"<filter id="f" filterUnits="objectBoundingBox" primitiveUnits="objectBoundingBox" x="0" y="0" width="1" height="1"><feFlood flood-color="#ff0000" x="0" y="0" width="1" height="1"/></filter>"##;
+    for (id, params, has_filter) in [
+        ("svg.filter", serde_json::json!({ "xml": flood }), true),
+        ("stylize.outerGlow", serde_json::json!({"blur": 3.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal"}), true),
+        ("blur.gaussian", serde_json::json!({"radius": 3.0}), true),
+        ("blur.radial", serde_json::json!({"amount": 30, "quality": "draft"}), false),
+    ] {
+        let mut d = Document::new(60.0, 60.0);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [255, 0, 0]);
+        let mut top = rect(&mut d, Rect::new(10.0, 10.0, 50.0, 50.0), [0, 0, 255]);
+        top.opacity = 0.5;
+        top.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let svg = export(&d, &ExportOptions::default());
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let filtered = xml.descendants().find(|n| n.has_tag_name("g") && n.has_attribute("filter") && !n.ancestors().any(|a| a.has_tag_name("defs")));
+        assert_eq!(filtered.is_some(), has_filter, "{id}: {svg}");
+        if let Some(filtered) = filtered {
+            assert_eq!(filtered.attribute("opacity"), Some("0.5"), "{id}: {svg}");
+        }
+        assert_eq!(svg.matches("<mask ").count(), 1, "{id}: {svg}");
+        assert!(svg.contains("tableValues"), "{id}: {svg}");
+    }
+}
+
+/// The art below a translucent element's half opaque drop shadow shows through it as on the canvas.
+#[test]
+fn a_translucent_shadow_in_a_knockout_group_keeps_the_art_below_as_on_the_canvas() {
+    let mut d = Document::new(60.0, 60.0);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [255, 0, 0]);
+    let mut top = rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), [0, 0, 255]);
+    top.opacity = 0.5;
+    let params = serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 50, "color": "#000000", "mode": "normal"});
+    top.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+    (group.isolate, group.knockout) = (true, vectorcraft_doc::Knockout::On);
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    // The shadow alone leaves half of the red and adds a quarter black. The square leaves none of
+    // the red and adds half blue.
+    for ((x, y), want) in [((40, 40), [191, 64, 64]), ((15, 15), [128, 128, 255])] {
+        for (what, image) in [("file", resvg_render(&svg, 60, 60)), ("canvas", render_artboard(&d))] {
+            let got = image.over_white(x, y);
+            assert!(within(got, want, 4), "{what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
+/// A blend mode in an element of an isolated knockout group has nothing below it to blend with, on
+/// the canvas and in the file: an element drawn without a mask is written in an isolated group.
+#[test]
+fn a_blend_mode_in_a_knockout_element_does_not_reach_the_elements_below() {
+    for case in ["object", "fill", "member"] {
+        let mut d = Document::new(20.0, 20.0);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        let mut top = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), [0, 0, 200]);
+        match case {
+            "fill" => top.appearance.items.iter_mut().for_each(|i| {
+                if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                    f.blend = BlendMode::Multiply;
+                }
+            }),
+            _ => top.blend = BlendMode::Multiply,
+        }
+        if case == "member" {
+            top = Node::group(d.alloc_id(), vec![top.into()]);
+            top.knockout = vectorcraft_doc::Knockout::Off;
+        }
+        let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+        (group.isolate, group.knockout) = (true, vectorcraft_doc::Knockout::On);
+        add(&mut d, group);
+        let svg = export(&d, &ExportOptions::default());
+        assert!(!svg.contains("<mask"), "{case}: {svg}");
+        for (what, image) in [("file", resvg_render(&svg, 20, 20)), ("canvas", render_artboard(&d))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, [0, 0, 200], 2), "{case}, {what}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// Whether a masked group of `svg` is inside another.
+fn masks_nest(svg: &str) -> bool {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    xml.descendants().filter(|n| n.has_attribute("mask")).any(|n| n.ancestors().skip(1).any(|a| a.has_attribute("mask")))
+}
+
+/// A blend that fades has a step at each of many opacities. A mask hides all the art under an opaque
+/// shape at any of them, so the steps are siblings, each in one mask, the export doesn't warn, and
+/// the file draws as the canvas does.
+#[test]
+fn a_fading_blend_of_opaque_shapes_nests_no_masks() {
+    let mut d = Document::new(200.0, 200.0);
+    let backdrop = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), [230, 200, 50]);
+    add(&mut d, backdrop);
+    let mut a = rect(&mut d, Rect::new(20.0, 50.0, 120.0, 150.0), [255, 0, 0]);
+    a.opacity = 0.2;
+    let mut b = rect(&mut d, Rect::new(60.0, 50.0, 160.0, 150.0), [0, 0, 255]);
+    b.opacity = 0.8;
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(20), ..Default::default() };
+    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![a.into(), b.into()], spec: Box::new(spec) });
+    blend.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, blend);
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The two objects and the steps between them, all but the top one in a mask.
+    assert_eq!(svg.matches("<mask ").count(), 21, "{svg}");
+    assert!(!masks_nest(&svg), "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 200, 200), render_artboard(&d));
+    for (x, y) in [(30, 100), (45, 100), (100, 100), (150, 100), (10, 10)] {
+        let (f, c) = (file.over_white(x, y), canvas.over_white(x, y));
+        assert!(within(f, c, 3), "{x},{y}: file {f:?}, canvas {c:?}");
+    }
+}
+
+/// Along the antialiased edge of an opaque shape, a mask allows for the opacity of that element and
+/// not for that of a partly transparent one beside it, so the edge shows as much of the art below as
+/// on the canvas.
+#[test]
+fn the_edge_of_an_opaque_shape_keeps_its_opacity_beside_a_partly_transparent_shape() {
+    let mut d = Document::new(40.0, 20.0);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [200, 0, 0]);
+    let beside = half_opaque(&mut d, Rect::new(30.0, 0.0, 40.0, 20.0), [0, 160, 0], 0.9);
+    // Its left edge covers half of the pixels at 5.
+    let mut top = rect(&mut d, Rect::new(5.5, 0.0, 20.0, 20.0), [0, 0, 200]);
+    top.opacity = 0.2;
+    let mut group = Node::group(d.alloc_id(), vec![below.into(), beside.into(), top.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    // One mask around the element below, with a filter for each of the two opacities.
+    assert_eq!((svg.matches("<mask ").count(), svg.matches("<filter ").count()), (1, 2), "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 40, 20), render_artboard(&d));
+    for x in [2, 5, 10, 35] {
+        let (f, c) = (file.over_white(x, 10), canvas.over_white(x, 10));
+        assert!(within(f, c, 6), "{x}: file {f:?}, canvas {c:?}\n{svg}");
+    }
+}
+
+/// Opaque knockout shapes at different opacities each let the art below show through their
+/// antialiased edges as on the canvas.
+#[test]
+fn the_edges_of_opaque_shapes_keep_their_own_opacities() {
+    let mut d = Document::new(40.0, 20.0);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [200, 0, 0]);
+    let mut left = rect(&mut d, Rect::new(5.5, 0.0, 15.0, 20.0), [0, 0, 200]);
+    let mut right = rect(&mut d, Rect::new(25.5, 0.0, 35.0, 20.0), [0, 0, 200]);
+    left.opacity = 0.2;
+    right.opacity = 0.8;
+    let mut group = Node::group(d.alloc_id(), vec![below.into(), left.into(), right.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<mask ").count(), 1, "{svg}");
+    let (file, canvas) = (resvg_render(&svg, 40, 20), render_artboard(&d));
+    for x in [5, 25] {
+        let (f, c) = (file.over_white(x, 10), canvas.over_white(x, 10));
+        assert!(within(f, c, 6), "{x}: file {f:?}, canvas {c:?}\n{svg}");
+    }
+}
+
+/// Elements of a knockout group at different opacities nest their masks only when their shapes can
+/// be partly transparent. Object opacity, blend modes and effects that reshape paths don't make them
+/// so.
+#[test]
+fn only_partly_transparent_shapes_nest_knockout_masks() {
+    let pixels = |alpha: u8| {
+        let mut out = Vec::new();
+        let image = image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 200, alpha]));
+        image.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::new("image/png", out)
+    };
+    let opaque = ["path", "multiply", "roughen", "group", "symbol", "type", "opaque image", "unread JPEG"];
+    let partly = ["fill", "blur", "pattern", "member", "symbol art", "clear image", "unread image"];
+    for (case, nests) in opaque.map(|c| (c, false)).into_iter().chain(partly.map(|c| (c, true))) {
+        let mut d = Document::new(60.0, 60.0);
+        d.images.insert("opaque image".into(), pixels(255));
+        d.images.insert("clear image".into(), pixels(128));
+        // What these draw can't be told here, but no JPEG has transparent pixels.
+        for (key, mime) in [("unread image", "image/png"), ("unread JPEG", "image/jpeg")] {
+            d.images.insert(key.into(), vectorcraft_doc::ImageBlob::new(mime, b"not a picture".to_vec()));
+        }
+        let dot = rect(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0), [0; 3]);
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Dots", vec![dot.into()]));
+        let square = Rect::new(10.0, 10.0, 50.0, 50.0);
+        let mut art = rect(&mut d, square, [0, 0, 200]);
+        art.opacity = if case == "symbol art" { 0.5 } else { 1.0 };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+        let mut elements = vec![std::sync::Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [200, 0, 0]))];
+        for i in 0..10 {
+            let mut element = rect(&mut d, square, [0, 160, 0]);
+            let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+            match case {
+                "multiply" => element.blend = BlendMode::Multiply,
+                "roughen" => element.appearance.effects.push(effect("distort.roughen", serde_json::json!({"size": 2.0}))),
+                "blur" => element.appearance.effects.push(effect("blur.gaussian", serde_json::json!({"radius": 3.0}))),
+                "fill" => element.appearance.items.iter_mut().for_each(|i| {
+                    if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                        f.opacity = 0.5;
+                    }
+                }),
+                "pattern" => element.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots")),
+                "group" | "member" => {
+                    element.opacity = if case == "member" { 0.5 } else { 1.0 };
+                    element = Node::group(d.alloc_id(), vec![element.into()]);
+                }
+                "symbol" | "symbol art" => {
+                    let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                    element = Node::new(d.alloc_id(), kind);
+                }
+                "type" => {
+                    let text = TextObject::point(Point::new(5.0, 30.0), "Wide", CharStyle::default());
+                    element = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                }
+                "opaque image" | "clear image" | "unread image" | "unread JPEG" => {
+                    let xf = craft_geom::Affine::translate((10.0, 10.0)) * craft_geom::Affine::scale(20.0);
+                    let (link, placement, pixels) = (None, Default::default(), None);
+                    let image = vectorcraft_doc::ImageObject { key: case.into(), width: 2, height: 2, xf, link, placement, pixels };
+                    element = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+                }
+                _ => {}
+            }
+            element.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(element.into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(masks_nest(&svg), nests, "{case}: {svg}");
+        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), nests, "{case}: {warnings:?}");
+    }
+}
+
+/// Translucent art hidden in an element, or in the art of a symbol, leaves the shape of the element
+/// opaque: keeping hidden art in the file nests no masks, causes no warning and draws the same.
+#[test]
+fn hidden_translucent_art_in_an_element_nests_no_knockout_masks() {
+    for in_symbol in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let square = Rect::new(10.0, 10.0, 50.0, 50.0);
+        let art = |d: &mut Document| {
+            let shown = rect(d, square, [0, 0, 200]);
+            let mut hidden = rect(d, square, [0, 160, 0]);
+            (hidden.visible, hidden.opacity) = (false, 0.5);
+            Node::group(d.alloc_id(), vec![shown.into(), hidden.into()])
+        };
+        let badge = art(&mut d);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: badge.into() });
+        let mut elements = vec![std::sync::Arc::new(rect(&mut d, Rect::new(0.0, 0.0, 60.0, 60.0), [200, 0, 0]))];
+        for i in 0..10 {
+            let mut element = if in_symbol {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY })
+            } else {
+                art(&mut d)
+            };
+            element.opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(element.into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let svg = |hidden_layers: bool| vectorcraft_svg::export_with_report(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        let ((left_out, _), (kept, warnings)) = (svg(false), svg(true));
+        assert!(kept.contains("display=\"none\"") && !left_out.contains("display=\"none\""), "in a symbol {in_symbol}: {kept}");
+        assert!(!masks_nest(&kept), "in a symbol {in_symbol}: {kept}");
+        assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "in a symbol {in_symbol}: {warnings:?}");
+        assert_eq!([&kept, &left_out].map(|svg| svg.matches("<mask ").count()), [10, 10], "in a symbol {in_symbol}: {kept}");
+        let (a, b) = (resvg_render(&left_out, 60, 60), resvg_render(&kept, 60, 60));
+        assert_eq!(a.over_white(30, 30), b.over_white(30, 30), "in a symbol {in_symbol}");
+    }
+}
+
+/// Neighbors in a knockout group with partly transparent shapes, drawn at different opacities, take
+/// masks nested in each other, up to a limit over all the knockout groups around them: past it the
+/// elements left share one level, with a warning.
+#[test]
+fn a_knockout_group_of_many_opacities_stays_shallow() {
+    let mut d = Document::new(200.0, 200.0);
+    let colors = [[255, 0, 0], [0, 200, 0], [0, 0, 255]];
+    let mut inner: Option<Node> = None;
+    // Each group is the bottom element of the next, so its elements are in all the masks there.
+    for _ in 0..3 {
+        let mut elements: Vec<std::sync::Arc<Node>> = inner.take().into_iter().map(Into::into).collect();
+        for i in 0..20 {
+            let x = f64::from(i) * 2.0;
+            let opacity = if i % 2 == 0 { 0.5 } else { 0.6 };
+            elements.push(half_opaque(&mut d, Rect::new(20.0 + x, 50.0, 120.0 + x, 150.0), colors[i as usize % 3], opacity).into());
+        }
+        let mut group = Node::group(d.alloc_id(), elements);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        inner = Some(group);
+    }
+    add(&mut d, inner.unwrap());
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.iter().any(|w| w.contains("many different opacities")), "{warnings:?}");
+    let depth = element_depth(&svg);
+    // Twenty nested masks for one of the groups alone would be deeper.
+    assert!(depth < 24, "{depth}");
+    let (_, notes) = vectorcraft_svg::import_with_report(&svg).unwrap();
+    assert!(!notes.contains(&vectorcraft_doc::depth::merged_note()), "{notes:?}");
+}
+
+/// An instance under as many knockout masks as may nest shares its definition with one outside
+/// them, which draws as on the canvas.
+#[test]
+fn an_instance_under_many_knockout_masks_does_not_change_the_others() {
+    let mut d = Document::new(60.0, 20.0);
+    let red = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+    let blue = half_opaque_group(&mut d, [0, 0, 200], 0.5);
+    let mut art = Node::group(d.alloc_id(), vec![red.into(), blue.into()]);
+    art.knockout = vectorcraft_doc::Knockout::On;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+    let instance = |d: &mut Document, x: f64| {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::translate((x, 0.0)) })
+    };
+    let under = instance(&mut d, 0.0);
+    let group = under_eight_masks(&mut d, vec![under]);
+    add(&mut d, group);
+    let beside = instance(&mut d, 40.0);
+    add(&mut d, beside);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<symbol ").count(), 1, "{svg}");
+    for (what, image) in [("file", resvg_render(&svg, 60, 20)), ("canvas", render_artboard(&d))] {
+        let got = image.over_white(50, 10);
+        assert!(within(got, [164, 64, 114], 4), "{what}: {got:?}\n{svg}");
+    }
+}
+
+/// A knockout group of `bottom` under eight half opaque 10 × 10 squares at its top left, which
+/// alternate between two opacities: `bottom` is in as many knockout masks as may nest.
+fn under_eight_masks(d: &mut Document, bottom: Vec<Node>) -> Node {
+    let mut elements: Vec<std::sync::Arc<Node>> = bottom.into_iter().map(Into::into).collect();
+    for i in 0..8 {
+        let opacity = if i % 2 == 0 { 0.6 } else { 0.5 };
+        elements.push(half_opaque(d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 160, 0], opacity).into());
+    }
+    let mut group = Node::group(d.alloc_id(), elements);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    group
+}
+
+/// The art of an opacity mask and of a pattern tile is a picture of its own: the masks of a
+/// knockout group in it are not counted with those around the object that uses it.
+#[test]
+fn knockout_masks_in_mask_art_and_pattern_tiles_are_counted_on_their_own() {
+    for case in ["mask", "pattern"] {
+        let mut d = Document::new(60.0, 20.0);
+        let red = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        let blue = half_opaque_group(&mut d, [0, 0, 200], 0.5);
+        let mut art = Node::group(d.alloc_id(), vec![red.into(), blue.into()]);
+        art.knockout = vectorcraft_doc::Knockout::On;
+        let mut bottom = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [90, 90, 90]);
+        if case == "mask" {
+            // A partly transparent shape, which shares no level with the squares over it.
+            bottom = half_opaque_group(&mut d, [90, 90, 90], 1.0);
+            bottom.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        } else {
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![art.into()]));
+            bottom.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Badge"));
+        }
+        let group = under_eight_masks(&mut d, vec![bottom]);
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        // The eight around the object, and those in its art.
+        assert!(svg.matches("<mask id=\"knockout").count() > 8, "{case}: {svg}");
+        assert!(!warnings.iter().any(|w| w.contains("many different opacities")), "{case}: {warnings:?}");
+    }
+}
+
+/// Past the limit on nested knockout masks, an element that overlaps nothing below it needs no
+/// more of them, and one with an opaque shape needs only a mask of its own on the art below: the
+/// export warns when one with a partly transparent shape is left over other art.
+#[test]
+fn a_knockout_element_past_the_limit_warns_only_when_its_mask_would_nest() {
+    for (x, opaque, warns) in [(40.0, false, false), (5.0, false, true), (5.0, true, false)] {
+        let mut d = Document::new(60.0, 40.0);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        // Clear of the eight squares.
+        let r = Rect::new(x, 15.0, x + 15.0, 30.0);
+        let mut beside = half_opaque(&mut d, r, [0, 0, 200], 0.5);
+        if opaque {
+            beside = rect(&mut d, r, [0, 0, 200]);
+            beside.opacity = 0.5;
+        }
+        // Painted as its shape, it keeps the element beside it out of the masks of the squares.
+        let between = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [90, 90, 90]);
+        let group = under_eight_masks(&mut d, vec![below, beside, between]);
+        add(&mut d, group);
+        let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+        assert_eq!(warnings.iter().any(|w| w.contains("many different opacities")), warns, "x {x}, opaque {opaque}: {warnings:?}\n{svg}");
+        // Without the warning, the file draws as the canvas does.
+        if !warns {
+            let (file, canvas) = (resvg_render(&svg, 60, 40), render_artboard(&d));
+            for (px, py) in [(15, 17), (15, 25), (45, 25)] {
+                let (f, c) = (file.over_white(px, py), canvas.over_white(px, py));
+                assert!(within(f, c, 4), "x {x}, opaque {opaque}, {px},{py}: file {f:?}, canvas {c:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The pieces of a brushed stroke carry their own opacity (a bristle brush's vary). The stroke
+/// paints as its knockout shape does, so it is drawn over the art below without a mask.
+#[test]
+fn a_knockout_group_with_a_brushed_stroke_needs_no_masks() {
     let mut d = Document::new(40.0, 40.0);
     let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0), [200, 0, 0]);
     let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 200)), 8.0);
@@ -171,7 +674,7 @@ fn a_knockout_group_with_a_brushed_stroke_keeps_its_masks() {
     group.knockout = vectorcraft_doc::Knockout::On;
     add(&mut d, group);
     let svg = export(&d, &ExportOptions::default());
-    assert!(svg.contains("<mask"), "{svg}");
+    assert!(!svg.contains("<mask"), "{svg}");
 }
 
 /// The `x`, `y`, `width` and `height` of each `<mask>` and `<filter>` element in `svg`.
@@ -305,6 +808,916 @@ fn a_masked_object_blends_with_the_art_below() {
             }
         }
     }
+}
+
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+/// The warnings about blend modes that don't reach the art below, and the SVG.
+fn lost_blends(d: &Document) -> (Vec<String>, String) {
+    let (svg, mut warnings) = vectorcraft_svg::export_with_report(d, &ExportOptions::default());
+    warnings.retain(|w| w.contains("do not blend with the art below"));
+    (warnings, svg)
+}
+
+fn multiply_fills(n: &mut Node) {
+    for i in &mut n.appearance.items {
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+            f.blend = BlendMode::Multiply;
+        }
+    }
+}
+
+/// The elements of a knockout group that isn't isolated blend with the art below the group and hide
+/// the elements under them, in the file, on the canvas and in the file opened again, whether the
+/// blend mode is on the element, on its fill or on the one member of a group.
+#[test]
+fn knockout_elements_blend_with_the_art_below_their_group() {
+    // How the cyan square blends, and its color over the yellow.
+    let cases = [("object", [0, 255, 0]), ("fill", [0, 255, 0]), ("member", [0, 255, 0]), ("half", [128, 255, 0])];
+    for (case, want) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let backdrop = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), YELLOW);
+        add(&mut d, backdrop);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [200, 0, 0]);
+        let mut cyan = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), [0, 255, 255]);
+        if case == "fill" {
+            multiply_fills(&mut cyan);
+        } else {
+            cyan.blend = BlendMode::Multiply;
+        }
+        if case == "half" {
+            cyan.opacity = 0.5;
+        }
+        if case == "member" {
+            cyan = Node::group(d.alloc_id(), vec![cyan.into()]);
+            cyan.knockout = vectorcraft_doc::Knockout::Off;
+        }
+        let mut magenta = rect(&mut d, Rect::new(12.0, 12.0, 20.0, 20.0), [255, 0, 255]);
+        magenta.blend = BlendMode::Multiply;
+        let mut group = Node::group(d.alloc_id(), vec![below.into(), cyan.into(), magenta.into()]);
+        (group.isolate, group.knockout) = (false, vectorcraft_doc::Knockout::On);
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+        assert!(!svg.contains("isolation"), "{case}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        let red = [255, 0, 0];
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+            for ((x, y), want) in [((2, 2), [200, 0, 0]), ((8, 8), want), ((14, 14), red), ((17, 17), red)] {
+                let got = image.over_white(x, y);
+                assert!(within(got, want, 4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// A masked object that paints one thing with a blend mode, or a masked group whose one member has
+/// one, blends with the art below through its mask: the blend mode is on the mask's group.
+#[test]
+fn the_one_blend_mode_in_a_masked_object_reaches_the_art_below() {
+    // What holds the blue, and its color over the yellow in the mask.
+    for (case, want) in [("fill", [0, 0, 0]), ("member", [0, 0, 0]), ("clip", [0, 0, 0]), ("half group", [128, 128, 0])] {
+        let mut d = Document::new(40.0, 20.0);
+        let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), YELLOW);
+        add(&mut d, below);
+        let mut blue = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [0, 0, 255]);
+        let mut object = if case == "fill" {
+            multiply_fills(&mut blue);
+            blue
+        } else {
+            blue.blend = BlendMode::Multiply;
+            let mut members = vec![blue.into()];
+            if case == "clip" {
+                let clip = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0));
+                members.insert(0, Node::path(d.alloc_id(), clip, Appearance::default()).into());
+            }
+            let mut group = Node::group(d.alloc_id(), members);
+            group.set_clips(case == "clip");
+            group
+        };
+        if case == "half group" {
+            object.opacity = 0.5;
+        }
+        let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [255; 3]);
+        object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        add(&mut d, object);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+        assert_eq!(svg.matches("mix-blend-mode").count(), 1, "{case}: {svg}");
+        assert!(!svg.contains("data-vc-blend-through"), "{case}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 40, 20)), ("reopened", render_artboard(&back))] {
+            for (x, want) in [(10, want), (30, YELLOW)] {
+                let got = image.over_white(x, 10);
+                assert!(within(got, want, 3), "{case}, {what} at {x}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The top element of a knockout group, a translucent group of one Multiply square with nothing over
+/// it, blends with the art below the knockout group too: its blend mode is on the element.
+#[test]
+fn a_translucent_top_element_blends_with_the_art_below_its_knockout_group() {
+    let mut d = Document::new(20.0, 20.0);
+    let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (backdrop, red, mut cyan) = (rect(&mut d, page, YELLOW), rect(&mut d, page, [200, 0, 0]), rect(&mut d, page, [0, 255, 255]));
+    cyan.blend = BlendMode::Multiply;
+    let mut top = Node::group(d.alloc_id(), vec![cyan.into()]);
+    (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+    let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, backdrop);
+    add(&mut d, group);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    let got = resvg_render(&svg, 20, 20).over_white(10, 10);
+    assert!(within(got, [128, 255, 0], 3), "{got:?}\n{svg}");
+}
+
+/// The art of an opacity mask has nothing below it: the elements of a knockout group in it don't blend
+/// with the backdrop that stands for an inverted mask in the file, and no warning says so. White
+/// inverts to black, which hides the object. The group is the art itself, or in it over other art.
+#[test]
+fn a_knockout_group_in_inverted_mask_art_does_not_blend_with_the_backdrop() {
+    for over_art in [false, true] {
+        let mut d = Document::new(20.0, 20.0);
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let (mut red, mut white) = (rect(&mut d, page, [255, 0, 0]), rect(&mut d, page, [255; 3]));
+        white.blend = BlendMode::Multiply;
+        let mut art = Node::group(d.alloc_id(), vec![white.into()]);
+        art.knockout = vectorcraft_doc::Knockout::On;
+        if over_art {
+            let corner = rect(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0), [255; 3]);
+            art = Node::group(d.alloc_id(), vec![corner.into(), art.into()]);
+        }
+        let mut mask = OpacityMask::new(art, true);
+        mask.invert = true;
+        red.extras_mut().mask = Some(Box::new(mask));
+        add(&mut d, red);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "over art {over_art}: {svg}");
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, [255; 3], 2), "over art {over_art}, {what}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// Mask art that has an opacity mask of its own: a blend mode in it doesn't blend with the backdrop that
+/// stands for an inverted or unclipped mask in the file, and no warning says so. White inverts to
+/// black, and black stays black in the unclipped mask: either hides the object.
+#[test]
+fn a_masked_object_in_mask_art_does_not_blend_with_the_backdrop() {
+    let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for invert in [true, false] {
+        let (rgb, mode) = if invert { ([255; 3], BlendMode::Multiply) } else { ([0; 3], BlendMode::Screen) };
+        for case in ["fill", "member", "two members", "knockout"] {
+            let mut d = Document::new(20.0, 20.0);
+            let (mut red, mut square) = (rect(&mut d, page, [255, 0, 0]), rect(&mut d, page, rgb));
+            let mut art = if case == "fill" {
+                square.appearance.fill_mut().unwrap().blend = mode;
+                square
+            } else {
+                square.blend = mode;
+                let mut members = vec![square.into()];
+                if case == "two members" {
+                    members.push(rect(&mut d, page, rgb).into());
+                }
+                Node::group(d.alloc_id(), members)
+            };
+            if case == "knockout" {
+                art.knockout = vectorcraft_doc::Knockout::On;
+            }
+            let white = rect(&mut d, page, [255; 3]);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+            let mut mask = OpacityMask::new(art, invert);
+            mask.invert = invert;
+            red.extras_mut().mask = Some(Box::new(mask));
+            add(&mut d, red);
+            let (warnings, svg) = lost_blends(&d);
+            assert_eq!(warnings, Vec::<String>::new(), "{case}, inverted {invert}: {svg}");
+            let back = vectorcraft_svg::import(&svg).unwrap();
+            for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20)), ("reopened", render_artboard(&back))] {
+                let got = image.over_white(10, 10);
+                assert!(within(got, [255; 3], 2), "{case}, inverted {invert}, {what}: {got:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// The Multiply fill of a masked gray square in inverted mask art multiplies with the gray below it, to a
+/// darker gray, whose inverse lets more of the red through. The art is a plain group, one that the file
+/// isolates, or a symbol instance.
+#[test]
+fn a_masked_object_in_inverted_mask_art_blends_with_the_art_below_it() {
+    let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+    // The color of the red over white.
+    for (case, want) in [("plain", 64), ("isolated", 64), ("half", 32), ("half symbol", 32)] {
+        let mut d = Document::new(20.0, 20.0);
+        let (mut red, below, mut square) = (rect(&mut d, page, [255, 0, 0]), rect(&mut d, page, [128; 3]), rect(&mut d, page, [128; 3]));
+        multiply_fills(&mut square);
+        let white = rect(&mut d, page, [255; 3]);
+        square.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        let mut art = Node::group(d.alloc_id(), vec![below.into(), square.into()]);
+        if case == "half symbol" {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        }
+        art.isolate = case == "isolated";
+        if case.starts_with("half") {
+            art.opacity = 0.5;
+        }
+        let mut mask = OpacityMask::new(art, true);
+        mask.invert = true;
+        red.extras_mut().mask = Some(Box::new(mask));
+        add(&mut d, red);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+        for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20))] {
+            let got = image.over_white(10, 10);
+            assert!(within(got, [255, want, want], 4), "{case}, {what}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// A symbol whose art is a knockout group with a Multiply element, used first in the art of an inverted
+/// mask: the instance on the page still multiplies with the yellow below it, to green.
+#[test]
+fn a_symbol_in_inverted_mask_art_still_blends_on_the_page() {
+    let mut d = Document::new(20.0, 10.0);
+    let mut cyan = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [0, 255, 255]);
+    cyan.blend = BlendMode::Multiply;
+    let mut art = Node::group(d.alloc_id(), vec![cyan.into()]);
+    art.knockout = vectorcraft_doc::Knockout::On;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+    let badge = |d: &mut Document, x: f64| {
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::translate((x, 0.0)) })
+    };
+    let mut red = rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), [255, 0, 0]);
+    let mut mask = OpacityMask::new(badge(&mut d, 0.0), true);
+    mask.invert = true;
+    red.extras_mut().mask = Some(Box::new(mask));
+    let yellow = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 10.0), [255, 255, 0]);
+    let above = badge(&mut d, 10.0);
+    for n in [red, yellow, above] {
+        add(&mut d, n);
+    }
+    let svg = export(&d, &ExportOptions::default());
+    let (canvas, file) = (render_artboard(&d), resvg_render(&svg, 20, 10));
+    assert!(within(file.over_white(15, 5), [0, 255, 0], 3), "{:?}\n{svg}", file.over_white(15, 5));
+    for x in [5, 15] {
+        assert!(within(file.over_white(x, 5), canvas.over_white(x, 5), 3), "{x}: {:?}\n{svg}", file.over_white(x, 5));
+    }
+}
+
+/// The steps of a live blend of Multiply squares, a knockout group, blend with the art below through
+/// masks of their own. Where SVG isolates the blend, for its opacity mask, its shadow or its
+/// opacity, nothing in it can reach that art, and the steps are drawn over each other without masks.
+#[test]
+fn the_steps_of_a_multiply_blend_take_masks_only_over_the_art_below() {
+    for (case, masks) in [("plain", 21), ("masked", 1), ("shadow", 0), ("half", 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let backdrop = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), YELLOW);
+        add(&mut d, backdrop);
+        let [mut a, mut b] = [20.0, 60.0].map(|x| rect(&mut d, Rect::new(x, 50.0, x + 100.0, 150.0), [0, 255, 255]));
+        (a.blend, b.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(20), ..Default::default() };
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![a.into(), b.into()], spec: Box::new(spec) });
+        blend.knockout = vectorcraft_doc::Knockout::On;
+        match case {
+            "masked" => {
+                let art = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), [255; 3]);
+                blend.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            }
+            "shadow" => blend.appearance.effects.push(drop_shadow()),
+            "half" => blend.opacity = 0.5,
+            _ => {}
+        }
+        add(&mut d, blend);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(svg.matches("<mask ").count(), masks, "{case}: {svg}");
+        assert_eq!(warnings.len(), usize::from(case != "plain"), "{case}: {warnings:?}");
+        if case == "plain" {
+            let got = resvg_render(&svg, 200, 200).over_white(90, 100);
+            assert!(within(got, [0, 255, 0], 3), "{got:?}\n{svg}");
+        }
+    }
+}
+
+/// Where SVG can't draw the blending, the group stays isolated and the export warns once, however
+/// many objects lose a blend mode. An isolated object loses nothing, and neither does a knockout
+/// group in an isolated one, which has nothing below it.
+#[test]
+fn blend_modes_that_svg_isolates_are_reported_once() {
+    let knockout = "blend modes inside some knockout groups do not blend with the art below the group";
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    // What holds the blend mode, and the warning without isolation.
+    let cases = [
+        ("half knockout", knockout),
+        ("translucent element", knockout),
+        ("knockout in half", knockout),
+        ("knockout in clip", knockout),
+        ("two members", masked),
+        ("fill in shadow", masked),
+    ];
+    for (case, warning) in cases {
+        for isolate in [false, true] {
+            let mut d = Document::new(40.0, 20.0);
+            let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), YELLOW);
+            add(&mut d, below);
+            for x in [0.0, 20.0] {
+                let r = Rect::new(x, 0.0, x + 20.0, 20.0);
+                let red = rect(&mut d, r, [200, 0, 0]);
+                let mut top = if case == "translucent element" { half_opaque(&mut d, r, [0, 255, 255], 1.0) } else { rect(&mut d, r, [0, 255, 255]) };
+                top.blend = BlendMode::Multiply;
+                let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                group.isolate = isolate;
+                if case == "two members" {
+                    let art = rect(&mut d, r, [255; 3]);
+                    group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                } else {
+                    group.knockout = vectorcraft_doc::Knockout::On;
+                }
+                if case == "half knockout" {
+                    group.opacity = 0.5;
+                }
+                if case == "fill in shadow" {
+                    // One masked object that blends through its mask, in a group with a shadow.
+                    group = rect(&mut d, r, [0, 255, 255]);
+                    multiply_fills(&mut group);
+                    group.isolate = isolate;
+                    let art = rect(&mut d, r, [255; 3]);
+                    group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                let mut outer = vec![group.into()];
+                if case == "knockout in clip" {
+                    outer.insert(0, Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()).into());
+                }
+                let mut outer = Node::group(d.alloc_id(), outer);
+                match case {
+                    "knockout in half" => outer.opacity = 0.5,
+                    "knockout in clip" => outer.set_clips(true),
+                    "fill in shadow" => outer.appearance.effects.push(drop_shadow()),
+                    _ => {}
+                }
+                add(&mut d, outer);
+            }
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if isolate { &[] } else { &[warning] };
+            assert_eq!(warnings, want, "{case}, isolated {isolate}: {svg}");
+        }
+    }
+    // The mask's group takes the blend mode of the knockout group, not the one of its element.
+    let mut d = Document::new(20.0, 20.0);
+    let mut top = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0, 255, 255]);
+    top.blend = BlendMode::Screen;
+    let mut inner = Node::group(d.alloc_id(), vec![top.into()]);
+    (inner.blend, inner.knockout) = (BlendMode::Multiply, vectorcraft_doc::Knockout::On);
+    let mut outer = Node::group(d.alloc_id(), vec![inner.into()]);
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [255; 3]);
+    outer.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, outer);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, [masked], "{svg}");
+    // A Multiply stroke without a width paints nothing that could blend.
+    let mut d = Document::new(20.0, 20.0);
+    let mut object = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0, 255, 255]);
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+    stroke.blend = BlendMode::Multiply;
+    object.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [255; 3]);
+    object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, object);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    // The inner group and the outer one it is an element of.
+    let mut d = Document::new(20.0, 20.0);
+    let mut top = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0, 255, 255]);
+    top.blend = BlendMode::Multiply;
+    let mut inner = Node::group(d.alloc_id(), vec![top.into()]);
+    (inner.opacity, inner.knockout) = (0.5, vectorcraft_doc::Knockout::On);
+    let mut outer = Node::group(d.alloc_id(), vec![inner.into()]);
+    (outer.isolate, outer.knockout) = (true, vectorcraft_doc::Knockout::On);
+    add(&mut d, outer);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+}
+
+/// The one member that an isolated object with an opacity mask paints has nothing below it, whatever
+/// hidden art or guide is written before it, so its blend modes aren't lost.
+#[test]
+fn hidden_art_below_the_one_member_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    // Whether the group is isolated, and the warnings.
+    let cases: [(bool, &[&str]); 2] = [(true, &[]), (false, &[masked])];
+    for below in ["nothing", "hidden", "guide"] {
+        for hidden_layers in [false, true] {
+            for (isolate, want) in cases {
+                let mut d = Document::new(20.0, 20.0);
+                let (red, mut top) = (rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+                top.blend = BlendMode::Multiply;
+                let mut inner = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                let art = rect(&mut d, r, [255; 3]);
+                inner.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                let mut members = vec![inner.into()];
+                if below != "nothing" {
+                    let mut other = rect(&mut d, r, [0, 0, 200]);
+                    if below == "hidden" {
+                        other.visible = false;
+                    } else if let NodeKind::Path { guide, .. } = &mut other.kind {
+                        *guide = true;
+                    }
+                    members.insert(0, other.into());
+                }
+                let mut outer = Node::group(d.alloc_id(), members);
+                outer.isolate = isolate;
+                let art = rect(&mut d, r, [255; 3]);
+                outer.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                add(&mut d, outer);
+                let options = ExportOptions { hidden_layers, ..Default::default() };
+                let (svg, mut warnings) = vectorcraft_svg::export_with_report(&d, &options);
+                warnings.retain(|w| w.contains("do not blend with the art below"));
+                assert_eq!(warnings, want, "below {below}, hidden layers {hidden_layers}, isolated {isolate}: {svg}");
+            }
+        }
+    }
+}
+
+/// The one member that a group with Isolate Blending paints has nothing below it, so its blend modes
+/// aren't lost and it is drawn as on the canvas. With art below it in the group, or without
+/// Isolate Blending, they are lost. The group clips or not.
+#[test]
+fn the_one_member_of_an_isolated_group_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for member in ["masked", "knockout"] {
+        for clips in [false, true] {
+            for (isolate, over_art) in [(true, false), (true, true), (false, false)] {
+                let mut d = Document::new(20.0, 20.0);
+                let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+                top.blend = BlendMode::Multiply;
+                let mut inner = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                if member == "masked" {
+                    let art = rect(&mut d, r, [255; 3]);
+                    inner.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                } else {
+                    inner.knockout = vectorcraft_doc::Knockout::On;
+                }
+                let mut members = vec![inner.into()];
+                if over_art {
+                    members.insert(0, rect(&mut d, r, [0, 0, 200]).into());
+                }
+                if clips {
+                    members.insert(0, Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()).into());
+                }
+                let mut outer = Node::group(d.alloc_id(), members);
+                outer.set_clips(clips);
+                outer.isolate = isolate;
+                add(&mut d, yellow);
+                add(&mut d, outer);
+                let (warnings, svg) = lost_blends(&d);
+                let case = format!("{member}, clips {clips}, isolated {isolate}, over art {over_art}");
+                if isolate && !over_art {
+                    assert_eq!(warnings, Vec::<String>::new(), "{case}: {svg}");
+                    let (canvas, file) = (render_artboard(&d).over_white(10, 10), resvg_render(&svg, 20, 20).over_white(10, 10));
+                    assert!(within(file, canvas, 3), "{case}: {file:?}, canvas {canvas:?}\n{svg}");
+                } else if member == "masked" {
+                    assert_eq!(warnings, [masked], "{case}: {svg}");
+                }
+            }
+        }
+    }
+}
+
+/// Hidden art that the options keep shows no blend modes, so the export reports none lost in it,
+/// whether a hidden group, symbol instance or square with a pattern holds the art. A symbol or a
+/// pattern that a visible object shows too reports them, in either order.
+#[test]
+fn hidden_art_reports_no_lost_blend_modes() {
+    let knockout = "blend modes inside some knockout groups do not blend with the art below the group";
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = |d: &mut Document, case: &str| {
+        let (red, mut top) = (rect(d, r, [200, 0, 0]), rect(d, r, [0, 255, 255]));
+        top.blend = BlendMode::Multiply;
+        let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+        match case {
+            "masked" => {
+                let white = rect(d, r, [255; 3]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+            }
+            "half knockout" => (group.opacity, group.knockout) = (0.5, vectorcraft_doc::Knockout::On),
+            // The translucent element of a knockout group.
+            _ => {
+                (group.opacity, group.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+                group = Node::group(d.alloc_id(), vec![group.into()]);
+                group.knockout = vectorcraft_doc::Knockout::On;
+            }
+        }
+        group
+    };
+    for (case, warning) in [("masked", masked), ("half knockout", knockout), ("half element", knockout)] {
+        for holder in ["group", "symbol", "pattern"] {
+            for shown in [vec![false], vec![true], vec![false, true], vec![true, false]] {
+                let mut d = Document::new(20.0, 20.0);
+                let shared = art(&mut d, case);
+                match holder {
+                    "symbol" => d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: shared.into() }),
+                    "pattern" => {
+                        let below = rect(&mut d, r, [0, 0, 200]);
+                        d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", vec![below.into(), shared.into()]));
+                    }
+                    _ => {}
+                }
+                for visible in &shown {
+                    let mut n = match holder {
+                        "group" => {
+                            let member = art(&mut d, case);
+                            Node::group(d.alloc_id(), vec![member.into()])
+                        }
+                        "symbol" => Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY }),
+                        _ => {
+                            let mut square = rect(&mut d, r, [0; 3]);
+                            square.appearance.fill_mut().unwrap().paint =
+                                Paint::Pattern { pattern: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+                            square
+                        }
+                    };
+                    n.visible = *visible;
+                    add(&mut d, n);
+                }
+                let options = ExportOptions { hidden_layers: true, ..Default::default() };
+                let (svg, mut warnings) = vectorcraft_svg::export_with_report(&d, &options);
+                warnings.retain(|w| w.contains("do not blend with the art below"));
+                let want: &[&str] = if shown.contains(&true) { &[warning] } else { &[] };
+                assert_eq!(warnings, want, "{case} in {holder}, shown {shown:?}: {svg}");
+                assert_eq!(svg.contains("display=\"none\""), shown.contains(&false), "{case} in {holder}, shown {shown:?}: {svg}");
+            }
+        }
+    }
+}
+
+/// The art of a symbol instance that is isolated has nothing below it, as the only art of a pattern
+/// has, so their blend modes aren't lost. They are where another instance, translucent or not, shows
+/// the symbol over other art, in either order, and where they reach art in the symbol or the pattern
+/// itself. The instances share the symbol's art, or each has its own.
+#[test]
+fn art_of_an_isolated_instance_reports_no_lost_blend_mode() {
+    let warning = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let art = |d: &mut Document, over_art: bool, stroke: Paint| {
+        let (mut red, mut top) = (rect(d, r, [200, 0, 0]), rect(d, r, [0, 255, 255]));
+        red.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 0, 0)), stroke, 1.0).into();
+        top.blend = BlendMode::Multiply;
+        let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+        let white = rect(d, r, [255; 3]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(white, true)));
+        if over_art {
+            let below = rect(d, r, [0, 0, 200]);
+            group = Node::group(d.alloc_id(), vec![below.into(), group.into()]);
+        }
+        group
+    };
+    for over_art in [false, true] {
+        for scale in [1.0, 2.0] {
+            for uses in [vec!["plain"], vec!["isolated"], vec!["translucent"], vec!["plain", "isolated"], vec!["isolated", "plain"]] {
+                let mut d = Document::new(20.0, 20.0);
+                // An instance that scales a stroke has its own art.
+                let art = art(&mut d, over_art, Paint::solid(Color::BLACK));
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+                let yellow = rect(&mut d, r, YELLOW);
+                add(&mut d, yellow);
+                for of in &uses {
+                    let xf = craft_geom::Affine::scale(scale);
+                    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf });
+                    instance.isolate = *of == "isolated";
+                    instance.opacity = if *of == "translucent" { 0.5 } else { 1.0 };
+                    add(&mut d, instance);
+                }
+                let (warnings, svg) = lost_blends(&d);
+                let case = format!("over art {over_art}, scale {scale}, {uses:?}");
+                let want: &[&str] = if over_art || uses != ["isolated"] { &[warning] } else { &[] };
+                assert_eq!(warnings, want, "{case}: {svg}");
+                assert_eq!(svg.contains("<use "), scale == 1.0, "{case}: {svg}");
+            }
+        }
+        let mut d = Document::new(20.0, 20.0);
+        // The art's own members, so that the pattern holds the art below the group beside it.
+        let mut tile = vec![std::sync::Arc::new(art(&mut d, over_art, Paint::None))];
+        if over_art {
+            tile = tile[0].children().unwrap().clone();
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Badge", tile));
+        let mut square = rect(&mut d, r, [0; 3]);
+        square.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+        add(&mut d, square);
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if over_art { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "pattern, over art {over_art}: {svg}");
+    }
+}
+
+/// The blend modes of a knockout group in symbol art reach the art below the instance on the canvas, so
+/// the export warns where SVG isolates the instance, or a group around it. With Isolate Blending on
+/// they reach nothing, on the canvas either.
+#[test]
+fn a_knockout_group_in_symbol_art_that_svg_isolates_is_reported() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let cases = [("plain", false), ("half instance", true), ("shadowed instance", true), ("half group", true), ("nested symbol", true)];
+    for (case, lost) in cases {
+        for isolate in [false, true] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            let instance = |d: &mut Document, symbol: &str| {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY })
+            };
+            let mut n = instance(&mut d, "Badge");
+            if case == "nested symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art: n.into() });
+                n = instance(&mut d, "Holder");
+            }
+            if case == "half group" {
+                n = Node::group(d.alloc_id(), vec![n.into()]);
+            }
+            if case == "shadowed instance" {
+                n.appearance.effects.push(drop_shadow());
+            } else if case != "plain" {
+                n.opacity = 0.5;
+            }
+            n.isolate = isolate;
+            add(&mut d, yellow);
+            add(&mut d, n);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost && !isolate { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{case}, isolated {isolate}: {svg}");
+        }
+    }
+}
+
+/// The warning about a knockout group in symbol art does not depend on which instance is written first:
+/// one of the symbol that holds the group, or one of a symbol that shows it 64 or 70 symbols deep. With
+/// overrides on every instance it is the same.
+#[test]
+fn a_knockout_group_in_symbol_art_is_reported_whichever_symbol_comes_first() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for overridden in [false, true] {
+        let instance = |d: &mut Document, symbol: &str| {
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            if overridden {
+                let whole = vectorcraft_doc::symbol_overrides::SymbolOverride { blend: Some(BlendMode::Normal), ..Default::default() };
+                n.extras_mut().symbol_overrides.push(whole);
+            }
+            n
+        };
+        for shown in [&["Badge"][..], &["Level 70"], &["Badge", "Level 64"], &["Level 64", "Badge"]] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Badge".into(), art: art.into() });
+            let mut below = "Badge".to_string();
+            for level in 1..=70 {
+                let art = instance(&mut d, &below);
+                below = format!("Level {level}");
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: below.clone(), art: art.into() });
+            }
+            add(&mut d, yellow);
+            for symbol in shown {
+                let mut n = instance(&mut d, symbol);
+                n.opacity = 0.5;
+                add(&mut d, n);
+            }
+            let (warnings, svg) = lost_blends(&d);
+            assert_eq!(warnings, [warning], "{shown:?}, overrides {overridden}: {svg}");
+        }
+    }
+}
+
+/// A sampled paint of None takes the paints of symbol art away, so a knockout group in it has no blend
+/// mode to lose. A sampled red keeps them. The instance shows the group itself or through another symbol,
+/// where its paint replaces the sampled None of the instance in that symbol.
+#[test]
+fn symbol_art_without_paint_reports_no_lost_blend_mode() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for symbol in ["Badge", "Holder"] {
+        for (sampled, lost) in [(Paint::None, false), (Paint::solid(Color::rgb8(255, 0, 0)), true)] {
+            let mut d = Document::new(20.0, 20.0);
+            let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+            top.blend = BlendMode::Multiply;
+            let mut art = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+            art.knockout = vectorcraft_doc::Knockout::On;
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: art.into() });
+            let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+            held.extras_mut().repeater_color = Some(Box::new(Paint::None));
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Holder".into(), art: held.into() });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+            n.opacity = 0.5;
+            n.extras_mut().repeater_color = Some(Box::new(sampled));
+            add(&mut d, yellow);
+            add(&mut d, n);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if lost { &[warning] } else { &[] };
+            assert_eq!(warnings, want, "{symbol}, warns {lost}: {svg}");
+        }
+    }
+}
+
+/// An instance whose symbol's art is a cyan Multiply square, as the element of a knockout group that
+/// isn't isolated, multiplies with the yellow below the group, to green: on the canvas, in the file and
+/// in the file opened again, over another element too. Under one that blends, the instance needs a mask,
+/// whose group can't take a blend mode from its art, so the export isolates the group and warns.
+#[test]
+fn an_instance_in_a_knockout_group_blends_with_the_art_below_the_group() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for case in ["alone", "over red", "under magenta"] {
+        let mut d = Document::new(20.0, 20.0);
+        let (yellow, red, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+        cyan.blend = BlendMode::Multiply;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: cyan.into() });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut members = vec![instance.into()];
+        if case == "over red" {
+            members.insert(0, red.into());
+        }
+        let under = case == "under magenta";
+        if under {
+            let mut magenta = rect(&mut d, Rect::new(14.0, 14.0, 20.0, 20.0), [255, 0, 255]);
+            magenta.blend = BlendMode::Multiply;
+            members.push(magenta.into());
+        }
+        let mut group = Node::group(d.alloc_id(), members);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, yellow);
+        add(&mut d, group);
+        let (warnings, svg) = lost_blends(&d);
+        let want: &[&str] = if under { &[warning] } else { &[] };
+        assert_eq!(warnings, want, "{case}: {svg}");
+        let mut images = vec![("canvas", render_artboard(&d))];
+        if !under {
+            images.push(("file", resvg_render(&svg, 20, 20)));
+            images.push(("reopened", render_artboard(&vectorcraft_svg::import(&svg).unwrap())));
+        }
+        for (what, image) in images {
+            let got = image.over_white(8, 8);
+            assert!(within(got, [0, 255, 0], 3), "{case}, {what}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// An instance that sets the Multiply art of its symbol to Normal needs no mask of its own under a magenta
+/// Multiply square in a knockout group, so the magenta still blends with the yellow below the group.
+#[test]
+fn an_instance_that_takes_its_symbols_blend_mode_away_lets_the_one_above_it_blend() {
+    let mut d = Document::new(20.0, 20.0);
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let (yellow, mut cyan) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
+    let mut magenta = rect(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0), [255, 0, 255]);
+    (cyan.blend, magenta.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Badge".into(), art: cyan.into() });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+    let normal = vectorcraft_doc::symbol_overrides::SymbolOverride { blend: Some(BlendMode::Normal), ..Default::default() };
+    instance.extras_mut().symbol_overrides.push(normal);
+    let mut group = Node::group(d.alloc_id(), vec![instance.into(), magenta.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, yellow);
+    add(&mut d, group);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, Vec::<String>::new(), "{svg}");
+    for (what, image) in [("canvas", render_artboard(&d)), ("file", resvg_render(&svg, 20, 20))] {
+        for (at, want) in [(5, [0, 255, 255]), (15, [255, 0, 0])] {
+            let got = image.over_white(at, at);
+            assert!(within(got, want, 3), "{what} at {at}: {got:?}, want {want:?}\n{svg}");
+        }
+    }
+}
+
+/// SVG has no guides, so the blend mode of a guide in a group, or of its fill, isn't lost: in an
+/// object with an opacity mask, in a knockout group and in a clipped group that holds a masked one. A
+/// square in the guide's place loses its blend mode there.
+#[test]
+fn guides_report_no_lost_blend_modes() {
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for holder in ["masked", "knockout", "clipped"] {
+        for on_fill in [false, true] {
+            for is_guide in [true, false] {
+                let mut d = Document::new(20.0, 20.0);
+                let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+                if on_fill {
+                    multiply_fills(&mut top);
+                } else {
+                    top.blend = BlendMode::Multiply;
+                }
+                let NodeKind::Path { guide, .. } = &mut top.kind else { panic!("a path") };
+                *guide = is_guide;
+                let mut group = Node::group(d.alloc_id(), vec![red.into(), top.into()]);
+                if holder == "knockout" {
+                    (group.opacity, group.knockout) = (0.5, vectorcraft_doc::Knockout::On);
+                } else {
+                    let art = rect(&mut d, r, [255; 3]);
+                    group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                if holder == "clipped" {
+                    let clip = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default());
+                    group = Node::group(d.alloc_id(), vec![clip.into(), group.into()]);
+                    group.set_clips(true);
+                }
+                add(&mut d, yellow);
+                add(&mut d, group);
+                let (warnings, svg) = lost_blends(&d);
+                assert_eq!(warnings.is_empty(), is_guide, "{holder}, on the fill {on_fill}, guide {is_guide}: {warnings:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// What paints nothing doesn't blend, and doesn't keep the blend mode of the one member that a group
+/// with an opacity mask paints from the art below: a path or type with only a stroke of zero width, and
+/// a clipping path that is a guide. With a width, or with a clipping path that paints, a blend mode is
+/// lost.
+#[test]
+fn what_paints_nothing_reports_no_lost_blend_mode() {
+    let masked = "blend modes inside some objects with an opacity mask do not blend with the art below the object";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let multiply_stroke = |width: f64| {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 200)), width);
+        stroke.blend = BlendMode::Multiply;
+        Appearance { items: vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)], ..Appearance::default() }
+    };
+    for case in ["type", "path above", "path below", "clipping path"] {
+        for paints in [false, true] {
+            let mut d = Document::new(20.0, 20.0);
+            let yellow = rect(&mut d, r, YELLOW);
+            add(&mut d, yellow);
+            let width = if paints { 2.0 } else { 0.0 };
+            let mut object = match case {
+                "type" => {
+                    let text = TextObject::point(Point::new(2.0, 15.0), "HH", CharStyle::default());
+                    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+                    n.appearance = multiply_stroke(width).into();
+                    n
+                }
+                "clipping path" => {
+                    let mut clip = rect(&mut d, r, [0, 255, 255]);
+                    clip.blend = BlendMode::Multiply;
+                    if let NodeKind::Path { guide, .. } = &mut clip.kind {
+                        *guide = !paints;
+                    }
+                    let (red, blue) = (rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 0, 200]));
+                    let mut group = Node::group(d.alloc_id(), vec![clip.into(), red.into(), blue.into()]);
+                    group.set_clips(true);
+                    group
+                }
+                _ => {
+                    let mut cyan = rect(&mut d, r, [0, 255, 255]);
+                    cyan.blend = BlendMode::Multiply;
+                    let other = Node::path(d.alloc_id(), shapes::rectangle(r), multiply_stroke(width));
+                    let mut members = vec![cyan.into(), other.into()];
+                    if case == "path below" {
+                        members.reverse();
+                    }
+                    Node::group(d.alloc_id(), members)
+                }
+            };
+            let art = rect(&mut d, r, [255; 3]);
+            object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            add(&mut d, object);
+            let (warnings, svg) = lost_blends(&d);
+            let want: &[&str] = if paints { &[masked] } else { &[] };
+            assert_eq!(warnings, want, "{case}, paints {paints}: {svg}");
+            if case.starts_with("path") && !paints {
+                // Cyan multiplied by the yellow below the group.
+                let got = resvg_render(&svg, 20, 20).over_white(10, 10);
+                assert!(within(got, [0, 255, 0], 3), "{case}: {got:?}\n{svg}");
+            }
+        }
+    }
+    // The steps of a blend paint between a key with a stroke of zero width and one with a width.
+    let mut d = Document::new(20.0, 20.0);
+    let yellow = rect(&mut d, r, YELLOW);
+    add(&mut d, yellow);
+    let keys = [0.0, 10.0].map(|width| {
+        let mut key = Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 200)), width));
+        key.blend = if width > 0.0 { BlendMode::Normal } else { BlendMode::Multiply };
+        std::sync::Arc::new(Node::group(d.alloc_id(), vec![key.into()]))
+    });
+    let mut object = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+    let art = rect(&mut d, r, [255; 3]);
+    object.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    add(&mut d, object);
+    let (warnings, svg) = lost_blends(&d);
+    assert_eq!(warnings, [masked], "{svg}");
 }
 
 fn drop_shadow() -> vectorcraft_doc::Effect {
@@ -675,34 +2088,30 @@ fn element_depth(svg: &str) -> usize {
     xml.descendants().filter(|n| n.is_element()).map(|n| n.ancestors().filter(|a| a.is_element()).count()).max().unwrap_or(0)
 }
 
-/// The elements of a knockout group are siblings, each in one mask of the overlapping elements
-/// above it, however many there are: 200 translucent elements stay well within the nesting the
-/// web build reads (34 levels), and the file reads back with nothing merged. Where the elements'
-/// shapes are the area they paint, the file draws as the canvas does.
+/// The elements of a knockout group at one opacity are siblings, each in one mask of the
+/// overlapping elements above it, however many there are: 200 translucent elements stay well within
+/// the nesting the web build reads (34 levels), and the file reads back with nothing merged.
+/// Elements whose opacity defines their knockout shapes take no masks. The file draws as the canvas
+/// does.
 #[test]
 fn a_knockout_group_of_many_translucent_elements_stays_shallow() {
     for knockout_shape in [false, true] {
         let d = knockout_squares(200, knockout_shape);
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(svg.matches("<mask").count(), 199);
-        // Each shape is written once.
-        assert_eq!(svg.matches("<use ").count(), 200 * 199 / 2);
+        // Each mask uses the shapes of the elements above, and each shape is written once.
+        let (masks, uses) = if knockout_shape { (0, 0) } else { (199, 200 * 199 / 2) };
+        assert_eq!(svg.matches("<mask").count(), masks);
+        assert_eq!(svg.matches("<use ").count(), uses);
         let depth = element_depth(&svg);
         assert!(depth < 12, "{depth}");
         let (back, notes) = vectorcraft_svg::import_with_report(&svg).unwrap();
         assert!(!notes.contains(&vectorcraft_doc::depth::merged_note()), "{notes:?}");
         assert!(back.layers[0].children().is_some_and(|c| !c.is_empty()));
-        if !knockout_shape {
-            let (file, canvas) = (resvg_render(&svg, 200, 200), render_artboard(&d));
-            for (x, y) in [(30, 100), (100, 100), (150, 100), (10, 10)] {
-                assert!(
-                    within(file.over_white(x, y), canvas.over_white(x, y), 3),
-                    "{x},{y}: {:?} {:?}",
-                    file.over_white(x, y),
-                    canvas.over_white(x, y)
-                );
-            }
+        let (file, canvas) = (resvg_render(&svg, 200, 200), render_artboard(&d));
+        for (x, y) in [(30, 100), (100, 100), (150, 100), (10, 10)] {
+            let (f, c) = (file.over_white(x, y), canvas.over_white(x, y));
+            assert!(within(f, c, 3), "knockout shape {knockout_shape}, {x},{y}: file {f:?}, canvas {c:?}");
         }
     }
 }
@@ -802,7 +2211,7 @@ fn nested_knockout_groups_define_each_mask_once() {
     for case in [Plain, Translucent, KnockoutShape, Masked, MaskedKnockoutShape, InMaskArt, InClipGroup, InSymbol, InPinnedSymbol] {
         // Symbols nest at most eight deep.
         for levels in [1, 2, 3, 6] {
-            let mut d = nested_knockout(levels, |d, mut group, level| match case {
+            let element = |d: &mut Document, mut group: Node, level: usize| match case {
                 Plain => group,
                 Translucent | KnockoutShape => {
                     (group.opacity, group.knockout_shape) = (0.5, matches!(case, KnockoutShape));
@@ -840,6 +2249,16 @@ fn nested_knockout_groups_define_each_mask_once() {
                     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: symbol.clone(), art: art.into() });
                     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::translate((1.0, 0.0)) })
                 }
+            };
+            let mut d = nested_knockout(levels, |d, group, level| {
+                let element = element(d, group, level);
+                if matches!(case, Translucent | Masked) {
+                    return element;
+                }
+                // The others paint as their knockout shapes: a group at half opacity needs a mask.
+                let mut over = Node::group(d.alloc_id(), vec![element.into()]);
+                (over.opacity, over.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+                over
             });
             let dot = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), [0; 3]);
             let mut dots = vectorcraft_doc::PatternDef::new("Dots", vec![dot.into()]);
@@ -886,7 +2305,7 @@ fn masks_in_a_shared_definition_are_not_those_of_the_art_beside_it() {
         let lower = rect(&mut d, middle(10.0), [0, 160, 0]);
         let beside = knockout_group(&mut d, lower, middle(5.0));
         let mut upper = Node::group(d.alloc_id(), vec![first.into(), beside.into()]);
-        upper.knockout = vectorcraft_doc::Knockout::Off;
+        (upper.opacity, upper.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
         let square = rect(&mut d, middle(40.0), [0, 0, 200]);
         let mut outer = Node::group(d.alloc_id(), vec![square.into(), upper.into()]);
         outer.knockout = vectorcraft_doc::Knockout::On;

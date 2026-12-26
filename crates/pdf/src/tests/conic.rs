@@ -87,6 +87,7 @@ fn a_conic_comes_back_as_a_conic() {
         for p in [Point::new(30.0, 100.0), Point::new(100.0, 170.0), Point::new(140.0, 60.0), Point::new(60.0, 40.0), Point::new(185.0, 130.0)] {
             let want = rgb_conic().sample(geom.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
             let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+            // test-lint: allow all-unguarded want and have are [f32; 3]
             assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
         }
         assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -116,6 +117,7 @@ fn a_conic_centered_off_the_object_comes_back_as_a_conic() {
         for p in [Point::new(5.0, 112.0), Point::new(100.0, 195.0), Point::new(195.0, 5.0), Point::new(60.0, 40.0), Point::new(185.0, 130.0)] {
             let want = rgb_conic().sample(geom.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
             let have = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32).0.to_rgb();
+            // test-lint: allow all-unguarded want and have are [f32; 3]
             assert!(want.iter().zip(have).all(|(a, b)| (a - b).abs() < 0.03), "{geom:?} at {p:?}: {want:?} vs {have:?}");
         }
         assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -138,6 +140,7 @@ fn a_translucent_conic_comes_back_with_its_opacity() {
         let (wc, wo) = ramp.sample(geom.param_at(GradientKind::Conic, p) as f32);
         let (hc, ho) = g.gradient.sample(got.param_at(GradientKind::Conic, p) as f32);
         assert!((wo - ho).abs() < 0.03, "at {p:?}: opacity {wo} vs {ho}");
+        // test-lint: allow all-unguarded to_rgb gives [f32; 3]
         assert!(wc.to_rgb().iter().zip(hc.to_rgb()).all(|(a, b)| (a - b).abs() < 0.03), "at {p:?}");
     }
     assert_similar(&render_artboard(&back), &render_artboard(&d), 4.0, 0.01);
@@ -184,6 +187,7 @@ fn a_conic_a_sweep_cannot_hold_is_an_image() {
         let (want, got) = (render_artboard(&d), render_artboard(&back));
         for (x, y) in [(150, 120), (100, 160), (40, 100), (100, 40), (160, 80), (30, 30), (170, 170)] {
             let (a, b) = (want.over_white(x, y), got.over_white(x, y));
+            // test-lint: allow all-unguarded a and b are [u8; 3]
             assert!(a.iter().zip(b).all(|(p, q)| p.abs_diff(q) <= 12), "{case} at ({x}, {y}): {a:?} vs {b:?}");
         }
     }

@@ -82,6 +82,10 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         id if let Some(v) = crate::panels::align::align_to_command(id) => crate::panels::align::shown_align_to(app) == v,
         "window.control" => app.ui.control_bar,
         "window.helpBar" => app.ui.help_bar,
+        "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
+        crate::application_frame::FRAME => app.ui.application_frame,
+        // With the frame on, the bar is part of the window.
+        crate::application_frame::BAR => app.ui.application_frame || app.ui.application_bar,
         "view.statusBarShow" => p.get("show").and_then(Value::as_str) == Some(app.ui.status_bar_show.param()),
         "window.control.dock" => p.get("edge").and_then(Value::as_str) == Some(crate::chrome::control_bar_placement(&app.ui)),
         "window.control.options" => p
@@ -214,7 +218,7 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
-        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
+        && !super::snapping_presets::is_status(id, p)
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
             || p.get("nest").and_then(Value::as_bool) != Some(true)
@@ -414,6 +418,9 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
+    if let Some(why) = crate::application_frame::off_reason(app, id) {
+        return Some(Some(why.to_string()));
+    }
     // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
     // selected or on the clipboard ([`crate::canvas::value_box::menu_takes`]).
     if crate::canvas::value_box::menu_takes(app, id) {
@@ -492,14 +499,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
-        "type.bold"
-        | "type.italic"
-        | "type.underline"
-        | "type.superscript"
-        | "type.subscript"
-        | "type.lineComposer"
-        | "type.hyphenate"
-        | "type.highlightFontSize" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        // Also with no type selected, for new type.
+        "type.bold" | "type.italic" | "type.underline" | "type.highlightFontSize" => {
+            document_shown() && crate::panels::character::char_style(app).is_some()
+        }
+        // Superscript's default shortcut is Zoom In's with no type selected: the Character panel sets the position of
+        // new type.
+        "type.superscript" | "type.subscript" | "type.lineComposer" | "type.hyphenate" => {
+            document_shown() && crate::panels::character::text_style(app).is_some()
+        }
         id if crate::panels::paragraph::ALIGN_COMMANDS.iter().any(|c| c.0 == id) => {
             document_shown() && crate::panels::character::text_style(app).is_some()
         }
@@ -583,9 +591,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.newBrush" => document_shown(),
         "ui.brushOptions" => document_shown() && crate::dialogs::brush_options::available(app),
         "ui.brushObjectOptions" => document_shown() && crate::dialogs::brush_options::object_available(app),
-        "ui.hyphenation" | "ui.justification" | "ui.tateChuYokoSettings" | "ui.warichuSettings" => {
-            document_shown() && crate::panels::character::text_style(app).is_some()
-        }
+        "ui.hyphenation" | "ui.justification" => document_shown() && crate::panels::character::text_style(app).is_some(),
+        "ui.tateChuYokoSettings" | "ui.warichuSettings" => document_shown() && crate::panels::character::char_style(app).is_some(),
         "ui.colorBalanceDialog" | "ui.saturateDialog" | "ui.indexedColorDialog" => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.is_empty())
         }
@@ -622,7 +629,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
         "type.addSessionFonts" => crate::io::is_web(app),
-        "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "file.exportSelection" | "file.exportSelectionMultiple" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.
         "ui.symbolOptions" | "ui.newLayer" => document_shown() || app.session.active().is_none(),

@@ -6,17 +6,27 @@ use std::sync::Arc;
 
 use vectorcraft_color::{Color, Paint};
 
-use crate::{AppearanceItem, Node, NodeKind};
+use crate::color_mask::ColorMask;
+use crate::{AppearanceItem, Document, Node, NodeKind};
 
 /// What a recolouring pass does to the colours it meets.
 pub trait ColorVisitor {
-    /// A fill's or stroke's paint (an object's, or a text run's) or the solid paint of a
-    /// gradient-mesh point linked to a swatch: true when it changed.
+    /// A fill's or stroke's paint (an object's, a text run's or a type path's) or the solid paint
+    /// of a gradient-mesh point linked to a swatch: true when it changed.
     fn paint(&mut self, p: &mut Paint) -> bool;
     /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
-    /// The key of embedded image `key` recoloured, `None` when it stays as it is.
-    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String>;
+    /// The key of embedded image `key` recoloured, `None` when it stays as it is. `masked`: a color
+    /// mask hides pixels of it.
+    fn image(&mut self, key: &str, embedded_profile: bool, masked: bool) -> Option<String>;
+    /// Bring `mask`, the color mask of an image whose key [`Self::image`] changed from `own` to
+    /// `new`, along with the image's colors. By default it stays as it is, and the engine makes the
+    /// masked pixels again from the new ones.
+    fn color_mask(&mut self, _mask: &mut ColorMask, _own: &str, _new: &str) {}
+    /// Whether the pass recolors the fills and strokes of type paths with their type.
+    fn type_paths(&self) -> bool {
+        false
+    }
     /// Whether the pass recolors child `n` of a container: false leaves `n` and everything inside
     /// it as they are.
     fn enters(&mut self, _n: &Node) -> bool {
@@ -39,9 +49,10 @@ impl Reach {
 }
 
 /// Recolour `n` and everything inside it through `v`: the paints of its fills and strokes and of
-/// its text runs, its gradient-mesh points and an embedded image's pixels (linked and colorized
-/// images keep their pixels). Members that change are replaced by copies; the others stay shared.
-/// Returns the number of paints, meshes and images that changed.
+/// its text runs (its type path too when [`ColorVisitor::type_paths`] says so), its gradient-mesh
+/// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
+/// color mask. Members that change are replaced by copies; the others stay shared. Returns the
+/// number of paints, meshes and images that changed.
 pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
     let mut changed = 0;
     let colorized = matches!(&n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some();
@@ -59,6 +70,9 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         }
     }
     let embedded_profile = n.extras().embedded_profile;
+    let masked = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im) && m.key != im.key);
+    // The key of an image's pixels before and after they are recoloured.
+    let mut recoloured: Option<(String, String)> = None;
     match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
@@ -67,6 +81,14 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
                 }
                 if reach.stroke {
                     changed += v.paint(&mut r.style.stroke) as usize;
+                }
+            }
+            let path = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths());
+            for it in path.into_iter().flat_map(|a| &mut a.items) {
+                match it {
+                    AppearanceItem::Fill(l) if reach.fill => changed += v.paint(&mut l.paint) as usize,
+                    AppearanceItem::Stroke(l) if reach.stroke => changed += v.paint(&mut l.paint) as usize,
+                    _ => {}
                 }
             }
         }
@@ -90,8 +112,8 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         // An image holding its own pixels is a glyph's (emoji in outlined type): it keeps its
         // colours, as the glyph does in type.
         NodeKind::Image(im) if reach.images && !colorized && im.link.is_none() && im.pixels.is_none() => {
-            if let Some(k) = v.image(&im.key, embedded_profile) {
-                im.key = k;
+            if let Some(k) = v.image(&im.key, embedded_profile, masked) {
+                recoloured = Some((std::mem::replace(&mut im.key, k.clone()), k));
                 changed += 1;
             }
         }
@@ -108,6 +130,12 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
                 }
             }
         }
+    }
+    if let Some((own, new)) = recoloured
+        && Document::color_mask_of(n).is_some_and(|m| m.from == own)
+        && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+    {
+        v.color_mask(m, &own, &new);
     }
     changed
 }

@@ -392,15 +392,21 @@ fn a_dirty_documents_save_is_written_before_its_package() {
     assert_eq!(paths.first(), Some(&doc), "{paths:?}");
     assert_eq!(paths.len(), 4, "{paths:?}");
     assert!(!app.session.active().unwrap().is_dirty());
-    // With Background Export off, the package is made at once and waits for the background save.
+    // With Background Export off, the package is made at once, after the background save. The
+    // interface does not wait for either.
     let gate = Gate::default();
     let (mut app, files) = saved_with_worker(&dir, &gate);
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     package_dialog(&mut app, &out);
     let waited = gate.open_on_wait();
-    reply(&mut app).unwrap();
-    assert!(waited.get(), "the package waited for the save");
+    assert_eq!(reply(&mut app).unwrap()["background"], true);
+    assert!(!waited.get(), "the interface waited for the save");
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    assert!(!packaged.exists(), "the package comes after the save");
+    gate.open();
+    background::wait_all(&mut app);
+    assert!(packaged.is_file());
     assert_eq!(written(&files), [doc]);
     assert!(app.background.jobs.is_empty() && !app.session.active().unwrap().is_dirty());
     assert!(app.ui.status.starts_with("Packaged 3 files in "), "the package's status came last: {}", app.ui.status);
@@ -426,15 +432,12 @@ fn a_failed_save_before_packaging_writes_no_package() {
         app.session.execute("prefs.set", &json!({"values": {"backgroundExport": background_export}})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         package_dialog(&mut app, &out);
-        let r = reply(&mut app);
+        assert_eq!(reply(&mut app).unwrap()["background"], true, "Background Export {background_export}");
         background::wait_all(&mut app);
+        assert!(app.ui.status.contains("Access is denied"), "{}", app.ui.status);
         assert!(written(&files).is_empty(), "Background Export {background_export}: {:?}", written(&files));
         assert!(!root.exists(), "Background Export {background_export}: no package folder");
         assert!(app.session.active().unwrap().is_dirty(), "the save failed");
-        match r {
-            Ok(r) => assert!(background_export && r["background"] == true, "{r}"),
-            Err(e) => assert!(!background_export && e.contains("Access is denied"), "{e}"),
-        }
     }
 }
 
@@ -457,6 +460,76 @@ fn a_canceled_save_before_packaging_writes_no_package() {
     assert_eq!(written(&files), [dir.path("first.svg")], "only the export");
     assert!(!std::path::Path::new(&out).join("card Folder").exists(), "no package folder");
     assert!(app.session.active().unwrap().is_dirty(), "the save was canceled");
+}
+
+/// Cancel Export drops a package that waits for the document's save, and the save goes on.
+#[test]
+fn cancel_export_drops_a_package_that_waits_for_its_save() {
+    for background_export in [true, false] {
+        let dir = Folder::new("canceled-package");
+        let gate = Gate::default();
+        let (mut app, files) = saved_with_worker(&dir, &gate);
+        app.session.execute("prefs.set", &json!({"values": {"backgroundExport": background_export}})).unwrap();
+        let out = dir.path("out");
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+        package_dialog(&mut app, &out);
+        assert_eq!(reply(&mut app).unwrap()["background"], true);
+        assert!(app.background.running(background::Kind::Export), "Cancel Export is available");
+        app.run("file.cancelExport", json!({})).unwrap();
+        gate.open();
+        background::wait_all(&mut app);
+        assert_eq!(written(&files), [dir.path("card.vectorcraft")], "Background Export {background_export}");
+        assert!(!std::path::Path::new(&out).join("card Folder").exists(), "Background Export {background_export}");
+        assert!(!app.session.active().unwrap().is_dirty(), "the save was written");
+    }
+}
+
+/// A package of a modified document that waits for an earlier save holds the document as it was at OK.
+#[test]
+fn a_package_behind_an_earlier_save_holds_the_document_as_it_was() {
+    let dir = Folder::new("behind-save");
+    let gate = Gate::default();
+    let (mut app, files) = saved_with_worker(&dir, &gate);
+    let out = dir.path("out");
+    let rect = json!({"x": 0, "y": 0, "width": 10, "height": 10});
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    app.run("file.save", json!({})).unwrap();
+    app.run("shape.rectangle", rect.clone()).unwrap();
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap()["queued"], true);
+    let nodes = app.session.active().unwrap().doc.node_count();
+    app.run("shape.rectangle", rect).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    let packaged = &packaged_files(&files, &out)["card.vectorcraft"];
+    assert_eq!(vectorcraft_format::load(packaged).unwrap().node_count(), nodes, "{}", app.ui.status);
+}
+
+/// The recorded files of the package `card Folder` in `out`, by name.
+fn packaged_files(files: &Files, out: &str) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let root = std::path::Path::new(out).join("card Folder");
+    let files = files.lock().unwrap();
+    let inside = |path: &str| std::path::Path::new(path).strip_prefix(&root).ok().map(|name| name.to_string_lossy().replace('\\', "/"));
+    files.iter().filter_map(|(path, bytes)| Some((inside(path)?, bytes.clone()))).collect()
+}
+
+/// A package asked for while a Save As is written is named by the file the document then has.
+#[test]
+fn a_package_behind_a_save_as_takes_the_new_file_name() {
+    let dir = Folder::new("behind-save-as");
+    let gate = Gate::default();
+    let (mut app, files) = saved_with_worker(&dir, &gate);
+    let out = dir.path("out");
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("file.saveAs", json!({"path": dir.path("second.vectorcraft")})).unwrap();
+    package_dialog(&mut app, &out);
+    assert_eq!(reply(&mut app).unwrap()["queued"], true);
+    gate.open();
+    background::wait_all(&mut app);
+    let package = packaged_files(&files, &out);
+    assert!(package.contains_key("second.vectorcraft") && !package.contains_key("card.vectorcraft"), "{}", app.ui.status);
+    let report = String::from_utf8(package["second Report.txt"].clone()).unwrap();
+    assert!(report.contains("Name: second.vectorcraft") && !report.contains("card.vectorcraft"), "{report}");
 }
 
 /// A package that an automation request confined to its roots asks for, started once the
@@ -501,11 +574,17 @@ fn a_package_made_at_once_waits_for_one_in_the_background() {
     app.session.execute("prefs.set", &json!({"values": {"backgroundExport": false}})).unwrap();
     package_dialog(&mut app, &out);
     let waited = gate.open_on_wait();
-    reply(&mut app).unwrap();
-    assert!(waited.get(), "the package made at once waited for the one in the background");
-    assert!(app.background.jobs.is_empty(), "the package in the background was written first");
+    assert_eq!(reply(&mut app).unwrap(), json!({"background": true, "queued": true}));
+    assert!(!waited.get(), "the interface waited for the package in the background");
+    let packaged = std::path::Path::new(&out).join("card Folder/card.vectorcraft");
+    assert!(!packaged.exists());
+    // The package holds the document as it was at OK.
+    let nodes = app.session.active().unwrap().doc.node_count();
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
     assert_eq!(written(&files).len(), 3);
-    assert!(std::path::Path::new(&out).join("card Folder/card.vectorcraft").is_file());
+    assert_eq!(vectorcraft_format::load(&std::fs::read(packaged).unwrap()).unwrap().node_count(), nodes);
 }
 
 #[test]
@@ -880,4 +959,42 @@ fn package_confirmation_rechecks_source_aliases_without_recollecting() {
     assert!(app.ui.status.contains("would be overwritten by the package"), "{}", app.ui.status);
     assert_eq!(std::fs::read(&source).unwrap(), original);
     assert!(!root.join("card.vectorcraft").exists());
+}
+
+/// A file the question allowed that becomes a hard link to the open document while the package is
+/// written is not written over.
+#[test]
+fn package_checks_an_allowed_file_right_before_writing_over_it() {
+    let dir = Folder::new("allowed-late-link");
+    let mut app = saved(&dir);
+    app.session.prefs.background_export = true;
+    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+    let source = dir.path("card.vectorcraft");
+    let original = std::fs::read(&source).unwrap();
+    let out = dir.path("out");
+    let root = std::path::Path::new(&out).join("card Folder");
+    let (document, image) = (root.join("card.vectorcraft"), root.join("Links/pic.png"));
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    std::fs::write(&document, b"other document").unwrap();
+    std::fs::write(&image, b"other image").unwrap();
+    let (from, to) = (source.clone(), image.clone());
+    app.services.write_shared = Some(Arc::new(move |path, bytes| {
+        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+        if path.ends_with("card.vectorcraft") {
+            std::fs::remove_file(&to).map_err(|e| e.to_string())?;
+            std::fs::hard_link(&from, &to).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }));
+    package_dialog(&mut app, &out);
+    assert!(press_ok(&mut app));
+    background::wait_all(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::tests::picks::draw_dialogs(&mut app, &ctx);
+    assert_eq!(confirm::open_replace_files(&app).map(|files| files.len()), Some(2));
+    crate::tests::picks::answer_replace(&mut app, true);
+    background::wait_all(&mut app);
+    assert!(app.ui.status.contains("would be overwritten by the package"), "{}", app.ui.status);
+    assert_ne!(std::fs::read(&document).unwrap(), b"other document", "the first file is written");
+    assert_eq!(std::fs::read(&source).unwrap(), original);
 }

@@ -4,8 +4,8 @@
 
 use std::ops::Range;
 
-use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::text::{INLINE_CHAR, TypeChanges, TypeStyles};
+use vectorcraft_doc::{CharStyle, ParaStyle, RubySpan, TextObject, TextRun, TypeFragment};
 
 /// Is `s` exactly one object replacement character (an inline graphic run's text)?
 pub fn is_inline_text(s: &str) -> bool {
@@ -30,41 +30,49 @@ pub fn floor_char(s: &str, b: usize) -> usize {
 /// Style of the character at `byte` (the character before it when `byte` is at a run end or the
 /// text end), used for inserted text.
 pub fn style_at(runs: &[TextRun], byte: usize) -> CharStyle {
+    run_at(runs, byte).and_then(|i| runs.get(i)).map(|r| r.style.clone()).unwrap_or_default()
+}
+
+/// The index of the run that [`style_at`] takes the style of. None: there are no runs.
+fn run_at(runs: &[TextRun], byte: usize) -> Option<usize> {
     let mut off = 0;
     let mut last = None;
-    for r in runs {
+    for (i, r) in runs.iter().enumerate() {
         let end = off + r.text.len();
         if byte < end || (byte == end && byte == off) {
-            return r.style.clone();
+            return Some(i);
         }
         if !r.text.is_empty() {
-            last = Some(&r.style);
+            last = Some(i);
             if byte == end {
-                return r.style.clone();
+                return last;
             }
         }
         off = end;
     }
-    last.or(runs.first().map(|r| &r.style)).cloned().unwrap_or_default()
+    last.or((!runs.is_empty()).then_some(0))
 }
 
 /// Style for text typed over `start..end` (Illustrator: the first replaced character's style, or
 /// the character before the caret), without a glyph choice ([`CharStyle::glyph_alternate`]):
-/// typed characters take their default glyphs.
+/// typed characters take their default glyphs. In place of the leading of an inline graphic, which
+/// can make room for its art, it has that of the nearest text before the graphic, else after it,
+/// and Auto when there is none.
 pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle {
-    let mut style = 'found: {
-        if end > start {
-            // The character at `start` (not the one before it).
-            let mut off = 0;
-            for r in runs {
-                if start < off + r.text.len() {
-                    break 'found r.style.clone();
-                }
-                off += r.text.len();
-            }
-        }
-        style_at(runs, start)
-    };
+    let mut off = 0;
+    // The character at `start` (not the one before it).
+    let replaced = runs.iter().position(|r| {
+        off += r.text.len();
+        start < off
+    });
+    let at = replaced.filter(|_| end > start).or_else(|| run_at(runs, start));
+    let Some((at, run)) = at.and_then(|i| Some((i, runs.get(i)?))) else { return CharStyle::default() };
+    let mut style = run.style.clone();
+    if run.inline.is_some() {
+        let (before, after) = runs.split_at(at);
+        let text = |r: &&TextRun| r.inline.is_none() && !r.text.is_empty();
+        style.leading = before.iter().rev().find(text).or_else(|| after.iter().find(text)).and_then(|r| r.style.leading);
+    }
     style.glyph_alternate = None;
     style
 }
@@ -276,6 +284,30 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
     }
 }
 
+/// Whether text stands before and after bytes `a..b` of `t` (plain text `plain`) in the paragraphs
+/// they start and end in. `continues`: as [`paste_range`].
+fn joins(t: &TextObject, plain: &str, a: usize, b: usize, continues: bool) -> (bool, bool) {
+    let before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
+    let after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    (before, after)
+}
+
+/// For each paragraph of the text `pasted`, whether it takes the attributes of the paragraph it
+/// joins, with text that stands `before` and `after` it ([`joins`]), and not its own.
+fn joined(pasted: &str, (before, after): (bool, bool)) -> Vec<bool> {
+    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
+    let last = after || (paragraphs > 1 && pasted.ends_with('\n'));
+    (0..paragraphs).map(|i| (i == 0 && before) || (i + 1 == paragraphs && last)).collect()
+}
+
+/// For each paragraph of the copied text `pasted`, whether [`paste_range`] over bytes `start..end`
+/// of `t` leaves its own attributes out.
+pub fn joined_paragraphs(t: &TextObject, start: usize, end: usize, pasted: &str, continues: bool) -> Vec<bool> {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    joined(pasted, joins(t, &plain, a, b, continues))
+}
+
 /// Replace bytes `start..end` of `t`'s text with the copied `f`. A pasted paragraph keeps its own
 /// attributes unless it joins text of the paragraph it is pasted into, which keeps that
 /// paragraph's: the first pasted one when text stands before it, the last one when text stands
@@ -285,8 +317,7 @@ pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
 pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragment, continues: bool) -> usize {
     let plain = t.plain_text();
     let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
-    let joins_before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
-    let joins_after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    let (joins_before, joins_after) = joins(t, &plain, a, b, continues);
     // Text after a replaced range that reaches into a later paragraph keeps that paragraph's
     // attributes, unless the paste joins it to text before the range.
     let replaced = t.paragraphs_in(a, b);
@@ -294,13 +325,12 @@ pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragmen
     let pasted = f.text();
     let caret = replace_text(t, a, b, "", Some(&f.runs));
     // One entry per paragraph of the pasted text; any other number is not this text's.
-    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
-    if f.paras.len() == paragraphs {
+    let joined = joined(&pasted, (joins_before, joins_after));
+    if f.paras.len() == joined.len() {
         let first = t.paragraphs_in(a, a).start;
         let mut styles = t.paragraph_styles();
-        for (i, (own, copied)) in styles.iter_mut().skip(first).zip(&f.paras).enumerate() {
-            let last = i + 1 == paragraphs;
-            let joins = (i == 0 && joins_before) || (last && (joins_after || (i > 0 && pasted.ends_with('\n'))));
+        for (i, ((own, copied), &joins)) in styles.iter_mut().skip(first).zip(&f.paras).zip(&joined).enumerate() {
+            let last = i + 1 == joined.len();
             if !joins {
                 own.clone_from(copied);
             } else if let Some(after) = after.as_ref().filter(|_| last && (i > 0 || !joins_before)) {
@@ -314,6 +344,194 @@ pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragmen
     t.ruby.retain(|old| !ruby.iter().any(|new| new.start < old.end && old.start < new.end));
     t.ruby.extend(ruby);
     t.normalize_ruby();
+    caret
+}
+
+/// Apply `f` to the character styles of the bytes `start..end` of `runs`, a paragraph at a time: it
+/// gets the byte of the first character, `key` of the paragraph's index and the style of its
+/// characters, and returns their new style, or `None` to keep them. Characters of one style whose
+/// paragraphs have equal keys are asked for once, and a run is split only where its characters end
+/// up in different styles. The break at a paragraph's end is one of its characters. Text of no
+/// bytes asks for the style it keeps. Returns whether a style changed.
+pub fn restyle_paragraphs<K: PartialEq>(
+    runs: &mut Vec<TextRun>,
+    start: usize,
+    end: usize,
+    key: impl Fn(usize) -> K,
+    mut f: impl FnMut(usize, &K, &CharStyle) -> Option<CharStyle>,
+) -> bool {
+    let mut changed = false;
+    if runs_len(runs) == 0 {
+        for r in runs.iter_mut() {
+            if let Some(st) = f(0, &key(0), &r.style).filter(|st| *st != r.style) {
+                r.style = st;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+    let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
+    let (mut off, mut para) = (0, 0);
+    for mut run in std::mem::take(runs) {
+        let len = run.text.len();
+        let (a, b) = (floor_char(&run.text, start.saturating_sub(off)), floor_char(&run.text, end.saturating_sub(off)));
+        let run_start = off;
+        off += len;
+        // The pieces of the run by where they end, each with its new style.
+        let mut pieces: Vec<(usize, Option<CharStyle>)> = vec![];
+        let mut last: Option<Option<K>> = None;
+        let mut at = 0;
+        while at < len {
+            let line = run.text.get(at..).and_then(|s| s.find('\n')).map_or(len, |i| at + i + 1);
+            let to = [a, b].into_iter().filter(|&x| x > at).fold(line, usize::min);
+            let k = (a <= at && at < b).then(|| key(para));
+            if last.as_ref() != Some(&k) {
+                let style = k.as_ref().and_then(|k| f(run_start + at, k, &run.style)).filter(|st| *st != run.style);
+                match pieces.last_mut() {
+                    Some(p) if p.1 == style => p.0 = to,
+                    _ => pieces.push((to, style)),
+                }
+                last = Some(k);
+            } else if let Some(p) = pieces.last_mut() {
+                p.0 = to;
+            }
+            para += usize::from(to == line && run.text.as_bytes().get(to - 1) == Some(&b'\n'));
+            at = to;
+        }
+        changed |= pieces.iter().any(|(_, st)| st.is_some());
+        if pieces.len() < 2 {
+            if let Some((_, Some(st))) = pieces.pop() {
+                run.style = st;
+            }
+            out.push(run);
+            continue;
+        }
+        let mut from = 0;
+        for (to, style) in pieces {
+            let mut style = style.unwrap_or_else(|| run.style.clone());
+            if from > 0 {
+                // A glyph choice is for the run's first character.
+                style.glyph_alternate = None;
+            }
+            out.push(TextRun::new(run.text.get(from..to).unwrap_or_default(), style));
+            from = to;
+        }
+    }
+    *runs = out;
+    if changed {
+        normalize(runs);
+    }
+    changed
+}
+
+/// The paragraph styles that the characters around an edit are in before it, so that afterwards
+/// they take the character attributes of the paragraph style they are then in
+/// ([`vectorcraft_doc::TextStyleDef::char_attrs`]).
+pub struct ParagraphEdit {
+    start: usize,
+    /// The style names of the paragraph before the edited bytes, of the one whose look the inserted
+    /// text takes ([`insertion_style`]), and of the one after the edited bytes.
+    head: Option<String>,
+    sampled: Option<String>,
+    tail: Option<String>,
+}
+
+impl ParagraphEdit {
+    /// Before bytes `start..end` of `t`'s text are replaced.
+    pub fn of(t: &TextObject, start: usize, end: usize) -> Self {
+        let plain = t.plain_text();
+        let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+        let name = |i: usize| t.para_at(i).style_name.clone();
+        let paras = t.paragraphs_in(a, b);
+        // Text typed at the start of a paragraph takes the look of the break before it.
+        let sampled = if a == b { t.paragraphs_in(prev_char(&plain, a), a).start } else { paras.start };
+        Self { start: a, head: name(paras.start), sampled: name(sampled), tail: name(paras.end - 1) }
+    }
+
+    /// `st`, the look sampled for text put in place of the edited bytes, in the paragraph the text goes
+    /// into: at the start of a paragraph the look comes from the one before. `styles` is called only
+    /// where the two are in different styles.
+    pub fn inserted(&self, st: CharStyle, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+        if self.sampled == self.head {
+            return st;
+        }
+        let styles = styles();
+        if !styles.holds_chars() {
+            return st;
+        }
+        TypeChanges::new(styles.clone(), styles).follow(self.sampled.as_deref(), self.head.as_deref(), &st).unwrap_or(st)
+    }
+
+    /// After the edit, which left the caret at `caret`: the characters before it, after it and, with
+    /// `plain`, the inserted ones (their look came from the text around them, not with them) follow
+    /// the style of the paragraph they are in now. Their character styles and overrides stay. Text
+    /// that `plain` leaves empty keeps the look that type typed in it takes, which follows too.
+    /// Without character attributes in a paragraph style of `styles`, nothing changes.
+    pub fn follow(self, t: &mut TextObject, caret: usize, plain: bool, styles: &TypeStyles) {
+        if !styles.holds_chars() {
+            return;
+        }
+        let text = t.plain_text();
+        let (start, caret) = (floor_char(&text, self.start), floor_char(&text, caret));
+        let first = text.get(..start).and_then(|s| s.rfind('\n')).map_or(0, |i| i + 1);
+        let last = text.get(caret..).and_then(|s| s.find('\n')).map_or(text.len(), |i| caret + i + 1);
+        let mut changes = TypeChanges::new(styles.clone(), styles.clone());
+        let inserted = (start, if plain { caret } else { start }, self.sampled, plain && text.is_empty());
+        let TextObject { runs, para, paras, .. } = t;
+        for (a, b, from, empty) in [(first, start, self.head, false), inserted, (caret, last, self.tail, false)] {
+            if a >= b && !empty {
+                continue;
+            }
+            let from = from.as_deref();
+            let now = |i: usize| paras.get(i).or(paras.last()).unwrap_or(&*para).style_name.as_deref();
+            restyle_paragraphs(runs, a, b, now, |_, to, st| if *to == from { None } else { changes.follow(from, *to, st) });
+        }
+    }
+}
+
+/// The look of text typed over `start..end` of `t`'s text: [`insertion_style`]'s, in the style of the
+/// paragraph the text goes into ([`ParagraphEdit::inserted`]).
+pub fn typed_style(t: &TextObject, start: usize, end: usize, styles: impl FnOnce() -> TypeStyles) -> CharStyle {
+    ParagraphEdit::of(t, start, end).inserted(insertion_style(&t.runs, start, end), styles)
+}
+
+/// [`replace_text`] with plain text, whose characters, and those the edit moves into another
+/// paragraph, follow the paragraph style they are then in ([`ParagraphEdit`]).
+pub fn replace_plain(t: &mut TextObject, start: usize, end: usize, insert: &str, styles: &TypeStyles) -> usize {
+    let edit = ParagraphEdit::of(t, start, end);
+    let caret = replace_text(t, start, end, insert, None);
+    edit.follow(t, caret, true, styles);
+    caret
+}
+
+/// `text.editRange` on `t`: [`replace_text`], then the attributes `paras`, one for each paragraph
+/// the inserted text is in, when given. The characters around the inserted ones follow the
+/// paragraph style they are then in ([`ParagraphEdit`]), as the inserted ones do when no `runs`
+/// give them a look of their own.
+pub fn replace_runs(
+    t: &mut TextObject,
+    start: usize,
+    end: usize,
+    insert: &str,
+    runs: Option<&[TextRun]>,
+    paras: Option<Vec<ParaStyle>>,
+    styles: &TypeStyles,
+) -> usize {
+    let edit = ParagraphEdit::of(t, start, end);
+    // Paragraph styles follow the edit: a split paragraph's new one continues its style, a merge
+    // keeps the first paragraph's. Ruby over the edited text moves with it (its ranges are
+    // plain-text bytes).
+    let caret = replace_text(t, start, end, insert, runs);
+    if let Some(paras) = paras {
+        let first = t.paragraphs_in(start, start).start;
+        let mut all = t.paragraph_styles();
+        for (own, mut given) in all.iter_mut().skip(first).zip(paras) {
+            given.keep_spacing_in_range();
+            *own = given;
+        }
+        t.set_paragraph_styles(all);
+    }
+    edit.follow(t, caret, runs.is_none_or(<[TextRun]>::is_empty), styles);
     caret
 }
 
@@ -364,6 +582,13 @@ pub fn next_cluster(s: &str, i: usize) -> usize {
     use unicode_segmentation::GraphemeCursor;
     let i = floor_char(s, i);
     GraphemeCursor::new(i, s.len(), true).next_boundary(s, 0).ok().flatten().unwrap_or(s.len())
+}
+
+/// Where each grapheme cluster of `s` starts, in order: the places [`next_cluster`] stops at, read in
+/// one pass.
+pub fn cluster_starts(s: &str) -> impl Iterator<Item = usize> + '_ {
+    use unicode_segmentation::UnicodeSegmentation;
+    s.grapheme_indices(true).map(|(i, _)| i)
 }
 
 /// Part of a word: a letter, digit or mark (Thai vowel and tone marks, combining accents), an
