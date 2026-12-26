@@ -2334,7 +2334,7 @@ fn folder_load_ended(last: &mut ProcessSetting<Option<FolderRecord>>, token: u64
 
 /// The number of the last folder load [`sync_prefs`] or `plugin.reload` started. [`sync_prefs`]
 /// keeps it in [`FOLDER`] while its load runs, so only that load replaces or clears the record, and
-/// a `plugin.reload` keeps its report only when no load started after it.
+/// a `plugin.reload` keeps its report unless [`FOLDER`] has the record of a load started after it.
 static FOLDER_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Loads the Additional Plug-ins Folder preference (`*.wasm`) when it is set and it, or the
@@ -2446,8 +2446,8 @@ pub(crate) struct FolderPending {
     /// The load's number in [`FOLDER`] when [`end_folder`] keeps its report as the folder last
     /// loaded ([`sync_prefs`]).
     record: Option<u64>,
-    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless a
-    /// load started after it.
+    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless
+    /// that is the one of a load started after it.
     reload: bool,
     /// The modules loading, or the report of a folder that can't be loaded; `None` once ended.
     load: Option<std::result::Result<FolderModules, Value>>,
@@ -2702,10 +2702,10 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
         let mut last = last_folder();
         if !load.reload {
             folder_load_ended(&mut last, token, recorded.as_ref().map(|value| (value, retry)));
-        } else if FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) == token && report.get("error").is_none() {
-            // A `plugin.reload`'s report replaces the record unless a load started after it, or the
-            // folder couldn't be loaded. Its plug-ins stay when a batch is taken back, and so does its
-            // report: no setter can take it back.
+        } else if last.values_mut().flatten().all(|(_, _, _, kept, _)| *kept < token) && report.get("error").is_none() {
+            // A `plugin.reload`'s report replaces the record unless one is kept of a load started after
+            // it, which a batch taken back can list again, or the folder couldn't be loaded. Its plug-ins stay when a batch is
+            // taken back, and so does its report: no setter can take it back.
             last.set(recorded.map(|value| (load.folder.clone(), load.store.clone(), FolderReport::shared(value), token, retry)), None);
         }
     }
@@ -2747,7 +2747,7 @@ fn unmark_folder_failure(row: &mut Value) {
 }
 
 /// Loads the plug-ins in `folder` and installs them, waiting for every module → the report, which is
-/// kept as the folder last loaded unless a load started after this one.
+/// kept as the folder last loaded unless that is the one of a load started after this one.
 fn load_folder_now(s: &mut Session, folder: &str) -> Value {
     let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut load = start_folder(s, folder, Some(token));

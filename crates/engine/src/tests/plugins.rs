@@ -1146,6 +1146,61 @@ fn a_reload_keeps_the_record_of_a_folder_load_started_after_it() {
     assert_eq!(listed["folder"]["loaded"], json!([later]), "{listed}");
 }
 
+/// A folder load that started after a `plugin.reload` and was taken back with its batch doesn't keep
+/// the reload's report from being the one listed.
+#[test]
+fn a_reload_replaces_the_record_after_a_later_load_is_taken_back() {
+    if !in_own_process("a_reload_replaces_the_record_after_a_later_load_is_taken_back") {
+        return;
+    }
+    let (reloaded, later) = ("test.engine.reloadback.reloaded", "test.engine.reloadback.later");
+    let (reload_folder, _) = store_with("plugin-reload-back-reloaded", reloaded);
+    let (later_folder, _) = store_with("plugin-reload-back-later", later);
+    let path = later_folder.0.display().to_string();
+    crate::cmd::plugin::BEFORE_RELOAD_INSTALLS.set(Some(Box::new(move || {
+        let mut background = session();
+        background.load_plugins_in_background(true);
+        let saved = crate::cmd::prefscmds::SavedPrefs::of(&background);
+        run(&mut background, "prefs.set", json!({"values": {"pluginsFolder": path}}));
+        saved.restore(&mut background);
+    })));
+    let mut s = session();
+    run(&mut s, "plugin.reload", json!({"path": reload_folder.0.display().to_string()}));
+    let listed = run(&mut s, "plugin.list", json!({}));
+    vectorcraft_plugins::registry::remove(later);
+    assert!(vectorcraft_plugins::registry::remove(reloaded));
+    assert_eq!(listed["folder"]["loaded"], json!([reloaded]), "{listed}");
+}
+
+/// A batch that clears the plug-ins folder and is taken back has the later load's report listed again,
+/// also when an older `plugin.reload` ended in between.
+#[test]
+fn a_reload_leaves_the_record_a_batch_can_list_again() {
+    if !in_own_process("a_reload_leaves_the_record_a_batch_can_list_again") {
+        return;
+    }
+    let (reloaded, later) = ("test.engine.reloadclear.reloaded", "test.engine.reloadclear.later");
+    let (reload_folder, _) = store_with("plugin-reload-clear-reloaded", reloaded);
+    let (later_folder, _) = store_with("plugin-reload-clear-later", later);
+    let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let cleared = kept.clone();
+    let path = later_folder.0.display().to_string();
+    crate::cmd::plugin::BEFORE_RELOAD_INSTALLS.set(Some(Box::new(move || {
+        let mut other = session();
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": path}}));
+        let saved = crate::cmd::prefscmds::SavedPrefs::of(&other);
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": ""}}));
+        *cleared.borrow_mut() = Some((other, saved));
+    })));
+    let mut s = session();
+    run(&mut s, "plugin.reload", json!({"path": reload_folder.0.display().to_string()}));
+    let (mut other, saved) = kept.borrow_mut().take().expect("the other session cleared its folder while the reload loaded");
+    saved.restore(&mut other);
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(reloaded) && vectorcraft_plugins::registry::remove(later));
+    assert_eq!(listed["folder"]["loaded"], json!([later]), "{listed}");
+}
+
 /// The plug-ins folder already loaded isn't loaded again when the preferences are applied, unless
 /// a file in it found no loader thread to load it: then it is.
 #[test]

@@ -952,8 +952,11 @@ impl SavedPdfPresets {
                 continue;
             }
             // A file made since under the name a rename freed starts from the file that had it.
+            // One deleted under that name since stays deleted.
             let freed = change.moved_from.as_ref().map(|(old, _)| (change.dir.clone(), old.clone(), change.before.clone()));
-            if change.restore()
+            let old_changed =
+                freed.as_ref().is_some_and(|(dir, old, _)| journal.changes[i..].iter().any(|(_, _, next)| next.dir == *dir && next.file == *old));
+            if change.restore(old_changed)
                 && let Some((dir, old, before)) = freed
                 && let Some((_, _, next)) = journal.changes[i..].iter_mut().find(|(_, _, next)| next.dir == dir && next.file == old)
             {
@@ -1058,8 +1061,9 @@ impl PdfPresetChange {
     }
 
     /// Takes the change back when the file still holds what it left → whether it did and every
-    /// step worked.
-    fn restore(self) -> bool {
+    /// step worked. With `old_changed`, the name a rename took the file from was changed since, so
+    /// the file does not go back to it.
+    fn restore(self, old_changed: bool) -> bool {
         let Self { dir, file, before, after, moved_from } = self;
         let path = dir.join(&file);
         let current = match &after {
@@ -1091,7 +1095,7 @@ impl PdfPresetChange {
             let names = preset_spellings(&dir, &file);
             // A single name is the file itself, however the volume spells it. Another file that has the
             // old name was saved since and stays.
-            let old_free = !names.contains(&old) || (after.is_some() && names.len() == 1);
+            let old_free = !old_changed && (!names.contains(&old) || (after.is_some() && names.len() == 1));
             let freed = match before {
                 Some(bytes) if old_free && after.is_some() => {
                     if !rename_preset(&dir, &file, &old) {

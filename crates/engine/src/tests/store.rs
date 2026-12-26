@@ -429,6 +429,23 @@ fn a_delete_under_the_old_case_goes_back_to_the_first_preset() {
     assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
 }
 
+/// When only the change of case is taken back, the preset the other session deleted stays deleted.
+#[test]
+fn a_kept_delete_under_the_old_case_stays_when_the_rename_is_taken_back() {
+    let root = fresh_dir("rollback-case-kept-delete");
+    let dir = root.join("PDF Presets");
+    let (mut a, mut b) = (Session::new(), Session::new());
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    b.attach_pdf_preset_store(dir.clone());
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    b.execute("pdf.preset.delete", &json!({"name": "Web"})).unwrap();
+
+    saved.restore(&mut a);
+    assert!(file_names(&dir).is_empty());
+}
+
 /// Where file names keep case apart, a rename that replaced a file another session added and took back
 /// does not bring that file back.
 #[cfg(not(any(windows, target_vendor = "apple")))]
@@ -483,7 +500,7 @@ fn a_case_rename_taken_back_leaves_a_file_saved_under_the_old_name() {
 /// both taken back.
 #[test]
 fn preset_rollbacks_keep_a_delete_made_after_a_case_rename() {
-    let root = fresh_dir("rollback-case-delete");
+    let root = fresh_dir("rollback-case-delete-between");
     let dir = root.join("PDF Presets");
     let (mut a, mut b, mut c) = (Session::new(), Session::new(), Session::new());
     a.attach_pdf_preset_store(dir.clone());
