@@ -9,10 +9,11 @@ use std::sync::Arc;
 use vectorcraft_doc::placed_document::{MAX_DEPTH, RESOURCE_PREFIX};
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PlacedDocument, Symbol, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
+use vectorcraft_render::DrawMark;
 use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 
 use super::super::super::Affine;
-use super::super::super::effectcmd::{RasterBudget, expandable, has_seeded_frame};
+use super::super::super::effectcmd::{RasterBudget, Renders, expandable, has_seeded_frame};
 
 /// The objects, opacity masks' art included, that the instances of one file become at most
 /// (VectorCraft's own limit). Nested symbols can double them at each level.
@@ -20,6 +21,9 @@ const MAX_PLACED_OBJECTS: usize = 100_000;
 /// The object budget for all symbol expansions in one file, including discarded art. This limits
 /// repeated attempts that make art and then give back room because the result cannot be used.
 const MAX_MADE_OBJECTS: usize = 10 * MAX_PLACED_OBJECTS;
+/// The rendering budget for all symbol expansions in one file, including discarded art: four times
+/// what the raster effects that the file keeps may take.
+const MAX_RENDERS: Renders = Renders { images: 4_096, pixels: 1_024_000_000, refused: false };
 /// How deep instances in the art of others become art of their own. Deeper ones stay instances.
 const MAX_NEST: u32 = 8;
 /// The levels of nested symbols counted for [`MAX_PLACED_OBJECTS`]: those that become art here, and
@@ -31,9 +35,24 @@ const COUNTED_LEVELS: u32 = 2 * MAX_NEST;
 pub(crate) struct Placed {
     /// Some became the art of their symbols.
     pub(crate) any: bool,
-    /// Some stay instances because of [`MAX_PLACED_OBJECTS`], [`MAX_MADE_OBJECTS`], [`MAX_NEST`],
-    /// a random Transform effect in their art, or their placement in a blend, repeat or other live object.
+    /// Some stay instances because of [`Limits`], [`MAX_NEST`], a random Transform effect in their art, or
+    /// their placement in a blend, repeat or other live object.
     pub(crate) left: bool,
+}
+
+/// The limits of the symbol expansions in one file.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Limits {
+    /// [`MAX_PLACED_OBJECTS`].
+    pub(super) placed: usize,
+    /// [`MAX_MADE_OBJECTS`].
+    pub(super) made: usize,
+    /// [`MAX_RENDERS`].
+    pub(super) renders: Renders,
+}
+
+impl Limits {
+    pub(super) const FILE: Self = Self { placed: MAX_PLACED_OBJECTS, made: MAX_MADE_OBJECTS, renders: MAX_RENDERS };
 }
 
 /// The instance's art exceeds the room left or expansion has used up its work budget.
@@ -41,14 +60,17 @@ struct Full;
 
 /// Replace the instances in the layers of `d` whose symbols hold appearances to expand with their
 /// art, those appearances expanded. `symbols`: the symbols with the art that the file writes for
-/// them. The limits of `raster` are shared with the layers' own appearances.
+/// them. The image limits of `raster` are shared with the layers' own appearances, and its
+/// [`RasterBudget::renders`] is what is left of `limits.renders` afterwards.
 pub(super) fn place(
     d: &mut Document,
     symbols: &[Symbol],
     hidden: HiddenObjects,
     brushes: &[vectorcraft_brush::Brush],
     raster: &mut RasterBudget,
+    limits: Limits,
 ) -> Placed {
+    raster.renders = Some(limits.renders);
     let dressed = dressed_symbols(d, symbols);
     if dressed.is_empty() {
         return Placed::default();
@@ -60,10 +82,11 @@ pub(super) fn place(
     let mut placer = Placer {
         symbols: art,
         dressed,
+        refused: HashSet::new(),
         counts: HashMap::new(),
         images: Arc::new(d.images.keys().cloned().collect()),
-        room: MAX_PLACED_OBJECTS,
-        work: MAX_MADE_OBJECTS,
+        room: limits.placed,
+        work: limits.made,
         hidden,
         omit: false,
         brushes,
@@ -146,9 +169,30 @@ fn dressed_symbols(d: &Document, symbols: &[Symbol]) -> HashSet<String> {
     dressed
 }
 
+/// Does expanding `n` leave a random Transform effect in it, in an object that expansion does not
+/// change? Looks into groups and layers without an appearance of their own, whose members expand one
+/// by one. Expansion can leave other ones, which [`has_seeded_frame`] finds in the expanded art.
+fn keeps_seeded(n: &Node) -> bool {
+    if !expandable(n) {
+        return has_seeded_frame(n);
+    }
+    let bare = n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+    match &n.kind {
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if bare => {
+            n.extras().mask.as_ref().is_some_and(|mask| has_seeded_frame(&mask.art))
+                || children.iter().skip(usize::from(n.clips())).any(|c| keeps_seeded(c))
+        }
+        _ => false,
+    }
+}
+
 struct Placer<'a> {
     symbols: HashMap<String, Arc<Node>>,
     dressed: HashSet<String>,
+    /// The symbols whose expanded art keeps a random Transform effect when an instance changes nothing
+    /// in it. That depends neither on where an instance is nor on how many others it is in: the art is
+    /// checked before the instances in it expand.
+    refused: HashSet<String>,
     /// The objects of a symbol's art with those of so many levels of the symbols in it.
     counts: HashMap<(String, u32), usize>,
     /// The image keys as of the last snapshot.
@@ -213,7 +257,7 @@ impl Placer<'_> {
         if self.work == 0 {
             return Err(Full);
         }
-        if nest >= MAX_NEST {
+        if nest >= MAX_NEST || (inst.extras().symbol_overrides.is_empty() && self.refused.contains(symbol)) {
             self.placed.left = true;
             return Ok(None);
         }
@@ -223,10 +267,12 @@ impl Placer<'_> {
         }
         let (room, raster, placed) = (self.room, self.raster.clone(), self.placed);
         let images = self.image_keys(d);
+        let drawn = DrawMark::now();
         let (art, fallback) = with_lobe_fallback(|| self.expanded(d, inst, symbol, xf, nest));
         if !matches!(art, Ok(Some(_))) {
+            drawn.restore();
             self.room = room;
-            *self.raster = raster;
+            self.raster.discard_to(raster);
             self.placed = placed;
             if images.len() != d.images.len() {
                 d.images.retain(|key, _| images.contains(key));
@@ -246,11 +292,20 @@ impl Placer<'_> {
 
     /// The art of `symbol` as instance `inst` places it by `xf`, with its appearances and the
     /// instances in it expanded, and the ids that the symbol's art has. `None` when a random
-    /// Transform effect stays in it: the ids give those their look.
+    /// Transform effect stays in it (the ids give those their look) or no rendering is left for it.
     fn expanded(&mut self, d: &mut Document, inst: &Node, symbol: &str, xf: Affine, nest: u32) -> Result<Option<Node>, Full> {
         let Some(art) = self.symbols.get(symbol).cloned() else { return Ok(None) };
+        let art = symbol_overrides::instance_art(&art, inst);
+        if keeps_seeded(&art) {
+            self.work = self.work.saturating_sub(art.count_with_masks());
+            self.refuse(inst, symbol);
+            return Ok(None);
+        }
         let room = self.room as u64;
-        let mut art = d.place_symbol_art_reserving(symbol, &symbol_overrides::instance_art(&art, inst), xf, |most| most <= room).ok_or(Full)?;
+        let Some(mut art) = d.place_symbol_art_reserving(symbol, &art, xf, |most| most <= room) else {
+            self.work = self.work.saturating_sub(art.count_with_masks());
+            return Err(Full);
+        };
         // The writer treats the placed root as visible, even when it is a nested instance.
         art.visible = true;
         let id = art.id;
@@ -267,6 +322,9 @@ impl Placer<'_> {
         }
         let layers = std::mem::replace(&mut d.layers, vec![Arc::new(page)]);
         d.drop_lookup_cache();
+        if let Some(renders) = &mut self.raster.renders {
+            renders.refused = false;
+        }
         super::expand_around_templates(d, &[id], self.hidden, self.brushes, self.raster);
         let page = std::mem::replace(&mut d.layers, layers).pop();
         d.drop_lookup_cache();
@@ -276,7 +334,7 @@ impl Placer<'_> {
         let objects = page.count_with_masks();
         self.work = self.work.saturating_sub(objects);
         self.room = self.room.checked_sub(objects).ok_or(Full)?;
-        if has_seeded_frame(&page) {
+        if self.raster.render_refused() || has_seeded_frame(&page) {
             return Ok(None);
         }
         let page = Arc::make_mut(&mut page);
@@ -290,6 +348,14 @@ impl Placer<'_> {
             }
             (None, _) => None,
         })
+    }
+
+    /// Remember that a random Transform effect stays in the art of `symbol`, unless `inst` changes that
+    /// art.
+    fn refuse(&mut self, inst: &Node, symbol: &str) {
+        if inst.extras().symbol_overrides.is_empty() {
+            self.refused.insert(symbol.to_string());
+        }
     }
 
     /// The objects of the art of `symbol` with `levels` levels of symbols in one another, each

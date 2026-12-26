@@ -177,7 +177,7 @@ const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is sav
 const SYMBOLS_LEFT: &str = "some symbol instances are written without effects and without all the fills and strokes of their art: \
     expanded they would hold more than 100,000 objects in all, they are more than 8 deep in one another, \
     a random Transform effect stays in them, they are in a blend, repeat or other live object, \
-    or too much art was made and not used";
+    or expanding symbols took more than 1,000,000 objects, 4,096 images or 1,024 megapixels, with art that was made and not used";
 
 pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
     save_options(cmd, f, doc, p).map(drop)
@@ -368,7 +368,7 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (su
     }
     // The art of the symbols as the writer writes it.
     let art = held.as_ref().map_or_else(|| d.symbols.clone(), |held| held.symbols.clone());
-    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster);
+    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE);
     if let Some(held) = held {
         // The document keeps this art as it holds it, and the writer draws that of symbols and
         // pattern tiles so.

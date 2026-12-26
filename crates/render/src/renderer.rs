@@ -175,6 +175,8 @@ impl Renderer {
             brushes: Default::default(),
             shadows: PtrMap::default(),
             pixel_fx: PtrMap::default(),
+            prepaid_effect: None,
+            filter_effect_owner: None,
             ink_pan_reuse: None,
             ink_retry: false,
             bitmap_ink_pass: false,
@@ -894,6 +896,22 @@ impl Renderer {
         } else {
             draw(self, ctx, f);
         }
+    }
+
+    /// The caller has charged the next raster effect image of `root` ([`effects::render_allowance`]), so
+    /// drawing it charges nothing.
+    pub fn prepay_effect_image(&mut self, root: NodeId) {
+        self.prepaid_effect = Some(root);
+    }
+
+    /// Charge the image of a raster effect of `node`, of `pixels`, before it is made. False when the
+    /// render allowance refuses it.
+    pub(crate) fn take_effect_image(&mut self, node: Option<NodeId>, pixels: u64) -> bool {
+        if node.is_some() && self.prepaid_effect == node {
+            self.prepaid_effect = None;
+            return !effects::render_allowance::refused();
+        }
+        effects::render_allowance::take_image(pixels)
     }
 
     /// How many times wider and taller a supersampled `w`×`h` frame of `doc` through `view` is

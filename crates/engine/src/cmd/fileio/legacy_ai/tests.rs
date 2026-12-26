@@ -4,8 +4,9 @@
 use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Appearance, Effect, LayerColor, RepeatSpec, Symbol, SymbolOverride};
+use vectorcraft_doc::{Appearance, Effect, LayerColor, OpacityMask, RepeatSpec, Symbol, SymbolOverride};
 
+use super::super::super::effectcmd::RasterBudget;
 use super::*;
 
 const RED: [u8; 3] = [255, 0, 0];
@@ -263,25 +264,262 @@ fn shadows_in_symbols_are_written() {
     assert_eq!(count(&read, |n| matches!(n.kind, NodeKind::Image(_))), 2);
 }
 
-#[test]
-fn a_refused_symbol_discards_its_shadow_image() {
-    let mut d = Document::new(200.0, 100.0);
-    d.images.insert("existing".into(), ImageBlob::new("image/png", vec![]));
-    let mut shadow = square(&mut d, 0.0, 0.0, filled(RED));
+/// A square whose Drop Shadow takes one image.
+fn shadowed(d: &mut Document) -> Node {
+    let mut shadow = square(d, 0.0, 0.0, filled(RED));
     shadow.appearance.effects.push(effect("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0})));
-    let mut random = square(&mut d, 20.0, 0.0, filled(BLUE));
-    random.appearance.effects.push(effect("distort.transform", json!({"moveH": 10, "random": true})));
-    // The repeat keeps its source's random effect.
-    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(random)], 5.0, 5.0)));
-    let art = Node::group(d.alloc_id(), vec![Arc::new(shadow), Arc::new(repeat)]);
-    symbol(&mut d, "S", art);
-    let placed = instance(&mut d, "S", Affine::IDENTITY);
-    let l = layer(&mut d, "Art", vec![placed]);
+    shadow
+}
+
+/// The images that symbol expansions rendered for `raster`, when `limit` was the most.
+fn rendered(raster: &RasterBudget, limit: u32) -> u32 {
+    limit - raster.renders.unwrap().images
+}
+
+/// Expand the instances of `d` within `limits`.
+fn place_within(d: &mut Document, limits: symbols::Limits) -> (RasterBudget, symbols::Placed) {
+    let symbols = d.symbols.clone();
+    let mut raster = RasterBudget::new();
+    let placed = symbols::place(d, &symbols, HiddenObjects::Layer, &[], &mut raster, limits);
+    (raster, placed)
+}
+
+/// A repeat or bare group mask is checked before expansion. A shadowed square's mask is
+/// checked after its shadow takes one image per attempt, even when that image is discarded.
+#[test]
+fn a_refused_symbol_discards_its_shadow_images() {
+    for (seeded, limit, images) in [("repeat", 10, 0), ("group mask", 10, 0), ("square mask", 10, 5), ("square mask", 2, 2)] {
+        let mut d = Document::new(200.0, 100.0);
+        d.images.insert("existing".into(), ImageBlob::new("image/png", vec![]));
+        let mut shadow = shadowed(&mut d);
+        let mut random = square(&mut d, 0.0, 0.0, filled(BLUE));
+        random.appearance.effects.push(effect("distort.transform", json!({"moveH": 2, "random": true})));
+        let (art, path) = match seeded {
+            "repeat" => {
+                let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(random)], 5.0, 5.0)));
+                (Node::group(d.alloc_id(), vec![Arc::new(shadow), Arc::new(repeat)]), vec![0])
+            }
+            "group mask" => {
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(shadow)]);
+                group.extras_mut().mask = Some(Box::new(OpacityMask::new(random, false)));
+                (group, vec![0])
+            }
+            _ => {
+                shadow.extras_mut().mask = Some(Box::new(OpacityMask::new(random, false)));
+                (shadow, vec![])
+            }
+        };
+        symbol(&mut d, "S", art);
+        let mut placed: Vec<_> = (0..5).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
+        for changed in &mut placed[3..] {
+            changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: path.clone(), fill: Some(paint(GREEN)), ..Default::default() }];
+        }
+        let l = layer(&mut d, "Art", placed);
+        d.layers = vec![Arc::new(l)];
+
+        let mut limits = symbols::Limits::FILE;
+        limits.renders.images = limit;
+        let (raster, symbols) = place_within(&mut d, limits);
+        assert_eq!((symbols.any, symbols.left), (false, true), "{seeded}, limit {limit}");
+        assert_eq!(rendered(&raster, limit), images, "{seeded}, limit {limit}");
+        assert_eq!(count(&d, is_instance), 5, "{seeded}, limit {limit}");
+        assert_eq!(d.images.keys().map(String::as_str).collect::<Vec<_>>(), ["existing"], "{seeded}, limit {limit}");
+    }
+}
+
+/// The images rendered for art that has no room in the file count toward the limit for all symbol
+/// expansions, also for an instance inside another: past it, no more are rendered.
+#[test]
+fn images_of_discarded_symbol_art_count_toward_the_render_limit() {
+    for nested in [false, true] {
+        for (limit, images) in [(2, 2), (10, 3)] {
+            let mut d = Document::new(200.0, 100.0);
+            let shadow = shadowed(&mut d);
+            let fills = square(&mut d, 0.0, 50.0, two_fills(GREEN, BLUE));
+            let art = Node::group(d.alloc_id(), vec![Arc::new(shadow), Arc::new(fills)]);
+            symbol(&mut d, "S", art);
+            let inner = instance(&mut d, "S", Affine::IDENTITY);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            symbol(&mut d, "Outer", art);
+            let placed = (0..3).map(|_| instance(&mut d, if nested { "Outer" } else { "S" }, Affine::IDENTITY)).collect();
+            let l = layer(&mut d, "Art", placed);
+            d.layers = vec![Arc::new(l)];
+
+            // Room for the three objects of "S" as they are held, and for the page of "Outer" around them.
+            let mut limits = symbols::Limits { placed: if nested { 6 } else { 3 }, ..symbols::Limits::FILE };
+            limits.renders.images = limit;
+            let (raster, symbols) = place_within(&mut d, limits);
+            assert_eq!((symbols.any, symbols.left), (false, true), "nested {nested}, limit {limit}");
+            assert_eq!(rendered(&raster, limit), images, "nested {nested}, limit {limit}");
+            assert_eq!((count(&d, is_instance), d.images.len()), (3, 0), "nested {nested}, limit {limit}");
+        }
+    }
+}
+
+#[test]
+fn an_effect_without_pixels_leaves_the_render_slot_for_visible_art() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut empty = Node::group(d.alloc_id(), vec![]);
+    empty.appearance.effects.push(effect("blur.gaussian", json!({"radius": 2})));
+    symbol(&mut d, "Empty", empty);
+    let shadow = shadowed(&mut d);
+    symbol(&mut d, "Shadow", shadow);
+    let placed = ["Empty", "Shadow"].map(|name| instance(&mut d, name, Affine::IDENTITY));
+    let l = layer(&mut d, "Art", placed.into());
     d.layers = vec![Arc::new(l)];
 
-    let (_, symbols) = expand_appearances(&mut d, HiddenObjects::Layer);
-    assert_eq!((symbols.any, symbols.left), (false, true));
-    assert_eq!(d.images.keys().map(String::as_str).collect::<Vec<_>>(), ["existing"]);
+    let mut limits = symbols::Limits::FILE;
+    limits.renders.images = 1;
+    let (_, symbols) = place_within(&mut d, limits);
+    assert!(!symbols.left);
+    assert_eq!(d.images.len(), 1);
+}
+
+/// Raster effects, Vector Halftone and recolored images count toward the render limits. The instances
+/// past those stay instances.
+#[test]
+fn instances_past_the_render_limits_stay_instances() {
+    for kind in ["shadow", "halftone", "recolored"] {
+        // At 36 lines per inch, the 10 pt square plus 2 pt on each side makes a 28 × 28
+        // sample at 2 px/pt. Clipping doubles its pixels and still takes one image.
+        let clipped_sample = 2 * 28 * 28;
+        let cases = if kind == "halftone" { [(2, 2 * clipped_sample, 2), (10, clipped_sample - 1, 0)] } else { [(2, 1_000_000, 2), (10, 0, 0)] };
+        for (images, pixels, expanded) in cases {
+            let mut d = Document::new(200.0, 100.0);
+            let art = match kind {
+                "shadow" => shadowed(&mut d),
+                "halftone" => {
+                    let mut dots = square(&mut d, 0.0, 0.0, filled(RED));
+                    dots.appearance.effects.push(effect("addon.color.halftone", json!({"frequency": 36, "angle": 0})));
+                    dots
+                }
+                _ => {
+                    let mut picture = embedded_picture(&mut d);
+                    picture.appearance.effects.push(effect("adjust.brightnessContrast", json!({"brightness": 20})));
+                    picture
+                }
+            };
+            symbol(&mut d, "S", art);
+            let placed = (0..3).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
+            let l = layer(&mut d, "Art", placed);
+            d.layers = vec![Arc::new(l)];
+
+            let mut limits = symbols::Limits::FILE;
+            (limits.renders.images, limits.renders.pixels) = (images, pixels);
+            let (raster, symbols) = place_within(&mut d, limits);
+            assert_eq!((symbols.any, symbols.left), (expanded > 0, true), "{kind}, {images} images");
+            assert_eq!(rendered(&raster, images), expanded, "{kind}, {images} images");
+            if kind == "halftone" {
+                assert_eq!(raster.renders.unwrap().pixels, pixels - u64::from(expanded) * clipped_sample);
+            }
+            assert_eq!(count(&d, is_instance), 3 - expanded as usize, "{kind}, {images} images");
+            assert_eq!(raster.left, 0, "{kind}, {images} images");
+        }
+    }
+}
+
+/// An embedded 4 × 4 pixel image.
+fn embedded_picture(d: &mut Document) -> Node {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    d.images.insert("picture".into(), ImageBlob::new("image/png", png.into_inner()));
+    let picture =
+        ImageObject { key: "picture".into(), width: 4, height: 4, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    Node::new(d.alloc_id(), NodeKind::Image(picture))
+}
+
+/// Counts the images used by nested effects and leaves instances that go past the limit.
+#[test]
+fn nested_render_work_counts_at_each_image() {
+    // A 10 pt square plus one 2 pt cell per side samples at 2 px/pt. Mono with clipping
+    // takes a tone and a coverage pass. Unclipped CMYK takes a CMY and a K pass.
+    let sample = 28 * 28;
+    let clipped_sample = 2 * sample;
+    let cmyk_sample = 2 * sample;
+    // Each radius-2 blur adds 3 pt per side. The 1 px/pt export adds 2 px per side.
+    let blur_image = 20 * 20;
+    let double_blur_image = 26 * 26;
+    // The child renders at 4× supersampling. Its 16 pt blurred bounds get 2 device pixels per side.
+    let child_blur_image = 68 * 68;
+    // A 4 pt image plus 2 pt on each side samples at 2 px/pt. The recolor uses its 4 × 4 source.
+    let picture_sample = 16 * 16;
+    let recolor = 4 * 4;
+    for (kind, images, pixels, used, spent, expanded) in [
+        // Two samples for the first instance, then only the group sample fits.
+        ("halftones", 3, 1_000_000, 3, None, 1),
+        // The blur image fits first. The child's sample is refused, so the instance stays.
+        ("blurred halftone", 1, blur_image + clipped_sample, 1, Some(blur_image), 0),
+        // The blur renders the child once and replaces the group. The child never expands on its own.
+        ("blurred halftone", 2, blur_image + clipped_sample, 2, Some(blur_image + clipped_sample), 1),
+        // The group fits, but the child's offscreen image is one pixel short.
+        ("nested blur", 2, double_blur_image + child_blur_image - 1, 1, Some(double_blur_image), 0),
+        ("nested blur", 2, double_blur_image + child_blur_image, 2, Some(double_blur_image + child_blur_image), 1),
+        // One plane fits on its own, but both must fit before either is drawn.
+        ("CMYK halftone", 1, sample, 0, Some(0), 0),
+        ("CMYK halftone", 1, cmyk_sample, 1, Some(cmyk_sample), 1),
+        // The sample fits, but the recolor is one pixel short. A retry must still need a recolor.
+        ("halftone adjustment", 2, picture_sample + recolor - 1, 1, Some(picture_sample), 0),
+        ("halftone adjustment", 2, picture_sample + recolor, 2, Some(picture_sample + recolor), 1),
+        // Two recolors for the first instance, then only the child's fits. At 31 pixels only one fits.
+        ("adjustments", 3, 1_000_000, 3, Some(3 * recolor), 1),
+        ("adjustments", 10, 31, 1, Some(recolor), 0),
+        // Adjusting only a fill uses no images, so all three instances expand.
+        ("fill adjustment", 0, 0, 0, Some(0), 3),
+    ] {
+        let mut d = Document::new(200.0, 100.0);
+        let halftone = |clip| effect("addon.color.halftone", json!({"frequency": 36, "angle": 0, "mode": "mono", "clip": clip}));
+        let blur = || effect("blur.gaussian", json!({"radius": 2}));
+        let (child, outer) = match kind {
+            "nested blur" => {
+                let mut child = square(&mut d, 0.0, 0.0, filled(RED));
+                child.appearance.effects.push(blur());
+                (child, blur())
+            }
+            "CMYK halftone" => (
+                square(&mut d, 0.0, 0.0, filled(RED)),
+                effect("addon.color.halftone", json!({"frequency": 36, "angle": 0, "mode": "cmyk", "clip": false})),
+            ),
+            "halftones" | "blurred halftone" => {
+                let blurred = kind == "blurred halftone";
+                let mut child = square(&mut d, 0.0, 0.0, filled(RED));
+                child.appearance.effects.push(halftone(blurred));
+                let outer = if blurred { blur() } else { halftone(false) };
+                (child, outer)
+            }
+            _ => {
+                let mut picture = embedded_picture(&mut d);
+                let adjustment = effect("adjust.brightnessContrast", json!({"brightness": 20}));
+                if kind != "fill adjustment" {
+                    picture.appearance.effects.push(adjustment.clone());
+                }
+                (picture, if kind == "halftone adjustment" { halftone(false) } else { adjustment })
+            }
+        };
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        if kind == "fill adjustment" {
+            art.appearance = filled(BLUE);
+            art.appearance.items[0].effects_mut().push(outer);
+        } else {
+            art.appearance.effects.push(outer);
+        }
+        symbol(&mut d, "S", art);
+        let placed = (0..3).map(|_| instance(&mut d, "S", Affine::IDENTITY)).collect();
+        let l = layer(&mut d, "Art", placed);
+        d.layers = vec![Arc::new(l)];
+
+        let mut limits = symbols::Limits::FILE;
+        (limits.renders.images, limits.renders.pixels) = (images, pixels);
+        let (raster, symbols) = place_within(&mut d, limits);
+        assert_eq!((symbols.any, symbols.left), (expanded > 0, expanded < 3), "{kind}, {images} images, {pixels} pixels");
+        assert_eq!(rendered(&raster, images), used, "{kind}, {images} images, {pixels} pixels");
+        assert_eq!(count(&d, is_instance), 3 - expanded, "{kind}, {images} images, {pixels} pixels");
+        if let Some(spent) = spent {
+            assert_eq!(raster.renders.unwrap().pixels, pixels - spent, "{kind}, {images} images, {pixels} pixels");
+        }
+        if matches!(kind, "blurred halftone" | "nested blur") {
+            assert_eq!(d.images.len(), expanded);
+        }
+    }
 }
 
 #[test]

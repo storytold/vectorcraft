@@ -626,6 +626,9 @@ impl Renderer {
                 match lookup(&key, touch) {
                     Some(pm) => (key, pm),
                     None => {
+                        if !vectorcraft_effects::render_allowance::take_image(u64::from(src.width()) * u64::from(src.height())) {
+                            return None;
+                        }
                         let mut pm = (*src).clone();
                         let mut memo: HashMap<[u8; 4], [u8; 3]> = HashMap::new();
                         for px in pm.data_mut().iter_mut().filter(|p| p.a > 0) {

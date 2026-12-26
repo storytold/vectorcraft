@@ -182,7 +182,9 @@ impl Renderer {
             } else {
                 None
             };
-            self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            if !crate::effects::render_allowance::refused() {
+                self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
+            }
             (work, own, failure)
         };
         // A mask with none in its art is drawn at most once more for each part.

@@ -1462,9 +1462,13 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
         return Ok(None);
     }
     let below = fx.iter().all(effects::RasterFx::is_below);
-    let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
+    let (images, pixels) = budget.with_render_allowance(|| (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true)))?;
+    let kept = (budget.images, budget.pixels);
     budget.take(images, pixels)?;
-    let mut image = rasterfx::raster_image(d, n, below, true);
+    let Ok(mut image) = budget.with_render_allowance(|| rasterfx::raster_image(d, n, below, true)) else {
+        (budget.images, budget.pixels) = kept;
+        return Err(OverBudget);
+    };
     // Images that weren't made take nothing from the budget.
     let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
     budget.images += unmade;
@@ -1515,6 +1519,8 @@ struct OverBudget;
 pub(crate) struct RasterBudget {
     images: u32,
     pixels: u64,
+    /// The rendering that art may still take, discarded art included. `None`: no such limit.
+    pub(crate) renders: Option<Renders>,
     pub(crate) left: usize,
     /// Objects left as they are because a stroke was too complex to outline.
     pub(crate) strokes_left: usize,
@@ -1523,9 +1529,42 @@ pub(crate) struct RasterBudget {
     pub(crate) effects_left: usize,
 }
 
+/// The images that may still be rendered or recolored, and their pixels: those of raster effects, the
+/// samples of Vector Halftone and the images that color adjustments recolor. Discarding what was made
+/// of them gives nothing back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Renders {
+    pub(crate) images: u32,
+    pub(crate) pixels: u64,
+    /// Whether an image was refused.
+    pub(crate) refused: bool,
+}
+
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
+        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, renders: None, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
+    }
+
+    /// Go back to `before` for expansions that are discarded, but for what they rendered.
+    pub(crate) fn discard_to(&mut self, before: Self) {
+        *self = Self { renders: self.renders, ..before };
+    }
+
+    /// Take `images` with `pixels` in all from [`Self::renders`] before they are made. False when they
+    /// would go past what is left.
+    fn render(&mut self, images: u32, pixels: u64) -> bool {
+        let Some(renders) = &mut self.renders else { return true };
+        let (Some(images), Some(pixels)) = (renders.images.checked_sub(images), renders.pixels.checked_sub(pixels)) else {
+            renders.refused = true;
+            return false;
+        };
+        (renders.images, renders.pixels) = (images, pixels);
+        true
+    }
+
+    /// Whether [`Self::renders`] had no room for an image since its `refused` was last cleared.
+    pub(crate) fn render_refused(&self) -> bool {
+        self.renders.is_some_and(|renders| renders.refused)
     }
 
     fn left_counts(&self) -> (usize, usize, usize, usize) {
@@ -1557,12 +1596,31 @@ impl RasterBudget {
         result.ok().flatten().filter(|_| !incomplete_pattern)
     }
 
+    /// Evaluate art that samples or recolors images within the remaining render budget.
+    fn try_render<T>(&mut self, evaluate: impl FnOnce() -> T) -> Option<T> {
+        self.try_complete(|raster| raster.with_render_allowance(evaluate)).and_then(std::result::Result::ok)
+    }
+
+    /// Charge nested image work and count one object when a render refuses an image.
+    fn with_render_allowance<T>(&mut self, evaluate: impl FnOnce() -> T) -> std::result::Result<T, OverBudget> {
+        use effects::render_allowance::{Allowance, with_allowance};
+
+        let Some(Renders { images, pixels, refused }) = self.renders else { return Ok(evaluate()) };
+        let (art, Allowance { images, pixels, refused }) = with_allowance(Allowance { images, pixels, refused }, evaluate);
+        self.renders = Some(Renders { images, pixels, refused });
+        if refused {
+            self.left += 1;
+            return Err(OverBudget);
+        }
+        Ok(art)
+    }
+
     /// Take an object's `images` of `pixels` each ([`rasterfx::raster_images`],
     /// [`rasterfx::raster_pixels`]) before they are made; `Err`, with the object counted in `left`,
-    /// when they would go past what is left.
+    /// when they would go past what is left or past [`Self::renders`].
     fn take(&mut self, images: u32, pixels: u64) -> std::result::Result<(), OverBudget> {
         let pixels = pixels.saturating_mul(u64::from(images));
-        if images > self.images || pixels > self.pixels {
+        if images > self.images || pixels > self.pixels || (pixels != 0 && !self.render(images, pixels)) {
             self.left += 1;
             return Err(OverBudget);
         }
@@ -2399,7 +2457,7 @@ fn expanded_art(
         raster.leave_parent(left_before);
     };
     if effects::has_adjustment(&n) {
-        let Some(adjusted) = raster.try_complete(|_| effects::adjust_in_document(d, &n, symbol_art)) else {
+        let Some(adjusted) = raster.try_render(|| effects::adjust_in_document(d, &n, symbol_art)) else {
             leave(d, out, raster);
             return None;
         };
@@ -2421,7 +2479,7 @@ fn expanded_art(
         return Some(m);
     }
     // Vector Halftone: the object becomes its dots, a group (with `id`) of paths with ids of their own.
-    let Some(halftone) = raster.try_complete(|_| vectorcraft_render::addons::halftone::art(d, &n)) else {
+    let Some(halftone) = raster.try_render(|| vectorcraft_render::addons::halftone::art(d, &n)) else {
         leave(d, out, raster);
         return None;
     };

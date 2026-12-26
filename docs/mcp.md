@@ -3670,10 +3670,11 @@ stays a layer when its own effects are expanded: Crop Marks become a group above
 format has no layer transparency, so a layer with opacity, a blending mode or an opacity mask is written opaque, with a
 warning. The fills, strokes and effects in a symbol's art are expanded for each of its instances, those in nested
 symbols too. VectorCraft keeps up to 100,000 objects from symbol expansions in one file, in symbols up to 8 deep in one
-another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. An instance past
-one of these limits, in a blend, repeat or other live object, or with a random Transform effect left in its art is
-written without its art's effects and without all of its fills and strokes, and a warning says so. Another warning says
-when art more than 8 deep in symbols and live objects is left out. With
+another. It stops starting expansions once they have made 1,000,000 objects, including discarded art. They also render
+up to 4,096 images and 1,024 megapixels for raster effects, Vector Halftone and recolored images, including those of
+discarded art. An instance past one of these limits, in a blend, repeat or other live object, or with a random Transform
+effect left in its art is written without its art's effects and without all of its fills and strokes, and a warning says
+so. Another warning says when art more than 8 deep in symbols and live objects is left out. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page after their effects are expanded. The
 page of the art's bounds (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without

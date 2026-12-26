@@ -335,6 +335,7 @@ impl Renderer {
                     return None;
                 }
                 let (w, h) = (w as u16, h as u16);
+                self.take_effect_image(Some(n.id), u64::from(w) * u64::from(h)).then_some(())?;
                 // Silhouette (the object's painted alpha, and its colors under Darkness), offset by
                 // the shadow distance.
                 let mut off = f.offscreen_context(w, h);
@@ -439,6 +440,7 @@ impl Renderer {
                 // A cancelled export drew part of the silhouette: it is not kept for later frames.
                 if !vectorcraft_doc::cancel::is_cancelled()
                     && !band_work_fallback
+                    && !effects::render_allowance::refused()
                     && matches!(self.rasterize_band, None | Some(crate::RasterizeBand::Drawing))
                 {
                     self.shadows.insert(key, entry);
@@ -581,7 +583,7 @@ impl Renderer {
         off.render(&mut pm, &mut self.resources);
         drop(off);
         let failed = failed.in_raster(raster_room);
-        if self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
+        if effects::render_allowance::refused() || self.shadows.get(&old).is_none_or(|e| silhouette(&pm, colored) != e.made.pixels) {
             return;
         }
         if let Some(mut e) = self.shadows.remove(&old) {
@@ -1157,6 +1159,7 @@ impl Renderer {
                     self.drawn_effects.insert(Arc::as_ptr(&made) as usize, (Arc::downgrade(&made), drawn));
                 }
                 if cache
+                    && !effects::render_allowance::refused()
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
                 {
@@ -1378,7 +1381,7 @@ impl Renderer {
             }
             None => FxArtWarnings::capture(|| self.make_fx_art(symbols, a)),
         };
-        if cache {
+        if cache && !effects::render_allowance::refused() {
             let bytes = crate::lru::node_bytes(&art);
             self.fx_arts.insert(key, (a.clone(), art.clone(), found, warnings), bytes, self.stamp);
         }
@@ -1416,7 +1419,7 @@ impl Renderer {
         }
         let bytes = crate::lru::node_bytes(&art);
         // Within a budget: past it, what is measured is made again to draw it.
-        if self.measured_bytes + bytes <= self.measured_budget {
+        if self.measured_bytes + bytes <= self.measured_budget && !effects::render_allowance::refused() {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));
         }
@@ -1445,7 +1448,9 @@ impl Renderer {
             return Some(b);
         }
         let b = super::three_d_art_bounds(symbols, art);
-        self.three_d_bounds.insert(key, (Arc::downgrade(art), Some((at, b))));
+        if !effects::render_allowance::refused() {
+            self.three_d_bounds.insert(key, (Arc::downgrade(art), Some((at, b))));
+        }
         Some(b)
     }
 
@@ -1476,7 +1481,9 @@ impl Renderer {
             return *b;
         }
         let b = measure();
-        self.rasterize_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+        if !effects::render_allowance::refused() {
+            self.rasterize_bounds.insert(ptr, (Arc::downgrade(a), key, b));
+        }
         b
     }
 
@@ -1524,7 +1531,7 @@ impl Renderer {
             // The image is as large as this box: see [`rasterize_bounds`].
             drawn_bounds_without(&symbols.unmeasured(), a, items)
         };
-        if cache {
+        if cache && !effects::render_allowance::refused() {
             if self.shown_bounds.len() >= (2 * self.shown_kept).max(1024) {
                 self.shown_bounds.retain(|_, e| e.0.strong_count() > 0);
                 self.shown_kept = self.shown_bounds.len();
@@ -1914,6 +1921,16 @@ impl Renderer {
             None => paint(r, c, fr),
         };
         let cast: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame) = &mut cast;
+        let filter_shadow = |r: &mut Self,
+                             c: &mut RenderContext,
+                             fr: &Frame,
+                             fx: &RasterFx,
+                             only_effect,
+                             cast: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)| {
+            let owner = r.filter_effect_owner.replace(content.node.id);
+            r.draw_shadow_filter(c, fr, fx, reach, only_effect, cast);
+            r.filter_effect_owner = owner;
+        };
         for (i, fx) in rfx.iter().enumerate().filter(|(_, x)| x.is_below()) {
             // A raster cropped to the view covers what the shadows and glows stacked over it read.
             let around: f64 = rfx.iter().skip(i + 1).filter(|x| x.is_below()).map(looks).sum();
@@ -1930,7 +1947,7 @@ impl Renderer {
                                 r.stats.moved += usize::from(s.moved);
                                 r.draw_shadow(c, s, to);
                             }
-                            None => r.draw_shadow_filter(c, fr, fx, reach, false, cast),
+                            None => filter_shadow(r, c, fr, fx, false, cast),
                         }
                     }
                     cast(r, c, fr);
@@ -1939,7 +1956,9 @@ impl Renderer {
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
                 content.cache.and_then(|slot| self.shadow_raster(f, content, slot + i, fx, stacked, owner.as_ref(), view, short, &mut art))
             };
-            if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied)) {
+            if effects::render_allowance::refused()
+                || matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected | crate::RasterizeBand::WorkDenied))
+            {
                 return;
             }
             stacked = match fx {
@@ -1951,7 +1970,7 @@ impl Renderer {
         for (fx, s) in made.iter().rev() {
             match s {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
-                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, cast),
+                None => filter_shadow(self, ctx, f, fx, only_effect, cast),
             }
         }
         if let Some(f) = shadows_only {
@@ -1991,6 +2010,7 @@ impl Renderer {
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
+            let owner = self.filter_effect_owner.replace(content.node.id);
             self.with_filters(ctx, f, FilterReach::Clipped(g.bounding_box()), *blur, None, |r, c, fr, _| {
                 // Objects up to two pixels outside it draw too, and a coarser source has larger pixels.
                 let coarser = 2.0 * (fr.px - f.px).max(0.0);
@@ -2034,6 +2054,7 @@ impl Renderer {
                 }
                 c.pop_layer();
             });
+            self.filter_effect_owner = owner;
             if pixels {
                 // Mask only this isolated glow, never the content or the canvas. The content's
                 // alpha is painted again on the destination grid, even when the source was coarse.

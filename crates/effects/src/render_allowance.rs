@@ -1,0 +1,92 @@
+//! Limits image work during a scoped render.
+
+use std::cell::Cell;
+
+/// The remaining image work and whether an image was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    pub images: u32,
+    pub pixels: u64,
+    pub refused: bool,
+}
+
+thread_local! {
+    static CURRENT: Cell<Option<Allowance>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with the given allowance and returns the result and remaining allowance.
+pub fn with_allowance<T>(allowance: Allowance, f: impl FnOnce() -> T) -> (T, Allowance) {
+    struct Restore(Option<Allowance>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.set(self.0);
+        }
+    }
+    let _restore = Restore(CURRENT.replace(Some(allowance)));
+    let result = f();
+    (result, CURRENT.get().unwrap_or(allowance))
+}
+
+/// Whether image work is limited on this thread.
+pub fn is_active() -> bool {
+    CURRENT.get().is_some()
+}
+
+/// Whether the current allowance has refused an image.
+pub fn refused() -> bool {
+    CURRENT.get().is_some_and(|allowance| allowance.refused)
+}
+
+/// Charges one image before it is made. A refusal leaves the balances and blocks later images.
+pub fn take_image(pixels: u64) -> bool {
+    let Some(mut allowance) = CURRENT.get() else { return true };
+    if allowance.refused {
+        return false;
+    }
+    if allowance.images == 0 || pixels > allowance.pixels {
+        allowance.refused = true;
+    } else {
+        allowance.images -= 1;
+        allowance.pixels -= pixels;
+    }
+    CURRENT.set(Some(allowance));
+    !allowance.refused
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn charges_images_and_pixels_and_keeps_a_refusal() {
+        let allowance = Allowance { images: 3, pixels: 10, refused: false };
+        let (result, left) = with_allowance(allowance, || {
+            assert!(take_image(6));
+            assert!(take_image(0));
+            assert!(!take_image(5));
+            assert!(!take_image(4));
+            7
+        });
+        assert_eq!(result, 7);
+        assert_eq!(left, Allowance { images: 1, pixels: 4, refused: true });
+        assert!(take_image(u64::MAX));
+    }
+
+    #[test]
+    fn restores_the_outer_allowance_after_a_nested_scope_unwinds() {
+        let allowance = Allowance { images: 1, pixels: 2, refused: false };
+        let (_, left) = with_allowance(allowance, || {
+            let unwound = std::panic::catch_unwind(|| {
+                with_allowance(Allowance { images: 0, ..allowance }, || {
+                    assert!(!take_image(0));
+                    std::panic::resume_unwind(Box::new(()));
+                });
+            });
+            assert!(unwound.is_err());
+            assert!(take_image(2));
+            assert!(!take_image(0));
+        });
+        assert_eq!(left, Allowance { images: 0, pixels: 0, refused: true });
+        assert!(!is_active());
+    }
+}

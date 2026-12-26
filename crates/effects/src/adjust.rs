@@ -544,6 +544,12 @@ pub fn adjust_in_document(d: &mut Document, n: &Node, symbol_art: Option<Node>) 
     let recolored = RECOLORED.get();
     let mut hook = |key: &str, map: &ColorMap| -> Option<String> {
         let source = d.images.get(key)?;
+        if crate::render_allowance::is_active() {
+            let pixels = vectorcraft_doc::header_size(&source.bytes).map_or(0, |(w, h)| u64::from(w) * u64::from(h));
+            if !crate::render_allowance::take_image(pixels) {
+                return None;
+            }
+        }
         let blob = source.map_rgb(|rgb| map.apply_rgb8(rgb))?;
         let from = source.bytes.clone();
         let k = blob.content_key();

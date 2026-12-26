@@ -684,7 +684,7 @@ pub(crate) fn tile_depth() -> u32 {
 /// nested past [`MAX_TILE_DEPTH`] (effect images, shadows, sampled art) is not used where that
 /// pattern can be drawn as tiles.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> T {
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let (mut r, swatch) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         // Outside a render, no [`TileFrame`] is open.
@@ -831,7 +831,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     };
     let cms = vectorcraft_color::cms::active();
     // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
-    let keep = !vectorcraft_effects::requires_complete_outlines();
+    let keep = !vectorcraft_effects::requires_complete_outlines() && !vectorcraft_effects::render_allowance::is_active();
     let charged = &r.band_pixels;
     let current = |e: &TileEntry| {
         e.brush_plate.as_ref() == f.brush_plate
