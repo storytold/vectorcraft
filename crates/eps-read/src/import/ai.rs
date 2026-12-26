@@ -74,6 +74,7 @@ pub(crate) use obj::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 pub use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
 #[cfg(test)]
 pub(crate) use read::LOOKS_LIMIT;
+pub use read::MAX_AI_ART_COORD;
 #[cfg(any(test, feature = "work-count"))]
 pub use read::objects_read;
 #[cfg(test)]

@@ -18,7 +18,8 @@ use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
 use super::copies::link_text;
 use super::{Writer, Xy};
-use crate::{ai_ops, ps};
+use crate::ai_ops::{self, matrix};
+use crate::ps;
 
 pub(in crate::ai_editing) const IMAGES: &str = "images that can't be decoded or have more than 33,554,432 pixels are written as their outlines filled mid gray in the editing data for other apps";
 pub(in crate::ai_editing) const IMAGE_DEPTH: &str = "images of 16 bits a channel are written at 8 bits a channel in the editing data for other apps";
@@ -863,21 +864,6 @@ impl Writer<'_> {
         self.payloads.push(bytes);
         format!("{PAYLOAD}{}{PAYLOAD}", self.payloads.len() - 1)
     }
-}
-
-/// `[a b c d tx ty]`, each number to ten decimals ([`ps::num`] writes four).
-pub(super) fn matrix(m: Affine) -> String {
-    let n: Vec<String> = m.as_coeffs().iter().map(|v| precise(*v)).collect();
-    format!("[{}]", n.join(" "))
-}
-
-/// `v` rounded to ten decimals, without trailing zeros (0 when not finite).
-pub(super) fn precise(v: f64) -> String {
-    let r = (v * 1e10).round() / 1e10;
-    if !r.is_finite() {
-        return if v.is_finite() { format!("{}", v + 0.0) } else { "0".into() };
-    }
-    format!("{}", r + 0.0)
 }
 
 /// The folder relative to the document's that the placed file of `link` is written with. The section

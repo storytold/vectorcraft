@@ -16,7 +16,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, Patte
 
 use super::folds::{Fold, NestedForm, TileForm};
 use super::{MAX_NEST, Writer, Xy};
-use crate::ai_ops::{self, average, unit};
+use crate::ai_ops::{self, average, tile_flip, unit, written_places};
 use crate::gradient_key::gradient_key;
 use crate::ps;
 
@@ -752,41 +752,55 @@ impl Writer<'_> {
     /// on `%_` lines, `E`, `%AI3_EndPattern`. The definition's tiles make a grid and its box cuts
     /// off its art, so a pattern of other tiles or of art past its tile is written as one period of
     /// its tiling ([`Fold`]), with a warning.
-    /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
+    /// Returns a warning when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the limits ([`Self::take_art`]). Art that didn't fit is written again only when there is
     /// more room than there was for it, or another definition has been written since
     /// ([`Self::still_short`]).
-    fn define_pattern(&mut self, name: &str) -> bool {
+    fn define_pattern(&mut self, name: &str) -> Result<(), &'static str> {
         if !self.pattern_writable(name) {
-            return false;
+            return Err(super::PATTERNS);
         }
         let used = !self.in_palette;
         if let Some(p) = self.patterns.find(name).and_then(|i| self.patterns.list.get_mut(i)) {
             p.used |= used;
-            return true;
+            return Ok(());
         }
         // Art that didn't fit is written again only when it may fit now.
         let short = self.short_patterns.get(name).copied();
         if self.still_short(short) {
-            return false;
+            return Err(super::PATTERNS);
         }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
         let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
-        let Some(def) = doc.pattern(name) else { return false };
+        let Some(def) = doc.pattern(name) else { return Err(super::PATTERNS) };
         let period = self.tile_form(name).is_some_and(|(form, _)| form == TileForm::Period);
+        // The reader needs positive area and coordinates within its limit.
+        let tile_reads = |cell: Rect| {
+            let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
+            let edges = [tile.x0, tile.y0, tile.x1, tile.y1].map(ps::written);
+            let [x0, y0, x1, y1] = edges;
+            edges.iter().all(|v| v.abs() <= crate::import::MAX_AI_ART_COORD) && x1 > x0 && y1 > y0
+        };
+        // Checked before the art of a period is gathered, which takes long for a large pattern.
+        if period && !tile_reads(def.swatch_bounds()) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
         let fold = if period { Fold::of(def, doc) } else { None };
+        let cell = fold.as_ref().map_or(def.tile, |fold| fold.cell);
+        if !tile_reads(cell) {
+            return Err(super::PATTERN_UNDEFINED);
+        }
+        let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
+        let height = ps::written(tile.y1) - ps::written(tile.y0);
         // The anchors of the copies of its art in one period, which count as copies made.
         let repeated = fold.as_ref().and_then(|fold| fold.repeated_anchors(def));
         if repeated.is_some_and(|anchors| !self.take_made(anchors)) {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
-        let (cell, folded) = match &fold {
-            Some(fold) => (fold.cell, Some(self.folded_art(def, fold))),
-            None => (def.tile, None),
-        };
+        let folded = fold.as_ref().map(|fold| self.folded_art(def, fold));
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
         let in_symbol = std::mem::take(&mut self.in_symbol);
@@ -794,7 +808,7 @@ impl Writer<'_> {
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
             self.in_symbol = in_symbol;
-            return false;
+            return Err(super::PATTERNS);
         }
         #[cfg(test)]
         super::DEFINITIONS_WRITTEN.with(|c| c.set(c.get() + 1));
@@ -858,13 +872,12 @@ impl Writer<'_> {
             self.assets_back(assets);
             let short = self.shortfall(before, short);
             self.short_patterns.insert(name.to_string(), short);
-            return false;
+            return Err(super::PATTERNS);
         }
         self.keep_since(before);
         if folded.is_some() {
             self.warn(super::PATTERN_FOLDED);
         }
-        let tile = Affine::FLIP_Y.transform_rect_bbox(cell);
         // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
         // has the cut name; a name the document gives another pattern stays that pattern's.
         let (patterns, gradients) = (&self.patterns, &self.gradients);
@@ -880,10 +893,21 @@ impl Writer<'_> {
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        // As high as the reader finds the box from its written sides, so that both place it alike.
-        let height = ps::written(tile.y1) - ps::written(tile.y0);
         self.patterns.push(PatternOut { name: name.to_string(), written, text, height, used });
-        true
+        Ok(())
+    }
+
+    /// Whether a graph series can read its pattern at `xf`. Definitions used by art come first,
+    /// with any dependencies before the patterns that use them. Graph designs and palette-only
+    /// patterns follow ([`Self::definitions`]).
+    pub(super) fn graph_pattern_placed(&self, name: &str, xf: Affine) -> bool {
+        self.patterns
+            .list
+            .iter()
+            .filter(|p| p.used)
+            .take(crate::import::MAX_PATTERNS)
+            .find(|p| p.name == name)
+            .is_some_and(|p| written_places(self.to_art * xf * tile_flip(p.height)))
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
@@ -891,8 +915,11 @@ impl Writer<'_> {
     /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
     /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
-        let defined = self.define_pattern(name);
-        let Some(h) = self.patterns.height(name).filter(|_| defined) else {
+        if let Err(warning) = self.define_pattern(name) {
+            self.warn(warning);
+            return self.plain_color(Color::gray(0.5), stroke);
+        }
+        let Some(h) = self.patterns.height(name) else {
             self.warn(super::PATTERNS);
             return self.plain_color(Color::gray(0.5), stroke);
         };
@@ -906,8 +933,7 @@ impl Writer<'_> {
         // Indirect pattern paint (for example in brush art) also prevents a live symbol
         // instance: the canvas keeps its pattern phase fixed when placing that instance.
         self.wrote_pattern = true;
-        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
-        let _ = writeln!(self.body, "{written} 0 0 1 1 0 0 0 0 0 {} {}", super::images::matrix(m), if stroke { 'P' } else { 'p' });
+        self.body.push_str(&ai_ops::pattern_paint(self.patterns.written_name(name).unwrap_or(name), m, stroke));
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -976,34 +1002,19 @@ impl Writer<'_> {
                 let _ = writeln!(s, "2 {} 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB", ps::bytes(name.as_bytes()));
                 true
             }
-            Paint::Pattern { pattern, xf } if self.define_pattern(pattern) => {
+            Paint::Pattern { pattern, xf } if self.define_pattern(pattern).is_ok() => {
                 let flip = tile_flip(self.patterns.height(pattern).unwrap_or_default());
                 let mut placed = flip * *xf * flip;
                 if !written_places(placed) {
                     self.warn(SWATCH_PLACEMENT);
                     placed = Affine::IDENTITY;
                 }
-                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
-                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 {} p", super::images::matrix(placed));
+                s.push_str(&ai_ops::pattern_paint(self.patterns.written_name(pattern).unwrap_or(pattern), placed, false));
                 true
             }
             _ => false,
         }
     }
-}
-
-/// A pattern's space with y up from the lower left corner of its tile, `height` high, → the same
-/// space with y down from the tile's upper left corner, and back: it is its own inverse.
-fn tile_flip(height: f64) -> Affine {
-    Affine::translate((0.0, height)) * Affine::FLIP_Y
-}
-
-/// Does a pattern placed by `m` still place once `m` is written ([`super::images::matrix`]), as the
-/// reader takes it: are its numbers finite and can it be inverted?
-fn written_places(m: Affine) -> bool {
-    let written = Affine::new(m.as_coeffs().map(|v| (v * 1e10).round() / 1e10));
-    let det = written.determinant();
-    written.as_coeffs().iter().all(|v| v.is_finite()) && det.is_finite() && det.abs() >= 1e-12
 }
 
 /// Where `Bg` places a gradient: its `x y angle length` operands, its matrix, and a radial

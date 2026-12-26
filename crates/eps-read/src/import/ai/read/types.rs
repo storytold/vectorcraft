@@ -51,8 +51,8 @@ pub(super) const IMAGE_TOO_LARGE: &str = "an image too large to read from the ed
 /// that art (#1479).
 pub(super) const LARGE_IMAGES: &str = "very large images";
 
-/// Largest side of the document and its artboards (points).
-pub(super) const MAX_SIDE: f64 = 1e6;
+/// Largest side of the document and its artboards, and the limit on pattern tile coordinates (points).
+pub const MAX_SIDE: f64 = 1e6;
 
 /// Art space (y up) → a pattern's space in the document's terms (y down).
 pub(crate) const FLIP: Affine = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
@@ -861,6 +861,9 @@ pub const NON_NATIVE_ART: &str = "Non-native art";
 /// The note for a file with a graph (`%_Gs` … `%_GS`) whose data and settings can't be kept: its
 /// drawn art comes in as plain art.
 pub const GRAPH_PLAIN: &str = "graphs come in as plain art, without their data or settings";
+
+/// The note for an editable graph that keeps its drawn paint where a pattern customization cannot be read.
+pub const GRAPH_PATTERN_UNREAD: &str = "graphs stay editable, but some pattern customizations could not be read";
 
 /// The note for a graph that starts inside another or doesn't end before its layer does: the art
 /// read so far is kept, and what follows the layer is read as usual.
