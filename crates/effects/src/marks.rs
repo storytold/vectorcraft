@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::live::RepeaterCharges;
+use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, reserve_placement_work};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
 
@@ -328,10 +328,16 @@ fn paints_past_marks(symbols: &SymbolBoxes, n: &Node) -> bool {
 }
 
 /// Run `measure`, which makes art only to place marks and which is made again where it is drawn: the
-/// symbol art, images and Repeaters in it do not count toward the limits on them.
+/// symbol art, images and Repeaters in it do not count toward the limits on them, nor its objects
+/// toward a placement limit on those of the result ([`PlacementCharges`]).
 fn uncounted<T>(measure: impl FnOnce() -> T) -> T {
     let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
+    let charges = PlacementCharges::now();
     let out = measure();
+    // A limit that refused some of the art keeps its refusal: the marks would miss that art.
+    if reserve_placement_work(|| 0) {
+        charges.take_back();
+    }
     PlacedTotal::restore(placed);
     crate::bake::restore_nested(nested);
     repeaters.take_back();

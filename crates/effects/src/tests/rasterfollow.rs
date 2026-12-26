@@ -3771,6 +3771,27 @@ fn a_groups_effect_leaves_the_crop_marks_on_a_warped_images_copies_as_lines() {
     assert!(beside.width() > 50.0, "the square takes the effect: {beside:?}");
 }
 
+/// Placing the crop marks around all the copies of a group takes nothing from a placement limit on the
+/// objects of the result, which the copies made only to measure them would. A limit too small for those
+/// copies still refuses the art.
+#[test]
+fn measuring_copies_for_their_crop_marks_takes_no_placement_work() {
+    use vectorcraft_doc::live::with_placement_work;
+
+    let d = Document::new(800.0, 800.0);
+    let effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 200, "copies": 1})), crop_marks()];
+    let n = group(380, vec![square(381, vec![])], effects);
+    let mut left = 1000;
+    let measured = with_placement_work(&mut left, || (crate::preview::drawn_art(&d.symbol_boxes(), &n), 0));
+    assert!(measured.is_some_and(|(art, _)| art.is_some()) && left < 1000, "the copies are charged: {left}");
+    let mut short = 1000 - left - 1;
+    assert!(with_placement_work(&mut short, || (crate::crop_marks_art(Some(&d), &n), 0)).is_none(), "marks around fewer copies");
+    let mut left = 1000;
+    let marked = with_placement_work(&mut left, || (crate::crop_marks_art(Some(&d), &n), 0));
+    assert_eq!(marked.and_then(|(art, _)| art).map(|art| marks_in(&art).len()), Some(1));
+    assert_eq!(left, 1000, "the measured copies are not charged");
+}
+
 /// A live-effect plug-in that paints what it returns, on a group, gives a square in the group its 20 pt
 /// piece and leaves the crop marks that the copies of the other members carry as lines where they are.
 /// It also leaves a warped image whole, whose paths do not take the places of the marks.
