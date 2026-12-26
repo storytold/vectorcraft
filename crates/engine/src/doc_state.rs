@@ -1054,6 +1054,11 @@ impl DocState {
                 e.recost_paints();
                 self.trim_history();
             }
+            if self.undo_group.is_none()
+                && let Some(e) = self.history.undo.last_mut()
+            {
+                e.new_art_weight = it.new_art_weight;
+            }
             self.revision += 1;
         }
     }

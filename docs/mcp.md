@@ -2208,6 +2208,36 @@ dragged, headless `press_key` `c` chooses the tool bound to C (headless has no b
 from the typed letter, so with nothing being dragged `c` and `f` do not run their shortcuts there. Use `select_tool` or
 `invoke_menu` instead.
 
+With the Paintbrush, `press_key {key: "]"}` runs `stroke.weightUp` and `{key: "["}` runs `stroke.weightDown`, both with
+`orNewArt: true`: the selected strokes step, or with nothing selected the weight of the next stroke does. `orNewArt`
+leaves strokes without paint alone, and steps the weight of the next object drawn when the command targets no stroke with
+paint. A press while a stroke is being drawn does nothing. Headless `press_key` with `cmd`, `ctrl` or `alt` and a bracket runs the shortcut bound to it, such as
+Bring Forward for Cmd+], and fails when there is none; a tool takes such a press only while its gesture is in progress.
+
+After `stroke.weightUp` or `stroke.weightDown`, the next object drawn takes the weight the stepped strokes ended up with
+when they share one. When they do not, new art keeps its weight. A step that changes only the weight of new art records
+no undo step, so `undo` after it reverts the edit before it. `undo` and `redo` of a step that gave new art a shared weight
+also put back the weight of new art while it still has the weight on the other side of the step. With New Art Has Basic
+Appearance on, a different weight chosen since stays.
+
+With New Art Has Basic Appearance off, new art takes the appearance of the first selected object after every command and
+preview, also a preview that is canceled, and with it the weight of that object's stroke. So new art has that weight after
+every step of strokes and every `redo`, also when the stepped strokes share another weight, as strokes named by `ids` can.
+It also has that weight after an `undo` that does not put a weight back, and a different weight chosen since the step is
+replaced. A weight that `undo` put back stays after that `undo`, and lasts as long as one set with `defaultsOnly: true`.
+The option replaces no weight when nothing is selected, when the first selected object is a dot from a Paintbrush click or
+has no stroke row (a stroke of None is one, and gives new art its weight), or after a command that changes only new art,
+such as one with `defaultsOnly: true`.
+
+An undo group, which `command_batch` opens only with `atomic: true`, does not record a weight step of new art. Undoing one
+puts no weight back: new art keeps its weight, or, with the option off, takes one from the restored selection as after any
+other command. The edits of a `command_batch` without `atomic: true` are undone one by one, each as described above.
+
+These rules have an exception, whether the option is on or off: an undo step that records all the paints of new art.
+An undo group that changes the document color mode is one, and so is a color mode change on its own that converts those
+paints. `undo` puts back the paints it recorded from before the change and `redo` the ones it recorded after it, the
+stroke weight included, also when another weight was chosen since.
+
 An Arc tool drag sends `shape.arc` with `x1`, `y1` at the drag's origin and `x2`, `y2` at the pointer, in whichever
 direction the drag goes, with the tool's `baseAlong`, `slope`, `closed` and `fillArc`. The origin is the press until Space
 is held during the drag; while Space is held, the origin moves with the pointer, so the arc moves without changing size.

@@ -2986,7 +2986,7 @@ impl Picked {
             s.paint.choose(false, super::gradient::unplaced(&self.appearance.stroke_paint()));
         }
         if a.stroke.weight && self.appearance.stroke().is_some() {
-            s.paint.stroke_width = self.appearance.stroke_width();
+            s.choose_new_art_weight(self.appearance.stroke_width());
         }
     }
 

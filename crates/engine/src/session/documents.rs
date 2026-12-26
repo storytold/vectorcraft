@@ -214,6 +214,7 @@ impl Session {
             note_depth: 1,
             journal_query: false,
             defaults_only_ran: None,
+            weight_given_back: None,
             explicit_undo_group: None,
             batch_stash: None,
             closed: Default::default(),
