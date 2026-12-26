@@ -17392,7 +17392,11 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `moveLockedWithArtboard`: `artboard.move {moveArt: true}`, the Artboard tool and `artboard.rearrange` move locked and
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
-  cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place.
+  cut locked and hidden art only with it on. A `lockedAndHidden` param on any of these commands takes its place. While
+  the Artboard tool is in use, Properties shows the preference as the check box Include Locked and Hidden, and so does
+  the Control bar while its Artboard Options group is on and it has room. The box is dimmed while Move and Scale Artwork
+  with Artboard are both off, and the preference keeps its value. A command that takes an artboard's art along, such as
+  `artboard.move {moveArt: true}`, still follows it then.
 - `artboardsPanelSelectsTool` (General › Artboards › Artboards Panel Click Selects the Artboard Tool, off by default,
   VectorCraft's own setting): on, a plain click on an unlocked artboard's row in the Artboards panel makes that artboard
   active and chooses the Artboard tool on it. Off, the click makes the artboard active and keeps the tool in use. A

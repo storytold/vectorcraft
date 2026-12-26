@@ -2283,6 +2283,9 @@ pub(crate) mod tests {
                 app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
             }),
             ("Convert to Artboards Offset", |app| app.session.prefs.convert_to_artboards_offset += 1.0),
+            ("Include Locked and Hidden", |app| {
+                app.session.prefs.move_locked_with_artboard = !app.session.prefs.move_locked_with_artboard;
+            }),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
