@@ -47,6 +47,7 @@ mod prefs_file;
 mod prefs_roots;
 mod script_actions;
 mod script_console;
+mod script_dates;
 mod script_dialogs;
 mod script_dollar;
 mod script_dom;

@@ -9693,6 +9693,7 @@ dependencies = [
  "heic-rs",
  "hmac 0.12.1",
  "image",
+ "js-sys",
  "jxl-color",
  "jxl-grid",
  "jxl-oxide",

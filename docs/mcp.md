@@ -7360,7 +7360,7 @@ VectorCraft sets these limits itself:
 | Included and evaluated files | 64 in all, 16 levels deep, 1,024 paths looked up |
 | Heap | 256 MiB (128 MiB on the web) |
 | Host calls | 2,000,000 |
-| `maxFuel`, instructions in all, plus one for each UTF-16 code unit of source that `eval`, `Function` or an evaluated file compiles during the run | 1 to 100,000,000,000; 1,000,000,000 by default |
+| `maxFuel`, instructions in all, plus one for each UTF-16 code unit of source that `eval`, `Function` or an evaluated file compiles during the run, and 128 for each time `Date` or `XMPDateTime` asks for the offset of local time | 1 to 100,000,000,000; 1,000,000,000 by default |
 | Instructions without a pause | 200,000,000 |
 | Nesting depth | 64 levels |
 | A value crossing to or from a command | 16 MiB and 1,048,576 entries |
@@ -8005,9 +8005,12 @@ rules for these objects:
   value is used.
 - `convertToLocalTime()`, `convertToUTCTime()` and `setLocalTimeZone()` change an `XMPDateTime` in place. The first two keep
   the instant, and the third keeps the other fields. `getDate()` gives a `Date`, to the millisecond, and `compareTo(other)`
-  gives -1, 0 or 1. Local time is the one the script's `Date` uses, which is UTC. A value without a time zone counts as local time,
-  except that two such values are compared by their fields. A conversion to a year outside 0 to 9999 throws and leaves the
-  value as it was.
+  gives -1, 0 or 1. Local time is the one the script's `Date` uses: the computer's time zone, or the browser's in the web build,
+  with daylight saving time at each date's own offset, and UTC when the zone cannot be read. A local time that a clock change
+  repeats or skips is read with the offset before the change. A `.js` script reads an ISO date and time without an offset
+  as local time, and a `.jsx` script reads it as UTC. An `XMPDateTime` without a time zone counts as local time, with the
+  offset rounded to the minute, except that two such values are compared by their fields. A conversion to a year outside
+  0 to 9999 throws and leaves the value as it was.
 - `getProperty(ns, path, XMPConst.XMPDATE)` gives an `XMPProperty` whose `value` is an `XMPDateTime`, and throws when the
   property is not a date. `setProperty(ns, path, value, 0, XMPConst.XMPDATE)` stores an `XMPDateTime`, a `Date` or the text of a
   date, and throws for anything else; the value type can also be the fourth argument. A member that takes a value also
@@ -8292,7 +8295,7 @@ read before startup scripts begin, including when a startup script removes the i
 Included files are read again when the chosen run starts, so edits to them during startup affect that run.
 A failed chosen-script compilation clears the previous script report. In the app, each queue pump processes at
 most one startup entry and keeps later entries in order, including after a startup entry fails.
-`maxFuel` limits each startup script's instructions
+`maxFuel` limits each startup script's instructions, counted as in `script.run`
 (from 1 to 100,000,000,000, default 1,000,000,000). It returns `{reason, skipped: true, why}` with `why` set to `off`,
 `safeMode` or `noFolder` when nothing runs, and otherwise `{reason, skipped: false, ran, failed: [{name, error}],
 disabled, truncated, unreadable}`, with `then` holding `script.run`'s reply. In the app the runs are queued and the

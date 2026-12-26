@@ -140,8 +140,12 @@ windows-native-keyring-store = "1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 craft-zip = { workspace = true, optional = true }
+# The browser's time zone (script/local_time.rs). MIT OR Apache-2.0; already in Cargo.lock (vectorcraft-web).
+js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The computer's time zone (script/local_time.rs). Already in Cargo.lock with the crates `clock` uses.
+chrono = { workspace = true, features = ["clock"] }
 # `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
 craft-zip = { workspace = true, features = ["lenient"] }
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
