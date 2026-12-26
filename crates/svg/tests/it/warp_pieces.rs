@@ -497,6 +497,31 @@ fn only_unread_warp_pieces_cut_triangles_out_of_the_fill() {
     assert_eq!(triangles, unread_pieces, "{svg}");
 }
 
+/// Stroked warp pieces knock out the clipping path's fill over their triangles, alone and beside
+/// another object. Their magenta strokes appear in the artwork outside the mask definitions.
+#[test]
+fn strokes_on_warp_piece_clipping_paths_stay_out_of_knockout_masks() {
+    for beside in [false, true] {
+        let mut d = warped(&|p| p, false);
+        clip_warp_pieces(&mut d, beside, |piece| {
+            let clip = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[0]);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 0, 255)), 4.0).into();
+        });
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        assert_eq!(masks_around_the_fill(&svg), 1, "beside {beside}: {svg}");
+        let xml = roxmltree::Document::parse_with_options(&svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+        let mut visible_stroke = false;
+        for stroke in xml.descendants().filter(|n| n.attribute("stroke") == Some("#ff00ff")) {
+            let in_mask_art = stroke.ancestors().any(|n| {
+                n.has_tag_name("mask") || n.has_tag_name("g") && n.attribute("id").is_some_and(|id| id.starts_with("knockout-art"))
+            });
+            assert!(!in_mask_art, "beside {beside}: {svg}");
+            visible_stroke |= !stroke.ancestors().any(|n| n.has_tag_name("defs"));
+        }
+        assert!(visible_stroke, "beside {beside}: {svg}");
+    }
+}
+
 /// The pieces of a half transparent image knock out the fill of the clipping path that they are in
 /// over their whole triangles, on the canvas and in the file, also with another object beside them.
 /// Pieces that paint as their shape composite over the fill by their alpha, even with Multiply.

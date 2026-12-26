@@ -945,8 +945,17 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     let (bp, rule) = clip_outline(outline)?;
     let paint = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
     if n.clips() && n.extras().mask.is_none() {
+        let clip = if outline.appearance == Appearance::default() {
+            outline.clone()
+        } else {
+            let mut clip = Node::path(outline.id, PathData::from_bezpath(&bp), Appearance::default());
+            if let NodeKind::Path { rule: r, clipping, .. } = &mut clip.kind {
+                (*r, *clipping) = (rule, true);
+            }
+            std::sync::Arc::new(clip)
+        };
         let cover = Node::path(n.id, craft_geom::shapes::rectangle(craft_geom::Shape::bounding_box(&bp).inflate(1.0, 1.0)), paint);
-        let children = vec![outline.clone(), std::sync::Arc::new(cover)];
+        let children = vec![clip, std::sync::Arc::new(cover)];
         return Some(Node::new(n.id, NodeKind::Group { children, clip: true }));
     }
     let mut p = Node::path(n.id, PathData::from_bezpath(&bp), paint);
