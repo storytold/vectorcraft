@@ -185,8 +185,60 @@ pub(crate) fn holds_brushed_stroke(n: &Node) -> bool {
 /// guide the view hides, a ruler guide (the canvas draws those), drawn hidden, or the instance its
 /// symbol is being edited from?
 pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Document, a: &Node) -> bool {
-    let view_item = a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a);
-    !a.visible || view_item || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
+    copy_left_out(opts, a) || opts.hidden.contains(&a.id) || edited_instance(opts, doc, a.id)
+}
+
+/// [`left_out`] for `a` in a copy of a Repeat, whose ids are not those of the objects it copies.
+fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
+    !a.visible || a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a)
+}
+
+/// Where an object is drawn, which decides what a frame leaves out of it ([`draws_symbol`]).
+#[derive(Clone, Copy, PartialEq)]
+enum DrawnIn {
+    /// Its own place.
+    Place,
+    /// The copies of a Repeat.
+    Copies,
+    /// The steps of a blend with at least two keys, which can show its hidden keys and what is hidden
+    /// in them.
+    Steps,
+}
+
+/// Does `n`, when a frame `doc` draws with `opts` draws it, show the art of a symbol whose name `is`
+/// accepts, as an instance or in type? What the frame leaves out in `n` ([`left_out`]) does not count,
+/// with the exceptions of [`DrawnIn`]. Symbols in opacity masks do not count: a mask paints nothing
+/// outside the object it masks.
+pub(crate) fn draws_symbol(opts: &crate::RenderOptions, doc: &Document, n: &Node, is: &impl Fn(&str) -> bool) -> bool {
+    draws_symbol_in(opts, doc, n, DrawnIn::Place, is)
+}
+
+/// [`draws_symbol`] for `n` drawn in `drawn`.
+fn draws_symbol_in(opts: &crate::RenderOptions, doc: &Document, n: &Node, drawn: DrawnIn, is: &impl Fn(&str) -> bool) -> bool {
+    let drawn = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => return is(symbol),
+        NodeKind::Text(t) => return t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| is(&g.symbol)),
+        NodeKind::Blend { children, .. } if children.len() > 1 => DrawnIn::Steps,
+        NodeKind::Repeat(_) if drawn != DrawnIn::Steps => DrawnIn::Copies,
+        _ => drawn,
+    };
+    let draws = |c: &Arc<Node>| {
+        let out = match drawn {
+            DrawnIn::Place => left_out(opts, doc, c),
+            DrawnIn::Copies => copy_left_out(opts, c),
+            DrawnIn::Steps => false,
+        };
+        !out && draws_symbol_in(opts, doc, c, drawn, is)
+    };
+    let mut found = n.children().into_iter().flatten().filter(|c| draws(c)).peekable();
+    let NodeKind::Repeat(r) = &n.kind else { return found.peek().is_some() };
+    if found.peek().is_none() {
+        return false;
+    }
+    // A Template draws only the sources that share a name with an area. Each source is walked at most
+    // once, up to the first match.
+    let art: std::collections::HashSet<_> = r.drawn_art(Some(doc)).iter().map(Arc::as_ptr).collect();
+    found.any(|c| art.contains(&Arc::as_ptr(c)))
 }
 
 /// Symbol editing mode on screen: is `id` the instance editing was entered from, which is not drawn

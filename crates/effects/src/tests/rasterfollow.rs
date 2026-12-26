@@ -1179,23 +1179,36 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
 }
 
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
-/// except with an effect of the stroke that cuts to the outline of what it paints: on a path of its
-/// own that effect would cut the stroke to the path. The image of a fill moves with such an effect
-/// too, as a fill paints its path.
+/// also with an effect that cuts to the outline of what the stroke paints. The path that draws it is
+/// marked, so that the effect does not cut the stroke to the path. The image stays when such an effect
+/// of the stroke follows a Transform effect that moves it. The image of a fill moves with one there too,
+/// as a fill paints its path, and its path has no mark.
 #[test]
-fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
+fn the_moved_image_of_a_stroke_is_marked_when_an_effect_cuts_to_its_outline() {
     let rasterize = |params| fx(crate::RASTERIZE, params);
     let turn = || transform(json!({"rotate": 30}));
-    let mut hidden = fx("stylize.feather", json!({"radius": 2}));
+    let feather = || fx("stylize.feather", json!({"radius": 2}));
+    let mut hidden = feather();
     hidden.visible = false;
+    // The effects, whether the image of a stroke moves, and whether an effect cuts to its outline.
     let cases = [
-        (vec![rasterize(json!({}))], true),
-        (vec![rasterize(json!({})), hidden], true),
-        (vec![rasterize(json!({"clippingMask": true}))], false),
-        (vec![rasterize(json!({})), fx("stylize.feather", json!({"radius": 2}))], false),
-        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], false),
+        (vec![rasterize(json!({}))], true, false),
+        (vec![rasterize(json!({})), hidden.clone()], true, false),
+        (vec![rasterize(json!({"clippingMask": true}))], true, true),
+        (vec![rasterize(json!({})), feather()], true, true),
+        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], true, true),
+        (vec![feather(), rasterize(json!({}))], true, true),
+        (vec![rasterize(json!({})), turn(), hidden], true, false),
+        (vec![rasterize(json!({})), turn(), feather()], false, false),
+        (vec![rasterize(json!({})), turn(), rasterize(json!({"clippingMask": true}))], false, false),
+        (vec![rasterize(json!({"clippingMask": true})), turn(), feather()], false, false),
+        // A Transform effect that leaves the art where it is moves no image.
+        (vec![rasterize(json!({})), transform(json!({"rotate": 30, "objects": false})), feather()], true, true),
+        (vec![rasterize(json!({})), transform(json!({})), feather()], true, true),
+        // One before a geometry effect moves the art, not an image.
+        (vec![rasterize(json!({})), turn(), fx("distort.roughen", json!({})), rasterize(json!({"clippingMask": true}))], true, true),
     ];
-    for (own, moves) in cases {
+    for (own, moves, cuts) in cases {
         for stroke in [true, false] {
             let object_turns = filled(vec![own.clone()], vec![turn()]);
             let item_turns = filled(vec![own.iter().cloned().chain([turn()]).collect()], vec![]);
@@ -1206,7 +1219,10 @@ fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
                     layer.effects = effects;
                     n.appearance.items = vec![AppearanceItem::Stroke(layer)];
                 }
-                assert_eq!(!members(&n).is_empty(), moves || !stroke, "stroke {stroke}: {own:?}");
+                let group = crate::placed_image_group(&n);
+                assert_eq!(group.is_some(), moves || !stroke, "stroke {stroke}: {own:?}");
+                let marked = group.iter().filter_map(|g| g.children()).flatten().any(|c| crate::cuts_to_stroke(c));
+                assert_eq!(marked, stroke && cuts, "stroke {stroke}: {own:?}");
             }
         }
     }

@@ -1663,35 +1663,27 @@ impl Renderer {
     /// [`Self::with_widened_strokes`] grows them. `None`, for the whole canvas, when they don't
     /// follow the art of a symbol that `a` shows ([`Self::shows_unmeasured_symbol`]).
     pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        if self.shows_unmeasured_symbol(f.symbols, a) {
+        if self.shows_unmeasured_symbol(f, a) {
             return None;
         }
         let bounds = self.frame_bounds_of(f, a)?;
         Some(self.with_widened_strokes(f.symbols, f.px, a, bounds))
     }
 
-    /// Whether `n` shows, as an instance or in type, a symbol that holds itself or nests too deep
-    /// ([`SymbolBoxes::depth`]). The bounds of `n` don't follow the art of that symbol, which can
-    /// paint outside them.
-    fn shows_unmeasured_symbol(&mut self, symbols: &SymbolBoxes, n: &Node) -> bool {
+    /// Whether `n`, drawn in `f`, shows a symbol that holds itself or nests too deep
+    /// ([`SymbolBoxes::depth`]), as an instance or in type ([`crate::node_checks::draws_symbol`]). The
+    /// bounds of `n` don't follow the art of that symbol, which can paint outside them.
+    fn shows_unmeasured_symbol(&mut self, f: &Frame, n: &Node) -> bool {
+        let symbols = f.symbols;
         if symbols.document().symbols.is_empty() || !self.doc_inputs(symbols.document()).has_unmeasured_symbols(symbols) {
             return false;
         }
-        let unmeasured = |name: &str| symbols.symbol(name).is_some() && symbols.depth(name).is_none();
-        let shows = n.try_walk(&mut |n| {
-            let shows = match &n.kind {
-                NodeKind::SymbolInstance { symbol, .. } => unmeasured(symbol),
-                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|g| unmeasured(&g.symbol)),
-                _ => false,
-            };
-            if shows { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
-        });
-        shows.is_break()
+        crate::node_checks::draws_symbol(f.opts, f.doc, n, &|name: &str| symbols.symbol(name).is_some() && symbols.depth(name).is_none())
     }
 
     /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
     fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
-        if self.shows_unmeasured_symbol(f.symbols, n) {
+        if self.shows_unmeasured_symbol(f, n) {
             return None;
         }
         let bounds = self.node_bounds(f.symbols, n)?;

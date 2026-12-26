@@ -1849,6 +1849,27 @@ fn stroke_row_filters_build_only_the_outlines_their_effects_need() {
     assert_eq!(actual, expected);
 }
 
+/// The copies of a stroke's clipped image are cut to one outline of the stroke, made once.
+#[test]
+fn the_copies_of_a_strokes_clipped_image_share_its_outline() {
+    let outlines = |copies: u32| {
+        let mut doc = doc_with(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK, vec![]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let appearance = &mut doc.node_mut(id).unwrap().appearance;
+        *appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 7.0).into();
+        let raster = json!({"useDocumentResolution": true, "background": "transparent", "clippingMask": true});
+        for (id, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 8, "copies": copies}))] {
+            appearance.stroke_mut().unwrap().effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::pixels::stroke_row_outlines();
+        renderer.render(&doc, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+        super::pixels::stroke_row_outlines() - before
+    };
+    assert_eq!([1, 5].map(outlines), [1, 1]);
+}
+
 #[test]
 fn an_outer_glow_blurs_a_solid_silhouette_of_faint_art() {
     // GUARDS: the glow's strength comes from where the art is, not how opaque it is (a glow round a glow relies on it).

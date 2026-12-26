@@ -2055,17 +2055,11 @@ impl Renderer {
                 .last();
             let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
             // A brushed stroke paints its brush art, which can reach past the plain stroke.
-            let masks = clips || rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask));
+            let masks = cuts_to_outline(&rfx);
             let art = self.item_brush_area(f, n, source, item, ig, masks);
             let outline = (rasterize.is_some() || (clips && art.is_none())).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
-                AppearanceItem::Stroke(st) => {
-                    #[cfg(test)]
-                    STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
-                    let st = &*f.stroke(st);
-                    let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(ig));
-                    crate::stroke::outline(&effects::stroke::stroke_pieces(ig, st).line, st, w, f.px * 0.25)
-                }
+                AppearanceItem::Stroke(st) => stroke_silhouette(f, st, ig),
             });
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
@@ -2100,6 +2094,30 @@ impl Renderer {
                 break;
             }
         }
+    }
+
+    /// What the raster effects of the one stroke of `n`, drawn as effects of `n` on its geometry `g`
+    /// ([`effects::cuts_to_stroke`]), cut to: the outline of the stroke or of its brush art, and whether
+    /// that art can leave parts of the outline clear ([`Content::loose`]). `None` when `n`, with the
+    /// fills and strokes it paints in `paints`, paints no stroke. The places of a stage drawn one after
+    /// another at the same size share the outline of its line.
+    pub(super) fn stroke_cut(&mut self, f: &Frame, n: &Node, paints: &Node, g: &BezPath) -> Option<(Arc<BezPath>, bool)> {
+        let item = paints.appearance.items.iter().find(|i| !i.is_fill())?;
+        if let Some(brushed) = self.item_brush_area(f, paints, item, item, g, true).and_then(|art| art.outline) {
+            return Some(brushed);
+        }
+        let AppearanceItem::Stroke(st) = item else { return None };
+        let places = self.fx_places.as_ref().filter(|p| std::ptr::eq(&*p.stage, n));
+        if let Some((px, outline)) = places.and_then(|p| p.stroke.borrow().clone())
+            && (px - f.px).abs() <= f.px * 1e-9
+        {
+            return Some((outline, false));
+        }
+        let outline = Arc::new(stroke_silhouette(f, st, g));
+        if let Some(places) = places {
+            places.stroke.replace(Some((f.px, outline.clone())));
+        }
+        Some((outline, false))
     }
 
     /// Where the brush art that `item`, drawn for the item `source` of `n`, paints along `ig`
@@ -2168,6 +2186,25 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Whether one of `fx` cuts to the outline of the content: Feather, Inner Glow, or Rasterize with
+/// Create Clipping Mask.
+pub(super) fn cuts_to_outline(fx: &[RasterFx]) -> bool {
+    fx.iter().any(|fx| match fx {
+        RasterFx::Feather { .. } | RasterFx::InnerGlow { .. } => true,
+        RasterFx::Rasterize(r) => r.clipping_mask,
+        _ => false,
+    })
+}
+
+/// The outline of the line that plain stroke `st` paints along `path`, to fill non-zero.
+fn stroke_silhouette(f: &Frame, st: &vectorcraft_doc::StrokeLayer, path: &BezPath) -> BezPath {
+    #[cfg(test)]
+    STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
+    let st = &*f.stroke(st);
+    let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(path));
+    crate::stroke::outline(&effects::stroke::stroke_pieces(path, st).line, st, w, f.px * 0.25)
 }
 
 fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {

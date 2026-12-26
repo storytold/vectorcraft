@@ -357,6 +357,102 @@ fn a_symbol_that_holds_itself_draws_without_the_inner_instance() {
     }
 }
 
+/// The opacity mask of an instance can be another instance of its symbol: the mask is not art of the
+/// symbol, so it is drawn, for the instance alone, with effects and in an envelope.
+#[test]
+fn an_instance_masked_by_its_own_symbol_shows_through_the_mask() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    for what in ["plain", "blurred", "roughened", "envelope"] {
+        let d = doc(|d| {
+            let art = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), [1.0; 3]);
+            let mut n = instance_of(d, "Mark", art);
+            // The mask shows the art from x 50 on.
+            let over = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::translate((30.0, 0.0)) };
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::new(d.alloc_id(), over), true)));
+            let effect = match what {
+                "blurred" => Some(("blur.gaussian", serde_json::json!({"radius": 1}))),
+                "roughened" => Some(("distort.roughen", serde_json::json!({"size": 1}))),
+                _ => None,
+            };
+            if let Some((id, params)) = effect {
+                n.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            }
+            if what != "envelope" {
+                return n;
+            }
+            let envelope = NodeKind::Envelope {
+                content: vec![Arc::new(n)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            Node::new(d.alloc_id(), envelope)
+        });
+        let drawn = render(&d);
+        assert_near(drawn.pixel(65, 50), [1.0; 3], &format!("{what}, where the mask is white"));
+        assert_near(drawn.pixel(32, 50), B, &format!("{what}, where the mask is empty"));
+    }
+}
+
+/// A group that blends with the art below is drawn offscreen in the box of what it draws. An instance
+/// in it of a symbol that holds itself, whose art has no known box, widens it to the canvas when that
+/// instance draws or the steps of a blend can show it, not when it is hidden or left out of the frame.
+#[test]
+fn only_a_drawn_symbol_that_holds_itself_widens_the_offscreen_box_of_a_group() {
+    let whole = |what: &str| {
+        let mut left_out = None;
+        let d = doc(|d| {
+            let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::IDENTITY });
+            let mark = rect(d, Rect::new(40.0, 40.0, 50.0, 50.0), S);
+            let art = group(d, vec![mark, inner], 1.0, Blend::Normal, false);
+            let mut shown = instance_of(d, "Self", art);
+            // The square that stands for the art in the bounds of the group lies inside `square`.
+            shown.kind = NodeKind::SymbolInstance { symbol: "Self".into(), xf: Affine::translate((50.0, 50.0)) };
+            let mut hidden = shown.clone();
+            hidden.visible = false;
+            let held = match what {
+                "shown" => shown,
+                "hidden" => hidden,
+                "in a hidden group" => {
+                    let mut g = group(d, vec![shown], 1.0, Blend::Normal, false);
+                    g.visible = false;
+                    g
+                }
+                "left out" => {
+                    left_out = Some(shown.id);
+                    shown
+                }
+                // The copies of a Repeat have other ids, so they draw.
+                "left out in a repeat" => {
+                    left_out = Some(shown.id);
+                    let copies = vectorcraft_doc::RepeatSpec::radial(vec![Arc::new(shown)], 3, Some(5.0));
+                    Node::new(d.alloc_id(), NodeKind::Repeat(copies))
+                }
+                "blended" => {
+                    let mut other = hidden.clone();
+                    other.id = d.alloc_id();
+                    Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(other)], spec: Default::default() })
+                }
+                _ => panic!("{what}"),
+            };
+            let square = multiply(d);
+            group(d, vec![square, held], 0.5, Blend::Normal, false)
+        });
+        let opts = RenderOptions { hidden: left_out.into_iter().collect(), ..Default::default() };
+        OFFSCREEN_PIXELS.set(0);
+        render_with(&mut Renderer::new(), &d, &opts);
+        OFFSCREEN_PIXELS.get() >= 10_000
+    };
+    for what in ["shown", "blended", "left out in a repeat"] {
+        assert!(whole(what), "{what}");
+    }
+    for what in ["hidden", "in a hidden group", "left out"] {
+        assert!(!whole(what), "{what}");
+    }
+}
+
 /// An instance with Crop Marks, alone or after another effect, draws its symbol's art inside the
 /// marks: the instance in the group that the effect makes is not one in the symbol's own art.
 #[test]

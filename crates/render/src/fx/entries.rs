@@ -169,6 +169,9 @@ pub(crate) struct StagePlaces {
     /// The outline of the images in the group, and whether a trimmed stroke fell back to keeping its
     /// lobes in it.
     pub(super) outline: OnceCell<(PlacedOutline, bool)>,
+    /// The outline of the stage's plain stroke that its raster effects cut to
+    /// ([`Renderer::stroke_cut`]), with the pixel size of the place it was made for, in document units.
+    pub(super) stroke: RefCell<Option<(f64, Arc<BezPath>)>>,
     /// The places of the kept stages drawn inside these places.
     inside: RefCell<HashMap<StageKey, std::rc::Rc<Self>>>,
 }
@@ -187,6 +190,7 @@ impl StagePlaces {
             art: OnceCell::new(),
             reach: RefCell::default(),
             outline: OnceCell::new(),
+            stroke: RefCell::default(),
             inside: RefCell::default(),
         }
     }

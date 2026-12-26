@@ -13,7 +13,7 @@ use super::bounds::{
 use super::entries::{
     Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Made, PaintedWith, PlacedImages, PlacedReach, Reads, Shadow, ShadowEntry, StagePlaces,
 };
-use super::pixels::{FilterReach, crop_budget};
+use super::pixels::{FilterReach, crop_budget, cuts_to_outline};
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
@@ -1034,14 +1034,15 @@ impl Renderer {
         self.fx_placed = None;
         let kept = placement.as_deref();
         let slot = self.fx_place << PLACEMENT_SLOT_SHIFT;
+        let stroke = (effects::cuts_to_stroke(n) && cuts_to_outline(&rfx)).then(|| self.stroke_cut(f, n, paints, g)).flatten();
         let content = Content {
             node: n,
             owner: None,
             cache: Some(slot),
             reach,
             object: reach,
-            outline: Some((g, rule)),
-            loose: false,
+            outline: Some(stroke.as_ref().map_or((g, rule), |(outline, _)| (&**outline, FillRule::NonZero))),
+            loose: stroke.as_ref().is_some_and(|(_, loose)| *loose),
             bounds,
             kept,
             split: None,
@@ -1229,9 +1230,7 @@ impl Renderer {
             effects::raster_effects_of(self.effects_around(art).unwrap_or_else(|| effects::outer_effects(a)), a.id.0)
         };
         // Feather, Inner Glow and Rasterize with Create Clipping Mask clip to the art's outline.
-        let clipped = rfx
-            .iter()
-            .any(|x| matches!(x, RasterFx::Feather { .. } | RasterFx::InnerGlow { .. }) || matches!(x, RasterFx::Rasterize(r) if r.clipping_mask));
+        let clipped = cuts_to_outline(&rfx);
         // Around the images that a [`effects::placed_image_group`] places, they clip to the outline
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);

@@ -81,11 +81,14 @@ pub struct ImageMarks {
     /// No image that a fill's or stroke's own Rasterize effect makes is moved: the Transform effects
     /// after it move the art the image is made of.
     pub items_stay: bool,
+    /// The raster effects of the object are those of its one stroke: Feather, Inner Glow and Rasterize
+    /// with Create Clipping Mask cut to the outline of what the stroke paints, not to the path.
+    pub cuts_to_stroke: bool,
 }
 
 impl Default for ImageMarks {
     fn default() -> Self {
-        Self { draws: 1, images: 0, moves_art: Vec::new(), items_stay: false }
+        Self { draws: 1, images: 0, moves_art: Vec::new(), items_stay: false, cuts_to_stroke: false }
     }
 }
 
