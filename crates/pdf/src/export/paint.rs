@@ -5,10 +5,18 @@ use vectorcraft_effects::contour::ContourRaster;
 use super::entry::MAX_PDF14_REAL;
 use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
+use super::tile_inks::TileInks;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
     Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
+
+/// The overprint state a tiling pattern cell sets before drawing.
+pub(super) enum CellOverprint {
+    Inherit,
+    KnockOut,
+    Overprint(TileInks),
+}
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
 /// of them (its calculator function tests the stops one inside another, and viewers limit how
@@ -718,8 +726,9 @@ impl Exporter<'_> {
     /// pattern (ISO 32000-1, 8.7.3.1): one period of the tiling ([`vectorcraft_doc::PatternDef::period`],
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
-    /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
-    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
+    /// art reaches out of it. `overprint` sets the cell's initial overprint behavior.
+    /// `None` for a missing pattern, or where [`writes_tiling`] is false.
+    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine, overprint: CellOverprint) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         if !writes_tiling(def, at) {
@@ -735,6 +744,11 @@ impl Exporter<'_> {
         });
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
+        match overprint {
+            CellOverprint::Inherit => {}
+            CellOverprint::KnockOut => crate::forms::mark_cell(&mut cs, false),
+            CellOverprint::Overprint(_) => crate::forms::mark_cell(&mut cs, true),
+        }
         let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();
         let reaches_out = def.offsets_covering(cell).into_iter().any(|o| {
             let shift = def.instance_xf(o).translation();
@@ -749,7 +763,17 @@ impl Exporter<'_> {
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
+        // Each object of a non-isolated knockout group covers those before it and overprints what is
+        // below the group.
+        let covers = matches!(overprint, CellOverprint::Overprint(TileInks::Covered));
+        if covers {
+            cs.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+            self.masked = true;
+        }
         self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
+        if covers {
+            cs.pop();
+        }
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
@@ -983,7 +1007,7 @@ impl Exporter<'_> {
             return;
         }
         if let Ok(Some(raster)) = raster
-            && self.write_contour_image(s, paint, g, style, raster).is_some()
+            && self.write_contour_image(s, paint, g, style, raster, page).is_some()
         {
             return;
         }
@@ -1000,7 +1024,7 @@ impl Exporter<'_> {
                 self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
-            self.draw_contour(s, &paint, style, |ex, s| {
+            self.draw_contour(s, &paint, style, page, |ex, s| {
                 let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
@@ -1015,16 +1039,18 @@ impl Exporter<'_> {
         s: &mut Surface,
         paint: &Paint,
         (opacity, mode, overprint): (f32, BlendMode, PaintOverprint),
+        page: Rect,
         draw: impl FnOnce(&mut Self, &mut Surface),
     ) {
         overprint.draw(self, s, paint, |ex, s| {
+            let overprints = ex.overprints_on(s, mode);
             let blended = mode != BlendMode::Normal;
             let translucent = opacity < 1.0;
             if blended {
                 s.push_blend_mode(blend(mode));
             }
             if translucent {
-                s.push_opacity(norm(opacity));
+                ex.push_paint_opacity(s, page, opacity, overprints);
             }
             draw(ex, s);
             if translucent {
@@ -1043,6 +1069,7 @@ impl Exporter<'_> {
         g: &vectorcraft_color::GradientPaint,
         style: (f32, BlendMode, PaintOverprint),
         mut raster: ContourRaster,
+        page: Rect,
     ) -> Option<()> {
         if !raster.has_visible_samples {
             return Some(());
@@ -1073,7 +1100,7 @@ impl Exporter<'_> {
         }
         self.warn("contour gradients are exported as raster images");
         self.warn_spot_image(g);
-        self.draw_contour(s, paint, style, |_, s| {
+        self.draw_contour(s, paint, style, page, |_, s| {
             if let Some(clip) = &clip {
                 s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
             }

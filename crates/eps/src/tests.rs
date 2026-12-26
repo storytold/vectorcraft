@@ -10,6 +10,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, Ima
 use crate::*;
 
 mod nested_patterns;
+mod overprint_tiles;
 mod scaled_patterns;
 
 /// A 200 × 200 pt document whose first layer holds what `nodes` makes.

@@ -31,6 +31,21 @@ use crate::{Document, SymbolBoxes, swatches};
 /// The most pattern tiles drawn one inside another, on the canvas and in every file format. A
 /// pattern inside that many tiles is drawn in one paint ([`PatternDef::stand_in_paint`]).
 pub const MAX_TILE_DEPTH: u32 = 4;
+/// The most objects an export compares to tell how those in the tiles of an overprinting pattern overlap.
+pub const MAX_COMPARED_TILE_OBJECTS: usize = 512;
+/// The most objects an export looks at in a pattern's art for that, those in its symbols included.
+pub const MAX_SEARCHED_TILE_OBJECTS: usize = 1 << 14;
+/// The deepest groups and symbols of a pattern's art are looked into for that.
+pub const MAX_SEARCHED_TILE_LEVELS: usize = 32;
+/// How far the boxes of two objects in a pattern's tiles reach into each other before the objects
+/// overlap: more than rounding moves the shared side of two boxes. A pattern can be placed at a large
+/// scale.
+pub const TOUCHING_TILE_OBJECTS: f64 = 1e-9;
+/// [`TOUCHING_TILE_OBJECTS`] for tiles drawn up to `stretch` times as large: an overlap that shows on
+/// the page counts, down to the distances that rounding makes.
+pub fn touching_tile_objects(stretch: f64) -> f64 {
+    (TOUCHING_TILE_OBJECTS / stretch.max(1.0)).max(1e-13)
+}
 /// What an export says about the patterns nested past [`MAX_TILE_DEPTH`].
 pub const NESTED_WARNING: &str = "patterns nested more than 4 deep are written as one color";
 /// What an export of a separation's plate says about those it has no color for

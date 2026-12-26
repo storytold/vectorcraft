@@ -102,7 +102,8 @@ impl Exporter<'_> {
         let t = filled.as_ref().unwrap_or(t);
         let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
         if let Some(fl) = faded {
-            s.push_opacity(norm(fl.opacity));
+            let overprints = self.overprints_on(s, BlendMode::Normal);
+            self.push_paint_opacity(s, page, fl.opacity, overprints);
         }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
