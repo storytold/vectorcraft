@@ -2321,13 +2321,14 @@ pub(crate) fn separate_clipping_pieces(
     outlined: &dyn Fn(NodeId) -> bool,
 ) -> Result<Option<SeparatedPieces>, SeparateClippingPiecesError> {
     let Clips::Part { holder, live: None } = clips_by(d, id) else { return Ok(None) };
-    let Some(mut shown) = d.node(holder).cloned() else { return Ok(None) };
-    let Some(first) = shown.children_mut().and_then(|children| children.first_mut()) else { return Ok(None) };
-    let source = first.clone();
-    let first = Arc::make_mut(first);
-    if !matches!(first.kind, NodeKind::Group { .. }) || !first.clips_as_type() {
+    let Some(holder_node) = d.node(holder) else { return Ok(None) };
+    let Some(source) = holder_node.children().and_then(|children| children.first()) else { return Ok(None) };
+    if !matches!(source.kind, NodeKind::Group { .. }) || !source.clips_as_type() {
         return Ok(None);
     }
+    let mut shown = holder_node.clone();
+    let Some(first) = shown.children_mut().and_then(|children| children.first_mut()) else { return Ok(None) };
+    let first = Arc::make_mut(first);
     let mut stays = false;
     let mut hidden = HashSet::new();
     let mut progresses = false;
@@ -2353,7 +2354,7 @@ pub(crate) fn separate_clipping_pieces(
     }
     let Some(mut separated) = effects::separate_clipping_text_paint(&shown, true) else { return Ok(None) };
     let region = clipping_group_mut(&mut separated, clip).ok_or(SeparateClippingPiecesError::KeepLinkedPaint)?;
-    if (stays && !stays_apart(d, &source, outlined)) || !keep_clip_paint(region, &source, outlined, &copied, stays) {
+    if (stays && !stays_apart(d, source, outlined)) || !keep_clip_paint(region, source, outlined, &copied, stays) {
         return Err(SeparateClippingPiecesError::KeepLinkedPaint);
     }
     region.extras_mut().clip_pieces = stays;

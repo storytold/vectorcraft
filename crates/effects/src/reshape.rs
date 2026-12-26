@@ -672,6 +672,36 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
     rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer))
 }
 
+/// Whether any type that shapes the region clipping path `n` clips to has a nonempty outline, the
+/// source type of its live members included. `None` if the outliner declines type needed for the check.
+fn type_reveals_clip(n: &Node, outline: &dyn Fn(&Node) -> Option<Node>) -> Option<bool> {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        let mut reveals = false;
+        outline(n)?.walk(&mut |piece| {
+            reveals |= match &piece.kind {
+                NodeKind::Group { .. } => false,
+                NodeKind::Path { path, .. } => !path.is_empty(),
+                _ => true,
+            };
+        });
+        return Some(reveals);
+    }
+    if vectorcraft_doc::live::is_live(n) {
+        for source in n.children().into_iter().flatten() {
+            if type_reveals_clip(source, outline)? {
+                return Some(true);
+            }
+        }
+        return Some(false);
+    }
+    for (_, member) in crate::clip::clip_members(n) {
+        if type_reveals_clip(member, outline)? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// `n`, a live object in an instance's art, evaluated so that the instance's fill and stroke effects
 /// reach what it draws: the canvas outlines the type in it, and print does through its outliner.
 /// Both mark the filled paths that were character strokes, or strokes an envelope with Distort
@@ -700,23 +730,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     // type, so its effects reshape the bent region and the bent paint alike.
     let separate_type_clip = |node: &Node| {
         let first = node.children()?.first()?;
-        let mut types = vec![];
-        if first.clips_as_type() {
-            first.walk(&mut |c| types.extend(matches!(c.kind, NodeKind::Text(_)).then_some(c)));
-        } else {
-            types.push(&**first);
-        }
-        let mut reveals = false;
-        for t in types {
-            outline(t, 0, true)?.walk(&mut |piece| {
-                reveals |= match &piece.kind {
-                    NodeKind::Group { .. } => false,
-                    NodeKind::Path { path, .. } => !path.is_empty(),
-                    _ => true,
-                };
-            });
-        }
-        if reveals || first.clip_shapes(None).iter().any(|(path, _)| !path.elements().is_empty()) {
+        if type_reveals_clip(first, &|t| outline(t, 0, true))? || first.clip_shapes(None).iter().any(|(path, _)| !path.elements().is_empty()) {
             return separate_type_paint(node);
         }
         let paint = first.clip_paint();
@@ -11212,6 +11226,39 @@ mod row_effect_transfer_tests {
         let mut kept = false;
         result.walk(&mut |n| kept |= n.clips() && n.children().unwrap().iter().skip(1).any(|c| c.id == clipped.id));
         assert!(kept);
+    }
+
+    #[test]
+    fn print_clip_preflight_outlines_only_type_needed_to_check_the_region() {
+        let text = |id| Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "", Default::default())))));
+        let mut hidden = text(1);
+        Arc::make_mut(&mut hidden).visible = false;
+        let mut nested = Node::group(NodeId(4), vec![text(2), text(3)]);
+        nested.set_clips(true);
+        let mut mask = Node::group(NodeId(7), vec![hidden, Arc::new(nested), text(5), text(6)]);
+        mask.extras_mut().clip_pieces = true;
+
+        let outlined = RefCell::new(vec![]);
+        let outline = |n: &Node| {
+            outlined.borrow_mut().push(n.id);
+            if n.id == NodeId(2) {
+                Some(Node::group(n.id, vec![]))
+            } else {
+                Some(Node::path(n.id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default()))
+            }
+        };
+        assert_eq!(type_reveals_clip(&mask, &outline), Some(true));
+        assert_eq!(outlined.borrow().as_slice(), &[NodeId(2), NodeId(5)]);
+
+        let source = Node::new(NodeId(8), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", Default::default()))));
+        let repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 5.0, 5.0);
+        let repeat = Arc::new(Node::new(NodeId(9), NodeKind::Repeat(repeat)));
+        let mut mask = Node::group(NodeId(10), vec![text(2), repeat]);
+        mask.extras_mut().clip_pieces = true;
+
+        outlined.borrow_mut().clear();
+        assert_eq!(type_reveals_clip(&mask, &outline), Some(true));
+        assert_eq!(outlined.borrow().as_slice(), &[NodeId(2), NodeId(8)], "the type in the repeat counts");
     }
 
     #[test]
