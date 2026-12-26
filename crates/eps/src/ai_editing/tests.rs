@@ -22693,21 +22693,35 @@ fn type_that_effects_put_in_a_group_keeps_its_text_variable() {
 /// data set can't change: none of them has the text variable, and the save says so.
 #[test]
 fn copies_of_type_partly_written_as_outlines_have_no_text_variable() {
-    let (mut doc, id) = bound_type_doc();
     let long = format!("A{}", " ".repeat(900_000));
-    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 10.0), &long, style(8.0, Color::BLACK));
-    let n = doc.node_mut(id).unwrap();
-    n.kind = NodeKind::Text(Box::new(t));
+    let story = || vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 10.0), &long, style(8.0, Color::BLACK));
+    let put_stories = |doc: &mut Document, count: usize| {
+        for _ in 0..count {
+            let n = text_node(doc, story());
+            put(doc, n);
+        }
+    };
+    // How many of these stories the text document has room for.
+    let mut full = Document::new(200.0, 100.0);
+    put_stories(&mut full, 9);
+    let fit = program(&full).matches("/AI11Text :").count();
+    assert!((2..9).contains(&fit), "{fit}");
+
+    // Other type leaves room for one of the three copies.
+    let (mut doc, id) = bound_type_doc();
+    let mut n = Arc::unwrap_or_clone(doc.remove(id).unwrap());
+    n.kind = NodeKind::Text(Box::new(story()));
     n.appearance.effects = vec![
         vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true },
-        fx("distort.transform", serde_json::json!({"moveV": 20.0, "copies": 8})),
+        fx("distort.transform", serde_json::json!({"moveV": 20.0, "copies": 2})),
     ];
+    put_stories(&mut doc, fit - 1);
+    put(&mut doc, n);
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
     assert!(out.warnings.iter().any(|w| w == writer::BINDINGS), "{:?}", out.warnings);
     let back = read_back(&doc);
-    let typed = type_objects(&back).len();
-    assert!((1..9).contains(&typed), "some copies are type: {typed}");
+    assert_eq!(type_objects(&back).len(), fit, "one copy is type");
     assert_eq!(back.variables.objects_of("name"), []);
     assert_eq!(back.variables.objects_of("show").len(), 1);
 }
