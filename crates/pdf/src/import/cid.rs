@@ -127,10 +127,33 @@ fn glyph_deviation(face: &vectorcraft_text::FontFace, text: &str, o: &craft::pdf
     }
 }
 
-/// The face of `face`'s family that draws glyph `o` (for `text`): `face` itself, or the style whose
-/// glyph is closest (a variable font's named instances, or a family whose PostScript names don't
-/// tell its styles apart, draw a character differently in each style). `None`: no style of the
-/// family has that glyph, so the font isn't the installed one.
+/// How far a glyph may be from the named style's (thousandths of an em) and still be that style's:
+/// another version of a font redraws letters a little, and one letter's box barely tells styles
+/// apart.
+const OWN_STYLE_TOLERANCE: f64 = 5.0;
+
+/// How close another style's glyph must be to count as the very glyph the file draws.
+const EXACT_GLYPH: f64 = 0.5;
+
+/// The face to take, each given with its [`glyph_deviation`]: the closest of the named face (`own`)
+/// and the other `versions` of its style. One of the other `styles` wins only if it is closer and
+/// either that face is beyond [`OWN_STYLE_TOLERANCE`] or the style's glyph is exact.
+fn closest_face<T>(own: Option<(f64, T)>, versions: impl Iterator<Item = (f64, T)>, styles: impl Iterator<Item = (f64, T)>) -> Option<T> {
+    fn closer<T>(best: Option<(f64, T)>, next: (f64, T)) -> Option<(f64, T)> {
+        if best.as_ref().is_none_or(|(b, _)| next.0 < *b) { Some(next) } else { best }
+    }
+    let named = versions.fold(own, closer);
+    let other = styles.fold(None, closer);
+    match (named, other) {
+        (Some((n, f)), Some((o, g))) => Some(if o < n && (n > OWN_STYLE_TOLERANCE || o <= EXACT_GLYPH) { g } else { f }),
+        (named, other) => named.or(other).map(|(_, f)| f),
+    }
+}
+
+/// The face of `face`'s family that draws glyph `o` (for `text`): `face` itself (or another version
+/// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
+/// whose PostScript names don't tell its styles apart, draw a character differently in each style).
+/// `None`: no style of the family has that glyph, so the font isn't the installed one.
 pub(super) fn matching_face(
     face: &Arc<vectorcraft_text::FontFace>,
     text: &str,
@@ -147,16 +170,13 @@ pub(super) fn matching_face(
     let versions = db.versions(face).into_iter().skip(1).take(16);
     let styles =
         db.styles(&face.family).into_iter().filter(|s| !s.eq_ignore_ascii_case(&face.style)).take(64).filter_map(|s| db.face(&face.family, &s));
-    let others = versions.chain(styles);
-    let mut best = own.map(|d| (d, face.clone()));
-    for f in others {
-        if let Some(d) = glyph_deviation(&f, text, o, vertical)
-            && best.as_ref().is_none_or(|(b, _)| d < *b)
-        {
-            best = Some((d, f));
+    let measured = |f: Arc<vectorcraft_text::FontFace>| {
+        if db.is_document_face(f.id()) {
+            return None;
         }
-    }
-    best.map(|(_, f)| f)
+        glyph_deviation(&f, text, o, vertical).map(|d| (d, f))
+    };
+    closest_face(own.map(|d| (d, face.clone())), versions.filter_map(measured), styles.filter_map(measured))
 }
 
 /// The characters a glyph no mapping names is looked for among (#811): those single-byte fonts
@@ -220,6 +240,27 @@ pub(crate) fn unify_radical(c: char) -> char {
 pub(super) struct FontInfo {
     pub(super) family: String,
     pub(super) style: String,
-    /// The installed face of its PostScript name.
+    /// The face of its name. Fonts that the PDF carries use only installed faces here.
     pub(super) face: Option<Arc<vectorcraft_text::FontFace>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closest_face;
+
+    fn pick(own: f64, versions: &[(f64, &'static str)], styles: &[(f64, &'static str)]) -> Option<&'static str> {
+        closest_face(Some((own, "own")), versions.iter().copied(), styles.iter().copied())
+    }
+
+    #[test]
+    fn the_named_style_wins_unless_another_clearly_fits_better() {
+        // Another version of the font: a slightly closer style doesn't take the text.
+        assert_eq!(pick(2.0, &[], &[(1.0, "bold")]), Some("own"));
+        // The named style's glyph doesn't fit, or another style draws the very glyph.
+        assert_eq!(pick(20.0, &[], &[(8.0, "medium"), (1.0, "bold")]), Some("bold"));
+        assert_eq!(pick(4.0, &[], &[(0.0, "bold")]), Some("bold"));
+        // The closest installed version of the named style is still taken.
+        assert_eq!(pick(3.0, &[(1.0, "old")], &[(0.8, "bold")]), Some("old"));
+        assert_eq!(closest_face(None, std::iter::empty(), [(30.0, "bold")].into_iter()), Some("bold"));
+    }
 }

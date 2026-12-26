@@ -54,7 +54,7 @@ fn a_reply_keeps_a_relative_path_it_was_given() {
 fn hiding(hidden: &[(&str, &str)], readable: &[&str]) -> super::Hiding {
     let mut hidden: Vec<(String, String)> = hidden.iter().map(|(id, shown)| (id.to_string(), shown.to_string())).collect();
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), sent: Vec::new(), folders: Vec::new() }
+    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), ..Default::default() }
 }
 
 /// [`super::hide_library_ids`] on `reply`, under a read root made for `tag`.
@@ -410,6 +410,270 @@ fn recorded_steps_filter_only_unreadable_locations() {
         json!({"commands": [{"command": "document.save", "params": {}}]}),
     ];
     assert_eq!(filtered, want);
+}
+
+/// Under a read root, a recorded step loses the relative paths outside it that `dxf.xrefPaths` gives by
+/// the names of the external references, also inside a `command.batch` step, and keeps those inside it.
+#[test]
+fn recorded_steps_leave_out_unreadable_xref_paths() {
+    let base = crate::tests_folder::Folder::new("recorded-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let dxf = json!({"fit": true, "xrefPaths": {"Plan": "private/plan.dxf", "folder": "private/folder.dxf", "Rooms": inside}});
+    let mut place = json!({"path": inside, "dxf": dxf});
+    let mut batch = json!({"commands": [{"command": "document.open", "params": place}]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("file.place", place.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("command.batch", batch.as_object_mut().unwrap());
+    });
+    let want = json!({"path": inside, "dxf": {"fit": true, "xrefPaths": {"Rooms": inside}}});
+    assert_eq!(place, want);
+    assert_eq!(batch, json!({"commands": [{"command": "document.open", "params": want}]}));
+}
+
+/// Under a read root, a recorded step's dialog field loses a `value` outside it when its `field` names a
+/// path param, alone or in a `fields` list, and keeps one inside it, a web link in a `file` field and the
+/// value of any other field.
+#[test]
+fn recorded_steps_read_a_dialog_fields_value_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("recorded-dialog");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let mut one = json!({"field": "path", "value": "private/plan.dxf"});
+    let mut list = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Plan": "private/plan.dxf", "Rooms": inside}},
+        {"field": "paths", "value": ["private/plan.dxf", inside]},
+        {"field": "path", "value": inside},
+        {"field": "path", "value": "https://plans/e.dxf"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("ui.dialog.set", one.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("ui.dialog.set", list.as_object_mut().unwrap());
+    });
+    assert_eq!(one, json!({"field": "path"}));
+    let want = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Rooms": inside}},
+        {"field": "paths", "value": [inside]},
+        {"field": "path", "value": inside},
+        {"field": "path"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    assert_eq!(list, want);
+}
+
+/// The dialog fields that hold a path under a name no command takes as a param, and the scratch disk
+/// preferences, are read as paths in a reply and in a recorded step; a scratch disk choice is not one.
+#[test]
+fn a_dialog_field_that_is_no_commands_param_holds_a_path() {
+    let base = crate::tests_folder::Folder::new("dialog-own-paths");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for field in ["chosen", "picks"] {
+            let mut step = json!({"field": field, "value": ["private/job", null]});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field, "value": [null]}));
+        }
+        for field in ["devicePath", "ppd.path", "searchFolder", "texturePath", "scratchPrimary", "scratchSecondary"] {
+            let mut step = json!({"field": field, "value": "private/job"});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field}));
+        }
+        let mut choice = json!({"field": "scratchPrimary", "value": "Startup"});
+        super::leave_out_unreadable_step("ui.dialog.set", choice.as_object_mut().unwrap());
+        assert_eq!(choice, json!({"field": "scratchPrimary", "value": "Startup"}));
+    });
+}
+
+/// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,
+/// also inside a `command.batch` step, and loses a path (a colon-separated one on Windows too) or a `file:`
+/// URL there and a URL in a param that takes only files.
+#[test]
+fn recorded_steps_keep_a_web_link_where_links_are_taken() {
+    let base = crate::tests_folder::Folder::new("recorded-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let link = json!({"file": "https://example.com/lib/b.js"});
+    let steps = [
+        ("svgInteractivity.addFile", link.clone(), link.clone()),
+        ("svgInteractivity.removeFile", link.clone(), link.clone()),
+        ("svgInteractivity.addFile", json!({"file": "private/g.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "file:///outside/root/a.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients:menu.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients/menu.js"}), json!({})),
+        // A listed scheme needs no `//`; an unlisted name before a colon may be a disk's.
+        ("svgInteractivity.addFile", json!({"file": "data:text/javascript,go()"}), json!({"file": "data:text/javascript,go()"})),
+        ("svgInteractivity.addFile", json!({"file": "acme:menu.js"}), json!({})),
+        ("document.open", json!({"path": "private://plans/f.dxf"}), json!({})),
+    ];
+    let batch = |params: fn(&(&str, Value, Value)) -> Value| {
+        let commands: Vec<Value> = steps.iter().map(|step| json!({"command": step.0, "params": params(step)})).collect();
+        json!({"commands": commands})
+    };
+    let mut batched = batch(|step| step.1.clone());
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for (command, params, want) in &steps {
+            let mut params = params.clone();
+            super::leave_out_unreadable_step(command, params.as_object_mut().unwrap());
+            assert_eq!(params, *want, "{command}");
+        }
+        super::leave_out_unreadable_step("command.batch", batched.as_object_mut().unwrap());
+    });
+    assert_eq!(batched, batch(|step| step.2.clone()));
+}
+
+/// Inside `xrefPaths`, `field` and `value` are names of external references, not a dialog field: a URL-like
+/// path under `value` is hidden in a reply and left out of a recorded step, as the other references' are.
+/// In a data set's `values` they are names of variables, whose text stays.
+#[test]
+fn members_named_field_and_value_are_not_a_dialog_field() {
+    let base = crate::tests_folder::Folder::new("named-field-value");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut params = json!({"dxf": {"xrefPaths": {"field": "file", "value": "https://plans/f.dxf"}}});
+    let sent_params = json!({"command": "document.open", "params": params});
+    let variables = json!({"values": {"field": "searchFolder", "value": "Summer/Sale"}});
+    let mut data_set = variables.clone();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"command": "dataset.set", "params": data_set}), &mut sent);
+        assert_eq!(sent, []);
+        super::leave_out_unreadable_step("dataset.set", data_set.as_object_mut().unwrap());
+        super::sent_paths(&sent_params, &mut sent);
+        super::leave_out_unreadable_step("document.open", params.as_object_mut().unwrap());
+    });
+    assert_eq!(data_set, variables);
+    assert_eq!(sent, [("loaded/https://plans/f.dxf".to_string(), "loaded/f.dxf".to_string())]);
+    assert_eq!(params, json!({"dxf": {"xrefPaths": {}}}));
+}
+
+/// A relative path outside the read root that a request gives in `dxf.xrefPaths` is hidden in its
+/// reply as one under `path` is.
+#[test]
+fn a_reply_hides_the_xref_paths_the_request_sent() {
+    let sent = json!({"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": "private/plan.dxf"}}}});
+    let mut reply = json!({"error": "can't read private/plan.dxf"});
+    let base = crate::tests_folder::Folder::new("sent-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::Hiding::default().hide(&mut reply, &sent));
+    assert_eq!(reply["error"], "can't read plan.dxf");
+}
+
+/// The `value` a request gives a dialog's path field counts as that field's param, alone or in a
+/// `fields` list: its relative paths outside the read root are hidden, also as the absolute paths the
+/// dialog keeps. The value of another field is not a path.
+#[test]
+fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("dialog-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf"}});
+    let list = json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}]});
+    let kept = std::path::absolute("private/plan.dxf").unwrap().to_string_lossy().into_owned();
+    let mut reply = json!({"result": {"dialog": {"fields": {"xrefPaths": {"Plan": kept}}}}});
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&list, &mut sent);
+        super::Hiding::default().hide(&mut reply, &one);
+    });
+    assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
+    assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
+}
+
+/// A plug-in's text param named as a path field of the app's own dialogs is text in a reply, in the plug-in
+/// effect's dialog and in a filter's own dialog. The Glass effect's `texturePath` is a path, and so is a
+/// plug-in's `path`.
+#[test]
+fn a_plug_ins_param_named_as_a_dialogs_path_field_is_text_in_a_reply() {
+    use vectorcraft_plugins::wat as tpl;
+    let base = crate::tests_folder::Folder::new("plug-in-fields");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let text = r#"{"type":"string","default":"","label":"Text"}"#;
+    let params = format!(r#"{{"texturePath":{text},"searchFolder":{text},"path":{text}}}"#);
+    for (id, kind) in [("test.ui.replyeffect", "effect"), ("test.ui.replyfilter", "filter")] {
+        let wasm = wat::parse_str(tpl::module(&tpl::manifest(id, kind, &params), tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    }
+    let mut shown = |command: &str, params: Value, fields: &[&str]| {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run(command, params).unwrap();
+        let sets: Vec<Value> = fields.iter().map(|field| json!({"field": field, "value": format!("private/{field}")})).collect();
+        let request = json!({"fields": sets, "action": "cancel"});
+        let ctx = app.ui_ctx.clone().expect("a window");
+        let (request, _) = ControlRequest::new("ui.dialog.set", request);
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || handle(&mut app, &ctx, &request));
+        let Reply::Done(reply) = reply else { panic!("expected immediate reply") };
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let set = &reply["result"]["dialog"]["fields"];
+        fields.iter().map(|field| set[*field].as_str().unwrap_or_else(|| panic!("{field}: {reply}")).to_owned()).collect::<Vec<_>>()
+    };
+    let all = ["texturePath", "searchFolder", "path"];
+    let effect = shown("effect.dialog", json!({"effect": "plugin.test.ui.replyeffect", "item": null}), &all);
+    let filter = shown("plugin.dialog", json!({"id": "test.ui.replyfilter"}), &all);
+    let glass = shown("effect.dialog", json!({"effect": "distort.glass", "item": null}), &["texturePath"]);
+    for id in ["test.ui.replyeffect", "test.ui.replyfilter"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+    assert_eq!(effect, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(filter, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(glass, ["texturePath"]);
+    // A path sent as a field's name is still hidden, since a refusal may repeat it.
+    let outside = std::path::absolute("private/secret.svg").unwrap().to_string_lossy().into_owned();
+    let sent = super::without_own_fields(&json!({"fields": [{"field": outside, "value": 1}]}));
+    let mut paths = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::sent_paths(&sent, &mut paths));
+    assert_eq!(paths, [(format!("loaded/{outside}"), "loaded/secret.svg".to_string())]);
+}
+
+/// A URL of any scheme but `file:` in a dialog's `file` field or in the `file` param of a command that
+/// takes links is not a path, so a reply shows it whole. A path or a `file:` URL there, and a URL in a
+/// param that takes only files, is a path.
+#[test]
+fn a_web_link_where_links_are_taken_is_not_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("sent-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"field": "file", "value": "https://example.com/lib/b.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "HTTP://example.com/lib/d.js"}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "https://example.com/lib/b.js"}}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.removeFile", "params": {"file": " ftp://example.com/lib/b.js"}}), &mut sent);
+        assert_eq!(sent, []);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "private/g.js"}}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "FILE:///outside/root/a.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "path", "value": "https://plans/e.dxf"}), &mut sent);
+        super::sent_paths(&json!({"command": "document.open", "params": {"path": "private://plans/f.dxf"}}), &mut sent);
+    });
+    let names: Vec<&str> = sent.iter().map(|(_, shown)| shown.as_str()).collect();
+    assert_eq!(names, ["loaded/g.js", "loaded/a.js", "loaded/e.dxf", "loaded/f.dxf"], "{sent:?}");
+}
+
+/// A request only reads the files `dxf.xrefPaths` gives, and a dialog field may name a file that is only
+/// read, so neither counts as a file the request wrote inside the write roots; a command's `path` does.
+#[test]
+fn xref_paths_and_dialog_values_are_not_written_paths() {
+    let base = crate::tests_folder::Folder::new("written-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&*base]).unwrap();
+    let xref = base.join("plan.dxf").to_string_lossy().into_owned();
+    let out = base.join("out.svg").to_string_lossy().into_owned();
+    let sent = json!({"commands": [
+        {"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": xref}}}},
+        {"field": "xrefPaths", "value": {"path": xref}},
+        {"field": "path", "value": xref},
+        {"command": "document.save", "params": {"path": out}},
+    ]});
+    let mut given = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::written_paths(&sent, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
+    });
+    assert_eq!(given, [out]);
 }
 
 /// A request's relative path outside the read root is hidden in a reply where the command it calls
@@ -1290,6 +1554,34 @@ fn the_method_table_routes_each_method_and_checks_its_params() {
     assert_eq!(app.view().map(|v| v.zoom), Some(crate::state::zoom_from_display_percent(100.0, app.print_ppi())));
 }
 
+/// A request whose params are not an object is refused with the kind of value they are, and none of
+/// their content, for the app's own commands, the engine's, and a save or an export; null params
+/// stay none given.
+#[test]
+fn requests_refuse_params_that_are_not_an_object() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let preview = app.ui.image_trace_preview;
+    for method in ["engine.execute", "ui.menu.invoke"] {
+        for (id, params, got) in [("imageTrace.preview", json!("off"), "a string"), ("prefs.reset", json!(["General"]), "an array")] {
+            let r = input_request(&mut app, method, json!({"command": id, "params": params}));
+            let refused = format!("invalid parameters for `{id}`: the params must be an object, not {got}");
+            assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method}");
+        }
+    }
+    assert_eq!(app.ui.image_trace_preview, preview, "the preview does not toggle");
+    assert_eq!(app.session.execute("prefs.get", &json!({"key": "usePreviewBounds"})).unwrap(), json!(true), "nothing is reset");
+    for (method, id) in [("app.save", "document.save"), ("app.export", "document.export")] {
+        let r = input_request(&mut app, method, json!([1]));
+        let refused = format!("invalid parameters for `{id}`: the params must be an object, not an array");
+        assert_eq!((&r["ok"], &r["error"]), (&json!(false), &json!(refused)), "{method}");
+    }
+    let r = input_request(&mut app, "engine.execute", json!({"command": "imageTrace.preview", "params": null}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.ui.image_trace_preview, !preview);
+}
+
 /// `ui.inspect` gives the measured density of the main window's display and the points an inch
 /// takes at 100% while Display Print Size at 100% Zoom is on, and neither with it off (#9051).
 #[test]
@@ -1361,8 +1653,36 @@ fn synthetic_pointer_rejects_a_backquote_that_is_not_a_boolean() {
     }
 }
 
-/// `ui.pointer` refuses an unknown event kind, a pen value or `space` of the wrong type, or a
-/// screen-space event with no canvas, before any of the packet's events runs.
+/// `ui.pointer` refuses a release without coordinates and leaves the drag as it was, so a release
+/// with them ends it where one sent alone would.
+#[test]
+fn synthetic_pointer_refuses_a_release_without_coordinates_and_keeps_the_drag() {
+    let left_after_drag = |refused_release: bool| {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "selection"}))["ok"], true);
+        let drag = json!({"events": [{"kind": "down", "x": 125, "y": 125}, {"kind": "drag", "x": 145, "y": 125}]});
+        let r = input_request(&mut app, "ui.pointer", drag);
+        assert_eq!(r["ok"], true, "{r}");
+        if refused_release {
+            let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "up"}]}));
+            assert_eq!(r["ok"], false, "{r}");
+            assert!(r["error"].as_str().is_some_and(|e| e.contains("pointer event needs numeric `x`")), "{r}");
+        }
+        let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "up", "x": 145, "y": 125}]}));
+        assert_eq!(r["ok"], true, "{r}");
+        app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().x0
+    };
+    let moved = left_after_drag(false);
+    assert!(moved > 100.0, "the drag moves the rectangle to the right: {moved}");
+    assert_eq!(left_after_drag(true), moved);
+}
+
+/// `ui.pointer` refuses an unknown event kind, a missing or malformed coordinate, a pen value or
+/// `space` of the wrong type, or a screen-space event with no canvas, before any of the packet's
+/// events runs.
 #[test]
 fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
@@ -1374,6 +1694,9 @@ fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
     let moves = [json!({"kind": "down", "x": 125, "y": 125}), json!({"kind": "drag", "x": 145, "y": 125}), json!({"kind": "up", "x": 145, "y": 125})];
     for (last, error) in [
         (json!({"kind": "wiggle", "x": 145, "y": 125}), "unknown pointer kind `wiggle`"),
+        (json!({"kind": "move", "y": 125}), "pointer event needs numeric `x`"),
+        (json!({"kind": "move", "x": 145, "y": null}), "pointer event needs numeric `y`"),
+        (json!({"kind": "move", "x": "145", "y": 125}), "pointer event needs numeric `x`"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": "screen"}), "no canvas yet"),
         (json!({"kind": "move", "x": 145, "y": 125, "pressure": "bad"}), "`pressure` must be a number"),
         (json!({"kind": "move", "x": 145, "y": 125, "holdMs": "800"}), "`holdMs` must be a number"),
@@ -1410,6 +1733,25 @@ fn pointer_replies_name_the_key_object() {
     };
     assert_eq!(click(&mut app), Some(b), "a click on a selected object makes it the key");
     assert_eq!(click(&mut app), Some(Value::Null), "a click on the key again lets it go");
+}
+
+/// One `ui.pointer` request that clicks off the selected object and then on it again ends the Color panel's picked mode,
+/// as two requests do. A click on the object alone keeps the selection and the mode.
+#[test]
+fn a_pointer_request_that_leaves_and_restores_the_selection_ends_the_picked_color_mode() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    assert_eq!(app.run("ui.colorPanel", json!({"mode": "cmyk"})).unwrap()["shown"], "cmyk");
+    let click = |at: f64| [json!({"kind": "down", "x": at, "y": at}), json!({"kind": "up", "x": at, "y": at})];
+    for (events, shown) in [(click(30.0).to_vec(), "cmyk"), ([click(150.0), click(30.0)].concat(), "rgb")] {
+        let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(app.session.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(id)]);
+        assert_eq!(app.run("ui.colorPanel", json!({})).unwrap()["shown"], shown, "{events:?}");
+    }
 }
 
 /// A Shape Builder click on a large selection merges on another thread: the frames go on, and

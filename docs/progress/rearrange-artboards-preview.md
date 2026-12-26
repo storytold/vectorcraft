@@ -1,0 +1,3 @@
+# Preview in Rearrange All Artboards
+
+The Rearrange All Artboards dialog has a Preview checkbox (#14245), which is VectorCraft's own. The checkbox is off when the dialog opens. While it is on, the artboards on the canvas follow Layout, Layout Order, Columns, Spacing and Move Artwork with Artboard. OK keeps the result as one undo step, or records none when nothing moved. Cancel, or turning the checkbox off, puts the artboards and their art back without a history step. With the checkbox off, the settings apply on OK only. Rearrange for the selected artboards has no Preview checkbox: it already outlines the result at the pointer and waits for a click.

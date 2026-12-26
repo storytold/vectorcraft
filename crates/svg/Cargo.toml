@@ -38,6 +38,7 @@ craft-image-codecs = { workspace = true }
 data-url = "0.3.2"
 # Colour / transform / length parsing for the <text> fallback (MIT OR Apache-2.0; already used by usvg).
 svgtypes = "0.16"
+# The style sheet reader usvg uses. The workspace patches it with craft-libs' copy, which has `StyleSheet::truncated`.
 simplecss = "0.2.2"
 # Bidi classes for the first strong character of `unicode-bidi: plaintext` text (MIT OR Apache-2.0; already used by vectorcraft-text).
 unicode-bidi = "0.3.18"
@@ -50,5 +51,5 @@ vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 craft-svg = { workspace = true, features = ["tree-render", "tree-text"] }
 vectorcraft-testkit = { workspace = true }
 proptest = { workspace = true }
-# How many times the symbol list is read to find symbols by name.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count"] }
+# How many times the symbol list is read to find symbols by name, and images read with little memory.
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "image-room"] }

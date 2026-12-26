@@ -1,13 +1,16 @@
 //! The row menu's items on swatch and color group rows: which are enabled, and what the chosen one runs.
 
+use craft::keymap::CommandRef;
+use craft::ui::runtime::commands::{CommandState, CommandStates};
+
 use super::*;
 
 /// The row menu's item actions: Swatch Options…, Duplicate Swatch and Delete Swatch.
 const ITEMS: [&str; 3] = ["options", "duplicate", "delete"];
 
-/// The row menu's item actions on a color group: Edit or Apply Color Group…, Color Group Options…, Ungroup Color
-/// Group and Delete Swatch.
-const GROUP_ITEMS: [&str; 4] = ["editGroup", "groupOptions", "ungroup", "deleteGroup"];
+/// The row menu's item actions on a color group: Edit or Apply Color Group…, Color Group Options…, Add to Library,
+/// Ungroup Color Group and Delete Swatch.
+const GROUP_ITEMS: [&str; 5] = ["editGroup", "groupOptions", "addToLibrary", "ungroup", "deleteGroup"];
 
 /// The row menu's item actions on swatch `name`, each with whether it is enabled.
 fn enabled(app: &VectorcraftApp, name: &str) -> Vec<(String, bool)> {
@@ -59,6 +62,46 @@ fn group_row_items_run_on_the_clicked_group() {
     confirm(&mut app, confirm_key);
     assert!(!has_group(&app, "Brights") && has_group(&app, "Grays"));
     assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// Add to Library, in a color group's row menu and in the panel menu, adds the group to the current library as a color
+/// theme and leaves the document as it is. A group of more than five colors is refused in the status bar. The panel
+/// menu's row needs one color group selected.
+#[test]
+fn add_to_library_keeps_a_color_group_as_a_color_theme() {
+    let themes = |app: &VectorcraftApp| {
+        let all = app.session.libraries.all();
+        all.iter().flat_map(|(_, l)| l.color_themes.iter().map(|t| (t.name.clone(), t.colors.len()))).collect::<Vec<_>>()
+    };
+    let menu_on = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        actions::menu_states(app, &mut states);
+        states.get(&CommandRef::new("ui.swatches.addToLibrary")).is_some_and(CommandState::is_enabled)
+    };
+    let mut app = app();
+    let (before, undo) = (doc(&app), undo_steps(&app));
+    menu(&mut app, "Grays", "addToLibrary");
+    assert!(themes(&app).is_empty() && app.session.libraries.all().is_empty(), "nine colors are too many");
+    assert!(app.ui.status.contains("1 to 5 colors"), "{}", app.ui.status);
+    menu(&mut app, "Brights", "addToLibrary");
+    assert_eq!(themes(&app), [("Brights".to_string(), 5)]);
+    menu(&mut app, "Brights", "addToLibrary");
+    assert_eq!(themes(&app), [("Brights".to_string(), 5)], "not added twice");
+    assert!(app.ui.status.contains("already has these colors as `Brights`"), "{}", app.ui.status);
+    // The panel menu's row runs on the selected group.
+    app.run("swatch.newGroup", json!({"name": "Duo", "colors": ["#112233", "#445566"]})).unwrap();
+    let (made, steps) = (doc(&app), undo_steps(&app));
+    for names in [&["Red"][..], &["Duo", "Brights"], &[]] {
+        select_rows(&mut app, names);
+        assert!(!menu_on(&app), "{names:?}");
+    }
+    select_rows(&mut app, &["Duo"]);
+    assert!(menu_on(&app));
+    actions::run(&mut app, "ui.swatches.addToLibrary", &json!({})).expect("the panel's row").unwrap();
+    assert_eq!(themes(&app), [("Brights".to_string(), 5), ("Duo".to_string(), 2)]);
+    assert_eq!((doc(&app), undo_steps(&app)), (made, steps), "the document is not edited");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((doc(&app), undo_steps(&app)), (before, undo));
 }
 
 /// The items are rebuilt each pass, so a group removed while its menu is open disables them, and a swatch's items

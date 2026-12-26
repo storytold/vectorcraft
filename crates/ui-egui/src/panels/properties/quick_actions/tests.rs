@@ -472,6 +472,19 @@ fn smart_punctuation_is_listed_for_selected_type() {
     assert!(!lists_smart_punctuation(&mut app));
 }
 
+/// The More Quick Actions menu offers Bold, Italic and Other… (Size) for selected type, though with no type selected
+/// they set new type.
+#[test]
+fn bold_italic_and_other_size_are_listed_for_selected_type() {
+    let mut app = new_app();
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap();
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    for id in ["type.bold", "type.italic", "type.highlightFontSize"] {
+        assert!(more.iter().any(|m| m["command"] == id), "{id}");
+    }
+}
+
 /// Insert Inline Symbol is listed only while type is being edited and the document has a symbol.
 #[test]
 fn inline_symbol_needs_a_text_edit_and_a_symbol() {
@@ -858,6 +871,23 @@ fn saved_quick_actions_read_what_they_can() {
     let expected: BTreeMap<String, Vec<String>> =
         [("blend".to_string(), vec![]), ("path".to_string(), vec!["object.lock".to_string(), SEND_TO_BACK.to_string()])].into();
     assert_eq!(read.quick_actions, expected);
+}
+
+/// A saved button for the snapping presets' read-only Custom row is dropped and can't be added again. The rows that
+/// apply a preset stay, and a list that held only the Custom row reads as an empty one.
+#[test]
+fn a_saved_custom_snapping_preset_is_dropped() {
+    const CUSTOM: &str = r#"view.snappingPreset {"preset":"custom"}"#;
+    const GRID: &str = r#"view.snappingPreset {"preset":"grid"}"#;
+    let saved = json!({"quick_actions": {"path": [GRID, CUSTOM, SEND_TO_BACK], "group": [CUSTOM]}});
+    let mut app = new_app();
+    app.ui = crate::state::UiState::read_preferences(&serde_json::to_vec(&saved).unwrap()).expect("the preferences read").ui;
+    let expected: BTreeMap<String, Vec<String>> =
+        [("group".to_string(), vec![]), ("path".to_string(), vec![GRID.to_string(), SEND_TO_BACK.to_string()])].into();
+    assert_eq!(app.ui.quick_actions, expected);
+    front_rect(&mut app);
+    assert!(app.run(ADD, json!({"command": CUSTOM})).is_err());
+    assert_eq!(app.ui.quick_actions, expected, "a refused button changes nothing");
 }
 
 /// A saved list of 65 distinct commands keeps its first 64 in order.

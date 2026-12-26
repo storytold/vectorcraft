@@ -23,8 +23,8 @@ VectorCraft has to be pinned again in two cases:
 - After the app's own updater moves a per-user copy to an install for everyone. The move uninstalls
   the per-user copy first.
 
-Windows Installer names an all-users shortcut `vectorcraft` when it replaces one. The
-`RestoreShortcutNames` action changes the name back to `VectorCraft`.
+Windows Installer names an all-users shortcut `vectorcraft` when it replaces one, so after such an
+update the shortcut can read `vectorcraft` in lowercase.
 
 An update with the desktop shortcut box cleared deletes the desktop shortcut that the old version
 installed. A version that stops installing a shortcut has to delete it in the same way.

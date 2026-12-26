@@ -372,8 +372,20 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
 /// this file check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 11] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "repeaterExtent", "drawn"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 12] = [
+    "copy",
+    "strokes",
+    "symbolArtStrokes",
+    "corners",
+    "patterns",
+    "objects",
+    "typeAreas",
+    "guideBox",
+    "guideLines",
+    "repeaterExtent",
+    "drawn",
+    "keepBoxAngle",
+];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -596,7 +608,8 @@ fn apply_transform_moving_guides(
     let objects = transforms_objects(p);
     let drawn = is_drawn(p);
     let (turn_box, guide_lines) = guide_options(s, p);
-    let angled = angled_guides(turn_box, guide_lines);
+    let keep_box_angle = bool_or(p, "keepBoxAngle", false);
+    let angled = angled_guides(turn_box && !keep_box_angle, guide_lines);
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -604,6 +617,8 @@ fn apply_transform_moving_guides(
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    // Shear operations keep the boxes' angles (a shear slants the axes instead of turning them).
+    sc.keep_box_angle = keep_box_angle;
     if sc.repeater_extent {
         s.note_journal("repeaterExtent", json!(true));
     }
@@ -642,8 +657,11 @@ fn apply_transform_moving_guides(
         let mut ids = ids;
         edited = xf != Affine::IDENTITY;
         if edited {
-            let (guides, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled, drawn)?;
-            ids.extend(guides);
+            let move_guides = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
+                transform_selected_guides(d, sel, xf, angled, is_translation.then_some(delta))
+            };
+            let (guide_paths, aligned) = crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), move_guides, drawn)?;
+            ids.extend(guide_paths);
             snapped = aligned;
         }
         ids
@@ -792,10 +810,16 @@ fn apply_transform_moving_guides(
         if sc.repeater_extent {
             options["repeaterExtent"] = json!(true);
         }
+        // A shear's repeat keeps the boxes' angles too.
+        if sc.keep_box_angle {
+            options["keepBoxAngle"] = json!(true);
+        }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
             options["guideLines"] = json!(guide_lines);
+        } else if delta != xf.translation() {
+            options[crate::history::GUIDE_STEP] = json!([delta.x, delta.y]);
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
@@ -1015,8 +1039,8 @@ pub(crate) fn along_constrain_angle(dx: f64, dy: f64, deg: f64) -> (f64, f64) {
 
 pub(crate) use vectorcraft_tools::nudge_step;
 
-/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the guides
-/// that move with them), else the selected ruler guides move by [`nudge_step`] in the arrow's
+/// `object.nudge`, the arrow keys: the selected anchors, else the selected objects (and the ruler
+/// guides selected with either), else the selected ruler guides move by [`nudge_step`] in the arrow's
 /// direction, in one undo step.
 pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_numbers(p, &["dx", "dy"], "object.nudge")?;
@@ -1024,18 +1048,17 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["big", "fine", "interpolate"], "object.nudge")?;
     let k = nudge_step(s.prefs.keyboard_increment, bool_or(p, "big", false), bool_or(p, "fine", false));
     let (dx, dy) = (f64_or(p, "dx", 0.0) * k, f64_or(p, "dy", 0.0) * k);
-    // Guides keep to the page's axes; art and anchors move along the constrain angle's.
-    let (gx, gy) = (dx, dy);
-    let (dx, dy) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
     // The canvas records its resolved grid displacement so actions replay the move independently
-    // of the current snapping preference and Transform panel reference point.
-    let (dx, dy) = if crate::cmd::given(p, "gridDelta").is_some() {
+    // of the current snapping preference and Transform panel reference point. It is an offset on the
+    // page, which guides and art both move by.
+    let ((dx, dy), (gx, gy)) = if crate::cmd::given(p, "gridDelta").is_some() {
         let delta = point_param(p, "gridDelta")
             .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
             .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
-        (delta.x, delta.y)
+        ((delta.x, delta.y), (delta.x, delta.y))
     } else {
-        (dx, dy)
+        // Guides keep to the page's axes; art and anchors move along the constrain angle's.
+        (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
     };
     let objects = transforms_objects(p);
     if objects && !s.doc()?.selection.anchors.is_empty() {
@@ -1045,7 +1068,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate"]);
         (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
-        return crate::cmd::path::nudge_anchors(s, &q);
+        return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -1186,6 +1209,9 @@ pub fn shear_tangent(angle: f64) -> std::result::Result<f64, String> {
 }
 
 pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
+    if !p.is_object() {
+        return Err(bad("object.shear", "params must be an object"));
+    }
     check_numbers(p, &["angle"], "object.shear")?;
     check_switches(p, &TRANSFORM_SWITCHES, "object.shear")?;
     check_origin(p, "object.shear")?;
@@ -1209,7 +1235,15 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
         }
     };
-    apply_transform(s, "Shear", ids, about(o, m), p, true)
+    // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
+    // recorded in the journal, and a saved step without it (recorded before shears kept the
+    // angles) replays with the old tracking, so a later absolute rotation turns as far as when
+    // it was recorded.
+    let keep = p.get("keepBoxAngle").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    s.note_journal("keepBoxAngle", json!(keep));
+    let mut p = p.clone();
+    p["keepBoxAngle"] = json!(keep);
+    apply_transform(s, "Shear", ids, about(o, m), &p, true)
 }
 
 /// The largest angle, either way from horizontal, of the axis `object.shear` takes in degrees.
@@ -1257,6 +1291,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     match last {
         LastTransform::Matrix(m, options) => {
             let options = merge(options);
+            let guides = point_param(&options, crate::history::GUIDE_STEP).map(Point::to_vec2);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
             let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
@@ -1266,10 +1301,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
                 let by = m.translation();
                 (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
-                return crate::cmd::path::move_anchors_again(s, &q);
+                return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;
-            apply_transform(s, "Transform Again", ids, m, &options, true)
+            apply_transform_moving_guides(s, "Transform Again", ids, m, &options, true, Placing { guides, ..Placing::default() })
         }
         LastTransform::Each(params) => crate::cmd::menucmds::transform_each_again(s, &merge(params)),
     }

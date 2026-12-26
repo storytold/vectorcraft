@@ -301,8 +301,20 @@ fn submit(store: &mut SettingsStore<AppSettings>, local: &mut Option<AppSettings
     Ok(())
 }
 
-/// On exit: submit the final sample, then save accepted changes even if that sample was rejected.
-pub(crate) fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
+/// On exit: save the preferences ([`flush`]) and the window placement. The frames of `ctx` write a
+/// changed placement at most once a second, on a thread the end of the process cuts off, so the last
+/// move or resize may not be in the file yet. Not when the window has not `started_up`: its size and
+/// state may not have settled, and the app may start again on another graphics adapter, which reads
+/// the file.
+pub(crate) fn save_at_exit(ctx: &egui::Context, started_up: bool, app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
+    flush(app, store, unsaved);
+    if started_up {
+        craft::ui::runtime::windows::finish_placement_writes(ctx);
+    }
+}
+
+/// Submit the final sample, then save accepted changes even if that sample was rejected.
+fn flush(app: &VectorcraftApp, store: &SharedSettings<AppSettings>, unsaved: &mut Unsaved) {
     let mut store = store.lock();
     if !store.is_persistent() {
         return;
@@ -1167,6 +1179,50 @@ mod tests {
         assert_eq!(store.path(), None);
         store.set(craft::window::restore::MAIN, &placed());
         assert!(!store.save().unwrap(), "nothing is written");
+    }
+
+    /// Quitting right after a resize saves the window's last size: one the frames still held back,
+    /// and one made while the write of an earlier size may still run. A window that ends while it is
+    /// starting up saves none.
+    #[test]
+    fn quitting_right_after_a_resize_saves_the_windows_size() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = temp();
+        let placement = Arc::new(Mutex::new(placement_store_in(Some(dir.path().to_path_buf()), None)));
+        let ctx = egui::Context::default();
+        let system = Arc::new(craft::window::system::NoWindows);
+        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system).placement(placement.clone());
+        craft::ui::install(&ctx, spec).unwrap();
+        let resized = |time: f64, width: f32| {
+            let rect = egui::Rect::from_min_size(egui::pos2(120.0, 80.0), egui::vec2(width, 700.0));
+            let info =
+                egui::ViewportInfo { inner_rect: Some(rect), outer_rect: Some(rect), native_pixels_per_point: Some(1.0), ..Default::default() };
+            let raw = egui::RawInput { time: Some(time), viewports: std::iter::once((egui::ViewportId::ROOT, info)).collect(), ..Default::default() };
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        };
+        let (settings, _) = SettingsStore::<AppSettings>::open_at(dir.path());
+        let settings = SharedSettings::new(settings);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.actions.new_set("Kept").unwrap();
+        let mut unsaved = Unsaved::default();
+        let saved_width = || Store::at(&dir.path().join(PLACEMENT_FILE)).get(craft::window::restore::MAIN).map(|saved| saved.normal.size[0]);
+
+        // Within the first second no write has started.
+        resized(0.5, 900.0);
+        assert_eq!(saved_width(), None, "the frames hold the change back");
+        save_at_exit(&ctx, false, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), None, "a window still starting up leaves the saved placement alone");
+        assert!(set_names(&saved(dir.path())).contains(&"Kept".to_string()), "its preferences are saved");
+        save_at_exit(&ctx, true, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), Some(900.0));
+
+        // The frame at 5 s starts a write; the next resize comes too soon for another.
+        resized(5.0, 1000.0);
+        resized(5.1, 1100.0);
+        save_at_exit(&ctx, true, &app, &settings, &mut unsaved);
+        assert_eq!(saved_width(), Some(1100.0));
+        assert!(!placement.lock().unwrap().is_dirty(), "nothing is left to write");
     }
 
     /// Only the platform's own settings folder looks for an earlier build's placement, beside it in

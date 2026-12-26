@@ -1,22 +1,31 @@
 //! Snap Moved Objects by Nearest Point (Preferences › Smart Guides): a selection dragged from inside
 //! its art lands its nearest anchor or edge on the other art's paths, wherever it was grabbed
-//! ([`Targets::snap_moved_art`]).
+//! ([`Targets::snap_moved_art`]). With Snap Moved Objects Tangent to Paths its outline also lands
+//! tangent to them, however it was grabbed ([`Targets::touch_moved`]).
 
 use vectorcraft_doc::SymbolBoxes;
+use vectorcraft_doc::hit::AncestorClips;
 
-use super::targets::{BUDGET, Kind, box_corners, segment_target, straight, with_drawn_children, within};
+use super::targets::{BUDGET, Kind, Visited, box_corners, segment_target, straight, with_bounds, with_drawn_children, within};
+use super::touch::Outline;
 use super::{Arc, HashSet, Line, Node, NodeId, NodeKind, Overlay, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Targets, ToolContext, Vec2};
 use crate::drawn::shown_selection;
 
 /// How much work one pass over pairs of moved art and targets does at most, in comparisons of a point
-/// with a point or with a segment's bounds. A pointer move makes at most six passes: points with
-/// points, points with segments and segments with points, for landing anywhere
-/// ([`Targets::snap_moved_art`]) and then along the axis that lining up leaves free
-/// ([`Targets::snap_moved_art_along`]).
-const WORK: usize = 200_000;
+/// with a point or with a segment's bounds. A pointer move makes at most eleven passes: points with
+/// points, outlines with outlines and what follows the ends of their arcs, points with segments and
+/// segments with points, for landing anywhere ([`Targets::snap_moved_art`]) and then along the axis that
+/// lining up leaves free ([`Targets::snap_moved_art_along`]), where outlines that meet along the axis
+/// take one more. One in line on both axes makes the two passes of outlines where it lined up
+/// ([`Targets::moved_art_touching`]) instead of those along an axis.
+pub(super) const WORK: usize = 200_000;
 
 /// What measuring from a point to a segment costs of [`WORK`].
 const MEASURE: usize = 100;
+
+/// How many anchors, and as many segments, of each moved path are looked at. Those a clipping mask hides
+/// take no room among the [`BUDGET`] gathered, but each is measured against it.
+const LOOKED_AT: usize = 3 * BUDGET;
 
 /// How much nearer (document units) than lining up the art must be to land: closer than that, they are
 /// as near.
@@ -31,7 +40,9 @@ pub(crate) struct MovedArt {
     points: Vec<(Point, Kind)>,
     /// The segments of its paths, with their control bounds.
     segments: Vec<(Rect, PathSeg)>,
-    /// The box round all of these; None without any.
+    /// The parts of those segments, for landing tangent; empty when the art does not.
+    outline: Outline,
+    /// The box round the points and segments; None without any.
     bounds: Option<Rect>,
     /// This art without its guide objects, for when the guides are hidden during the move; None when
     /// it holds none.
@@ -44,18 +55,26 @@ pub(crate) struct MovedArt {
 
 impl MovedArt {
     /// The visible art of the selection of `cx` as the canvas shows it, at most [`BUDGET`] points and
-    /// as many segments. The contents of an envelope are left out, as the canvas shows them bent.
-    pub(crate) fn of(cx: &ToolContext) -> Self {
+    /// as many segments, with its outline for landing `tangent`. The contents of an envelope are left
+    /// out, as the canvas shows them bent, and so is what a clipping mask that moves with the art hides.
+    /// Art that moves under a mask that stays behind counts whole: what shows of it changes on the way.
+    pub(crate) fn of(cx: &ToolContext, tangent: bool) -> Self {
         let doc = shown_selection(cx.doc, cx.selection);
         let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let symbols = doc.symbol_boxes();
+        let (view, unmasked) = (cx.hit_options(), AncestorClips::default());
         let gather = |selected: &HashSet<NodeId>, guides: bool| {
             let (mut art, mut held) = (Self::default(), HashSet::new());
             let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !guides);
-            each_selected(&doc.layers, selected, &shown, &mut |n| {
-                held.extend(n.is_guide().then_some(n.id));
-                art.push(n, &symbols);
+            each_selected(&doc.layers, None, selected, &shown, &mut |visited| {
+                held.extend(visited.node.is_guide().then_some(visited.node.id));
+                if !visited.node.is_container() {
+                    art.push(visited.node, &symbols, visited.masks(view).as_deref().unwrap_or(&unmasked));
+                }
             });
+            if tangent {
+                art.outline = Outline::of(&art.segments);
+            }
             (art.index(), held)
         };
         let (mut art, guides) = gather(&selected, true);
@@ -66,7 +85,8 @@ impl MovedArt {
     }
 
     /// This art as `cx` moves and shows it: without its guide objects while the guides are hidden, and
-    /// without the ones selected themselves while the guides are locked.
+    /// without the ones selected themselves while the guides are locked. Each preview of the move starts
+    /// from the selection the drag began with, so once the guides are unlocked those move again.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
         let left_out = match (cx.guides_visible, cx.guides) {
             (false, _) => &self.without_guides,
@@ -84,49 +104,71 @@ impl MovedArt {
         self
     }
 
-    /// Add the points and segments of `n` itself, not of what it holds.
-    fn push(&mut self, n: &Node, symbols: &SymbolBoxes) {
-        if n.is_container() {
-            return;
-        }
-        let left = BUDGET.saturating_sub(self.points.len());
+    /// Add the points and segments of `n`, which is no container, that `masks` show, as far as there is
+    /// room for them among the first [`LOOKED_AT`].
+    fn push(&mut self, n: &Node, symbols: &SymbolBoxes, masks: &AncestorClips) {
+        let room = BUDGET.saturating_sub(self.points.len());
+        let shows = |(p, _): &(Point, Kind)| p.is_finite() && masks.contains_inclusive(*p);
         if let NodeKind::Path { path, .. } = &n.kind {
-            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).filter(|(p, _)| p.is_finite()).take(left));
-            let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
-            self.segments.extend(segments.filter(|(b, _)| b.is_finite()).take(BUDGET.saturating_sub(self.segments.len())));
+            self.points.extend(path.anchors().map(|(_, _, a)| (a.p, Kind::Anchor)).take(LOOKED_AT).filter(shows).take(room));
+            let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg).1));
+            // A mask can cut a segment into many pieces, so those count.
+            let room = BUDGET.saturating_sub(self.segments.len());
+            let pieces = segments.take(LOOKED_AT).flat_map(|seg| masks.clip_segment(seg)).map(with_bounds);
+            self.segments.extend(pieces.filter(|(b, _)| b.is_finite()).take(room));
         } else if let Some(corners) = box_corners(n, symbols) {
-            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().take(left));
+            self.points.extend(corners.map(|c| (c, Kind::Corner)).into_iter().filter(shows).take(room));
         }
     }
 }
 
-/// Pass each node of `nodes` that is `selected`, and everything inside it, to `f` once: only what is
-/// `shown`, and not the contents of envelopes.
-fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Node)>(nodes: &[Arc<Node>], selected: &HashSet<NodeId>, shown: &S, f: &mut F) {
+/// Pass each node of `nodes`, the children of `holder` (`None` for the layers), that is `selected`, and
+/// everything inside it, to `f` once: only what is `shown`, and not the contents of envelopes. Only the
+/// masks that are selected or inside selected art count for the nodes.
+fn each_selected<S: Fn(&Node) -> bool, F: FnMut(&Visited)>(
+    nodes: &[Arc<Node>],
+    holder: Option<&Visited>,
+    selected: &HashSet<NodeId>,
+    shown: &S,
+    f: &mut F,
+) {
     for n in nodes.iter().filter(|n| shown(n)) {
         if selected.contains(&n.id) {
-            each_shown(n, shown, f);
+            each_shown(n, holder, shown, f);
         } else if let Some(children) = n.children() {
-            each_selected(children, selected, shown, f);
+            let mask_moves = children.first().is_some_and(|mask| selected.contains(&mask.id));
+            each_selected(children, Some(&Visited::new(n, holder, mask_moves)), selected, shown, f);
         }
     }
 }
 
 /// Pass `n` and everything inside it that is `shown` to `f`, but the contents of envelopes.
-fn each_shown<S: Fn(&Node) -> bool, F: FnMut(&Node)>(n: &Node, shown: &S, f: &mut F) {
+fn each_shown<S: Fn(&Node) -> bool, F: FnMut(&Visited)>(n: &Node, holder: Option<&Visited>, shown: &S, f: &mut F) {
     if !shown(n) {
         return;
     }
-    f(n);
+    let visited = Visited::new(n, holder, true);
+    f(&visited);
     if !matches!(n.kind, NodeKind::Envelope { .. }) {
-        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, shown, f)));
+        with_drawn_children(n, |children| children.iter().for_each(|c| each_shown(c, Some(&visited), shown, f)));
     }
+}
+
+/// How moved art lands on other art.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Landing {
+    /// Snap Moved Objects by Nearest Point: one of its anchors or edges meets a path or an anchor.
+    pub(crate) nearest: bool,
+    /// Snap Moved Objects Tangent to Paths: its outline becomes tangent to a path
+    /// ([`Targets::touch_moved`]).
+    pub(crate) tangent: bool,
 }
 
 /// The search of one pointer move for where the moved art lands.
 pub(crate) struct Search {
     /// The Snapping Tolerance, in document units.
     tol: f64,
+    landing: Landing,
     /// What is left of the work of the pass being made.
     left: usize,
     /// The work of all passes so far.
@@ -134,9 +176,20 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// A search within `tol`.
-    pub(crate) fn new(tol: f64) -> Self {
-        Self { tol, left: 0, used: 0 }
+    /// A search within `tol` for the ways to land `landing` asks for.
+    pub(crate) fn new(tol: f64, landing: Landing) -> Self {
+        Self { tol, landing, left: 0, used: 0 }
+    }
+
+    /// The Snapping Tolerance, in document units.
+    pub(super) fn tolerance(&self) -> f64 {
+        self.tol
+    }
+
+    /// The work of all passes so far.
+    #[cfg(test)]
+    pub(super) fn used(&self) -> usize {
+        self.used
     }
 
     /// How far the art may go to land: up to the tolerance, and when the selection lines up by moving
@@ -146,13 +199,13 @@ impl Search {
     }
 
     /// Begin a pass, with `work` to do at most.
-    fn pass(&mut self, work: usize) -> &mut Self {
+    pub(super) fn pass(&mut self, work: usize) -> &mut Self {
         self.left = work;
         self
     }
 
     /// Use `cost` of what is left of the pass: false when that is not enough, which ends the pass.
-    fn spend(&mut self, cost: usize) -> bool {
+    pub(super) fn spend(&mut self, cost: usize) -> bool {
         let Some(left) = self.left.checked_sub(cost) else {
             self.left = 0;
             return false;
@@ -293,10 +346,12 @@ fn nearer(onto: Option<Contact>, under: Option<Contact>) -> (Option<Contact>, Op
 }
 
 impl Targets {
-    /// The shift that lands the nearest anchor or edge of `art`, carried by `d`, on these targets, and
-    /// its guides. `r` is the bounds of the selection carried by `d`. In this order, within `reach`
-    /// ([`Search::reach`]):
+    /// The shift that lands the nearest anchor or edge of `art`, carried by `d`, on these targets or
+    /// makes its outline tangent to them, as the search's [`Landing`] asks, and its guides. `r` is the
+    /// bounds of the selection carried by `d`. In this order, within `reach` ([`Search::reach`]):
     /// - an anchor or corner of the art goes onto an anchor or corner;
+    /// - the outline of the art becomes tangent to a path, or to two at once
+    ///   ([`Self::touch_moved`]);
     /// - an anchor or corner of the art goes onto a path, as a selection held there does
     ///   ([`Self::snap_held_onto_path`]), or an edge of the art goes onto an anchor or corner, whichever
     ///   is nearer. Along a straight edge the bounds then still line up ([`Self::slide_into_line`]).
@@ -318,8 +373,16 @@ impl Targets {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
-        if let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), |_| true) {
-            return Some((way, self.label(q, kind.label()).into_iter().collect()));
+        if let Some(landed) = self.anchor_landing(art, &near, d, reach, search) {
+            return Some(landed);
+        }
+        if search.landing.tangent
+            && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, None, reach, search)
+        {
+            return Some(touch);
+        }
+        if !search.landing.nearest {
+            return None;
         }
         let meet = |s: &PathSeg, p: Point| {
             let near = s.nearest(p, 1e-6);
@@ -353,18 +416,56 @@ impl Targets {
         Some((way, ov))
     }
 
+    /// The shift of at most `reach` that lands the nearest anchor or corner of `art`, carried by `d`, on an
+    /// anchor or corner of `near`, and its guides. None when the search's [`Landing`] does not ask for the
+    /// nearest point.
+    fn anchor_landing(&self, art: &MovedArt, near: &Nearby, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+        if !search.landing.nearest {
+            return None;
+        }
+        let (way, q, kind) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), |_| true)?;
+        Some((way, self.label(q, kind.label()).into_iter().collect()))
+    }
+
+    /// [`Self::snap_moved_art`] for landing an anchor or corner of the art on an anchor or corner alone.
+    pub(crate) fn snap_moved_anchor(&self, art: &MovedArt, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+        if reach < 0.0 {
+            return None;
+        }
+        let near = Nearby::of(self, art.bounds? + d, reach)?;
+        self.anchor_landing(art, &near, d, reach, search)
+    }
+
+    /// The guides where the outline of `art`, carried by `d`, is tangent to these targets already
+    /// ([`Self::touch_moved`]). None when it is not.
+    pub(crate) fn moved_art_touching(&self, art: &MovedArt, d: Vec2, search: &mut Search) -> Option<Vec<Overlay>> {
+        let near = Nearby::of(self, art.bounds? + d, TIE)?;
+        self.touch_moved(&art.outline, &near.segments, d, None, TIE, search).map(|(_, guides)| guides)
+    }
+
     /// [`Self::snap_moved_art`] for a move kept to a line along the unit direction `u`, such as one Shift
     /// keeps to its own: the art slides at most `reach` along it until one of its anchors or corners
-    /// meets an anchor or corner, else until an anchor or corner meets a path or an edge meets an anchor
-    /// or corner, whichever is nearer. Returns the slide and the label where they meet.
-    pub(crate) fn snap_moved_art_along(&self, art: &MovedArt, d: Vec2, u: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Option<Overlay>)> {
+    /// meets an anchor or corner, else until its outline is tangent to a path, else until an anchor or
+    /// corner meets a path or an edge meets an anchor or corner, whichever is nearer. Returns the slide
+    /// and the guides where they meet.
+    pub(crate) fn snap_moved_art_along(&self, art: &MovedArt, d: Vec2, u: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
         if reach < 0.0 {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
         let on_line = |way: Vec2| way.cross(u).abs() <= TIE;
-        if let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), on_line) {
-            return Some((u * way.dot(u), self.label(q, kind.label())));
+        if search.landing.nearest
+            && let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), on_line)
+        {
+            return Some((u * way.dot(u), self.label(q, kind.label()).into_iter().collect()));
+        }
+        if search.landing.tangent
+            && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, Some(u), reach, search)
+        {
+            return Some(touch);
+        }
+        if !search.landing.nearest {
+            return None;
         }
         let meet = |s: &PathSeg, p: Point| {
             let line = Line::new(p - u * reach, p + u * reach);
@@ -378,7 +479,7 @@ impl Targets {
             (None, Some(c)) => (c.point - c.on, c.point, c.kind.label()),
             (None, None) => return None,
         };
-        Some((u * way.dot(u), self.label(at, text)))
+        Some((u * way.dot(u), self.label(at, text).into_iter().collect()))
     }
 }
 
@@ -387,7 +488,9 @@ mod tests {
     use super::*;
 
     /// The most passes one pointer move makes ([`WORK`]).
-    const PASSES: usize = 6;
+    const PASSES: usize = 11;
+
+    const BOTH: Landing = Landing { nearest: true, tangent: true };
 
     fn anchors(points: impl IntoIterator<Item = Point>) -> Vec<(Point, Kind)> {
         points.into_iter().map(|p| (p, Kind::Anchor)).collect()
@@ -448,10 +551,13 @@ mod tests {
         s.add(id);
         let size = |art: &MovedArt| (art.points.len(), art.segments.len());
         let (on, off) = (cx(&d, &s, &p), ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) });
-        let shown = MovedArt::of(&on);
+        let shown = MovedArt::of(&on, false);
         assert_eq!(size(shown.shown(&on)), (16, 12), "the guide object too");
         assert_eq!(size(shown.shown(&off)), (12, 8), "the guides are hidden during the move");
-        let art = MovedArt::of(&off);
+        let outlined = MovedArt::of(&on, true);
+        assert_eq!([&on, &off].map(|c| outlined.shown(c).outline.len()), [12, 8], "the outline for landing tangent follows");
+        assert_eq!(shown.outline.len(), 0);
+        let art = MovedArt::of(&off, false);
         assert_eq!(size(art.shown(&on)), (16, 12), "the guides are shown during the move");
         let art = art.shown(&off);
         let mut points: Vec<_> = art.points.iter().map(|(p, k)| (p.x, p.y, k.label())).collect();
@@ -462,6 +568,78 @@ mod tests {
         assert_eq!(points, [&ring[..], &image[..]].concat());
         assert_eq!(art.segments.len(), 8, "the edges of the compound path alone");
         assert_eq!(art.bounds, Some(Rect::new(0.0, 0.0, 320.0, 10.0)));
+    }
+
+    /// The pieces that a mask cuts the segments of a moved clip group into count for the most gathered.
+    #[test]
+    fn the_pieces_a_mask_cuts_of_moved_art_stay_within_the_budget() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let (d, [group, _]) = super::super::tests::cut_by_strips();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(group);
+        assert_eq!(MovedArt::of(&cx(&d, &s, &p), false).segments.len(), BUDGET);
+    }
+
+    /// What a clipping mask hides of a moved path takes no room from what shows of it after that, within
+    /// the first anchors and segments looked at. A path in front is gathered either way.
+    #[test]
+    fn what_a_mask_hides_of_moved_art_takes_no_room() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::Selection;
+
+        let mask = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+        // The mask's 4 anchors and sides, the line that shows after the hidden art, and the line in front.
+        for (name, hidden, gathered) in [("within", BUDGET + 10, (8, 6)), ("past", LOOKED_AT + 10, (6, 5))] {
+            let zigzag: Vec<Point> = (0..=hidden).map(|i| Point::new(60.0 + (i % 2) as f64 * 10.0, 10.0 + i as f64 * 1e-4)).collect();
+            let mut art = craft_geom::PathData::single(craft_geom::SubPath::polyline(&zigzag, false));
+            let line = craft_geom::shapes::line(Point::new(10.0, 10.0), Point::new(40.0, 40.0));
+            art.subpaths.extend(line.subpaths.clone());
+            let (mut d, id) = super::super::tests::masked_by(mask.clone(), Node::path(NodeId(0), art, Default::default()).kind);
+            let front = Node::path(d.alloc_id(), line, Default::default());
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(d.ancestry(id).unwrap()[1]);
+            s.add(front.id);
+            d.insert(Some(d.layers[0].id), 1, front).unwrap();
+            let found = MovedArt::of(&cx(&d, &s, &p), false);
+            assert_eq!((found.points.len(), found.segments.len()), gathered, "{name}");
+        }
+    }
+
+    /// What a clipping mask hides of a moved clip group is no part of the moved art, and its edges are cut
+    /// where the mask cuts them. Outline view shows all of it. Art moved out from under a mask that stays
+    /// behind counts whole; with the mask selected too, it does not.
+    #[test]
+    fn a_mask_that_moves_along_hides_moved_art() {
+        use crate::testutil::{cx, paint};
+        use vectorcraft_doc::{Appearance, Document, Selection};
+
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let square = |d: &mut Document, r: Rect| Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mask = square(&mut d, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let masked = square(&mut d, Rect::new(20.0, 20.0, 80.0, 80.0));
+        let (mask_id, masked_id) = (mask.id, masked.id);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(masked)], clip: true });
+        let id = group.id;
+        d.insert(Some(l), 0, group).unwrap();
+        let p = paint();
+        let (whole, shown) = (Rect::new(0.0, 0.0, 80.0, 80.0), Rect::new(0.0, 0.0, 50.0, 50.0));
+        let hidden = Rect::new(20.0, 20.0, 80.0, 80.0);
+        for (name, ids, outline, anchors, segments, bounds) in [
+            ("the clip group", vec![id], false, 5, 6, shown),
+            ("the clip group in Outline view", vec![id], true, 8, 8, whole),
+            ("the art alone", vec![masked_id], false, 4, 4, hidden),
+            ("the art and its mask", vec![mask_id, masked_id], false, 5, 6, shown),
+        ] {
+            let mut s = Selection::default();
+            ids.into_iter().for_each(|id| s.add(id));
+            let art = MovedArt::of(&ToolContext { outline, ..cx(&d, &s, &p) }, false);
+            assert_eq!((art.points.len(), art.segments.len()), (anchors, segments), "{name}");
+            let b = art.bounds.unwrap();
+            assert!((b.origin() - bounds.origin()).hypot() < 1e-6 && (b.size() - bounds.size()).to_vec2().hypot() < 1e-6, "{name}: {b:?}");
+        }
     }
 
     /// Of a corner near a path and an edge near an anchor, the nearer lands; as near, the corner does.
@@ -495,7 +673,7 @@ mod tests {
         // Each point is nearer the line than the one before it, so none is ruled out by its bounds.
         let points = anchors((0..100).map(|i| Point::new(f64::from(i), 3.0 - f64::from(i) * 0.01)));
         let segments = [line((-10.0, 0.0), (110.0, 0.0))];
-        let found = |work: usize| contact(&points, &segments, Vec2::ZERO, 4.0, Search::new(4.0).pass(work), meet).map(|c| c.point.x);
+        let found = |work: usize| contact(&points, &segments, Vec2::ZERO, 4.0, Search::new(4.0, BOTH).pass(work), meet).map(|c| c.point.x);
         assert_eq!(found(WORK), Some(99.0));
         assert_eq!(measured.replace(0), 100);
         assert_eq!(found(1 + 10 * (1 + MEASURE)), Some(9.0));
@@ -503,13 +681,13 @@ mod tests {
         assert_eq!(found(0), None);
 
         let far = anchors((0..100).map(|i| Point::new(f64::from(i), 50.0)));
-        assert!(contact(&far, &segments, Vec2::ZERO, 4.0, Search::new(4.0).pass(WORK), meet).is_none());
+        assert!(contact(&far, &segments, Vec2::ZERO, 4.0, Search::new(4.0, BOTH).pass(WORK), meet).is_none());
         assert_eq!(measured.get(), 0);
 
         let targets = anchors((0..100).map(|i| Point::new(0.0, 3.0 - f64::from(i) * 0.01)));
         let nearest = |work: usize| {
             let origin = anchors([Point::ZERO]);
-            between_points(&origin, &targets, Vec2::ZERO, 4.0, Search::new(4.0).pass(work), |_| true).map(|(way, ..)| way.y)
+            between_points(&origin, &targets, Vec2::ZERO, 4.0, Search::new(4.0, BOTH).pass(work), |_| true).map(|(way, ..)| way.y)
         };
         assert_eq!(nearest(WORK), Some(targets[99].0.y));
         assert_eq!(nearest(11), Some(targets[9].0.y));
@@ -531,7 +709,8 @@ mod tests {
     }
 
     fn art((points, segments): (Points, Segments)) -> MovedArt {
-        MovedArt { points, segments, ..MovedArt::default() }.index()
+        let outline = Outline::of(&segments);
+        MovedArt { points, segments, outline, ..MovedArt::default() }.index()
     }
 
     fn targets((mut points, segments): (Points, Segments)) -> Targets {
@@ -542,7 +721,7 @@ mod tests {
     /// The work of one pointer move of `moved` over `t`, landing anywhere and then along an axis, and
     /// whether each landed.
     fn work(t: &Targets, moved: &MovedArt, d: Vec2) -> (usize, [bool; 2]) {
-        let mut search = Search::new(4.0);
+        let mut search = Search::new(4.0, BOTH);
         let reach = search.reach(None);
         let landed = t.snap_moved_art(moved, d, moved.bounds.unwrap() + d, reach, None, &mut search).is_some();
         let along = t.snap_moved_art_along(moved, d, Vec2::new(0.0, 1.0), reach, &mut search).is_some();
@@ -562,7 +741,7 @@ mod tests {
         assert_eq!(work(&t, &moved, Vec2::ZERO), (0, [false; 2]));
 
         let near = targets(field((0.0, 0.0), 20, 20));
-        let mut search = Search::new(4.0);
+        let mut search = Search::new(4.0, BOTH);
         let reach = search.reach(Some(0.0));
         assert!(near.snap_moved_art(&moved, Vec2::ZERO, moved.bounds.unwrap(), reach, None, &mut search).is_none());
         assert_eq!(search.used, 0);
