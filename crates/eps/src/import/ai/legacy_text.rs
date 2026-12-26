@@ -129,6 +129,8 @@ struct TextPath {
     paint: Option<vectorcraft_doc::Appearance>,
     /// The opacity and blending mode it was painted with.
     transparency: (f32, BlendMode),
+    /// The knockout shape setting it was painted with.
+    knockout_shape: bool,
     /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
     unread_paint: bool,
     /// The operator that painted the frame or path asked for a stroke, read or not.
@@ -254,8 +256,9 @@ impl LegacyText {
 
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
-    /// path to paint, and type on a path has the first one. Where no characters show, the text object has the opacity
-    /// and blending mode of its first painted frame.
+    /// path to paint, and type on a path has the first one. A fill or stroke can't have a knockout shape setting of its
+    /// own, so a frame with another one shows differently. Where no characters show, the text object has the opacity,
+    /// blending mode and knockout shape of its first painted frame.
     fn keep_frame_transparency(&mut self) -> bool {
         let most = match self.kind {
             0 => 0,
@@ -264,12 +267,13 @@ impl LegacyText {
         };
         let first = self.paths.iter().filter(|p| p.path.is_some()).take(most).find(|p| p.paint.is_some());
         if let Some(p) = first.filter(|_| !self.painted) {
-            (self.gs.opacity, self.gs.blend) = p.transparency;
+            ((self.gs.opacity, self.gs.blend), self.gs.knockout_shape) = (p.transparency, p.knockout_shape);
         }
         let look = (self.gs.opacity, self.gs.blend, false, self.gs.knockout_shape);
         let mut differs = false;
         for p in self.paths.iter_mut().filter(|p| p.path.is_some()).take(most) {
-            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, look));
+            let shape_differs = p.knockout_shape != look.3;
+            differs |= p.paint.as_mut().is_some_and(|paint| keep_frame_transparency(paint, p.transparency, look) || shape_differs);
         }
         differs
     }
@@ -1172,7 +1176,7 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
-            p.transparency = (gs.opacity, gs.blend);
+            (p.transparency, p.knockout_shape) = ((gs.opacity, gs.blend), gs.knockout_shape);
             p.unread_paint = unread;
             p.stroked = stroke;
         }
@@ -1660,8 +1664,8 @@ impl Reader<'_> {
         if direction_left_out {
             self.warn(DIRECTION_CHANGE_LEFT_OUT);
         }
-        // A copy on `%_` lines is not the type the document shows.
-        if !(t.hidden || hidden) {
+        // A copy on `%_` lines is not the type the document shows, but an opacity mask's art on them shapes what shows.
+        if !(t.hidden || hidden) || self.in_mask() {
             let notes = [
                 (self.type_state.line_breaking, LINE_BREAKING_LEFT_OUT),
                 (t.japanese_layout, JAPANESE_LAYOUT_LEFT_OUT),

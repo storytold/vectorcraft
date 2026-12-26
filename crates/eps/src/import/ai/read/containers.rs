@@ -308,7 +308,7 @@ impl<'a> Reader<'a> {
         let last = kids.last().map(|n| n.id);
         // What is written after a compound path takes the place of the transparency its parts were all painted with.
         let look = if matches!(kind, Kind::Compound) { self.painted_look(kids.iter()) } else { None };
-        let painted: Option<usize> = look.map(|look| kids.iter_mut().map(|n| set_look(n, look, &self.type_looks)).sum());
+        let painted: Option<usize> = look.map(|look| kids.iter_mut().map(|n| set_look(n, look, &self.masked_types)).sum());
         let own = kids.iter().map(look_of).collect();
         let looks = kids.iter().map(|n| self.type_looks.get(&n.id).copied()).collect();
         let own_mask = kids.iter().any(|n| n.extras().mask.is_some());
@@ -351,12 +351,12 @@ impl<'a> Reader<'a> {
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout_shape);
         let (mut types, mut grouped) = (vec![], vec![]);
-        let type_looks = std::mem::take(&mut self.type_looks);
+        let masked_types = std::mem::take(&mut self.masked_types);
         if let Some((parts, added)) = self.last_parts() {
             added.set = true;
             for ((n, own), look) in parts.iter_mut().zip(&added.own).zip(&added.looks) {
                 if added.painted.is_some() {
-                    set_look(n, state, &type_looks);
+                    set_look(n, state, &masked_types);
                     if !is_type(n) {
                         each_plain_part(n, &mut |c| {
                             grouped.push(c.id);
@@ -370,7 +370,7 @@ impl<'a> Reader<'a> {
                 types.extend(look.map(|look| (n.id, look)));
             }
         }
-        self.type_looks = type_looks;
+        self.masked_types = masked_types;
         // Type with a transparency from the container doesn't show as it was painted.
         for id in grouped {
             self.type_looks.remove(&id);
@@ -1349,7 +1349,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Put `n`, which has an opacity mask, in a group that another mask can go on. The group has the transparency of `n`, and
-    /// stands for it in [`Reader::type_looks`].
+    /// stands for it in [`Reader::type_looks`] and, as one of [`Reader::masked_types`], where it gets another one.
     fn group_masked(&mut self, n: &mut Node) {
         let look = look_of(n);
         give_look(n, NO_TRANSPARENCY);
@@ -1358,6 +1358,7 @@ impl<'a> Reader<'a> {
         group.locked = n.locked;
         if let Some(painted) = self.type_looks.remove(&n.id) {
             self.type_looks.insert(group.id, painted);
+            self.masked_types.insert(group.id);
         }
         if self.hidden_ids.contains(&n.id) {
             self.hidden_ids.insert(group.id);
@@ -3497,14 +3498,14 @@ fn clear_look(n: &mut Node) -> usize {
 }
 
 /// Give `n`, a member of a compound path with type, the transparency `look` in place of its own and of that of the paths in
-/// it. In a plain group, which [`ungrouped`] leaves out, each member gets it. A group with an entry in `type_looks`
-/// ([`Reader::type_looks`]) stands for the type in it and gets it itself. → how many objects it looked at.
-fn set_look(n: &mut Node, look: PartState, type_looks: &HashMap<NodeId, PartState>) -> usize {
-    if matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.is_empty()) && !type_looks.contains_key(&n.id) {
+/// it. In a plain group, which [`ungrouped`] leaves out, each member gets it. A group in `masked_types`
+/// ([`Reader::masked_types`]) stands for the type in it and gets it itself. → how many objects it looked at.
+fn set_look(n: &mut Node, look: PartState, masked_types: &HashSet<NodeId>) -> usize {
+    if matches!(&n.kind, NodeKind::Group { children, clip: false } if !children.is_empty()) && !masked_types.contains(&n.id) {
         (n.opacity, n.blend, n.isolate, n.knockout_shape) = NO_TRANSPARENCY;
         let mut looked = 1;
         for c in n.children_mut().into_iter().flatten() {
-            looked += set_look(Arc::make_mut(c), look, type_looks);
+            looked += set_look(Arc::make_mut(c), look, masked_types);
         }
         return looked;
     }
@@ -4756,10 +4757,26 @@ mod tests {
         for (stands, opacities, looked) in [(true, (0.25, 1.0), 2), (false, (1.0, 0.25), 2)] {
             let mut group = group_of(2, vec![Node::path(NodeId(1), PathData::default(), Default::default())], false);
             group.opacity = 0.5;
-            let type_looks = HashMap::from_iter(stands.then_some((group.id, look(0.5))));
-            assert_eq!(set_look(&mut group, look(0.25), &type_looks), looked, "stands for type: {stands}");
+            let masked_types = HashSet::from_iter(stands.then_some(group.id));
+            assert_eq!(set_look(&mut group, look(0.25), &masked_types), looked, "stands for type: {stands}");
             let member = group.children().and_then(|c| c.first()).map(|c| c.opacity);
             assert_eq!((group.opacity, member), (opacities.0, Some(opacities.1)), "stands for type: {stands}");
+        }
+        // Also in a group among the parts of a compound path, each time that a transparency is written after it.
+        let text = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "Hi", Default::default()))));
+        let stands = group_of(3, vec![Node::path(NodeId(2), PathData::default(), Default::default())], false);
+        let mut reader = Reader::new(&[]);
+        reader.type_looks.extend([&text, &stands].map(|n| (n.id, NO_TRANSPARENCY)));
+        reader.masked_types.insert(stands.id);
+        reader.open(Kind::Compound, false).expect("open");
+        reader.add_parts(&Kind::Compound, vec![text, group_of(4, vec![stands], false)], &[0], false).expect("within the limits");
+        for opacity in [0.5, 0.25] {
+            reader.gs.opacity = opacity;
+            assert!(reader.parts_transparency(), "{opacity}");
+            let mut opacities = vec![];
+            reader.frames[0].children[1].walk(&mut |n| opacities.push((n.id.0, n.opacity)));
+            opacities.sort_by_key(|(id, _)| *id);
+            assert_eq!(opacities, [(2, 1.0), (3, opacity), (4, 1.0)], "{opacity}");
         }
     }
 

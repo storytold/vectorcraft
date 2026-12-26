@@ -1174,6 +1174,9 @@ struct Reader<'a> {
     /// was never updated whose whole art it is, while it has none from a container. Under a second opacity mask that needs a
     /// group, the group's ([`Self::group_masked`]).
     type_looks: HashMap<NodeId, types::PartState>,
+    /// The groups made for a second opacity mask of such a text object ([`Self::group_masked`]): each stands for the type in
+    /// it, also once it has a transparency from a container.
+    masked_types: HashSet<NodeId>,
     /// The legacy text objects that are a whole compound clipping path each ([`Self::type_compound`]).
     type_compounds: HashSet<NodeId>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
@@ -1558,6 +1561,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             type_looks: HashMap::new(),
+            masked_types: HashSet::new(),
             type_compounds: HashSet::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),

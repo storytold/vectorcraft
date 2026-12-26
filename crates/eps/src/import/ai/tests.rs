@@ -10229,6 +10229,13 @@ fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_charac
         assert_eq!(transparencies(&r.doc), [(true, opacity, BlendMode::Normal, false)], "{body}");
         assert_eq!(r.warnings, notes, "{body}");
     }
+    // An opacity mask's art is on `%_` lines and shapes what shows, so it has the note too. A copy on them has none.
+    let changing = point_type("", &format!("A) Tx\n{half}(B"));
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 50.0, 40.0));
+    for (hidden, noted) in [(mask_dictionary(&changing), true), (changing, false)] {
+        let r = legacy_read(&format!("{square}{}", on_hidden_lines(&hidden)));
+        assert_eq!(r.warnings.iter().any(|w| w == LEFT_OUT), noted, "{hidden}: {:?}", r.warnings);
+    }
 }
 
 /// The frame of legacy area type keeps the opacity and blending mode it is painted with, on its fill or stroke, when they
@@ -10258,6 +10265,13 @@ fn legacy_area_type_keeps_the_transparency_its_frame_is_painted_with() {
     // Where no characters show, the text object has its frame's.
     let r = legacy_read(&area(half, "f", full).replace("0 Tr", "3 Tr"));
     assert_eq!((transparencies(&r.doc), r.warnings), (vec![(true, 0.5, BlendMode::Normal, false)], vec![]));
+    // The fill can't have a knockout shape setting of its own.
+    let knocks = area(half, "f", half).replacen("0 0.5 0 0 0 Xy", "0 0.5 0 0 1 Xy", 1);
+    for (mode, shape, noted) in [("0 Tr", false, true), ("3 Tr", true, false)] {
+        let r = legacy_read(&knocks.replace("0 Tr", mode));
+        assert_eq!(transparencies(&r.doc), [(true, 0.5, BlendMode::Normal, shape)], "{mode}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("transparency of its own")), noted, "{mode}: {:?}", r.warnings);
+    }
     // Type on a path has its first path alone: how a second one is painted doesn't count.
     let path = |look: &str, y: f64| format!("1 0 0 1 0 0 0 Tp\n{look} 0 0 0 Xy\n0 {y} m\n100 {y} L\nS\nTP\n");
     let on_path = |first: &str, second: &str| {
