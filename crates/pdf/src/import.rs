@@ -9,7 +9,7 @@ use craft::pdf::interpret::hayro_cmap::BfString;
 use craft::pdf::interpret::pattern::{Pattern, TilingPattern};
 use craft::pdf::interpret::{
     CacheKey, ClipPath, Context, Device, GlyphDrawMode, Image, ImageData, InterpreterCache, InterpreterSettings, InterpreterWarning, LumaData,
-    MaskType, PathDrawMode, SoftMask, StrokeProps,
+    MaskType, PathDrawMode, SoftMask, StrokeProps, TextShow,
 };
 use craft::pdf::syntax::page::Page;
 use craft_geom::{FillRule, PathData};
@@ -25,9 +25,7 @@ use crate::import_mask::{
     BottomCover, CellBlends, MaskSpec, cell_blend, contains, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle,
     luminance, mask_spec, white_cover,
 };
-use crate::import_scan::{
-    FontNames, MAX_NESTING, Ocgs, Scan, TextKnockout, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key,
-};
+use crate::import_scan::{FontNames, MAX_NESTING, Ocgs, Scan, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key};
 use crate::import_shading::{
     FunctionBudget, FunctionPaint, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading, shading_gradient,
 };
@@ -40,6 +38,7 @@ mod builder;
 mod cid;
 mod device;
 mod entry;
+mod overlap;
 mod reshaped;
 mod state;
 mod stretched;
@@ -48,9 +47,9 @@ pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
 pub use entry::{
-    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_EDGE_TOLERANCE, PAGE_STEP,
-    PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, holds_outlines, import, import_opened,
-    import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
+    CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE,
+    PAGE_EDGE_TOLERANCE, PAGE_STEP, PAST_PAGE_NOTE, RESHAPED_TEXT_NOTE, STOP_INKS_NOTE, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
+    holds_outlines, import, import_opened, import_with_report, is_glyph_line_outlines, is_glyph_outlines, is_inks_note, is_outlines_note, page_step,
 };
 #[cfg(test)]
 pub(crate) use entry::{TEST_MAX_OBJECTS, import_with_reader_options, read};
