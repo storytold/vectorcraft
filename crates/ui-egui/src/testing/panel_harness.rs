@@ -463,7 +463,7 @@ impl Panel {
     }
 
     /// Clicks at `pos` with the keys `pressed` held at the press and `released` at the release.
-    pub(crate) fn click_at_changing(&mut self, pos: Pos2, pressed: Modifiers, released: Modifiers) {
+    pub fn click_at_changing(&mut self, pos: Pos2, pressed: Modifiers, released: Modifiers) {
         let button = |pressed, modifiers| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
         self.fixture.hold(pressed);
         self.frame_with(vec![Event::PointerMoved(pos)]);

@@ -198,8 +198,8 @@ struct OwnColors {
     mime: String,
     /// The image's pixels without their bytes, with an empty alpha channel when they have one.
     like: Samples,
-    /// Whether the image had 16 bits a channel.
-    deep: bool,
+    /// What the pixels lost of the image's.
+    lost: Lost,
 }
 
 impl Whole {
@@ -218,7 +218,7 @@ impl Whole {
         let alpha = color.split_off(lead + colors);
         color.drain(..lead);
         let samples = Samples { color, alpha: like.alpha.is_some().then_some(alpha), ..like.without_bytes() };
-        Some(Arc::new((samples, own.deep)))
+        Some(Arc::new((samples, own.lost)))
     }
 
     /// Takes the copies whose samples are `emptied` out. Is one left?
@@ -701,7 +701,7 @@ impl Writer<'_> {
                             });
                             whole.copies.push(payload);
                             if own_colors && samples.profile.is_none() && whole.own.is_none() {
-                                whole.own = Some(OwnColors { payload, mime: b.mime.clone(), like: samples.without_bytes(), deep: *deep });
+                                whole.own = Some(OwnColors { payload, mime: b.mime.clone(), like: samples.without_bytes(), lost: *lost });
                                 self.read_samples.let_go(b);
                             }
                         }
