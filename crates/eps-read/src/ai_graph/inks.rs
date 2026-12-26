@@ -189,9 +189,11 @@ impl SeriesInks {
                     // At least one gradient-filled box must be large enough for the reader to infer the placement.
                     fill && on.width().min(on.height()) >= PRINTED_STEP * self.file_unit
                 }))
-            && marks.flat_map(gradients_on).all(|(fill, g, on)| {
-                if no_area(on) { holds_gradient(g, !fill, form) } else { placed(g, on, form, self.file_unit) }
-            })
+            && marks.flat_map(gradients_on).all(
+                |(fill, g, on)| {
+                    if no_area(on) { holds_gradient(g, !fill, form) } else { placed(g, on, form, self.file_unit) }
+                },
+            )
     }
 }
 
