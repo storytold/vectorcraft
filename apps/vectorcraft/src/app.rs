@@ -9,11 +9,19 @@ use super::{App, VectorcraftApp, file_access};
 use super::{mac_apple_events, mac_window, open_documents};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{WindowDialogs, embed};
+use vectorcraft_text::{FontWait, FontWaitGuard};
 use vectorcraft_ui_egui::application_frame::Phase;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 #[cfg(feature = "wgpu")]
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::hang_beacon::{self, BEACON, FrameTime, Stage};
+
+/// The window's frames don't wait for the installed fonts' first scan: type shows in the fonts
+/// loaded so far and is laid out again when the scan ends
+/// ([`vectorcraft_engine::Session::poll_fonts`]). What writes a document out waits.
+fn show_fonts_as_they_load() -> FontWaitGuard {
+    FontWait::default().not_waiting().enter()
+}
 
 impl eframe::App for App {
     // Each frame runs unconfined: it is the person at the keyboard's. The app confines what the
@@ -21,6 +29,7 @@ impl eframe::App for App {
     // (`VectorcraftApp::with_automation_roots`), which are in force elsewhere in the process.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Logic);
+        let _fonts = show_fonts_as_they_load();
         file_access::unconfined(|| {
             self.logic_frame(ctx, frame);
             embed::logic(ctx, || self.app.close_decision());
@@ -42,6 +51,7 @@ impl eframe::App for App {
             self.last_frame_began = Some(std::time::Instant::now());
         }
         let _timed = BEACON.enter_timed(Stage::Input);
+        let _fonts = show_fonts_as_they_load();
         self.frame_start = Some(std::time::Instant::now());
         // On native Wayland the compositor moves no pointer for the pen: its moves and presses come
         // from the tablet reader, each move's reading into the pen source before it.
@@ -96,6 +106,7 @@ impl eframe::App for App {
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let _timed = BEACON.enter_timed(Stage::Interface);
+        let _fonts = show_fonts_as_they_load();
         embed::before_ui(ui.ctx(), frame);
         #[cfg(all(target_os = "macos", feature = "wgpu"))]
         self.mac_frame.before_pass(&mut self.app, ui.ctx(), frame);

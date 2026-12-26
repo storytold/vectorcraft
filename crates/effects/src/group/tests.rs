@@ -1,6 +1,6 @@
 use super::*;
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
 mod members_3d;
@@ -73,7 +73,27 @@ fn trap_effect_adds_an_overprinting_strip_above_the_members() {
     assert_eq!(fill.paint.color(), Some(yellow));
 }
 
-/// Trap takes each member's top fill that paints: a hidden fill on top is skipped, and a member
+/// A member filled with a gradient traps too: the strip is painted with the gradient as it is
+/// placed on the member.
+#[test]
+fn trap_effect_spreads_a_gradient_from_its_member() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.4, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let mut light = (*sq(1, 0.0, Color::WHITE)).clone();
+    light.appearance.set_fill(Paint::Gradient(Box::new(paint.clone())));
+    let mut g = Node::group(NodeId(10), vec![Arc::new(light), sq(2, 10.0, Color::cmyk(1.0, 0.6, 0.0, 0.0))]);
+    let params = serde_json::json!({"thickness": 1.0, "tintReduction": 100});
+    g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 3, "both squares and one trap");
+    let fill = out[2].appearance.fill().unwrap();
+    assert!(fill.overprint);
+    let want = GradientPaint { geom: Some(paint.resolve(Rect::new(0.0, 0.0, 10.0, 10.0))), ..paint };
+    assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
+}
+
+/// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
 /// whose only fill is hidden does not take part.
 #[test]
 fn trap_skips_a_hidden_fill() {
@@ -89,6 +109,11 @@ fn trap_skips_a_hidden_fill() {
     };
     let mut covered = (*sq(1, 0.0, yellow)).clone();
     covered.appearance.items.push(AppearanceItem::Fill(hidden.clone()));
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: true, opacity: 0.0, ..hidden.clone() }));
+    // A gradient that is clear from end to end draws nothing either.
+    let clear = |offset: f32| GradientStop { opacity: 0.0, ..GradientStop::new(offset, blue) };
+    let faded = Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]);
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(faded))))));
     let out = trap(vec![Arc::new(covered), sq(2, 10.0, blue)]);
     assert_eq!(out.len(), 3, "both squares and one trap");
     assert_eq!(out[2].appearance.fill().unwrap().paint.color(), Some(yellow));
@@ -1816,6 +1841,31 @@ fn live_objects_in_a_group_keep_their_3d_effects() {
             assert!(matches!(member.kind, NodeKind::Group { .. }), "{what}: {:?}", member.kind);
             let kept: Vec<String> = member.appearance.effects.iter().map(|e| e.id.clone()).collect();
             assert_eq!(kept, expected, "{what}");
+        }
+    }
+}
+
+/// In a group with a geometry effect, the solids of a live object with a 3D effect never knock each
+/// other out, as they do not outside the group. Without a visible 3D effect its art keeps the
+/// Knockout Group of the object.
+#[test]
+fn the_solids_of_a_live_member_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).opacity = 0.5;
+    }
+    let repeat = Node::new(NodeId(20), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0)));
+    for (what, live) in [("blend", blend), ("repeat", repeat)] {
+        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+            let mut solid = effect(crate::solids::EXTRUDE, serde_json::json!({}));
+            solid.visible = visible;
+            // A visible effect, so that the object's art is made with its effects either way.
+            let mut member = with_effect(with_effect(live.clone(), solid), effect("stylize.dropShadow", serde_json::json!({})));
+            member.knockout = Knockout::On;
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.children().unwrap()[0].knockout, want, "{what}, 3D effect visible: {visible}");
         }
     }
 }
@@ -4512,50 +4562,34 @@ fn unpainted_type_on_top_in_a_clipping_envelope_leaves_the_look_of_the_art_below
     assert_eq!((shape.opacity, shape.blend), (0.5, BlendMode::Multiply));
 }
 
-/// A Distorted Repeater that adds nothing to a clipping path, as it is hidden or a clip group in the
-/// path clips it, does not change the region: the Intertwine clips by its square without that square's
-/// own Offset Path, as it does without the Repeater.
+/// A live object whose source has a geometry effect, and a group with a Pathfinder effect or a compound
+/// shape that holds a live object with one, take part as the region that the canvas clips to, with the
+/// fill of the art, also in a symbol.
 #[test]
-fn a_distorted_repeater_that_adds_nothing_to_a_clipping_path_leaves_its_region() {
-    let square = || Arc::new(with_effect(square_at_100(), offset_10()));
-    let woven = |children| Node::new(NodeId(40), NodeKind::Intertwine { children });
-    let mut hidden = distorted_repeater(true);
-    hidden.visible = false;
-    let inside = Node::path(NodeId(41), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), black());
-    let clipped = NodeKind::Group { children: vec![Arc::new(inside), Arc::new(distorted_repeater(true))], clip: true };
-    let (area, want) = clipped_region(&woven(vec![square()]));
-    assert!(near(want, Rect::new(100.0, 100.0, 200.0, 200.0)), "{want:?}");
-    for (what, other) in [("hidden", hidden.clone()), ("clipped", Node::new(NodeId(42), clipped))] {
-        let (made, drawn) = clipped_region(&woven(vec![square(), Arc::new(other)]));
-        assert!(near(drawn, want) && (made - area).abs() < 1e-3, "{what}: {drawn:?}, area {made}");
+fn a_clipping_path_with_effects_in_its_source_takes_part_as_its_region() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut square = square_at_100();
+    square.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    let source = one_cell(with_effect(square, offset_10()));
+    let mut shape = Node::group(NodeId(41), vec![Arc::new(source.clone())]);
+    let united = with_effect(shape.clone(), effect("pathfinder.add", serde_json::json!({})));
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(red.clone(), Paint::None, 0.0).into();
+    for (what, clip) in [("source", source), ("Pathfinder group", united), ("compound shape", shape)] {
+        let (want_area, want) = clipped_region(&clip);
+        assert!(near(want, Rect::new(90.0, 90.0, 210.0, 210.0)), "{what}: {want:?}");
+        let group = clip_group_of(clip);
+        let doc = doc_with_nested(&group);
+        let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+        for n in [group, instance_of(6, "one")] {
+            let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+            let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+            assert!(near(shape.geometric_bounds().unwrap(), want), "{what}: {:?}", shape.geometric_bounds());
+            assert!((area(shape) - want_area).abs() < 0.1, "{what}: {}, not {want_area}", area(shape));
+            let fill = shape.appearance.items.iter().find(|i| i.is_fill() && paints(i)).map(AppearanceItem::paint);
+            assert_eq!(fill, Some(&red), "{what}");
+        }
     }
-    // A blend with one key makes no steps, so what is hidden in that key does not show.
-    let lone = |members| {
-        let key = Node::group(NodeId(43), members);
-        Node::new(NodeId(44), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() })
-    };
-    let (area, want) = clipped_region(&lone(vec![square()]));
-    let (made, drawn) = clipped_region(&lone(vec![square(), Arc::new(hidden)]));
-    assert!(near(drawn, want) && (made - area).abs() < 1e-3, "one key: {drawn:?}, area {made}, not {want:?}, area {area}");
-}
-
-/// A blend shows the steps made from a hidden Distorted Repeater, so as a clipping path it clips by
-/// them with the effects of the Repeater's boundary, which move them to the right.
-#[test]
-fn the_steps_of_a_hidden_distorted_repeater_clip_with_its_boundarys_effects() {
-    let left = |distorted: bool| {
-        let mut hidden = distorted_repeater(true);
-        hidden.visible = false;
-        let NodeKind::Repeat(spec) = &mut hidden.kind else { panic!("a Repeater") };
-        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        grid.distorted = distorted;
-        let far = Node::path(NodeId(41), shapes::rectangle(Rect::new(1000.0, 0.0, 1100.0, 100.0)), black());
-        let steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(2), ..Default::default() };
-        let blend = NodeKind::Blend { children: vec![Arc::new(hidden), Arc::new(far)], spec: Box::new(steps) };
-        clipped_region(&Node::new(NodeId(40), blend)).1.x0
-    };
-    let (moved, plain) = (left(true), left(false));
-    assert!(moved > plain + 1.0, "{moved}, not past {plain}");
 }
 
 /// A Repeater of a 10 pt square whose boundary, a 100 pt square at the origin, moves the copies 20 pt
@@ -4571,9 +4605,9 @@ fn distorted_repeater(clipped: bool) -> Node {
 }
 
 /// A Distorted Repeater that is a clipping path takes part with its boundary's effects, which run
-/// before its own, and the canvas clips to the same area, also when it is in a repeat. A clipped one
-/// takes part as its boundary alone, without the copies that the boundary clips and with their fill, and
-/// another one as each of its copies. The shapes are as transparent as the Repeater and the repeat.
+/// before its own, as the one area that the canvas clips to, also when it is in a repeat: a clipped one
+/// as its boundary, another one as its copies. The shape has the fill of the copies and is as
+/// transparent as the Repeater and the repeat.
 #[test]
 fn a_distorted_repeater_that_clips_takes_part_as_the_canvas_clips() {
     let kinds = [(true, false), (true, true), (false, false), (false, true)];
@@ -4582,10 +4616,6 @@ fn a_distorted_repeater_that_clips_takes_part_as_the_canvas_clips() {
         let mut repeater = distorted_repeater(clipped);
         repeater.opacity = 0.5;
         let copies = vectorcraft_doc::live::expanded_group(&repeater, None);
-        let mut shapes = 0;
-        copies.walk(&mut |c| shapes += usize::from(matches!(c.kind, NodeKind::Path { .. })));
-        assert!(shapes > 2, "{what}: {shapes} shapes");
-        let (shapes, side) = if clipped { (1, 100.0) } else { (shapes, 10.0) };
         let want = copies.geometric_bounds().unwrap().inflate(by, by) + craft_geom::Vec2::new(20.0, 0.0);
         let opacity = if nested { 0.25 } else { 0.5 };
         let mut clip = if nested { Node { opacity: 0.5, ..one_cell(repeater) } } else { repeater };
@@ -4598,22 +4628,13 @@ fn a_distorted_repeater_that_clips_takes_part_as_the_canvas_clips() {
         let doc = doc_with_nested(&group);
         let hook = |c: &Node| crate::outline_object(Some(&doc), c);
         for n in [group, instance_of(6, "one"), instance_of(6, "two")] {
-            let mut leaves = member_leaves(Some(&doc), &n, Some(&hook));
-            leaves.pop();
-            assert_eq!(leaves.len(), shapes, "{what}");
-            for leaf in &leaves {
-                let size = leaf.geometric_bounds().unwrap().width();
-                assert!((size - side - 2.0 * by).abs() < 1e-3, "{what}: {size}");
-                assert!(leaf.appearance.items.iter().any(paints), "{what}: it has the fill of the copies");
-                assert!((leaf.opacity - opacity).abs() < 1e-6, "{what}: opacity {}", leaf.opacity);
-            }
-            let whole = leaves.iter().filter_map(Node::geometric_bounds).reduce(|a, b| a.union(b)).unwrap();
-            assert!(near(whole, want), "{what}: {whole:?}, not {want:?}");
-            // The copies overlap once they are offset.
-            if clipped || by == 0.0 {
-                let total: f64 = leaves.iter().map(area).sum();
-                assert!((total - drawn_area).abs() < 0.1, "{what}: {total}, not {drawn_area}");
-            }
+            let leaves = member_leaves(Some(&doc), &n, Some(&hook));
+            let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
+            assert!(shape.appearance.items.iter().any(paints), "{what}: it has the fill of the copies");
+            assert!((shape.opacity - opacity).abs() < 1e-6, "{what}: opacity {}", shape.opacity);
+            let bounds = shape.geometric_bounds().unwrap();
+            assert!(near(bounds, want), "{what}: {bounds:?}, not {want:?}");
+            assert!((area(shape) - drawn_area).abs() < 0.1, "{what}: {}, not {drawn_area}", area(shape));
         }
     }
 }
@@ -4644,11 +4665,10 @@ fn a_distorted_repeater_that_clips_scales_about_its_boundary() {
     }
 }
 
-/// The boundary of a clipped Distorted Repeater takes part with the fill its copies show: a compound
-/// shape's own fill, not that of its members, and, as Outline Stroke makes it, the paint of copies that
-/// only have a stroke.
+/// The boundary of a clipped Distorted Repeater takes part with the paint its copies show: a compound
+/// shape's own fill, not that of its members, and the stroke of copies that only have one.
 #[test]
-fn a_clipped_distorted_repeater_has_the_fill_that_its_copies_show() {
+fn a_clipped_distorted_repeater_has_the_paint_that_its_copies_show() {
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let mut compound = Node::group(NodeId(3), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
     compound.extras_mut().compound_shape = true;
@@ -4662,51 +4682,25 @@ fn a_clipped_distorted_repeater_has_the_fill_that_its_copies_show() {
     let over_blue = Node::group(NodeId(4), vec![sq(5, 0.0, blue), Arc::new(emptied)]);
     let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
     stroked.appearance = Appearance::basic(Paint::None, red.clone(), 2.0).into();
-    let outline = effect("path.outlineStroke", serde_json::json!({}));
-    for (what, copied, own, want) in [
-        ("compound shape", compound, None, red.clone()),
-        ("empty compound shape", over_blue, None, Paint::solid(blue)),
-        ("stroked", stroked, Some(outline), red),
+    for (what, copied, fill, want) in [
+        ("compound shape", compound, true, red.clone()),
+        ("empty compound shape", over_blue, true, Paint::solid(blue)),
+        ("stroked", stroked, false, red),
     ] {
         let mut clip = distorted_repeater(true);
         let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
         spec.source[0] = Arc::new(copied);
-        let clip = own.into_iter().fold(clip, with_effect);
-        let mut leaves = member_leaves(None, &clip_group_of(clip), None);
-        leaves.pop();
-        leaves.retain(|l| l.appearance.items.iter().any(paints));
-        let [shape] = &leaves[..] else { panic!("{what}: one shape, not {}", leaves.len()) };
+        let leaves = member_leaves(None, &clip_group_of(clip), None);
+        let [shape, _] = &leaves[..] else { panic!("{what}: two shapes, not {}", leaves.len()) };
         let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| (i.is_fill(), i.paint().clone())).collect();
-        assert_eq!(painted, [(true, want)], "{what}");
+        assert_eq!(painted, [(fill, want)], "{what}");
     }
 }
 
-/// The dither of a gradient stroke, which strokes ignore, does not come into the fill that a clipped
-/// Distorted Repeater with Outline Stroke has from it.
+/// An Intertwine with a Distorted Repeater below a nested clip group, whose clipping compound shape has
+/// no paint, takes part with the fill and the opacity of the art that shows in that group.
 #[test]
-fn a_clipped_distorted_repeater_leaves_the_dither_of_a_stroke_behind() {
-    let mut gradient = vectorcraft_color::GradientPaint::new(Default::default());
-    gradient.gradient.dither = true;
-    let mut stroked = Arc::unwrap_or_clone(sq(1, 0.0, Color::BLACK));
-    stroked.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 2.0).into();
-    let mut clip = distorted_repeater(true);
-    let NodeKind::Repeat(spec) = &mut clip.kind else { panic!("a Repeater") };
-    spec.source[0] = Arc::new(stroked);
-    let clip = with_effect(clip, effect("path.outlineStroke", serde_json::json!({})));
-    let leaves = member_leaves(None, &clip_group_of(clip), None);
-    let fills: Vec<_> = leaves
-        .iter()
-        .flat_map(|l| &l.appearance.items)
-        .filter(|i| i.is_fill())
-        .filter_map(|i| if let Paint::Gradient(g) = i.paint() { Some(g.gradient.dither) } else { None })
-        .collect();
-    assert_eq!(fills, [false]);
-}
-
-/// A compound shape without paint that clips a nested clip group in an Intertwine takes part, beside a
-/// Distorted Repeater, with the fill and the opacity of the art that shows in it.
-#[test]
-fn a_nested_clipping_compound_shape_has_the_fill_of_the_art_it_clips() {
+fn a_nested_clip_group_on_top_gives_the_fill_of_the_art_it_clips() {
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)), look);
     let mut compound = Node::group(NodeId(41), vec![Arc::new(square(43, black()))]);
@@ -4715,25 +4709,23 @@ fn a_nested_clipping_compound_shape_has_the_fill_of_the_art_it_clips() {
     art.opacity = 0.5;
     let inner = Node::new(NodeId(42), NodeKind::Group { children: vec![Arc::new(compound), Arc::new(art)], clip: true });
     let clip = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(distorted_repeater(true)), Arc::new(inner)] });
-    let mut leaves = member_leaves(None, &clip_group_of(clip), None);
-    leaves.pop();
-    leaves.retain(|l| l.appearance.items.iter().any(paints));
-    let [_, shape] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
-    assert!(near(shape.geometric_bounds().unwrap(), Rect::new(300.0, 0.0, 400.0, 100.0)));
+    let leaves = member_leaves(None, &clip_group_of(clip), None);
+    let [shape, _] = &leaves[..] else { panic!("two shapes, not {}", leaves.len()) };
+    assert!(near(shape.geometric_bounds().unwrap(), Rect::new(20.0, 0.0, 400.0, 100.0)));
     let painted: Vec<_> = shape.appearance.items.iter().filter(|i| paints(i)).map(|i| i.paint().clone()).collect();
     assert_eq!(painted, [red]);
     assert!((shape.opacity - 0.5).abs() < 1e-6, "{}", shape.opacity);
 }
 
-/// An Intertwine that is a clipping path and holds a clipped Distorted Repeater takes part as the
-/// Repeater's boundary, its other member and the area where that one is raised, which reaches past both.
+/// An Intertwine that is a clipping path and holds a clipped Distorted Repeater takes part as the area of
+/// the Repeater's boundary, its other member and the place where that one is raised, which reaches past
+/// both.
 #[test]
 fn a_raised_area_beside_a_distorted_repeater_takes_part_in_a_clipping_path() {
     let mut raised = Node::path(NodeId(41), shapes::rectangle(Rect::new(300.0, 0.0, 400.0, 100.0)), black());
     raised.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(350.0, -50.0, 450.0, 150.0))));
     let children = vec![Arc::new(distorted_repeater(true)), Arc::new(raised)];
     let woven = Node::new(NodeId(40), NodeKind::Intertwine { children });
-    let want = [Rect::new(20.0, 0.0, 120.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0), Rect::new(350.0, -50.0, 450.0, 150.0)];
     for (by, clip) in [(0.0, woven.clone()), (10.0, with_effect(woven, offset_10()))] {
         let (_, drawn) = clipped_region(&clip);
         assert!(near(drawn, Rect::new(20.0 - by, -50.0 - by, 450.0 + by, 150.0 + by)), "offset by {by}: {drawn:?}");
@@ -4742,18 +4734,16 @@ fn a_raised_area_beside_a_distorted_repeater_takes_part_in_a_clipping_path() {
         for n in [group, instance_of(6, "one")] {
             let mut boxes = leaf_boxes(&doc, &n);
             boxes.pop();
-            assert_eq!(boxes.len(), want.len(), "offset by {by}: {boxes:?}");
-            for (made, want) in boxes.iter().zip(want) {
-                assert!(near(*made, want.inflate(by, by)), "offset by {by}: {made:?}, not {want:?}");
-            }
+            assert_eq!(boxes.len(), 1, "offset by {by}: {boxes:?}");
+            assert!(near(boxes[0], drawn), "offset by {by}: {:?}, not {drawn:?}", boxes[0]);
         }
     }
 }
 
-/// The clipping path of a clip group in a live clipping path keeps the effects of its own fill: with
-/// a Distorted Repeater beside it, it takes part grown by the 10 pt of that fill, as the canvas clips.
+/// The clipping path of a clip group in a live clipping path takes part grown by the 10 pt of the Offset
+/// Path on its fill, as the canvas clips.
 #[test]
-fn a_nested_clipping_path_keeps_the_effects_of_its_fill() {
+fn a_nested_clipping_path_has_the_effects_of_its_fill() {
     let mut square = square_at_100();
     square.transform(craft_geom::Affine::translate((200.0, 0.0)), false);
     square.appearance.items[0].effects_mut().push(offset_10());
@@ -4764,12 +4754,11 @@ fn a_nested_clipping_path_keeps_the_effects_of_its_fill() {
     assert!(near(drawn, Rect::new(20.0, 0.0, 410.0, 210.0)), "{drawn:?}");
     let group = clip_group_of(clip);
     let doc = doc_with_nested(&group);
-    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
-    let mut leaves = member_leaves(Some(&doc), &group, Some(&hook));
-    leaves.pop();
-    assert_eq!(leaves.len(), 2);
-    let items: Vec<_> = leaves[1].appearance.items.iter().map(|i| i.effects().len()).collect();
-    assert_eq!(items, [1, 0], "the fill keeps its effect for the operation to apply");
+    for n in [group, instance_of(6, "one")] {
+        let boxes = leaf_boxes(&doc, &n);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert!(near(boxes[0], drawn), "{:?}, not {drawn:?}", boxes[0]);
+    }
 }
 
 /// A click reaches the art that a clipped Distorted Repeater clips where the canvas shows it: inside
@@ -5026,16 +5015,6 @@ fn clipping_bent_shape(members: Vec<Arc<Node>>) -> Node {
 fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
     let (path, rule) = crate::clip_outline(&clipping_bent_shape(members)).unwrap();
     po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
-}
-
-/// A clipping envelope around a compound shape stays as it is once no more members may be visited, and
-/// is the group of its evaluated art otherwise.
-#[test]
-fn an_envelope_with_an_operation_stays_live_past_the_limit_on_visits() {
-    let envelope = clipping_bent_shape(vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
-    assert_eq!(crate::clip::with_clip_effects_applied_while(&envelope, || false), None);
-    let art = crate::clip::with_clip_effects_applied_while(&envelope, || true).unwrap();
-    assert!(matches!(art.kind, NodeKind::Group { .. }));
 }
 
 /// Area type in a compound shape in an envelope that clips takes part as its glyphs: subtracted from a

@@ -35,9 +35,6 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
 
-/// The shape a live object gives a clipping path, with its effects (see [`Hooks::clip_member`]).
-pub type ClipMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
-
 /// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
 pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
 
@@ -69,6 +66,11 @@ pub struct Hooks<'a> {
     /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
     /// whether or not it paints, and keep its fills and strokes.
     pub clip_appearance: Outliner<'a>,
+    /// A live object that supplies a clip region in the art that [`expand_deep_hooks`] evaluates, as
+    /// a path of that region with the object's own geometry effects and those in its source applied
+    /// (`None` when it has none, and its art supplies the region). Groups and layers there that hold
+    /// live art are given to it too, for the Pathfinder operations on them.
+    pub clip_region: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
     /// Leave the opacity mask of the live object itself and the masks of the art an envelope bends
@@ -132,13 +134,6 @@ pub struct Hooks<'a> {
     /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
     /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
-    /// A live object that is a clipping path inside the art that [`expand_deep_hooks`] evaluates, or
-    /// that a clipping path clips by at any depth of its groups, as the shape it gives the region, with
-    /// any effects left on it for the caller (`None` when none of its effects reshapes it). It is not
-    /// asked for the live objects in a live object that supplies a region, for the members of a
-    /// compound shape or of a group or layer whose Pathfinder effect combines them, nor for what a
-    /// clip group in a clipping path clips.
-    pub clip_member: Option<ClipMemberHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
     /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
@@ -224,13 +219,6 @@ impl Hooks<'_> {
     /// The hooks for the members of `n`. A hidden contour of a compound path still shapes it.
     fn members_of(self, n: &Node) -> Self {
         if matches!(n.kind, NodeKind::Compound { .. }) { Self { enter_hidden: None, ..self } } else { self }
-    }
-
-    /// The hooks for a member of `n`, which a clip group `clipped` or not, without
-    /// [`Self::clip_member`] where the member does not supply the region of a clipping path itself.
-    fn clip_members_of(self, n: &Node, clipped: bool) -> Self {
-        let apart = self.clipping && (clipped || is_drawn_live(n) || combines_members(n));
-        if apart { Self { clip_member: None, ..self } } else { self }
     }
 
     fn outline_node(self, n: &Node) -> Option<Node> {
@@ -464,11 +452,12 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
 /// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
 /// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
 /// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
-/// effects that a Repeater's group keeps from its boundary. In a clipping path the art has only its
-/// shape, without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
+/// effects that a Repeater's group keeps from its boundary. In a clipping path they reshape the region
+/// it clips to, and the frame that a placed document clips by has them already.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
-    if (!hooks.clipping || hooks.clipped_art) && !n.appearance.effects.is_empty() {
+    let framed = hooks.clipping && matches!(n.kind, NodeKind::PlacedDocument(_));
+    if !framed && !n.appearance.effects.is_empty() {
         group.add_effects_on_pieces(n);
     }
     group
@@ -565,9 +554,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
-            if let Some(d) = deeper
-                && let Some(o) = w.hooks.outline_node(n)
-            {
+            if let Some(d) = deeper {
+                // An instance of a symbol in that symbol's own art bends without end, so it is left
+                // out, as the canvas leaves it out.
+                let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
+                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
@@ -602,7 +593,7 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
         } else {
             0
         };
-        let kept = n.extras().mask.as_ref().filter(|m| !w.scope.moves(m)).map_or(0, |m| m.art.count_with_masks());
+        let kept = n.extras().mask.as_ref().filter(|m| !w.hooks.without_masks && !w.scope.moves(m)).map_or(0, |m| m.art.count_with_masks());
         if !reserve(usize::from(!n.is_ruler_guide()) + members + kept) {
             return None;
         }
@@ -1303,7 +1294,7 @@ fn copy_anchors(n: &Node, hooks: Hooks, left: &Cell<usize>) -> usize {
     }
     let count = || match hooks.copy_anchors {
         Some(count) => count(n),
-        None => super::drawn_anchors(&expand_deep_hooks(n, Hooks { reserve: None, live_member: None, clip_member: None, ..hooks }), &none),
+        None => super::drawn_anchors(&expand_deep_hooks(n, Hooks { reserve: None, live_member: None, ..hooks }), &none),
     };
     let refusals = generation_refusals();
     let anchors = super::without_copies(|| {
@@ -1311,6 +1302,7 @@ fn copy_anchors(n: &Node, hooks: Hooks, left: &Cell<usize>) -> usize {
             let outer = GENERATED_LEFT.replace(Some(left.get()));
             let anchors = count();
             left.set(GENERATED_LEFT.replace(outer).unwrap_or(0));
+            note_budget_restored();
             anchors
         })
     });
@@ -1549,6 +1541,7 @@ pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option
     if art.is_empty() {
         if !PlacementBudget::refused() {
             repeaters.take_back();
+            note_budget_restored();
             PLACEMENT_BUDGET.set(placement);
         }
         return None;
@@ -1569,9 +1562,8 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// [`MAX_GENERATED`] ([`Generating`]): blends of blends kept their inner blends live, and each
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing. The effects of the live objects are left out, except those inside `n` that
-/// [`Hooks::live_member`] gives as the art they draw with them, and those of clipping paths that
-/// [`Hooks::clip_member`] applies or keeps on the shape. The art of a member of a compound shape
-/// keeps the member's shape mode.
+/// [`Hooks::live_member`] gives as the art they draw with them, or [`Hooks::clip_region`] as the
+/// region they clip to. The art of a member of a compound shape keeps the member's shape mode.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     expand_deep_drawing(n, hooks, false)
 }
@@ -1633,10 +1625,15 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
                 continue;
             }
             if subtree_has_drawn_live(c) {
-                let hooks = hooks.members_of(n).clip_members_of(n, index > 0 && clips).member(index == 0 && clips);
+                let hooks = hooks.members_of(n).member(index == 0 && clips);
                 let _hidden = hooks.enter_if_hidden(c);
-                let shape = clip_member_art(c, hooks, keep_mounted).or_else(|| live_member_art(c, hooks));
-                let mut art = shape.unwrap_or_else(|| {
+                // The group of a live object's art does not take the object's own effects, so an
+                // object with geometry effects gives its region instead.
+                // So does a group whose Pathfinder operation takes such an object.
+                let gives_region = is_live(c) || matches!(c.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. });
+                let clips_by = hooks.clipping && gives_region && (c.visible || index < geometry_children) && !hooks.skips(c);
+                let region = hooks.clip_region.filter(|_| clips_by).and_then(|h| h(c));
+                let mut art = region.or_else(|| live_member_art(c, hooks)).unwrap_or_else(|| {
                     let _entered = hooks.enter_member.and_then(|enter| enter(c));
                     expand_deep_drawing(c, hooks, keep_mounted)
                 });
@@ -1686,27 +1683,6 @@ fn live_member_art(n: &Node, hooks: Hooks) -> Option<Node> {
     Some(art)
 }
 
-/// Does an operation combine the members of `n`: is it a compound shape, or a group or layer with a
-/// visible Pathfinder effect other than Trap, which keeps them? The effect of one object's flat pieces
-/// combines the faces its 3D effect builds and not the pieces ([`Node::awaits_faces`]).
-fn combines_members(n: &Node) -> bool {
-    let combines = |e: &crate::Effect| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap";
-    n.is_compound_shape() || (crate::intertwine::takes_shapes(n) && !n.awaits_faces() && n.appearance.effects.iter().any(combines))
-}
-
-/// The shape [`Hooks::clip_member`] gives for `n`, a clipping path or part of one, with the live
-/// objects that shape still holds evaluated.
-fn clip_member_art(n: &Node, hooks: Hooks, keep_mounted: bool) -> Option<Node> {
-    if !hooks.clipping || !is_live(n) || hooks.skips(n) {
-        return None;
-    }
-    let shape = (hooks.clip_member?)(n)?;
-    if !subtree_has_drawn_live(&shape) {
-        return Some(shape);
-    }
-    Some(expand_deep_drawing(&shape, Hooks { clip_member: None, ..hooks }, keep_mounted))
-}
-
 /// Hidden contours and clipping paths still supply geometry to their containers.
 fn geometry_children(n: &Node) -> usize {
     if matches!(n.kind, NodeKind::Compound { .. }) { usize::MAX } else { usize::from(n.clips()) }
@@ -1736,6 +1712,29 @@ std::thread_local! {
     static UNFINISHED_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// How often [`Generating::charge`] has refused objects on this thread.
     static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many budgets have started on this thread.
+    static BUDGETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The number of the innermost budget running on this thread ([`budget_running`]).
+    static BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How often a budget on this thread has got back what was taken from it ([`note_budget_restored`]).
+    static BUDGETS_RESTORED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The number of a budget that is running ([`budget_running`]). It holds the number of the budget
+/// around it and gives it back when it is dropped.
+struct BudgetNumber(u64);
+
+impl BudgetNumber {
+    fn start() -> Self {
+        BUDGETS.set(BUDGETS.get().wrapping_add(1));
+        Self(BUDGET.replace(BUDGETS.get()))
+    }
+}
+
+impl Drop for BudgetNumber {
+    fn drop(&mut self) {
+        BUDGET.set(self.0);
+    }
 }
 
 /// How often live evaluation on this thread has left art out because it would make more objects
@@ -1743,6 +1742,24 @@ std::thread_local! {
 /// whether the art is complete.
 pub fn generation_refusals() -> u64 {
     GENERATION_REFUSALS.get()
+}
+
+/// The budget that art evaluated on this thread now counts against: a number that differs for each
+/// evaluation or placement of live art, and how often a budget has got back what was taken from it.
+/// `None` while none is running. A budget keeps its number while others run inside it, so art it has
+/// refused stays refused while both stay the same.
+pub(crate) fn budget_running() -> Option<(u64, u64)> {
+    (GENERATED_LEFT.get().is_some() || PlacementBudget::active()).then(|| (BUDGET.get(), BUDGETS_RESTORED.get()))
+}
+
+/// Count a budget that got back what was taken from it ([`budget_running`]).
+fn note_budget_restored() {
+    BUDGETS_RESTORED.set(BUDGETS_RESTORED.get().wrapping_add(1));
+}
+
+/// Count a refusal ([`generation_refusals`]) for kept art that an evaluation left incomplete.
+pub(crate) fn note_generation_refusal() {
+    GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
 }
 
 /// Set the count back to `refusals`, its [`generation_refusals`] before art that was made again and is
@@ -1759,7 +1776,42 @@ pub fn generation_left() -> Option<usize> {
 /// Set the budget around the caller back to `left`, its [`generation_left`] before art that is made
 /// again. Every use must be followed by at most one more evaluation of that art.
 pub fn restore_generation(left: Option<usize>) {
+    note_budget_restored();
     GENERATED_LEFT.set(left);
+}
+
+std::thread_local! {
+    /// The symbols whose art envelopes are bending on this thread, the outermost first, each with
+    /// the address of its document: a live object in that art starts an evaluation of its own, whose
+    /// [`Warper::depth`] starts again.
+    static BENDING_SYMBOLS: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// Puts the symbol of an instance in [`BENDING_SYMBOLS`] until it is dropped.
+struct BendingSymbol(bool);
+
+impl BendingSymbol {
+    /// For `n`, an object whose art is about to bend, with the symbols of `doc`. `None` when `n` is
+    /// an instance of a symbol whose art is bending already. For other objects it does nothing.
+    fn enter(n: &Node, doc: Option<&crate::Document>) -> Option<Self> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return Some(Self(false)) };
+        let doc = doc.map_or(0, |d| std::ptr::from_ref(d) as usize);
+        BENDING_SYMBOLS.with_borrow_mut(|bending| {
+            if bending.iter().any(|(of, name)| *of == doc && name == symbol) {
+                return None;
+            }
+            bending.push((doc, symbol.clone()));
+            Some(Self(true))
+        })
+    }
+}
+
+impl Drop for BendingSymbol {
+    fn drop(&mut self) {
+        if self.0 {
+            BENDING_SYMBOLS.with_borrow_mut(Vec::pop);
+        }
+    }
 }
 
 std::thread_local! {
@@ -1776,11 +1828,19 @@ struct PlacementWork {
     work: bool,
 }
 
-struct PlacementBudget(Option<PlacementWork>);
+struct PlacementBudget {
+    outer: Option<PlacementWork>,
+    _number: BudgetNumber,
+}
 
 impl PlacementBudget {
     fn enter(limit: usize, anchors: bool) -> Self {
-        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, anchors, work: false })))
+        Self::replace(Some(PlacementWork { left: limit, refused: false, anchors, work: false }))
+    }
+
+    /// Run `work` in place of the limit running here until this is dropped.
+    fn replace(work: Option<PlacementWork>) -> Self {
+        Self { outer: PLACEMENT_BUDGET.replace(work), _number: BudgetNumber::start() }
     }
 
     fn count_work() {
@@ -1831,7 +1891,7 @@ impl PlacementBudget {
 
 impl Drop for PlacementBudget {
     fn drop(&mut self) {
-        PLACEMENT_BUDGET.set(self.0);
+        PLACEMENT_BUDGET.set(self.outer);
     }
 }
 
@@ -2060,6 +2120,7 @@ impl PlacementCharges {
     /// as the work was done.
     pub fn take_back(self) {
         if !counts_work() {
+            note_budget_restored();
             PLACEMENT_BUDGET.set(self.0);
         }
     }
@@ -2080,6 +2141,7 @@ pub fn undoing_failed_work<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Resu
     let copies = super::copies::CopyRoom::now();
     let out = attempt();
     if out.is_err() {
+        note_budget_restored();
         PLACEMENT_BUDGET.set(before.0);
         GENERATED_LEFT.set(before.1);
         GENERATION_REFUSALS.set(before.2);
@@ -2123,7 +2185,7 @@ pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
         return f();
     }
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
-    let _charged = PlacementBudget(PLACEMENT_BUDGET.replace(None));
+    let _charged = PlacementBudget::replace(None);
     let generated_left = GENERATED_LEFT.replace(None);
     let out = f();
     GENERATED_LEFT.set(generated_left);
@@ -2184,8 +2246,9 @@ impl Drop for Unfinished {
     }
 }
 
-/// The outermost live evaluation on this thread: it starts [`GENERATED_LEFT`] and ends it.
-struct Generating(bool);
+/// A live evaluation on this thread. The outermost one starts [`GENERATED_LEFT`] and ends it, and
+/// only that one has a number.
+struct Generating(Option<BudgetNumber>);
 
 impl Generating {
     fn enter() -> Self {
@@ -2197,7 +2260,7 @@ impl Generating {
         if outermost {
             GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
         }
-        Self(outermost)
+        Self(outermost.then(BudgetNumber::start))
     }
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
@@ -2228,7 +2291,7 @@ impl Generating {
 
 impl Drop for Generating {
     fn drop(&mut self) {
-        if self.0 {
+        if self.0.is_some() {
             GENERATED_LEFT.set(None);
         }
     }
@@ -2325,10 +2388,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
-        NodeKind::Repeat(r) => {
-            let reach: Vec<f64> = r.repeated().iter().map(|n| max_char_reach(n, symbols)).collect();
-            r.reach_of_copies(symbols, &reach)
-        }
+        NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }
@@ -2583,45 +2643,6 @@ mod tests {
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
         assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
-    }
-
-    /// The clip member hook gets the live objects that a clipping path clips by itself: not the
-    /// clipped art, the members of a live object, of a compound shape or of a group that a Pathfinder
-    /// effect combines, or what a nested clip group clips. A hidden effect and Trap combine nothing, and
-    /// an effect on the flat pieces of an object with a 3D effect leaves the pieces apart.
-    #[test]
-    fn the_clip_member_hook_gets_the_live_objects_that_supply_the_region() {
-        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
-        let nested = Node::new(NodeId(20), NodeKind::Group { children: vec![mesh(6), mesh(7)], clip: true });
-        let mut shape = Node::group(NodeId(21), vec![mesh(8)]);
-        shape.extras_mut().compound_shape = true;
-        let woven = Node::new(NodeId(9), NodeKind::Intertwine { children: vec![mesh(10)] });
-        let with_effect = |id, member, effect: &str, visible| {
-            let mut group = Node::group(NodeId(id), vec![mesh(member)]);
-            group.appearance.effects = vec![crate::Effect { id: effect.into(), params: serde_json::json!({}), visible }];
-            Arc::new(group)
-        };
-        let combined = with_effect(25, 11, "pathfinder.add", true);
-        let hidden = with_effect(26, 12, "pathfinder.add", false);
-        let trapped = with_effect(27, 13, "pathfinder.trap", true);
-        let mut pieces = with_effect(28, 14, "pathfinder.add", true);
-        let faces = crate::Effect { id: "threeD.extrude".into(), params: serde_json::json!({}), visible: true };
-        Arc::make_mut(&mut pieces).appearance.effects.push(faces);
-        Arc::make_mut(&mut pieces).extras_mut().object_pieces = true;
-        let members = vec![mesh(5), Arc::new(nested), Arc::new(shape), Arc::new(woven), combined, hidden, trapped, pieces];
-        let clip = Node::group(NodeId(22), members);
-        let clipped = Node::new(NodeId(23), NodeKind::Group { children: vec![Arc::new(clip), mesh(4)], clip: true });
-        let root = Node::group(NodeId(24), vec![Arc::new(clipped), mesh(3)]);
-        let asked = std::cell::RefCell::new(vec![]);
-        let own = |n: &Node| {
-            asked.borrow_mut().push(n.id);
-            (n.id == NodeId(5)).then(|| Node::group(NodeId(50), vec![]))
-        };
-        let art = expand_deep_hooks(&root, Hooks { clip_member: Some(&own), ..Default::default() });
-        assert_eq!(asked.take(), [5, 6, 9, 12, 13, 14].map(NodeId));
-        let member = |n: &Node, i: usize| Arc::clone(&n.children().unwrap()[i]);
-        assert_eq!(*member(&member(&member(&art, 0), 0), 0), Node::group(NodeId(50), vec![]), "the hook's shape stands for the object");
-        assert!(!subtree_has_live(&art), "the others are evaluated");
     }
 
     /// The art of a live object in a compound shape keeps the object's shape mode, when the live
@@ -2891,6 +2912,46 @@ mod tests {
             assert!(expand_live_hooks(&envelope, hooks).is_empty());
             assert_eq!(refused.get(), Some(if preserve_shape == PreserveShape::Transparency { 2 } else { 3 }));
         }
+    }
+
+    #[test]
+    fn print_envelope_charges_unlinked_masks_only_when_retained() {
+        let shape = |id| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut envelope = Node::new(
+            NodeId(1),
+            NodeKind::Envelope {
+                content: vec![shape(2)],
+                kind: Box::new(crate::EnvelopeKind::Warp {
+                    style: "arc".into(),
+                    bend: 30.0,
+                    h: 0.0,
+                    v: 0.0,
+                    horizontal: true,
+                    version: crate::live::WARP_NET,
+                }),
+                fidelity: 50.0,
+                options: EnvelopeOptions::NEW,
+                frame: Box::new(Affine::IDENTITY),
+                editing: false,
+            },
+        );
+        let charge = |envelope: &Node, without_masks| {
+            let charged = Cell::new(0);
+            let reserve = |nodes| {
+                charged.set(charged.get() + nodes);
+                true
+            };
+            let art = expand_live_hooks(envelope, Hooks { reserve: Some(&reserve), without_masks, ..Default::default() });
+            assert_eq!(art.len(), 1);
+            charged.get()
+        };
+        let baseline = charge(&envelope, false);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("expected an envelope") };
+        let mut mask = crate::OpacityMask::new(Node::group(NodeId(3), vec![shape(4), shape(5), shape(6)]), true);
+        mask.linked = false;
+        Arc::make_mut(&mut content[0]).extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(charge(&envelope, true), baseline);
+        assert!(charge(&envelope, false) > baseline);
     }
 
     #[test]
@@ -3183,9 +3244,9 @@ mod tests {
     }
 
     /// The art an envelope draws for a live object or placed document in it has that object's
-    /// effects, after the ones a distorted Repeater's group has from its boundary. In a clipping
-    /// path it has none of the object's own, except where a clip group there clips it. A Pathfinder
-    /// effect, which does nothing on such an object, stays off the art.
+    /// effects, after the ones a distorted Repeater's group has from its boundary, also in a clipping
+    /// path, where the frame of a placed document has them. A Pathfinder effect, which does nothing on
+    /// such an object, stays off the art's group.
     #[test]
     fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
         let square =
@@ -3237,16 +3298,49 @@ mod tests {
             let mut inner = Node::new(NodeId(10), kind);
             inner.appearance.effects.extend([effect("pathfinder.add"), effect("stylize.dropShadow")]);
             let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
+            let placed = matches!(inner.kind, NodeKind::PlacedDocument(_));
             let envelope = warp(inner);
             for (clipping, clipped_art) in [(false, false), (true, false), (true, true)] {
                 let art = expand_live_hooks(&envelope, Hooks { clipping, clipped_art, ..Default::default() });
                 assert_eq!(art.len(), 1, "{name}");
                 assert_eq!(art[0].id, NodeId(10), "{name}");
-                let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
-                let own: &[&str] = if clipping && !clipped_art { &[] } else { &["stylize.dropShadow"] };
-                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}, clipped art: {clipped_art}");
+                let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+                let case = format!("{name}, clipping: {clipping}, clipped art: {clipped_art}");
+                if placed && clipping && !clipped_art {
+                    let [frame] = art[0].children().unwrap().as_slice() else { panic!("{case}: the frame") };
+                    assert_eq!(ids(frame), ["pathfinder.add", "stylize.dropShadow"], "{case}");
+                    assert!(ids(&art[0]).is_empty(), "{case}: the effects apply once");
+                    continue;
+                }
+                assert_eq!(ids(&art[0]), [boundary, &["stylize.dropShadow"]].concat(), "{case}");
             }
         }
+    }
+
+    /// The frame that clips a placed document's art in an expanded clipping path moves as the document
+    /// does by a Transform effect with Random on, whose shares come from the document's id.
+    #[test]
+    fn the_frame_of_expanded_placed_art_takes_the_documents_random_shares() {
+        let placed = crate::PlacedDocument {
+            link: crate::LinkInfo::new("/art/unread.vectorcraft"),
+            key: "unread".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut n = Node::new(NodeId(10), NodeKind::PlacedDocument(Box::new(placed)));
+        let params = serde_json::json!({"moveH": 100.0, "random": true});
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+        let framed = n.with_framed_placed_art().unwrap();
+        let [frame, art] = framed.children().unwrap().as_slice() else { panic!("the frame and the art") };
+        assert_eq!((frame.id, art.id), (NodeId(0), NodeId(10)));
+        assert_eq!(art.appearance.effects, n.appearance.effects);
+        let moved = &frame.appearance.effects[0].params;
+        assert_eq!(moved["random"], serde_json::json!(false));
+        assert_eq!(moved["moveH"].as_f64(), Some(100.0 * crate::random_transform::share(10, 2)));
     }
 
     #[test]

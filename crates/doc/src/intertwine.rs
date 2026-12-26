@@ -41,7 +41,7 @@ impl MarkRaised {
     }
 
     /// Is the art evaluated on this thread made for an object that takes its members as shapes?
-    pub(crate) fn on() -> bool {
+    pub fn on() -> bool {
         MARK_RAISED.get()
     }
 }

@@ -1538,7 +1538,8 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
         let layer = top_painting_fill(&src.appearance).or_else(|| src.appearance.items.iter().rev().find(|i| paints(i)));
         let mut stroke = StrokeLayer::new(layer.map_or(Paint::None, |i| i.paint().clone()), 1.0);
         if let Some(i) = layer {
-            (stroke.opacity, stroke.blend, stroke.overprint) = (i.opacity(), i.blend(), i.overprint());
+            (stroke.opacity, stroke.blend) = (i.opacity(), i.blend());
+            (stroke.overprint, stroke.darkened) = (i.overprint(), i.darkened());
         }
         appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
     }
@@ -1889,8 +1890,7 @@ fn pathfinder_pieces(
                 .iter()
                 .filter_map(|l| {
                     let (path, rule) = geometry(l)?;
-                    let fill = top_painting_fill(&l.appearance).map_or(Paint::None, |i| i.paint().clone());
-                    Some((l.id, crate::trap::TrapSource { path, rule, fill }))
+                    Some((l.id, crate::trap::TrapSource { path, rule, fill: crate::trap::top_fill(&l.appearance) }))
                 })
                 .unzip();
             let Some(made) = crate::trap::try_traps(&srcs, &crate::trap::TrapOptions::from_params(&e.params)) else {
@@ -2133,7 +2133,7 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 /// paint, or does it stand for an open path that a vector file holds unpainted
 /// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
 pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
-    paints(item) || matches!(item, AppearanceItem::Fill(f) if f.open == vectorcraft_doc::open_fills::OpenFill::Outline)
+    paints(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
 }
 
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
@@ -2600,7 +2600,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
 /// are drawn before the geometry effects of `n` ([`with_three_d_members_drawn`]). The original shapes
 /// that a Shaper group keeps take part only in what its own fills and strokes paint, and with a
 /// Pathfinder effect, whose result those paint, not there either: the art holds the shapes the group
-/// draws and is no Shaper group.
+/// draws and is no Shaper group. The art of a clipping layer whose members a Pathfinder effect
+/// replaces ([`cuts_members`]) does not clip: every piece draws, as without other effects.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
@@ -2724,13 +2725,20 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
 /// Replace the members of `m`, a compound shape or a group or layer with a Pathfinder effect, by
 /// what its Pathfinder effects make of them ([`pathfinder_children`]). The area of a compound shape
 /// is art then: drawn again, `m` is no compound shape of its own. The original shapes of a Shaper
-/// group take no part, and `m` is no Shaper group after.
+/// group take no part, and `m` is no Shaper group after. The clipping path of a clipping layer is one
+/// of the members that an operation combines ([`cuts_members`]), so `m` does not clip what replaces
+/// them, nor the members themselves past the operation's budget. Trap alone keeps the members, and
+/// the layer goes on clipping them. A clip group has no such effect to run ([`has_pathfinder`]).
 fn combine_members(doc: Option<&Document>, m: &mut Node) {
     drop_shaper_sources(m);
     let hook = |c: &Node| member_art(doc, c);
     let result = pathfinder_children(doc, m, Some(&hook)).unwrap_or_default();
+    let replaced = cuts_members(m);
     if let Some(ch) = m.children_mut() {
         *ch = result;
+    }
+    if replaced && m.clips() {
+        m.set_clips(false);
     }
     m.extras_mut().compound_shape = false;
 }
@@ -2790,7 +2798,8 @@ fn faces_bounds(source: &Node, piece: &Node) -> Option<Rect> {
 /// those raster effects moved, turned, reflected and scaled with it
 /// ([`crate::reshape::copied_container_art`]). The art keeps the kind,
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
-/// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
+/// all the copies; a clip group's or clipping layer's copies each clip, except where a Pathfinder
+/// operation replaced the layer's members ([`combine_members`]), and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
 /// and locked as their containers were. `keep` picks the fills and strokes of `n` that become art
 /// ([`evaluate_container_rows`]). The [`crate::Carry`] with the art lists the Transform effects of
