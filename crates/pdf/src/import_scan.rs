@@ -3051,7 +3051,7 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// Follow the image `st`, which is drawn here.
-    fn walk_image(&mut self, st: &Stream<'p>, res: &Resources<'p>) {
+    fn walk_image(&mut self, st: &Stream<'_>, res: &Resources<'p>) {
         let levels = self.begin_xobject(st.dict());
         self.reopen_drawn();
         self.paint_image_mask(st.dict(), self.state().images.mask);
