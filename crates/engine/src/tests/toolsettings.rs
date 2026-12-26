@@ -1,7 +1,7 @@
 //! Tool options that persist across tool switches, documents and launches (`Prefs::tool_settings`).
 
 use serde_json::json;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
 
@@ -53,6 +53,34 @@ fn a_shared_option_set_through_another_tool_during_a_dropped_press_is_kept() {
     s.drop_tool_press(v).unwrap();
     assert_eq!(s.tool_options()["width"], current, "the tool keeps the size set through the other tool");
     assert_eq!(s.prefs.tool_settings["liquify"]["width"], current, "and stores it");
+}
+
+/// A Parametric Shape's kind put back brings the count of the preferences back with it, also when the count was last set
+/// to the same number, or the one a key set in a drag.
+#[test]
+fn a_kind_put_back_keeps_its_count() {
+    use crate::cmd::prefscmds::SavedPrefs;
+    let v = ViewInfo::default();
+    for (key, want) in [(false, 8), (true, 9)] {
+        let mut s = session();
+        select(&mut s, "parametricShape");
+        s.set_tool_option_cmd(&json!({"key": "count", "value": 8})).unwrap();
+        if key {
+            s.pointer(&PointerEvent::new(PointerKind::Down, 100.0, 100.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0, 100.0), v).unwrap();
+            s.tool_key(ToolKey::Up, Mods::default(), v).unwrap();
+        }
+        let before = s.tool_options();
+        assert_eq!((&before["kind"], &before["count"]), (&json!("polygon"), &json!(want)));
+        let saved = SavedPrefs::of(&s);
+        s.set_tool_option_cmd(&json!({"key": "kind", "value": "star"})).unwrap();
+        s.set_tool_option_cmd(&json!({"key": "count", "value": 8})).unwrap();
+        let was = saved.restore(&mut s);
+        s.put_back_tool_settings(&was);
+        assert_eq!(s.tool_options(), before);
+        let stored = &s.prefs.tool_settings["parametricShape"];
+        assert_eq!((&stored["kind"], &stored["count"]), (&json!("polygon"), &json!(8)));
+    }
 }
 
 /// The Fidelity an Alt smoothing drag uses on a selected path.
@@ -136,4 +164,45 @@ fn the_smooth_tools_smoothness_is_kept_and_alt_smoothing_takes_it() {
     next.apply_prefs(serde_json::from_str(&saved).unwrap());
     select(&mut next, "smooth");
     assert_eq!(next.tool_options()["smoothness"], json!(10.0));
+}
+
+/// Smooth Tool Options put back are again those that Alt smoothing uses, the defaults when none were stored: with the
+/// Pencil, Paintbrush and Blob Brush active, and with each of them waiting for a Cmd-drag it lent a selection tool to.
+#[test]
+fn smooth_options_put_back_are_those_alt_smoothing_uses() {
+    use crate::cmd::prefscmds::SavedPrefs;
+    let v = ViewInfo::default();
+    let cmd = Mods { cmd: true, ..Default::default() };
+    for id in ["pencil", "paintbrush", "blobBrush"] {
+        for stored in [false, true] {
+            for lent in [false, true] {
+                let mut s = session();
+                s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+                if stored {
+                    s.set_tool_option_cmd(&json!({"tool": "smooth", "values": {"fidelity": 4, "smoothness": 30}})).unwrap();
+                }
+                select(&mut s, id);
+                if id == "pencil" {
+                    s.set_tool_option("altSmooth", &json!(true));
+                }
+                if lent {
+                    s.pointer(&PointerEvent::new(PointerKind::Down, 400.0, 400.0).with_mods(cmd), v).unwrap();
+                    assert_ne!(s.tool_id(), id, "a selection tool has the press");
+                }
+                let want = s.make_tool("smooth").options();
+                assert_eq!(want["fidelity"] == 4.0, stored, "the stored options differ from the defaults");
+                let saved = SavedPrefs::of(&s);
+                s.set_tool_option_cmd(&json!({"tool": "smooth", "values": {"fidelity": 7.5, "smoothness": 90}})).unwrap();
+                let was = saved.restore(&mut s);
+                s.put_back_tool_settings(&was);
+                if lent {
+                    s.pointer(&PointerEvent::new(PointerKind::Up, 400.0, 400.0).with_mods(cmd), v).unwrap();
+                }
+                assert_eq!(s.tool_id(), id);
+                s.execute("select.all", &json!({})).unwrap();
+                let used = (alt_smooth_fidelity(&mut s), alt_smoothness(&mut s));
+                assert_eq!(used, (want["fidelity"].as_f64(), want["smoothness"].as_f64()), "{id}, stored: {stored}, lent: {lent}");
+            }
+        }
+    }
 }

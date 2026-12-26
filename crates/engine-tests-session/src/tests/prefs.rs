@@ -1419,6 +1419,51 @@ fn a_failed_batch_puts_back_the_size_reference_and_its_snap() {
     }
 }
 
+/// A failed batch puts Lock Guides back only when its steps changed Lock Guides by Default: a `view.guides.lock`
+/// step leaves the lock as it set it.
+#[test]
+fn a_failed_batch_keeps_a_guide_lock_no_preference_set() {
+    let mut s = new_doc();
+    let before = s.prefs.keyboard_increment;
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    let lock = json!({"command": "view.guides.lock", "params": {"locked": true}});
+    let steps = json!([lock, {"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}, fails]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert!(s.guides_locked());
+    assert_eq!(s.prefs.keyboard_increment, before);
+}
+
+/// The lock a `view.guides.lock` step set stays when the batch fails, also when steps before and after it changed Lock
+/// Guides by Default and with it the lock.
+#[test]
+fn a_failed_batch_keeps_the_guide_lock_set_between_changes_of_the_preference() {
+    for by_view in [true, false] {
+        let mut s = new_doc();
+        s.execute("view.guides.lock", &json!({"locked": !by_view})).unwrap();
+        let steps = json!([
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": true}},
+            {"command": "view.guides.lock", "params": {"locked": by_view}},
+            {"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": false}},
+            {"command": "select.set", "params": {"ids": [999_999]}},
+        ]);
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!(s.guides_locked(), by_view);
+        assert!(!s.prefs.lock_guides_by_default);
+    }
+}
+
+/// Steps that change Lock Guides by Default and change it back unlock the guides. When the batch then fails, they
+/// are locked again, as View › Guides › Lock Guides left them.
+#[test]
+fn a_failed_batch_locks_the_guides_again_when_the_preference_ends_as_it_was() {
+    let mut s = new_doc();
+    s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
+    let set = |on: bool| json!({"command": "prefs.set", "params": {"key": "lockGuidesByDefault", "value": on}});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    s.execute("command.batch", &json!({"commands": [set(true), set(false), fails]})).unwrap_err();
+    assert!(s.guides_locked());
+}
+
 /// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
 /// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
 /// Snap Only to the Active Artboard on, only while the slice touches that artboard.
@@ -3630,6 +3675,71 @@ fn hyphenation_exceptions_preference_reaches_the_hyphenator() {
     assert!(s.doc().unwrap().revision > before, "type reflows");
     set_pref(&mut s, "hyphenationExceptions", json!(""));
     assert!(vectorcraft_text::hyphenation_exceptions().is_empty());
+}
+
+/// A failed batch takes back the hyphenation exceptions and the Additional Fonts Folder its step set also where type is
+/// laid out, not only in the preferences.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder") {
+        return;
+    }
+    let fonts = crate::tests_links::Folder::new("batch-fonts-folder");
+    let mut s = new_doc();
+    set_pref(&mut s, "hyphenationExceptions", json!("hap-pen"));
+    let dirs = vectorcraft_text::user_font_dirs();
+    let values = json!({"hyphenationExceptions": "ty-pog", "fontsFolder": fonts.0.display().to_string()});
+    let steps = json!([{"command": "prefs.set", "params": {"values": values}}, {"command": "select.set", "params": {"ids": [999_999]}}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen");
+    assert_eq!(vectorcraft_text::user_font_dirs(), dirs);
+}
+
+/// The hyphenation exceptions and the Additional Fonts Folder that a failed batch puts back are the process's from
+/// before it, which another session set, not this session's own older ones, also when its steps leave its preferences as
+/// they were.
+#[test]
+fn a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session() {
+    // Both are the whole process's: other tests lay out type through them.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_puts_back_the_hyphenation_and_the_fonts_folder_of_another_session") {
+        return;
+    }
+    let (theirs, own) = (crate::tests_links::Folder::new("batch-fonts-theirs"), crate::tests_links::Folder::new("batch-fonts-own"));
+    let values = |exceptions: &str, folder: &str| json!({"values": {"hyphenationExceptions": exceptions, "fontsFolder": folder}});
+    let (mut s, mut other) = (new_doc(), new_doc());
+    other.execute("prefs.set", &values("hap-pen", &theirs.0.display().to_string())).unwrap();
+    let set = json!({"command": "prefs.set", "params": values("ty-pog", &own.0.display().to_string())});
+    let clear = json!({"command": "prefs.set", "params": values("", "")});
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for steps in [json!([set, fails]), json!([set, clear, fails])] {
+        s.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+        assert_eq!((s.prefs.hyphenation_exceptions.as_str(), s.prefs.fonts_folder.as_str()), ("", ""), "{steps}");
+        assert_eq!(vectorcraft_text::hyphenation_exceptions(), "hap-pen", "{steps}");
+        assert_eq!(vectorcraft_text::user_font_dirs(), std::slice::from_ref(&theirs.0), "{steps}");
+    }
+}
+
+/// A failed batch leaves the render thread count that another session set, whether its steps changed no
+/// preference that is applied, applied another one, which publishes this session's own count, or set the count.
+#[test]
+fn a_failed_batch_leaves_the_render_threads_of_another_session() {
+    // The count is the whole process's.
+    if !crate::tests::in_own_process("tests::prefs::a_failed_batch_leaves_the_render_threads_of_another_session") {
+        return;
+    }
+    let (mut s, mut other) = (new_doc(), new_doc());
+    set_pref(&mut other, "renderThreads", json!(0));
+    let fails = json!({"command": "select.set", "params": {"ids": [999_999]}});
+    for step in [
+        json!({"command": "imageTrace.presets.save", "params": {"name": "A"}}),
+        json!({"command": "prefs.set", "params": {"key": "keyboardIncrement", "value": 7}}),
+        json!({"command": "prefs.set", "params": {"key": "renderThreads", "value": 2}}),
+    ] {
+        s.execute("command.batch", &json!({"commands": [step, fails]})).unwrap_err();
+        assert_eq!(s.prefs.render_threads, -1, "{step}");
+        assert_eq!(vectorcraft_render::default_threads_override(), Some(0), "{step}");
+    }
 }
 
 /// #1274: View › Snap to Point lands the anchor a selection is grabbed by (a press within a few

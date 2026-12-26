@@ -29,9 +29,10 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::arrow;
+use crate::process_setting::{ProcessSetting, SavedSetting, Setter};
 use crate::segment_length::segment_length;
 use crate::{LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 pub(crate) use craft_geom::bez::{kink, segments, subpaths, tangent, unit};
@@ -71,7 +72,7 @@ pub const MAX_IMPORT_OUTLINE_WIDTH: f64 = 1e8;
 const ARCLEN_ACCURACY: f64 = 1e-6;
 
 /// The stroke trimming setting, locked while a change is published to readers.
-static TRIM_INNER_LOBES: Mutex<bool> = Mutex::new(false);
+static TRIM_INNER_LOBES: Mutex<ProcessSetting<bool>> = Mutex::new(ProcessSetting::new(false));
 
 /// The published stroke trimming setting and its generation. Odd generations trim inner lobes.
 static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -187,9 +188,36 @@ pub fn note_baked_compound_lobe_fallback(n: &crate::Node) {
 /// the center of curvature. Outlining can still retain the full stroke if a trimmed
 /// outline cannot be filled.
 pub fn set_trim_inner_lobes(on: bool) {
-    let mut trim = TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner);
-    if *trim != on {
-        *trim = on;
+    change_trim_inner_lobes(|trim| trim.set(on, None));
+}
+
+/// [`set_trim_inner_lobes`] by `setter`, which can take it back ([`take_back_trim_inner_lobes`]).
+pub fn set_trim_inner_lobes_by(on: bool, setter: Setter) {
+    change_trim_inner_lobes(|trim| trim.set(on, Some(setter)));
+}
+
+/// This time, for [`take_back_trim_inner_lobes`] of what `setter` sets from now on.
+pub fn save_trim_inner_lobes(setter: Setter) -> SavedSetting {
+    locked_trim_inner_lobes().save(setter, |saved| locked_trim_inner_lobes().close(saved))
+}
+
+/// Takes back what the setter of `saved` set since ([`ProcessSetting::take_back`]).
+pub fn take_back_trim_inner_lobes(saved: &SavedSetting) {
+    change_trim_inner_lobes(|trim| {
+        trim.take_back(saved);
+    });
+}
+
+fn locked_trim_inner_lobes() -> MutexGuard<'static, ProcessSetting<bool>> {
+    TRIM_INNER_LOBES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `change` on the locked setting and publishes what it changed.
+fn change_trim_inner_lobes(change: impl FnOnce(&mut ProcessSetting<bool>)) {
+    let mut trim = locked_trim_inner_lobes();
+    let before = *trim.get();
+    change(&mut trim);
+    if *trim.get() != before {
         TRIM_GENERATION.fetch_add(1, Ordering::Release);
     }
 }

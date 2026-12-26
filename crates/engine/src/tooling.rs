@@ -12,6 +12,7 @@ use vectorcraft_tools::meshedit::MeshPointSelection;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, plugin_tool, settings};
 
+use crate::cmd::prefscmds::ReplacedPrefs;
 use crate::interaction::MeshPickSnapshot;
 use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
@@ -108,6 +109,10 @@ pub(crate) struct PressDrag {
 
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
+
+/// The Smooth tool's options, each with the option in which the Pencil, Paintbrush and Blob Brush
+/// hold it for Alt smoothing. Their `options()` leave these out.
+const ALT_SMOOTHING: [(&str, &str); 2] = [("fidelity", "smoothFidelity"), ("smoothness", "smoothSmoothness")];
 
 /// The error for text input whose story range falls outside the frame it can edit without the preview.
 pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
@@ -773,16 +778,22 @@ impl Session {
                 }
             }
         }
-        // Alt switches the Pencil, Paintbrush or Blob Brush to Smooth, using Smooth Tool Options' Fidelity
-        // and Smoothness.
-        if matches!(t.id(), "pencil" | "paintbrush" | "blobBrush")
-            && wanted("smooth")
+        if wanted("smooth")
             && let Some(saved) = prefs.tool_settings.get("smooth")
         {
-            for (key, alt) in [("fidelity", "smoothFidelity"), ("smoothness", "smoothSmoothness")] {
-                if let Some(v) = saved.get(key) {
-                    t.set_option(alt, v);
-                }
+            Self::set_alt_smoothing(t, |key| saved.get(key));
+        }
+    }
+
+    /// Alt switches the Pencil, Paintbrush or Blob Brush to Smooth, using Smooth Tool Options' Fidelity
+    /// and Smoothness: give such a `t` those that `smooth` has. Other tools stay as they are.
+    fn set_alt_smoothing<'a>(t: &mut dyn Tool, smooth: impl Fn(&str) -> Option<&'a Value>) {
+        if !matches!(t.id(), "pencil" | "paintbrush" | "blobBrush") {
+            return;
+        }
+        for (key, alt) in ALT_SMOOTHING {
+            if let Some(v) = smooth(key) {
+                t.set_option(alt, v);
             }
         }
     }
@@ -816,6 +827,74 @@ impl Session {
                 tool.set_option("style", &style);
             }
         }
+    }
+
+    /// The preferences are back as they were before `was`, and so is the active document: the
+    /// active tool, and the one that lent a selection tool, take the persistent options that
+    /// differed in `was`, then those they had without storing them. Such options of a tool that is no
+    /// longer one of the two are stored, as choosing another tool stores them.
+    pub(crate) fn put_back_tool_settings(&mut self, was: &ReplacedPrefs) {
+        fn stored<'a>(prefs: &'a Prefs, store: &str, key: &str) -> Option<&'a Value> {
+            prefs.tool_settings.get(store)?.get(key)
+        }
+        /// Give `t` the options `keys` of `kept`, then those of `kept` that setting them changed: a
+        /// Parametric Shape's kind also sets its count and values.
+        fn put_back(t: &mut dyn Tool, keys: &[&'static str], kept: &Value) {
+            let before = t.options();
+            for k in keys {
+                if let Some(v) = kept.get(k).filter(|v| before.get(k) != Some(*v)) {
+                    t.set_option(k, v);
+                }
+            }
+            for k in settings::stores(t.id()).flat_map(|(_, keys)| keys) {
+                let now = t.options();
+                if now.get(k) != before.get(k)
+                    && let Some(v) = kept.get(k).filter(|v| now.get(k) != Some(*v))
+                {
+                    t.set_option(k, v);
+                }
+            }
+        }
+        let changed = |t: &dyn Tool| -> Option<(Vec<&'static str>, Value)> {
+            let keys: Vec<_> = settings::stores(t.id())
+                .flat_map(|(store, keys)| keys.iter().map(move |k| (store, *k)))
+                .filter(|(store, k)| stored(&was.prefs, store, k) != stored(&self.prefs, store, k))
+                .map(|(_, k)| k)
+                .collect();
+            (!keys.is_empty()).then(|| (keys, self.make_tool(t.id()).options()))
+        };
+        let (active, lent) = (changed(self.tool.as_ref()), self.lender.as_deref().and_then(changed));
+        if let Some((keys, kept)) = active {
+            put_back(self.tool.as_mut(), &keys, &kept);
+        }
+        if let (Some(lender), Some((keys, kept))) = (&mut self.lender, lent) {
+            put_back(lender.as_mut(), &keys, &kept);
+        }
+        for (id, opts) in &was.tool_options {
+            if let Some(t) = std::iter::once(&mut self.tool).chain(self.lender.as_mut()).find(|t| t.id() == *id) {
+                for (k, v) in opts {
+                    // One it has already is not set: a press can be under way.
+                    if t.options().get(k) != Some(v) {
+                        t.set_option(k, v);
+                    }
+                }
+            } else {
+                let mut t = self.make_tool(id);
+                for (k, v) in opts {
+                    t.set_option(k, v);
+                }
+                let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
+                Self::store_tool_settings(&mut self.prefs, t.as_ref(), preserve_dimension_measurement);
+            }
+        }
+        // The Smooth tool's options that Alt smoothing uses, its defaults when none were stored.
+        if ALT_SMOOTHING.iter().any(|(k, _)| stored(&was.prefs, "smooth", k) != stored(&self.prefs, "smooth", k)) {
+            let smooth = self.make_tool("smooth").options();
+            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+                Self::set_alt_smoothing(t.as_mut(), |key| smooth.get(key));
+            }
+        }
+        self.refresh_dimension_style();
     }
 
     /// Store the persistent options of `t` in `prefs` (so they are saved with them too).
@@ -853,6 +932,21 @@ impl Session {
     pub(crate) fn keep_tool_settings(&mut self) {
         let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         Self::store_tool_settings(&mut self.prefs, self.tool.as_ref(), preserve_dimension_measurement);
+    }
+
+    /// The persistent options of the active tool, and of the one that lent a selection tool, that
+    /// differ from the stored ones, by tool: a key can change a tool's option without storing it
+    /// (Quick Pen's `]`).
+    pub(crate) fn unstored_tool_options(&self) -> Vec<(&'static str, Map<String, Value>)> {
+        std::iter::once(&self.tool)
+            .chain(self.lender.as_ref())
+            .filter_map(|t| {
+                let stored = Self::persistent_options(self.make_tool(t.id()).as_ref());
+                let mut opts = Self::persistent_options(t.as_ref());
+                opts.retain(|k, v| stored.get(k) != Some(&*v));
+                (!opts.is_empty()).then(|| (t.id(), opts))
+            })
+            .collect()
     }
 
     pub(crate) fn with_tool_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn vectorcraft_tools::Tool, &ToolContext) -> R) -> R

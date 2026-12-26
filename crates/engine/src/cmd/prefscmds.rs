@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
 use crate::units::Measure;
 use crate::{CONVERT_TO_ARTBOARDS_OFFSET_RANGE, ConfinedFolder, Prefs};
+use vectorcraft_doc::process_setting::SavedSetting;
 use vectorcraft_doc::{GridPrefs, Unit};
 use vectorcraft_tools::addons::measure_inspect::DIVISIONS_RANGE;
 
@@ -1003,15 +1004,12 @@ impl Session {
         let grid_changed = p.gridline_every != self.prefs.gridline_every || p.grid_subdivisions != self.prefs.grid_subdivisions;
         let history_changed = p.history_states != self.prefs.history_states;
         let tile_edge_changed = p.pattern_tile_edge_color != self.prefs.pattern_tile_edge_color;
-        let fonts_folder_changed = p.fonts_folder != self.prefs.fonts_folder;
         if p.plugins_folder.trim().is_empty() && !self.prefs.plugins_folder.trim().is_empty() {
-            super::plugin::forget_prefs_folder(&self.prefs.plugins_folder);
+            super::plugin::forget_prefs_folder(self);
         }
-        let hyphen_exceptions_changed = p.hyphenation_exceptions != self.prefs.hyphenation_exceptions;
-        let corner_radius_changed = p.corner_radius != self.prefs.corner_radius;
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
         if publish {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(p.trim_inner_stroke_lobes);
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(p.trim_inner_stroke_lobes, self.setter);
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
         }
@@ -1021,60 +1019,18 @@ impl Session {
         }
         self.note_export_presets(&p);
         let dimension_defaults_changed = self.prefs.dimension_options_per_document != p.dimension_options_per_document;
-        self.prefs = p;
+        let was = std::mem::replace(&mut self.prefs, p);
         if dimension_defaults_changed {
             self.refresh_dimension_style();
         }
-        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
-        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
-        // measured again.
-        self.clear_deferred_overlay_cache();
         // Guides & Grid › Lock Guides by Default sets the lock when it changes, the saved value at
         // start included. Otherwise the lock stays as View › Guides › Lock Guides left it.
         if lock_guides_changed {
             self.set_guides_locked(self.prefs.lock_guides_by_default);
         }
-        if corner_radius_changed {
-            // General › Corner Radius is the Rounded Rectangle tool's radius (#394): a tool already
-            // made (active, or lent a selection tool for a drag) takes the new value.
-            let r = serde_json::Value::from(self.prefs.corner_radius);
-            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
-                if t.id() == "roundedRectangle" {
-                    t.set_option("cornerRadius", &r);
-                }
-            }
-            // A press of the tool that is dropped keeps the new radius, also when the tool lent a
-            // selection tool for the press.
-            if self.press_taken_by("roundedRectangle")
-                && let Some((_, saved)) = self.press_options.as_mut()
-            {
-                saved.insert("cornerRadius".into(), r);
-            }
-        }
-        if fonts_folder_changed {
-            let folder = self.prefs.fonts_folder.trim();
-            // A folder an automation caller chose is read without following its links out of it, in
-            // later sessions too. It isn't read at all when it is now a link to another folder, or
-            // when where it was is not known.
-            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
-            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
-            if let Some(e) = &moved {
-                log::warn!("the Additional Fonts Folder is not read: {e}");
-            }
-            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
-            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some());
-            // Once the fonts were scanned, scan again now: the folder's fonts appear (or go) in the
-            // font menus, and type in them lays out again. The first scan reads it anyway.
-            if vectorcraft_text::FontDb::global().installed_fonts_changed() {
-                // Its result only counts the faces cataloged.
-                let _ = super::fonts::rescan(self, &serde_json::Value::Null);
-            }
-        }
-        if hyphen_exceptions_changed {
-            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
-            vectorcraft_text::set_hyphenation_exceptions(&self.prefs.hyphenation_exceptions);
-        }
-        vectorcraft_render::set_default_threads(u16::try_from(self.prefs.render_threads).ok());
+        self.follow_prefs(&was);
+        self.publish_type_prefs(&was);
+        vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
                 st.history.limit = self.prefs.history_states as usize;
@@ -1092,14 +1048,201 @@ impl Session {
                 d.grid = self.prefs.grid();
                 st.revision += 1;
             }
-            // Hyphenation exceptions change every text object's line breaks.
-            if hyphen_exceptions_changed {
-                st.revision += 1;
-            }
         }
         // Plug-ins in a newly set Additional Plug-ins Folder are installed.
         super::plugin::sync_prefs(self);
     }
+
+    /// Hand the preferences that replaced `was` to what this session keeps its own copy of them in:
+    /// the outline a drag previews and the Rounded Rectangle tool.
+    fn follow_prefs(&mut self, was: &Prefs) {
+        // A shape a drag previews with Real-time Drawing off can depend on preferences its params
+        // leave out (`shape.arc`'s `easeEnds`), so the outline measured under the old ones is
+        // measured again.
+        self.clear_deferred_overlay_cache();
+        if self.prefs.corner_radius != was.corner_radius {
+            // General › Corner Radius is the Rounded Rectangle tool's radius (#394): a tool already
+            // made (active, or lent a selection tool for a drag) takes the new value.
+            let r = serde_json::Value::from(self.prefs.corner_radius);
+            for t in std::iter::once(&mut self.tool).chain(self.lender.as_mut()) {
+                if t.id() == "roundedRectangle" {
+                    t.set_option("cornerRadius", &r);
+                }
+            }
+            // A press of the tool that is dropped keeps the new radius, also when the tool lent a
+            // selection tool for the press.
+            if self.press_taken_by("roundedRectangle")
+                && let Some((_, saved)) = self.press_options.as_mut()
+            {
+                saved.insert("cornerRadius".into(), r);
+            }
+        }
+    }
+
+    /// Hand the fonts folder and the hyphenation exceptions that replaced those of `was` to the font
+    /// catalog and the layout, which the whole process shares.
+    fn publish_type_prefs(&mut self, was: &Prefs) {
+        // The record of who chose the folder can change alone: who set it last decides whether its links are followed.
+        if self.prefs.fonts_folder != was.fonts_folder || self.prefs.fonts_folder_confined != was.fonts_folder_confined {
+            let folder = self.prefs.fonts_folder.trim();
+            // A folder an automation caller chose is read without following its links out of it, in
+            // later sessions too. It isn't read at all when it is now a link to another folder, or
+            // when where it was is not known.
+            let confined = self.prefs.fonts_folder_confined.as_ref().and_then(ConfinedFolder::roots);
+            let moved = confined.as_ref().and_then(|c| c.check(folder, crate::file_access::Access::Read).err());
+            if let Some(e) = &moved {
+                log::warn!("the Additional Fonts Folder is not read: {e}");
+            }
+            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
+            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some(), Some(self.setter));
+            self.fonts_folder_changed();
+        }
+        if self.prefs.hyphenation_exceptions != was.hyphenation_exceptions {
+            // Preferences › Hyphenation › Exceptions (#394): the layout reads the process-wide list.
+            vectorcraft_text::set_hyphenation_exceptions_by(&self.prefs.hyphenation_exceptions, self.setter);
+            self.hyphenation_changed();
+        }
+    }
+
+    /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
+    /// the font menus, and type in them lays out again. The first scan reads it anyway. The web has no
+    /// font folders.
+    fn fonts_folder_changed(&mut self) {
+        // Not only when the installed fonts changed: the same folder can be confined now, or no longer be, and then
+        // other fonts of it are listed.
+        if cfg!(not(target_arch = "wasm32")) && vectorcraft_text::FontDb::global().installed_fonts_ready() {
+            // Its result only counts the faces cataloged.
+            let _ = super::fonts::rescan(self, &serde_json::Value::Null);
+        }
+    }
+
+    /// The hyphenation exceptions changed, and with them every text object's line breaks.
+    fn hyphenation_changed(&mut self) {
+        for st in &mut self.docs {
+            st.revision += 1;
+        }
+    }
+}
+
+/// A time that a session can take what it sets from then on back to, of the settings the whole process shares: the
+/// stroke trimming, the render thread count, the fonts folder and the hyphenation exceptions. Another session can have
+/// changed them since this one read its own copies.
+struct SavedShared {
+    stroke_trimming: SavedSetting,
+    render_threads: SavedSetting,
+    fonts_folder: vectorcraft_text::SavedFontDirs,
+    hyphenation_exceptions: SavedSetting,
+}
+
+impl SavedShared {
+    fn now(s: &Session) -> Self {
+        Self {
+            stroke_trimming: vectorcraft_render::effects::stroke::save_trim_inner_lobes(s.setter),
+            render_threads: vectorcraft_render::save_default_threads(s.setter),
+            fonts_folder: vectorcraft_text::save_user_font_dirs(s.setter),
+            hyphenation_exceptions: vectorcraft_text::save_hyphenation_exceptions(s.setter),
+        }
+    }
+
+    /// Takes back what `s`, whose settings these are, set since, and nothing that another session set. What is in force
+    /// then stays the setting of the session that made it, which can take it back itself.
+    fn take_back(&self, s: &mut Session) {
+        vectorcraft_render::effects::stroke::take_back_trim_inner_lobes(&self.stroke_trimming);
+        vectorcraft_render::take_back_default_threads(&self.render_threads);
+        if vectorcraft_text::take_back_user_font_dirs(&self.fonts_folder) {
+            s.fonts_folder_changed();
+        }
+        if vectorcraft_text::take_back_hyphenation_exceptions(&self.hyphenation_exceptions) {
+            s.hyphenation_changed();
+        }
+    }
+}
+
+/// The id of the tool a press began with, and the options it had then.
+type PressOptions = (String, Map<String, Value>);
+
+/// The preferences before commands that may be taken back, with what the session notes about
+/// changes of them. [`SavedPrefs::restore`] puts them back.
+pub(crate) struct SavedPrefs {
+    prefs: Prefs,
+    pdf_presets: crate::store::SavedPdfPresets,
+    /// The options the tools have and did not store in the preferences yet
+    /// ([`Session::unstored_tool_options`]): commands that choose another tool or document store them.
+    tool_options: Vec<(&'static str, Map<String, Value>)>,
+    /// The options a dropped press puts back, and whether it stores them ([`Session::drop_tool_press`]).
+    press_options: (Option<PressOptions>, bool),
+    /// The resets a frontend had not taken yet ([`Session::take_prefs_resets`]).
+    resets: Vec<Option<&'static str>>,
+    /// The deletions a frontend had not taken yet ([`Session::take_deleted_export_presets`]).
+    deleted_export_presets: std::collections::BTreeSet<String>,
+    /// View › Guides › Lock Guides, which Lock Guides by Default sets when it changes.
+    guides_locked: bool,
+    /// How many times `view.guides.lock` had set it.
+    guide_locks_by_view: u64,
+    shared: SavedShared,
+    /// The plug-in folder last loaded.
+    plugin_folder: super::plugin::SavedFolder,
+    trace_presets_revision: u64,
+}
+
+impl SavedPrefs {
+    pub(crate) fn of(s: &Session) -> Self {
+        Self {
+            prefs: s.prefs.clone(),
+            pdf_presets: crate::store::SavedPdfPresets::save(s.setter),
+            tool_options: s.unstored_tool_options(),
+            press_options: (s.press_options.clone(), s.press_options_stored),
+            resets: s.prefs_resets.clone(),
+            deleted_export_presets: s.deleted_export_presets.clone(),
+            guides_locked: s.menu.guides_locked,
+            guide_locks_by_view: s.menu.guides_locked_by_view.0,
+            shared: SavedShared::now(s),
+            plugin_folder: super::plugin::SavedFolder::now(s),
+            trace_presets_revision: s.trace_presets_revision(),
+        }
+    }
+
+    /// Put the preferences back, and in what reads its own copy of them: the process-wide settings,
+    /// the font catalog and the PDF preset store. They were in force before, so the automation roots
+    /// in force now are not asked about their folders. The documents keep their grid and their undo
+    /// steps, which the caller puts back. Plug-ins that a folder set meanwhile installed stay.
+    ///
+    /// Ones still loading are not installed.
+    ///
+    /// Returns the preferences this replaced, for [`Session::put_back_tool_settings`] once the documents
+    /// are back.
+    pub(crate) fn restore(self, s: &mut Session) -> ReplacedPrefs {
+        s.prefs_resets = self.resets;
+        s.deleted_export_presets = self.deleted_export_presets;
+        s.trace_preset_changes.forget_since(self.trace_presets_revision);
+        // Each change of Lock Guides by Default set the lock, also when a later one changed it back. The last lock that
+        // `view.guides.lock` set meanwhile stays.
+        let (by_view, locked) = s.menu.guides_locked_by_view;
+        s.menu.guides_locked = if by_view == self.guide_locks_by_view { self.guides_locked } else { locked };
+        // A press that is still under way is dropped to the options it began with. One that ended meanwhile has none.
+        if s.press_options.is_some() {
+            (s.press_options, s.press_options_stored) = self.press_options;
+        }
+        // Also when the preferences are equal: the commands can have changed one and changed it back, which leaves the
+        // tools without the options they had not stored.
+        s.note_export_presets(&self.prefs);
+        let was = std::mem::replace(&mut s.prefs, self.prefs);
+        if s.prefs.trace_presets != was.trace_presets {
+            s.trace_preset_changes.replaced();
+        }
+        self.pdf_presets.restore();
+        s.follow_prefs(&was);
+        self.shared.take_back(s);
+        self.plugin_folder.put_back(s);
+        ReplacedPrefs { prefs: was, tool_options: self.tool_options }
+    }
+}
+
+/// What [`SavedPrefs::restore`] replaced, for [`Session::put_back_tool_settings`].
+pub(crate) struct ReplacedPrefs {
+    pub(crate) prefs: Prefs,
+    /// [`Session::unstored_tool_options`] before the commands.
+    pub(crate) tool_options: Vec<(&'static str, Map<String, Value>)>,
 }
 
 pub fn specs() -> Vec<CommandSpec> {

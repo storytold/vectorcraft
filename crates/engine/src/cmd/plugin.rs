@@ -62,10 +62,12 @@
 //! takes its `.vcplugin` manifest and reads the `.js` file the manifest names beside it, and the
 //! plug-in store keeps the two as one module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
 use vectorcraft_plugins::gradients::GivenGradients;
 use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
@@ -1779,6 +1781,9 @@ thread_local! {
     /// Tests: runs once in the next `plugin.reload` on this thread after its load started and before
     /// it installs, as another session loading a folder in between would.
     pub(crate) static BEFORE_RELOAD_INSTALLS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests: runs once on this thread when a `plugin.retry` has loaded a folder file again and
+    /// before it updates the folder's report.
+    pub(crate) static AFTER_FILE_RETRIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Held by `plugin.install` from its first read of the grant until the store holds what it
@@ -2252,14 +2257,99 @@ fn load_archive(c: &str, _: &str, _: Option<&str>, _: Option<&str>) -> Result<(P
 /// happened, the load whose report it is ([`FOLDER_LOADS`]), and whether a file failed because no
 /// loader thread was left to load it ([`vectorcraft_plugins::loader::NO_THREAD`]), so that the next
 /// [`sync_prefs`] loads the folder again.
-type FolderRecord = (String, Option<std::path::PathBuf>, Value, u64, bool);
+type FolderRecord = (String, Option<std::path::PathBuf>, Arc<Mutex<FolderReport>>, u64, bool);
 
-/// The [`FolderRecord`] of the plug-in folder last loaded.
-static FOLDER: Mutex<Option<FolderRecord>> = Mutex::new(None);
+/// A folder load's shared report, including updates to records covered by later loads.
+/// Locked after [`FOLDER`] when both locks are held.
+struct FolderReport {
+    value: Value,
+    /// Files cleared while the load is pending, with an id for successful retries.
+    retries: BTreeMap<PathBuf, Option<Value>>,
+}
+
+impl FolderReport {
+    /// Shares a folder report with no pending updates.
+    fn shared(value: Value) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self { value, retries: BTreeMap::new() }))
+    }
+
+    /// Updates a finished report or saves a retry or clear for when the load ends.
+    fn retried(&mut self, file: &Path, loaded: &[Value], failed: &[Value]) {
+        if self.value["loading"] == true {
+            if let Some(id) = loaded.first() {
+                self.retries.insert(file.to_path_buf(), Some(id.clone()));
+            } else if failed.is_empty() {
+                self.retries.entry(file.to_path_buf()).or_insert(None);
+            }
+            return;
+        }
+        if let Some(rows) = self.value.get_mut("failed").and_then(Value::as_array_mut) {
+            rows.retain(|row| row.get("file").and_then(Value::as_str).map(Path::new) != Some(file));
+            let added = rows.len();
+            rows.extend(failed.iter().cloned());
+            sanitize_folder_failures(&mut rows[added..]);
+        }
+        if let Some(ids) = self.value.get_mut("loaded").and_then(Value::as_array_mut) {
+            for id in loaded {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+    }
+}
+
+/// `report`, locked.
+fn locked(report: &Arc<Mutex<FolderReport>>) -> std::sync::MutexGuard<'_, FolderReport> {
+    report.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The number of the last load recorded here ([`FOLDER_LOADS`]) and its folder report, if the
+/// record has one. Forgetting the folder or canceling its load clears the report.
+type LastFolder = (u64, Option<FolderRecord>);
+
+/// The [`LastFolder`] of the process.
+static FOLDER: Mutex<ProcessSetting<LastFolder>> = Mutex::new(ProcessSetting::new((0, None)));
+
+/// [`FOLDER`], locked.
+fn last_folder() -> std::sync::MutexGuard<'static, ProcessSetting<LastFolder>> {
+    FOLDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The records `last` keeps, the one in force last.
+fn folder_records(last: &mut ProcessSetting<LastFolder>) -> impl Iterator<Item = &mut FolderRecord> {
+    last.values_mut().filter_map(|(_, record)| record.as_mut())
+}
+
+/// Forgets the plug-in folder for `s` so applying the preference loads it again. Keeps the
+/// number of the record it clears so later recorded loads still take precedence over older reloads.
+fn forget_last_folder(last: &mut ProcessSetting<LastFolder>, s: &Session) {
+    last.set((last.get().0, None), Some(s.setter));
+}
+
+/// Publishes the report with pending retries and clears, or removes the records of `token`.
+fn folder_load_ended(last: &mut ProcessSetting<LastFolder>, token: u64, report: Option<(&Value, bool)>) {
+    for (_, kept) in last.values_mut() {
+        let Some((_, _, listing, t, retry_load)) = kept else { continue };
+        if *t != token {
+            continue;
+        }
+        let Some((value, retry)) = report else {
+            *kept = None;
+            continue;
+        };
+        let mut listing = locked(listing);
+        listing.value = value.clone();
+        for (file, id) in std::mem::take(&mut listing.retries) {
+            listing.retried(&file, id.as_slice(), &[]);
+        }
+        *retry_load = retry;
+    }
+}
 
 /// The number of the last folder load [`sync_prefs`] or `plugin.reload` started. [`sync_prefs`]
 /// keeps it in [`FOLDER`] while its load runs, so only that load replaces or clears the record, and
-/// a `plugin.reload` keeps its report only when no load started after it.
+/// a `plugin.reload` keeps its report unless a load started after it and was not taken back.
 static FOLDER_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Loads the Additional Plug-ins Folder preference (`*.wasm`) when it is set and it, or the
@@ -2283,27 +2373,62 @@ pub(crate) fn sync_prefs(s: &mut Session) {
         return;
     }
     let token = {
-        let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = last_folder();
         // A folder another session is still loading is loaded here too: that load may end with its
         // session, and this one returns once its own plug-ins are installed.
         // A load in which a file found no thread to load it is tried again.
-        if last.as_ref().is_some_and(|(f, store, r, _, retry)| *f == folder && *store == s.plugin_dir && r["loading"] != true && !retry) {
+        if last
+            .get()
+            .1
+            .as_ref()
+            .is_some_and(|(f, store, r, _, retry)| *f == folder && *store == s.plugin_dir && locked(r).value["loading"] != true && !retry)
+        {
             return;
         }
         let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        *last = Some((folder.clone(), s.plugin_dir.clone(), json!({"folder": folder, "loading": true}), token, false));
+        let report = FolderReport::shared(json!({"folder": folder, "loading": true}));
+        let record = (folder.clone(), s.plugin_dir.clone(), report, token, false);
+        last.set((token, Some(record)), Some(s.setter));
         token
     };
     let load = start_folder(s, &folder, Some(token));
     s.queue_plugin_load(PluginLoad::Folder(load));
 }
 
-/// The Additional Plug-ins Folder preference was cleared from `old`: when `old` is the folder last
-/// loaded, it is forgotten, so setting the preference to it again loads it again.
-pub(crate) fn forget_prefs_folder(old: &str) {
-    let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if last.as_ref().is_some_and(|(f, _, _, _, _)| f == old.trim()) {
-        *last = None;
+/// The Additional Plug-ins Folder preference of `s` is about to be cleared: when it is the folder last
+/// loaded, that is forgotten, so setting the preference to it again loads it again.
+pub(crate) fn forget_prefs_folder(s: &mut Session) {
+    let mut last = last_folder();
+    if last.get().1.as_ref().is_some_and(|(f, _, _, _, _)| f == s.prefs.plugins_folder.trim()) {
+        forget_last_folder(&mut last, s);
+    }
+}
+
+/// A time that the plug-in folder last loaded ([`FOLDER`]) can be taken back to.
+pub(crate) struct SavedFolder {
+    last: SavedSetting,
+    /// The number of the last load started by then ([`FOLDER_LOADS`]).
+    loads: u64,
+}
+
+impl SavedFolder {
+    pub(crate) fn now(s: &Session) -> Self {
+        let mut last = last_folder();
+        Self { last: last.save(s.setter, |saved| last_folder().close(saved)), loads: FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) }
+    }
+
+    /// The Additional Plug-ins Folder preference of `s` is back as it was: so is the folder last loaded, without
+    /// loading it again, which would install plug-ins removed since it loaded. The loads `s` started since end without
+    /// installing more. A folder that another session or a `plugin.reload` loaded since stays the one last loaded when
+    /// it was after those of `s`. One whose load ended since has its report ([`folder_load_ended`]).
+    pub(crate) fn put_back(self, s: &mut Session) {
+        let started_since = |l: &PluginLoad| matches!(l, PluginLoad::Folder(f) if f.record.is_some_and(|token| token > self.loads));
+        let (since, before) = std::mem::take(&mut s.plugin_loads).into_iter().partition::<Vec<_>, _>(started_since);
+        s.plugin_loads = before.into();
+        for load in since {
+            s.cancel_plugin_load(load);
+        }
+        last_folder().take_back(&self.last);
     }
 }
 
@@ -2318,7 +2443,7 @@ pub fn start_in_safe_mode() {
 /// turns Safe Mode off first.
 pub fn load_prefs_folder(s: &mut Session) {
     s.load_stored_plugins();
-    *FOLDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    forget_last_folder(&mut last_folder(), s);
     sync_prefs(s);
 }
 
@@ -2337,8 +2462,8 @@ pub(crate) struct FolderPending {
     /// The load's number in [`FOLDER`] when [`end_folder`] keeps its report as the folder last
     /// loaded ([`sync_prefs`]).
     record: Option<u64>,
-    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless a
-    /// load started after it.
+    /// A `plugin.reload`'s load: [`end_folder`] keeps its report as the folder last loaded unless
+    /// that is the one of a load started after it.
     reload: bool,
     /// The modules loading, or the report of a folder that can't be loaded; `None` once ended.
     load: Option<std::result::Result<FolderModules, Value>>,
@@ -2429,10 +2554,7 @@ impl Drop for FolderPending {
     /// the next session that applies the preference loads it.
     fn drop(&mut self) {
         if let Some(token) = self.record.filter(|_| self.load.is_some()) {
-            let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-            if last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token) {
-                *last = None;
-            }
+            folder_load_ended(&mut last_folder(), token, None);
         }
     }
 }
@@ -2566,7 +2688,7 @@ pub(crate) fn install_folder(s: &mut Session, load: &mut FolderPending, turn: &S
 pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreTurn) -> Value {
     // Only native builds load modules, so only they save the disabled list.
     #[cfg(target_arch = "wasm32")]
-    let _ = (s, turn);
+    let _ = (&s, turn);
     let (mut report, retry) = match load.load.take() {
         #[cfg(not(target_arch = "wasm32"))]
         Some(Ok(modules)) => {
@@ -2583,27 +2705,25 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
         None => (Value::Null, false),
     };
     if let Some(token) = load.record {
-        let mut last = FOLDER.lock().unwrap_or_else(|e| e.into_inner());
-        // A later load, or a `plugin.reload`, replaced it meanwhile. A canceled load leaves no
-        // folder reported, so the next session that applies the preference loads it. A
-        // `plugin.reload`'s report replaces the record unless a load started after it, or the
-        // folder couldn't be loaded.
-        let current = if load.reload {
-            FOLDER_LOADS.load(std::sync::atomic::Ordering::Relaxed) == token && report.get("error").is_none()
-        } else {
-            last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token)
-        };
-        if current {
-            *last = if load.canceled {
-                None
-            } else {
-                let mut recorded = report.clone();
-                sanitize_folder_failure(&mut recorded);
-                if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
-                    sanitize_folder_failures(rows);
-                }
-                Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
-            };
+        // A canceled load leaves no folder reported, so the next session that applies the preference
+        // loads it.
+        let recorded = (!load.canceled).then(|| {
+            let mut recorded = report.clone();
+            sanitize_folder_failure(&mut recorded);
+            if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
+                sanitize_folder_failures(rows);
+            }
+            recorded
+        });
+        let mut last = last_folder();
+        if !load.reload {
+            folder_load_ended(&mut last, token, recorded.as_ref().map(|value| (value, retry)));
+        } else if report.get("error").is_none() {
+            // A `plugin.reload`'s report replaces the record unless the folder couldn't be loaded. What was set after a
+            // load started later stays, and once a batch takes that back, this report is listed. Its plug-ins stay
+            // when a batch is taken back, and so does its report: no setter can take it back.
+            let record = recorded.map(|value| (load.folder.clone(), load.store.clone(), FolderReport::shared(value), token, retry));
+            last.set_under((token, record), |(loads, _)| *loads > token);
         }
     }
     // A file retry sanitizes its rows before updating the shared report.
@@ -2644,7 +2764,7 @@ fn unmark_folder_failure(row: &mut Value) {
 }
 
 /// Loads the plug-ins in `folder` and installs them, waiting for every module → the report, which is
-/// kept as the folder last loaded unless a load started after this one.
+/// kept as the folder last loaded unless that is the one of a load started after this one.
 fn load_folder_now(s: &mut Session, folder: &str) -> Value {
     let token = FOLDER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let mut load = start_folder(s, folder, Some(token));
@@ -2660,9 +2780,7 @@ fn load_folder_now(s: &mut Session, folder: &str) -> Value {
 /// loader thread to load it.
 #[cfg(test)]
 pub(crate) fn folder_found_no_thread() {
-    if let Some(record) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        record.4 = true;
-    }
+    folder_records(&mut last_folder()).for_each(|record| record.4 = true);
 }
 
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2728,7 +2846,7 @@ fn shown_report(mut report: Value) -> Value {
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
-    let folder = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, _, r, _, _)| shown_report(r.clone()));
+    let folder = last_folder().get().1.as_ref().map(|(_, _, r, _, _)| shown_report(locked(r).value.clone()));
     let disabled: Vec<Value> = safe_mode::disabled().iter().map(shown_item).collect();
     let failed: Vec<Value> = failed_loads(s).iter().map(shown_failure).collect();
     Ok(json!({
@@ -2774,17 +2892,15 @@ fn failed_loads(s: &Session) -> Vec<FailedLoad> {
         .into_iter()
         .map(|(path, why)| (path.display().to_string(), why, LoadedFrom::Store))
         .collect();
-    if let Some((_, _, report, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        && let Some(rows) = report.get("failed").and_then(Value::as_array)
-    {
-        for row in rows {
-            let (Some(file), Some(why)) = (row.get("file").and_then(Value::as_str), row.get("error").and_then(Value::as_str)) else { continue };
-            // A `plugin.reload` of the plug-in store's own folder lists its stored files once, as
-            // stored files.
-            let stored = failed.iter().any(|(f, _, from)| *from == LoadedFrom::Store && std::path::Path::new(f) == std::path::Path::new(file));
-            if why != registry::DISABLED && why != registry::SUPERSEDED && !stored {
-                failed.push((file.to_string(), why.to_string(), LoadedFrom::Folder));
-            }
+    let last = last_folder().get().1.clone();
+    let rows = last.and_then(|(_, _, report, _, _)| locked(&report).value.get("failed").and_then(Value::as_array).cloned());
+    for row in rows.iter().flatten() {
+        let (Some(file), Some(why)) = (row.get("file").and_then(Value::as_str), row.get("error").and_then(Value::as_str)) else { continue };
+        // A `plugin.reload` of the plug-in store's own folder lists its stored files once, as
+        // stored files.
+        let stored = failed.iter().any(|(f, _, from)| *from == LoadedFrom::Store && std::path::Path::new(f) == std::path::Path::new(file));
+        if why != registry::DISABLED && why != registry::SUPERSEDED && !stored {
+            failed.push((file.to_string(), why.to_string(), LoadedFrom::Folder));
         }
     }
     // A file turned off since it failed (`plugin.setEnabled`, listed in `disabled`) or skipped in this
@@ -2912,12 +3028,14 @@ fn stored_file_check() -> crate::store::StoredFileCheck {
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in
-/// a `plugin.reload` of the store's own folder.
-pub(crate) fn clear_folder_failure(path: &std::path::Path) {
-    if let Some((_, _, report, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && let Some(rows) = report.get_mut("failed").and_then(Value::as_array_mut)
-    {
-        rows.retain(|row| row.get("file").and_then(Value::as_str).is_none_or(|f| std::path::Path::new(f) != path));
+/// a `plugin.reload` of the store's own folder. A report that a later one covers ([`SavedFolder`]) loses
+/// it too.
+pub(crate) fn clear_folder_failure(path: &Path) {
+    let parent = path.parent();
+    for (folder, _, report, _, _) in folder_records(&mut last_folder()) {
+        if parent == Some(Path::new(folder)) {
+            locked(report).retried(path, &[], &[]);
+        }
     }
 }
 
@@ -2925,30 +3043,29 @@ pub(crate) fn clear_folder_failure(path: &std::path::Path) {
 /// updates that folder's report: the file is listed as loaded or, with the new error, as failed →
 /// the id it installed with, or why it didn't.
 fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String, String> {
-    let path = std::path::Path::new(file);
+    let path = Path::new(file);
     let folder = path.parent().map(|f| f.display().to_string()).unwrap_or_default();
+    let of_folder = |last: &str| Path::new(last) == Path::new(&folder);
+    let before = last_folder().get().1.clone().filter(|(last, ..)| of_folder(last));
     let load = start_folder_files(s, &folder, Some(path), None);
     let report = s.finish_plugin_load(PluginLoad::Folder(load));
+    #[cfg(test)]
+    if let Some(between) = AFTER_FILE_RETRIED.take() {
+        between();
+    }
     let loaded: Vec<Value> = report.get("loaded").and_then(Value::as_array).cloned().unwrap_or_default();
     let failed: Vec<Value> = report.get("failed").and_then(Value::as_array).cloned().unwrap_or_default();
     // A retry that couldn't load the file (its folder can't be read) reports only an error and
     // leaves its row as it is.
-    if report.get("failed").is_some()
-        && let Some((last, _, r, _, _)) = FOLDER.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && std::path::Path::new(last.as_str()) == std::path::Path::new(&folder)
-    {
-        if let Some(rows) = r.get_mut("failed").and_then(Value::as_array_mut) {
-            rows.retain(|row| row.get("file").and_then(Value::as_str) != Some(file));
-            let added = rows.len();
-            rows.extend(failed.iter().cloned());
-            sanitize_folder_failures(&mut rows[added..]);
-        }
-        if let Some(ids) = r.get_mut("loaded").and_then(Value::as_array_mut) {
-            for id in &loaded {
-                if !ids.contains(id) {
-                    ids.push(id.clone());
-                }
-            }
+    if report.get("failed").is_some() {
+        // The folder's report can be another one by now, and earlier ones can be in force again
+        // ([`SavedFolder`]). One of another load keeps the failure that load found, unless the file is
+        // installed now.
+        let same_load = |token: &u64| before.as_ref().is_some_and(|(_, _, _, t, _)| t == token);
+        let listed = |(last, _, _, t, _): &&mut FolderRecord| of_folder(last) && (!loaded.is_empty() || same_load(t));
+        let mut last = last_folder();
+        for (_, _, listing, _, _) in folder_records(&mut last).filter(listed).map(|record| &*record).chain(before.iter()) {
+            locked(listing).retried(path, &loaded, &failed);
         }
     }
     if let Some(id) = loaded.first().and_then(Value::as_str) {

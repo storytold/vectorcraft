@@ -143,6 +143,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            setter: vectorcraft_doc::process_setting::Setter::unique(),
             deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,

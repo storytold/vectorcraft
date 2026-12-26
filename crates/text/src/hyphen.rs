@@ -22,6 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use craft_proof::ProofLang;
 use vectorcraft_doc::HyphenationOptions;
+use vectorcraft_doc::process_setting::{ProcessSetting, SavedSetting, Setter};
 
 mod bundled;
 mod indic;
@@ -101,9 +102,9 @@ struct Exceptions {
     map: HashMap<String, Exception>,
 }
 
-fn store() -> MutexGuard<'static, Exceptions> {
-    static LOCK: OnceLock<Mutex<Exceptions>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(Exceptions::default())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+fn store() -> MutexGuard<'static, ProcessSetting<Exceptions>> {
+    static LOCK: OnceLock<Mutex<ProcessSetting<Exceptions>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(ProcessSetting::new(Exceptions::default()))).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn parse_list(source: &str) -> Exceptions {
@@ -127,11 +128,44 @@ fn parse_list(source: &str) -> Exceptions {
 /// case-insensitive. Empty clears the list. With the `test-fonts` feature, the change waits while
 /// another thread holds `test_fonts::steady_fonts`.
 pub fn set_hyphenation_exceptions(source: &str) {
+    set_exceptions(source, None);
+}
+
+/// [`set_hyphenation_exceptions`] by `setter`, which can take them back
+/// ([`take_back_hyphenation_exceptions`]).
+pub fn set_hyphenation_exceptions_by(source: &str, setter: Setter) {
+    set_exceptions(source, Some(setter));
+}
+
+fn set_exceptions(source: &str, setter: Option<Setter>) {
     let list = parse_list(source);
     #[cfg(any(test, feature = "test-fonts"))]
     let _change = crate::test_fonts::font_change();
-    *store() = list;
+    let mut held = store();
+    held.set(list, setter);
     CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// This time, for [`take_back_hyphenation_exceptions`] of those that `setter` sets from now on.
+pub fn save_hyphenation_exceptions(setter: Setter) -> SavedSetting {
+    store().save(setter, |saved| store().close(saved))
+}
+
+/// Takes back the exceptions that the setter of `saved` set since ([`ProcessSetting::take_back`]) →
+/// whether others are in force now.
+pub fn take_back_hyphenation_exceptions(saved: &SavedSetting) -> bool {
+    // Checked first, so that a rollback with nothing to take back does not wait for the fonts.
+    if !store().is_set_since(saved) {
+        return false;
+    }
+    #[cfg(any(test, feature = "test-fonts"))]
+    let _change = crate::test_fonts::font_change();
+    let mut held = store();
+    let changed = held.take_back(saved);
+    if changed {
+        CHANGES.fetch_add(1, Ordering::Relaxed);
+    }
+    changed
 }
 
 /// Runs `change`, which makes craft-proof read other Language packs, and has type laid out again
@@ -144,18 +178,19 @@ pub fn change_language_packs(change: impl FnOnce()) {
     CHANGES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// How many times [`set_hyphenation_exceptions`] and [`change_language_packs`] have run.
+/// How many times the exceptions were set or taken back and [`change_language_packs`] has run.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
 /// A number that changes whenever the hyphenation exceptions are set
-/// ([`set_hyphenation_exceptions`]) or the Language packs change ([`change_language_packs`]).
+/// ([`set_hyphenation_exceptions`]) or taken back ([`take_back_hyphenation_exceptions`]), or the
+/// Language packs change ([`change_language_packs`]).
 pub(crate) fn generation() -> u64 {
     CHANGES.load(Ordering::Relaxed)
 }
 
-/// The last string passed to [`set_hyphenation_exceptions`] (empty when none).
+/// The last string passed to [`set_hyphenation_exceptions`] and not taken back (empty when none).
 pub fn hyphenation_exceptions() -> String {
-    store().source.clone()
+    store().get().source.clone()
 }
 
 fn parse_exception(entry: &str) -> (String, Exception) {
@@ -212,7 +247,7 @@ fn normalize_word(word: &str) -> String {
 /// the whole list.
 #[cfg(not(test))]
 fn exception_for(word: &str) -> Option<Exception> {
-    store().map.get(&normalize_word(word)).cloned()
+    store().get().map.get(&normalize_word(word)).cloned()
 }
 
 /// Unit tests read only their own thread's list: tests running in parallel set the process-wide

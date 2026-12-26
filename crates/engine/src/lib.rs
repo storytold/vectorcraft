@@ -247,6 +247,9 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// This session, as the one that sets a preference the whole process shares: a failed batch takes back
+    /// only what its own session set ([`cmd::prefscmds::SavedPrefs`]).
+    setter: vectorcraft_doc::process_setting::Setter,
     /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
     pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).

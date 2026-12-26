@@ -74,6 +74,16 @@ fn a_fonts_folder_a_confined_client_set_follows_no_link_out_after_a_restart() {
     assert_eq!(listed(), [true, false], "and after the next one");
     assert_eq!(again.prefs.fonts_folder, folder);
 
+    // The person's batch sets the folder again, then fails: the folder is the client's, as before it.
+    next.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let steps = json!([
+        {"command": "prefs.set", "params": {"key": "fontsFolder", "value": ""}},
+        {"command": "prefs.set", "params": {"key": "fontsFolder", "value": folder}},
+        {"command": "select.set", "params": {"ids": [999_999]}},
+    ]);
+    next.execute("command.batch", &json!({ "commands": steps })).unwrap_err();
+    assert_eq!(listed(), [true, false], "confined after a failed batch");
+
     // The person clears the folder and sets it again: it is theirs, now and after a restart.
     set(&mut next, "fontsFolder", "");
     set(&mut next, "fontsFolder", &folder);
@@ -81,6 +91,31 @@ fn a_fonts_folder_a_confined_client_set_follows_no_link_out_after_a_restart() {
     let mut last = restarted(next.prefs.to_json());
     assert_eq!(listed(), [true, true], "after a restart too");
     set(&mut last, "fontsFolder", "");
+}
+
+/// The font folders are the whole process's, so another session can set the same folder: a confined
+/// client's stops its links out of it from being followed, and the person's follows them again.
+#[cfg(unix)]
+#[test]
+fn the_same_fonts_folder_set_by_another_session_follows_its_links_as_that_session_may() {
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("confined-fonts-same");
+    let (root, fonts, outside) = (dir.join("in"), dir.join("in").join("fonts"), dir.join("out"));
+    std::fs::create_dir_all(&fonts).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("Other.ttf"), vectorcraft_testkit::fonts::renamed("Shared Face 3")).unwrap();
+    std::os::unix::fs::symlink(outside.join("Other.ttf"), fonts.join("Link.ttf")).unwrap();
+    let folder = fonts.to_string_lossy().into_owned();
+    let listed = || vectorcraft_text::FontDb::global().family_list().iter().any(|family| family == "Shared Face 3");
+
+    let (mut person, mut client, mut other) = (Session::new(), Session::new(), Session::new());
+    set(&mut person, "fontsFolder", &folder);
+    assert!(listed(), "the person's folder follows its links");
+    set_confined(&mut client, &root, "fontsFolder", &folder);
+    assert!(!listed(), "the client's does not");
+    set(&mut other, "fontsFolder", &folder);
+    assert!(listed(), "the person set it again in another window");
+    set(&mut other, "fontsFolder", "");
 }
 
 /// After a restart, a link in a plug-in folder that a confined client set still loads no plug-in
