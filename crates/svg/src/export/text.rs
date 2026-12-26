@@ -491,7 +491,11 @@ impl Writer<'_> {
             let breaks = t.runs.iter().any(|r| r.text.contains('\n'));
             let crosses_start = || {
                 let len = craft_geom::ArcPath::new(path).len();
-                lay.path_start.zip(lay.path_fill).is_some_and(|(from, (width, _))| from <= len && from + width > len + 1e-6)
+                lay.path_start.zip(lay.path_fill).is_some_and(|(from, (width, _))| {
+                    // Type that starts past the start point comes to it again after another turn.
+                    let next = if from <= len { len } else { 2.0 * len };
+                    from + width > next + 1e-6
+                })
             };
             let once_round = !lay.overflow && !breaks && path.is_closed() && t.kind.path_span().is_some_and(whole) && !crosses_start();
             if (end.is_some() && !once_round) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
@@ -1007,9 +1011,16 @@ impl Writer<'_> {
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
-        // open path the tracking can take the anchor past the path's end.
-        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
+        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. Type that
+        // ends at the start point is anchored at the path's end: before its start it has no path. On
+        // an open path the tracking can take the anchor past the path's end.
+        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) {
+            let wrapped = at.rem_euclid(1.0);
+            let ends = matches!(t.para_at(0).justify, Justify::Right | Justify::JustifyRight);
+            if ends && wrapped < 1e-6 { 1.0 } else { wrapped }
+        } else {
+            at
+        };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
         let offset = fmt_num(at * 100.0, 3);
