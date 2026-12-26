@@ -36,6 +36,8 @@ fn paint_params(v: &Value) -> Result<Value, String> {
         Value::String(s) if s.eq_ignore_ascii_case("none") => json!({"none": true}),
         Value::String(_) | Value::Array(_) => json!({"color": v}),
         Value::Object(o) if ["color", "none", "swatch", "pattern", "gradient"].iter().any(|k| o.contains_key(*k)) => v.clone(),
+        // A color object would leave the matrix out without a word.
+        Value::Object(o) if o.contains_key("patternMatrix") => return Err("`patternMatrix` goes with a `pattern`".into()),
         Value::Object(_) => json!({"color": v}),
         other => return Err(format!("unsupported paint value {other}")),
     })

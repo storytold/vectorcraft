@@ -1490,6 +1490,14 @@ fn paint_on_type_of_a_tiny_scale_is_placed_in_the_document() {
     for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
         assert!(close(tiny * (xf * p), Affine::new(m) * p), "{xf:?}");
     }
+    // In the type's own space this translation is infinite.
+    let far = json!({"ids": [t.0], "pattern": "Dots", "patternMatrix": [1, 0, 0, 1, 1e303, 0]});
+    let before = s.doc().unwrap().doc.clone();
+    for cmd in ["paint.setFill", "paint.setStroke"] {
+        let e = s.execute(cmd, &far).unwrap_err().to_string();
+        assert!(e.contains("`patternMatrix` is out of range in the type's own space"), "{cmd}: {e}");
+    }
+    assert_eq!(s.doc().unwrap().doc, before, "a refused paint changes nothing");
     s.execute("paint.setFill", &json!({"ids": [t.0], "gradient": {"start": [30, 290], "end": [60, 280]}})).unwrap();
     let Paint::Gradient(g) = fill(&s) else { panic!("a gradient") };
     let geom = g.geom.expect("a vector");

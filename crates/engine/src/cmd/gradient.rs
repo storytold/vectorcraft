@@ -1740,6 +1740,18 @@ pub(crate) fn item_paint_bounds(n: &Node, index: Option<usize>, fill: bool) -> O
     if fill { Some(b) } else { n.appearance.stroke_at(index).map(|st| st.paint_bounds(b)) }
 }
 
+/// An error when the pattern `p` names with `pattern` cannot be placed on a type run whose text space
+/// `xf` maps to the document: [`place_run_paint`] would give it a matrix that cannot be undone, which
+/// paints nothing.
+pub(crate) fn check_run_pattern(paint: &Paint, p: &Value, xf: Affine) -> Result<()> {
+    match (paint, invert(xf)) {
+        (Paint::Pattern { xf: at, .. }, Some(inv)) if super::paint::names_pattern(p) && !super::paint::can_be_undone(inv * *at) => {
+            Err(bad("paint", "`patternMatrix` is out of range in the type's own space"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `paint` as applied to a type run whose text space `xf` maps to the document: a vector given in
 /// document coordinates moves into text space, and an aspect without a vector places the gradient
 /// on the run's `bounds` (text space). A pattern that `p` names with `pattern` is placed in document

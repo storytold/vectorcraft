@@ -783,6 +783,7 @@ fn set_paint_keeps_all_of_its_paints_or_none() {
     let before = state(&h);
     for (args, why) in [
         (json!({"fill": {"pattern": "Dots"}, "stroke": {"pattern": "Missing"}}), "no pattern `Missing`"),
+        (json!({"fill": {"gray": 35, "patternMatrix": [1, 0, 0, 1, 5, 7]}}), "`patternMatrix` goes with a `pattern`"),
         (json!({"fill": "#ff0000", "stroke": {"swatch": "Missing"}, "strokeWidth": 3}), "Missing"),
     ] {
         let r = run(&mut h, "set_paint", args.clone());

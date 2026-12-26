@@ -10,7 +10,7 @@ use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 use vectorcraft_tools::xform::{annotatable_gradient_source, gradient_source};
 
 use super::appearance::{ItemTarget, aligned_row, edit_items, edit_items_then, item_target, row_targets};
-use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
+use super::gradient::{check_run_pattern, item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
 use super::{
     Affine, CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, check_numbers, check_switches, cmd, color_value, finite_numbers,
     has_doc, leaf_targets, ok, owns_members_appearance, paint_targets, stands_for_contents, switch_or,
@@ -1155,6 +1155,11 @@ fn paint_beside_pattern(p: &Value) -> Option<&'static str> {
         .find(|k| p.get(*k).is_some_and(|v| !v.is_null() && (*k != "none" || *v != Value::Bool(false))))
 }
 
+/// Is `m` a pattern placement that draws: finite, with a finite inverse?
+pub(crate) fn can_be_undone(m: Affine) -> bool {
+    m.is_finite() && m.determinant().is_normal() && m.inverse().is_finite()
+}
+
 /// The pattern paint `p` names with `pattern`, placed by its `patternMatrix` (the pattern's own
 /// coordinates to document coordinates; the identity when it is left out), or `None` when it leaves
 /// `pattern` out or gives null. A `pattern` that is not a string or that the document does not have,
@@ -1179,7 +1184,7 @@ fn named_pattern(s: &Session, p: &Value) -> Result<Option<Paint>> {
         None => Affine::IDENTITY,
         Some(m) => finite_numbers::<6>(m)
             .map(Affine::new)
-            .filter(|m| m.determinant().is_normal() && m.inverse().is_finite())
+            .filter(|m| can_be_undone(*m))
             .ok_or_else(|| bad("paint", "`patternMatrix` must be [a, b, c, d, e, f], the numbers of a transformation that can be undone"))?,
     };
     Ok(Some(Paint::Pattern { pattern: name.to_string(), xf }))
@@ -1408,6 +1413,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             for &(id, a, b) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (xf, lb) = (t.xf, t.local_bounds());
+                check_run_pattern(&paint, p, xf)?;
                 vectorcraft_text::edit::style_range(&mut t.runs, a, b, |st| {
                     if fill {
                         st.fill = place_run_paint(&paint, p, xf, lb);
@@ -1449,7 +1455,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             return Err(bad(cmd, "an object selected in a symbol instance has no fill or stroke opacity of its own"));
         };
         let part = s.doc()?.selected_symbol_part();
-        let placed = super::brushsym::placed_on_part(part.as_ref(), paint.clone(), p, fill);
+        let placed = super::brushsym::placed_on_part(part.as_ref(), paint.clone(), p, fill)?;
         super::brushsym::edit_part(s, id, &path, if fill { "Fill Color" } else { "Stroke Color" }, |o| {
             if fill {
                 o.fill = Some(placed);
@@ -1626,6 +1632,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             && let NodeKind::Text(t) = &mut n.kind
         {
             let (xf, lb) = (t.xf, t.local_bounds());
+            check_run_pattern(paint, p, xf)?;
             for r in &mut t.runs {
                 if !fill && !paint.is_none() {
                     run_stroke_weight(&mut r.style);
