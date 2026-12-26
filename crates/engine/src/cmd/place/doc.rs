@@ -47,6 +47,17 @@
 //!   bold, italic, underline (every style but none), strikethrough and double strikethrough, all
 //!   caps, small caps, superscript and subscript, raised and lowered text (`sprmCHpsPos`) and the
 //!   color (`sprmCIco`, `sprmCCv`).
+//! - Symbols: a U+0028 that is a special character (`sprmCFSpec`) stands for the character of the
+//!   font that `sprmCSymbol` names (CSymbolOperand, §2.9.47), and is placed as that character in
+//!   that font, with the rest of its formatting but all caps and small caps, which would show
+//!   another character. This holds in every part of the text, the marks of notes included. A symbol
+//!   font keeps its characters at U+F000 to U+F0FF, so a code from 0x20 to 0xFF of a font with the
+//!   symbol character set (`FFN.chs`, §2.9.82) is placed as U+F020 to U+F0FF. The type keeps the
+//!   font and the character when the font isn't installed or doesn't have the character, and then
+//!   shows them as any type in such a font. A symbol is left out when the font table has no name for
+//!   its font, or its code is a control character or half of a surrogate pair. Characters with
+//!   `sprmCSymbol` that aren't special, or aren't a U+0028, are placed as the text they are, with a
+//!   warning. These rules on fonts, caps, codes and other characters are VectorCraft's own.
 //! - Paragraph formatting: alignment (`sprmPJc80`, then `sprmPJc`: start and end follow the
 //!   direction, and the kashida alignments are justified with Short, Medium or Long kashidas), the
 //!   left and right indents (the physical ones Word 97 writes, unless the logical ones later
@@ -69,11 +80,12 @@
 //!   floating picture ([`floating`]) is one where its anchor (U+0008) is.
 //!
 //! Hidden text, deleted revisions, field instructions, drawn shapes, pictures in a group of shapes
-//! or filling a shape, symbols, comment references and the comments are left out. The reply's
-//! warnings name the kinds of content that were left out or changed: drawn shapes, floating shapes
-//! that can't be read, symbols, fields, fields left out (no result, or nested too deep), text boxes,
-//! notes, headers and footers, comments, tracked changes and tables, and the pictures left out for
-//! each reason. Each warning comes once; content of one kind that was partly placed and partly left
+//! or filling a shape, symbols that can't be read, comment references and the comments are left out.
+//! The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
+//! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
+//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, headers
+//! and footers, comments, tracked changes and tables, and the pictures left out for each reason. Each
+//! warning comes once; content of one kind that was partly placed and partly left
 //! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
 //! ones that can't be read are. A stream larger than [`MAX_STREAM`] bytes (the `Data` stream, which
 //! holds the inline pictures, has the limits of the pictures instead), a main text, text boxes,
@@ -423,7 +435,9 @@ struct Modifier {
     /// The character properties, when they are the same for any text.
     chars: Direct,
     /// The whole list, when what it does to text depends on the text's formatting
-    /// (`sprmCIstdPermute`, `sprmCMajority`); else empty.
+    /// (`sprmCIstdPermute`, `sprmCMajority`) or on the style sheet (a character style replaces one
+    /// listed before it, or keeps a flag listed before it that takes or reverses the value of the
+    /// text's own style); else empty.
     listed: Vec<u8>,
 }
 
@@ -431,9 +445,12 @@ impl Modifier {
     /// The properties `grpprl` lists.
     fn of(grpprl: &[u8]) -> Self {
         let mut para = vec![];
-        let mut listed = false;
+        let (mut listed, mut chars, sheet) = (false, Direct::default(), Sheet::default());
         each_prl(grpprl, |sprm, op| {
-            listed |= matches!(sprm, 0xCA31 | 0xCA47);
+            let style = matches!(sprm, 0x4A30 | 0x2A33);
+            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && chars.asks_style());
+            // Until it is listed it replaces no style of its own, so no style is looked up.
+            chars.set(sprm, op, &sheet);
             // sgc 1: a paragraph property.
             if (sprm >> 10) & 7 == 1 && (sprm >> 13 != 6 || sprm == 0xC601) {
                 para.extend(sprm.to_le_bytes());
@@ -444,11 +461,7 @@ impl Modifier {
                 para.extend(op);
             }
         });
-        if listed {
-            Self { para, chars: Direct::default(), listed: grpprl.to_vec() }
-        } else {
-            Self { para, chars: Direct::of(grpprl), listed: vec![] }
-        }
+        if listed { Self { para, chars: Direct::default(), listed: grpprl.to_vec() } } else { Self { para, chars, listed: vec![] } }
     }
 
     /// The one property the Prm0 `prm` gives (`fComplex` in bit 0, `isprm` in bits 1 to 7 and `val`
@@ -828,8 +841,15 @@ fn style(std: &[u8], base_size: usize) -> Option<Style> {
     Some(Style { stk, base, papx, chpx })
 }
 
-/// The font names of the font table SttbfFfn (§2.9.286).
-fn fonts(sttb: &[u8], cmd: &str) -> Result<Vec<String>> {
+/// A font of the font table.
+struct Font {
+    name: String,
+    /// It has the symbol character set (`SYMBOL_CHARSET`).
+    symbols: bool,
+}
+
+/// The fonts of the font table SttbfFfn (§2.9.286).
+fn fonts(sttb: &[u8], cmd: &str) -> Result<Vec<Font>> {
     let broken = || damaged(cmd, "its font table is damaged");
     let count = usize::from(u16_at(sttb, 0).ok_or_else(broken)?).min(MAX_FONTS);
     let mut at = 4;
@@ -837,10 +857,11 @@ fn fonts(sttb: &[u8], cmd: &str) -> Result<Vec<String>> {
     for _ in 0..count {
         let len = usize::from(*sttb.get(at).ok_or_else(broken)?);
         let ffn = bytes_at(sttb, at + 1, len).ok_or_else(broken)?;
-        // FFN: 39 bytes of family, weight, character set, PANOSE and signature, then the name.
+        // FFN: 39 bytes of family, weight, character set (the fourth byte), PANOSE and signature,
+        // then the name.
         let units = ffn.get(39..).unwrap_or_default().as_chunks::<2>().0.iter().map(|&u| u16::from_le_bytes(u)).take_while(|&u| u != 0);
         let name: String = char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
-        out.push(font_name(&name));
+        out.push(Font { name: font_name(&name), symbols: ffn.get(3) == Some(&2) });
         at += 1 + len;
     }
     Ok(out)
@@ -885,6 +906,8 @@ struct Chars {
     inserted: bool,
     /// A special character (sprmCFSpec): a picture, a note reference or a symbol.
     special: bool,
+    /// Of a symbol, its font's number in the font table and its character code (sprmCSymbol).
+    symbol: Option<(u16, u16)>,
     /// Of a picture character, the position of its picture in the `Data` stream (sprmCPicLocation),
     /// and whether it stands for binary data instead (sprmCFData).
     location: Option<i32>,
@@ -913,6 +936,7 @@ impl Default for Chars {
             deleted: false,
             inserted: false,
             special: false,
+            symbol: None,
             location: None,
             data: false,
             picture: None,
@@ -961,6 +985,7 @@ impl Chars {
             deleted: c.deleted.on(self.deleted),
             inserted: c.inserted.on(self.inserted),
             special: c.special.on(self.special),
+            symbol: c.symbol.or(self.symbol),
             location: c.location.or(self.location),
             data: c.data.on(self.data),
             picture: self.picture,
@@ -978,6 +1003,11 @@ enum Toggle {
     Style,
     /// The reverse of the value the properties are applied over (toggle operand 0x81).
     Reverse,
+    /// The value the paragraph gives, whatever the character style says: what [`Toggle::Style`] gave
+    /// over a style that has been replaced ([`Toggle::kept`]).
+    Paragraph,
+    /// The reverse of that value: what [`Toggle::Reverse`] gave over a style that has been replaced.
+    ReverseParagraph,
     Set(bool),
 }
 
@@ -985,19 +1015,30 @@ impl Toggle {
     /// The value this gives a property that was `value`.
     fn on(self, value: bool) -> bool {
         match self {
-            Toggle::Keep | Toggle::Style => value,
-            Toggle::Reverse => !value,
+            Toggle::Keep | Toggle::Style | Toggle::Paragraph => value,
+            Toggle::Reverse | Toggle::ReverseParagraph => !value,
             Toggle::Set(v) => v,
+        }
+    }
+
+    /// This, worked out over the character style the text has, as it stays when another style
+    /// replaces that one.
+    fn kept(self) -> Toggle {
+        match self {
+            Toggle::Style => Toggle::Paragraph,
+            Toggle::Reverse => Toggle::ReverseParagraph,
+            t => t,
         }
     }
 
     /// This of a style, then `later` of what is applied over the style.
     fn then(self, later: Toggle) -> Toggle {
         match (self, later) {
+            (Toggle::Keep, t) => t,
             (t, Toggle::Keep | Toggle::Style) => t,
-            (_, Toggle::Set(v)) => Toggle::Set(v),
-            (Toggle::Keep | Toggle::Style, Toggle::Reverse) => Toggle::Reverse,
-            (Toggle::Reverse, Toggle::Reverse) => Toggle::Keep,
+            (_, t @ (Toggle::Set(_) | Toggle::Paragraph | Toggle::ReverseParagraph)) => t,
+            (Toggle::Style | Toggle::Paragraph, Toggle::Reverse) => Toggle::Reverse,
+            (Toggle::Reverse | Toggle::ReverseParagraph, Toggle::Reverse) => Toggle::Style,
             (Toggle::Set(v), Toggle::Reverse) => Toggle::Set(!v),
         }
     }
@@ -1028,6 +1069,7 @@ struct CharsChange {
     deleted: Toggle,
     inserted: Toggle,
     special: Toggle,
+    symbol: Option<(u16, u16)>,
     location: Option<i32>,
     data: Toggle,
 }
@@ -1077,6 +1119,8 @@ impl CharsChange {
                 })
             }
             0x4A4F => self.font = word.or(self.font),
+            // CSymbolOperand: the font, then the character.
+            0x6A09 => self.symbol = word.zip(u16_at(op, 2)).or(self.symbol),
             // COLORREF: red, green, blue, then 0xFF for the automatic color.
             0x6870 => {
                 if let [r, g, b, auto] = *op {
@@ -1139,6 +1183,7 @@ impl CharsChange {
             deleted: toggle(self.deleted, later.deleted),
             inserted: toggle(self.inserted, later.inserted),
             special: toggle(self.special, later.special),
+            symbol: later.symbol.or(self.symbol),
             location: later.location.or(self.location),
             data: toggle(self.data, later.data),
         }
@@ -1155,18 +1200,18 @@ struct Direct {
 }
 
 impl Direct {
-    /// The direct formatting `grpprl` lists.
-    fn of(grpprl: &[u8]) -> Self {
+    /// The direct formatting `grpprl` lists, with the character styles of `sheet`.
+    fn of(grpprl: &[u8], sheet: &Sheet) -> Self {
         let mut d = Self::default();
-        each_prl(grpprl, |sprm, op| d.set(sprm, op));
+        each_prl(grpprl, |sprm, op| d.set(sprm, op, sheet));
         d
     }
 
     /// Adds the property `sprm` with operand `op`, listed after the ones this holds.
-    fn set(&mut self, sprm: u16, op: &[u8]) {
+    fn set(&mut self, sprm: u16, op: &[u8], sheet: &Sheet) {
         match sprm {
-            0x4A30 => self.restyle(u16_at(op, 0)),
-            0x2A33 => self.restyle(None),
+            0x4A30 => self.restyle(u16_at(op, 0), sheet),
+            0x2A33 => self.restyle(None, sheet),
             _ => self.change.set(sprm, op),
         }
     }
@@ -1176,17 +1221,31 @@ impl Direct {
         self.style.flatten().unwrap_or(DEFAULT_CHARACTER_STYLE)
     }
 
-    /// Takes character style `istd`, or none, dropping the formatting listed before it apart from
-    /// whether the text is deleted, inserted or a special character, and the picture it stands for.
-    fn restyle(&mut self, istd: Option<u16>) {
-        let CharsChange { deleted, inserted, special, location, data, .. } = self.change;
-        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, location, data, ..CharsChange::default() } };
+    /// Takes character style `istd`, or none, dropping the formatting listed before it and the style
+    /// this has, apart from whether they make the text deleted, inserted or a special character, and
+    /// the symbol or picture it stands for.
+    fn restyle(&mut self, istd: Option<u16>, sheet: &Sheet) {
+        let CharsChange { deleted, inserted, special, symbol, location, data, .. } = self.over_style(sheet);
+        let (deleted, inserted, special, data) = (deleted.kept(), inserted.kept(), special.kept(), data.kept());
+        *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, symbol, location, data, ..CharsChange::default() } };
+    }
+
+    /// Does what this leaves when a style replaces its own ([`Direct::restyle`]) depend on a style: its
+    /// own, or the one of the text it is applied to, whose flags it takes or reverses?
+    fn asks_style(&self) -> bool {
+        let CharsChange { deleted, inserted, special, data, .. } = self.change;
+        self.style.is_some() || [deleted, inserted, special, data].iter().any(|t| matches!(t, Toggle::Style | Toggle::Reverse))
+    }
+
+    /// What this does to the formatting its paragraph gives: its character style, then the rest.
+    fn over_style(&self, sheet: &Sheet) -> CharsChange {
+        self.style.flatten().map_or(self.change, |istd| sheet.character_style(istd).then(&self.change))
     }
 
     /// This, then `later` in the same list of properties.
-    fn followed_by(mut self, later: &Direct) -> Self {
+    fn followed_by(mut self, later: &Direct, sheet: &Sheet) -> Self {
         if let Some(istd) = later.style {
-            self.restyle(istd);
+            self.restyle(istd, sheet);
         }
         self.change = self.change.followed_by(&later.change);
         self
@@ -1328,7 +1387,10 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
+    /// Symbols that could not be read.
     symbols: bool,
+    /// Text that names a symbol but isn't marked as one.
+    unmarked_symbols: bool,
     /// Fields with a result.
     fields: bool,
     /// Fields with no result, or nested past [`MAX_FIELDS`].
@@ -1392,7 +1454,7 @@ struct StoryStart {
 
 struct Reader<'a> {
     sheet: &'a Sheet,
-    fonts: &'a [String],
+    fonts: &'a [Font],
     /// The lists of properties the pieces' Prm1s name.
     modifiers: &'a [Modifier],
     pictures: pictures::Inline<'a>,
@@ -1443,7 +1505,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     /// A reader of text formatted with the styles of `sheet`, the fonts of `fonts` and the piece
     /// properties of `modifiers`.
-    fn new(sheet: &'a Sheet, fonts: &'a [String], modifiers: &'a [Modifier]) -> Self {
+    fn new(sheet: &'a Sheet, fonts: &'a [Font], modifiers: &'a [Modifier]) -> Self {
         Self {
             sheet,
             fonts,
@@ -1548,18 +1610,18 @@ impl<'a> Reader<'a> {
                     Some((last, chars)) if last == key => chars,
                     _ => {
                         let own = match key.0.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
-                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl)),
+                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl, self.sheet)),
                             None => Direct::default(),
                         };
                         let direct = match self.modifier(key.1) {
-                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars),
+                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
                             Some(m) => {
                                 spend(prl_left, m.listed.len(), cmd)?;
                                 self.listed(own, &base, &m.listed)
                             }
                             None => own,
                         };
-                        base.with(&self.change(&direct))
+                        base.with(&direct.over_style(self.sheet))
                     }
                 };
                 cached = Some((key, chars));
@@ -1736,25 +1798,21 @@ impl<'a> Reader<'a> {
             0xCA47 => {
                 if direct.istd() == DEFAULT_CHARACTER_STYLE {
                     let like = Chars { font: self.sheet.font, ..Chars::default() }.with(&CharsChange::of(op));
-                    let now = base.with(&self.change(&direct));
+                    let now = base.with(&direct.over_style(self.sheet));
                     direct.change.reset(&now, &like);
                 }
             }
-            _ => direct.set(sprm, op),
+            _ => direct.set(sprm, op, self.sheet),
         });
         direct
-    }
-
-    /// What the direct formatting `direct` does to the formatting its paragraph gives: its
-    /// character style, then the rest.
-    fn change(&self, direct: &Direct) -> CharsChange {
-        let style = direct.style.flatten().map(|istd| self.sheet.character_style(istd)).unwrap_or_default();
-        style.then(&direct.change)
     }
 
     /// Character `c` of the text in formatting `chars`; `mark`: it ends its paragraph's
     /// properties (a page or section break that does is a paragraph's end).
     fn character(&mut self, c: char, chars: Chars, mark: bool) {
+        let symbol = chars.symbol;
+        // The runs of other characters aren't split where it changes.
+        let chars = Chars { symbol: None, ..chars };
         if chars.inserted || chars.deleted {
             self.seen.revisions = true;
         }
@@ -1830,7 +1888,10 @@ impl<'a> Reader<'a> {
             '\u{7}' if para.row_end => self.row_end(para, chars),
             '\u{7}' => self.cell(para, chars),
             '\u{C}' if mark => self.end_paragraph(para, chars),
-            '\u{B}' => self.end_paragraph(para, chars),
+            '\u{B}' => {
+                self.seen.unmarked_symbols |= symbol.is_some();
+                self.end_paragraph(para, chars);
+            }
             '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
@@ -1842,14 +1903,37 @@ impl<'a> Reader<'a> {
                 let picture = self.floating.show(self.at, &mut self.pictures);
                 self.put_picture(picture, chars);
             }
-            '\u{1E}' => self.put('\u{2011}', chars),
-            '\u{1F}' => self.put('\u{AD}', chars),
-            '\t' => self.put('\t', chars),
+            '\u{1E}' | '\u{1F}' | '\t' => {
+                self.seen.unmarked_symbols |= symbol.is_some();
+                let placed = match c {
+                    '\u{1E}' => '\u{2011}',
+                    '\u{1F}' => '\u{AD}',
+                    c => c,
+                };
+                self.put(placed, chars);
+            }
             // A symbol (`sprmCSymbol`).
-            '(' if chars.special => self.seen.symbols = true,
+            '(' if chars.special => match symbol.and_then(|s| self.symbol(s)) {
+                // Capitals would draw another character of the font.
+                Some((font, c)) => self.put(c, Chars { font: Some(font), special: false, caps: false, small_caps: false, ..chars }),
+                None => self.seen.symbols = true,
+            },
             c if c.is_control() => {}
-            c => self.put(c, chars),
+            c => {
+                self.seen.unmarked_symbols |= symbol.is_some();
+                self.put(c, chars);
+            }
         }
+    }
+
+    /// The font's number and the character of the symbol with character code `code` of font `font`
+    /// of the font table; None when the table has no name for that font, or the code is a control
+    /// character or half of a surrogate pair.
+    fn symbol(&self, (font, code): (u16, u16)) -> Option<(u16, char)> {
+        let named = self.fonts.get(usize::from(font)).filter(|f| !f.name.is_empty())?;
+        // A symbol font keeps its characters at U+F000 to U+F0FF.
+        let code = if named.symbols && (0x20..=0xFF).contains(&code) { 0xF000 | code } else { code };
+        char::from_u32(u32::from(code)).filter(|c| !c.is_control()).map(|c| (font, c))
     }
 
     /// Adds the picture with the number `picture` to the text, in formatting `chars`. None: it is left
@@ -1941,7 +2025,10 @@ impl<'a> Reader<'a> {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
         if self.seen.symbols {
-            out.push("the Word document's symbols that name their own font were left out".to_string());
+            out.push("the Word document's symbols whose font or character can't be read were left out".to_string());
+        }
+        if self.seen.unmarked_symbols {
+            out.push("the Word document's text that names a symbol but isn't marked as one was placed as it is".to_string());
         }
         if self.seen.fields {
             out.push("the Word document's fields were placed as the text of their results".to_string());
@@ -1996,7 +2083,7 @@ impl<'a> Reader<'a> {
     /// The character attributes of formatting `c`.
     fn style(&self, c: &Chars) -> CharStyle {
         let mut s = CharStyle::default();
-        if let Some(name) = c.font.and_then(|i| self.fonts.get(usize::from(i))).filter(|n| !n.is_empty()) {
+        if let Some(name) = c.font.and_then(|i| self.fonts.get(usize::from(i))).map(|f| &f.name).filter(|n| !n.is_empty()) {
             s.font_family.clone_from(name);
         }
         s.font_style = match (c.bold, c.italic) {
@@ -2104,6 +2191,24 @@ mod tests {
             sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
         }
         assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
+    }
+
+    #[test]
+    fn symbols_count_toward_the_limit_on_text_and_split_no_other_runs() {
+        let sheet = Sheet::default();
+        let fonts = [Font { name: "Wingdings".into(), symbols: true }];
+        let mut r = Reader::new(&sheet, &fonts, &[]);
+        let symbol = Chars { special: true, symbol: Some((0, 0xF0A7)), ..Chars::default() };
+        // Text with a symbol's property that isn't marked as one is in one run with the text after it.
+        r.character('a', Chars { special: false, ..symbol }, false);
+        r.character('b', Chars::default(), false);
+        assert_eq!((r.spans.len(), r.len, r.seen.unmarked_symbols), (1, 2, true));
+        // As many symbols as fit, of three bytes each, are one run.
+        let most = (text::MAX_TEXT - 2) / 3;
+        (0..most).for_each(|_| r.character('(', symbol, false));
+        assert_eq!((r.spans.len(), r.len, r.full), (2, 2 + 3 * most, false));
+        r.character('(', symbol, false);
+        assert!(r.full);
     }
 
     #[test]

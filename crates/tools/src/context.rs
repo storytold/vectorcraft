@@ -344,7 +344,9 @@ pub struct ToolContext<'a> {
     pub paste_plain_text: bool,
     /// The text given to [`crate::Tool::text_input`] was typed on the keyboard (a key or an IME
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
-    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
+    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]), a letter may make
+    /// the closing quote before it an apostrophe, and text the Type tool copied is typed without its
+    /// formatting.
     pub typed_from_keyboard: bool,
     /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
     /// points ([`Self::bare_unit`]).

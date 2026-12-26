@@ -6,7 +6,7 @@
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
 //! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
@@ -77,15 +77,22 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
 }
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
-/// its paints and clipping geometry. An image or gradient mesh with geometry effects becomes one path
-/// of its reshaped region; an image with a fill or stroke of its own that paints a shape
-/// ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
-pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
-    match n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
-        NodeKind::Image(_) | NodeKind::Mesh(_) if !crate::has_item_geometry(n) => crate::clip::with_clip_effects_applied(n),
-        _ => None,
-    }
+/// its paints and clipping geometry. An image, gradient mesh or placed document with geometry effects
+/// becomes one path of its reshaped region; an image with a fill or stroke of its own that paints a
+/// shape ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
+pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
+    bake_clip_appearance_reserving(n, None)
+}
+
+/// [`bake_clip_appearance`] with the art it generates, such as the patches of a gradient mesh, charged
+/// to `reserve`. `None` after a refusal.
+pub(crate) fn bake_clip_appearance_reserving(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    let bakes = match n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
+        _ => false,
+    };
+    if bakes { crate::clip::with_clip_effects_applied_reserving(n, || true, reserve) } else { None }
 }
 
 /// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an
@@ -128,6 +135,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
+        clip_region: Some(&crate::clip::live_clip_region),
         separate_clip: Some(&separate_type_paint),
         separate_clip_paint: Some(&crate::reshape::separate_clip),
         pattern: Some(&tiles),
@@ -141,6 +149,21 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     f(Hooks { outline_clip: Some(&crate::reshape::clipping_glyph_region), ..hooks.in_clipping_path(true) })
 }
 
+thread_local! {
+    /// The objects that evaluating the regions of live clipping paths under a reserve left out of the
+    /// art on this thread ([`left_out`]).
+    static LEFT_OUT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The number of objects that [`with_distort_hooks`] has left out of the art on this thread for the
+/// regions of live clipping paths: those charged to its `reserve` that only made a region, and the
+/// clipping paths that the regions replaced. A caller that charges what the finished art adds over
+/// its source and over what it has reserved adds the difference between two calls, so that these
+/// objects do not offset other new ones.
+pub(crate) fn left_out() -> usize {
+    LEFT_OUT.get()
+}
+
 /// Run `f` with the hooks for what an envelope bends with its art, when effects are then applied to
 /// that art: strokes, geometry effects and pattern tiles, as [`with_hooks`] gives them, except that
 /// a stroke with a gradient along or across it stays a stroke ([`bake_appearance_for_effects`]).
@@ -149,11 +172,12 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
 /// they are).
 ///
 /// Nothing is baked once `reserve` refuses, nor for art whose shapes something else takes
-/// ([`crate::reshape::PathShapes`]). When the caller requires complete outlines
-/// ([`crate::try_live_outlines`]), a stroke too complex to outline in art that does not draw stays a
-/// stroke and is not reported ([`crate::HiddenArt`]). While strokes are marked for the effects of a
-/// symbol instance's fill and stroke, pattern fills stay as they are, so that each takes those
-/// effects as one fill.
+/// ([`crate::reshape::PathShapes`]), except the region of a live clipping path
+/// ([`Hooks::clip_region`]), whose art and path are charged to `reserve`. When the caller requires
+/// complete outlines ([`crate::try_live_outlines`]), a stroke too complex to outline in art that does
+/// not draw stays a stroke and is not reported ([`crate::HiddenArt`]). While strokes are marked for
+/// the effects of a symbol instance's fill and stroke, pattern fills stay as they are, so that each
+/// takes those effects as one fill.
 pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -163,6 +187,20 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
     let type_appearance = |n: &Node| bake(&|| bake_type_appearance(doc, n));
     let clip_appearance = |n: &Node| bake(&|| bake_clip_appearance(n));
     let separate_clip_paint = |n: &Node| bake(&|| crate::reshape::separate_clip(n));
+    let clip_region = |n: &Node| {
+        let Some(reserve) = reserve else { return crate::HiddenArt::bake(|| crate::clip::live_clip_region(n)) };
+        let made = Cell::new(0_usize);
+        let charge = |nodes: usize| {
+            let accepted = reserve(nodes);
+            made.set(made.get().saturating_add(if accepted { nodes } else { 0 }));
+            accepted
+        };
+        let region = reserve(0).then(|| crate::HiddenArt::bake(|| crate::clip::live_clip_region_reserving(n, Some(&charge)))).flatten();
+        let region = region.filter(|_| reserve(1));
+        let replaced = if region.is_some() { n.count_with_masks() } else { 0 };
+        LEFT_OUT.set(LEFT_OUT.get().wrapping_add(made.get()).wrapping_add(replaced));
+        region
+    };
     let tiles = |name: &str, xf: Affine, region: Rect| {
         if !open() {
             return None;
@@ -173,6 +211,7 @@ pub(crate) fn with_distort_hooks<R>(doc: Option<&Document>, reserve: Option<&dyn
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&clip_appearance),
+        clip_region: Some(&clip_region),
         separate_clip_paint: Some(&separate_clip_paint),
         pattern: if crate::reshape::marks_strokes() { None } else { Some(&tiles) },
         enter_hidden: Some(&|| Box::new(crate::HiddenArt::enter())),
@@ -272,6 +311,23 @@ pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usiz
 /// Expand for placement and debit generation work even if the expansion is refused.
 pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<(Node, usize)> {
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
+}
+
+/// [`expanded_live_group_charged`] of art drawn `scale` times its size: the distorted images in it are
+/// cut as finely as [`expand_live_deep_placed`] cuts them, or as in art of its own size when the finer
+/// pieces do not fit `left`, which is then debited for that art only.
+pub(crate) fn expanded_live_group_scaled_charged(doc: &Document, n: &Node, scale: f64, left: &mut usize) -> Option<(Node, usize)> {
+    let expand = |density: Density, left: &mut usize| {
+        with_hooks(Some(doc), Vec2::ZERO, |h| live::expanded_group_charged(n, Hooks { density: Some(density), ..h }, left))
+    };
+    let density = Density::page_at(scale);
+    let before = *left;
+    let art = expand(density, left);
+    if art.is_some() || density.tolerance >= Density::PAGE.tolerance {
+        return art;
+    }
+    *left = before;
+    expand(Density::PAGE, left)
 }
 
 /// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
@@ -879,7 +935,6 @@ mod tests {
     /// the bent shape, as without the option. One whose tiles fit bends as its tiles.
     #[test]
     fn an_envelope_keeps_a_pattern_fill_that_needs_too_many_tiles() {
-        use vectorcraft_doc::color::{Color, Paint};
         let square = |id: u64, size: f64, fill: Paint| {
             let look = Appearance::basic(fill, Paint::None, 0.0);
             Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))

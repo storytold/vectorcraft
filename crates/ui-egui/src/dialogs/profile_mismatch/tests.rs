@@ -491,8 +491,8 @@ fn files_picked_together_keep_background_visibility_through_profile_confirmation
 }
 
 /// Color Settings change the open question while it is open: OK asks the question as it is now
-/// (another working space) instead of opening, and opens by the policy once there is no question
-/// (the working space is the file's profile). `tagged` (Wide Gamut RGB) asks with the settings in
+/// (another working space, or another profile under its name) instead of opening, and opens by the
+/// policy once there is no question (the working space is the file's profile). `tagged` (Wide Gamut RGB) asks with the settings in
 /// force, the working space sRGB.
 fn an_answer_waits_for_the_question_it_answers(app: &mut VectorcraftApp, tagged: &[u8]) {
     let docs = app.session.documents().len();
@@ -502,8 +502,25 @@ fn an_answer_waits_for_the_question_it_answers(app: &mut VectorcraftApp, tagged:
     answer_ok(app, id);
     assert_eq!(app.session.documents().len(), docs, "not opened under the old question");
     assert!(is_open::<ProfileMismatchDialog>(app), "asked again");
-    let working = app.pending_profile_open.as_ref().map(|p| p.asked["working"].clone());
-    assert_eq!(working, Some(json!(cms::canonical_name(cms::DISPLAY_P3))), "about the new working space");
+    let working = |app: &VectorcraftApp| app.pending_profile_open.as_ref().and_then(|p| p.file.question()).map(|q| q.working);
+    assert_eq!(working(app).as_deref(), Some(cms::canonical_name(cms::DISPLAY_P3)), "about the new working space");
+    // Another profile under the working space's name: asked again, in the same words.
+    const NAME: &str = "Swapped Working RGB";
+    let load = |builtin: &str| cms::register_icc(&cms::icc_bytes(builtin).unwrap(), Some(NAME.into())).unwrap();
+    load(cms::DISPLAY_P3);
+    app.run("edit.colorSettings", json!({ "rgb": NAME })).unwrap();
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(working(app).as_deref(), Some(NAME));
+    load(cms::PROPHOTO_RGB);
+    cms::set_active(&cms::working_settings()).unwrap();
+    app.status("");
+    let id = open_id::<ProfileMismatchDialog>(app);
+    answer_ok(app, id);
+    assert_eq!(app.ui.status, "Color Settings changed while the profile question was open. Choose again.");
+    assert_eq!(app.session.documents().len(), docs, "not opened with the profile that took its place");
+    assert!(is_open::<ProfileMismatchDialog>(app), "asked again");
+    assert_eq!(working(app).as_deref(), Some(NAME));
     app.run("edit.colorSettings", json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
     let id = open_id::<ProfileMismatchDialog>(app);
     answer_ok(app, id);

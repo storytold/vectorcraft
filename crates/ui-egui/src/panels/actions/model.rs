@@ -308,7 +308,7 @@ fn recording_base(app: &mut VectorcraftApp) -> usize {
 /// that Stop Playing/Recording keeps more than [`files::MAX_ACTION_STEPS`] steps, or its set a file
 /// larger than [`files::MAX_SET_FILE`], the most Load Actions… reads. The file without the steps
 /// recorded so far is measured once ([`recording_base`]), and the recorded steps add
-/// [`recorded_bytes`] to it. Only when that sum is past the limit is the whole file written out to
+/// [`recorded_bytes`] and at most [`files::VERSION_GROWTH_BYTES`] to it. Only when that sum is past the limit is the whole file written out to
 /// measure it.
 pub(super) fn recording_room(app: &mut VectorcraftApp, command: &str, params: &Value) -> Result<(), String> {
     recording_room_for(app, &[(command, params)])
@@ -331,7 +331,7 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
     }
     let first = if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
     let added = recorded_bytes(app, start) + proposed.iter().map(|(command, params)| files::step_bytes(command, params)).sum::<usize>() + first;
-    if recording_base(app) + added <= files::MAX_SET_FILE {
+    if recording_base(app) + added + files::VERSION_GROWTH_BYTES <= files::MAX_SET_FILE {
         return Ok(());
     }
     let mut steps = recorded_steps(app, start);
@@ -345,14 +345,15 @@ pub(super) fn recording_room_for(app: &mut VectorcraftApp, proposed: &[(&str, &V
 
 /// Err when the steps recorded so far no longer fit in the action that Stop Playing/Recording gives
 /// them ([`steps_that_fit`]): a command added values to its step after [`recording_room`] measured
-/// it. The steps are written out to measure them only when [`recorded_bytes`] puts them past the
-/// limit.
+/// it. The steps are written out to measure them only when [`recorded_bytes`] and
+/// [`files::VERSION_GROWTH_BYTES`] put them past the limit.
 pub(super) fn recorded_steps_fit(app: &mut VectorcraftApp) -> Result<(), String> {
     let Some(start) = recording_start(app) else { return Ok(()) };
     let stored = recording_target_steps(app);
     let recorded = recorded_count(app, start);
     let first = if stored == 0 && recorded > 0 { files::FIRST_STEP_BYTES } else { 0 };
-    if stored + recorded <= files::MAX_ACTION_STEPS && recording_base(app) + recorded_bytes(app, start) + first <= files::MAX_SET_FILE {
+    let most = recording_base(app) + recorded_bytes(app, start) + first + files::VERSION_GROWTH_BYTES;
+    if stored + recorded <= files::MAX_ACTION_STEPS && most <= files::MAX_SET_FILE {
         return Ok(());
     }
     let steps = app.session.journal_for_action(start);
@@ -506,14 +507,18 @@ pub(super) fn steps_that_fit(app: &VectorcraftApp, steps: &[(String, Value)]) ->
     let Some((with, _)) = set_with_recorded(app, &holder, &stored_set, vec![]) else { return (steps.len(), None) };
     let stored = recording_target_steps(app);
     let keep = steps.len().min(files::MAX_ACTION_STEPS.saturating_sub(stored));
-    // Each step adds `step_bytes` to the file, and the action's first step a little more.
+    // Each step adds `step_bytes` to the file, and the action's first step a little more. The first step that needs a
+    // version of two digits adds a digit.
     let mut size = files::write_set(&holder, &with).len() + if stored == 0 { files::FIRST_STEP_BYTES } else { 0 };
+    let version = files::set_version(&with);
+    let mut growth = 0;
     let fitting = steps
         .iter()
         .take(keep)
         .take_while(|(c, p)| {
             size += files::step_bytes(c, p);
-            size <= files::MAX_SET_FILE
+            growth = growth.max(files::version_growth(version, c, p));
+            size + growth <= files::MAX_SET_FILE
         })
         .count();
     if fitting < keep {

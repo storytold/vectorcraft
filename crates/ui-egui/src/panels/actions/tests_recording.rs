@@ -966,6 +966,36 @@ fn exports_that_a_written_step_would_change_are_not_journaled() {
     }
 }
 
+/// Mesh files and pictures exported together are both steps of the action, or neither is when the pictures
+/// include a PDF with a password. The limit on an action's steps then keeps neither from being written.
+#[test]
+fn meshes_exported_beside_a_pdf_with_a_password_are_not_recorded_alone() {
+    let folder = json!({"folder": "/out"});
+    for (password, full) in [(json!(null), false), (json!("secret"), false), (json!("secret"), true)] {
+        let mut app = app_with_sets();
+        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run(START_RECORDING, json!({})).unwrap();
+        if full {
+            for _ in 0..files::MAX_ACTION_STEPS {
+                app.session.journal.push(("object.group".into(), json!({})));
+            }
+        }
+        let made_at = recording::WriteSnapshot::capture(&app);
+        let start = app.session.journal.len();
+        let pictures = json!({"folder": "/out", "settings": {"pdf": {"security": {"openPassword": password}}}});
+        let commands = [("assets.export3D", folder.clone()), ("document.exportForScreens", pictures)];
+        let steps = recording::WrittenStep::together(&mut app, commands, made_at).unwrap();
+        recording::WrittenStep::journal_together(&mut app, steps);
+        let journaled: Vec<&str> = app.session.journal.since(start).iter().map(|(id, _)| id.as_str()).collect();
+        if password.is_null() {
+            assert_eq!(journaled, ["assets.export3D", "document.exportForScreens"]);
+        } else {
+            assert!(journaled.is_empty(), "{journaled:?}, full: {full}");
+            assert_eq!(app.ui.status, recording::PASSWORD_NOT_RECORDED, "full: {full}");
+        }
+    }
+}
+
 /// A save that gives the document a file leaves out a PDF export with the page information mark that was
 /// prepared before it: the mark shows the file's name. A print shows the document's own title and keeps
 /// its step, and an in-place Save leaves none out.

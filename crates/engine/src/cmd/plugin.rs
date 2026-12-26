@@ -1266,6 +1266,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Dynamic Text Presets"),
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
+    (&["Type"], "Add Selection as Characters…"),
     (&["Type"], "Find Font…"),
     (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),

@@ -956,7 +956,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p, file.as_deref()).map_err(|e| e.to_string())?;
+    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p, file.as_deref()));
+    let (plan, program) = made.map_err(|e| e.to_string())?;
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());

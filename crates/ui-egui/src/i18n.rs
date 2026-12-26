@@ -402,7 +402,7 @@ static SYSTEM: OnceLock<Lang> = OnceLock::new();
 /// The system language (cached). English when it can't be determined.
 pub fn system_lang() -> Lang {
     // Tests drive the UI by its English labels whatever the developer's locale is.
-    if cfg!(test) {
+    if crate::under_test() {
         return Lang::EN;
     }
     *SYSTEM.get_or_init(|| {
@@ -425,25 +425,22 @@ pub fn set_system_locales<S: AsRef<str>>(tags: &[S]) {
 }
 
 /// Position in [`offered`] of the language the UI is drawn in this frame. The app keeps one
-/// index for the whole process. Unit tests keep one per thread, as `ui_mirror!` keeps the
-/// shortcut and workspace mirrors, so a language one test sets does not change the language of
-/// the tests running beside it on other threads.
+/// index for the whole process. Tests keep one per thread, so a language one test sets does not
+/// change the language of the tests running beside it on other threads.
 fn current_index() -> &'static AtomicUsize {
-    #[cfg(not(test))]
-    {
-        static CURRENT: AtomicUsize = AtomicUsize::new(0);
-        &CURRENT
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static AtomicUsize = Box::leak(Box::default()));
+        return OF_THREAD.with(|c| *c);
     }
-    #[cfg(test)]
-    {
-        thread_local!(static CURRENT: &'static AtomicUsize = Box::leak(Box::default()));
-        CURRENT.with(|c| *c)
-    }
+    static CURRENT: AtomicUsize = AtomicUsize::new(0);
+    &CURRENT
 }
 
 /// Set the UI language for drawing (the shell calls this once per frame from the preference), so
 /// widgets can translate without every call site carrying a language around.
 pub fn set_current(lang: Lang) {
+    crate::dialogs::install_catalogs();
     let i = offered().iter().position(|l| *l == lang).unwrap_or(0);
     current_index().store(i, Ordering::Relaxed);
 }
@@ -627,6 +624,7 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "lost" if TEXT_ITEM_LOSS_WARNINGS.contains(&m.english) => text_item_losses(catalog, lang, value),
         "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
         "_1" if matches!(
             m.english,
@@ -796,17 +794,57 @@ fn left_out_kinds(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<String> 
         }
         rest = after.strip_prefix(", ")?;
     }
-    let join = |context: &str, a: &str, b: &str| {
-        let pattern = "{0}, {1}";
-        fmt_plain(catalog.get(lang, context, pattern).unwrap_or(pattern), &[("0", a), ("1", b)])
+    localized_list(catalog, lang, &entries, "{0}, {1}")
+}
+
+/// The warnings that list settings a library text item does not keep, built in
+/// `crates/engine/src/cmd/library/text.rs`.
+const TEXT_ITEM_LOSS_WARNINGS: [&str; 5] = [
+    "The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.",
+    "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.",
+    "the text item does not keep the {lost} of its object, groups and layers",
+];
+
+/// The catalog context of [`TEXT_ITEM_LOSSES`].
+const TEXT_ITEM_LOSS_CONTEXT: &str = "text-item-loss";
+
+/// The setting names in `LOSSES` in `crates/engine/src/cmd/library/text.rs`.
+const TEXT_ITEM_LOSSES: [&str; 9] = [
+    "effects",
+    "transparency",
+    "fills",
+    "strokes",
+    "perspective",
+    "flow around wrap objects",
+    "text wrap",
+    "slice options",
+    "attributes (such as a URL or note)",
+];
+
+/// Translates a list of text item settings with the engine's commas and final "and".
+fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
+    let translate =
+        |name: &str| TEXT_ITEM_LOSSES.contains(&name).then(|| catalog.get(lang, TEXT_ITEM_LOSS_CONTEXT, name).unwrap_or(name).to_string());
+    let Some((head, last)) = value.rsplit_once(" and ") else { return translate(value) };
+    let entries: Option<Vec<_>> = head.split(", ").chain(std::iter::once(last)).map(translate).collect();
+    localized_list(catalog, lang, &entries?, "{0} and {1}")
+}
+
+/// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
+/// before the last entry with `end`.
+fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
+    let join = |context: &str, fallback: &str, a: &str, b: &str| {
+        fmt_plain(catalog.get(lang, context, "{0}, {1}").unwrap_or(fallback), &[("0", a), ("1", b)])
     };
-    match entries.as_slice() {
+    match entries {
         [] => None,
         [one] => Some(one.clone()),
-        [a, b] => Some(join("variable-list-two", a, b)),
+        [a, b] => Some(join("variable-list-two", end, a, b)),
         [first, middle @ .., last] => {
-            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", &acc, w));
-            Some(join("variable-list-end", &head, last))
+            let head = middle.iter().fold(first.clone(), |acc, w| join("variable-list-middle", "{0}, {1}", &acc, w));
+            Some(join("variable-list-end", end, &head, last))
         }
     }
 }
@@ -993,21 +1031,4 @@ pub fn name_sort_key(name: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-#[cfg(test)]
-mod picker_order_tests {
-    use super::*;
-
-    #[test]
-    fn picker_lists_english_first_then_names_alphabetically() {
-        let order = Lang::for_picker();
-        assert_eq!(order.first().map(|l| l.code()), Some(Lang::EN.code()));
-        assert_eq!(order.len(), Lang::all().count());
-        let keys: Vec<String> = order[1..].iter().map(|l| name_sort_key(l.name())).collect();
-        assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
-        assert_eq!(name_sort_key("Čeština"), "cestina");
-        assert_eq!(name_sort_key("Türkçe"), "turkce");
-        assert_eq!(name_sort_key("Łącza"), "lacza");
-    }
 }

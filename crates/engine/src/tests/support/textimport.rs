@@ -37,6 +37,8 @@ struct Word97 {
     /// A style count `Stshif.cstd` to write instead of the styles'.
     cstd: Option<u16>,
     fonts: Vec<&'static str>,
+    /// The fonts of `fonts` with the symbol character set.
+    symbol_fonts: Vec<usize>,
     /// FibBase's flags and `nFib` (0: 0x00C1).
     flags: u16,
     nfib: u16,
@@ -292,10 +294,12 @@ impl Word97 {
             stsh.extend(std);
         }
         let mut ffn = words(&[self.fonts.len() as u16, 0]);
-        for name in &self.fonts {
+        for (i, name) in self.fonts.iter().enumerate() {
             let units: Vec<u16> = name.encode_utf16().chain([0]).collect();
             ffn.push((39 + 2 * units.len()) as u8);
-            ffn.extend([0u8; 39]);
+            // The family, the weight and the character set, then the rest.
+            ffn.extend([0, 0, 0, if self.symbol_fonts.contains(&i) { 2 } else { 0 }]);
+            ffn.extend([0u8; 35]);
             ffn.extend(words(&units));
         }
         let mut table = vec![];

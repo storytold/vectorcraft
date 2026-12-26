@@ -22,7 +22,7 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
     encode_flattening(doc, p, use_artboards, kind, |doc| {
-        let (flat, notes) = crate::cmd::rasterfx::flatten_raster_effects_noting(doc);
+        let (flat, notes) = crate::cmd::rasterfx::flatten_raster_effects_noting(doc, None);
         (flat, notes.blends_lost)
     })
 }

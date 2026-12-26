@@ -140,6 +140,32 @@ pub struct TraceParams {
     /// transparent areas stay holes. With the colors found automatically, white is always its own,
     /// and with [`ignore_white`](Self::ignore_white) white areas are left out whatever this says.
     pub logo_white: bool,
+    /// AI Enlarge: enlarge a small image before the trace. The tracer does not read it: the caller
+    /// enlarges the image and traces it with [`enlarged`](Self::enlarged). `None` in settings that
+    /// say nothing about it, which are saved without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enlarge: Option<bool>,
+    /// How many times larger than the original the image is, across and down: 1, or more in settings
+    /// that [`enlarged`](Self::enlarged) made. The tolerance Paths stands for (not in Black and
+    /// White) and the Automatic palette's least sizes of a rare color count pixels of the original,
+    /// and the seam fills are wider. Never read or saved.
+    #[serde(skip)]
+    pub enlarged_by: u32,
+}
+
+/// The longest side in pixels of an image that AI Enlarge enlarges.
+pub const ENLARGE_MAX_SIDE: u32 = 512;
+
+/// The tolerance of Paths 0, in pixels, for an image at its own size.
+pub(crate) const LOOSEST_TOL: f64 = 0.78;
+
+/// Why AI Enlarge leaves an image at its own size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotEnlarged {
+    /// A side is longer than [`ENLARGE_MAX_SIDE`].
+    TooLarge,
+    /// The settings trace a photo's tones ([`TraceParams::for_photos`]).
+    Photo,
 }
 
 impl Default for TraceParams {
@@ -172,24 +198,74 @@ impl Default for TraceParams {
             variable_width: false,
             logo_colors: Vec::new(),
             logo_white: true,
+            enlarge: None,
+            enlarged_by: 1,
         }
     }
 }
 
 impl TraceParams {
+    /// Whether these settings trace a photo's tones: Color mode with the Full Tone palette, or the
+    /// settings of Low Fidelity Photo or its enhanced version.
+    pub fn for_photos(&self) -> bool {
+        let same = |p: Option<TraceParams>| p.is_some_and(|p| Self { enlarge: None, swatches: vec![], ..self.clone() } == p);
+        (self.mode == Mode::Color && self.palette == Palette::FullTone)
+            || same(preset("Low Fidelity Photo"))
+            || same(enhanced_preset("Low Fidelity Photo"))
+    }
+
+    /// Why AI Enlarge leaves an image of `size` pixels at its own size with these settings; `None`
+    /// when it enlarges it.
+    pub fn not_enlarged(&self, size: (u32, u32)) -> Option<NotEnlarged> {
+        if size.0.max(size.1) > ENLARGE_MAX_SIDE {
+            Some(NotEnlarged::TooLarge)
+        } else if self.for_photos() {
+            Some(NotEnlarged::Photo)
+        } else {
+            None
+        }
+    }
+
+    /// These settings for the same image `scale` times larger, so that the trace keeps the detail
+    /// asked for: Noise and the least size of a rare color grow with the area, the stroke width, the
+    /// tolerance Paths stands for and the seam fills with the side. Black and White keeps its Noise
+    /// and its tolerance: the finer edges are what its trace gains.
+    #[must_use]
+    pub fn enlarged(&self, scale: u32) -> Self {
+        let scale = scale.max(1);
+        let mut p =
+            Self { stroke_width: self.stroke_width * f64::from(scale), enlarged_by: self.enlarged_by.max(1).saturating_mul(scale), ..self.clone() };
+        if self.mode != Mode::BlackAndWhite {
+            p.noise = self.noise.saturating_mul(scale.saturating_pow(2));
+        }
+        p
+    }
+
+    /// How many pixels of the image one of the original's is ([`enlarged_by`](Self::enlarged_by)).
+    pub(crate) fn pixel_area(&self) -> usize {
+        (self.enlarged_by.max(1) as usize).saturating_pow(2)
+    }
+
     /// How outlines are fitted: Paths sets how closely the curves follow the edge (0.08 px at 100,
-    /// 0.33 px at 50, 0.78 px at 0) and, in Black and White below 100, how long the bumps along an
-    /// edge are that are smoothed away (longer on a larger image), Corners the turn that makes a
-    /// corner (35° at 100, 90° at 0).
+    /// 0.33 px at 50, 0.78 px at 0; pixels of the original in an enlarged image) and, in Black and
+    /// White below 100, how long the bumps along an edge are that are smoothed away (longer on a
+    /// larger image), Corners the turn that makes a corner (35° at 100, 90° at 0).
     /// Straight edges are always lines; Snap Curves To Lines also straightens slightly curved ones,
     /// makes parts of circles true arcs, and makes lines within 2.5° of level or upright exactly so.
     pub(crate) fn outline_style(&self) -> logo::Style {
         // Parameters come from users and agents: a NaN or infinity must not reach the geometry.
         let unit = |v: f64, default: f64| if v.is_finite() { (v / 100.0).clamp(0.0, 1.0) } else { default };
         let snap = self.snap_curves_to_lines;
+        let pixel = if self.mode == Mode::BlackAndWhite { 1.0 } else { f64::from(self.enlarged_by.max(1)) };
+        let tol = pixel * (0.08 + 0.7 * (1.0 - unit(self.paths, 0.5)).powf(1.5));
+        let max_dev = logo::Style::default().max_dev;
         logo::Style {
             step: 0.25,
-            tol: 0.08 + 0.7 * (1.0 - unit(self.paths, 0.5)).powf(1.5),
+            tol,
+            hard: logo::hard_edges(pixel),
+            // A looser tolerance than Paths 0 gives without an enlargement needs as much more room, or its fits would
+            // count as strayed.
+            max_dev: max_dev.max(max_dev * tol / LOOSEST_TOL),
             corner_deg: 90.0 - 55.0 * unit(self.corners, 0.75),
             snap: true,
             arcs: snap,

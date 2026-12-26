@@ -7,6 +7,7 @@ use vectorcraft_engine::Session;
 use super::export_for_screens;
 use super::tests_export::{cancel, frame, kind, set, try_confirm};
 use super::tests_screens::{Log, Window, field, files_under, zip_names};
+use crate::tests::panel_harness::Panel;
 use crate::{Services, VectorcraftApp};
 
 /// An app with two unstroked squares (selected); `web` gives it a download service (recorded in
@@ -130,26 +131,258 @@ fn the_assets_tab_exports_the_checked_assets_into_the_folder() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// 3D assets export as mesh files from the Asset Export panel: the Assets tab lists and checks the
-/// picture assets alone.
-#[test]
-fn the_assets_tab_leaves_3d_assets_out() {
-    let (mut app, _, [a, b]) = app(false);
+/// [`app`] with a 3D asset named Solid in mesh format `format` and a picture asset named Flat.
+fn solid_and_flat(web: bool, format: &str) -> (VectorcraftApp, Log, [u64; 2]) {
+    let (mut app, log, [a, b]) = app(web);
     app.run("select.set", json!({"ids": [a]})).unwrap();
     app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {}})).unwrap();
-    let three_d = app.run("assets.add3D", json!({"ids": [a]})).unwrap()["assets"][0].as_u64().unwrap();
-    let picture = app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap()["assets"][0].as_u64().unwrap();
-    app.run("assets.rename", json!({"asset": three_d, "name": "Solid"})).unwrap();
+    let solid = app.run("assets.add3D", json!({"ids": [a], "format": format})).unwrap()["assets"][0].as_u64().unwrap();
+    let flat = app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap()["assets"][0].as_u64().unwrap();
+    app.run("assets.rename", json!({"asset": solid, "name": "Solid"})).unwrap();
+    (app, log, [solid, flat])
+}
+
+/// Opens Export for Screens on its Assets tab, with every asset checked.
+fn open_assets_tab(app: &mut VectorcraftApp) {
+    let ids: Vec<Value> = assets(app).iter().map(|a| a["id"].clone()).collect();
     app.run("file.exportForScreens", json!({})).unwrap();
-    assert_eq!(field(&app, "assets"), json!([picture]));
-    set(&mut app, "tab", json!("assets"));
-    let shows = |names: &[String], name: &str| names.iter().any(|n| n == name);
+    assert_eq!(field(app, "assets"), json!(ids), "every asset checked");
+    set(app, "tab", json!("assets"));
+}
+
+/// The window's dialogs over `app`, with Export for Screens open on its Assets tab. The panel's window has a dialog
+/// host of its own, so the dialog opens once the panel holds the app.
+fn assets_tab_panel(app: VectorcraftApp) -> Panel {
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1100.0, 1000.0));
+    open_assets_tab(&mut panel.app());
+    panel.frame();
+    panel
+}
+
+/// The Assets tab lists 3D assets beside the others, marked 3D with their mesh format, in both views.
+#[test]
+fn the_assets_tab_lists_3d_assets_with_their_mesh_format() {
+    let (app, ..) = solid_and_flat(false, "usdz");
+    let mut panel = assets_tab_panel(app);
+    let paints = |panel: &Panel, text: &str| !panel.painted(text).is_empty();
+    assert!(["Solid", "Flat", "3D", "USDZ"].iter().all(|text| paints(&panel, text)), "{:?}", panel.texts());
+    set(&mut panel.app(), "view", json!("list"));
+    panel.frame();
+    assert!(["Solid", "Flat", "3D USDZ"].iter().all(|text| paints(&panel, text)), "{:?}", panel.texts());
+}
+
+/// A mixed export writes the 3D assets' mesh files beside the pictures. The dialog and the status bar count both, and
+/// the document remembers the settings.
+#[test]
+fn the_assets_tab_exports_meshes_beside_pictures() {
+    let (mut app, log, _) = solid_and_flat(false, "obj");
+    open_assets_tab(&mut app);
+    let dir = vectorcraft_testkit::TempDir::new("screens-mixed-assets");
+    set(&mut app, "folder", json!(dir.to_string_lossy().replace('\\', "/")));
+    set(&mut app, "openLocation", json!(false));
+    // The picture, the OBJ and its MTL.
     let names = Window::default().names(&mut app);
-    assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
-    // Opened from the panel with both checked, the tab still shows the picture asset alone.
-    export_for_screens::open_assets(&mut app, Some(&[three_d, picture]));
-    let names = Window::default().names(&mut app);
-    assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Selected: 2, Total number of files to export: 3"), "{names:?}");
+    try_confirm(&mut app).unwrap();
+    assert_eq!(kind(&app), None, "{}", app.ui.status);
+    assert_eq!(files_under(&dir), ["1x/Flat.png", "Solid.mtl", "Solid.obj"]);
+    assert!(app.ui.status.starts_with("Exported 3 files"), "{}", app.ui.status);
+    assert!(log.borrow().is_empty(), "Open Location is off");
+    let saved = app.run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_eq!((&saved["folders"], &saved["openLocation"]), (&json!("rows"), &json!(false)), "{saved}");
+}
+
+/// With 3D assets alone checked, the format rows and the pictures' names and sub-folders are off, the presets menu stays
+/// on, and the export writes the mesh files without remembering picture settings. Checking a picture turns them on again.
+#[test]
+fn only_3d_assets_turn_the_picture_settings_off() {
+    let (app, _, [solid, flat]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("screens-only-3d");
+    let mut panel = assets_tab_panel(app);
+    set(&mut panel.app(), "subfolders", json!(true));
+    panel.frame();
+    let text = craft::ui::contract::Role::TEXT_INPUT;
+    let rows = ["iOS", "Android", "Format Settings", "+ Add Scale"];
+    let names = |panel: &Panel| {
+        let check = panel.enabled_role("Create Sub-folders", craft::ui::contract::Role::CHECK_BOX);
+        [panel.enabled_role("Prefix:", text), panel.enabled_role("Filename Pattern", text), check]
+    };
+    assert!(rows.iter().all(|name| panel.enabled(name)));
+    assert_eq!(names(&panel), [true; 3]);
+    set(&mut panel.app(), "assets", json!([solid]));
+    panel.frame();
+    assert!(rows.iter().all(|name| !panel.enabled(name)));
+    assert_eq!(names(&panel), [false; 3]);
+    assert!(!panel.enabled_role("Format", craft::ui::contract::Role::COMBO_BOX));
+    assert!(panel.enabled("Format Presets"));
+    set(&mut panel.app(), "assets", json!([solid, flat]));
+    panel.frame();
+    assert!(rows.iter().all(|name| panel.enabled(name)));
+    assert_eq!(names(&panel), [true; 3]);
+    // Open Format Settings close once no picture is left checked.
+    set(&mut panel.app(), "__settings", json!("jpg"));
+    panel.frame();
+    assert_eq!(field(&panel.app(), "__settings"), "jpg");
+    set(&mut panel.app(), "assets", json!([solid]));
+    panel.frame();
+    assert_eq!(field(&panel.app(), "__settings"), "");
+    assert!(!panel.enabled("Format Settings"));
+    // The format rows do not matter to a mesh file, so an export without any works.
+    set(&mut panel.app(), "formats", json!([]));
+    set(&mut panel.app(), "folder", json!(""));
+    try_confirm(&mut panel.app()).unwrap_err();
+    assert_eq!(kind(&panel.app()).as_deref(), Some(export_for_screens::KIND), "a folder is still needed");
+    let field_folder = json!(dir.to_string_lossy().replace('\\', "/"));
+    set(&mut panel.app(), "folder", field_folder.clone());
+    set(&mut panel.app(), "openLocation", json!(false));
+    try_confirm(&mut panel.app()).unwrap();
+    assert_eq!(files_under(&dir), ["Solid.usda"], "{}", panel.app().ui.status);
+    // The document remembers where the files went, and nothing about pictures.
+    let saved = panel.app().run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_eq!((&saved["folder"], &saved["openLocation"]), (&field_folder, &json!(false)), "{saved}");
+    assert!(saved.get("formats").is_none() && saved.get("prefix").is_none(), "{saved}");
+    panel.app().run("file.exportForScreens", json!({})).unwrap();
+    let opened = ["folder", "openLocation", "subfolders"].map(|key| field(&panel.app(), key));
+    assert_eq!(opened, [field_folder, json!(false), json!(true)]);
+}
+
+/// The web downloads the mesh file and the picture, each as itself.
+#[test]
+fn the_web_downloads_meshes_and_pictures() {
+    let (mut app, log, _) = solid_and_flat(true, "usda");
+    open_assets_tab(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), ["Solid.usda", "Flat.png"]);
+    assert_eq!((kind(&app), app.ui.status.as_str()), (None, "Downloaded 2 files"));
+}
+
+/// On the web, pictures that cannot be made keep the mesh files from downloading too.
+#[test]
+fn a_web_export_downloads_nothing_when_a_half_fails() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(true, "usda");
+    let pictures = |format: &str| ("document.exportForScreens", json!({"assets": [flat], "formats": [{"format": format}]}));
+    let mut write = |format| crate::panels::asset_export::write_assets(&mut app, Some(json!({"assets": [solid]})), Some(pictures(format)));
+    write("nope").unwrap_err();
+    assert!(log.borrow().is_empty(), "nothing downloaded");
+    write("png").unwrap();
+    assert_eq!(log.borrow().len(), 2);
+}
+
+/// The mesh files of an asset are counted once, not again after it or an artboard is renamed or the export settings change.
+/// A new format, a change to the art or a document setting that changes how it draws counts them again.
+#[test]
+fn renaming_an_asset_does_not_count_its_mesh_files_again() {
+    let (mut app, _, [solid, _]) = solid_and_flat(false, "obj");
+    let mut counts = export_for_screens::MeshCounts::default();
+    let mut count = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        (counts.files((st.uid, st.revision), &st.doc, vec![solid]), counts.counted)
+    };
+    assert_eq!(count(&app), (2, 1));
+    app.run("assets.rename", json!({"asset": solid, "name": "Cube"})).unwrap();
+    assert_eq!(count(&app), (2, 1), "a new name");
+    app.run("artboard.rename", json!({"indices": [0], "name": "Cover"})).unwrap();
+    assert_eq!(count(&app), (2, 1), "a new artboard name");
+    app.run("assets.settings.set", json!({"formats": [{"format": "jpg"}]})).unwrap();
+    assert_eq!(count(&app), (2, 1), "new export settings");
+    app.run("assets.set3DFormat", json!({"assets": [solid], "format": "usdz"})).unwrap();
+    assert_eq!(count(&app), (1, 2), "a new format");
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    assert_eq!(count(&app), (1, 3), "changed art");
+    app.run("document.setup", json!({"dontFillOpenPaths": true})).unwrap();
+    assert_eq!(count(&app), (1, 4), "open paths without their fills");
+}
+
+/// On the web, a prefix that would give the pictures' ZIP the name of the mesh files' ZIP leaves both under names of their
+/// own.
+#[test]
+fn a_web_export_keeps_its_two_zips_apart() {
+    let (mut app, log, [solid, flat]) = solid_and_flat(true, "usda");
+    std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).title = "3D".into();
+    let meshes = json!({"assets": [solid], "zip": true});
+    let pictures = json!({"assets": [flat], "zip": true, "prefix": "3D-", "formats": [{"format": "png"}]});
+    crate::panels::asset_export::write_assets(&mut app, Some(meshes), Some(("document.exportForScreens", pictures))).unwrap();
+    let log = log.borrow();
+    assert_eq!(log.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["3D-3D.zip", "Pictures-3D-3D.zip"]);
+    assert_eq!(zip_names(&log[0].1), ["Solid.usda"]);
+}
+
+/// With Background Export off, an export of 3D assets alone waits for a save being written without holding the interface.
+/// Picture settings changed meanwhile stay, and the document remembers the folder and Open Location beside them.
+#[test]
+fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
+    use crate::tests::background::{Gate, threaded};
+    let (mut app, _, [solid, _]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("meshes-behind-save");
+    let folder = dir.to_string_lossy().replace('\\', "/");
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_, _| {
+        writer.wait();
+        Ok(())
+    }));
+    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|error| error.to_string())));
+    app.services.write_new = Some(std::sync::Arc::new(|path, bytes| std::fs::write(path, bytes).map(|()| true).map_err(|error| error.to_string())));
+    threaded(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/meshes.vectorcraft"})).unwrap()["background"], true);
+    let waited = gate.open_on_wait();
+    app.session.prefs.background_export = false;
+    let params = json!({"assets": [solid], "folder": folder, "openLocation": false});
+    let reply = crate::io::export::export_screen_meshes(&mut app, params).unwrap();
+    assert_eq!(reply, json!({"background": true, "queued": true}));
+    assert!(!waited.get(), "the interface waited for the save");
+    assert!(files_under(&dir).is_empty());
+    app.run("assets.settings.set", json!({"formats": [{"format": "jpg", "scale": "2x"}]})).unwrap();
+    gate.open();
+    crate::background::wait_all(&mut app);
+    assert_eq!(files_under(&dir), ["Solid.usda"], "{}", app.ui.status);
+    let saved = app.run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_eq!((&saved["folder"], &saved["openLocation"]), (&json!(folder), &json!(false)), "{saved}");
+    assert_eq!(saved["formats"][0]["format"], "jpg", "{saved}");
+}
+
+/// With Background Export off, an export of 3D assets alone that cannot be written after the save before it says so in a
+/// dialog, since its own has closed by then, and the document does not remember the folder.
+#[test]
+fn a_queued_mesh_export_that_fails_says_so_in_a_dialog() {
+    use crate::tests::background::{Gate, threaded};
+    let (mut app, _, [solid, _]) = solid_and_flat(false, "usda");
+    let dir = vectorcraft_testkit::TempDir::new("meshes-not-written");
+    // A file is where the folder's parent would be.
+    std::fs::write(dir.join("taken"), b"a file").unwrap();
+    let folder = dir.join("taken").join("out").to_string_lossy().replace('\\', "/");
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_, _| {
+        writer.wait();
+        Ok(())
+    }));
+    threaded(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/meshes.vectorcraft"})).unwrap()["background"], true);
+    app.session.prefs.background_export = false;
+    let params = json!({"assets": [solid], "folder": folder, "openLocation": false});
+    let reply = crate::io::export::export_screen_meshes(&mut app, params).unwrap();
+    assert_eq!(reply, json!({"background": true, "queued": true}));
+    assert_eq!(crate::dialogs::confirm::open_message(&app), None);
+    gate.open();
+    crate::background::wait_all(&mut app);
+    let (message, _) = crate::dialogs::confirm::open_message(&app).expect("a dialog says the export failed");
+    assert_eq!(message, "Can't export “out”.");
+    let saved = app.run("document.exportSettings", json!({})).unwrap()["settings"].clone();
+    assert_ne!(saved["folder"], json!(folder), "{saved}");
+}
+
+/// Without assets the tab says where to collect them.
+#[test]
+fn the_assets_tab_says_when_it_has_nothing_to_list() {
+    let (app, ..) = app(false);
+    let mut panel = assets_tab_panel(app);
+    for view in ["grid", "list"] {
+        set(&mut panel.app(), "view", json!(view));
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text.contains("No assets to export")), "{view}: {:?}", panel.texts());
+    }
 }
 
 /// A saved opt-in controls collection across different groups, while an explicit command

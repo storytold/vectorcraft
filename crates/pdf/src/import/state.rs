@@ -8,6 +8,7 @@ use super::{
     TextLine, TypeStroke,
 };
 use crate::import_fonts::FileFontGlyphs;
+use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, TextKnockout, hash128};
 use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
@@ -86,6 +87,10 @@ impl Painted {
 pub(super) struct MaskCopy {
     pub(super) objects: usize,
     pub(super) points: usize,
+    /// The points that a copy has of its own from the start: mesh points, type with the stops of its
+    /// gradients, stops that color an image, one for each subpath and one for each 256 anchors of a path.
+    /// The anchors, and the stops of the fills and strokes of an object, are shared until a copy changes.
+    pub(super) unshared: usize,
 }
 
 /// The text object that an object drawn through a soft mask is of.
@@ -305,13 +310,33 @@ impl GlyphRun {
 
     /// A box round all it paints: a stroke's sharpest join and square cap included, as wide as its
     /// matrix makes the line in any direction.
-    fn reach(&self) -> Rect {
+    pub(super) fn reach(&self) -> Rect {
         let stroke = self.stroke.as_ref().map_or(0.0, |p| {
             let join = if p.line_join == kurbo::Join::Miter { miter_limit_in_range(p.miter_limit as f64) } else { 1.0 };
             let most = stretch(self.ctm).unwrap_or_else(|| mean_scale(self.ctm));
             line_width(p, most) / 2.0 * join.max(std::f64::consts::SQRT_2)
         });
         kurbo::Shape::bounding_box(&self.path).inflate(stroke, stroke)
+    }
+
+    /// The most elements of the outline of a glyph whose stroke is outlined ([`Self::ink`]).
+    const MAX_INK_ELEMENTS: usize = 256;
+
+    /// What the glyphs, or the stroke over them, paint; a dashed stroke counts as a solid one, or as
+    /// anything within its reach where the caps of the dashes may stick out of that.
+    pub(super) fn ink(&self) -> GlyphInk {
+        let within = |p: &StrokeProps| {
+            p.dash_array.is_empty() || p.line_cap == kurbo::Cap::Butt || (p.line_cap == kurbo::Cap::Round && p.line_join == kurbo::Join::Round)
+        };
+        let outlined = self.stroke.as_ref().is_none_or(within) && self.path.elements().len() <= Self::MAX_INK_ELEMENTS;
+        let outline = outlined.then(|| match &self.stroke {
+            None => Some(self.path.clone()),
+            Some(p) => {
+                let solid = StrokeProps { dash_array: Default::default(), ..p.clone() };
+                stroke_outline(&(self.ctm.inverse() * &self.path), self.ctm, &solid, true)
+            }
+        });
+        GlyphInk::new(self.reach(), outline.flatten())
     }
 }
 
@@ -471,9 +496,9 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// A stroke over a glyph filled before it (fill and stroke rendering), held with the stroke pass
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
-/// as outlines; none for a glyph set upright or one of an ActualText span), whether it is one of
-/// an ActualText span, and the first glyph filled so it may go over, as its line's place among
-/// the parked lines and the open one and its index in the line's filled glyphs.
+/// as outlines; none for a glyph that shows nothing), which glyph it is if it is one of an ActualText
+/// span, and the first glyph filled so it may go over, as its line's place among the parked lines and the open
+/// one and its index in the line's filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -482,7 +507,7 @@ pub(super) struct HeldStroke {
     pub(super) stroke: TypeStroke,
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
-    pub(super) actual: bool,
+    pub(super) actual: Option<crate::import_text::SpanGlyphId>,
     pub(super) first: (usize, usize),
 }
 
@@ -729,10 +754,16 @@ pub(super) struct Builder<'p> {
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,
+    /// How many more objects and points may be made only to mask objects that overlap one by one
+    /// ([`Builder::push_masked`]), apart from those of the art and of one mask on each run of it.
+    pub(super) split_objects_left: usize,
+    pub(super) split_points_left: usize,
     /// How many more corners of opaque polygons may be read ([`Builder::shows_below`]).
     pub(super) cover_corners_left: usize,
     /// How many more open frames may be looked through ([`Builder::art_below`]).
     pub(super) below_frames_left: usize,
+    /// How many more pairs of lines of glyphs may be compared ([`Builder::under_strokes`]).
+    pub(super) line_pairs_left: usize,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object
@@ -937,7 +968,7 @@ pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStr
     // scales it.
     let st = stroke_layer(paint, 1.0, p, (scale, scale), true);
     let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen, opacity: None }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).

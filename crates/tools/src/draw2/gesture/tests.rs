@@ -3394,6 +3394,33 @@ fn escape_and_leaving_the_tool_drop_the_drag_outline() {
     }
 }
 
+/// #1661: `[` and `]` step the stroke weight with the Paintbrush, which has no size of its own, and a stroke being
+/// drawn keeps its weight. The Pencil leaves the keys alone.
+#[test]
+fn brackets_step_the_stroke_weight_with_the_paintbrush() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GestureTool::new("paintbrush");
+    let size = t.size;
+    for (key, command) in [(ToolKey::BracketLeft, "stroke.weightDown"), (ToolKey::BracketRight, "stroke.weightUp")] {
+        assert!(t.claims_key(&cx, key), "{key:?}");
+        assert_eq!(t.key(&cx, key, Mods::default()), vec![Action::Exec(command.into(), json!({"orNewArt": true}))], "{key:?}");
+    }
+    assert_eq!(t.size, size);
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 5.0));
+    // The key stays the tool's, so no shortcut runs mid-stroke either.
+    assert!(t.claims_key(&cx, ToolKey::BracketRight));
+    assert_eq!(t.key(&cx, ToolKey::BracketRight, Mods::default()), vec![], "a stroke is being drawn");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 80.0, 0.0));
+    assert_eq!(t.key(&cx, ToolKey::BracketRight, Mods::default()).len(), 1, "the stroke is done");
+    let mut pencil = GestureTool::new("pencil");
+    assert!(!pencil.claims_key(&cx, ToolKey::BracketRight));
+    assert_eq!(pencil.key(&cx, ToolKey::BracketRight, Mods::default()), vec![]);
+}
+
 /// #4977: the Blob Brush and the Eraser show their tip at the pointer before a press and while
 /// painting: its outline at its size, angle and roundness, a black line on a white halo, following
 /// `[` / `]` and Tool Options at once. It goes when the hover ends, with precise cursors (Caps

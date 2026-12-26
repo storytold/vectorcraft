@@ -161,7 +161,7 @@ fn the_question_waits_for_an_open_dialog() {
     host(&mut app);
     let uid = app.session.active().unwrap().uid;
     dialogs::confirm::tell(&mut app, "Open", "");
-    dialogs::confirm::ask_replace_files(&mut app, uid, &["/tmp/doc-B.vectorcraft".into()], &[], "file.save", json!({}));
+    dialogs::confirm::ask_replace_files(&mut app, uid, &["/tmp/doc-B.vectorcraft".into()], &[], "", "file.save", json!({}));
     pass(&mut app);
     let keys: Vec<_> = open_dialogs(&app).into_iter().map(|o| o.key).collect();
     assert_eq!(keys, [Some(dialogs::confirm::MESSAGE.to_string())]);

@@ -259,7 +259,7 @@ fn size_row(w: f64, h: f64) -> Param {
 /// A colour row: one of `ids` shown by its label, or Other (the last label) with a swatch that
 /// asks the host's colour picker. The value is an id or `"#rrggbb"`. `first` is where the list
 /// starts for the current values.
-fn color_choice(
+pub(super) fn color_choice(
     key: &'static str,
     label: &'static str,
     ids: &'static [&'static str],
@@ -300,8 +300,8 @@ pub(super) fn normalize(id: &str, fields: &mut DialogFields) {
 
 /// The picker answers a colour row with a colour value; the dialog keeps one representation, the
 /// `"#rrggbb"` text the export reads.
-fn normalize_colors(fields: &mut DialogFields) {
-    for key in ["background", "matte"] {
+pub(super) fn normalize_colors(fields: &mut DialogFields) {
+    for key in ["background", "matte", "backgroundColor"] {
         if let Some([r, g, b]) = fields.color(key) {
             let to8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             fields.set(key, format!("#{:02x}{:02x}{:02x}", to8(r), to8(g), to8(b)));

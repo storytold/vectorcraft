@@ -2275,6 +2275,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
         cached_bounds: None,
         cached_baselines: Vec::new(),
         cached_ink: None,
+        cached_fit: None,
     };
     // The type starts at the point of the path nearest `at` as the path runs, flipped or not.
     if flip {
@@ -2619,6 +2620,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
+            cached_fit: None,
         };
         for r in &mut h.runs {
             r.style.tracking = tr;

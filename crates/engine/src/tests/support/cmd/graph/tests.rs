@@ -14,6 +14,33 @@ fn series(n: &vectorcraft_doc::Node, index: u32) -> &vectorcraft_doc::Node {
     n.children().unwrap().iter().find(|c| c.extras().series_index == Some(index)).unwrap_or_else(|| panic!("no series {index}"))
 }
 
+/// The anchors of each shape of both series of graph `g` (its columns among them), and its box angle, in paint order.
+fn series_shapes(g: &vectorcraft_doc::Node) -> Vec<(Vec<craft_geom::Point>, f64)> {
+    let mut out = vec![];
+    for index in 0..2 {
+        series(g, index).walk(&mut |n| {
+            if n.children().is_none() {
+                let corners = n.path_data().map(|p| p.anchors().map(|(_, _, an)| an.p).collect()).unwrap_or_default();
+                out.push((corners, n.bbox_angle));
+            }
+        });
+    }
+    out
+}
+
+/// The shapes `now` ([`series_shapes`]) have the places and the box angles of `was`. There is at least one.
+fn assert_same_shapes(was: &[(Vec<craft_geom::Point>, f64)], now: &[(Vec<craft_geom::Point>, f64)], what: &str) {
+    assert_eq!(was.len(), now.len(), "{what}");
+    assert!(!was.is_empty(), "{what}");
+    for ((wp, wa), (np, na)) in was.iter().zip(now) {
+        assert!((wa - na).abs() < 1e-6, "{what}: a column at {wa}° is now at {na}°");
+        assert_eq!(wp.len(), np.len(), "{what}");
+        for (a, b) in wp.iter().zip(np) {
+            assert!(a.distance(*b) < 1e-6, "{what}: a column corner at {a:?} is now at {b:?}");
+        }
+    }
+}
+
 /// A column graph whose series 0 draws the design "Square": the graph, series 0's first copy of the design, a path
 /// inside that copy, and the first mark of series 1, drawn plain.
 fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
@@ -46,6 +73,12 @@ fn marks_of(s: &Session, id: NodeId, index: u32) -> Vec<(Paint, Paint, f64)> {
 /// The topmost fill (`true`) or stroke (`false`) row of `mark`.
 fn top_row(s: &Session, mark: NodeId, fill: bool) -> usize {
     s.doc().unwrap().doc.node(mark).unwrap().appearance.items.iter().rposition(|it| it.is_fill() == fill).unwrap()
+}
+
+/// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
+fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
+    let b = mark.geometric_bounds().unwrap();
+    if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
 }
 
 /// A new column graph, the fill of series 0's marks and those marks' ids.

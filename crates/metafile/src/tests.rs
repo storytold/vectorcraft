@@ -1746,6 +1746,93 @@ fn the_color_of_a_pattern_without_tiles_is_the_one_its_art_shows() {
     }
 }
 
+/// A pattern fill whose tiles hold more objects and points than the picture has left is written in
+/// its art's color, with a warning, and one that just fits keeps its tiles. The fills in the tiles
+/// take from the same room, and tiles written a second time don't take it twice.
+#[test]
+fn a_pattern_with_too_much_in_its_tiles_is_written_as_one_color() {
+    let run = |inside: Vec<Node>, limit: usize| {
+        let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+        d.patterns.push(PatternDef::new("dot", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), red(), Paint::None, 0.0))]));
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("tile", inside.into_iter().map(Arc::new).collect()) });
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(limit).run();
+        let figures = |bp: &craft_geom::BezPath| bp.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+        let drawn: usize = fills(&ops).iter().map(|(bp, _)| figures(bp)).sum();
+        (drawn, warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill, Paint::None, 0.0);
+    // Sixty-four tiles of a square: the tile, the object and its four points.
+    assert_eq!(run(vec![square(red())], 64 * 6), (64, false));
+    assert_eq!(run(vec![square(red())], 64 * 6 - 1), (1, true));
+    // Each tile also holds a gradient, whose image keeps the tiles from being merged after they are
+    // written once, and four more tiles of a square.
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let nested = || vec![square(gradient.clone()), square(pattern("dot"))];
+    let all = 64 * (11 + 4 * 6);
+    assert_eq!(run(nested(), all), (64 * 4, false));
+    assert_eq!(run(nested(), all - 1), (63 * 4 + 1, true), "the last square is one color");
+}
+
+/// The inline graphics of type in a pattern's tile, which are drawn with it, count toward what the
+/// tiles may hold.
+#[test]
+fn inline_graphics_count_toward_the_tiles_limit() {
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let square = |fill: Paint| path(shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill, Paint::None, 0.0);
+    let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), pattern("tile"), Paint::None, 0.0)]);
+    let mark = Node::group(NodeId(0), (0..50).map(|_| Arc::new(square(blue()))).collect());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "mark".into(), art: Arc::new(mark), dynamic: false });
+    let mut t = TextObject::point(Point::new(0.0, 10.0), "", CharStyle::default());
+    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("mark"), CharStyle::default())];
+    let art = vec![Arc::new(square(red())), Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))];
+    d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", art) });
+    let run = |per_tile: usize| {
+        let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(64 * per_tile).run();
+        (fills(&ops).len(), warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+    };
+    // Each graphic is 50 objects of four points.
+    assert_eq!(run(200), (1, true));
+    let (drawn, flat) = run(400);
+    assert!(drawn > 1 && !flat, "{drawn} fills");
+}
+
+/// The dashes of a line in a pattern's tile that no EMF pen draws, which the file holds as lines of
+/// their own, count toward what the tiles may hold. Those a pen draws don't.
+#[test]
+fn dashes_cut_for_an_emf_count_toward_the_tiles_limit() {
+    let page = Rect::new(0.0, 0.0, 80.0, 80.0);
+    let cases = [
+        ("a pen's dashes", vec![1.0, 1.0], 0.0, 1.0, 0),
+        ("an offset", vec![1.0, 1.0], 0.5, 1.0, 5),
+        ("an offset too short to see at full size", vec![1.0, 1.0], 5e-10, 1.0, 0),
+        ("the same offset at eight times the size", vec![1.0, 1.0], 5e-10, 8.0, 4),
+        ("a short gap", vec![1.0, 0.01], 0.0, 1.0, 8),
+        ("short dashes at full size", vec![0.02, 0.02], 0.0, 1.0, 0),
+        ("short dashes at half size", vec![0.02, 0.02], 0.0, 0.5, 200),
+    ];
+    for (name, dashes, offset, scale, cut) in cases {
+        let native = craft_metafile::write::Dash { pattern: dashes.iter().map(|v| v * scale).collect(), offset: offset * scale };
+        assert_eq!(native.emf_pen_draws(), cut == 0, "{name}");
+        let xf = Affine::scale(scale);
+        let mut line = path(shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Paint::None, red(), 1.0);
+        line.appearance.stroke_mut().unwrap().dash = Some(Dash { pattern: dashes, offset, align_corners: false });
+        let mut d = doc_with(80.0, 80.0, vec![path(shapes::rectangle(page), Paint::Pattern { pattern: "tile".into(), xf }, Paint::None, 0.0)]);
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("tile", vec![Arc::new(line)]) };
+        // The tile, the line, its two points and four for each dash cut.
+        let room = def.offsets_placed(xf, page).len() * (4 + 4 * cut);
+        d.patterns.push(def);
+        let lines = |limit: usize| {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tile_work(limit).run();
+            let lines = ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. }));
+            (lines, warnings.iter().any(|w| w == vectorcraft_effects::TILES_TOO_DETAILED))
+        };
+        assert_eq!(lines(room), (true, false), "{name}: they just fit");
+        assert_eq!(lines(room - 1), (false, true), "{name}: one point too many");
+    }
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {

@@ -4471,6 +4471,25 @@ fn an_inline_graphic_separates_smart_spaces_and_fractions() {
     assert_eq!((&r["replaced"]["spaces"], &r["replaced"]["fractions"]), (&json!(0), &json!(1)));
 }
 
+/// A `'` after an inline graphic is not between two letters, so it is no apostrophe. It closes, by the
+/// letter before the graphic, and one with a letter on each side stays an apostrophe.
+#[test]
+fn a_quote_after_an_inline_graphic_is_no_apostrophe() {
+    let mut s = session();
+    s.execute("document.setup", &json!({"language": "French"})).unwrap();
+    let r = rect(&mut s, 600.0, 500.0, 10.0, 10.0);
+    sel(&mut s, &[r]);
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    s.execute("edit.clear", &json!({})).unwrap();
+    let t = text(&mut s, "l'a'b");
+    s.execute("text.insertInline", &json!({"id": t.0, "at": 3, "symbol": "Mark"})).unwrap();
+    sel(&mut s, &[t]);
+    s.execute("type.smartPunctuation", &json!({})).unwrap();
+    let NodeKind::Text(o) = node(&s, t).kind else { panic!("not text") };
+    let pieces: Vec<&str> = o.runs.iter().map(|r| if r.inline.is_some() { "[g]" } else { r.text.as_str() }).collect();
+    assert_eq!(pieces, ["l’a", "[g]", "›b"]);
+}
+
 /// Smart Spaces keeps one space after each period, also when the spaces start in the next run,
 /// and leaves single spaces and spaces after other characters alone.
 #[test]

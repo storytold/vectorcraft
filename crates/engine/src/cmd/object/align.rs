@@ -44,19 +44,11 @@ impl Session {
     pub fn selection_page_readout(&self) -> Option<effects::preview::PageBoundsReadout> {
         let st = self.active()?;
         let measure = self.bounds_measure();
-        let readout = |ids| {
-            let ids = outermost(&st.doc, ids);
+        effects::preview::drawn_anchor_page_readout_with(&st.selection, &st.doc, measure).or_else(|| {
+            let ids = outermost(&st.doc, st.selection.objects.clone());
             let shown = drawn_document(&st.doc, ids.iter().copied());
             effects::preview::page_bounds_readout_with(&shown, &ids, measure)
-        };
-        if st.selection.anchors.is_empty() {
-            return readout(st.selection.objects.clone());
-        }
-        let objects = readout(st.selection.whole());
-        let anchors = st.selection.drawn_anchors_box(&st.doc);
-        craft_geom::union_opt(objects.map(|r| r.rect), anchors)
-            .map(|rect| effects::preview::PageBoundsReadout { rect, approximate: objects.is_some_and(|r| r.approximate) })
-            .or_else(|| readout(st.selection.objects.clone()))
+        })
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds

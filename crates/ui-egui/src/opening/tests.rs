@@ -1142,6 +1142,11 @@ fn a_file_that_takes_a_while_to_open_shows_a_progress_window() {
         assert!(!texts.contains("waiting"), "{texts}");
         assert!(app.any_dialog_open(), "progress remains modal for input");
     }
+    // A read that waits for the installed fonts says so.
+    wait_read(&mut app);
+    app.opening.pending[0].pages.fonts.store(true, Ordering::Release);
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Loading fonts…") && !texts.contains("Reading the file…"), "{texts}");
     start(&mut app, "/art/Next.vectorcraft", bytes("Next"));
     let texts = progress(&mut app, &ctx);
     assert!(texts.contains("Opening Big.vectorcraft…") && texts.contains("waiting"), "{texts}");

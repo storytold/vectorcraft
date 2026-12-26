@@ -15,12 +15,13 @@ use craft::ui::canvas_controls::SelectionOutline;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Picture, Text};
-use craft::ui::layout_components::Row;
+use craft::ui::form::Help;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
@@ -566,7 +567,7 @@ fn map_actions(flat: Flat, has_map: bool, any_map: bool) -> Param {
 /// to Fit, Clear, Clear All, Shade Artwork and Invisible Geometry. The rows edit the effect's `mapArt`, `mapShade` and
 /// `mapInvisible`, which the dialog previews and applies with its other settings; the footer's Done
 /// ([`map_done_button`]) goes back to the effect's first page. The number rows list only while the shown surface has a
-/// map.
+/// map. While the document lists no symbol, a line under the Symbol select says how to add one.
 pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
     if !vectorcraft_effects::takes_map_art(effect) {
         return Vec::new();
@@ -581,17 +582,35 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     let map = maps.iter().find(|m| m.surface == current).cloned();
     let names: Vec<String> = data.doc.as_ref().map(|d| d.listed_symbols().map(|s| s.name.clone()).collect()).unwrap_or_default();
     if has_room(&maps, map.is_some()) {
+        let hint = names.is_empty().then(|| tl!("Add artwork to the Symbols panel to map it here."));
         let entries: Vec<Entry<String>> =
             std::iter::once(Entry::new(String::new(), tl!("None"))).chain(names.into_iter().map(|n| Entry::new(n.clone(), n))).collect();
         let shown = map.as_ref().map(|m| m.symbol.clone()).unwrap_or_default();
         // A custom row, so a pick and automation both write the map through `set_map_value`.
         let symbol = Param::custom(MAP_SYMBOL, tl!("Symbol"), move |ui, fields, _| {
-            let picked = Select::new(tl!("Symbol"), Bind::given(shown.clone()), &entries).id_salt(MAP_SYMBOL).show(ui);
-            if let Some(name) = picked.events.committed().cloned() {
+            let mut picked = None;
+            let mut select = |ui: &mut Ui| {
+                let select = Select::new(tl!("Symbol"), Bind::given(shown.clone()), &entries).id_salt(MAP_SYMBOL);
+                // A screen reader reads the line under the select as its description.
+                let edit = select.described_by(|_| hint.map(Label::from)).show(ui);
+                picked = edit.events.committed().cloned();
+                edit.response
+            };
+            let response = match hint {
+                Some(hint) => {
+                    let row = Stack::new().fill_width().show(ui, |ui, _| {
+                        select(ui);
+                        Help::Text(hint.into()).text().show(ui);
+                    });
+                    row.output
+                }
+                None => select(ui),
+            };
+            if let Some(name) = picked {
                 // The select lists only what the map takes: a refusal cannot come from it.
                 let _ = set_map_value(fields, MAP_SYMBOL, json!(name));
             }
-            picked.response
+            response
         });
         rows.push(symbol.on_set(set_map_value));
     } else {

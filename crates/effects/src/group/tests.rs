@@ -1,6 +1,6 @@
 use super::*;
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
 
 mod members_3d;
@@ -73,7 +73,27 @@ fn trap_effect_adds_an_overprinting_strip_above_the_members() {
     assert_eq!(fill.paint.color(), Some(yellow));
 }
 
-/// Trap takes each member's top fill that paints: a hidden fill on top is skipped, and a member
+/// A member filled with a gradient traps too: the strip is painted with the gradient as it is
+/// placed on the member.
+#[test]
+fn trap_effect_spreads_a_gradient_from_its_member() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(0.0, 0.0, 0.4, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 1.0, 0.0))];
+    let paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let mut light = (*sq(1, 0.0, Color::WHITE)).clone();
+    light.appearance.set_fill(Paint::Gradient(Box::new(paint.clone())));
+    let mut g = Node::group(NodeId(10), vec![Arc::new(light), sq(2, 10.0, Color::cmyk(1.0, 0.6, 0.0, 0.0))]);
+    let params = serde_json::json!({"thickness": 1.0, "tintReduction": 100});
+    g.appearance.effects.push(Effect { id: crate::trap::TRAP.into(), params, visible: true });
+    let out = pathfinder_children(None, &g, None).unwrap();
+    assert_eq!(out.len(), 3, "both squares and one trap");
+    let fill = out[2].appearance.fill().unwrap();
+    assert!(fill.overprint);
+    let want = GradientPaint { geom: Some(paint.resolve(Rect::new(0.0, 0.0, 10.0, 10.0))), ..paint };
+    assert_eq!(fill.paint, Paint::Gradient(Box::new(want)));
+}
+
+/// Trap takes each member's top fill that paints: a hidden fill or one at 0% on top is skipped, and a member
 /// whose only fill is hidden does not take part.
 #[test]
 fn trap_skips_a_hidden_fill() {
@@ -89,6 +109,11 @@ fn trap_skips_a_hidden_fill() {
     };
     let mut covered = (*sq(1, 0.0, yellow)).clone();
     covered.appearance.items.push(AppearanceItem::Fill(hidden.clone()));
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: true, opacity: 0.0, ..hidden.clone() }));
+    // A gradient that is clear from end to end draws nothing either.
+    let clear = |offset: f32| GradientStop { opacity: 0.0, ..GradientStop::new(offset, blue) };
+    let faded = Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]);
+    covered.appearance.items.push(AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(faded))))));
     let out = trap(vec![Arc::new(covered), sq(2, 10.0, blue)]);
     assert_eq!(out.len(), 3, "both squares and one trap");
     assert_eq!(out[2].appearance.fill().unwrap().paint.color(), Some(yellow));
@@ -1816,6 +1841,31 @@ fn live_objects_in_a_group_keep_their_3d_effects() {
             assert!(matches!(member.kind, NodeKind::Group { .. }), "{what}: {:?}", member.kind);
             let kept: Vec<String> = member.appearance.effects.iter().map(|e| e.id.clone()).collect();
             assert_eq!(kept, expected, "{what}");
+        }
+    }
+}
+
+/// In a group with a geometry effect, the solids of a live object with a 3D effect never knock each
+/// other out, as they do not outside the group. Without a visible 3D effect its art keeps the
+/// Knockout Group of the object.
+#[test]
+fn the_solids_of_a_live_member_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).opacity = 0.5;
+    }
+    let repeat = Node::new(NodeId(20), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 10.0, 10.0)));
+    for (what, live) in [("blend", blend), ("repeat", repeat)] {
+        for (visible, want) in [(true, Knockout::Off), (false, Knockout::On)] {
+            let mut solid = effect(crate::solids::EXTRUDE, serde_json::json!({}));
+            solid.visible = visible;
+            // A visible effect, so that the object's art is made with its effects either way.
+            let mut member = with_effect(with_effect(live.clone(), solid), effect("stylize.dropShadow", serde_json::json!({})));
+            member.knockout = Knockout::On;
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+            let art = evaluate_container(None, &g).unwrap();
+            assert_eq!(art.children().unwrap()[0].knockout, want, "{what}, 3D effect visible: {visible}");
         }
     }
 }

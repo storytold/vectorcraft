@@ -96,6 +96,35 @@ fn several_tones_multiply_as_cmyk_inks() {
     assert!(color_map(&[Effect { id: DUOTONE.into(), params: json!({"tones": "x"}), visible: true }]).is_none());
 }
 
+/// Several tones mix the inks the active color settings give each of them: an RGB tone separates
+/// through the CMYK profile, a CMYK or gray one keeps its own inks, and RGB black is black ink alone.
+#[test]
+fn several_tones_mix_the_inks_of_the_color_settings() {
+    use vectorcraft_doc::color::cms;
+    let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let profiles = Arc::new(cms::Cms::new(&settings).unwrap());
+    let blue = Color::rgb8(0x33, 0x66, 0x99);
+    let mixed = |c: Color| {
+        // The second tone prints nothing, so the mix at full tone is the first one's inks.
+        let m = map(json!({"tones": [{"color": c}, {"color": {"model": "gray", "k": 1.0}, "curve": "0,0 100,0"}]}));
+        let Color::Cmyk { c, m, y, k } = linked(&m, Color::gray(1.0), None).0 else { panic!("CMYK") };
+        [c, m, y, k]
+    };
+    cms::with_active(profiles.clone(), || {
+        let separated = profiles.to_cmyk(&blue, settings.intent);
+        let ink = Color::cmyk(0.2, 0.5, 0.3, 0.1);
+        let (gray, black) = ((Color::gray(0.7), [0.0, 0.0, 0.0, 0.7]), (Color::BLACK, [0.0, 0.0, 0.0, 1.0]));
+        for (tone, want) in [(blue, separated), (ink, [0.2, 0.5, 0.3, 0.1]), gray, black] {
+            let got = mixed(tone);
+            for (a, b) in got.into_iter().zip(want) {
+                assert!((a - b).abs() < 1e-4, "{tone:?}: {got:?}, not {want:?}");
+            }
+        }
+        let formula = blue.to_cmyk();
+        assert!((mixed(blue)[3] - formula[3]).abs() > 0.1, "not the profile-free inks {formula:?}");
+    });
+}
+
 #[test]
 fn skip_spot_keeps_spot_colours() {
     let mut p = json!({"tones": [{"color": "#000000"}], "skipSpot": true});

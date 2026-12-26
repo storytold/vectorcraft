@@ -816,6 +816,32 @@ fn a_recorded_batch_that_edits_another_document_is_left_out_when_it_grows() {
     assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
 }
 
+/// The first recorded step that needs a file version of two digits makes the set's file one byte longer than its own
+/// bytes do. Stop Playing/Recording leaves the step out when only that byte is too many, and the set still loads.
+#[test]
+fn a_recorded_step_that_gives_the_file_version_a_digit_counts_that_byte() {
+    let on = json!({"key": "repeaterResizeChangesCount", "value": true});
+    let scale = json!({"sx": 200, "sy": 100});
+    let (mut app, _) = app_with_three_moves();
+    app.run("prefs.set", on.clone()).unwrap();
+    app.run("object.scale", scale.clone()).unwrap();
+    let noted = app.session.journal.last().unwrap().1.clone();
+    assert_eq!(noted["repeaterExtentDefault"], json!(true));
+    let bytes = files::step_bytes("object.scale", &noted);
+    for (short, kept) in [(bytes, 0), (bytes + files::VERSION_GROWTH_BYTES, 1)] {
+        let (mut app, _) = app_with_three_moves();
+        app.run("prefs.set", on.clone()).unwrap();
+        pad_set_to(&mut app, 0, short);
+        let into = set_actions(&app, 0).len() - 1;
+        app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
+        app.run("object.scale", scale.clone()).unwrap();
+        assert_eq!(app.ui.status == "the action set would be larger than 8 MiB", kept == 0, "{}", app.ui.status);
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        assert_eq!(set_actions(&app, 0).last().unwrap().steps.len(), 1 + kept);
+        assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
+    }
+}
+
 /// Set Options… renaming the set that an action records into has the next recorded command
 /// measure the set's file again: a step that fit before the longer name does not run after it.
 #[test]
@@ -1059,7 +1085,7 @@ fn joint_export_capacity(bytes: bool) {
                 app.session.journal.push(("object.group".into(), json!({})));
             }
         }
-        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, pictures).unwrap();
+        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, ("assets.export", pictures)).unwrap();
         if outcome == "changed" {
             app.session.journal.push(("object.group".into(), json!({})));
         }
@@ -1153,7 +1179,7 @@ fn joint_exports_preserve_recording_warning_after_replacement() {
         let staged = crate::io::export::stage_joint_assets(
             &mut app,
             json!({"assets": [mesh], "folder": folder}),
-            json!({"assets": [picture], "folder": folder, "subfolders": false}),
+            ("assets.export", json!({"assets": [picture], "folder": folder, "subfolders": false})),
         )
         .unwrap();
         let asking = crate::io::save::ReplaceAsk::new(&mut app, "");

@@ -16,11 +16,11 @@ bundled-fonts = ["vectorcraft-text/bundled-fonts"]
 # HEIC and HEIF images open and place, decoded by heic-rs (an HEVC decoder). A build without this
 # feature still recognizes the files and refuses them with a message. The apps list it beside
 # `bundled-fonts`.
-heif = ["dep:heic-rs", "dep:rayon"]
+heif = ["vectorcraft-import/heif"]
 # AVIF images open and place, decoded by craft-image-codecs's `avif-decode` (craft-video's pure-Rust
 # AV1 decoder). The decoder is built for native targets only, so the web build refuses AVIF files as
 # a build without this feature does, with a message. The apps list it beside `heif`.
-avif = ["craft-image-codecs/avif-decode"]
+avif = ["vectorcraft-import/avif"]
 # Copy and paste with the other Craft apps through the craft-objects clipboard format
 # (`cmd::clipboard::objects`). Its bundles are zip files, and zip picks getrandom's wasm source, so
 # the feature belongs to the apps, not to a library build of the engine. vectorcraft-ui-egui turns it
@@ -36,10 +36,7 @@ craft-codepage = { workspace = true }
 # Which paths stored in documents may be opened.
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
-craft-font-features = { workspace = true }
-craft-font-cff2 = { workspace = true }
 craft-font-cmap = { workspace = true }
-craft-font-color = { workspace = true }
 craft-font-metrics = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
@@ -52,24 +49,29 @@ craft-objects = { workspace = true, optional = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
-url = "2.5.8"
 harfrust = { workspace = true }
 skrifa = { workspace = true }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
-web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
+# The readers of images, PSD layers, `.pcraft`, Affinity, FreeHand and `.cdr` files.
+vectorcraft-import = { workspace = true }
 vectorcraft-tools = { workspace = true }
+vectorcraft-font = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-graph = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-trace = { workspace = true }
 vectorcraft-svg = { workspace = true }
+vectorcraft-zip = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-pdf = { workspace = true }
 vectorcraft-cad = { workspace = true }
@@ -80,21 +82,13 @@ vectorcraft-plugins = { workspace = true }
 vectorcraft-affinity = { workspace = true }
 vectorcraft-freehand = { workspace = true }
 craft-cdr = { workspace = true }
-# `.pcraft` documents opened and placed as images (cmd/fileio/pcraftread.rs).
-craft-doc = { workspace = true }
 vectorcraft-scriptcheck = { workspace = true }
 vectorcraft-js = { workspace = true }
 # The commands' parameter schemas (schemas.rs).
 vectorcraft-apischema = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
-craft-psd = { workspace = true }
 tiff = { workspace = true }
-jxl-oxide = { workspace = true }
-jxl-color = { workspace = true }
-jxl-grid = { workspace = true }
-# Pure Rust, no unsafe; pinned at the version photocraft-heif uses.
-heic-rs = { version = "=0.1.4", default-features = false, features = ["std"], optional = true }
 flate2 = { workspace = true }
 chrono = { workspace = true }
 # The XML parts of Word documents placed as type (place/docx.rs).
@@ -104,7 +98,7 @@ craft-cfb = { workspace = true }
 # The code pages of an RTF file's 8-bit text (place/rtf.rs).
 craft-rtf = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
-# Cargo.lock (vectorcraft-eps), so this adds no new crate.
+# Cargo.lock (vectorcraft-eps-read), so this adds no new crate.
 encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
@@ -140,13 +134,14 @@ windows-native-keyring-store = "1.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 craft-zip = { workspace = true, optional = true }
+# The browser's time zone (script/local_time.rs). MIT OR Apache-2.0; already in Cargo.lock (vectorcraft-web).
+js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The computer's time zone (script/local_time.rs). Already in Cargo.lock with the crates `clock` uses.
+chrono = { workspace = true, features = ["clock"] }
 # `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
 craft-zip = { workspace = true, features = ["lenient"] }
-# The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
-heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
-rayon = { version = "1.12", optional = true }
 craft-font-catalog = { workspace = true }
 craft-material-source = { workspace = true, features = ["net"] }
 # The MAC that `grants.json` carries (grant_keys.rs) and the random key it is made with, which the
@@ -169,9 +164,8 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rus
 cfb = "0.15"
 # DWG files for the `.dwg` open and place tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
-# JPEG XL files for the `.jxl` open and place tests.
-zune-jpegxl = { workspace = true }
-zune-core = { workspace = true }
+# The PSD files of the open, place and links tests.
+craft-psd = { workspace = true }
 # JPEG XL files for the import fuzz tests (tests/import_fuzz.rs).
 craft-jxl = { workspace = true }
 # vectorcraft-doc's Group 3 TIFF reader before craft-stream-codecs, the reference
@@ -180,6 +174,8 @@ hayro-ccitt = { workspace = true }
 craft-stream-codecs = { workspace = true }
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+# The layers of PSD files that an open decodes, and the readers' own functions that tests with a session call.
+vectorcraft-import = { workspace = true, features = ["test-access"] }
 # The embedded preview's bounded reader, fuzzed with the native files (tests/import_fuzz.rs).
 vectorcraft-quicklook = { workspace = true }
 craft-cdr = { workspace = true, features = ["synth"] }
@@ -190,6 +186,12 @@ proptest = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Holds the installed plug-ins steady while a test counts what a cache keeps.
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# Glyphs from a list, and the archive reader of the tests.
+vectorcraft-font = { workspace = true, features = ["test-access"] }
+vectorcraft-zip = { workspace = true, features = ["test-access"] }
+# The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks
@@ -203,6 +205,10 @@ wat = { workspace = true }
 ruzstd = { workspace = true }
 # The JavaScript parser's lexer, compared with the script checker's on the same scripts.
 vectorcraft-js = { workspace = true }
+
+# The time the process has spent on the processor, which `cargo xtask reader-growth` compares.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 # The files of other crates that this crate compiles or its tests read, for CI's test selection.
 [package.metadata.craft]

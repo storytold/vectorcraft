@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, named_copy};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
@@ -1191,6 +1192,179 @@ fn a_command_reads_type_measured_in_the_fonts_now() {
     let r = s.execute("document.inspect", &json!({"ids": [id]})).unwrap();
     let read = r["nodes"][0]["bounds"]["width"].as_f64().unwrap_or_else(|| panic!("{r}"));
     assert!(read > fallback + 1.0, "read {read}, the fallback's width {fallback}");
+}
+
+/// Typing holds back laying the document out again; writing the document out keeps the typing, as
+/// one undo step, and lays it out.
+#[test]
+fn a_document_written_while_typing_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Written Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let (typed, beside) = (point_type(&mut s, 40.0, FAMILY), point_type(&mut s, 80.0, FAMILY));
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Typing").unwrap();
+    s.preview("text.setText", &json!({"id": typed, "text": "Wider words"})).unwrap();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.poll_fonts();
+    assert!(!measured_now(&text(&s, beside)), "typing holds the document");
+    s.finish_fonts().unwrap();
+    for id in [typed, beside] {
+        assert!(measured_now(&text(&s, id)), "{id}");
+    }
+    assert_eq!(text(&s, typed).runs[0].text, "Wider words");
+    assert!(!s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+}
+
+/// A drag stays open, and nothing is recorded, when the document is written out during it.
+#[test]
+fn a_document_written_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dragged Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = point_type(&mut s, 40.0, FAMILY);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let at = text(&s, id).xf;
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    install(&mut other, FAMILY);
+    s.finish_fonts().unwrap();
+    assert!(measured_now(&text(&s, id)));
+    assert_eq!(text(&s, id).xf, at, "what is dragged stays where it is");
+    assert!(s.in_interaction());
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// An Auto Size frame of type in `family`: a file keeps the frame's height, which follows the font.
+fn auto_size_type(s: &mut Session, family: &str) -> u64 {
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let p = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "font": family, "size": 13, "area": area});
+    id_of(&s.execute("text.create", &p).unwrap())
+}
+
+/// The height of the frame of area type `id` in `doc`.
+fn frame_height(doc: &vectorcraft_doc::Document, id: u64) -> f64 {
+    match doc.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => match &t.kind {
+            TextKind::Area { frame } => frame.bounds().expect("a frame").height(),
+            _ => panic!("{id} is not area type"),
+        },
+        _ => panic!("no type object {id}"),
+    }
+}
+
+/// A save under a dialog's preview writes the drawing from before the preview, which the fonts that
+/// arrived meanwhile lay out in the file as well. The preview stays.
+#[test]
+fn a_save_during_a_dialog_preview_is_laid_out_in_the_fonts_now() {
+    use vectorcraft_engine::cmd::fileio::{SaveMode, save_job, save_plan};
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Dialog Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let confirmed = s.doc().unwrap().interaction.as_ref().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&confirmed, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let dir = vectorcraft_testkit::TempDir::new("relayout-dialog-save");
+    let plan = save_plan(&s, SaveMode::SaveAs, &json!({"path": dir.join("type.vectorcraft").to_string_lossy()})).unwrap();
+    let mut file = vec![];
+    let job = save_job(&mut s, plan).unwrap();
+    job.write(|_, bytes| {
+        file = bytes.to_vec();
+        Ok(())
+    })
+    .unwrap();
+    let written = vectorcraft_format::load(&file).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    let it = s.doc().unwrap().interaction.as_ref().expect("the preview stays");
+    assert_eq!(it.doc, confirmed, "Cancel goes back to the same drawing");
+}
+
+/// The bytes `document.serialize` gives hold the document on show laid out in the fonts now while a
+/// drag keeps it from being laid out. The drag goes on with the document it had.
+#[test]
+fn a_document_serialized_during_a_drag_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Serialized Sans";
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.serialize", &json!({})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the bytes have the frame laid out in the fallback");
+    assert!(s.in_interaction());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the document on show was replaced");
+}
+
+/// An export while the Dimension tool waits for its second point writes the document laid out in the
+/// fonts now. The tool goes on with the document it had.
+#[test]
+fn a_document_exported_between_the_clicks_of_a_tool_is_laid_out_in_the_fonts_now() {
+    let _serial = serial();
+    const FAMILY: &str = "Relayout Exported Sans";
+    let view = ViewInfo::default();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    let id = auto_size_type(&mut s, FAMILY);
+    s.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    let shown = s.doc().unwrap().doc.clone();
+    let mut other = Session::new();
+    other.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+    install(&mut other, FAMILY);
+    let fresh = auto_size_type(&mut other, FAMILY);
+    let in_the_face = frame_height(&other.doc().unwrap().doc, fresh);
+    assert_ne!(frame_height(&shown, id), in_the_face, "the face sets the story in a frame of another height");
+
+    let r = s.execute("document.export", &json!({"format": "vectorcraft"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let written = vectorcraft_format::load(&bytes).unwrap();
+    assert_eq!(frame_height(&written, id), in_the_face, "the file has the frame laid out in the fallback");
+    assert!(s.tool_busy(), "the first point still waits for the second");
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the open document was replaced");
+
+    // So does an export that stops with a panic.
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.with_layout_now::<()>(|_| panic!("a writer fails"))));
+    assert!(stopped.is_err());
+    assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &shown), "the panic left the laid-out copy open");
+
+    // Export for Screens keeps its settings in the document, and nothing else changes in it.
+    s.execute("document.exportForScreens", &json!({"formats": [{"format": "vectorcraft"}]})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert_ne!(doc.export_settings, shown.export_settings, "the settings are kept");
+    assert_eq!(frame_height(&doc, id), frame_height(&shown, id), "the open document was laid out under the tool");
+    assert!(s.tool_busy());
 }
 
 /// The Type tool editing a frame of threaded type hears of the flow the fonts changed: after an

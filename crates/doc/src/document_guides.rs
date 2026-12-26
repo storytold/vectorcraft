@@ -832,6 +832,11 @@ impl Document {
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut linked = false;
+        parts.iter().for_each(|part| part.walk(&mut |n| linked |= n.extras().connector.is_some()));
+        if !linked {
+            return copies;
+        }
         let mut renamed = std::collections::HashMap::new();
         let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
         while let Some((source, copy)) = pairs.pop() {
@@ -854,8 +859,11 @@ impl Document {
                         Some(b)
                     });
                 }
-                connector.keep_copied_route =
-                    (connector.keep_copied_route || was_fully_bound) && (connector.start.is_some() != connector.end.is_some());
+                connector.keep_copied_route = match (connector.start, connector.end) {
+                    (Some(_), Some(_)) => connector.keep_copied_route,
+                    (None, None) => false,
+                    _ => connector.keep_copied_route || was_fully_bound,
+                };
                 node.extras_mut().connector = Some(connector);
                 found = true;
             }
@@ -920,6 +928,7 @@ impl Document {
             t.cached_bounds = None;
             t.cached_baselines.clear();
             t.cached_ink = None;
+            t.cached_fit = None;
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {

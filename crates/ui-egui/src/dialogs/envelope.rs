@@ -765,6 +765,13 @@ mod tests {
         assert_eq!(label(&app), "Edit Envelope");
         crate::tests_synthetic::key_frame(&mut app, &crate::testing::ui_context(), vec![]);
         assert!(crate::menus::shortcut_of(&app, "object.envelope.editContents").is_none(), "its reference shortcut is Paste in Place's here");
+        // The label goes by the first envelope selected, as the command does, wherever it is in the selection.
+        let (envelope, _) = envelope(&app);
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [other, envelope.0]})).unwrap();
+        assert_eq!(label(&app), "Edit Envelope");
+        app.run("object.envelope.editContents", json!({})).unwrap();
+        assert_eq!(label(&app), "Edit Contents");
     }
 
     #[test]

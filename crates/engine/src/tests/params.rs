@@ -140,18 +140,18 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
 #[test]
 fn an_effect_parameter_without_a_default_is_held_to_its_type() {
     use crate::cmd::params::undefaulted_type;
-    use vectorcraft_render::effects::effect_catalog;
+    use vectorcraft_render::effects::{effect_catalog, takes_map_version};
     // Read by checks of their own: a stored texture or a texture to load, a stored texture frame,
-    // stored scaled sizes, a Transform's stored raster effects, an SVG filter and its axes, a Warp's
-    // map, the style of Crop Marks, a custom bevel's name and points and the maps a placement gave a
-    // Transform effect.
+    // stored scaled sizes, a Transform's stored raster effects, an SVG filter and its axes, a Warp's or
+    // Free Distort's map, the style of Crop Marks, a custom bevel's name and points and the maps a
+    // placement gave a Transform effect.
     let own_check = |effect: &str, key: &str| match key {
         "textureImage" | "name" | "xml" => true,
         "axes" => effect == "svg.filter",
         "_textureBasis" => vectorcraft_render::effects::pixel::TEXTURE_BASIS_EFFECTS.contains(&effect),
         "_scaled" => matches!(effect, "texture.mosaicTiles" | "texture.patchwork"),
         "_rasterEffects" => effect == "distort.transform",
-        "version" => effect.starts_with("warp."),
+        "version" => takes_map_version(effect),
         "style" => effect == "cropMarks",
         "bevelName" | "bevelProfile" => matches!(effect, "threeD.extrude" | "threeD.classicExtrude"),
         "moveMap" | "referenceMap" => effect == "distort.transform",

@@ -77,12 +77,15 @@ pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, export_clip_bounds,
-    export_cull_bounds, export_measures_letters, measuring_left_out, painted_brush_width, painted_cull_bounds, painted_reach, painted_reach_without,
-    paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_reach_around,
+    LiveBrushes, brush_art_bounds_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline, drawn_outlines, effect_cull_bounds,
+    export_clip_bounds, export_cull_bounds, export_measures_paint, measuring_left_out, painted_brush_width, painted_cull_bounds, painted_reach,
+    painted_reach_without, paints_in_without, path_cull_bounds, plain_cull_bounds, rasterize_stage, sharing_live_brushes, three_d_art_bounds,
+    with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
+#[cfg(test)]
+pub(crate) use brush_reach::made_brush_art_bounds;
 pub(crate) use brush_reach::{brush_art_bounds, pieces_bounds, pieces_outline};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
@@ -93,12 +96,13 @@ pub(crate) use predicates::{
 };
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, TileId, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color,
-    draws_in_bands, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
+    draws_in_bands, effects_in_source_colors, linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks,
+    restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 #[cfg(test)]
-pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED};
+pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED, WHOLE_COLOR_READS};
 pub use raster::{
     band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, effect_pixel, give_band_fallbacks, holds_band_fallback,
     leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,

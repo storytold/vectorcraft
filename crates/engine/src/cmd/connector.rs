@@ -210,12 +210,15 @@ impl PreparedRoute {
         connector.end = connector.end.filter(|_| end.is_some());
         let (new_a, a_dir) = start.unwrap_or((a, Vec2::ZERO));
         let (new_b, b_dir) = end.unwrap_or((b, Vec2::ZERO));
-        connector.keep_copied_route &= (start.is_some() != end.is_some()) && new_a == a && new_b == b;
+        let stays = |port: Point, end: Point| port.distance(end) < PLACED_ROUNDING;
+        connector.keep_copied_route &= (start.is_some() || end.is_some()) && stays(new_a, a) && stays(new_b, b);
+        let route = || connector.route.path(new_a, new_b, a_dir, b_dir);
+        // A copy attached at both ends whose path is the route between its ports has no other path to keep.
+        let routed = connector.keep_copied_route && !cyclic && start.is_some() && end.is_some() && same_path(path, &route());
         // Old files and a newly attached object can form a cycle. Keep the explicit endpoints
         // and stored links until an edit breaks the cycle. A repeated reroute can drift forever.
-        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some()))
-            .then(|| connector.route.path(new_a, new_b, a_dir, b_dir))
-            .filter(|next| next != path);
+        let path = (!cyclic && !connector.keep_copied_route && (start.is_some() || end.is_some())).then(route).filter(|next| next != path);
+        connector.keep_copied_route &= !routed;
         (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path })
     }
 }
@@ -400,6 +403,17 @@ impl PlacementOrder {
         }
         before_route
     }
+}
+
+/// The transform that places a copy rounds its ports and its path apart by less than this, in points.
+const PLACED_ROUNDING: f64 = 1e-6;
+
+/// Whether the connector paths `a` and `b` have the same points and handles, but for [`PLACED_ROUNDING`].
+fn same_path(a: &PathData, b: &PathData) -> bool {
+    let near = |p: Point, q: Point| p.distance(q) < PLACED_ROUNDING;
+    let ([a], [b]) = (a.subpaths.as_slice(), b.subpaths.as_slice()) else { return false };
+    a.anchors.len() == b.anchors.len()
+        && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {

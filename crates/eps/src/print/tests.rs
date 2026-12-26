@@ -1472,44 +1472,185 @@ fn a_contour_gradient_between_two_spot_inks_on_an_in_rip_page_prints_them_over_e
     }
 }
 
-#[test]
-fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
-    use vectorcraft_doc::separated::{InkPlate, Separated};
+/// Ink `name`'s plate of a placed DCS file of two pixels, with its CMYK equivalent.
+fn dcs_plate(name: &str, cmyk: [f32; 4], data: [u8; 2]) -> vectorcraft_doc::separated::InkPlate {
+    vectorcraft_doc::separated::InkPlate { name: name.into(), cmyk, data: data.to_vec() }
+}
+
+/// A page with the placed DCS file of `plates`, each two pixels, and a spot swatch in 100% yellow of
+/// each of `spots`.
+fn placed_dcs(plates: Vec<vectorcraft_doc::separated::InkPlate>, spots: &[&str]) -> Document {
+    use vectorcraft_doc::separated::Separated;
     use vectorcraft_doc::{ImageBlob, ImageObject};
 
-    let black = InkPlate { name: "Black".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![64, 192] };
-    let gold = InkPlate { name: "Gold".into(), cmyk: [0.0, 0.2, 1.0, 0.0], data: vec![0, 255] };
-    let placed = |plates: Vec<InkPlate>| {
-        let mut d = over(None, &[]);
-        d.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
-        let im = ImageObject {
-            key: "dcs".into(),
-            width: 2,
-            height: 1,
-            xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
-            link: None,
-            placement: Default::default(),
-            pixels: None,
-        };
-        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
-        d.insert(d.default_layer(), 0, n).unwrap();
-        d
+    let mut d = over(None, &[]);
+    for name in spots {
+        let paint = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        d.swatches.push(Swatch { name: (*name).into(), paint, global: true, spot: true });
+    }
+    d.images.insert("dcs".into(), ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap());
+    let im = ImageObject {
+        key: "dcs".into(),
+        width: 2,
+        height: 1,
+        xf: Affine::translate((10.0, 10.0)) * Affine::scale(10.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
     };
-    let written = |plates: Vec<InkPlate>| {
-        let out = in_rip(&placed(plates), serde_json::json!({}), Level::Three);
-        (cmyk_pixels(&out), out.warnings.iter().any(|w| w.contains("spot plates of placed DCS files")))
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    d
+}
+
+/// Whether `out` warns that the spot plates of a DCS file print in process colors.
+fn warns_of_dcs_spots(out: &EpsOutput) -> bool {
+    out.warnings.iter().any(|w| w.contains("spot plates of placed DCS files"))
+}
+
+/// The color space of the one image of `out`, a page written at Level 3, and its samples.
+fn image_samples(out: &EpsOutput) -> (String, Vec<u8>) {
+    let ps = text(out);
+    let at = ps.find(" setcolorspace\n").unwrap();
+    let name = ps[..at].rsplit(char::is_whitespace).next().unwrap();
+    (name.to_string(), ps::inflate(&crate::tests::image_data(&ps), 1 << 28).unwrap())
+}
+
+#[test]
+fn a_placed_dcs_image_on_an_in_rip_page_keeps_its_process_plates() {
+    let black = dcs_plate("Black", [0.0, 0.0, 0.0, 1.0], [64, 192]);
+    let gold = dcs_plate("Gold", [0.0, 0.2, 1.0, 0.0], [0, 255]);
+    let written = |plates| {
+        let out = in_rip(&placed_dcs(plates, &[]), serde_json::json!({}), Level::Three);
+        (cmyk_pixels(&out), warns_of_dcs_spots(&out))
     };
     assert_eq!(written(vec![black.clone()]), (vec![[0, 0, 0, 64], [0, 0, 0, 192]], false));
-    // A spot plate prints in process colors over them, with a warning.
-    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], true));
-    // One with a swatch prints in the color the document's conversion gives the swatch.
-    let ink = InkPlate { name: "Ink".into(), cmyk: [0.0, 0.0, 0.0, 1.0], data: vec![0, 255] };
-    let mut d = placed(vec![black, ink]);
+    // The document has no ink for a spot plate without a swatch: it prints in process colors over them.
+    assert_eq!(written(vec![black.clone(), gold]), (vec![[0, 0, 0, 64], [0, 51, 255, 192]], false));
+    // One with a process swatch prints in the color the document's conversion gives the swatch.
+    let mut d = placed_dcs(vec![black, dcs_plate("Ink", [0.0, 0.0, 0.0, 1.0], [0, 255])], &[]);
+    d.swatches.iter_mut().find(|s| s.name == "Ink").unwrap().spot = false;
     let cyan = |n: &mut Node| n.appearance.set_fill(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
     d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(cyan, None));
     let device = DeviceInk { name: "Black".into(), spot: false, print: true, frequency: 60.0, angle: 45.0 };
     let out = print(&[page(&d, None)], &[0], &PrintJob { device_inks: vec![device], ..PrintJob::default() }).unwrap();
     assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 64], [255, 0, 0, 192]]);
+}
+
+#[test]
+fn the_spot_plates_of_a_placed_dcs_image_on_an_in_rip_page_print_on_their_own_inks() {
+    let black = dcs_plate("Black", [0.0, 0.0, 0.0, 1.0], [64, 192]);
+    let gold = dcs_plate("Gold", [0.0, 0.2, 1.0, 0.0], [10, 255]);
+    let moss = dcs_plate("Moss", [1.0, 0.0, 0.5, 0.0], [128, 0]);
+    let out = in_rip(&placed_dcs(vec![gold.clone(), black, moss], &["Gold", "Moss"]), serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold) cvn (Moss) cvn ] /DeviceCMYK"), "{ps}");
+    assert!(ps.contains("/BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1 0 1 0 1] /ImageMatrix [2 0 0 1 0 0]"), "{ps}");
+    assert!(ps.contains("/SeparationColorNames [(Ink) cvn\n(Gold) cvn\n(Moss) cvn]"), "the device has the inks the image names: {ps}");
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), vec![0, 0, 0, 64, 10, 128, 0, 0, 0, 192, 255, 0]));
+    assert!(!warns_of_dcs_spots(&out), "{:?}", out.warnings);
+    // A file without process plates puts no process ink down.
+    let out = in_rip(&placed_dcs(vec![gold], &["Gold"]), serde_json::json!({}), Level::Three);
+    assert!(text(&out).contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Gold) cvn ] /DeviceCMYK"), "{}", text(&out));
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), vec![0, 0, 0, 0, 10, 0, 0, 0, 0, 255]));
+}
+
+#[test]
+fn a_placed_dcs_image_on_an_in_rip_page_follows_the_settings_of_its_spot_inks() {
+    let black = dcs_plate("Black", [0.0, 0.0, 0.0, 1.0], [64, 192]);
+    let gold = dcs_plate("Gold", [0.0, 0.2, 1.0, 0.0], [0, 255]);
+    let moss = dcs_plate("Moss", [1.0, 0.0, 0.5, 0.0], [128, 0]);
+    let d = placed_dcs(vec![black, gold, moss], &["Gold", "Moss"]);
+    // An ink that is turned off keeps its samples, and the page asks for no plate of it.
+    let out = in_rip(&d, serde_json::json!({"inks": [{"name": "Gold", "print": false}]}), Level::Three);
+    assert!(text(&out).contains("/SeparationOrder [/Cyan\n/Magenta\n/Yellow\n/Black\n(Ink) cvn\n(Moss) cvn]"), "{}", text(&out));
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), vec![0, 0, 0, 64, 0, 128, 0, 0, 0, 192, 255, 0]));
+    // One converted to process prints in its swatch's yellow, beside the other's own ink.
+    let out = in_rip(&d, serde_json::json!({"inks": [{"name": "Gold", "convertToProcess": true}]}), Level::Three);
+    assert!(text(&out).contains("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black (Moss) cvn ] /DeviceCMYK"), "{}", text(&out));
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), vec![0, 0, 0, 64, 128, 0, 0, 255, 192, 0]));
+    assert!(!warns_of_dcs_spots(&out), "the settings ask for process colors: {:?}", out.warnings);
+    // With every spot ink converted the image is in CMYK.
+    let out = in_rip(&d, serde_json::json!({"spotsToProcess": true}), Level::Three);
+    assert_eq!(cmyk_pixels(&out), [[0, 0, 128, 64], [0, 0, 255, 192]]);
+    assert!(!warns_of_dcs_spots(&out), "{:?}", out.warnings);
+}
+
+#[test]
+fn the_spot_plates_of_a_placed_dcs_image_print_in_process_colors_without_a_devicen_space() {
+    let placed = |spots: usize| {
+        let names: Vec<String> = (1..=spots).map(|i| format!("Spot {i}")).collect();
+        let plates = names.iter().map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])).collect();
+        placed_dcs(plates, &names.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    // Level 2 has no DeviceN spaces.
+    let out = in_rip(&placed(1), serde_json::json!({}), Level::Two);
+    assert!(text(&out).contains("/DeviceCMYK setcolorspace\n") && !text(&out).contains("/DeviceN"), "{}", text(&out));
+    assert!(warns_of_dcs_spots(&out), "{:?}", out.warnings);
+    let out = in_rip(&placed(1), serde_json::json!({"spotsToProcess": true}), Level::Two);
+    assert!(!warns_of_dcs_spots(&out), "no spot ink prints: {:?}", out.warnings);
+    // A space of 32 inks holds the process inks and 28 spot inks.
+    let out = in_rip(&placed(28), serde_json::json!({}), Level::Three);
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), [vec![0; 36], vec![255; 28]].concat()));
+    assert!(!warns_of_dcs_spots(&out), "{:?}", out.warnings);
+    let out = in_rip(&placed(29), serde_json::json!({}), Level::Three);
+    assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 0], [0, 0, 255, 0]]);
+    assert!(warns_of_dcs_spots(&out), "{:?}", out.warnings);
+    // Nor may one name the colorant All, which a swatch with Registration's name gets.
+    let name = vectorcraft_color::swatch::REGISTRATION;
+    let d = placed_dcs(vec![dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])], &[name]);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 0], [0, 0, 255, 0]]);
+    assert!(warns_of_dcs_spots(&out), "{:?}", out.warnings);
+}
+
+#[test]
+fn a_placed_dcs_image_whose_plates_cannot_be_read_warns_of_its_spot_inks() {
+    let plates = ["Gold", "Golf"].map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])).to_vec();
+    for (spots, warned) in [(&["Gold"][..], true), (&[][..], false)] {
+        let mut d = placed_dcs(plates.clone(), spots);
+        // Golf's name in hexadecimal becomes Gold's. Two plates of one ink can't be read.
+        let mut bytes = d.images["dcs"].bytes.to_vec();
+        let at = bytes.windows(8).position(|w| w == b"476f6c66").unwrap();
+        bytes[at + 7] = b'4';
+        d.images.insert("dcs".into(), vectorcraft_doc::ImageBlob::new("image/tiff", bytes));
+        assert!(d.images["dcs"].separated().is_none() && d.images["dcs"].spot_plates().len() == 2);
+        let out = in_rip(&d, serde_json::json!({}), Level::Three);
+        assert_eq!(cmyk_pixels(&out), [[0, 0, 0, 0], [0, 0, 255, 0]]);
+        assert_eq!(warns_of_dcs_spots(&out), warned, "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_placed_dcs_image_whose_spot_inks_do_not_fit_the_page_prints_in_process_colors() {
+    let plates = ["Gold", "Moss"].map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [0, 255])).to_vec();
+    let mut d = placed_dcs(plates, &["Gold", "Moss"]);
+    let o = EpsOptions { region: d.artboards[0].rect, level: Level::Three, ..EpsOptions::default() };
+    let drawn = |d: &Document, max: usize| {
+        let page = crate::scene::Scene::new(d, &o).in_rip(true).with_max_body(max).run();
+        (page.body, page.warnings)
+    };
+    let (own, warnings) = drawn(&d, 1 << 20);
+    assert!(own.contains("VCdn0 setcolorspace\n") && warnings.is_empty(), "{warnings:?}: {own}");
+    let printed = d.clone();
+    d.swatches.iter_mut().for_each(|s| s.spot = false);
+    let (process, _) = drawn(&d, 1 << 20);
+    assert!(process.contains("/DeviceCMYK setcolorspace\n"), "{process}");
+    let (body, warnings) = drawn(&printed, process.len() + 64);
+    assert_eq!(body, process);
+    assert_eq!(warnings, ["the spot plates of placed DCS files print in process colors when the output device separates the page"]);
+}
+
+#[test]
+fn the_spot_inks_of_a_placed_dcs_image_on_an_in_rip_page_are_escaped_and_named_as_the_request_names_them() {
+    let names = ["Or(an)ge \\", "a/b [c] {d} %", "Gr\u{fc}n", "All", "None"];
+    let plates = names.iter().map(|name| dcs_plate(name, [0.0, 0.0, 1.0, 0.0], [7, 9])).collect();
+    let out = in_rip(&placed_dcs(plates, &names), serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    let written = ["(Or\\(an\\)ge \\\\) cvn", "(a/b [c] {d} %) cvn", "(Gr\\303\\274n) cvn", "(All Spot) cvn", "(None Spot) cvn"];
+    assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/Cyan /Magenta /Yellow /Black {} ] /DeviceCMYK", written.join(" "))), "{ps}");
+    assert!(ps.contains(&format!("/SeparationColorNames [(Ink) cvn\n{}]", written.join("\n"))), "{ps}");
+    assert_eq!(image_samples(&out), ("VCdn0".to_string(), vec![0, 0, 0, 0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 9, 9, 9, 9, 9]));
 }
 
 /// Without Preserve CMYK Numbers the image is separated again into the inks of a fill of its color.

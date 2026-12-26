@@ -745,6 +745,28 @@ fn art_on_artboard_measures_a_symbol_instance_by_its_art() {
     assert_eq!(d.art_on_artboard(Rect::new(0.0, 0.0, 15.0, 15.0), false), vec![id]);
 }
 
+/// Rounded geometry keeps the precision in a symbol's art at the symbol's natural size: a symbol
+/// 400 pt wide holds its art 20 times smaller, so the art gets two more places. The art of a symbol
+/// without a recorded size, or smaller than the square, is rounded as the layers are.
+#[test]
+fn rounded_geometry_keeps_the_precision_at_a_symbols_natural_size() {
+    let mut d = Document::new(612.0, 792.0);
+    d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Large": [400.0, 40.0], "Small": [5.0, 5.0], "Damaged": [-400.0, "wide"] }));
+    let art = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1.23456789, 0.0, 9.0, 9.0)), Appearance::default_art());
+    for name in ["Large", "Small", "Damaged", "Plain"] {
+        let art = Arc::new(art(&mut d));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    }
+    let (layer, art) = (d.layers[0].id, art(&mut d));
+    let id = art.id;
+    d.insert(Some(layer), 0, art).unwrap();
+    d.round_geometry(2);
+    let left = |n: &Node| n.geometric_bounds().unwrap().x0;
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), left(&s.art))).collect();
+    assert_eq!(symbols, [("Large", 1.2346), ("Small", 1.23), ("Damaged", 1.23), ("Plain", 1.23)]);
+    assert_eq!(left(d.node(id).unwrap()), 1.23);
+}
+
 #[test]
 fn artboard_at_counts_the_right_and_bottom_edges() {
     // Artboard 0 is (0, 0) to (100, 100), artboard 1 is to its right and artboard 2 below it.
@@ -866,6 +888,20 @@ fn exhausted_ids_in_a_file_dont_run_out() {
     assert_eq!(free_id([u32::MAX].into_iter()), 1);
     d.artboards[0].id = u32::MAX;
     assert_eq!(d.next_artboard_id(), 1);
+}
+
+/// The ids of art that is dropped are given out again, and no id is skipped to take them back.
+#[test]
+fn ids_taken_back_are_given_out_again() {
+    let (mut d, _, _) = doc_with_rects();
+    let start = d.peek_next_id();
+    let first = d.alloc_id();
+    d.alloc_id();
+    d.take_back_ids(start);
+    assert_eq!(d.alloc_id(), first);
+    let next = d.peek_next_id();
+    d.take_back_ids(next + 10);
+    assert_eq!(d.peek_next_id(), next);
 }
 
 #[test]
