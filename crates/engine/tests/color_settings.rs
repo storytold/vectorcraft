@@ -6076,7 +6076,7 @@ fn linked_pages_open_in_the_same_colors_whatever_document_is_in_front() {
         placed_previews(s)
     };
     let place = |s: &mut Session, path: &str| {
-        exec(s, "file.place", json!({"path": path, "link": true, "page": 1, "cropTo": "crop"}));
+        exec(s, "file.place", json!({"path": path, "link": true, "page": 1, "crop": "crop"}));
         placed_previews(s)
     };
     let alone = open(&mut Session::new(), &copy("alone.pdf"));
