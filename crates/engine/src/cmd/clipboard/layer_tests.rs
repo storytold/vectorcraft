@@ -247,6 +247,29 @@ fn a_clipping_layer_of_a_copied_svg_pastes_as_a_clip_group() {
     assert!(matches!(&trim.kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{trim:?}");
 }
 
+/// `clipboard.importSvg` brings in the art of a hidden layer visible: the objects of a plain layer,
+/// and the group of a layer with a look of its own with what it holds.
+#[test]
+fn hidden_layers_of_a_copied_svg_paste_visible() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+        <clipPath id="round"><circle cx="200" cy="150" r="40"/></clipPath>
+        <g id="Below" display="none"><rect x="100" y="50" width="200" height="200" fill="#8080ff"/></g>
+        <g id="Trim" clip-path="url(#round)" display="none"><rect x="120" y="70" width="160" height="160" fill="#ff0000"/></g>
+    </svg>"##;
+    let (file, _) = crate::cmd::fileio::import_svg(svg, None).unwrap();
+    let hidden: Vec<bool> = file.layers.iter().map(|l| !l.visible).collect();
+    assert_eq!(hidden, [true, true], "both layers of the file are hidden");
+    let mut s = session();
+    let read = s.execute("clipboard.importSvg", &json!({ "svg": svg })).unwrap();
+    assert_eq!(read["count"], 2, "{read}");
+    let ids = paste_in_place(&mut s);
+    assert!(node(&s, ids[0]).visible);
+    let trim = node(&s, ids[1]);
+    assert_eq!((trim.name.as_deref(), trim.clips(), trim.visible), (Some("Trim"), true, true));
+    let members: Vec<bool> = trim.children().unwrap().iter().map(|c| c.visible).collect();
+    assert_eq!(members, [true, true]);
+}
+
 /// The group of a layer adds a level: art that then nests too deep is merged with a warning, when
 /// the file is read or when the art is pasted into a group.
 #[test]

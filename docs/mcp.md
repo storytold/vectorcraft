@@ -20126,7 +20126,8 @@ notes clears the notes message that an earlier Copy or Cut left. The `clipboard.
 replies still list every note of their own format.
 
 The objects of a file's layer with a look of its own, such as an opacity, an effect or a clipping path, come in as one
-group with that look, which is hidden when the layer is. The objects of other layers come in loose, as described below.
+group with that look. The objects of other layers come in loose, as described below. The art of a hidden layer comes in
+hidden, its group too, except with `clipboard.importSvg`, which brings both in visible.
 Opacity masks move with the art wherever it is centered or pasted, unlinked ones too.
 
 What other apps copied goes into the clipboard with `clipboard.importSvg`, `clipboard.importPdf {dataBase64, page?,
