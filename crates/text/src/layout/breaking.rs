@@ -1265,18 +1265,9 @@ fn word_hyphen_breaks(text: &str, g: &[SGlyph], ws: usize, we: usize, opts: &Hyp
     points_for(word, opts, g[a].hyphen_language).into_iter().filter_map(|ci| starts.get(offs.get(ci)?).copied()).collect()
 }
 
-/// Whether the hyphen has an advance or visible content.
+/// Whether the hyphen has an advance or visible content, in type with a stroke.
 fn hyphen_drawn(h: &SGlyph) -> bool {
-    if h.adv != 0.0 {
-        return true;
-    }
-    if h.gid == 0 {
-        return false;
-    }
-    let db = FontDb::global();
-    db.glyph_colour(&h.face, h.gid, vectorcraft_doc::color::Color::BLACK.into(), None).is_some()
-        || db.glyph_image(&h.face, h.gid).is_some()
-        || !db.outline(&h.face, h.gid).elements().is_empty()
+    h.adv != 0.0 || crate::shape::glyph_draws(FontDb::global(), &h.face, h.gid, true)
 }
 
 /// Break candidates for the every-line composer: hyphenation points under `hyphenate` (the

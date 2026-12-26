@@ -3220,6 +3220,36 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     colr_font_with(family, &colr)
 }
 
+/// What the color art of [`clear_color_hyphen_font`]'s hyphen is.
+#[derive(Clone, Copy, Debug)]
+pub enum ClearArt {
+    /// The space's empty outline in red.
+    Empty,
+    /// The hyphen's outline in a transparent red.
+    Transparent,
+    /// The hyphen's outline in red, outside the glyph's clip box.
+    Clipped,
+}
+
+/// The bundled Source Sans 3 Regular as `family` with color art that draws nothing for `-`. The
+/// glyph keeps its outline. `None` when it can't be built.
+pub fn clear_color_hyphen_font(family: &str, art: ClearArt) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Clip, ClipBox, ClipList, Colr, Paint};
+    use write_fonts::types::{FWord, GlyphId16};
+    let [dash, space] = source_sans_gids(['-', ' '])?;
+    let dash = GlyphId16::new(dash);
+    let mut colr = Colr::new(0, None, None, 0);
+    let shape = if matches!(art, ClearArt::Empty) { GlyphId16::new(space) } else { dash };
+    let alpha = if matches!(art, ClearArt::Transparent) { 0.0 } else { 1.0 };
+    let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), shape);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(dash, paint)])).into();
+    if matches!(art, ClearArt::Clipped) {
+        let clip = ClipBox::format_1(FWord::new(-900), FWord::new(-900), FWord::new(-800), FWord::new(-800));
+        colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(dash, dash, clip)])).into();
+    }
+    colr_font_with(family, &colr)
+}
+
 /// The bundled Source Sans 3 Regular as `family` with `colr` and [`colr_font`]'s palette.
 pub fn colr_font_with(family: &str, colr: &write_fonts::tables::colr::Colr) -> Option<Vec<u8>> {
     with_colr(SOURCE_SANS, family_names(family, &[])?, colr)

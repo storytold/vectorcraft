@@ -126,6 +126,15 @@ fn takes_cell(g: &SGlyph) -> bool {
     g.adv > 0.0 || g.face.advance(g.gid) > 0.0
 }
 
+/// The stroke color that glyph art in the text's colors takes in type of style `st`: its stroke's,
+/// when it has one in a solid color.
+fn stroke_color(st: &CharStyle) -> Option<vectorcraft_doc::color::Color> {
+    match &st.stroke {
+        vectorcraft_doc::color::Paint::Solid { color, .. } if st.has_stroke() => Some(*color),
+        _ => None,
+    }
+}
+
 /// The hyphen drawn after glyph `g` at a break inside a word ([`crate::shape::hyphen_glyph`]). After
 /// an upright character in vertical type that stands it upright too, it has a cell of its own.
 fn hyphen_glyph(g: &SGlyph) -> SGlyph {
@@ -199,8 +208,9 @@ struct Ctx<'a> {
     inlines: Vec<Option<&'a InlineArt>>,
     /// The face of each run (parallel to `runs`), looked up once ([`run_face`]).
     faces: Vec<std::cell::OnceCell<Option<Arc<FontFace>>>>,
-    /// The resolved hyphen face and glyph for each source face ID ([`Self::find_hyphens`]).
-    hyphens: HashMap<u32, Option<(Arc<FontFace>, u32)>>,
+    /// The resolved hyphen face and glyph for each source face ID, in type with or without a
+    /// stroke color ([`Self::find_hyphens`]).
+    hyphens: HashMap<(u32, bool), Option<(Arc<FontFace>, u32)>>,
     default: CharStyle,
     opts: &'a LayoutOptions,
     /// Vertical type: lines are laid out as horizontal lines in line space, upright glyphs turned
@@ -293,7 +303,9 @@ impl Ctx<'_> {
     fn find_hyphens(&mut self, hyphenate: bool, sg: &mut [SGlyph]) {
         let db = self.db;
         for g in sg.iter_mut().filter(|g| g.inline.is_none() && (hyphenate || g.is_soft_hyphen())) {
-            let found = self.hyphens.entry(g.face.id()).or_insert_with(|| find_hyphen(db, &g.face));
+            // The hyphen is drawn in the style after `g`'s cluster ([`crate::shape::hyphen_glyph`]).
+            let stroked = stroke_color(self.style_at(g.byte + g.len)).is_some();
+            let found = self.hyphens.entry((g.face.id(), stroked)).or_insert_with(|| find_hyphen(db, &g.face, stroked));
             g.hyphen = found.clone();
         }
     }
@@ -480,15 +492,10 @@ impl Ctx<'_> {
 
     /// Select color art with the run's proof foreground, then fall back to bitmap glyphs.
     fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
-        let colour_of = |p: &vectorcraft_doc::color::Paint| match p {
-            vectorcraft_doc::color::Paint::Solid { color, .. } => Some(*color),
-            _ => None,
-        };
         let st = self.style_at(g.byte);
         let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
-        let stroke = colour_of(&st.stroke).filter(|_| st.has_stroke());
         self.db
-            .glyph_colour(&g.face, g.gid, foreground, stroke)
+            .glyph_colour(&g.face, g.gid, foreground, stroke_color(st))
             .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
     }
 

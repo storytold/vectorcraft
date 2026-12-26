@@ -782,20 +782,31 @@ impl FontDb {
         self.loaded_fallback(c, exclude, weight, italic)
     }
 
-    /// A style-matched fallback whose mapped glyph satisfies `draws`.
+    /// The glyph of the first of `characters` that a fallback face covers with a glyph that `draws`,
+    /// and that face, nearest `weight` and `italic` in its family. Every character is looked for in
+    /// the loaded faces before (native) an installed one is loaded.
     pub(crate) fn drawable_fallback(
         &self,
-        c: char,
+        characters: &[char],
         exclude: u32,
         weight: f32,
         italic: bool,
-        draws: impl Fn(&FontFace) -> bool,
-    ) -> Option<Arc<FontFace>> {
-        let first = self.fallback_for_style(c, exclude, weight, italic)?;
-        if draws(&first) {
-            return Some(first);
-        }
-        self.loaded_fallback_matching(c, exclude, weight, italic, &draws)
+        draws: &dyn Fn(&FontFace, u32) -> bool,
+    ) -> Option<(Arc<FontFace>, u32)> {
+        let loaded = |c: char| {
+            let face = self.loaded_fallback_matching(c, exclude, weight, italic, &|f| draws(f, f.glyph_for(c)))?;
+            let gid = face.glyph_for(c);
+            Some((face, gid))
+        };
+        let found = characters.iter().find_map(|&c| loaded(c));
+        #[cfg(not(target_arch = "wasm32"))]
+        let found = found.or_else(|| {
+            characters.iter().find_map(|&c| {
+                self.system_fallback_matching(c, &|f| draws(f, f.glyph_for(c)));
+                loaded(c)
+            })
+        });
+        found
     }
 
     /// A face that covers `c`, for text drawn outside the canvas (the app's own UI): the loaded
@@ -878,6 +889,14 @@ impl FontDb {
     /// file under 40 MB). Returns true if one was loaded. Misses are remembered.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn system_fallback(&self, c: char) -> bool {
+        self.system_fallback_matching(c, &|_| true)
+    }
+
+    /// [`Self::system_fallback`] for a face that covers `c` and that `accepts` takes. A miss is
+    /// remembered for `c` alone: every font file searched that covers `c` is loaded then, so a
+    /// later search for any face covering `c` finds none that isn't.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn system_fallback_matching(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool) -> bool {
         if c.is_control() || c.is_whitespace() {
             return false;
         }
@@ -888,7 +907,10 @@ impl FontDb {
             }
         }
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
-        let covered = |db: &FontDb| db.read_faces().iter().any(|f| f.covers(c));
+        let covered = |db: &FontDb| {
+            let faces = db.read_faces().clone();
+            faces.iter().any(|f| f.covers(c) && accepts(f))
+        };
         for fam in SYSTEM_FALLBACKS {
             if !self.is_loaded(fam) && self.load_cataloged(fam) && covered(self) {
                 return true;

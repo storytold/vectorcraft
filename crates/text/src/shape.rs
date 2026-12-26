@@ -280,27 +280,30 @@ fn hyphen_gid(face: &FontFace) -> Option<u32> {
     ['-', '\u{2010}'].into_iter().map(|c| face.glyph_for(c)).find(|&id| id != 0)
 }
 
+/// Does glyph `gid` of `face` draw anything, as the layout draws it: its COLR or SVG art, else its
+/// color bitmap, else its outline? `stroked` type gives art in the text's colors a stroke. Glyph 0
+/// doesn't count.
+pub(crate) fn glyph_draws(db: &FontDb, face: &FontFace, gid: u32, stroked: bool) -> bool {
+    gid != 0
+        && match db.glyph_colour(face, gid, Color::BLACK.into(), stroked.then_some(Color::BLACK)) {
+            Some(content) => content.draws(),
+            None => db.glyph_image(face, gid).is_some() || !db.outline(face, gid).elements().is_empty(),
+        }
+}
+
 /// If `face` maps neither `-` nor U+2010, find a drawable hyphen. Try its own soft hyphen first,
-/// then the glyph for `-` and U+2010 in their respective style-matched fallback faces.
-pub(crate) fn find_hyphen(db: &FontDb, face: &Arc<FontFace>) -> Option<(Arc<FontFace>, u32)> {
+/// then the glyph for `-` or U+2010 in a style-matched fallback face, a loaded one before an
+/// installed one. `stroked`: as in [`glyph_draws`].
+pub(crate) fn find_hyphen(db: &FontDb, face: &Arc<FontFace>, stroked: bool) -> Option<(Arc<FontFace>, u32)> {
     if hyphen_gid(face).is_some() {
         return None;
     }
-    let draws = |face: &FontFace, gid| {
-        gid != 0
-            && (db.glyph_colour(face, gid, Color::BLACK.into(), None).is_some()
-                || db.glyph_image(face, gid).is_some()
-                || !db.outline(face, gid).elements().is_empty())
-    };
+    let draws = |face: &FontFace, gid| glyph_draws(db, face, gid, stroked);
     let gid = face.glyph_for(SOFT_HYPHEN);
     if draws(face, gid) {
         return Some((Arc::clone(face), gid));
     }
-    ['-', '\u{2010}'].into_iter().find_map(|c| {
-        let fallback = db.drawable_fallback(c, face.id(), face.weight, face.italic, |f| draws(f, f.glyph_for(c)))?;
-        let gid = fallback.glyph_for(c);
-        draws(&fallback, gid).then_some((fallback, gid))
-    })
+    db.drawable_fallback(&['-', '\u{2010}'], face.id(), face.weight, face.italic, &draws)
 }
 
 /// The face and glyph of a hyphen added after `g`: its own face's mapped hyphen or its cached
