@@ -276,7 +276,8 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// object is left out, because it places no steps. The objects it moves as a whole count by the four
 /// corners of a box around what they draw: type and symbol instances by those of their own box
 /// ([`Node::projected_corners`]), images and placed documents by those of their frame, others by those
-/// of [`bounds_in_perspective`]. What an envelope or a repeat is made from is left out.
+/// of [`bounds_in_perspective`]. What an envelope, a repeat or an Intertwine group is made from is left
+/// out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
     if let Some((spine, _)) = blend_spine(n) {
         collect_path(&spine, out);
@@ -286,8 +287,7 @@ pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>
         NodeKind::Layer { children, .. }
         | NodeKind::Group { children, .. }
         | NodeKind::Compound { children, .. }
-        | NodeKind::Blend { children, .. }
-        | NodeKind::Intertwine { children } => {
+        | NodeKind::Blend { children, .. } => {
             for c in children {
                 collect_points_with(c, symbols, out);
             }
