@@ -110,6 +110,27 @@ fn a_gradient_swatch_fits_the_face_or_edge_and_keeps_its_aspect() {
 }
 
 #[test]
+fn a_gradient_swatch_fits_the_face_or_edge_and_keeps_its_focal_point() {
+    let (mut s, g) = live();
+    run(&mut s, "swatch.new", json!({"name": "Glow", "gradient": {"kind": "radial", "start": [10, 20], "end": [30, 20], "focal": [20, 20]}}));
+    let paint = json!({"swatch": "Glow"});
+    for (cmd, part, target) in commands(g) {
+        let id = NodeId(run(&mut s, cmd, with(&target, &paint))[part].as_u64().unwrap());
+        let painted = paint_of(&s, part, id);
+        let Paint::Gradient(gradient) = &painted else { panic!("{cmd}: {painted:?}") };
+        let geom = gradient.geom.unwrap();
+        let (start, end) = fits(part);
+        assert!((geom.start - start).hypot() < 1e-6 && (geom.end - end).hypot() < 1e-6, "{cmd}: {geom:?}");
+        assert!((geom.focal.unwrap() - start.midpoint(end)).hypot() < 1e-6, "{cmd}: {geom:?}");
+
+        let set = if part == "face" { "paint.setFill" } else { "paint.setStroke" };
+        run(&mut s, set, json!({"ids": [id.0], "color": "#ff0000"}));
+        run(&mut s, set, with(&json!({"ids": [id.0]}), &paint));
+        assert_eq!(paint_of(&s, part, id), painted, "{cmd} and {set}");
+    }
+}
+
+#[test]
 fn a_pattern_swatch_keeps_the_placement_of_the_pattern_it_replaces() {
     let (mut s, g) = live();
     for (cmd, part, target) in commands(g) {

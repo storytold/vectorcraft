@@ -1022,23 +1022,33 @@ fn applies_swatch(p: &Value) -> bool {
     super::paint::names_swatch(p)
 }
 
-/// `paint` as applied to an object with `bounds`: a gradient given an `aspect` but no vector is
-/// placed on the bounds so the aspect sticks, and a gradient swatch fits the object (keeping its
-/// aspect) instead of the art it was saved from.
+/// Fit a gradient with an `aspect` and no vector to the object's bounds. A gradient swatch fits
+/// those bounds and keeps its aspect and its focal point's relative position in the ellipse.
 pub(crate) fn place_paint(paint: &Paint, p: &Value, bounds: Option<Rect>) -> Paint {
     let Paint::Gradient(g) = paint else { return paint.clone() };
+    let swatch = applies_swatch(p);
     let aspect = match g.geom {
-        Some(geom) if applies_swatch(p) => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
+        Some(geom) if swatch => (geom.aspect != 1.0).then(|| json!(geom.aspect * 100.0)),
         // Freeform points given with the paint stay where they were put.
-        _ if g.freeform.is_some() && !applies_swatch(p) => return paint.clone(),
+        _ if g.freeform.is_some() && !swatch => return paint.clone(),
         None => p.get("gradient").and_then(|g| g.get("aspect")).cloned(),
         Some(_) => return paint.clone(),
     };
     let fitted = unplaced(paint);
-    match aspect {
+    let mut fitted = match aspect {
         Some(a) => apply_gradient_edit(&fitted, &json!({ "aspect": a }), bounds).unwrap_or(fitted),
         None => fitted,
+    };
+    if swatch
+        && let (Some(before), Some(bounds), Paint::Gradient(gradient)) = (g.geom, bounds, &mut fitted)
+        && before.focal.is_some()
+    {
+        gradient.pin(bounds);
+        if let Some(geom) = &mut gradient.geom {
+            geom.keep_focal_from(&before);
+        }
     }
+    fitted
 }
 
 /// Apply the gradient edits in `p` to `paint` (pure; unit-tested).

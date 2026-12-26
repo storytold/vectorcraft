@@ -10743,9 +10743,9 @@ already walks Image Trace. Short agent entry points:
   above its fills. A fill or stroke of none leaves one row of none, so no fill or stroke of the part draws; a part with no
   row of that kind gets none. A gradient or a swatch is placed on each face or edge as `paint.setFill` and `paint.setStroke`
   place it on an object: a gradient with an `aspect` and no `start` and `end`, and a gradient `swatch`, fit its own bounds
-  (an edge's grown by half the stroke's width). As in `paint.setStroke`, a `gradient` with `dither` given for an edge is an
-  error, and so is a `tint` without a `swatch` in either command. Paints match wherever a gradient or a pattern lies on
-  its part: a gradient matches one with the same gradient settings, contour, angle, aspect, focal point in its ellipse
+  (an edge's grown by half the stroke's width). A gradient swatch keeps its aspect and its focal point's place in the
+  ellipse. As in `paint.setStroke`, a `gradient` with `dither` given for an edge is an error, and so is a `tint` without a
+  `swatch` in either command. Paints match wherever a gradient or a pattern lies on its part: a gradient matches one with the same gradient settings, contour, angle, aspect, focal point in its ellipse
   and swatch, a pattern the same pattern, and a freeform gradient with placed points only an equal one. These rules for
   what faces and edges join, how a paint is placed and what paints match are VectorCraft's own. The help page describes the gestures:
   https://helpx.adobe.com/illustrator/desktop/paint-and-fill/learn-painting-basics/paint-with-the-live-paint-bucket-tool.html.
