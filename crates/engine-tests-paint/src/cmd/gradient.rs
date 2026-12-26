@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::json;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{NodeId, NodeKind};
@@ -65,11 +67,23 @@ mod tests {
                     let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
                     text.runs.truncate(1);
                     text.runs[0].text = if empty { "" } else { "AB" }.into();
-                    text.runs[0].style.fill = if empty { blue.clone() } else { red.clone() };
+                    text.runs[0].style.fill = red.clone();
+                    // Type too tall for the first frame flows to the second one and leaves the first one empty.
+                    text.runs[0].style.size = if empty_first { 100.0 } else { 12.0 };
                 }
                 Ok(())
             })
             .unwrap();
+            // An edit lays the thread out again and gives the empty frame the story's fill. A fill of its own is set on
+            // the document directly.
+            let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+            for (id, empty) in [(a, empty_first), (b, !empty_first)] {
+                let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
+                assert_eq!(text.plain_text(), if empty { "" } else { "AB" }, "the text of frame {id} with the first frame empty: {empty_first}");
+                if empty {
+                    text.runs[0].style.fill = blue.clone();
+                }
+            }
             s.select_tool("type", Default::default()).unwrap();
             s.set_tool_option("textSelection", &json!({"id": if empty_first { b } else { a }, "start": 0, "end": 1}));
             s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": if empty_first { b } else { a }}));
