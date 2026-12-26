@@ -35,7 +35,7 @@ fn open_in(folder: &str, text: &str, files: &[(&str, String)]) -> Opened {
         let path = Path::new(path);
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let folder = path.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
-        asked.lock().unwrap().push(format!("{folder}/{name}"));
+        asked.lock().unwrap().push([folder, name].join("/"));
         let (_, text) = files.iter().find(|(file, _)| path.ends_with(*file))?;
         Some((text.clone().into_bytes(), LinkInfo::new(path.to_string_lossy().into_owned())))
     };
@@ -275,10 +275,16 @@ fn a_circle_across_files_can_close_through_a_group() {
     assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
 }
 
-/// The widths of the paths, in paint order.
+/// The widths of the paths, in paint order. Each of them draws or clips.
 fn widths(doc: &Document) -> Vec<i64> {
     let mut out = vec![];
-    doc.walk(|n| out.extend(n.path_data().and_then(|path| path.bounds()).map(|b| b.width().round() as i64)));
+    doc.walk(|n| {
+        if let Some(bounds) = n.path_data().and_then(|path| path.bounds()) {
+            let draws = n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke();
+            assert!(draws || n.is_clipping_path(), "a path neither draws nor clips");
+            out.push(bounds.width().round() as i64);
+        }
+    });
     out
 }
 
