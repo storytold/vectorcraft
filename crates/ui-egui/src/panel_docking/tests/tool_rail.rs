@@ -606,26 +606,30 @@ fn in_one_column(window: Rect, buttons: &[Rect]) -> bool {
         && buttons.iter().all(|b| window.contains_rect(*b))
 }
 
-/// The floating window of the toolbar called Mine, floated `width` wide, and the rects of its buttons `names`.
-fn mine_at(h: &mut Harness, width: f32, names: &[&str]) -> (Rect, Vec<Rect>) {
+/// The floating window of the toolbar called Mine at `steps` columns, and the rects and ids of its buttons `names`.
+fn mine_at(h: &mut Harness, steps: u16, names: &[&str]) -> (Rect, Vec<Rect>, Vec<egui::accesskit::NodeId>) {
     let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").expect("the toolbar is made").id);
-    run(h, "window.panel.float", json!({"panel": panel, "x": 300, "y": 200, "width": width, "height": 300}));
+    let ctx = h.app.ui_ctx.clone();
+    let widen = Action::set_column_steps(panel.clone(), steps);
+    crate::panel_docking::apply(&mut h.app, ctx.as_ref(), vec![widen]).expect("the toolbar takes the columns");
     h.frames(15);
     let window = crate::panel_docking::layout_of(&h.app.ui).location(&panel).ok().and_then(|l| l.floating).expect("the toolbar floats");
-    let rect_of = |name: &str| {
-        let shown = h.nodes.iter().find_map(|(_, node)| {
+    let button = |name: &str| {
+        let shown = h.nodes.iter().find_map(|(id, node)| {
             let b = node.bounds()?;
             let rect = Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32));
-            (node.label() == Some(name) && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some(rect)
+            (node.label() == Some(name) && node.role() == egui::accesskit::Role::Button && window.contains(rect.center())).then_some((rect, *id))
         });
         shown.unwrap_or_else(|| panic!("{name} shows in {window:?}"))
     };
-    (window, names.iter().map(|name| rect_of(name)).collect())
+    let (rects, ids) = names.iter().map(|name| button(name)).unzip();
+    (window, rects, ids)
 }
 
 /// A toolbar made with New Toolbar that holds icon buttons widens until its tools, the Edit Toolbar button, its command
 /// buttons and the + button are one row, with tools and without; narrow, the command buttons and the + button stand
-/// under the rail's own. A command button that shows a label keeps a line of its own at every width.
+/// under the rail's own. The buttons are the same size and keep their ids, and with them the keyboard focus, at every
+/// width. A command button that shows a label keeps a line of its own.
 #[test]
 fn a_toolbar_of_commands_widens_to_one_row() {
     let mut h = settled();
@@ -634,18 +638,23 @@ fn a_toolbar_of_commands_widens_to_one_row() {
         run(&mut h, "toolbar.addCommand", json!({"command": command, "toolbar": "Mine"}));
     }
     let commands = ["Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
-    let (window, row) = mine_at(&mut h, 900.0, &commands);
+    let (window, row, wide) = mine_at(&mut h, 4, &commands);
     assert!(in_one_row(window, &row), "commands alone are one row: {window:?} {row:?}");
-    let (window, column) = mine_at(&mut h, 1.0, &commands);
+    assert!(row.iter().all(|button| button.size() == row[0].size()), "the buttons are the same size: {row:?}");
+    let (window, square, two) = mine_at(&mut h, 2, &commands);
+    assert!(in_one_row(window, &square[1..3]), "in two columns the commands share a line: {window:?} {square:?}");
+    assert!(square[3].top() >= square[2].bottom(), "and the + button follows them on the next: {square:?}");
+    let (window, column, narrow) = mine_at(&mut h, 1, &commands);
     assert!(in_one_column(window, &column), "narrow, they are one column: {window:?} {column:?}");
+    assert!(wide == two && two == narrow, "the buttons keep their ids at every width: {wide:?} {two:?} {narrow:?}");
 
     run(&mut h, "toolbar.addTool", json!({"tool": "zoom", "toolbar": "Mine"}));
     let all = ["Zoom Tool", "Edit Toolbar", "Group", "Ungroup", "Add Tool…"];
-    let (window, row) = mine_at(&mut h, 900.0, &all);
+    let (window, row, _) = mine_at(&mut h, 5, &all);
     assert!(in_one_row(window, &row), "the commands follow the tool in one row: {window:?} {row:?}");
 
     run(&mut h, "toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Group"}));
-    let (_, labeled) = mine_at(&mut h, 900.0, &all);
+    let (_, labeled, _) = mine_at(&mut h, 5, &all);
     assert!(labeled[2].top() >= labeled[1].bottom(), "a button with a label stands under the tools: {labeled:?}");
     assert!((labeled[3].top() - labeled[4].top()).abs() < 0.5, "the + button shares the line of the icon before it: {labeled:?}");
 }

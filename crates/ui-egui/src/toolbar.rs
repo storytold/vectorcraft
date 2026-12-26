@@ -365,7 +365,8 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
 }
 
 /// The dock grid of the rail panel `owner`: a cell for each tool slot and command button, and for a custom toolbar's
-/// Edit Toolbar and + buttons, so the widest toolbar of icons holds all of them in one row. The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
+/// Edit Toolbar and + buttons, so the widest toolbar of icons holds all of them in one row. The Tools panel keeps its
+/// actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
@@ -446,8 +447,21 @@ pub(crate) fn with_rail_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) ->
     }
     let regular = StyleCx::of_env(ui.ctx(), &env).control().height;
     let height = (regular * f32::from(density.percent()) / 100.0).round();
+    with_button_side(ui, &env, height, body)
+}
+
+/// Shows `body`, icon buttons in the footer of a toolbar made with New Toolbar, as large as the rail's own buttons, so
+/// they stand in its columns and in its row.
+pub(crate) fn with_cell_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let env = Env::of(ui);
+    let side = env.get::<RailDensity>().button(&env.tokens);
+    with_button_side(ui, &env, side, body)
+}
+
+/// Shows `body` with its icon buttons `height` on a side.
+fn with_button_side<R>(ui: &mut Ui, env: &Env, height: f32, body: impl FnOnce(&mut Ui) -> R) -> R {
     // A rail's footer draws its glyphs at the rail's own side, `size.icon.lg`.
-    let glyph = sized_glyph(env.tokens.size.icon.lg, density, height);
+    let glyph = sized_glyph(env.tokens.size.icon.lg, env.get::<RailDensity>(), height);
     let row = height.clamp(1.0, f32::from(u8::MAX)) as u8;
     with_values(
         ui,

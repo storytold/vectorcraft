@@ -43,6 +43,7 @@ use craft::ui::patterns::form_dialogs::{
     ParamDialog, ParamKind, ParamResult,
 };
 use craft::ui::runtime::commands::{self, CommandRef};
+use craft::ui::runtime::env::with_env;
 use craft::ui::text::TextField;
 use egui::pos2;
 use serde_json::{Value, json};
@@ -1018,7 +1019,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                     Some(on) => button.selected(on),
                     None => button,
                 };
-                response = Some(crate::toolbar::with_rail_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
+                response = Some(crate::toolbar::with_cell_size(ui, |ui| button.tooltip(tip.clone()).show(ui).response));
                 return;
             }
             let button = match command {
@@ -1075,13 +1076,22 @@ fn footer_buttons(
     measuring: bool,
 ) -> Option<egui::Response> {
     let mut plus = None;
+    // Each button's ids come from its command, so it keeps the keyboard focus when it moves to another line.
+    let footer = ui.scope_id();
     // The + button stands at the place after the last command button.
-    let mut button = |ui: &mut egui::Ui, at: usize| match looks.get(at) {
-        Some(look) => command_button(app, ui, bar, look, (at, looks.len()), measuring),
-        None => {
-            let add = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
-            plus = Some(crate::toolbar::with_rail_size(ui, |ui| add.show(ui).response));
-        }
+    let mut button = |ui: &mut egui::Ui, at: usize| {
+        let scope = footer.with(("toolbar-button", looks.get(at).map(|look| look.id.as_str())));
+        with_env(
+            ui,
+            |env| env.scope_id = Some(scope),
+            |ui| match looks.get(at) {
+                Some(look) => command_button(app, ui, bar, look, (at, looks.len()), measuring),
+                None => {
+                    let add = IconButton::new(IconId::new("plus")).label(tl!("Add Tool…")).popup(PopupKind::Menu);
+                    plus = Some(crate::toolbar::with_cell_size(ui, |ui| add.show(ui).response));
+                }
+            },
+        );
     };
     let mut at = 0;
     while at <= looks.len() {
