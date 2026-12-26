@@ -1523,7 +1523,10 @@ impl Renderer {
         }
         // Its art follows this document's Show Images in Outline Mode, not the file's.
         let host = self.host_outline_images.replace(self.shows_outline_images(f));
+        // The placed document has its own node IDs.
+        let stage_instance = self.fx_stage_instance.take();
         self.draw_arc(ctx, &inner, art);
+        self.fx_stage_instance = stage_instance;
         self.host_outline_images = host;
     }
 

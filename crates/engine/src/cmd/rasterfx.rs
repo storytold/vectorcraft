@@ -1444,25 +1444,35 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         out.layers = layers;
         changed = true;
     }
-    for i in 0..out.symbols.len() {
-        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
-        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report)))
-            && let Some(s) = out.symbols.get_mut(i)
-        {
-            s.art = Arc::new(art);
-            changed = true;
-        }
-    }
-    for i in 0..out.patterns.len() {
-        let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
-        if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| staged_all(&mut out, &a, report)))
-            && let Some(p) = out.patterns.get_mut(i)
-        {
-            p.art = art;
-            changed = true;
-        }
-    }
+    changed |= replace_definitions(&mut out, report, staged);
     changed.then_some(out)
+}
+
+/// Replace the art of the symbols and pattern tiles of `out` with what `prepare` ([`staged`] or
+/// [`walk`]) makes of it; `true` when any changed. All of it is made while `out` still has the
+/// definitions as they were, and only then replaced: an image of one definition shows the live art
+/// of the symbols in it, whatever the order of the definitions, and counts the images they place.
+/// Definitions that opacity masks draw are made as [`FlattenReport::in_definition`] says.
+fn replace_definitions(
+    out: &mut Document,
+    report: &mut FlattenReport,
+    prepare: fn(&mut Document, &Node, &mut FlattenReport) -> Option<Node>,
+) -> bool {
+    let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
+    let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
+    let mut made = |(name, art): &(String, Arc<Node>)| report.in_definition(name, |report| prepare(&mut *out, art, report));
+    let symbols: Vec<Option<Node>> = symbols.iter().map(&mut made).collect();
+    let tiles: Vec<Option<Node>> = tiles.iter().map(&mut made).collect();
+    let mut changed = false;
+    let symbols = out.symbols.iter_mut().map(|s| &mut s.art).zip(symbols);
+    let tiles = out.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).zip(tiles);
+    for (slot, prepared) in symbols.chain(tiles) {
+        if let Some(art) = prepared {
+            *slot = Arc::new(art);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// `nodes` with [`staged`] applied, `None` when none changes.
@@ -1573,22 +1583,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
     }
-    for i in 0..out.symbols.len() {
-        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
-        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| walk(&mut out, &a, report)))
-            && let Some(s) = out.symbols.get_mut(i)
-        {
-            s.art = Arc::new(art);
-        }
-    }
-    for i in 0..out.patterns.len() {
-        let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
-        if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| walk_all(&mut out, &a, report)))
-            && let Some(p) = out.patterns.get_mut(i)
-        {
-            p.art = art;
-        }
-    }
+    replace_definitions(&mut out, report, walk);
     // Staging keeps shared source IDs while geometry is pending. Repair those duplicates
     // only after baking and raster rendering have consumed the original seeds.
     let mut layers = std::mem::take(&mut out.layers);
