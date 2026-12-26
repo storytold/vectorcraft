@@ -1956,6 +1956,19 @@ fn front_strokes(leaves: &[Node]) -> Vec<Node> {
     leaves.last().cloned().into_iter().collect()
 }
 
+/// Put the leaves of each member of `all` in the order of the objects, back to front, which `orders`
+/// has their places in ([`OwnPaint::order`]), unless they stay stacked `by_paint` ([`add_own_paint`]).
+fn put_in_object_order(all: &mut [Vec<Node>], orders: &mut [Vec<usize>], by_paint: bool) {
+    if by_paint {
+        return;
+    }
+    for (lv, order) in all.iter_mut().zip(orders) {
+        let mut stacked: Vec<(usize, Node)> = std::mem::take(order).into_iter().zip(std::mem::take(lv)).collect();
+        stacked.sort_by_key(|(at, _)| *at);
+        (*order, *lv) = stacked.into_iter().unzip();
+    }
+}
+
 /// Crop cuts to the frontmost object, whatever paints it, and to nothing when its effects leave nothing
 /// of that object. Where the fills and strokes of a group have stacked the leaves of the members `all`
 /// by what they show ([`add_own_paint`]), put the shapes of that object after them, as a member of
@@ -2389,13 +2402,15 @@ fn pathfinder_pieces(
         let nodes = shared.unwrap_or(&own);
         let (mut segments, paint) = (0, OwnPaint::default());
         // The leaves of each member, and their places in the order of the objects.
-        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = (vec![], vec![]);
-        for c in &stack {
-            let mut lv = vec![];
-            operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
-            orders.push(paint.take_order(lv.len()));
-            all.push(shaped_leaves(doc, lv, &mut segments));
-        }
+        let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
+            .iter()
+            .map(|c| {
+                let mut lv = vec![];
+                operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
+                let order = paint.take_order(lv.len());
+                (shaped_leaves(doc, lv, &mut segments), order)
+            })
+            .unzip();
         if nodes.spent() || !within_budget(all.iter().flatten()) {
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         }
@@ -2405,16 +2420,8 @@ fn pathfinder_pieces(
         }
         // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
         // paint. The other operations take them in the order of the objects, whose effects they keep.
-        if ON_SHAPES_ONLY.get() && !(op == PathfinderOp::Divide && options.remove_unpainted) {
-            for (lv, order) in all.iter_mut().zip(&mut orders) {
-                let mut stacked: Vec<(usize, Node)> = std::mem::take(order).into_iter().zip(std::mem::take(lv)).collect();
-                stacked.sort_by_key(|(at, _)| *at);
-                (*order, *lv) = stacked.into_iter().unzip();
-            }
-        }
-        if op == PathfinderOp::Crop {
-            put_crop_object_last(&mut all, &orders);
-        }
+        let by_paint = !ON_SHAPES_ONLY.get() || (op == PathfinderOp::Divide && options.remove_unpainted);
+        put_in_object_order(&mut all, &mut orders, by_paint);
         // (style source, shape) per stack entry; keys index `sources`.
         let mut sources: Vec<Node> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
@@ -2422,6 +2429,7 @@ fn pathfinder_pieces(
         // that their own effects left nothing of.
         let mut collapsed: Vec<u64> = vec![];
         if op == PathfinderOp::Crop {
+            put_crop_object_last(&mut all, &orders);
             // A path without points takes no part, so it is not the front object.
             for lv in &mut all {
                 lv.retain(|l| !has_no_points(l) || is_empty_operand(l));
@@ -2458,9 +2466,8 @@ fn pathfinder_pieces(
                 let key = sources.len() as u64;
                 let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
                 if let Some(mut top) = lv.pop() {
-                    if let Some(mark) = mark.filter(|_| !has_visible_fill(&top)) {
-                        top.appearance.items.push(mark);
-                    }
+                    let mark = mark.filter(|_| !has_visible_fill(&top));
+                    top.appearance.items.extend(mark);
                     let united = po::unite_all_with(&refs, options.precision);
                     if united.is_empty() && !parts.is_empty() {
                         collapsed.push(key);
