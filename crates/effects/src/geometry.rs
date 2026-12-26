@@ -340,7 +340,7 @@ impl Carry {
 
     /// The first step that fixes gradients fitted to the object: a map a refit would not
     /// reproduce, on geometry whose bounds are known.
-    fn pin(&self) -> Option<usize> {
+    pub(crate) fn pin(&self) -> Option<usize> {
         self.0.iter().position(|s| matches!(s, CarryStep::Affine { m, from: Some(_) } if fixes_fit(*m)))
     }
 
