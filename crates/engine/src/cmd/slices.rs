@@ -718,8 +718,7 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &st.doc;
     // What the Object → Slice commands act on: the selected objects that are object slices too.
     let selected = selected_slices(d, &st.selection);
-    let slices: Vec<Value> = d
-        .slice_layout()
+    let slices: Vec<Value> = vectorcraft_render::encode::slice_layout(d)
         .iter()
         .map(|a| {
             let o = a.id.and_then(|id| d.slice_options(id)).cloned().unwrap_or_default();

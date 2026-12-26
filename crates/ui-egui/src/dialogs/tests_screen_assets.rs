@@ -308,8 +308,8 @@ fn a_web_export_keeps_its_two_zips_apart() {
     assert_eq!(zip_names(&log[0].1), ["Solid.usda"]);
 }
 
-/// An export of 3D assets alone waits for a save being written without holding the interface. Picture settings changed
-/// meanwhile stay, and the document remembers the folder and Open Location beside them.
+/// With Background Export off, an export of 3D assets alone waits for a save being written without holding the interface.
+/// Picture settings changed meanwhile stay, and the document remembers the folder and Open Location beside them.
 #[test]
 fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
     use crate::tests::background::{Gate, threaded};
@@ -327,6 +327,7 @@ fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
     threaded(&mut app);
     assert_eq!(app.run("file.save", json!({"path": "/docs/meshes.vectorcraft"})).unwrap()["background"], true);
     let waited = gate.open_on_wait();
+    app.session.prefs.background_export = false;
     let params = json!({"assets": [solid], "folder": folder, "openLocation": false});
     let reply = crate::io::export::export_screen_meshes(&mut app, params).unwrap();
     assert_eq!(reply, json!({"background": true, "queued": true}));
@@ -341,8 +342,8 @@ fn a_queued_mesh_export_keeps_the_picture_settings_changed_meanwhile() {
     assert_eq!(saved["formats"][0]["format"], "jpg", "{saved}");
 }
 
-/// An export of 3D assets alone that cannot be written after the save before it says so in a dialog, since its own has
-/// closed by then, and the document does not remember the folder.
+/// With Background Export off, an export of 3D assets alone that cannot be written after the save before it says so in a
+/// dialog, since its own has closed by then, and the document does not remember the folder.
 #[test]
 fn a_queued_mesh_export_that_fails_says_so_in_a_dialog() {
     use crate::tests::background::{Gate, threaded};
@@ -359,6 +360,7 @@ fn a_queued_mesh_export_that_fails_says_so_in_a_dialog() {
     }));
     threaded(&mut app);
     assert_eq!(app.run("file.save", json!({"path": "/docs/meshes.vectorcraft"})).unwrap()["background"], true);
+    app.session.prefs.background_export = false;
     let params = json!({"assets": [solid], "folder": folder, "openLocation": false});
     let reply = crate::io::export::export_screen_meshes(&mut app, params).unwrap();
     assert_eq!(reply, json!({"background": true, "queued": true}));

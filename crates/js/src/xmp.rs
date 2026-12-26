@@ -9,7 +9,8 @@
 //! nodes and the attributes. The `rdf:Description` elements under `rdf:RDF` give the properties:
 //! a simple value (text, or a URI in `rdf:resource`), an array of simple items (`rdf:Bag`,
 //! `rdf:Seq` or `rdf:Alt`, each item with an optional `xml:lang`), or any other value (a structure,
-//! a value with qualifiers, an array of structures), which is kept as the XML it was written in and
+//! a value with qualifiers, an array of structures), which is kept as the XML it was written in,
+//! without the blank text between its elements ([`write_rest`]), and
 //! written back with the namespace declarations it uses; a value with qualifiers in the `rdf:value`
 //! form gives the text and the options of its `rdf:value`. [`tree`] reads and changes the parts of a
 //! value, [`path`] names them, [`alias`] holds the names that stand for a property in another
@@ -130,7 +131,7 @@ pub(crate) enum XmpError {
     BadName,
     /// Text with a character XML does not allow.
     BadText,
-    /// An unsupported packet language, or a selector by a qualifier other than `xml:lang`.
+    /// An unsupported packet language, or a path into a value whose parts are not reached.
     NotYet,
     /// Metadata that uses a namespace the realm has no prefix for, which deleting it leaves.
     NoPrefix,
@@ -218,8 +219,8 @@ pub(crate) enum Value {
         form: Form,
         items: Vec<Item>,
     },
-    /// A value kept as the XML element it was read as, with the namespace declarations it uses, its
-    /// options and its text when it has one.
+    /// A value kept as the XML element it was read as, without the blank text between its elements
+    /// and with the namespace declarations it uses, its options and its text when it has one.
     Other {
         xml: String,
         /// Validation counts the expanded XML without retaining it.
@@ -1067,9 +1068,11 @@ fn write_fragment(p: &El, scope: &Scope, mark: usize, out: &mut Fragment) -> Res
     out.push("<")?;
     out.push(&p.name)?;
     let mut added = 0;
+    let mut rdf = RdfPrefixes::default();
     for prefix in used.iter().filter(|u| !own.contains(&u.as_str())) {
         if let Some((_, uri)) = outer.iter().rev().find(|(q, _)| q == prefix) {
             added += 1;
+            rdf.declare(prefix, uri);
             if prefix.is_empty() {
                 out.push(" xmlns=\"")?;
             } else {
@@ -1081,7 +1084,7 @@ fn write_fragment(p: &El, scope: &Scope, mark: usize, out: &mut Fragment) -> Res
             out.push("\"")?;
         }
     }
-    write_rest(p, out)?;
+    write_rest(p, false, &mut rdf, out)?;
     Ok(added)
 }
 
@@ -1105,8 +1108,67 @@ fn collect_prefixes(el: &El, scope: &Scope, used: &mut Vec<String>) {
     }
 }
 
-/// Writes the attributes, the children and the end tag of `el`, whose name is already written.
-fn write_rest(el: &El, out: &mut Fragment) -> Result<(), XmpError> {
+/// Which prefixes stand for the RDF namespace at an element. A lookup does not depend on how many are in
+/// scope.
+#[derive(Default)]
+struct RdfPrefixes<'a> {
+    /// For each declared prefix whether it stands for RDF, the innermost declaration last.
+    bound: HashMap<&'a str, Vec<bool>>,
+}
+
+impl<'a> RdfPrefixes<'a> {
+    fn declare(&mut self, prefix: &'a str, uri: &str) {
+        self.bound.entry(prefix).or_default().push(uri == RDF);
+    }
+
+    /// Takes the declarations among the attributes of an element into scope.
+    fn enter(&mut self, attributes: impl Iterator<Item = (&'a str, &'a str)>) {
+        for (name, uri) in attributes {
+            if let Some(prefix) = name.strip_prefix("xmlns:") {
+                self.declare(prefix, uri);
+            }
+        }
+    }
+
+    /// Undoes [`Self::enter`] for the same attributes.
+    fn leave(&mut self, attributes: impl Iterator<Item = (&'a str, &'a str)>) {
+        for (name, _) in attributes {
+            let Some(prefix) = name.strip_prefix("xmlns:") else { continue };
+            if let Some(all) = self.bound.get_mut(prefix) {
+                all.pop();
+                // Only the prefixes in scope take room.
+                if all.is_empty() {
+                    self.bound.remove(prefix);
+                }
+            }
+        }
+    }
+
+    /// Does the attribute `name` keep the blank text inside its element: an `xml:space="preserve"`, or an
+    /// `rdf:parseType` other than `Resource`, whose content is not RDF? RDF/XML (6.1.2) reads a
+    /// `parseType` without a prefix, as old documents have it, like `rdf:parseType`.
+    fn keeps_blanks(&self, name: &str, value: &str) -> bool {
+        let is_rdf = |prefix: &str| self.bound.get(prefix).and_then(|all| all.last()) == Some(&true);
+        match name.split_once(':') {
+            Some(("xml", "space")) => value == "preserve",
+            Some((prefix, "parseType")) => value != "Resource" && !is_decl(name) && is_rdf(prefix),
+            None => name == "parseType" && value != "Resource",
+            _ => false,
+        }
+    }
+}
+
+/// The names and values of the attributes of `el`.
+fn all_attrs(el: &El) -> impl Iterator<Item = (&str, &str)> {
+    el.attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+/// Writes the attributes, the children and the end tag of `el`, whose name is already written. Blank
+/// text between elements is left out, unless `whole` or the element keeps it: one that holds
+/// other text as well keeps all the text inside it, and so does one with an attribute
+/// [`RdfPrefixes::keeps_blanks`] names. The text of an element without elements is its value and stays.
+/// `rdf` has the prefixes in scope around `el`.
+fn write_rest<'a>(el: &'a El, whole: bool, rdf: &mut RdfPrefixes<'a>, out: &mut Fragment) -> Result<(), XmpError> {
     for (k, v) in &el.attrs {
         out.push(" ")?;
         out.push(k)?;
@@ -1118,17 +1180,22 @@ fn write_rest(el: &El, out: &mut Fragment) -> Result<(), XmpError> {
         return out.push("/>");
     }
     out.push(">")?;
+    let parent = el.elements().next().is_some();
+    rdf.enter(all_attrs(el));
+    let whole = whole || all_attrs(el).any(|(k, v)| rdf.keeps_blanks(k, v)) || parent && el.children.iter().any(is_stray_text);
     for n in &el.children {
         match n {
             Node::El(c) => {
                 out.push("<")?;
                 out.push(&c.name)?;
-                write_rest(c, out)?;
+                write_rest(c, whole, rdf, out)?;
             }
+            Node::Text(_) | Node::CData(_) if parent && !whole => {}
             Node::Text(t) | Node::CData(t) => out.escaped(t, false)?,
             Node::Pi { .. } | Node::Comment(_) => {}
         }
     }
+    rdf.leave(all_attrs(el));
     out.push("</")?;
     out.push(&el.name)?;
     out.push(">")

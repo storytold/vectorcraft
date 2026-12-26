@@ -16,7 +16,7 @@ vectorcraft-effects = { workspace = true }
 craft-pathops = { workspace = true }
 vectorcraft-brush = { workspace = true }
 vectorcraft-text = { workspace = true }
-craft-metafile = { workspace = true, features = ["write"] }
+craft-metafile = { workspace = true, features = ["clip-ops", "write"] }
 kurbo = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }

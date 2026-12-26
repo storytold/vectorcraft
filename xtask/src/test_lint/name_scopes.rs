@@ -38,7 +38,7 @@ struct Bound {
 
 /// A match arm: its pattern runs from `start` to its guard or its `=>`, and its body to `end`.
 pub(super) struct Arm {
-    start: usize,
+    pub(super) start: usize,
     guard: usize,
     /// The `=>`.
     pub(super) arrow: usize,

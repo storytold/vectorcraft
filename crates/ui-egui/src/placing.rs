@@ -20,14 +20,14 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
 use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
 use vectorcraft_engine::cmd::fileio::ImagePolicies;
-use vectorcraft_engine::cmd::links::{EmbedJob, EmbedRead};
+use vectorcraft_engine::cmd::links::{EmbedRead, EmbedShown};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
 
 use crate::VectorcraftApp;
 use crate::background::Lane;
 use crate::export_progress::Shown;
-use crate::sysclip::{CopySource, DecodedCopy};
+use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
@@ -166,8 +166,11 @@ struct Chain {
 
 /// What a paste whose bitmap was decoded off the UI thread pastes.
 enum Pasted {
-    /// The bitmap's type and the image read from it.
-    Image(&'static str, Result<ImageRead, String>),
+    /// The bitmap's type, the image read from it, and whether it pastes because the vector art
+    /// beside it couldn't be read.
+    Image(&'static str, Result<ImageRead, String>, bool),
+    /// Vector art read from its bytes.
+    Art(ArtPaste),
     /// Another flavour: the text that names the picture, when the picture couldn't be made.
     Flavour(Flavour),
     /// A copy decoded from VectorCraft's private flavour or the Craft apps' objects.
@@ -519,12 +522,17 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
         let (flavour, forget_unwritten) = make.map_or((Ok(None), false), |make| make());
         let pasted = flavour.map(|flavour| {
             flavour.map(|f| match f {
-                crate::sysclip::SystemPaste::Copy(copy) => Pasted::Copy(copy),
-                crate::sysclip::SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
+                SystemPaste::Copy(copy) => Pasted::Copy(copy),
+                SystemPaste::Art(art) => Pasted::Art(art),
+                SystemPaste::Picture(f) => {
                     let (mime, read) = crate::sysclip::read_bitmap(f);
-                    Pasted::Image(mime, read)
+                    Pasted::Image(mime, read, true)
                 }
-                crate::sysclip::SystemPaste::Flavour(f) => Pasted::Flavour(f),
+                SystemPaste::Flavour(f) if crate::sysclip::imports_as_image(f.mime) => {
+                    let (mime, read) = crate::sysclip::read_bitmap(f);
+                    Pasted::Image(mime, read, false)
+                }
+                SystemPaste::Flavour(f) => Pasted::Flavour(f),
             })
         });
         Ok(Read::Paste(Box::new(Paste { id, params, pasted, center, selection, chain, insertion, copied, forget_unwritten, clipboard })))
@@ -694,18 +702,18 @@ enum Again {
     Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
     /// The bitmap a paste brings.
     Image(ImageWork),
-    /// The images a place or an embed takes in.
+    /// The images a place takes in.
     Policies(ImagePolicies),
-    /// The images of an embed whose files were read again since.
-    Images(EmbedJob),
+    /// The images an embed takes in, as the document shows them now.
+    Images(ImagePolicies, EmbedShown),
 }
 
 /// When the color settings of the first read's document have changed since it was read, makes again
 /// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
-/// the UI thread, from what was read → whether it does. So it makes the images of an embed whose
-/// files Update Link or a data set read again meanwhile. The read keeps its place: what was started
-/// after it is placed after it. The work runs on the thread that reads placed files, before the
-/// reads that wait there.
+/// the UI thread, from what was read → whether it does. It also makes the images of an embed whose
+/// files Update Link or a data set read again meanwhile, and reads again the files of those that show
+/// their preview since an undo. The read keeps its place: what was started after it is placed after
+/// it. The work runs on the thread that reads placed files, before the reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };
     let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
@@ -716,15 +724,15 @@ fn decode_again(app: &mut VectorcraftApp) -> bool {
     let again = match &mut p.ready {
         Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
             Ok(Some(Pasted::Copy(decoded))) => copy(&mut decoded.source),
-            Ok(Some(Pasted::Image(_, Ok(read)))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
+            Ok(Some(Pasted::Image(_, Ok(read), _))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             Ok(None) => paste.clipboard.imported.as_ref().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
             _ => None,
         },
         Some(Ok(Read::Answered(paste))) => copy(&mut paste.waiting.source),
         Some(Ok(Read::Place(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
         Some(Ok(Read::Embed(read, _))) => {
-            let now = ImagePolicies::of(&st.doc);
-            if read.follows(&now) { read.left_to_make(st).map(Again::Images) } else { Some(Again::Policies(now)) }
+            let (now, shown) = (ImagePolicies::of(&st.doc), read.shown_in(st));
+            (!read.covers(&shown) || !read.follows(&now)).then_some(Again::Images(now, shown))
         }
         _ => None,
     };
@@ -771,8 +779,7 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             Read::Paste(paste)
         }
         (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
-        (Read::Embed(read, run), Again::Policies(now)) => Read::Embed(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
-        (Read::Embed(read, run), Again::Images(job)) => Read::Embed(Box::new(read.with(job.read().map_err(|e| e.to_string())?)), run),
+        (Read::Embed(read, run), Again::Images(now, shown)) => Read::Embed(Box::new(read.with_shown(now, shown).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
 }
@@ -785,7 +792,10 @@ pub(crate) const WAITING: &str = "Pasting when the dialog closes or the drag end
 fn pastes(r: &Result<Read, String>) -> bool {
     match r {
         Ok(Read::Paste(paste)) => {
-            matches!(paste.pasted, Ok(None | Some(Pasted::Image(_, Ok(_)) | Pasted::Flavour(_) | Pasted::Copy(_))))
+            matches!(
+                paste.pasted,
+                Ok(None | Some(Pasted::Image(_, Ok(_), _) | Pasted::Art(ArtPaste { read: Ok(_), .. }) | Pasted::Flavour(_) | Pasted::Copy(_)))
+            )
         }
         Ok(Read::Answered(_)) => true,
         _ => false,
@@ -844,7 +854,7 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
     if p.paste {
         let error = match &r {
             Ok(Read::Paste(paste)) => match &paste.pasted {
-                Err(e) | Ok(Some(Pasted::Image(_, Err(e)))) => Some(e.as_str()),
+                Err(e) | Ok(Some(Pasted::Image(_, Err(e), _) | Pasted::Art(ArtPaste { read: Err(e), .. }))) => Some(e.as_str()),
                 _ => None,
             },
             Err(e) => Some(e.as_str()),
@@ -1024,7 +1034,12 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
-        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
+        Ok(Some(Pasted::Image(mime, read, instead))) => app.adopt_image_read(mime, paste.center, read).inspect(|()| {
+            if instead {
+                app.show_picture_instead(Vec::new());
+            }
+        }),
+        Ok(Some(Pasted::Art(art))) => app.adopt_art(art, paste.center),
         Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
         Ok(Some(Pasted::Copy(copy))) => {
             app.adopt_copy(*copy.clip, &copy.report);
@@ -1419,4 +1434,4 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
