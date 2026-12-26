@@ -1555,9 +1555,9 @@ pub(crate) fn glyph_outlines(t: &vectorcraft_doc::TextObject) -> kurbo::BezPath 
 /// components before running the Boolean sweep. Keep the exact original if the sweep fails or
 /// yields no boundary. Equal signed areas can still enclose different outlines. The boundary runs
 /// the way the glyph's contours do, so dashes run the same way along every letter of a font, and a
-/// letter that overlaps the next one in the same path doesn't cut a hole in it. Contours of one point
-/// or one straight line enclose nothing and follow the boundary as they are: a round or projecting cap
-/// draws a dot on the point, and any stroke draws the line.
+/// letter that overlaps the next one in the same path doesn't cut a hole in it. Contours whose
+/// anchors and handles lie at a point or on a line enclose nothing and follow the boundary as they
+/// are. A round or projecting cap draws a dot on the point, and any stroke draws the line.
 pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     use craft_geom::Shape;
 
@@ -1589,12 +1589,20 @@ pub fn stroke_boundary(glyph: &kurbo::BezPath) -> Option<kurbo::BezPath> {
     if boundary.area() * direction < 0.0 {
         boundary = boundary.reverse_subpaths();
     }
-    // A point or a line, there and back, encloses nothing and is no part of the boundary.
-    let straight = |a: &craft_geom::Anchor| a.h_in == a.p && a.h_out == a.p;
-    for part in path.subpaths.iter().filter(|part| part.anchors.len() <= 2 && part.anchors.iter().all(straight)) {
+    // A point or a straight line encloses nothing and is no part of the boundary.
+    for part in path.subpaths.iter().filter(|part| lies_on_a_line(&part.anchors)) {
         part.to_bezpath_into(&mut boundary);
     }
     Some(boundary)
+}
+
+/// Do all `anchors` and their handles lie at one point or on one straight line, but for rounding?
+fn lies_on_a_line(anchors: &[craft_geom::Anchor]) -> bool {
+    let Some(from) = anchors.first().map(|a| a.p) else { return false };
+    let offsets = || anchors.iter().flat_map(move |a| [a.p - from, a.h_in - from, a.h_out - from]);
+    let farthest = offsets().max_by(|a, b| a.hypot2().total_cmp(&b.hypot2())).unwrap_or_default();
+    // The cross product is the distance from the line times the length of `farthest`.
+    offsets().all(|v| farthest.cross(v).abs() <= farthest.hypot2() * 1e-9)
 }
 
 /// `glyph`, a glyph or bar of laid-out type, as the outline to paint it on. A `stroked` one whose
@@ -1611,7 +1619,18 @@ pub fn type_outline(glyph: &kurbo::BezPath, stroked: bool) -> Cow<'_, kurbo::Bez
 /// strokes `items` paint: every glyph, ruby glyph and underline and strikethrough bar in `bars`
 /// ([`vectorcraft_text::decorations`]).
 pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize, kurbo::BezPath)], items: &[AppearanceItem]) -> TypePaths {
-    let stroked = paints_a_stroke(items);
+    whole_type_outline_under(layout, bars, items, &[])
+}
+
+/// [`whole_type_outline`] for the `effects` of the object to reshape: an Outline Stroke effect among
+/// them takes a hidden stroke in `items` too.
+pub fn whole_type_outline_under(
+    layout: &vectorcraft_text::TextLayout,
+    bars: &[(usize, kurbo::BezPath)],
+    items: &[AppearanceItem],
+    effects: &[Effect],
+) -> TypePaths {
+    let stroked = paints_a_stroke(items, outlines_stroke(effects));
     let mut all = TypePaths::default();
     for outline in layout.glyphs.iter().chain(&layout.ruby).map(|g| &g.outline).chain(bars.iter().map(|(_, bar)| bar)) {
         all.push(outline, stroked);
@@ -1619,9 +1638,10 @@ pub fn whole_type_outline(layout: &vectorcraft_text::TextLayout, bars: &[(usize,
     all
 }
 
-/// Does a stroke in `items` paint?
-fn paints_a_stroke(items: &[AppearanceItem]) -> bool {
+/// Does a stroke paint, or does the object's Outline Stroke effect take the top stroke's settings?
+fn paints_a_stroke(items: &[AppearanceItem], outlines: bool) -> bool {
     items.iter().any(|i| !i.is_fill() && crate::paints(i))
+        || (outlines && items.iter().rfind(|i| !i.is_fill()).is_some_and(crate::paints_when_shown))
 }
 
 /// Collect the paths of each painted run, reserving one when its first contour is encountered, and
@@ -2621,9 +2641,10 @@ fn outline_text_art<E>(
     // Hidden strokes keep the weights that an Outline Stroke effect takes ([`try_paint_run_piece`]).
     let hidden = n.extras().hidden_text_strokes;
     // Type clips by the contours of its fonts. An Outline Stroke effect takes the outside of its letters.
-    let outside = drawn || hidden || outlines_stroke(&n.appearance.effects) || OutlinedMembers::on();
+    let outlines = outlines_stroke(&n.appearance.effects);
+    let outside = drawn || hidden || outlines || OutlinedMembers::on();
     let stroked = |style: &vectorcraft_doc::CharStyle| outside && (style.has_stroke() || (hidden && style.stroke_width > 0.0));
-    let all_stroked = outside && paints_a_stroke(&n.appearance.items);
+    let all_stroked = outside && paints_a_stroke(&n.appearance.items, outlines);
     let (runs, all) = collect_glyph_outlines(t, db, &layout, (stroked, all_stroked), &reserve)?;
     let bounds = layout.bounds;
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };

@@ -1136,7 +1136,11 @@ fn outline_children(d: &mut Document, n: &Node, t: &TextObject, lay: &vectorcraf
     // those below the Characters row under the characters, the others over them, with
     // their unplaced gradients fixed to the layout's bounds in the document.
     let own = &n.appearance.items;
-    let all = if own.is_empty() { Default::default() } else { vectorcraft_render::effects::whole_type_outline(lay, &bars, own) };
+    let all = if own.is_empty() {
+        Default::default()
+    } else {
+        vectorcraft_render::effects::whole_type_outline_under(lay, &bars, own, &n.appearance.effects)
+    };
     if !all.is_empty() {
         let (below, above) = n.appearance.split_contents();
         let tb = t.xf.transform_rect_bbox(lay.bounds);

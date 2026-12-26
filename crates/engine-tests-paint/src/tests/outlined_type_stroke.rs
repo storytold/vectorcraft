@@ -401,36 +401,41 @@ fn moved_painted_type_clips_at_the_default_width_under_a_group_outline_stroke() 
 #[test]
 fn outlined_clipping_type_keeps_the_outside_contour_for_its_hidden_stroke() {
     let _adding = adding_fonts();
-    let stroked = CharStyle { stroke_width: 6.0, ..style(StrokeOf::Characters) };
-    let text = vectorcraft_text::test_fonts::overlap_type(ORIGIN, "H", stroked).unwrap();
-    let mut s = placed(text, StrokeOf::Characters, 1.0);
-    let open = s.doc_mut().unwrap();
-    let d = Arc::make_mut(&mut open.doc);
-    let (group, art) = (d.alloc_id(), d.alloc_id());
-    let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
-    let art = Node::path(art, shapes::rectangle(Rect::new(160.0, 160.0, 180.0, 180.0)), white);
-    let text = d.node_mut(open.selection.objects[0]).unwrap();
-    text.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
-    let live_fill = vectorcraft_render::effects::outline_text_to_paint(&text.clip_paint().fill.unwrap()).unwrap();
-    *text = Node::new(group, NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(art)], clip: true });
-    open.selection.objects = vec![group];
+    for stroke_of in [StrokeOf::Characters, StrokeOf::Object] {
+        let mut stroked = style(stroke_of);
+        if stroke_of == StrokeOf::Characters {
+            stroked.stroke_width = 6.0;
+        }
+        let text = vectorcraft_text::test_fonts::overlap_type(ORIGIN, "H", stroked).unwrap();
+        let mut s = placed(text, stroke_of, 1.0);
+        let open = s.doc_mut().unwrap();
+        let d = Arc::make_mut(&mut open.doc);
+        let (group, art) = (d.alloc_id(), d.alloc_id());
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let art = Node::path(art, shapes::rectangle(Rect::new(160.0, 160.0, 180.0, 180.0)), white);
+        let text = d.node_mut(open.selection.objects[0]).unwrap();
+        text.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+        let live_fill = vectorcraft_render::effects::outline_text_to_paint(&text.clip_paint().fill.unwrap()).unwrap();
+        *text = Node::new(group, NodeKind::Group { children: vec![Arc::new(text.clone()), Arc::new(art)], clip: true });
+        open.selection.objects = vec![group];
 
-    // The mask excludes the crossbar end inside the stem, so compare the contours that feed the effect.
-    let contours = |path: kurbo::BezPath| path.elements().iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).count();
-    let count = |n: &Node| {
-        let filled = n.appearance.fill().is_some_and(|row| row.paint == fill());
-        n.stroke_path().filter(|_| filled).map(contours)
-    };
-    let mut live = vec![];
-    live_fill.walk(&mut |n| live.extend(count(n)));
-    assert_eq!(live, [1], "the live fill follows the outside of the letter");
+        // The mask excludes the crossbar end inside the stem, so compare the contours that feed the effect.
+        let contours = |path: kurbo::BezPath| path.elements().iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).count();
+        let count = |n: &Node| {
+            let filled = n.appearance.fill().is_some_and(|row| row.paint == fill());
+            n.stroke_path().filter(|_| filled).map(contours)
+        };
+        let mut live = vec![];
+        live_fill.walk(&mut |n| live.extend(count(n)));
+        assert_eq!(live, [1], "{stroke_of:?}: the live fill follows the outside of the letter");
 
-    s.execute("type.createOutlines", &json!({})).unwrap();
-    let d = &s.doc().unwrap().doc;
-    assert_eq!(types(d), 0);
-    let mut outlined = vec![];
-    d.walk(|n| outlined.extend(count(n)));
-    assert_eq!(outlined, live, "the outlined fill follows the same contour as the live fill");
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(types(d), 0, "{stroke_of:?}");
+        let mut outlined = vec![];
+        d.walk(|n| outlined.extend(count(n)));
+        assert_eq!(outlined, live, "{stroke_of:?}: the outlined fill follows the same contour as the live fill");
+    }
 }
 
 /// A round cap draws a dot on a contour of one point, in a letter with contours that overlap too,
