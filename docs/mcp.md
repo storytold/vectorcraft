@@ -13975,7 +13975,8 @@ stroke of a layer or group reaches the paths, type and area of the clipping path
 instance, and one of type reaches the characters that the type draws, not overset text. Clipping compares the bounds
 of the clipping path with those of the object, or with those of the whole group, layer or live object around it when that
 moves or reshapes its art, as with Transform or in a repeat. Overprints clipped by a path without an area, such as a
-line, do not show. The overprint of a hidden key of a blend shows when a step draws it. In a group with a Pathfinder
+line, do not show. In a blend, the overprint of a hidden key, or of a key's stroke without a width, shows when a step
+draws the fill or stroke with that overprint. In a group with a Pathfinder
 effect, an overprint reaches art
 when the result keeps it; an object of the group named in `ids` is judged by its own paint. An object or layer that only
 loses overprints that do not show is not counted in `allAffected`.

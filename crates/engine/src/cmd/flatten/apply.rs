@@ -3876,62 +3876,38 @@ fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bo
         && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts, left), left)))
 }
 
-/// Whether `counts` holds for a member of `n`. The keys of a blend count with the stroke widths that they
-/// can gain in a step ([`key_with_gained_widths`]), and the hidden objects and guides in them as the
-/// steps draw them. True too when the steps hold more than `left` objects.
+/// Whether `counts` holds for a member of `n`. The hidden objects and guides in the keys of a blend, and
+/// the painted strokes without width in them, count as the steps draw them: a step can give such a stroke
+/// a width, and can take its other settings from the other key. True too when the steps hold more than
+/// `left` objects.
 fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
-    fn has_stroke_width(key: &Node) -> bool {
-        // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
-        key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.width > 0.0))
-            || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke_width(child)))
+    /// Whether `holds` accepts a stroke of `key` or of a member of a group. A step copies the blends in its
+    /// keys as they are, and those look at their own keys.
+    fn has_stroke(key: &Node, holds: fn(&vectorcraft_doc::StrokeLayer) -> bool) -> bool {
+        key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if holds(s)))
+            || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke(child, holds)))
     }
 
     let NodeKind::Blend { children: keys, spec } = &n.kind else {
         return n.children().into_iter().flatten().any(|member| counts(member));
     };
-    let can_gain_width = keys.iter().any(|key| has_stroke_width(key));
-    keys.iter().any(|key| match can_gain_width.then(|| key_with_gained_widths(key)).flatten() {
-        Some(wider) => counts(&wider),
-        None => counts(key),
-    }) || vectorcraft_doc::blend::any_blend_step_from_undrawn(
-        keys,
-        spec,
-        |m| !m.visible || m.is_guide(),
-        |_| false,
-        |step| {
-            let count = step.count_with_masks();
-            let fits = count <= left.get();
-            left.set(left.get().saturating_sub(count));
-            !fits || counts(&step)
-        },
-    )
-}
-
-/// A copy of a key of a blend in which each painted stroke without width, also in the members of a
-/// group, has one, as it can in a step. `None` when the key has no such stroke.
-fn key_with_gained_widths(key: &Node) -> Option<Node> {
-    let mut copy = None;
-    let gains_width = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0 && s.visible && !s.paint.is_none());
-    if key.appearance.items.iter().any(gains_width) {
-        let copy = copy.get_or_insert_with(|| key.clone());
-        for item in &mut copy.appearance.items {
-            if gains_width(item)
-                && let AppearanceItem::Stroke(s) = item
-            {
-                s.width = 1.0;
-            }
-        }
-    }
-    if let NodeKind::Group { children, .. } = &key.kind {
-        for (index, child) in children.iter().enumerate() {
-            if let Some(wider) = key_with_gained_widths(child)
-                && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
-            {
-                children[index] = Arc::new(wider);
-            }
-        }
-    }
-    copy
+    // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
+    let gives_width = keys.iter().any(|key| has_stroke(key, |s| s.width > 0.0));
+    let gains_width = |key: &&Arc<Node>| has_stroke(key, |s| s.width <= 0.0 && s.visible && !s.paint.is_none());
+    let gaining: HashSet<*const Node> = keys.iter().filter(|_| gives_width).filter(gains_width).map(Arc::as_ptr).collect();
+    keys.iter().any(|key| counts(key))
+        || vectorcraft_doc::blend::any_blend_step_from_undrawn(
+            keys,
+            spec,
+            |m| !m.visible || m.is_guide() || gaining.contains(&std::ptr::from_ref(m)),
+            |_| false,
+            |step| {
+                let count = step.count_with_masks();
+                let fits = count <= left.get();
+                left.set(left.get().saturating_sub(count));
+                !fits || counts(&step)
+            },
+        )
 }
 
 /// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
@@ -5339,9 +5315,11 @@ mod tests {
         with_effect.stroke_mut().unwrap().effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
         let mut thin_brush = brushed.clone();
         thin_brush.stroke_mut().unwrap().width = 0.0;
+        // The one step takes the blend mode and the brush of the second key.
+        let one_step = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
         let blend = |left, right| {
             let children = vec![Arc::new(left), Arc::new(right)];
-            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Box::new(one_step.clone()) })
         };
         let group_key = |look| Node::group(NodeId(13), vec![Arc::new(square(look))]);
         let compound_path = |member| Node::new(NodeId(14), NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero });
@@ -5395,9 +5373,12 @@ mod tests {
             ("a zero-width Multiply stroke with a visible effect", square(with_effect), (true, true)),
             ("a blend with two zero-width Multiply strokes", blend(square(multiply(0.0)), square(multiply(0.0))), (false, false)),
             ("a blend with two zero-width brush strokes", blend(square(thin_brush.clone()), square(thin_brush.clone())), (false, false)),
-            ("a blend with a zero-width Multiply stroke on a key", blend(square(multiply(0.0)), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke on a key", blend(square(thin_brush.clone()), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke in a group key", blend(group_key(thin_brush), group_key(stroke(1.0))), (true, true)),
+            ("a zero-width Multiply stroke that a step draws", blend(square(stroke(1.0)), square(multiply(0.0))), (true, true)),
+            ("a zero-width Multiply stroke that no step draws", blend(square(multiply(0.0)), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke that a step draws", blend(square(stroke(1.0)), square(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke that no step draws", blend(square(thin_brush.clone()), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke in a group that a step draws", blend(group_key(stroke(1.0)), group_key(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke in a group that no step draws", blend(group_key(thin_brush), group_key(stroke(1.0))), (false, false)),
             ("a compound path with a patterned member", compound_path(square(Appearance::basic(pattern(), Paint::None, 0.0))), (false, false)),
             ("a compound path with a member at half opacity", compound_path(faint_member), (false, false)),
             ("a compound path with its own pattern", patterned_compound, (true, true)),
@@ -5544,6 +5525,50 @@ mod tests {
                 assert_eq!(shows(0), overprint, "past the limit: overprint {overprint}, drawn {drawn}");
             }
         }
+    }
+
+    /// The overprint of a stroke without width shows when a step of a blend gives that stroke a width, and
+    /// not when the step takes the overprint setting of the other key.
+    #[test]
+    fn an_overprint_of_a_blend_key_without_stroke_width_shows_where_a_step_draws_it() {
+        let d = Document::new(10.0, 10.0);
+        let symbols = d.symbol_boxes();
+        let square = |id, width, overprint| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            look.stroke_mut().unwrap().overprint = overprint;
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let (thin, wide) = (square(1, 0.0, true), square(2, 4.0, false));
+        // The one step takes the overprint setting of the second key.
+        for (children, drawn) in [
+            (vec![thin.clone(), wide.clone()], false),
+            (vec![wide.clone(), thin.clone()], true),
+            (vec![thin.clone(), thin.clone()], false),
+            (vec![square(3, 4.0, true), wide], true),
+        ] {
+            let keys: Vec<u64> = children.iter().map(|key| key.id.0).collect();
+            let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            let shows = shows_overprint(&symbols, &blend, OverprintAround::UNBOUNDED, &Cell::new(MAX_STEP_NODES));
+            assert_eq!(shows, drawn, "keys {keys:?}");
+        }
+    }
+
+    /// A blend whose keys are blends looks at steps of its own only for strokes that its steps can change:
+    /// a stroke without width in a key of an inner blend counts in the steps of that blend.
+    #[test]
+    fn a_blend_of_blends_looks_at_the_strokes_without_width_once() {
+        let square = |id, width| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = |id, children| Arc::new(Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec.clone()) }));
+        let inner = |id| blend(id, vec![square(id + 1, 0.0), square(id + 2, 4.0)]);
+        let outer = blend(1, vec![inner(10), inner(20)]);
+        let left = Cell::new(2);
+        assert!(!reads_backdrop_within(&outer, &left), "nothing in it blends");
+        assert_eq!(left.get(), 0, "one step of each inner blend");
     }
 
     /// A see-through member of a hidden key counts when the step of a blend copies that key, and not when
