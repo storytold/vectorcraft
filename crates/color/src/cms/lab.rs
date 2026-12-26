@@ -54,6 +54,20 @@ pub fn lab_to_xyz(lab: Lab) -> [f32; 3] {
     [inv(fx) * D50[0], y * D50[1], inv(fz) * D50[2]]
 }
 
+/// The cube roots of the X, Y and Z of `lab` relative to D50 white, 1 for paper white. L, a and b
+/// are linear in them, and what two inks printed over each other let through is their product
+/// (nearly so in colors too dark for Lab's cube root, below L 8).
+pub fn lab_to_roots(lab: Lab) -> [f32; 3] {
+    let y = (lab.l + 16.0) / 116.0;
+    [y + lab.a / 500.0, y, y - lab.b / 200.0]
+}
+
+/// The Lab color of the cube roots [`lab_to_roots`] gives, within the ranges of L, a and b.
+pub fn roots_to_lab([x, y, z]: [f32; 3]) -> Lab {
+    let [l, a, b] = [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)];
+    Lab { l: l.clamp(0.0, 100.0), a: a.clamp(-128.0, 127.0), b: b.clamp(-128.0, 127.0) }
+}
+
 /// sRGB transfer: encoded → linear.
 pub fn srgb_to_linear(v: f32) -> f32 {
     if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
@@ -67,8 +81,9 @@ pub fn linear_to_srgb(v: f32) -> f32 {
 // ICC sRGB colorants, Bradford-adapted to D50.
 const SRGB_TO_XYZ: [[f32; 3]; 3] =
     [[0.436_074_7, 0.385_064_9, 0.143_080_4], [0.222_504_5, 0.716_878_6, 0.060_616_9], [0.013_932_2, 0.097_104_5, 0.714_173_3]];
+/// XYZ D50 to linear-light sRGB.
 #[allow(clippy::excessive_precision)]
-const XYZ_TO_SRGB: [[f32; 3]; 3] =
+pub const XYZ_TO_SRGB: [[f32; 3]; 3] =
     [[3.133_856_1, -1.616_866_7, -0.490_614_6], [-0.978_768_4, 1.916_141_5, 0.033_454], [0.071_945_3, -0.228_991_4, 1.405_242_7]];
 
 fn mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {

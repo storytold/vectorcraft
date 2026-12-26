@@ -31,6 +31,7 @@ mod import_lines;
 mod import_options;
 mod import_overprint;
 pub(crate) mod jpegimages;
+mod lab_spot;
 mod layers;
 mod links;
 pub(super) mod live_text;

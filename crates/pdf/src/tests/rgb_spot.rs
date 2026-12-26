@@ -14,12 +14,12 @@ use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, ImageBlob
 
 use crate::*;
 
-const PURPLE: Color = Color::Rgb { r: 74.0 / 255.0, g: 0.0, b: 123.0 / 255.0 };
+pub(super) const PURPLE: Color = Color::Rgb { r: 74.0 / 255.0, g: 0.0, b: 123.0 / 255.0 };
 const TEAL: Color = Color::Rgb { r: 0.0, g: 0.6, b: 0.4 };
 
 /// A document of `mode` with the spot swatches "Team Purple" and "Deep Teal", both defined in RGB,
 /// and no default swatches, since art links to the first swatch of a name.
-fn doc(mode: ColorMode) -> Document {
+pub(super) fn doc(mode: ColorMode) -> Document {
     let mut d = Document::new_with_mode(200.0, 100.0, mode);
     d.swatches.clear();
     for (name, color) in [("Team Purple", PURPLE), ("Deep Teal", TEAL)] {
@@ -28,7 +28,7 @@ fn doc(mode: ColorMode) -> Document {
     d
 }
 
-fn spot(name: &str, color: Color) -> Paint {
+pub(super) fn spot(name: &str, color: Color) -> Paint {
     Paint::Solid { color, swatch: Some(name.into()), tint: 1.0 }
 }
 
@@ -38,14 +38,14 @@ fn add(d: &mut Document, n: Node) -> NodeId {
 }
 
 /// Add a rectangle filled with `fill`.
-fn rect(d: &mut Document, fill: Paint) {
+pub(super) fn rect(d: &mut Document, fill: Paint) {
     let x = d.node_count() as f64 * 25.0;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 10.0, x + 20.0, 30.0)), Appearance::basic(fill, Paint::None, 0.0));
     add(d, n);
 }
 
 /// Add a black and white image colorized with `paint` → its id.
-fn image(d: &mut Document, paint: Paint) -> NodeId {
+pub(super) fn image(d: &mut Document, paint: Paint) -> NodeId {
     use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
     let gray = Image::from_raw(2, 1, ChannelLayout::Gray, SampleType::U8, vec![0, 255]).unwrap();
     d.images.insert("pic".into(), ImageBlob::png(encode(&gray, Format::Png, &EncodeOptions::default()).unwrap()));
@@ -56,7 +56,7 @@ fn image(d: &mut Document, paint: Paint) -> NodeId {
 }
 
 /// A linear gradient from `from` to `to`.
-fn gradient(from: Paint, to: Paint) -> Paint {
+pub(super) fn gradient(from: Paint, to: Paint) -> Paint {
     let stop = |offset: f32, paint: Paint| match paint {
         Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset, color) },
         other => panic!("{other:?}"),
@@ -65,7 +65,7 @@ fn gradient(from: Paint, to: Paint) -> Paint {
 }
 
 /// The export of `d` with `settings`, content streams left readable.
-fn pdf(d: &Document, settings: Value) -> Vec<u8> {
+pub(super) fn pdf(d: &Document, settings: Value) -> Vec<u8> {
     let mut settings: PdfSettings = serde_json::from_value(settings).unwrap();
     settings.compression.compress_text = false;
     if settings.standard != Standard::None {
@@ -74,7 +74,7 @@ fn pdf(d: &Document, settings: Value) -> Vec<u8> {
     export_with_report(d, &PdfOptions { settings, created: Some(1_700_000_000), ..Default::default() }).unwrap().bytes
 }
 
-fn text(pdf: &[u8]) -> String {
+pub(super) fn text(pdf: &[u8]) -> String {
     String::from_utf8_lossy(pdf).into_owned()
 }
 
@@ -85,7 +85,7 @@ fn near(a: Color, b: Color) -> bool {
 }
 
 /// The color spot swatch `name` has when `pdf` is opened.
-fn reopened(pdf: &[u8], name: &str) -> Color {
+pub(super) fn reopened(pdf: &[u8], name: &str) -> Color {
     let d = import(pdf).unwrap();
     let swatch = d.swatch(name).unwrap_or_else(|| panic!("no {name} swatch"));
     assert!(swatch.spot, "{name} prints on its own plate");
