@@ -13,6 +13,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} choose the Shared Edge Merge Tool and show the Anchor Inspector panel with its brush, coincidence and Keep Shared Points Together",
     ),
     (
+        crate::addons::pathtools::parallel_offset::TOOL_COMMAND,
+        "Parallel Offset Tool",
+        "",
+        "{} choose the Parallel Offset Tool and show the Parallel Offset panel with its distance, copies, corners, miter limit and Delete Original Curve",
+    ),
+    (
         crate::addons::arrange::ZOOM,
         "Zoom to Selection",
         "",

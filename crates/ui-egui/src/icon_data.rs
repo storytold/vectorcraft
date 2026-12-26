@@ -155,6 +155,7 @@ pub static ICONS: &[(&str, &[u8])] = &[
     ("dc-para-numbers", include_bytes!("../../../assets/icons/dc-para-numbers.svg")),
     ("dc-para-right", include_bytes!("../../../assets/icons/dc-para-right.svg")),
     ("dc-para-rtl", include_bytes!("../../../assets/icons/dc-para-rtl.svg")),
+    ("dc-parallel-offset", include_bytes!("../../../assets/icons/dc-parallel-offset.svg")),
     ("dc-parametric-shape", include_bytes!("../../../assets/icons/dc-parametric-shape.svg")),
     ("dc-path-eraser", include_bytes!("../../../assets/icons/dc-path-eraser.svg")),
     ("dc-path-eraser-classic", include_bytes!("../../../assets/icons/dc-path-eraser-classic.svg")),

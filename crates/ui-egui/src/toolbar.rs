@@ -1002,6 +1002,9 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         corner_tool::ID => options_focus::show(app, corner_tool::ID, crate::addons::pathtools::ID),
         shared_edge::ID => options_focus::show(app, shared_edge::ID, crate::addons::pathtools::ID),
         parametric_shape::ID => options_focus::show(app, parametric_shape::ID, crate::addons::pathtools::shape::ID),
+        vectorcraft_tools::addons::parallel_offset::ID => {
+            options_focus::show(app, vectorcraft_tools::addons::parallel_offset::ID, crate::addons::pathtools::parallel_offset::ID)
+        }
         smart_pen::ID => options_focus::show(app, smart_pen::ID, crate::addons::pen::ID),
         // A plug-in's tool: the parameters its manifest declares.
         _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),

@@ -16,6 +16,7 @@ mod corners;
 #[cfg(test)]
 mod effect_tests;
 mod inscribed;
+mod parallel_offset;
 mod shape;
 mod shared_edge;
 mod tangent_circle;
@@ -204,6 +205,7 @@ pub fn specs() -> Vec<CommandSpec> {
     v.extend(tangents::specs());
     v.extend(bounding::specs());
     v.extend(inscribed::specs());
+    v.extend(parallel_offset::specs());
     v.extend(centerline::specs());
     v
 }
