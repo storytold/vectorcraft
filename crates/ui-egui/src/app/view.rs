@@ -4,7 +4,6 @@ use serde_json::Value;
 use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::doc::CanvasKind;
-use vectorcraft_tools::drawn::shown_selection;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -282,7 +281,7 @@ impl VectorcraftApp {
             v.shown_ppi.get_or_insert(now);
             return;
         };
-        let fitted = v.fit_zoom == Some(v.zoom);
+        let fitted = v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom));
         let before = match v.shown_ppi {
             _ if fitted && v.fit_unread => None,
             Some(crate::ScreenPpi::Read(before)) => Some(before),
@@ -420,6 +419,7 @@ impl VectorcraftApp {
             // The tools measure their tolerances and widgets in the interface's points.
             zoom: self.view().map_or(1.0, |v| v.zoom / f64::from(self.ui_scaling())),
             outline: self.outline_view(),
+            show_artboards: self.ui.view.artboards,
             smart_guides: self.ui.view.smart_guides,
             guides: self.ui.view.guides_shown(),
             hide_templates: !self.ui.view.templates,
@@ -485,10 +485,7 @@ impl VectorcraftApp {
         {
             return b;
         }
-        let anchors = (!st.selection.anchors.is_empty())
-            .then(|| vectorcraft_effects::preview::anchor_bounds_with(&st.selection, &shown_selection(&st.doc, &st.selection), measure))
-            .flatten();
-        let b = match anchors {
+        let b = match vectorcraft_effects::preview::drawn_anchor_bounds_with(&st.selection, &st.doc, measure) {
             Some(r) => Some(vectorcraft_doc::OrientedBox::aligned(r)),
             None => self.session.shown_box(&st.selection.objects),
         };
@@ -521,7 +518,13 @@ impl VectorcraftApp {
     /// square to the page: measured once per revision, as the canvas reads it every frame (a traced
     /// photo selects a group of hundreds of thousands of paths).
     pub fn selection_bounds(&mut self) -> Option<craft_geom::Rect> {
-        let st = self.session.active()?;
+        self.selection_bounds_of(self.session.active_index()?)
+    }
+
+    /// [`Self::selection_bounds`] for the document at `index`. The canvas keeps the last one measured; a pane of a
+    /// document that is not current brings its own ([`crate::canvas::marks::PaneMemos`]).
+    pub(crate) fn selection_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
+        let st = self.session.documents().get(index)?;
         let key = (st.uid, st.revision);
         if let Some((k, b)) = self.canvas.selection_bounds
             && k == key

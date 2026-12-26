@@ -15,6 +15,9 @@
 //!   forms in it are read by these rules too, but nothing other than its drawings is placed: it holds
 //!   only drawings when each alternate content in it has a form of drawings before its first form of
 //!   something else that could be taken, and that form isn't taken even when no drawing can be read.
+//! - Forms next to each other that hold only drawings are those of one drawing
+//!   ([`super::pictures::Drawings::read_forms`]): when the pictures of the one taken only fill shapes,
+//!   the text boxes can be those of a later one, and the pictures too when none of its own can be read.
 //! - Elements that aren't read, such as a page break, empty text or the mark of a comment, don't count
 //!   in either. Field characters and the marks of notes do.
 
@@ -75,6 +78,34 @@ fn is_drawn(form: &El) -> bool {
     form.attr("Requires") == Some(OTHER) && drawings(form).is_some_and(|n| n > 0)
 }
 
+/// Is `form`, one that can be taken, a form of the drawing that the ones next to it are forms of? It holds
+/// drawings, and nothing else can be placed of it. A form whose namespaces are read and that holds
+/// alternate content is read for itself, since something else in that can be placed.
+fn is_one_drawing(form: &El) -> bool {
+    is_drawn(form) || (!form.elements().any(is_alternate) && drawings(form).is_some_and(|n| n > 0))
+}
+
+/// The forms of the alternate content `n`, in a form of a drawing, that are read: those that hold
+/// drawings, up to the first one of something else that would be taken, or to an empty one that is.
+pub(super) fn drawn_forms(n: &El) -> Vec<&El> {
+    let mut drawn = vec![];
+    for form in forms(n) {
+        let read = is_read(form);
+        if !read && form.attr("Requires") != Some(OTHER) {
+            continue;
+        }
+        match drawings(form) {
+            Some(0) if read && drawn.is_empty() => break,
+            Some(0) => {}
+            Some(_) => drawn.push(form),
+            None if read => break,
+            // A Choice of other namespaces with anything else isn't taken.
+            None => {}
+        }
+    }
+    drawn
+}
+
 /// The child elements of `n`, with those of the form taken in the place of alternate content.
 pub(super) fn contents(n: &El) -> impl Iterator<Item = &El> {
     let mut open = vec![n.elements()];
@@ -109,22 +140,16 @@ impl<'a> Reader<'a> {
     pub(super) fn alternate(&mut self, n: &'a El, chars: Chars) -> Held {
         let before = self.left_out();
         let (mut held, mut first) = (Held::Nothing, None);
-        for form in forms(n) {
-            let read = if is_read(form) {
-                // Only drawings are placed of a Choice of other namespaces that this is in, and none of
-                // the forms after this one.
-                if self.only_drawings && drawings(form).is_none() {
-                    break;
-                }
-                self.run_content(form, chars)
-            } else if !self.skipped(&chars) && is_drawn(form) {
-                let outer = std::mem::replace(&mut self.only_drawings, true);
-                let read = self.run_content(form, chars);
-                self.only_drawings = outer;
-                // It isn't taken when the forms in it place nothing.
-                read.max(Held::Unread)
+        // The drawings of text that isn't shown aren't read.
+        let shown = !self.skipped(&chars);
+        let mut forms = forms(n).filter(|form| is_read(form) || (shown && is_drawn(form))).peekable();
+        while let Some(form) = forms.next() {
+            let read = if shown && is_one_drawing(form) {
+                let rest = std::iter::from_fn(|| forms.next_if(|form| is_one_drawing(form)));
+                let found = self.pictures.read_forms(std::iter::once(form).chain(rest).collect());
+                self.found(found, chars)
             } else {
-                continue;
+                self.run_content(form, chars)
             };
             // An empty form after one that can't be read doesn't stand for it.
             if read == Held::Read || held.max(read) == Held::Nothing {

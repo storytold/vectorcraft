@@ -387,6 +387,23 @@ fn one_dialog_at_a_time_document_by_document() {
     assert_eq!(family(&app).as_deref(), Some("Beta Missing Family"));
 }
 
+/// A question that comes while a drag or typing is under way waits for its end.
+#[test]
+fn the_question_does_not_cut_into_an_edit() {
+    let root = folder("edit");
+    let mut app = app_for(&root);
+    let a = root.join("a.vectorcraft");
+    save_doc(&mut app, &a, "Alpha Missing Family", false);
+    open(&mut app, &a);
+    app.session.begin_interaction("Typing").unwrap();
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.len() == 1);
+    assert!(!waiting(&mut app), "requests go on meanwhile");
+    app.session.cancel_interaction().unwrap();
+    pump(&mut app);
+    assert_eq!(family(&app).as_deref(), Some("Alpha Missing Family"));
+}
+
 /// Another dialog opened over the Missing Fonts dialog (Import PDF for a PDF opened after the
 /// document) leaves the question on the stack under it, and it is the open one again once that
 /// closes.
@@ -433,6 +450,33 @@ fn generic_families_are_not_asked_about() {
     assert!(listed.as_array().unwrap().iter().any(|f| f["family"] == "sans-serif"), "{listed}");
     pump(&mut app);
     assert!(!app.any_dialog_open() && !is_open::<MissingFontsDialog>(&app) && app.ui.pending_fonts.is_empty());
+}
+
+#[test]
+fn a_search_folder_keeps_the_setters_read_roots_through_confirmation() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let root = folder("denied-search");
+    let allowed = root.join("allowed");
+    std::fs::create_dir(&allowed).unwrap();
+    let roots = AutomationRoots::new(&[&allowed], &[]).unwrap().unwrap();
+    let mut app = app_for(&root);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("text.create", json!({"x": 10, "y": 40, "text": "Gone", "font": "Denied Search Fixture"})).unwrap();
+    app.run("ui.missingFontsDialog", json!({})).unwrap();
+    confine(Some(&roots), || set_field(&app, "searchFolder", json!(root.to_string_lossy()))).unwrap();
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.confirm", json!({}));
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("outside the read root"), "{reply}");
+    pump(&mut app);
+    assert!(app.ui.dialog_search.is_none());
+
+    assert!(answer_ok(&mut app));
+    assert!(app.ui.status.contains("outside the read root"), "{}", app.ui.status);
+    assert!(app.ui.dialog_search.is_none());
 }
 
 /// A `searchFolder` whose search doesn't start is dropped from the dialog: OK doesn't try it

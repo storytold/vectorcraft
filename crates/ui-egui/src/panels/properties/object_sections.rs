@@ -104,6 +104,13 @@ pub(super) fn selected_objects_on_path(app: &VectorcraftApp) -> Option<ObjectsOn
     out
 }
 
+/// Whether Detach can take an object off the path, when every selected object is an Objects on Path
+/// group; `None` with any other selection. The Contextual Task Bar offers the Objects on Path tool's
+/// Detach and Expand by it.
+pub(crate) fn objects_on_path_detachable(app: &VectorcraftApp) -> Option<bool> {
+    selected_objects_on_path(app).map(|oop| oop.detachable)
+}
+
 /// What the Rotate field edits, as its edit target: the document, how many times File › Revert
 /// and Undo or Redo and other rollbacks replaced its content (after which a node id can name
 /// another object), and the selected Objects on Path groups in id order. The field drops a value

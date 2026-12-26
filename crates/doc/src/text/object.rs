@@ -1,6 +1,7 @@
 use super::area::{AreaOptions, PathAlign, PathEffect};
 use super::char_style::CharStyle;
 use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
+use super::fragment::round_drawn_length;
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
@@ -60,15 +61,21 @@ impl TextObject {
         Some(style)
     }
 
-    /// Bakes the object's scale ([`style_scale`]) into character attributes and removes that
-    /// scale from `xf`, so panels show document-point sizes without a separate transform factor.
+    /// Bakes the object's scale ([`style_scale`]) into character attributes, the lengths of its
+    /// paragraphs and its area or path options, and removes that scale from `xf`, so panels show
+    /// document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
     /// keep the size they are drawn at.
     ///
+    /// Vertical type keeps any stretch in `xf`: across the column it makes letters that lie on their
+    /// side taller and characters that stand upright wider, so no one Horizontal Scale gives both.
+    ///
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
     /// non-uniform scale of the path would move, and a uniform one keeps.
+    /// Area type with an inset and type with inline graphics do too: an inset is one value for four
+    /// sides, and an inline graphic keeps its own proportions.
     pub fn scale_text_attributes(&mut self) -> bool {
         matches!(self.try_scale_text_attributes(), Ok(true))
     }
@@ -96,7 +103,12 @@ impl TextObject {
         if sx <= 1e-12 || sy <= 1e-12 {
             return Ok(false);
         }
-        if matches!(self.kind, TextKind::OnPath { .. }) {
+        if self.vertical || matches!(self.kind, TextKind::OnPath { .. }) {
+            scale.horizontal = 1.0;
+            sx = sy;
+        }
+        let inset = matches!(self.kind, TextKind::Area { .. }) && self.area.inset > 0.0;
+        if inset || self.runs.iter().any(|run| run.inline.is_some()) {
             scale.horizontal = 1.0;
             sx = sy;
         }
@@ -137,6 +149,28 @@ impl TextObject {
         }
         for (run, style) in self.runs.iter_mut().zip(baked) {
             run.style = style;
+            if let Some(inline) = &mut run.inline {
+                inline.baseline_shift = round_drawn_length(inline.baseline_shift * scale.points);
+            }
+        }
+        let across = scale.points * scale.horizontal;
+        let (along, between) = if self.vertical { (scale.points, across) } else { (across, scale.points) };
+        // A paragraph that only implicit tab stops would change keeps the standard grid when no tab
+        // goes to one, as new type of its size has it.
+        let tabs = self.runs.iter().any(|run| run.text.contains('\t'));
+        for para in self.para_styles_mut() {
+            let before = para.clone();
+            para.scale_lengths(along, between);
+            if !tabs && para.list.is_none() && (ParaStyle { default_tab_interval: None, ..para.clone() }) == before {
+                *para = before;
+            }
+            para.keep_spacing_in_range();
+        }
+        self.normalize_paras();
+        match self.kind {
+            TextKind::Area { .. } => self.area.scale_lengths(along, between),
+            TextKind::OnPath { .. } => self.path_spacing = round_drawn_length(self.path_spacing * scale.points),
+            TextKind::Point => {}
         }
         self.xf *= Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
         match &mut self.kind {
@@ -450,6 +484,47 @@ impl TextObject {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
     }
+    /// The box in text space of the letters of area type or type on a path, which can stand out of
+    /// the frame or away from the path that [`Self::bounds`] measures: their ink ([`Self::ink`]),
+    /// or the laid-out lines ([`Self::cached_bounds`]) when the ink was not measured with them.
+    /// `None` for point type, whose bounds hold its letters, for type not laid out yet, and when
+    /// nothing draws.
+    pub fn letters_box(&self) -> Option<Rect> {
+        if matches!(self.kind, TextKind::Point) {
+            return None;
+        }
+        self.ink().unwrap_or(self.cached_bounds).filter(|b| b.width() > 0.0 || b.height() > 0.0)
+    }
+    /// How far, in document space, the letters of area type or type on a path can stand from the
+    /// box of the frame or path ([`Self::letters_box`], [`Self::bounds`]), in any direction, with all
+    /// that their strokes and fills can paint ([`Self::char_paint_reach`]). 0 when they stay in it.
+    pub fn letters_past_bounds(&self) -> f64 {
+        let (Some(letters), Some(b)) = (self.letters_box(), self.bounds()) else { return 0.0 };
+        let o = self.char_paint_reach();
+        let l = self.xf.transform_rect_bbox(letters).inflate(o, o);
+        Vec2::new((b.x0 - l.x0).max(l.x1 - b.x1).max(0.0), (b.y0 - l.y0).max(l.y1 - b.y1).max(0.0)).hypot()
+    }
+    /// Can letters of area type paint outside its frame ([`Self::letters_box`], with
+    /// [`Self::char_paint_reach_local`])? Taken to be so in a frame that is not an upright rectangle in
+    /// text space, whose edges the letters can cross inside its box, and for type on a path with
+    /// letters, which stand beside the path. `false` for point type. Unlike
+    /// [`Self::letters_past_bounds`], the answer is the same however the type is turned.
+    pub(crate) fn letters_leave_frame(&self) -> bool {
+        use craft_geom::Shape;
+        let Some(letters) = self.letters_box() else { return false };
+        match &self.kind {
+            TextKind::Point => false,
+            TextKind::OnPath { .. } => true,
+            TextKind::Area { frame } => {
+                let o = self.char_paint_reach_local();
+                frame.bounds().is_none_or(|b| {
+                    // A rectangle is as large as its box.
+                    let upright = frame.subpaths.len() == 1 && (frame.to_bezpath().area().abs() - b.area()).abs() <= b.area() * 1e-6;
+                    !upright || b.union(letters.inflate(o, o)) != b
+                })
+            }
+        }
+    }
     /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
     /// type of blanks alone, or type none of whose lines fit its frame.
     fn draws_characters(&self) -> bool {
@@ -465,10 +540,26 @@ impl TextObject {
             .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
             .fold(0.0, f64::max)
     }
+    /// How far the characters' strokes paint past their glyphs in text space.
+    pub fn char_stroke_outset_local(&self) -> f64 {
+        self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max)
+    }
+    /// How far the characters' strokes ([`Self::char_stroke_outset_local`]) and outward contour fills
+    /// paint past their glyphs in text space.
+    pub(crate) fn char_paint_outset_local(&self) -> f64 {
+        self.char_stroke_outset_local().max(self.char_fill_outset())
+    }
+    /// How much farther than their outsets ([`crate::CharStyle::stroke_outset`]) the characters'
+    /// strokes can paint, in text space: their miter spikes and the corners of square caps
+    /// ([`StrokeLayer::reach`]). 0 without a stroke.
+    pub(crate) fn char_stroke_spike_local(&self) -> f64 {
+        let strokes = self.runs.iter().map(|r| &r.style).filter(|s| s.has_stroke());
+        strokes.map(|s| s.stroke_layer().reach() - s.stroke_outset()).fold(0.0, f64::max)
+    }
     /// The horizontal and vertical visual margins of the character strokes. The transform maps
     /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
     pub fn char_stroke_outsets(&self) -> Vec2 {
-        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let margin = self.char_stroke_outset_local();
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
     }
@@ -664,6 +755,23 @@ impl TextObject {
                 true
             })
     }
+    /// Scale both direction handles of anchor `ai` of subpath `si` of type on a path's path by one
+    /// factor, the one that takes the out (`out`) or in handle to the point of its line nearest
+    /// `pos` in document space ([`crate::handles::handle_factor`]). False, changing nothing, as
+    /// [`Self::set_path_handle`], and for a handle with no length.
+    pub fn scale_path_handles(&mut self, (si, ai): (usize, usize), out: bool, pos: Point) -> bool {
+        let xf = self.xf;
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|path, _| {
+                let Some(a) = path.anchor_mut(si, ai) else { return false };
+                // The factor is the page's. Scaling along a line is the same in text space, so the
+                // stored handles take it as they are and the stored anchor keeps its exact place.
+                let factor = crate::handles::handle_factor(a.transform(xf), out, pos);
+                let Some(scaled) = factor.and_then(|f| crate::handles::scaled_by(*a, f)) else { return false };
+                *a = scaled;
+                true
+            })
+    }
     /// Replace type on a path's path with `path`, given in document space; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
@@ -761,6 +869,23 @@ impl crate::Node {
             }
         });
     }
+
+    /// Keeps the strokes [`Self::transform`] scales in this object and all it holds (opacity-mask
+    /// art included) within the ranges a document takes
+    /// ([`crate::Appearance::keep_strokes_in_range`]): the objects' own and those of type paths. An
+    /// importer calls it after it scales the art. A character's stroke is at the size of its type,
+    /// whose transform scales it. It recurses through the art, as [`Self::keep_values_in_range`]
+    /// does.
+    pub fn keep_strokes_in_range(&mut self) {
+        crate::placed_document::each_mut(self, &mut |n| {
+            n.appearance.keep_strokes_in_range();
+            if let crate::NodeKind::Text(t) = &mut n.kind
+                && let Some(paint) = t.type_path_paint.as_deref_mut()
+            {
+                paint.keep_strokes_in_range();
+            }
+        });
+    }
 }
 
 impl crate::Document {
@@ -785,12 +910,13 @@ impl crate::Document {
     }
 
     /// The character dimensions, indents, paragraph spacing and tab stops of the character and
-    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's.
+    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's, and a
+    /// null miter limit of a character style as the number type reads it as.
     fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
-        for def in self.char_styles.iter_mut() {
-            let num = |k: &str| def.attrs.get(k).and_then(serde_json::Value::as_f64);
+        for attrs in self.char_styles.iter_mut().map(|s| &mut s.attrs).chain(self.para_styles.iter_mut().map(|s| &mut s.char_attrs)) {
+            let num = |k: &str| attrs.get(k).and_then(serde_json::Value::as_f64);
             let mut st = CharStyle { leading: num("leading"), ..CharStyle::default() };
             st.size = num("size").unwrap_or(st.size);
             st.h_scale = num("h_scale").unwrap_or(st.h_scale);
@@ -814,7 +940,7 @@ impl crate::Document {
                 ("warichuCharsAfter", super::WARICHU_BREAK_CHARS, 1.0),
             ];
             for (key, range, default) in whole {
-                if let Some(old) = def.attrs.get_mut(key)
+                if let Some(old) = attrs.get_mut(key)
                     && old.is_number()
                     && old.as_u64().is_none_or(|v| !range.contains(&u8::try_from(v).unwrap_or(u8::MAX)))
                 {
@@ -823,6 +949,12 @@ impl crate::Document {
                     // Within the range's u8 bounds after the clamp, so the cast keeps the value.
                     *old = (v as u8).into();
                 }
+            }
+            // JSON holds an infinite miter limit as null, which type reads as the largest one.
+            if let Some(limit) = attrs.get_mut("stroke_miter_limit")
+                && limit.is_null()
+            {
+                *limit = (*super::CHAR_MITER_LIMIT.end()).into();
             }
             let kept = [
                 ("warichuGap", Some(st.warichu_gap)),
@@ -841,7 +973,7 @@ impl crate::Document {
                 ("leading", st.leading),
             ];
             for (k, v) in kept {
-                if let Some(old) = def.attrs.get_mut(k)
+                if let Some(old) = attrs.get_mut(k)
                     && old.is_number()
                     && old.as_f64() != v
                 {
@@ -936,7 +1068,7 @@ fn transformed_bounds(path: &PathData, xf: Affine) -> Option<Rect> {
 /// Does `xf` keep angles and scale every direction alike, without flattening? The canvas paints
 /// character strokes as strokes only under such a transform, and outlines them otherwise
 /// (`paint_type_piece` in the effects crate).
-fn is_similarity(xf: Affine) -> bool {
+pub(crate) fn is_similarity(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     let (x, y) = (a.hypot(b), c.hypot(d));
     let tol = 1e-9 * x.max(y);

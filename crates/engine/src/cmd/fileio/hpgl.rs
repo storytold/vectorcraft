@@ -134,8 +134,10 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let doc = &*doc.without_edit_modes();
     let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
+    let brushes = vectorcraft_brush::BrushLookup::default();
     if use_artboards == Some(false)
-        && let Some((art, q)) = super::encode::art_page(C, doc, p, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, n))?
+        && let Some((art, q)) =
+            super::encode::art_page(C, format.id, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);
@@ -186,5 +188,6 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>) -> 
     }
     let regions: Vec<craft_geom::Rect> = enc.files.iter().filter_map(|(b, _)| b.and_then(|b| doc.artboards.get(b))).map(|a| a.rect).collect();
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
+    enc.areas = Some(regions);
     Ok(enc)
 }

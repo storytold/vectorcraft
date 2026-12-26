@@ -187,8 +187,8 @@ impl ThumbSource<NavKey> for NavThumbs {
 
 /// The region (artboards, and the art unless `artboard_only`, with a margin) to show `doc` (`uid`
 /// at `revision`) in, without the template layers the picture leaves out; the art bounds walk the
-/// whole document, so the last one is kept in `cache` per revision. While `busy` (a drag) the last one of the document stays: the picture held for
-/// the drag was made for it.
+/// whole document, so the last one is kept in `cache` per revision. While `busy` (a drag) the last
+/// one of the document stays: the picture held for the drag was made for it.
 fn region(doc: &vectorcraft_doc::Document, uid: u64, revision: u64, artboard_only: bool, busy: bool, cache: &mut CanvasCache) -> DRect {
     let key = (uid, revision, artboard_only);
     if let Some((k, r)) = cache.nav_region
@@ -315,15 +315,19 @@ mod tests {
         assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
     }
 
-    /// The navigator fits the art its picture draws, not the template layers it leaves out.
+    /// The navigator fits the art its picture draws, not the template layers it leaves out, also in a
+    /// layer with a fill.
     #[test]
     fn the_navigator_region_leaves_template_layers_out() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        let mut fitted =
-            |template, uid, artboard_only| region(&crate::testing::art_with_far_layers(template), uid, 1, artboard_only, false, &mut app.canvas);
-        let artboard = fitted(true, 1, true);
-        assert_eq!(fitted(true, 1, false), artboard, "the art drawn is on the artboard");
-        assert!(fitted(false, 2, false).x1 > 900.0, "ordinary layers are measured");
+        let mut fitted = |doc, uid, artboard_only| region(&doc, uid, 1, artboard_only, false, &mut app.canvas);
+        let artboard = fitted(crate::testing::art_with_far_layers(true), 1, true);
+        assert_eq!(fitted(crate::testing::art_with_far_layers(true), 1, false), artboard, "the art drawn is on the artboard");
+        assert!(fitted(crate::testing::art_with_far_layers(false), 2, false).x1 > 900.0, "ordinary layers are measured");
+        let template = fitted(crate::testing::filled_layer_past_the_artboard(true), 3, false).x1;
+        assert!(template < 20.0, "the template square is not measured: {template}");
+        let ordinary = fitted(crate::testing::filled_layer_past_the_artboard(false), 4, false).x1;
+        assert!(ordinary > 80.0, "an ordinary sublayer's square is: {ordinary}");
     }
 
     /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.

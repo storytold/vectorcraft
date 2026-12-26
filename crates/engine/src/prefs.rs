@@ -121,7 +121,9 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
@@ -156,6 +158,13 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
+    /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
+    pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -255,9 +264,9 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
-    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
-    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
-    /// default); off, Shift+Alt adds an anchor point like Alt.
+    /// Stored for older preferences files and scripts; nothing reads it. Shift+Alt with the Scissors
+    /// tool always splits an open path's variable-width profile between the two pieces or rotates a
+    /// closed path's profile, so widths stay in place.
     pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
@@ -277,6 +286,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -284,6 +299,14 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -361,7 +384,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,
@@ -377,7 +401,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -387,6 +414,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
     pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -414,6 +443,10 @@ pub struct Prefs {
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
     /// `fonts_folder_confined` for `plugins_folder`.
@@ -437,7 +470,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
-    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
+    /// contrast the system's settings ask for.
     pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -472,7 +506,7 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -534,9 +568,10 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
@@ -883,6 +918,9 @@ pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
 
+/// The range of the Convert to Artboards Offset, in points (VectorCraft's own values).
+pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
+
 /// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
@@ -947,6 +985,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -997,6 +1041,8 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1040,8 +1086,11 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1098,7 +1147,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
@@ -1106,6 +1155,7 @@ impl Default for Prefs {
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,
+            snap_moved_tangent: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
@@ -1123,6 +1173,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,

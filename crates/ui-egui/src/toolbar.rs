@@ -14,7 +14,7 @@ use craft::behavior::overlay::Side;
 use craft::behavior::{EditEvent, IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
-use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
+use craft::ui::buttons::{Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
@@ -364,13 +364,14 @@ fn strip_tools(app: &VectorcraftApp, parent: &Owner, first: &str) -> Vec<&'stati
     groups_of(app, parent).into_iter().find(|g| g.first().is_some_and(|f| *f == first)).unwrap_or_default()
 }
 
-/// The dock grid of the rail panel `owner`: a cell for each tool slot, command button and a custom toolbar's Edit Toolbar button.
-/// The Tools panel keeps its actions in the host footer. The rail draws at the chrome's density.
+/// The dock grid of the rail panel `owner`: a cell for each tool slot and command button, and for a custom toolbar's
+/// Edit Toolbar and + buttons, so the widest toolbar of icons holds all of them in one row. The Tools panel keeps its
+/// actions in the host footer. The rail draws at the chrome's density.
 pub(crate) fn dock_grid(app: &VectorcraftApp, owner: &Owner) -> DockGrid {
     let cells = match owner {
         Owner::Strip(parent, first) => strip_tools(app, parent, first).len(),
         Owner::Tools => groups_of(app, owner).len(),
-        Owner::Toolbar(id) => groups_of(app, owner).len() + 1 + bar_of(&app.ui, *id).map_or(0, |bar| bar.commands.len()),
+        Owner::Toolbar(id) => groups_of(app, owner).len() + 2 + bar_of(&app.ui, *id).map_or(0, |bar| bar.commands.len()),
     };
     DockGrid::rail(cells).density(rail_density(app, owner))
 }
@@ -446,8 +447,21 @@ pub(crate) fn with_rail_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) ->
     }
     let regular = StyleCx::of_env(ui.ctx(), &env).control().height;
     let height = (regular * f32::from(density.percent()) / 100.0).round();
+    with_button_side(ui, &env, height, body)
+}
+
+/// Shows `body`, icon buttons in the footer of a toolbar made with New Toolbar, as large as the rail's own buttons, so
+/// they stand in its columns and in its row.
+pub(crate) fn with_cell_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let env = Env::of(ui);
+    let side = env.get::<RailDensity>().button(&env.tokens);
+    with_button_side(ui, &env, side, body)
+}
+
+/// Shows `body` with its icon buttons `height` on a side.
+fn with_button_side<R>(ui: &mut Ui, env: &Env, height: f32, body: impl FnOnce(&mut Ui) -> R) -> R {
     // A rail's footer draws its glyphs at the rail's own side, `size.icon.lg`.
-    let glyph = sized_glyph(env.tokens.size.icon.lg, density, height);
+    let glyph = sized_glyph(env.tokens.size.icon.lg, env.get::<RailDensity>(), height);
     let row = height.clamp(1.0, f32::from(u8::MAX)) as u8;
     with_values(
         ui,
@@ -726,6 +740,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
     let own_bar = !matches!(owner, Owner::Strip(..));
+    let bar = match &owner {
+        Owner::Toolbar(id) => Some(*id),
+        _ => None,
+    };
+    let looks = bar.map(|id| crate::custom_toolbars::command_looks(app, ui, id)).unwrap_or_default();
     // A Learn link's tool on this rail wears the mark; the pass that shows the rail scrolls its slot into view and opens
     // its flyout, once.
     let home = Home::Rail(&owner);
@@ -734,12 +753,12 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // that shows the rail.
     let measuring = craft::ui::runtime::measure::active(ui.ctx());
     let reveal = (matches!(at, GroupAt::Show(_)) && !measuring).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
-    // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
-    // scroll bar with the pointer away too, so the hidden tools can be found.
+    // The current tool shows on as every other icon button does. A rail too short for its tools shows its scroll bar
+    // with the pointer away too, so the hidden tools can be found.
     let mut rail = ToolRail::new(name, &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
-        .active_look(ActiveLook::Pressed)
+        .active_look(crate::theme::active_look(&app.session.prefs, Some(ui.ctx())))
         .density(density)
         .bar_at_rest();
     if let Some(tool) = &located {
@@ -764,10 +783,14 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if edited {
         rail = rail.editing();
     }
-    let bar = match &owner {
-        Owner::Toolbar(id) => Some(*id),
-        _ => None,
-    };
+    // The buttons under a custom toolbar's tools count for its columns, and stand in its row where that holds them all.
+    if bar.is_some() {
+        let (cells, only_cells) = crate::custom_toolbars::footer_cells(&looks);
+        rail = rail.footer_cells(cells);
+        if only_cells {
+            rail = rail.footer_in_row();
+        }
+    }
     let measured = matches!(at, GroupAt::Measure(_));
     // Where the dock shows the toolbar, for an Add Tool… menu that opens beside it.
     let placed = match at {
@@ -781,7 +804,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
                 bottom_controls(app, ui, footer);
                 tools_edit = search_and_edit_buttons(app, ui, footer);
             } else if let Some(id) = bar {
-                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured, placed);
+                crate::custom_toolbars::add_menu(app, ui, id, &looks, footer.columns, measured, placed);
             }
         });
     };
@@ -867,8 +890,11 @@ fn not_under_home(app: &VectorcraftApp, id: &str) -> Result<(), String> {
 /// tools' are Type on a Path Options for the selected type on a path. Of the add-ons' tools, the
 /// Anchor Eraser Brush, Extend Path and Tangent Circle tools' are their options dialogs; the Corner
 /// and Shared Edge Merge tools' are the Anchor Inspector, the Parametric Shape tool's the
-/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel.
+/// Parametric Shape panel and the Smart Pen tool's the Smart Pen panel; the panel shows the first
+/// of the tool's options with the keyboard focus on it ([`crate::addons::options_focus`]).
 pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::Value, String> {
+    use crate::addons::options_focus;
+    use vectorcraft_tools::addons::{corner_tool, parametric_shape, shared_edge, smart_pen};
     match tool {
         "dimension" => crate::dialogs::dimension::open(app),
         "hand" | "zoom" | "rotateView" => {
@@ -892,7 +918,7 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         }
         vectorcraft_tools::select_by_path::ID => crate::dialogs::select_by_path_options::open(app),
         // The Gradient and Magic Wand tools: their panels.
-        "gradient" | "magicWand" => crate::panel_docking::reveal_panel(app, tool),
+        "gradient" | "magicWand" => crate::panel_docking::reveal_tool_panel(app, tool),
         "artboard" => crate::dialogs::artboard_options::open(app),
         "eyedropper" => {
             crate::dialogs::eyedropper::open(app);
@@ -973,12 +999,12 @@ pub fn open_options(app: &mut VectorcraftApp, tool: &str) -> Result<serde_json::
         _ if crate::addons::pathtools::has_options(tool) => crate::addons::pathtools::open_options(app, tool),
         // The add-on tools whose options are in a panel: the Corner and Shared Edge Merge tools' in
         // the Anchor Inspector, the Parametric Shape tool's in the Parametric Shape panel and the
-        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show.
-        vectorcraft_tools::addons::corner_tool::ID | vectorcraft_tools::addons::shared_edge::ID => {
-            crate::panel_docking::reveal_panel(app, crate::addons::pathtools::ID)
-        }
-        vectorcraft_tools::addons::parametric_shape::ID => crate::panel_docking::reveal_panel(app, crate::addons::pathtools::shape::ID),
-        vectorcraft_tools::addons::smart_pen::ID => crate::panel_docking::reveal_panel(app, crate::addons::pen::ID),
+        // Smart Pen tool's in the Smart Pen panel, the panels their menu items show. The first of
+        // the tool's options takes the keyboard focus.
+        corner_tool::ID => options_focus::show(app, corner_tool::ID, crate::addons::pathtools::ID),
+        shared_edge::ID => options_focus::show(app, shared_edge::ID, crate::addons::pathtools::ID),
+        parametric_shape::ID => options_focus::show(app, parametric_shape::ID, crate::addons::pathtools::shape::ID),
+        smart_pen::ID => options_focus::show(app, smart_pen::ID, crate::addons::pen::ID),
         // A plug-in's tool: the parameters its manifest declares.
         _ if plugin_options(tool) => crate::dialogs::plugin::open_tool(app, tool),
         _ if vectorcraft_tools::tool_info(tool).is_none() => Err(format!("unknown tool `{tool}`")),

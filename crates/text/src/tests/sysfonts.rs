@@ -40,6 +40,7 @@ fn concurrent_fallback_lookups_all_find_the_installed_face() {
                 .collect();
             workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
         });
+        // test-lint: allow all-unguarded faces holds the answer of each of the 16 workers
         assert!(
             faces.iter().all(|face| face.as_ref().is_some_and(|face| face.family == "Concurrent Sans")),
             "{} of 16 lookups missed the installed face",
@@ -130,11 +131,21 @@ fn steady_fonts_hold_back_other_threads_hyphenation_changes() {
 /// Whether the first `ask` that the thread `id` made of the font gate waited, once the thread has
 /// made it; `None` when `finished` says the thread ended without making it.
 fn first_decision(id: std::thread::ThreadId, ask: GateAsk, finished: impl Fn() -> bool) -> Option<bool> {
-    loop {
+    let mut waits = None;
+    wait_until("the thread to ask the font gate", || {
         let done = finished();
-        let waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
-        if waits.is_some() || done {
-            return waits;
+        waits = crate::test_fonts::gate_decisions().iter().find(|(t, a, _)| *t == id && *a == ask).map(|(_, _, waits)| *waits);
+        waits.is_some() || done
+    });
+    waits
+}
+
+/// Waits until `done` gives true, and fails when it is still false after two minutes.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        if start.elapsed().as_secs() >= 120 {
+            panic!("waited two minutes for {what}");
         }
         std::thread::yield_now();
     }
@@ -196,9 +207,7 @@ fn a_first_scan_does_not_wait_for_steady_fonts() {
     std::thread::scope(|scope| {
         let scanning = scope.spawn(|| scanned.load_system_fonts());
         let id = scanning.thread().id();
-        while !scanning.is_finished() && !crate::test_fonts::font_changers().contains(&id) {
-            std::thread::yield_now();
-        }
+        wait_until("the scan to end or to wait for the guard", || scanning.is_finished() || crate::test_fonts::font_changers().contains(&id));
         let finished = scanning.is_finished();
         drop(steady);
         assert!(finished, "the first scan waited for the guard");
@@ -226,9 +235,7 @@ fn a_font_added_while_faces_are_published_is_added() {
     });
     let id = adding.thread().id();
     let changes = || crate::test_fonts::font_changers().iter().filter(|t| **t == id).count();
-    while !adding.is_finished() && changes() < 2 {
-        std::thread::yield_now();
-    }
+    wait_until("the adds to end or to wait for each other", || adding.is_finished() || changes() >= 2);
     assert!(adding.is_finished(), "the hook's add waited for the change around it");
     assert!(adding.join().unwrap() > 0);
     let families = db.families();
@@ -263,7 +270,7 @@ fn rename(mut data: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
 }
 
 /// The fonts in `faces` as one collection (TTC) file.
-pub(super) fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn collection(faces: &[Vec<u8>]) -> Vec<u8> {
     let mut out = b"ttcf".to_vec();
     out.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
     out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
@@ -1251,6 +1258,7 @@ fn wanted_fonts_match_as_resolve_finds_them() {
 
 /// A search reads only so much of a file: of a collection whose header gives 300 faces it reads
 /// the first 64, and a cap on the bytes read ends it early.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_search_reads_at_most_its_share_of_a_font_file() {
     use crate::fontdb::file_face_names_within;
@@ -1287,8 +1295,10 @@ fn a_search_reads_at_most_its_share_of_a_font_file() {
     // The header, 64 offsets and three faces.
     assert_eq!(file_face_names_within(&file, 64, 12 + 4 * 64 + 3 * per_face).len(), 3);
     let wanted = WantedFonts::new(&[WantedFont { family: FAMILY.into(), style: "Regular".into(), installed: None }]);
-    assert_eq!(wanted.provided_by(&file), [0]);
-    assert!(wanted.provided_by(&dir.join("No Such.ttf")).is_empty());
+    // The 64 faces a search reads of it.
+    let bytes = 12 + 4 * 64 + 64 * per_face;
+    assert_eq!(wanted.look_at(&file), LookedAt { fonts: vec![0], readable: true, too_long: false, bytes });
+    assert_eq!(wanted.look_at(&dir.join("No Such.ttf")), LookedAt::default());
 }
 
 /// A search reads a suitcase font only when its whole resource fork fits in the 8 MB a search reads
@@ -1308,12 +1318,12 @@ fn a_search_reads_a_suitcase_font_only_within_its_share() {
     assert_eq!(file_face_names_within(&suitcase, 64, len).len(), 1);
     assert!(file_face_names_within(&suitcase, 64, len - 1).is_empty());
     let wanted = WantedFonts::new(&[WantedFont { family: FAMILY.into(), style: "Regular".into(), installed: None }]);
-    assert_eq!(wanted.provided_by(&suitcase), [0]);
+    assert_eq!(wanted.look_at(&suitcase), LookedAt { fonts: vec![0], readable: true, too_long: false, bytes: len });
     // Past the 8 MB a search reads of one file.
     let mut big = fork;
-    big.resize((8 << 20) + 1, 0);
+    big.resize(WantedFonts::SEARCH_READ as usize + 1, 0);
     std::fs::write(suitcase.join("..namedfork/rsrc"), big).unwrap();
-    assert!(wanted.provided_by(&suitcase).is_empty());
+    assert_eq!(wanted.look_at(&suitcase), LookedAt { too_long: true, ..LookedAt::default() });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1375,12 +1385,42 @@ fn family_display_name_follows_show_font_names_in_english() {
     ]);
     let db = FontDb::with_font_dirs(vec![]);
     assert!(db.add_font(bytes) > 0);
-    assert_eq!(db.family_display_name("Hiragino Sans", true), "Hiragino Sans");
-    assert_eq!(db.family_display_name("Hiragino Sans", false), "ヒラギノ角ゴシック");
-    assert_eq!(db.family_display_name("ヒラギノ角ゴシック", false), "ヒラギノ角ゴシック");
-    assert_eq!(db.family_display_name("Source Sans 3", false), "Source Sans 3");
+    assert_eq!(db.family_display_name("Hiragino Sans", None), "Hiragino Sans");
+    assert_eq!(db.family_display_name("Hiragino Sans", Some("en")), "ヒラギノ角ゴシック");
+    assert_eq!(db.family_display_name("ヒラギノ角ゴシック", Some("en")), "ヒラギノ角ゴシック");
+    assert_eq!(db.family_display_name("Source Sans 3", Some("en")), "Source Sans 3");
     let face = db.face("ヒラギノ角ゴシック", "Regular").unwrap();
     assert_eq!(face.family, "Hiragino Sans");
+}
+
+/// A family named in several languages is labeled in the interface language, for a loaded font and
+/// for an installed one before a face of it is loaded.
+#[test]
+fn family_display_name_chooses_the_interface_language() {
+    const ZH_TW: u16 = 0x0404;
+    const ZH_CN: u16 = 0x0804;
+    let bytes = named(&[
+        (3, EN, 1, "Many Tongues"),
+        (3, EN, 2, "Regular"),
+        (3, EN, 6, "ManyTongues-Regular"),
+        (3, JA, 1, "多言語書体"),
+        (3, ZH_CN, 1, "多语字体"),
+        (3, ZH_TW, 1, "多語字體"),
+    ]);
+    let loaded = FontDb::with_font_dirs(vec![]);
+    assert!(loaded.add_font(bytes.clone()) > 0);
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-many-tongues", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("tongues.ttf"), bytes).unwrap();
+    let catalog = FontDb::with_font_dirs(vec![dir.clone()]);
+    for (source, db) in [("loaded", loaded), ("catalog", catalog)] {
+        for (language, expected) in [("ja", "多言語書体"), ("zh-hans", "多语字体"), ("zh-hant", "多語字體")] {
+            assert_eq!(db.family_display_name("Many Tongues", Some(language)), expected, "{source}, {language}");
+        }
+        assert_eq!(db.family_display_name("Many Tongues", None), "Many Tongues", "{source}: English requested");
+        assert_eq!(db.is_loaded("Many Tongues"), source == "loaded", "{source}: catalog names need no face loading");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// #2208: English-only typographic names must not hide a localized legacy family name.
@@ -1406,9 +1446,9 @@ fn family_display_name_falls_back_to_localized_legacy_names() {
         std::fs::write(dir.join("localized.ttf"), bytes).unwrap();
         let catalog = FontDb::with_font_dirs(vec![dir.clone()]);
         for (source, db) in [("loaded", loaded), ("catalog", catalog)] {
-            assert_eq!(db.family_display_name("SimSun", true), "SimSun", "{source}, case {case}: English requested");
-            assert_eq!(db.family_display_name("SimSun", false), expected, "{source}, case {case}: native requested");
-            assert_eq!(db.family_display_name("SimSun", true), "SimSun", "{source}, case {case}: switch back to English");
+            assert_eq!(db.family_display_name("SimSun", None), "SimSun", "{source}, case {case}: English requested");
+            assert_eq!(db.family_display_name("SimSun", Some("en")), expected, "{source}, case {case}: native requested");
+            assert_eq!(db.family_display_name("SimSun", None), "SimSun", "{source}, case {case}: switch back to English");
             assert_eq!(db.is_loaded("SimSun"), source == "loaded", "{source}, case {case}: catalog names need no face loading");
         }
         std::fs::remove_dir_all(dir).unwrap();

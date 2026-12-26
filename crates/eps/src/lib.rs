@@ -49,10 +49,12 @@ mod ppd;
 mod print;
 mod ps;
 mod scene;
+mod symbol_guides;
 mod tiff;
 
 pub use ai_editing::{
-    AiEditingOptions, AiEditingOutput, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing, private_data as ai_private_data,
+    AiEditingOptions, AiEditingOutput, AiVersion, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing,
+    private_data as ai_private_data,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
@@ -65,15 +67,36 @@ pub use import::{
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
-pub use print::{DataFormat, PrintFonts, PrintJob, PrintPage, print};
+pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
 
 use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {
+    static AI_LIMITS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    static AI_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Included EPS files parsed by open checks on this thread.
     pub(crate) static INCLUDED_EPS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run an import with small decoded-byte allowances so tests need no multi-GiB allocation.
+#[cfg(any(test, feature = "work-count"))]
+pub fn with_ai_decode_limits<T>(ordinary: u64, ceiling: u64, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u64, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AI_LIMITS.set(self.0);
+        }
+    }
+    let _restore = Restore(AI_LIMITS.replace(Some((ordinary, ceiling))));
+    run()
+}
+
+/// Attempts to decode an editing copy on this thread, including failed attempts.
+#[cfg(any(test, feature = "work-count"))]
+pub fn ai_decodes() -> usize {
+    AI_DECODES.get()
 }
 
 /// Included EPS files parsed by open checks on this thread, for tests that count work instead of timing it.
@@ -272,7 +295,9 @@ fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thu
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    let drawn = doc.with_open_fills_hidden();
+    let doc: &Document = &drawn;
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let page = scene::Scene::new(doc, opts).run();
     let mut setting_notes = vec![];

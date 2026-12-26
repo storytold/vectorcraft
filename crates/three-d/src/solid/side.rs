@@ -1,9 +1,9 @@
 //! Extrude & Bevel's side unrolled flat, for the graphics mapped onto it ([`super::Facet::surface`]).
 //!
-//! x runs along the outline of the solid's longest contour, through its corners and curves, and y
-//! runs from the front cap's edge toward the back cap's, across the bevels and the walls. Both are
-//! lengths in points: x along the art's own outline (the front cap's edge, or with a bevel carved
-//! into the shape the walls' outline), y along the outline's steps (the slant
+//! x runs along the outline of the solid's longest contour that is not a hole, through its corners
+//! and curves, and y runs from the front cap's edge toward the back cap's, across the bevels and
+//! the walls. Both are lengths in points: x along the art's own outline (the front cap's edge, or
+//! with a bevel carved into the shape the walls' outline), y along the outline's steps (the slant
 //! of each bevel step and the depth of the walls), before the twist and the taper, which carry the
 //! graphic with the side. x is 0 where the contour's top crosses the vertical line through the
 //! middle of its bounds and grows clockwise around the outline as the front is seen on the page, so
@@ -18,13 +18,15 @@ fn perimeter(ring: &[Point]) -> f64 {
     ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()).map(|(a, b)| a.distance(*b)).sum()
 }
 
-/// The ring of `rings` with the longest outline (the first of equal ones), which carries the side's
-/// graphics. `None` when no ring has a finite length above 0.
+/// The ring of `rings` (outer outlines enclosing positive area and holes negative,
+/// [`super::rings`]) with the longest outline that is not a hole's (the first of equal ones), which
+/// carries the side's graphics. `None` when no such ring has a finite length above 0.
 pub(super) fn longest(rings: &[&[Point]]) -> Option<usize> {
     rings
         .iter()
-        .map(|r| perimeter(r))
         .enumerate()
+        .filter(|(_, r)| signed_area(r) > 0.0)
+        .map(|(k, r)| (k, perimeter(r)))
         .filter(|(_, l)| l.is_finite() && *l > 0.0)
         .fold(None, |best: Option<(usize, f64)>, (k, l)| if best.is_some_and(|(_, top)| top >= l) { best } else { Some((k, l)) })
         .map(|(k, _)| k)

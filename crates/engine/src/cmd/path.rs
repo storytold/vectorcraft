@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); independent and symmetric cannot both be true, and link cannot go with either; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; with link false, at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             |s, p| on_canvas(s, p, "path.setHandle", set_handle)
         ),
@@ -402,25 +402,27 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(crate) fn move_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, false, "Move")
+    move_selected(s, p, None, false, "Move")
 }
 
-/// Transform Again of a move of direct-selected anchors by canvas offset (`drawn`).
-pub(crate) fn move_anchors_again(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, false, "Transform Again")
+/// Transform Again of a move of direct-selected anchors by canvas offset (`drawn`), with the
+/// selected ruler guides moved by `guides` instead when given.
+pub(crate) fn move_anchors_again(s: &mut Session, p: &Value, guides: Option<Vec2>) -> Result<Value> {
+    move_selected(s, p, guides, false, "Transform Again")
 }
 
 /// The arrow keys with direct-selected anchors or segments: as `path.moveAnchors`, except that a
-/// selected curved segment bends ([`SubPath::nudge_segment`]).
-pub(crate) fn nudge_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    move_selected(s, p, true, "Move")
+/// selected curved segment bends ([`SubPath::nudge_segment`]) and the selected ruler guides move
+/// by `guides`.
+pub(crate) fn nudge_anchors(s: &mut Session, p: &Value, guides: Vec2) -> Result<Value> {
+    move_selected(s, p, Some(guides), true, "Move")
 }
 
-/// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, and the
-/// objects selected whole. With `bend`, each selected curved segment bends instead and its anchors
-/// stay, except an anchor that also ends a selected straight segment, which moves with it. The undo
-/// step is `label`, or Reshape when a segment bends.
-fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<Value> {
+/// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
+/// selected whole, and its ruler guides (by `guides` when given). With `bend`, each selected curved
+/// segment bends instead and its anchors stay, except an anchor that also ends a selected straight
+/// segment, which moves with it. The undo step is `label`, or Reshape when a segment bends.
+fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     check_switches(p, &["patterns", "interpolate"], C)?;
@@ -433,6 +435,10 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     }
     let st = s.doc()?;
     let mut sel = st.selection.clone();
+    // The guides that move by an offset of their own; one moved along its own line stays as it is.
+    let by_guides = guides.unwrap_or(d);
+    let mut guides = std::mem::take(&mut sel.guides);
+    guides.retain(|&id| st.doc.ruler_guide(id).is_some_and(|g| g.moved(by_guides).pos != g.pos));
     // The move as each object is stored: the same for them all unless a blend turns some of them.
     let offset = |doc: &Document, id: NodeId| if drawn { stored_offset(doc, id, d) } else { d };
     let (held, bends) = if bend { held_segments(&st.doc, &mut sel, |id| offset(&st.doc, id)) } else { (false, vec![]) };
@@ -445,7 +451,7 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
         .collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
     let whole = sel.whole();
-    if held && bends.is_empty() && whole.is_empty() && sel.guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
+    if held && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
     }
     // Objects selected whole move as objects, and their pattern tiles move with them when
@@ -464,11 +470,14 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
                 sp.nudge_segment(seg, by);
             }
         }
+        for &guide in &guides {
+            doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
+        }
         Ok(())
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if sel.guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
+    if guides.is_empty() && snap_undoes(s, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
         return ok();
     }
     let transform_mesh = |doc: &Document, id| {
@@ -491,6 +500,9 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);
+        }
+        if by_guides != d {
+            options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
         }
         crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
     }
@@ -568,26 +580,23 @@ pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Resu
     Ok(on)
 }
 
-/// [`transform_selected`] on the active document's selection, as one undo step `label`. A
-/// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`], with `angled` for those turned to an angle). Returns the ids of the
-/// guide paths that adds and whether pixel alignment changed the edited art. With `drawn`, `xf` is a
-/// transform of what the canvas shows ([`stored_transform`]).
+/// [`transform_selected`] on the active document's selection, as one undo step `label`. The selected
+/// ruler guides change by `guides`, in the same step. Returns the ids of the guide paths that adds
+/// and whether pixel alignment changed the edited art. With `drawn`, `xf` is a transform of what
+/// the canvas shows ([`stored_transform`]).
 pub(crate) fn transform_anchors(
     s: &mut Session,
     label: &str,
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-    angled: vectorcraft_doc::AngledGuides,
+    guides: impl FnOnce(&mut Document, &mut Selection) -> Vec<NodeId>,
     drawn: bool,
 ) -> Result<(Vec<NodeId>, bool)> {
     let st = s.doc()?;
-    let sel = st.selection.clone();
+    let mut sel = st.selection.clone();
+    sel.guides.clear();
     let parts = if drawn { by_offset(&st.doc, &sel, xf, |doc, id| stored_transform(doc, id, xf)) } else { vec![(xf, sel.clone())] };
-    // As [`transform_selected`] tells a move apart, which moves the guides itself.
-    let c = xf.as_coeffs();
-    let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let whole = sel.whole();
     let frames: HashMap<_, _> = if drawn { drawn_transforms(&st.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let transform_mesh = |doc: &Document, id| {
@@ -609,8 +618,7 @@ pub(crate) fn transform_anchors(
             extent_targets.retain(|id| !sel.anchors.contains_key(id));
             extent_check.record(before, extent_targets);
         }
-        let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
-        Ok((guides, snapped))
+        Ok((guides(doc, live), snapped))
     };
     let held = if drawn { sel.objects.clone() } else { vec![] };
     let ((guides, snapped), refreshed) =
@@ -841,12 +849,83 @@ fn line_up_handles(a: &mut Anchor, out: bool, inn: bool) -> bool {
     true
 }
 
+/// The `at` param of `path.setHandle`: where the anchor goes, its handles with it, first.
+fn handle_at_param(p: &Value) -> Result<Option<Point>> {
+    match p.get("at").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => finite_numbers(v).map(|[x, y]| Some(Point::new(x, y))).ok_or_else(|| bad("path.setHandle", "`at` must be [x, y]")),
+    }
+}
+
+/// The `proportional` param of a command that places a direction handle: scale both handles by one
+/// factor ([`vectorcraft_doc::handles::scale_handles`]) that takes one of them toward `pos`. An error
+/// with another param that says where the other handle goes, and for a `pos` as far off as `link`
+/// refuses: one far across the handle's line would otherwise count as in place.
+pub(crate) fn is_proportional(p: &Value, pos: Point, cmd: &str) -> Result<bool> {
+    if !switch_or(p, "proportional", false, cmd)? {
+        return Ok(false);
+    }
+    for key in ["independent", "symmetric", "link"] {
+        if switch_or(p, key, false, cmd)? {
+            return Err(bad(cmd, format!("`{key}` and `proportional` cannot both be true")));
+        }
+    }
+    if !(pos.x.abs() < 1e9 && pos.y.abs() < 1e9) {
+        return Err(bad(cmd, "x and y must be finite"));
+    }
+    Ok(true)
+}
+
+/// The error for a handle that `proportional` cannot scale.
+pub(crate) fn no_handle_to_scale(cmd: &str) -> EngineError {
+    bad(cmd, "`proportional` scales a handle that has a length")
+}
+
+/// The error for a scaled handle that takes its path past the canvas.
+pub(crate) fn out_of_range(cmd: &str) -> EngineError {
+    bad(cmd, format!("coordinate out of range (limit ±{} pt)", crate::coord_limit()))
+}
+
+/// `path.setHandle` with `proportional`: both handles of the anchor, moved with it to `at` when
+/// given, take the factor that the dragged one takes along its line. Handles already there record
+/// no undo step.
+fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out: bool, pos: Point) -> Result<Value> {
+    const C: &str = "path.setHandle";
+    let at = handle_at_param(p)?;
+    let scaled = |mut a: Anchor| {
+        if let Some(to) = at {
+            a.translate(to - a.p);
+        }
+        vectorcraft_doc::handles::scale_handles(a, out, pos).ok_or_else(|| no_handle_to_scale(C))
+    };
+    if let Some(a) = anchor_of(s, id, si, ai)?
+        && scaled(a)? == a
+    {
+        return ok();
+    }
+    s.edit("Reshape", |d, _| {
+        super::draw2::with_anchor_path(d, id, |path| {
+            let a = path.anchor_mut(si, ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            *a = scaled(*a)?;
+            Ok(())
+        })?;
+        // A path that is not selected is not checked after the edit, and the other handle can go
+        // much farther than the point given.
+        if crate::sanity::objects_in_range(d, &[id]) { Ok(()) } else { Err(out_of_range(C)) }
+    })?;
+    ok()
+}
+
 fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing id"))?;
     let si = usize_opt(p, "subpath", "path.setHandle")?.unwrap_or(0);
     let ai = index_opt(p, "anchor", "path.setHandle")?.ok_or_else(|| bad("path.setHandle", "missing anchor"))?;
-    let out = str_param(p, "which") != Some("in");
     let pos = Point::new(f64_req(p, "x", "path.setHandle")?, f64_req(p, "y", "path.setHandle")?);
+    if is_proportional(p, pos, "path.setHandle")? {
+        let out = super::object::choice(p, "path.setHandle", "which", &["in", "out"])? != Some("in");
+        return scale_handle_pair(s, p, id, si, ai, out, pos);
+    }
+    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, "path.setHandle")? {
         return link_handle(s, p, id, si, ai, out, pos);
     }
@@ -858,10 +937,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
     // The other handle is mirrored only where a segment leaves the anchor on its side: at an open
     // end the handle moves as it would without `symmetric`.
     let symmetric = symmetric && has_segment(s, id, si, ai, !out)?;
-    let at = match p.get("at").filter(|v| !v.is_null()) {
-        None => None,
-        Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad("path.setHandle", "`at` must be [x, y]"))?),
-    };
+    let at = handle_at_param(p)?;
     // A handle already there, on an anchor already of the kind it would get, changes nothing and
     // records no undo step. The handle is compared directly: `set_handle` would recompute the
     // other handle of a smooth anchor, which need not give back the same value.
@@ -1334,6 +1410,32 @@ pub(super) fn paths_in(d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<Nod
     out.into_iter().collect()
 }
 
+/// Reverse the subpaths of path `n` that `flip` marks. The path is no live shape any more, and its
+/// strokes' width profiles and pen recordings and its connector's ends turn with it.
+pub(super) fn reverse_subpaths(n: &mut Node, flip: &[bool]) {
+    // The records are read before the path turns.
+    vectorcraft_doc::blend::reverse_stroke_records(n, flip);
+    if flip.first() == Some(&true)
+        && let Some(extras) = n.extras_if_any()
+    {
+        if let Some(connector) = &mut extras.connector {
+            std::mem::swap(&mut connector.start, &mut connector.end);
+        }
+        if let Some(delta) = &mut extras.port_segment_delta {
+            *delta = -*delta;
+        }
+    }
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
+        *live = None;
+        for (sp, f) in path.subpaths.iter_mut().zip(flip) {
+            if *f {
+                sp.reverse();
+            }
+        }
+    }
+}
+
 fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.reverse";
     let want = p.get("reversed").map(|v| v.as_bool().ok_or_else(|| bad(C, "`reversed` must be true or false"))).transpose()?;
@@ -1368,26 +1470,9 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let mut turned = Vec::new();
     for id in &ids {
         // A path that keeps its direction keeps its live shape too.
-        let Some(flip) = d.node(*id).and_then(Node::path_data).map(&flip_of).filter(|f| f.contains(&true)) else { continue };
-        // The stroke's width profile and pen recordings turn with the path, read before it turns.
+        let Some(flip) = d.node(*id).and_then(Node::path_data).map(flip_of).filter(|f| f.contains(&true)) else { continue };
         if let Some(n) = d.node_mut(*id) {
-            vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
-            if flip.first() == Some(&true)
-                && let Some(extras) = n.extras_if_any()
-            {
-                if let Some(connector) = &mut extras.connector {
-                    std::mem::swap(&mut connector.start, &mut connector.end);
-                }
-                if let Some(delta) = &mut extras.port_segment_delta {
-                    *delta = -*delta;
-                }
-            }
-        }
-        let path = path_mut(&mut d, *id)?;
-        for (sp, f) in path.subpaths.iter_mut().zip(&flip) {
-            if *f {
-                sp.reverse();
-            }
+            reverse_subpaths(n, &flip);
         }
         turned.push((*id, flip));
     }
@@ -1998,7 +2083,7 @@ fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut
 /// The undo step `label` of a join of the paths `ids`. `f` sees them all as the first one is stored,
 /// so their ends meet where the canvas shows them when a blend turns some of them. A path left over
 /// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
-fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
+pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut seen = BTreeSet::new();
     let turned: Vec<(NodeId, Affine)> = match ids.split_first() {
@@ -2073,7 +2158,13 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
 
 /// Join subpath `sa` of path `a` and subpath `sb` of path `b` oriented as [`join_two`] takes them
 /// (one subpath: close it). Returns what to select: the joined path, or its compound path.
-fn join_pair(d: &mut Document, (a, sa): (NodeId, usize), (b, sb): (NodeId, usize), r: (bool, bool), join_kind: Option<bool>) -> Result<NodeId> {
+pub(super) fn join_pair(
+    d: &mut Document,
+    (a, sa): (NodeId, usize),
+    (b, sb): (NodeId, usize),
+    r: (bool, bool),
+    join_kind: Option<bool>,
+) -> Result<NodeId> {
     if a == b {
         join_subpaths_in_node(d, a, (sa, sb), r, join_kind)?;
     } else {

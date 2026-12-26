@@ -318,6 +318,26 @@ impl V {
     }
 }
 
+/// Is `f` a color matrix that makes everything white and keeps its alpha? The cairo graphics library
+/// writes one around the art of each mask that stands for a group's opacity.
+pub(super) fn whitens(f: &Filter) -> bool {
+    let [p] = f.primitives() else { return false };
+    // A primitive with a region of its own cuts the art there.
+    p.rect() == f.rect()
+        && matches!(p.kind(), Kind::ColorMatrix(c)
+            if matches!(c.input(), Input::SourceGraphic | Input::SourceAlpha)
+                && matches!(c.kind(), ColorMatrixKind::Matrix(m) if m.as_slice() == WHITE))
+}
+
+/// The color matrix [`whitens`] finds, by rows: red, green, blue and alpha.
+#[rustfmt::skip]
+const WHITE: [f32; 20] = [
+    0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 1.0, 0.0,
+];
+
 /// σ of a blur with standard deviations `x`, `y` in a user space the document scales by the same
 /// amount in every direction when `even` (turned, flipped or scaled alike along both axes). The
 /// effects blur evenly: `None` when the blur differs by direction in the document, unless `blurs`

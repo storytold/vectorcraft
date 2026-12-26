@@ -361,6 +361,34 @@ fn a_font_still_missing_after_its_download_says_so() {
     assert!(app.ui.status.contains(STYLE_NOT_FOUND), "{}", app.ui.status);
 }
 
+/// Use for This Document closes the dialog, so it waits until the download ended.
+#[test]
+fn using_the_fonts_next_to_the_document_does_not_stop_a_download() {
+    let store = Fake::new(Access::On);
+    let gate = store.gated();
+    let root = folder("download-beside");
+    let mut app = app_with(&root, &store);
+    std::fs::create_dir_all(root.join("Fonts")).unwrap();
+    let path = root.join("doc.vectorcraft");
+    save_doc(&mut app, &path, "Zz Static", false);
+    open(&mut app, &path);
+    listed(&mut app);
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    gate.wait_for_an_install();
+    pump(&mut app);
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    let params = json!({"field": "useForDocument", "value": true, "action": "confirm"});
+    let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.set", params);
+    let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("confirm answered later") };
+    assert!(reply["error"].as_str().unwrap().contains("a font download is running"), "{reply}");
+    assert!(!answer_ok(&mut app), "OK has no answer either");
+    assert!(is_open::<MissingFontsDialog>(&app) && !app.font_downloads.progress().unwrap().stopping);
+    gate.go_on();
+    downloaded(&mut app);
+}
+
 #[test]
 fn stopping_or_closing_ends_the_download_after_the_current_font() {
     for close in [false, true] {

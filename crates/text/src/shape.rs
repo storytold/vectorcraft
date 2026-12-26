@@ -116,7 +116,7 @@ pub(crate) struct SGlyph {
     /// decided for the whole segment it was shaped in ([`joins`]): on a curved path it is bent
     /// along the path so its joins meet.
     pub cursive: bool,
-    /// Pattern language of this glyph's source run (unknown languages only use user exceptions).
+    /// Hyphenation language of this glyph's source run (text in no language only uses user exceptions).
     pub hyphen_language: crate::hyphen::Language,
 }
 
@@ -794,7 +794,7 @@ pub(crate) fn shape_runs(
         }
         // A span's style is the style of its first source run.
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
-        let pmap = primary.skrifa().map(|f| f.charmap());
+        let pmap = character_map(&primary);
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
@@ -852,9 +852,11 @@ pub(crate) fn shape_runs(
 /// cluster takes the space in its advance, as manual kerning takes the space after a character,
 /// and left to right (and in vertical type) its glyphs are drawn that much later on the line
 /// (#5111). Right to left, the line starts at its right: the space the advance gains is already on
-/// that side.
+/// that side. A line break and a soft hyphen draw nothing at a line's start and take no space.
 fn space_before(text: &str, byte: usize, st: &CharStyle, spacing_em: f64) -> f64 {
-    if st.kerning_before == 0.0 || !crate::edit::starts_line(text, byte) || text.get(byte..).is_some_and(|rest| rest.starts_with(['\n', '\u{2028}']))
+    if st.kerning_before == 0.0
+        || !crate::edit::starts_line(text, byte)
+        || text.get(byte..).is_some_and(|rest| rest.starts_with(['\n', '\u{2028}', SOFT_HYPHEN]))
     {
         return 0.0;
     }
@@ -1592,6 +1594,21 @@ fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
 }
 
+/// The map from characters to glyphs that decides which characters `face` draws and which go to a
+/// fallback face ([`in_face`]).
+fn character_map(face: &FontFace) -> Option<Charmap<'_>> {
+    face.skrifa().map(|f| f.charmap())
+}
+
+/// Does shaping `text`, a piece of [`shaped_texts`], in style `st` with primary face `face` send a
+/// visible character to a fallback face, because `face` has no glyph for it? White space and
+/// format controls ([`crate::justify::is_format_control`]) show nothing, so they don't count; a
+/// combining mark does.
+pub(crate) fn lacks_a_glyph(face: &FontFace, text: &str, st: &CharStyle) -> bool {
+    let map = character_map(face);
+    cased_chars(text, st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c) && !in_face(map.as_ref(), c))
+}
+
 /// The face of a grapheme cluster drawn as `drawn` ([`cluster_chars`]) that the primary face
 /// (charmap `pmap`) lacks a character of: the first fallback face with all of them, so that a
 /// letter's marks are shaped with it and attach to it (#4491); when there is none, the face its
@@ -1790,6 +1807,15 @@ fn is_mark(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     matches!(get_general_category(c), GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark)
         || matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
+}
+
+/// The hyphenation language of the run at `run`, set in `st`. `last` keeps the run asked for last and
+/// its language, so that a run's language tag is read once and not for each of its glyphs.
+fn run_language(last: &mut Option<(usize, crate::hyphen::Language)>, run: usize, st: &CharStyle) -> crate::hyphen::Language {
+    match *last {
+        Some((of, language)) if of == run => language,
+        _ => last.insert((run, crate::hyphen::Language::from_tag(st.language.as_deref()))).1,
+    }
 }
 
 /// Shape `seg` and append its glyphs to `out`. Each glyph takes the tracking, kerning, baseline
@@ -2156,9 +2182,11 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
         chosen_apart.dedup();
         return shape_apart(chosen_apart, out);
     }
+    let mut hyphen_run = None;
     for (gi, &(gid, cl, xa, xo, yo)) in raw.iter().enumerate() {
         let cl = cl as usize;
         let (run, gst) = run_at(cl);
+        let hyphen_language = run_language(&mut hyphen_run, run, gst);
         // A glyph of a harakat styled apart takes its own character's run (paint and diacritic
         // positions only).
         let (run, run_st) = match chars.get(gi).map(|&c| run_at(c as usize)) {
@@ -2262,7 +2290,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             vertical_roman: gst.standard_vertical_roman,
             upright: false,
             cursive,
-            hyphen_language: crate::hyphen::Language::from_tag(gst.language.as_deref()),
+            hyphen_language,
         });
         // Tsume takes its share of the blank space beside the cluster's ink once the cluster is
         // complete, along the line. In vertical type a glyph that stands upright is measured down
