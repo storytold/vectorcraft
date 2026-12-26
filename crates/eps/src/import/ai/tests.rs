@@ -18545,7 +18545,7 @@ fn the_steps_a_blend_in_a_symbol_makes_itself_have_the_styles_of_its_keys() {
 
     let data = stream(&defs);
     let mut shown = Document::new(1.0, 1.0);
-    shown.graphic_styles = super::graphic_styles(data.as_bytes(), false, &[], None, true, &mut Names::default()).styles.into();
+    shown.graphic_styles = super::graphic_styles(data.as_bytes(), false, &[], shown.color_mode, None, true, &mut Names::default()).styles.into();
     for (scale, live, linked) in [(None, 1, vec![1; 2]), (Some(10.0), 0, vec![1; 5])] {
         let read = super::symbols(data.as_bytes(), &shown, &mut Names::default(), |_| scale).expect("the library's symbols");
         let (symbol, _) = read.symbols.first().expect("the symbol");
