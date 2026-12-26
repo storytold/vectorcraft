@@ -133,6 +133,7 @@ impl SymbolBoxes<'_> {
     /// own document is in the blend modes it is drawn with.
     pub fn with_darkened_files(mut self, on: bool) -> Self {
         self.darkens_files = on;
+        self.blending.get_mut().clear();
         self
     }
 
@@ -263,6 +264,8 @@ impl SymbolBoxes<'_> {
     }
 
     /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art.
+    /// They go onto the darkened art, as in Separations Preview: paint on a fill whose own white
+    /// Discard White Overprint knocks out is drawn without Darken there, and does not count.
     fn overrides_blend(&self, inst: &Node, name: &str) -> bool {
         let overrides = &inst.extras().symbol_overrides;
         let Some(art) = self.symbol_art(name).filter(|_| !overrides.is_empty()) else { return false };
@@ -842,6 +845,16 @@ mod tests {
             read_as(&p, file, art);
             let found = [false, true, false].map(|on| n.blends_through_in(&d.symbol_boxes().with_darkened_files(on)));
             assert_eq!(found, [false, blends, false], "{what}");
+
+            // Boxes that have kept an answer about a symbol that holds the file find it again when
+            // they start or stop counting the overprints.
+            symbol(&mut d, "Card", vec![n]);
+            let card = instance(&mut d, "Card");
+            let mut boxes = d.symbol_boxes();
+            for (on, blends) in [(false, false), (true, blends), (false, false)] {
+                boxes = boxes.with_darkened_files(on);
+                assert_eq!(card.blends_through_in(&boxes), blends, "{what}, in a symbol, with the same boxes and {on}");
+            }
         }
     }
 
