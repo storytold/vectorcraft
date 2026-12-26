@@ -6,8 +6,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::symbol_overrides::changed_parts;
 use vectorcraft_doc::{
     AppearanceItem, BlendOrientation, Document, Effect, Node, NodeKind, RepeatKind, SymbolBoxes, TextKind, TextObject, TextRun, live,
@@ -278,14 +279,26 @@ fn counted_children(n: &Node, clips: bool) -> &[Arc<Node>] {
 }
 
 /// Visits `n` and the objects in it that count ([`counted_children`]), at any depth, with `clips` the
-/// clipping paths as they clip ([`clipping_type_in`]), `joined` by the objects around `n`.
-fn walk_counted(n: &Node, clips: bool, joined: bool, f: &mut impl FnMut(&Node)) {
-    f(n);
-    let joined = joined || crate::has_pathfinder(n);
-    for c in counted_children(n, clips) {
-        let c = if clips && n.clips() { clipping_type_in(c, false, joined) } else { Cow::Borrowed(&**c) };
-        walk_counted(&c, clips, joined, f);
+/// clipping paths as they clip ([`clipping_type_in`]), `joined` by the objects around `n`. `f` takes
+/// whether each one is joined. The symbol instances that a clip hides do not count, nor do hidden
+/// instances when `clipping`, in a clipping path around `n`.
+fn walk_counted(n: &Node, clips: bool, joined: bool, clipping: bool, f: &mut impl FnMut(&Node, bool)) {
+    if hidden_by_clip(n, clipping) {
+        return;
     }
+    let joined = joined || crate::has_pathfinder(n);
+    f(n, joined);
+    let clip = clips && n.clips();
+    let clipping = if clip { !joined } else { clipping };
+    for c in counted_children(n, clips) {
+        let c = if clip { clipping_type_in(c, false, joined) } else { Cow::Borrowed(&**c) };
+        walk_counted(&c, clips, joined, clipping, f);
+    }
+}
+
+/// Is `n` a symbol instance that counts for nothing, hidden in a clipping path ([`clipping_type`])?
+fn hidden_by_clip(n: &Node, clipping: bool) -> bool {
+    clipping && !n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. })
 }
 
 /// Whether the object at `path` in symbol art `art` counts ([`counted_children`]).
@@ -301,9 +314,9 @@ fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
 pub fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;
-    walk_counted(n, clips, joined, &mut |c| {
+    walk_counted(n, clips, joined, false, &mut |c, _| {
         let NodeKind::Text(t) = &c.kind else { return };
-        stretch = stretch.max(vectorcraft_doc::image_quad::max_stretch(t.xf));
+        stretch = stretch.max(max_stretch(t.xf));
         for r in &t.runs {
             stroked |= r.style.has_stroke();
             let mut stroke = r.style.stroke_layer();
@@ -319,16 +332,97 @@ pub fn blend_type_reach(n: &Node, clips: bool, joined: bool) -> f64 {
     if stroked { (weight * factor + contour) * stretch * std::f64::consts::SQRT_2 } else { 0.0 }
 }
 
+/// Bounds how far the type in symbol art can paint past the steps between the symbol instances in
+/// blend `n`. A step shows the symbol of the nearer key at a size between the keys, so it can draw
+/// the art of one key nearly as large as the other key is. `art_reach` gives how far the type in the
+/// art of an instance paints at the size of the art, with whether the instance is joined
+/// ([`clipping_type_in`]). `clips` and `joined` as in [`blend_type_reach`]; with `clipping`, `n` is in
+/// a clipping path, where hidden instances count for nothing.
+pub fn blend_instance_reach(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    clips: bool,
+    joined: bool,
+    clipping: bool,
+    art_reach: impl Fn(&Node, bool) -> f64,
+) -> f64 {
+    let mut keys: Vec<(Node, f64)> = vec![];
+    // The box of the points that the keys place the origin of their symbols at.
+    let mut origins: Option<Rect> = None;
+    let (mut stretch, mut turns) = (0.0_f64, false);
+    let (mut shear, mut least_height, mut upright, mut mirrored) = (0.0_f64, f64::INFINITY, false, false);
+    walk_counted(n, clips, joined, clipping, &mut |c, joined| {
+        let NodeKind::SymbolInstance { xf, .. } = &c.kind else { return };
+        let [a, b, c0, d0, ..] = xf.as_coeffs();
+        let origin = xf.translation().to_point();
+        origins = Some(origins.map_or(Rect::from_points(origin, origin), |b| b.union_pt(origin)));
+        stretch = stretch.max(max_stretch(*xf));
+        turns |= a < 0.0 || b != 0.0 || c0 != 0.0;
+        let (width, area) = (a.hypot(b), xf.determinant());
+        if width > 1e-9 && area.abs() > 1e-9 * width {
+            shear = shear.max((a * c0 + b * d0).abs() / width);
+            least_height = least_height.min(area.abs() / width);
+            upright |= area > 0.0;
+            mirrored |= area < 0.0;
+        }
+        let reach = art_reach(c, joined);
+        if reach > 0.0 {
+            keys.push((c.clone(), reach));
+        }
+    });
+    if upright && mirrored {
+        // A step between them can have next to no height.
+        least_height = 0.0;
+    }
+    // The shear of an instance of a 9-slice symbol, in proportion to its height, applies to the sized
+    // cells. Below the height that the outer cells fill, they shrink with the instance.
+    let sheared = |symbol: &str| {
+        let doc = symbols.document();
+        let Some(guides) = doc.symbol_nine_slice(symbol).filter(|_| shear > 0.0) else { return 1.0 };
+        let [_, _, _, natural, _, _] = doc.symbol_natural_xf(symbol).as_coeffs();
+        let filled = (guides.top + guides.bottom).clamp(0.0, 1.0) * natural.abs();
+        let height = least_height.max(filled.min(stretch));
+        if height > 1e-9 { 1.0 + shear / height } else { 1.0 }
+    };
+    // The scale and shear of a step stretch at most as much as those of the most stretched key, and no
+    // cell of a 9-slice symbol shrinks when the instance grows. A step that is turned takes the
+    // corners of the type's box up to √2 as far.
+    let corners = if turns { std::f64::consts::SQRT_2 } else { 1.0 };
+    let reach_of = |(key, reach): &(Node, f64)| {
+        let NodeKind::SymbolInstance { symbol, .. } = &key.kind else { return 0.0 };
+        let placed = (symbols.placed_stretch(symbol, Affine::scale(stretch)) * sheared(symbol)).max(stretch);
+        let reach = reach * placed * corners;
+        // A step keeps the perspective of its key and moves toward the other keys, where the
+        // perspective can enlarge the art more. This box holds the art of every step, however it turns.
+        let steps = || {
+            let art = symbols.art_bounds(symbol)?;
+            let far = art.x0.abs().max(art.x1.abs()).hypot(art.y0.abs().max(art.y1.abs())) * placed;
+            past_in_perspective(key, origins?.inflate(far, far), reach)
+        };
+        reach_in_perspective(symbols, key, reach).max(steps().unwrap_or(0.0))
+    };
+    keys.iter().map(reach_of).fold(0.0, f64::max)
+}
+
+/// How far `b` grown by `reach` passes `b` itself on the farthest side when the perspective of `n`
+/// draws both, or `None` without a perspective and when it sends a corner of either to infinity.
+fn past_in_perspective(n: &Node, b: Rect, reach: f64) -> Option<f64> {
+    let h = n.projection()?;
+    Some(past_box(Some(h.map_rect_bbox(b.inflate(reach, reach))?), Some(h.map_rect_bbox(b)?)))
+}
+
 /// `reach`, how far type can paint past the flat box of symbol instance `n`, as the perspective of
 /// `n` draws it: how far the grown box, drawn in perspective, passes the box itself, and at least
 /// `reach`, as strokes keep their weight in perspective. `reach` for an instance that is not in
 /// perspective, and when the perspective sends a corner of either box to infinity.
 fn reach_in_perspective(symbols: &SymbolBoxes, n: &Node, reach: f64) -> f64 {
-    let Some(h) = n.projection().filter(|_| reach > 0.0) else { return reach };
+    if reach <= 0.0 || n.projection().is_none() {
+        return reach;
+    }
     let mut flat = n.clone();
     flat.extras_mut().perspective = None;
-    let drawn = flat.geometric_bounds_with(symbols).and_then(|b| Some((h.map_rect_bbox(b.inflate(reach, reach))?, h.map_rect_bbox(b)?)));
-    drawn.map_or(reach, |(grown, own)| past_box(Some(grown), Some(own)).max(reach))
+    let past = flat.geometric_bounds_with(symbols).and_then(|b| past_in_perspective(n, b, reach));
+    past.map_or(reach, |past| past.max(reach))
 }
 
 /// How far type in `n` can paint past its own geometric bounds when it, or its characters without
@@ -377,10 +471,49 @@ impl Counting {
 
 /// [`placed_type_reach_inner`] of `n`, a member of another object.
 fn member_type_reach(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
-    if counting.clipping && !n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+    if hidden_by_clip(n, counting.clipping) {
         return 0.0;
     }
     placed_type_reach_inner(symbols, n, counting)
+}
+
+/// How far the type in the art of symbol instance `n` can paint past its own bounds
+/// ([`placed_type_reach`]), at the size of the art, with the type that the instance's overrides change.
+fn instance_art_reach(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return 0.0 };
+    // An instance can stretch its art, whatever it is measured for, as the reach is kept for all of them.
+    let counting = Counting { stretched: true, clipping: false, ..counting };
+    let Counting { paint: count_paint, clips, bent, joined, .. } = counting;
+    let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, counting));
+    let key = match (count_paint, clips, bent, joined) {
+        (false, false, ..) => "type reach",
+        (true, false, ..) => "type paint reach",
+        (false, true, false, false) => "clipped type reach",
+        (true, true, false, false) => "clipped type paint reach",
+        (false, true, true, false) => "bent clipped type reach",
+        (true, true, true, false) => "bent clipped type paint reach",
+        (false, true, false, true) => "joined clipped type reach",
+        (true, true, false, true) => "joined clipped type paint reach",
+        (false, true, true, true) => "joined bent clipped type reach",
+        (true, true, true, true) => "joined bent clipped type paint reach",
+    };
+    let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
+    let overrides = &n.extras().symbol_overrides;
+    if overrides.is_empty() {
+        return reach;
+    }
+    // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
+    symbols
+        .measure_art(symbol, |art| {
+            // A copy of a clipped object no longer shows the clip it is in.
+            let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
+            counted
+                .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
+                .filter(|part| matches!(part.kind, NodeKind::Text(_)))
+                .map(|part| placed_type_reach_inner(symbols, &part, counting))
+                .fold(reach, f64::max)
+        })
+        .unwrap_or(0.0)
 }
 
 fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
@@ -415,41 +548,10 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             }
         }
         NodeKind::SymbolInstance { symbol, xf } => {
-            let counting = Counting { clipping: false, ..counting };
-            let measure = || symbols.measure_art(symbol, |art| placed_type_reach_inner(symbols, art, counting));
-            let key = match (count_paint, clips, bent, joined) {
-                (false, false, ..) => "type reach",
-                (true, false, ..) => "type paint reach",
-                (false, true, false, false) => "clipped type reach",
-                (true, true, false, false) => "clipped type paint reach",
-                (false, true, true, false) => "bent clipped type reach",
-                (true, true, true, false) => "bent clipped type paint reach",
-                (false, true, false, true) => "joined clipped type reach",
-                (true, true, false, true) => "joined clipped type paint reach",
-                (false, true, true, true) => "joined bent clipped type reach",
-                (true, true, true, true) => "joined bent clipped type paint reach",
-            };
-            let reach = symbols.measured_width(key, symbol, measure).unwrap_or(0.0);
-            let overrides = &n.extras().symbol_overrides;
-            let reach = if overrides.is_empty() {
-                reach
-            } else {
-                // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
-                symbols
-                    .measure_art(symbol, |art| {
-                        // A copy of a clipped object no longer shows the clip it is in.
-                        let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
-                        counted
-                            .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
-                            .filter(|part| matches!(part.kind, NodeKind::Text(_)))
-                            .map(|part| placed_type_reach_inner(symbols, &part, counting))
-                            .fold(reach, f64::max)
-                    })
-                    .unwrap_or(0.0)
-            };
             let [a, b, c, d, _, _] = xf.as_coeffs();
             let keeps_axes = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
-            let reach = reach * symbols.placed_stretch(symbol, *xf) * if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            let corners = if keeps_axes { 1.0 } else { std::f64::consts::SQRT_2 };
+            let reach = instance_art_reach(symbols, n, counting) * symbols.placed_stretch(symbol, *xf) * corners;
             reach_in_perspective(symbols, n, reach)
         }
         NodeKind::Repeat(r) => {
@@ -458,7 +560,9 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
             r.reach_of_copies(symbols, &reach) * std::f64::consts::SQRT_2
         }
         NodeKind::Blend { children, spec } => {
-            let reach = members(children).max(blend_type_reach(n, clips, joined));
+            let art_reach = |c: &Node, joined: bool| instance_art_reach(symbols, c, Counting { joined, ..counting });
+            let instances = blend_instance_reach(symbols, n, clips, joined, counting.clipping, art_reach);
+            let reach = members(children).max(blend_type_reach(n, clips, joined)).max(instances);
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
         NodeKind::Envelope { content, .. } => {

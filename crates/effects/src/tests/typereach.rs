@@ -411,6 +411,49 @@ fn an_instance_beside_clipping_type_keeps_its_box_and_shows_no_art() {
     assert!(reach > 20.0, "a blend of hidden instances: {reach}");
 }
 
+/// A step between instances of two symbols shows the art of the nearer key at a size between the keys,
+/// so its spikes pass those of both keys. A blend that clips paints none of them.
+#[test]
+fn a_blend_of_symbol_instances_holds_the_spikes_of_the_steps_that_grow() {
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(Point::new(0.0, 0.0), true) });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: square() });
+    let instance = |symbol: &str, scale: f64| {
+        let xf = Affine::scale(scale);
+        Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+    };
+    let blend = |a: &Arc<Node>, b: &Arc<Node>| {
+        let children = vec![a.clone(), b.clone()];
+        Arc::new(Node::new(NodeId(9), NodeKind::Blend { children, spec: Box::default() }))
+    };
+    let (small, large) = (instance("Wedge", 1.0), instance("Square", 3.0));
+    let symbols = d.symbol_boxes();
+    let own = type_reach_within(&symbols, &small);
+    let step = type_reach_within(&symbols, &vectorcraft_doc::blend::lerp_node(&small, &large, 0.4));
+    assert!(step > 1.7 * own && own > 20.0, "a step reaches {step}, the key {own}");
+    let grouped = |n: &Arc<Node>| Arc::new(Node::group(NodeId(5), vec![n.clone()]));
+    for (what, n) in [("instances", blend(&small, &large)), ("groups of instances", blend(&grouped(&small), &grouped(&large)))] {
+        let reach = type_reach_within(&symbols, &n);
+        assert!(reach >= step, "a blend of {what}: {reach}, a step {step}");
+        assert_eq!(type_reach_within(&symbols, &clip_group(vec![n, square()])), 0.0, "clipping by a blend of {what}");
+    }
+    // Measured first in a blend, the type strokes in a compound shape still count in an instance, which
+    // can stretch them.
+    let mut shape = Node::group(NodeId(5), vec![wedge(Point::new(0.0, 0.0), true), square()]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut united = Document::new(400.0, 400.0);
+    united.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
+    let boxes = united.symbol_boxes();
+    let key = instance("Shape", 1.0);
+    assert!(type_reach_within(&boxes, &blend(&key, &key)) > 20.0, "a blend of instances of a compound shape");
+    assert!(type_reach_within(&boxes, &key) > 20.0, "an instance of the compound shape after the blend");
+
+    // Keys of one size have steps of that size, which need no more room than the keys.
+    let even = type_reach_within(&symbols, &blend(&small, &instance("Square", 1.0)));
+    assert!((even - own).abs() < 1e-6, "{even} for keys of one size, {own} for the key");
+}
+
 /// The perspective of a symbol instance enlarges what hangs past a type area in it, so the room for
 /// it grows too. One that makes the art smaller leaves the room, as strokes keep their weight.
 #[test]
