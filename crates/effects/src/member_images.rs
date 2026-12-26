@@ -356,13 +356,14 @@ pub(crate) fn placed_images_art(doc: Option<&Document>, n: &Node) -> Option<Node
         return None;
     }
     let mut left = MAX_IMAGES;
-    let art = try_placement(|| images_in(doc, n, &mut left).ok_or(())).ok()?;
+    let mut geometry_left = Budget::EFFECTS;
+    let art = try_placement(|| images_in(doc, n, &mut left, &mut geometry_left).ok_or(())).ok()?;
     count_places([(n.id, MAX_IMAGES - left)]);
     Some(art)
 }
 
-/// See [`placed_images_art`]. Each image is taken from `left`.
-fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
+/// See [`placed_images_art`]. Each image counts against the member's image and geometry budgets.
+fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize, geometry_left: &mut Budget) -> Option<Node> {
     let mut group = crate::placed_image_group(n).or_else(|| places_own_image(n).then(|| image_alone(n)))?;
     let mut made = vec![];
     for c in group.children()? {
@@ -370,9 +371,9 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node>
             return None;
         }
         if let Some(at) = crate::rasterize_stage(c) {
-            made.extend(images_of(doc, c, &at, left)?);
+            made.extend(images_of(doc, c, &at, left, geometry_left)?);
         } else if crate::placed_image_group(c).is_some() {
-            made.push(Arc::new(images_in(doc, c, left)?));
+            made.push(Arc::new(images_in(doc, c, left, geometry_left)?));
         } else if has_own_effects_art(c) {
             made.push(Arc::new(applied_own_effects(doc, c)?));
         } else {
@@ -387,8 +388,8 @@ fn images_in(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node>
 /// `n`, whose Transform effects at `at` place an image of it ([`crate::rasterize_stage`]), as a path in
 /// each place, the lowest first. `None` when any placement flattens the path, so the group takes the
 /// object's art with its flattened geometry. Also `None` when the image is not of one path, when it
-/// holds other placed images, and past `left` or [`Budget::EFFECTS`].
-fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -> Option<Vec<Arc<Node>>> {
+/// holds other placed images, and past `left` or `geometry_left`.
+fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize, geometry_left: &mut Budget) -> Option<Vec<Arc<Node>>> {
     let stage = crate::staged(n, at);
     let nested = crate::rasterize_stage(&stage).is_some() || crate::placed_image_group(&stage).is_some();
     let reshaped_items = stage.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()));
@@ -408,10 +409,10 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
     }
 
     let mut art = applied_own_effects(doc, &stage)?;
-    let budget = Budget::EFFECTS.shared_by(maps.len());
+    let budget = geometry_left.shared_by(maps.len());
     let one = maps.len() == 1;
     // Reshaping raises the budget to fit the input path.
-    if !one && !budget.fits(art_cost(&art)) {
+    if !budget.fits(art_cost(&art)) {
         return None;
     }
     let effects = std::mem::take(&mut art.appearance.effects);
@@ -437,6 +438,11 @@ fn images_of(doc: Option<&Document>, n: &Node, at: &[usize], left: &mut usize) -
         // The strokes of the image scale with it.
         let transforms = crate::distort::pinned_transforms(map, true)?;
         let mut placed = reshape_path_alone(leaf.clone(), &transforms, budget, doc)?;
+        let cost = art_cost(&placed);
+        if !geometry_left.fits(cost) {
+            return None;
+        }
+        *geometry_left = geometry_left.minus(cost);
         placed.appearance.effects = look.effects.clone();
         if one {
             let turn = map.with_translation(Vec2::ZERO);
@@ -914,6 +920,25 @@ mod tests {
         let [image] = made.as_slice() else { panic!("{} paths", made.len()) };
         assert_eq!(ids(image), [crate::RASTERIZE, "distort.transform"]);
         assert_eq!(image.path_data().unwrap().anchor_count(), anchors);
+    }
+
+    #[test]
+    fn a_members_fills_share_its_placed_image_geometry_budget() {
+        use craft_geom::{PathData, Point, SubPath};
+
+        let images_per_fill = 30;
+        let anchors = Budget::EFFECTS.shared_by(2 * images_per_fill).anchors + 1;
+        let side = (0..(anchors - 2)).map(|i| Point::new(10.0, 10.0 + 16.0 * i as f64 / (anchors - 3) as f64));
+        let points: Vec<_> = side.chain([Point::new(30.0, 26.0), Point::new(30.0, 10.0)]).collect();
+        let mut item = fill();
+        *item.effects_mut() = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 25, "copies": images_per_fill - 1}))];
+        let mut member = Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, true)), Appearance::default());
+        member.appearance.items = vec![item.clone(), item];
+
+        let _places = Places::enter(Some(Placement::default()));
+        ENTRIES_ADDED.set(0);
+        assert!(placed_images_art(None, &member).is_none(), "the two fills together exceed the geometry budget");
+        assert_eq!(ENTRIES_ADDED.get(), images_per_fill, "only the first fill fits");
     }
 
     #[test]
