@@ -134,6 +134,12 @@ fn process_inks(inks: impl Iterator<Item = [f32; 4]>) -> usize {
     (0..4).filter(|&i| inks.iter().any(|ink| ink[i] > 0.0)).count()
 }
 
+/// The stops `gradient` is written with, the midpoints between two amounts of black ink in that ink
+/// alone ([`Gradient::with_black_midpoints`]).
+fn written_stops(gradient: &Gradient) -> Vec<(f32, Color, f32)> {
+    gradient.with_black_midpoints().as_ref().unwrap_or(gradient).expanded_stops()
+}
+
 /// A pattern of dashes starts at the start of the path when its offset is shorter than this.
 const NO_OFFSET: f64 = 1e-9;
 
@@ -696,7 +702,7 @@ impl Measure<'_> {
             }
             _ => return 0,
         };
-        let stops = gradient.expanded_stops();
+        let stops = written_stops(&gradient);
         let segments: Vec<_> = stops.windows(2).filter(|w| w[1].0 > w[0].0).collect();
         let most = (self.writer.gradient_bands / segments.len().max(1)).max(1);
         // Spot inks are stepped by their tints, which the stops here don't have.
@@ -731,7 +737,7 @@ impl Measure<'_> {
             return 1;
         }
         let cmyk = |c: &Color| c.to_cmyk_managed(Intent::default());
-        let in_process = || process_inks(gradient.expanded_stops().iter().map(|(_, c, _)| cmyk(c))).max(1);
+        let in_process = || process_inks(written_stops(gradient).iter().map(|(_, c, _)| cmyk(c))).max(1);
         let names = self.spot_names(gradient);
         let spots = names.iter().filter(|name| name.as_str() != REGISTRATION).count();
         // Only stops mixed the Classic way are written in their spot inks.

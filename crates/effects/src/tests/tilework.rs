@@ -599,6 +599,20 @@ fn the_bands_of_a_stepped_gradient_count_its_inks() {
     assert_eq!(of(None, inks, false, TileWriter { overprinting: true, ..by_ink }), 6 + 2 * 10 * 5, "in a fill that overprints");
 }
 
+/// A gradient between two amounts of black ink with a moved midpoint is written in that ink alone, so
+/// its bands count once where it overprints too.
+#[test]
+fn the_bands_of_a_black_gradient_with_a_moved_midpoint_count_one_ink() {
+    let doc = Document::new(100.0, 100.0);
+    let black = |offset: f32, k: f32| GradientStop::new(offset, Color::cmyk(0.0, 0.0, 0.0, k));
+    let gradient = Gradient::new(GradientKind::Linear, vec![GradientStop { midpoint: 0.3, ..black(0.0, 0.2) }, black(1.0, 1.0)]);
+    let filled = square(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None);
+    let writer = TileWriter { gradients_by_ink: true, gradient_bands: 8, ..TileWriter::default() }.drawn_under(Affine::scale(1000.0));
+    // Four bands on each side of the midpoint and the padding past each end.
+    assert_eq!(size(&doc, filled.clone(), writer), 6 + 10 * 5);
+    assert_eq!(size(&doc, filled, TileWriter { overprinting: true, ..writer }), 6 + 10 * 5, "in a fill that overprints");
+}
+
 /// The art of a tile in a fill that overprints counts once for each ink where the writer writes it so,
 /// whatever it says itself: the wedges and quadrants of gradients, solid process colors, the art of
 /// brushed strokes and the characters of type. The other fills of the pattern are counted apart.
