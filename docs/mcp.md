@@ -23504,9 +23504,11 @@ A shape that needs cuts stays in the image when it reads about as well with othe
 is a plain bar, when the letters overlap deeply, and when they lean over each other. A command cuts at most 64 shapes,
 each at its 8 narrowest places, into at most 2,048 pieces in all. Each piece is one near-match lookup, with the limits of
 those lookups given above. The result sets `truncated` when a processing limit
-leaves shapes or cuts out, when the glyph comparison budget runs out, when a shape with more than 8 narrow places yields no
-reading, or when an intersection fails while cutting a shape. A shape that needs cuts stays in the image if the search
-cannot finish checking its cuts or if an intersection fails while cutting it. These rules are VectorCraft's own.
+leaves shapes or cuts out, when the comparison budget that all lookups in an index share runs out, when a shape with more than
+8 narrow places yields no reading, or when an intersection fails while cutting a shape. In the last three cases, a shape that
+needs cuts stays in the image. Two limits do not set `truncated`: a lookup that reaches its own budget of 50 million
+comparisons keeps the glyphs it found, having compared the outlines closest in proportion first, and a shape with more than
+8 narrow places can become type when the cuts tried give a reading. These rules are VectorCraft's own.
 Conversion sets every split letter in the first font in the shape's priority order that reads all of them, or in the
 closest reading's font if the image had no matched letters. The font list and scan keep every font that reads all its letters.
 As with other letters traced from an image, a cut letter stays in the image if its type would draw differently from the image.
