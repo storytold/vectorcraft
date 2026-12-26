@@ -11,6 +11,9 @@ use crate::records::TileRec;
 
 /// The shortest side of a tile, in points, both as it is drawn and as it is placed.
 const MIN_SIDE: f64 = 1e-3;
+/// The warning for a tile whose place no drawing has confirmed.
+const UNSURE_PLACE: &str =
+    "tile fills that are turned, or that are on a shape with its own transform or in a group or symbol with one, may be placed differently";
 
 /// The art a tile fill repeats, in y-down points. Each copy of the box touches the next one.
 #[derive(Debug, Clone, PartialEq)]
@@ -152,8 +155,8 @@ impl Builder<'_> {
             self.note("tile fills were left unfilled");
             return Ok(Fill::None);
         };
-        if rec.unknown || placed || rec.turn % 360.0 != 0.0 {
-            self.note("tile fills that are turned, or that are on a shape with its own transform, may be placed differently");
+        if rec.unknown || placed || self.base != Some(outer) || rec.turn % 360.0 != 0.0 {
+            self.note(UNSURE_PLACE);
         }
         Ok(Fill::Tile { tile, xf })
     }
@@ -200,7 +203,10 @@ impl Builder<'_> {
         // count for a blend or an envelope around a shape filled with it.
         let before = (self.lost, self.blends, self.added);
         let texts = self.page_text.len();
-        let items = self.one(art, [1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+        let down = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+        let base_around = self.base.replace(down);
+        let items = self.one(art, down);
+        self.base = base_around;
         (self.lost, self.blends, self.added) = before;
         self.mask_only = mask_only;
         self.corner = corner;
@@ -337,6 +343,7 @@ mod tests {
     }
 
     fn filled(builder: &mut Builder<'_>, rec: TileRec, placed: bool) -> Option<(Arc<Tile>, Affine)> {
+        builder.base = Some(FLIP);
         match builder.tile_fill(rec, FLIP, placed).expect("within the budgets") {
             Fill::Tile { tile, xf } => Some((tile, Affine::new(xf))),
             Fill::None => None,
@@ -387,10 +394,9 @@ mod tests {
         assert_eq!(on_page(&made, 0.0, 0.0), [3.0, 100.0]);
         assert_eq!(on_page(&made, 10.0, 0.0), [3.0, 80.0]);
         assert_eq!(on_page(&made, 0.0, 20.0), [-17.0, 100.0]);
-        let warning = "tile fills that are turned, or that are on a shape with its own transform, may be placed differently";
-        assert_eq!(notes, [warning]);
-        assert_eq!(warned(TileRec { unknown: true, ..rec(8) }, false).1, [warning]);
-        assert_eq!(warned(rec(8), true).1, [warning]);
+        assert_eq!(notes, [UNSURE_PLACE]);
+        assert_eq!(warned(TileRec { unknown: true, ..rec(8) }, false).1, [UNSURE_PLACE]);
+        assert_eq!(warned(rec(8), true).1, [UNSURE_PLACE]);
         assert!(warned(TileRec { turn: 360.0, ..rec(8) }, false).1.is_empty(), "a full turn is no turn");
     }
 
@@ -416,7 +422,47 @@ mod tests {
         assert_eq!(on_page(&made, 10.0, 20.0), [25.0, 54.0]);
         let outline = outline_bounds(&shape.subpaths, Affine::IDENTITY).expect("an outline");
         assert_eq!(outline, Rect::new(205.0, 76.0, 223.0, 94.0), "the shape follows both");
-        assert!(builder.notes.keys().any(|note| note.contains("a shape with its own transform")), "{:?}", builder.notes);
+        assert!(builder.notes.contains_key(UNSURE_PLACE), "{:?}", builder.notes);
+    }
+
+    #[test]
+    fn a_tile_on_a_shape_in_a_group_warns_when_the_group_has_a_transform() {
+        let grouped = |elements, xform| Rec::Group { style: 0, elements, xform, clip: false };
+        let file = tile_file(vec![
+            Rec::Fill(FillRec::Tile(rec(8))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 10)] },
+            rect(11, [0.0, 0.0, 9.0, 9.0]),
+            Rec::List { ids: vec![12] },
+            grouped(13, 0),
+            grouped(13, 9),
+            envelope(14),
+            envelope(15),
+            // The art of the tile on square 20 is the group without a transform.
+            Rec::Fill(FillRec::Tile(rec(14))),
+            Rec::Pairs { parent: 0, pairs: vec![(2, 18)] },
+            rect(19, [0.0, 0.0, 9.0, 9.0]),
+            Rec::List { ids: vec![16] },
+            grouped(21, 0),
+            grouped(21, 9),
+            envelope(23),
+        ]);
+        for (what, id, warns) in [
+            ("no group", 12, false),
+            ("a group without a transform", 14, false),
+            ("a group with one", 15, true),
+            ("an envelope of the group without one", 16, false),
+            ("an envelope of the group with one", 17, true),
+            ("a tile of the group without one", 20, false),
+            ("a group without one around an envelope", 22, false),
+            ("a group with one around an envelope", 23, true),
+            ("an envelope of a group with one around an envelope", 24, true),
+        ] {
+            let mut builder = Builder::new(&file, &Limits::default());
+            builder.base = Some(FLIP);
+            builder.one(id, FLIP).expect("within the budgets");
+            assert_eq!(builder.notes.contains_key(UNSURE_PLACE), warns, "{what}: {:?}", builder.notes);
+            assert_eq!(builder.base, Some(FLIP), "{what}");
+        }
     }
 
     #[test]
@@ -864,6 +910,7 @@ mod tests {
             blend(18),
         ]);
         let mut builder = Builder::new(&file, &Limits::default());
+        builder.base = Some(FLIP);
         for turn in ["built", "kept"] {
             let shown = builder.one(19, FLIP).expect("within the budgets");
             let [Item::Blend { ends, steps: 3 }] = shown.as_slice() else { panic!("{turn}: {shown:?}") };

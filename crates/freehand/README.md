@@ -42,7 +42,7 @@ its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is lef
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
 it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
 than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
-shape with a transform of its own, opens with a warning (see Provenance). So does one with text in
+shape with a transform of its own or in a group or symbol with one, opens with a warning (see Provenance). So does one with text in
 it, whose size comes from the text's frame. Text on a path that has no usable path and no stored
 place is left out of a tile, with a warning. Art left out of a tile does not change a blend or a
 perspective envelope around a shape filled with it. Pattern
@@ -93,7 +93,7 @@ and a missing left or top counts as 0. A record with neither a left nor a top is
 top left of the first page. Both cases give a warning. A clip group in a perspective envelope or a
 content fill still clips the text it holds there. Text that goes to the top left of the page is
 not part of a content fill that holds it: a shape filled with nothing else keeps its own fill, and
-the text is left out. Text of a content fill that is drawn is not clipped by the shape.
+the text is left out. When the fill is drawn, the shape does not clip that text.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
 row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
@@ -216,7 +216,7 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   No drawing had both on a shown object, so applying the turn before the offset is this reader's
   choice. In the version 8 to 11 drawings no shown object with a tile fill had a transform of its
   own or was in a transformed group. This reader applies the transforms of the groups to the tile and
-  leaves out the shape's own.
+  leaves out the shape's own. Both cases give a warning.
 * **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
   placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
   line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1

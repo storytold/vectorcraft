@@ -204,6 +204,7 @@ pub fn read(bytes: &[u8], limits: Limits) -> Result<Document, Error> {
 fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
     let mut b = Builder::new(raw, limits);
     let (pages, matrix) = b.pages()?;
+    b.base = Some(matrix);
     if let Some(page) = pages.first() {
         b.corner = Some([page.x, page.y]);
     }
@@ -305,6 +306,9 @@ struct Builder<'a> {
     /// Top left of the first page, where text that has lost its path is placed. `None` in the art of
     /// a tile.
     corner: Option<[f64; 2]>,
+    /// The matrix of an object that no group or symbol moves, on the page, in an envelope or in a tile.
+    /// `None` in an envelope that one moves.
+    base: Option<Matrix>,
 }
 
 impl<'a> Builder<'a> {
@@ -362,6 +366,7 @@ impl<'a> Builder<'a> {
             in_tiles: HashSet::new(),
             mask_only: false,
             corner: Some([0.0, 0.0]),
+            base: Some(IDENTITY),
         }
     }
 
@@ -770,7 +775,11 @@ impl<'a> Builder<'a> {
         // The art is read on its own first, with y down, because its box is needed to place it.
         let down = [1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
         let (lost, texts) = (self.lost, self.page_text.len());
-        let items = self.one(envelope.art, down)?;
+        let base = self.base;
+        self.base = (base == Some(matrix)).then_some(down);
+        let items = self.one(envelope.art, down);
+        self.base = base;
+        let items = items?;
         let placed = self.page_text.split_off(texts);
         // The clipping paths around text that goes to the page are drawn in perspective, so they are art too.
         if !has_art(&items) && !placed.iter().any(|item| matches!(item, Item::ClipGroup { .. })) {
@@ -1015,7 +1024,7 @@ impl<'a> Builder<'a> {
             self.note("content fills were left unfilled");
             return Ok(plain(path));
         }
-        // Text in `page_text` has left the fill, so the shape does not clip it. The page shows it whole.
+        // Text in `page_text` has left the fill, so the shape does not clip it. Clip groups in the fill do.
         let mut clip = path;
         let outline = if let Some(stroke) = clip.stroke.take() {
             self.charge_geometry(path_segments(&clip))?;
@@ -3608,10 +3617,10 @@ mod tests {
         assert_eq!(builder.notes.get(PATHLESS_TEXT), Some(&1), "{:?}", builder.notes);
     }
 
-    /// The square 14 is filled with `art`, which can hold the text 5 and the red square 9. `more` starts
-    /// at record 10 and ends before 13.
+    /// The square 14 is filled with `art`, which can hold the text 5 and the red square 9, half as wide.
+    /// `more` starts at record 10 and ends before 13.
     fn filled_square(art: u32, more: [Rec; 3]) -> RawFile {
-        let square = |style| Rec::Shape(ShapeRec::Rect { style, xform: 0, b: [0.0, 0.0, 10.0, 10.0], rx: 0.0, ry: 0.0 });
+        let square = |style, side| Rec::Shape(ShapeRec::Rect { style, xform: 0, b: [0.0, 0.0, side, side], rx: 0.0, ry: 0.0 });
         let mut file = path_text_file(Rec::Str("contents".into()));
         // Record 2 names the fill of the red square, and is the string of the text as well.
         file.names[0] = "MName".into();
@@ -3622,10 +3631,10 @@ mod tests {
             Rec::Color(ColorRec::Rgb(1.0, 0.0, 0.0)),
             Rec::Fill(FillRec::Solid(6)),
             Rec::Pairs { parent: 0, pairs: vec![(2, 7)] },
-            square(8),
+            square(8, 10.0),
         ]);
         file.recs.extend(more);
-        file.recs.extend([Rec::Pairs { parent: 0, pairs: vec![(1, art)] }, square(13)]);
+        file.recs.extend([Rec::Pairs { parent: 0, pairs: vec![(1, art)] }, square(13, 20.0)]);
         file
     }
 
@@ -3639,8 +3648,12 @@ mod tests {
         let mut builder = Builder::new(&file, &Limits::default());
         let items = builder.one(14, IDENTITY).expect("within the budgets");
         let [Item::Group(parts)] = items.as_slice() else { panic!("{items:?}") };
-        let [Item::ClipGroup { children: art, .. }, Item::ClipGroup { children: texts, .. }] = parts.as_slice() else { panic!("{parts:?}") };
-        assert!(matches!(art.as_slice(), [Item::ClipGroup { children, .. }] if matches!(children.as_slice(), [Item::Path(_)])), "{art:?}");
+        let [Item::ClipGroup { clip: shape, children: art }, Item::ClipGroup { clip, children: texts }] = parts.as_slice() else {
+            panic!("{parts:?}")
+        };
+        let [Item::ClipGroup { clip: around, children }] = art.as_slice() else { panic!("{art:?}") };
+        assert!(matches!(children.as_slice(), [Item::Path(_)]), "{children:?}");
+        assert!(clip.subpaths == around.subpaths && clip.subpaths != shape.subpaths, "the clip group of the text clips it, not the shape: {parts:?}");
         assert!(matches!(texts.as_slice(), [Item::Text(_), Item::Text(_)]), "{texts:?}");
         assert_eq!(builder.notes.get(PATHLESS_TEXT), Some(&2), "{:?}", builder.notes);
     }
