@@ -1,6 +1,6 @@
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{CharStyle, ColorMode, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind};
+use vectorcraft_doc::{CharStyle, ColorMode, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind, SeriesPaint};
 
 use crate::{NodeId, Session};
 
@@ -2868,5 +2868,121 @@ fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
                 assert_eq!(overprints(&series_parts(&again, gid, 1))[0].0, whole, "{case}: the other series");
             }
         }
+    }
+}
+
+/// The document of `s` saved as an `.ai` file of version `version` and opened from the art and records that other apps read,
+/// and its one graph.
+fn through_ai(s: &mut Session, version: &str) -> (Session, NodeId) {
+    use crate::cmd::fileio::{LoadOptions, load_with};
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": version})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let read = load_with("graph.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    let mut t = Session::new();
+    t.add_document(read.doc, None);
+    let [id] = graph_ids(&t)[..] else { panic!("version {version}: one graph: {saved}") };
+    (t, id)
+}
+
+/// Give the first series of graph `id` the paint `paint`, with the changes `f` to the graph.
+fn paint_first_series(s: &mut Session, id: NodeId, paint: SeriesPaint, f: impl FnOnce(&mut GraphSpec)) {
+    let mut g = spec(s, id);
+    g.series_paints = vec![paint];
+    f(&mut g);
+    s.edit("Paint Series", |d, _| vectorcraft_graph::regenerate(d, id, g)).unwrap();
+}
+
+/// A line graph whose points aren't connected keeps the color of its connecting lines in an `.ai` file, also when a
+/// gradient fills its markers: the lines have that color once the points are connected again.
+#[test]
+fn hidden_connecting_lines_keep_their_color_in_an_ai_file_with_gradient_markers() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    for version in ["7", "16"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "line");
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let paint = SeriesPaint { fill: Some(ramp), stroke: Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), ..Default::default() };
+        paint_first_series(&mut s, id, paint, |g| g.connect_points = false);
+        let lines = |s: &Session, id: NodeId| -> Vec<(String, f64)> {
+            let parts = series_parts(s, id, 0);
+            let lines = parts.iter().filter(|m| m.appearance.fill_paint().is_none());
+            lines.map(|m| (m.appearance.stroke_paint().color().unwrap().to_hex(), m.appearance.stroke_width())).collect()
+        };
+        assert_eq!(lines(&s, id).len(), 0, "version {version}");
+        let (mut t, id) = through_ai(&mut s, version);
+        assert_eq!(lines(&t, id).len(), 0, "version {version}");
+        t.execute("graph.setType", &json!({"id": id.0, "connectPoints": true})).unwrap();
+        assert_eq!(lines(&t, id), [("#0000ff".to_string(), 1.0)], "version {version}");
+        let gradients = series_parts(&t, id, 0).iter().filter(|m| matches!(m.appearance.fill_paint(), Paint::Gradient(_))).count();
+        assert_eq!(gradients, 4, "version {version}: three markers and the legend's");
+    }
+}
+
+/// Filled lines with a marker design, a stroke and a fill in the graph's default color have that fill again after an `.ai`
+/// file is opened and the graph is drawn again, and not the stroke's color, which bands without a fill have.
+#[test]
+fn filled_lines_with_a_marker_design_keep_a_default_fill_beside_their_stroke_in_an_ai_file() {
+    let bands = |s: &Session, id: NodeId| -> Vec<String> {
+        let parts = series_parts(s, id, 0);
+        let bands = parts.iter().filter(|m| matches!(m.kind, NodeKind::Path { .. }));
+        bands.map(|m| m.appearance.fill_paint().color().unwrap().to_hex()).collect()
+    };
+    for version in ["7", "16"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "line");
+        save_design(&mut s, "Square");
+        s.execute("graph.marker", &json!({"id": id.0, "seriesIndexes": [0], "design": "Square"})).unwrap();
+        let color = super::default_series_color(0, ColorMode::Rgb);
+        let (fill, stroke) = (Some(Paint::solid(color)), Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        paint_first_series(&mut s, id, SeriesPaint { fill, stroke, stroke_width: Some(1.0), ..Default::default() }, |g| g.filled_lines = true);
+        assert_eq!(bands(&s, id), [color.to_hex()], "version {version}");
+        let (mut t, id) = through_ai(&mut s, version);
+        t.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+        assert_eq!(bands(&t, id), [color.to_hex()], "version {version}");
+    }
+}
+
+/// A series drawn with a graph design keeps its fill in an `.ai` file: the columns have it once the design is taken off.
+#[test]
+fn a_fill_under_a_graph_design_is_kept_in_an_ai_file() {
+    for version in ["7", "16"] {
+        let (mut s, id, ..) = design_art();
+        let green = SeriesPaint { fill: Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0))), ..Default::default() };
+        paint_first_series(&mut s, id, green, |_| {});
+        let (mut t, id) = through_ai(&mut s, version);
+        assert_eq!(spec(&t, id).series_columns.first().and_then(Option::as_ref).map(|c| c.design.as_str()), Some("Square"), "version {version}");
+        t.execute("graph.column", &json!({"id": id.0, "seriesIndexes": [0], "design": null})).unwrap();
+        let fills: Vec<_> = series_parts(&t, id, 0).iter().map(|m| m.appearance.fill_paint().color().map(|c| c.to_hex())).collect();
+        assert_eq!(fills, vec![Some("#00ff00".to_string()); 4], "version {version}: three columns and the legend's swatch");
+    }
+}
+
+/// A line series with gradient markers keeps its connecting stroke in an `.ai` file when blank cells break the line.
+#[test]
+fn blank_cells_in_a_line_series_with_gradient_markers_keep_the_connecting_color_in_an_ai_file() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    for version in ["7", "16"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "line");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,,4\nQ3,2,6"})).unwrap();
+        let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
+        let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let paint = SeriesPaint { fill: Some(ramp), stroke: Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0))), ..Default::default() };
+        paint_first_series(&mut s, id, paint, |g| g.connect_points = true);
+        let lines = |s: &Session, id: NodeId| -> Vec<(String, f64)> {
+            let parts = series_parts(s, id, 0);
+            let lines = parts.iter().filter(|m| m.appearance.fill_paint().is_none());
+            lines.map(|m| (m.appearance.stroke_paint().color().unwrap().to_hex(), m.appearance.stroke_width())).collect()
+        };
+        assert!(lines(&s, id).is_empty(), "version {version}");
+        let (mut t, id) = through_ai(&mut s, version);
+        assert!(spec(&t, id).connect_points, "version {version}");
+        assert!(lines(&t, id).is_empty(), "version {version}");
+        t.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        assert_eq!(lines(&t, id), [("#0000ff".to_string(), 1.0)], "version {version}");
     }
 }

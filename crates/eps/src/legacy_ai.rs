@@ -146,6 +146,7 @@ const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
 const SERIES_PAINT: &str = "some fills or strokes kept for graph series, gradients and patterns among them, are left out of the graph's records, where the drawn art keeps those it shows";
+const SERIES_PATTERNS: &str = "the patterns of graph series print in one color on PostScript devices";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -327,8 +328,8 @@ fn export_within(doc: &Document, o: &LegacyAiOptions, max_objects: usize) -> Res
 }
 
 /// Write the legacy editing program and its PostScript wrapper, with the graphs drawn with graph designs
-/// as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
-/// defines no design.
+/// or series patterns as their art unless `designs_live`. With it comes a count its objects are never above, 0 when it
+/// defines no design or pattern.
 fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: bool) -> Result<(LegacyAiOutput, usize), String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {

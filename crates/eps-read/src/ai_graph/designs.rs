@@ -2,18 +2,18 @@
 //! appendix A.3): a design is a pattern definition in the setup (§3.4), and the graph's customizations
 //! (`%_2 Gt` … `%_GT`) name it for a series with `GD`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, ColumnDesign, ColumnType, Document, FillLayer, Fractions, GraphDesign, GraphKind, GraphSpec, Node, NodeKind, StrokeLayer,
-    ValueAxisSide,
+    Appearance, ColumnDesign, ColumnType, Document, FillLayer, Fractions, GraphDesign, GraphKind, GraphSpec, Node, NodeKind, PatternDef, StrokeLayer,
+    TileType, ValueAxisSide,
 };
 
-use super::{Records, as_drawn, columns_per_series, draws_lines, plain_layers, real};
+use super::{Records, as_drawn, columns_per_series, drawn_items, draws_lines, plain_layers, real};
 use crate::{ai_ops, ps};
 
 /// Longest design name, in bytes, that a definition is written under.
@@ -37,16 +37,68 @@ const MIN_COPY: f64 = 1e-9;
 /// The smallest side of a design's frame, in points: a file's coordinates have four decimals.
 const MIN_SIDE: f64 = 0.01;
 
+/// How far past its tile a pattern's art may reach, in points: less than the four decimals of a file's coordinates.
+const PAST_TILE: f64 = 1e-6;
+
 /// How far two frames of one design may be apart, in points.
 const SAME_FRAME: f64 = 0.001;
 
-/// Whether graph `g` draws the marks of its series `series` with a graph design: a column design for a
+/// The graph design graph `g` draws the marks of its series `series` with: a column design for a
 /// series drawn as columns, a marker design for one drawn as a line or as scattered points.
-pub(crate) fn draws_design(g: &GraphSpec, series: usize) -> bool {
+pub(crate) fn design_of(g: &GraphSpec, series: usize) -> Option<&str> {
     match g.series_kind(series) {
-        GraphKind::Column | GraphKind::StackedColumn => g.series_columns.get(series).is_some_and(Option::is_some),
-        k => draws_lines(k) && g.series_markers.get(series).is_some_and(Option::is_some),
+        GraphKind::Column | GraphKind::StackedColumn => g.series_columns.get(series)?.as_ref().map(|c| c.design.as_str()),
+        k if draws_lines(k) => g.series_markers.get(series)?.as_deref(),
+        _ => None,
     }
+}
+
+/// Whether graph `g` draws the marks of its series `series` with a graph design ([`design_of`]).
+pub(crate) fn draws_design(g: &GraphSpec, series: usize) -> bool {
+    design_of(g, series).is_some()
+}
+
+/// A solid paint by the numbers it is written with: its color model and components, its swatch and its tint.
+type SolidKey<'a> = (u8, [u32; 4], Option<&'a str>, u32);
+
+/// The [`SolidKey`] of each fill and stroke that paints a path of `n`; `None` for another paint.
+fn solid_paints<'a>(n: &'a Node, found: &mut HashSet<Option<SolidKey<'a>>>) {
+    n.walk(&mut |p| {
+        if !matches!(p.kind, NodeKind::Path { guide: false, clipping: false, .. }) {
+            return;
+        }
+        found.extend(drawn_items(p).map(|item| {
+            let Paint::Solid { color, swatch, tint } = item.paint() else { return None };
+            let (model, components) = match *color {
+                Color::Gray { k } => (0, [k, 0.0, 0.0, 0.0]),
+                Color::Rgb { r, g, b } => (1, [r, g, b, 0.0]),
+                Color::Cmyk { c, m, y, k } => (2, [c, m, y, k]),
+                Color::Lab { l, a, b } => (3, [l, a, b, 0.0]),
+            };
+            Some((model, components.map(f32::to_bits), swatch.as_deref(), tint.to_bits()))
+        }));
+    });
+}
+
+/// Whether the copies `copies` of the graph design whose art is `design` are drawn in the design's own solid paints
+/// alone, so that a paint given to their series hasn't changed them. Which object of the design has which of the paints
+/// isn't compared: the graph draws the copies again from the design, and an edit made to one is lost then.
+pub(crate) fn copies_in_own_paint<'a>(copies: impl Iterator<Item = &'a Node>, design: &'a Node) -> bool {
+    let (mut own, mut drawn) = (HashSet::new(), HashSet::new());
+    solid_paints(design, &mut own);
+    copies.for_each(|copy| solid_paints(copy, &mut drawn));
+    drawn.iter().all(|paint| paint.is_some() && own.contains(paint))
+}
+
+/// Whether series `s` of graph `g`, drawn as `children` in `doc`, shows no copy of a graph design in another paint than the
+/// design's own ([`copies_in_own_paint`]).
+pub(super) fn copies_show_design(doc: &Document, children: &[Arc<Node>], g: &GraphSpec, s: usize) -> bool {
+    let Some(name) = design_of(g, s) else { return true };
+    let Some(design) = doc.graph_designs.iter().find(|d| d.name == name) else { return false };
+    let index = u32::try_from(s).ok();
+    let marks = children.iter().find(|c| c.extras().series_index == index).and_then(|c| c.children());
+    let copies = marks.into_iter().flatten().filter(|m| matches!(m.kind, NodeKind::Group { .. })).map(|m| &**m);
+    copies_in_own_paint(copies, &design.art)
 }
 
 /// Whether two frames are one design's.
@@ -194,13 +246,28 @@ struct Layer<'a> {
     guide: bool,
 }
 
-/// A graph design's art as a pattern definition holds it: its frame, the pattern's tile, and its
-/// objects, back to front.
+impl Layer<'_> {
+    /// Whether it draws something: a fill or a stroke of a path that isn't a guide.
+    fn paints(&self) -> bool {
+        !self.guide && (self.fill.is_some() || self.stroke.is_some())
+    }
+}
+
+/// The placement of pattern `def` painted with `xf`, from the space of the pattern its definition gives ([`DesignArt`]):
+/// y up from the lower left corner of a tile as high as the definition's four decimals make it.
+pub fn pattern_placement(def: &PatternDef, xf: Affine) -> Affine {
+    xf * ai_ops::tile_flip((def.tile.height() * 1e4).round() / 1e4)
+}
+
+/// The art of a graph design or of a pattern swatch as a pattern definition holds it: the pattern's tile (a design's
+/// frame) and the objects, back to front.
 #[derive(Debug)]
 pub struct DesignArt<'a> {
     tile: Rect,
     layers: Vec<Layer<'a>>,
     objects: usize,
+    /// From the art's space to the definition's.
+    to_file: Affine,
 }
 
 impl<'a> DesignArt<'a> {
@@ -209,7 +276,7 @@ impl<'a> DesignArt<'a> {
     fn of(art: &'a Node) -> Option<Self> {
         let mut layers = vec![];
         flatten(art, &mut layers)?;
-        layers.iter().any(|l: &Layer| !l.guide && (l.fill.is_some() || l.stroke.is_some())).then_some(())?;
+        layers.iter().any(Layer::paints).then_some(())?;
         let tile = GraphDesign::frame(art).filter(|t| t.width() >= MIN_SIDE && t.height() >= MIN_SIDE)?;
         framed_by(art, tile).then_some(())?;
         let mut members = vec![];
@@ -224,7 +291,31 @@ impl<'a> DesignArt<'a> {
             1 => 1,
             n => n + 1 + usize::from(!framed_by(&Node::group(art.id, members), tile)),
         };
-        (objects <= GraphDesign::MAX_NODES).then_some(Self { tile, layers, objects })
+        (objects <= GraphDesign::MAX_NODES).then_some(Self { tile, layers, objects, to_file: Affine::FLIP_Y })
+    }
+
+    /// The art of pattern swatch `def`, when a definition holds all of it: groups that only group, guides and paths,
+    /// something of it painted and all of that within the tile, whose copies are in plain rows and columns. The lower
+    /// left corner of the tile is the origin of the definition's space.
+    fn of_pattern(def: &'a PatternDef) -> Option<Self> {
+        let tile = def.tile;
+        let sides = MIN_SIDE..=crate::import::MAX_AI_ART_COORD;
+        (def.tile_type == TileType::Grid && tile.is_finite() && sides.contains(&tile.width()) && sides.contains(&tile.height())).then_some(())?;
+        let mut layers = vec![];
+        def.art.iter().try_for_each(|n| flatten(n, &mut layers))?;
+        layers.iter().any(Layer::paints).then_some(())?;
+        let room = tile.inflate(PAST_TILE, PAST_TILE);
+        let mut within = true;
+        for n in &def.art {
+            n.walk(&mut |p| {
+                if matches!(p.kind, NodeKind::Path { guide: false, .. }) {
+                    within &= p.visual_bounds().is_none_or(|b| b.x0 >= room.x0 && b.y0 >= room.y0 && b.x1 <= room.x1 && b.y1 <= room.y1);
+                }
+            });
+        }
+        let objects = layers.len();
+        let to_file = Affine::translate((-tile.x0, tile.y1)) * Affine::FLIP_Y;
+        within.then_some(Self { tile, layers, objects, to_file })
     }
 
     /// How many objects the design the reader makes of a definition of it has.
@@ -254,13 +345,15 @@ fn flatten<'a>(n: &'a Node, layers: &mut Vec<Layer<'a>>) -> Option<()> {
 pub struct Designs<'a> {
     doc: &'a Document,
     read: HashMap<String, Option<Arc<DesignArt<'a>>>>,
+    /// The pattern swatches read, as [`Self::read`] holds the designs.
+    patterns: HashMap<String, Option<Arc<DesignArt<'a>>>>,
     copies: Copies,
 }
 
 impl<'a> Designs<'a> {
     /// The designs of `doc`, none of them read yet.
     pub fn new(doc: &'a Document) -> Self {
-        Self { doc, read: HashMap::new(), copies: Copies::default() }
+        Self { doc, read: HashMap::new(), patterns: HashMap::new(), copies: Copies::default() }
     }
 
     /// The document being written.
@@ -290,6 +383,30 @@ impl<'a> Designs<'a> {
         let art = design.and_then(|d| DesignArt::of(&d.art)).map(Arc::new);
         self.read.insert(name.to_string(), art.clone());
         art
+    }
+
+    /// The art of pattern swatch `name`; `None` when the document has no such pattern, a definition can't hold its art
+    /// or be named after it, or a graph design has its name, which its own definition takes.
+    pub fn pattern(&mut self, name: &str) -> Option<Arc<DesignArt<'a>>> {
+        if let Some(art) = self.patterns.get(name) {
+            return art.clone();
+        }
+        let doc = self.doc;
+        let named = name.len() <= MAX_NAME && GraphDesign::clean_name(name).as_deref() == Some(name);
+        let free = named && doc.graph_designs.iter().all(|d| d.name != name);
+        let art = doc.pattern(name).filter(|_| free).and_then(DesignArt::of_pattern).map(Arc::new);
+        self.patterns.insert(name.to_string(), art.clone());
+        art
+    }
+
+    /// Whether definitions in the version 7 form hold all the pattern paints `patterns` ([`Self::pattern`]), and the
+    /// numbers written place them in a file drawn through `to_art`.
+    pub(super) fn hold_patterns(&mut self, patterns: &[Paint], to_art: Affine) -> bool {
+        patterns.iter().all(|paint| {
+            let Paint::Pattern { pattern, xf } = paint else { return false };
+            let placed = self.doc.pattern(pattern).is_some_and(|def| ai_ops::written_places(to_art * pattern_placement(def, *xf)));
+            placed && self.pattern(pattern).is_some()
+        })
     }
 }
 
@@ -348,7 +465,7 @@ pub(super) fn customizations(g: &GraphSpec, width: usize, designs: &mut Designs)
     Some((s, names))
 }
 
-/// The definition of design `name`, whose art is `art`: `%AI3_BeginPattern: (name)`, `(name) llx lly urx
+/// The definition of design or pattern swatch `name`, whose art is `art`: `%AI3_BeginPattern: (name)`, `(name) llx lly urx
 /// ury [` (the frame, y up), for each object `(colors) @` and `(path) &`, back to front, then `] E` and
 /// `%AI3_EndPattern`. `color` gives the operators that set the fill (`false`) or stroke (`true`) to a
 /// paint; those a layer's colors don't take go with its path. `editing`: guides are written as in the
@@ -356,7 +473,7 @@ pub(super) fn customizations(g: &GraphSpec, width: usize, designs: &mut Designs)
 pub fn definition(name: &str, art: &DesignArt, editing: bool, mut color: impl FnMut(&Paint, bool) -> String) -> Option<String> {
     let name = ps::bytes(name.as_bytes());
     let mut s = format!("%AI3_BeginPattern: {name}\n{name} ");
-    let tile = Affine::FLIP_Y.transform_rect_bbox(art.tile);
+    let tile = art.to_file.transform_rect_bbox(art.tile);
     ps::push_nums(&mut s, &[tile.x0, tile.y0, tile.x1, tile.y1]);
     s.push_str("[\n");
     for l in &art.layers {
@@ -373,7 +490,7 @@ pub fn definition(name: &str, art: &DesignArt, editing: bool, mut color: impl Fn
             }
         }
         if l.guide {
-            ai_ops::guide(&mut path, Affine::FLIP_Y, l.path, editing);
+            ai_ops::guide(&mut path, art.to_file, l.path, editing);
         } else {
             path.push_str(if l.rule == FillRule::EvenOdd { "1 XR\n" } else { "0 XR\n" });
             if let Some(st) = l.stroke {
@@ -386,7 +503,7 @@ pub fn definition(name: &str, art: &DesignArt, editing: bool, mut color: impl Fn
                 (false, false) => ("n", "N"),
             };
             for sp in l.path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()) {
-                ai_ops::subpath(&mut path, Affine::FLIP_Y, sp);
+                ai_ops::subpath(&mut path, art.to_file, sp);
                 let _ = writeln!(path, "{}", if sp.closed { op.0 } else { op.1 });
             }
         }

@@ -72,11 +72,6 @@ pub fn series_patterns(n: &Node) -> Vec<Paint> {
     found
 }
 
-/// Whether the records of a graph written in `form` (`None`: the version 7 form) can give pattern `paint`.
-pub(super) fn writes_pattern(paint: &Paint, form: Option<&EditingForm>) -> bool {
-    form.is_some_and(|f| f.patterns.contains(paint))
-}
-
 /// A gradient that every mark of a series has, as the graph keeps it.
 #[derive(Debug)]
 struct Shared {
@@ -169,8 +164,8 @@ impl SeriesInks {
     }
 
     /// Whether `marks` painted with `fill` and `stroke`, which these gave, are read back with the same paint from a file
-    /// in `form` (`None`: the version 7 form): a color, a pattern written as one, or a gradient the marks share and the
-    /// form holds ([`holds_gradient`], [`placed`]).
+    /// in `form` (`None`: the version 7 form) that defines their patterns: a color, a pattern, or a gradient the marks
+    /// share and the form holds ([`holds_gradient`], [`placed`]).
     pub(super) fn held<'a>(
         &self,
         marks: impl Iterator<Item = &'a Node> + Clone,
@@ -179,8 +174,7 @@ impl SeriesInks {
         form: Option<&EditingForm>,
     ) -> bool {
         let holds = |paint: Option<&Paint>, shared: &Option<Shared>, stroke: bool| match paint {
-            None | Some(Paint::None | Paint::Solid { .. }) => true,
-            Some(paint @ Paint::Pattern { .. }) => writes_pattern(paint, form),
+            None | Some(Paint::None | Paint::Solid { .. } | Paint::Pattern { .. }) => true,
             Some(Paint::Gradient(g)) => shared.is_some() && holds_gradient(g, stroke, form),
         };
         holds(fill, &self.fill, false)

@@ -21485,6 +21485,44 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
     }
 }
 
+/// A paint style given to a series that is drawn with copies of a design is the paint the series keeps under the design
+/// when every copy is in the design's own paint. With a copy in another paint the graph keeps its drawn art as plain
+/// objects, with one note.
+#[test]
+fn a_paint_style_under_a_design_is_kept_when_the_copies_show_the_design() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let customs = "%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n%_1 Gl\n%_0 1 0 0 k\n%_1 0 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n";
+    for (color, live) in [("1 0 0 Xa", true), ("0 0 0 1 k", true), ("0 1 0 0 k", false)] {
+        let west = design_copy(140.0).replace("0 0 0 1 k", color);
+        let s = pattern_read7(&setup, &layer7("Graph", &customized(customs, [design_copy(110.0), west])));
+        let (graphs, _) = live_graphs(&s.doc);
+        if !live {
+            assert_eq!((s.warnings.as_slice(), graphs.len()), (&[GRAPH_PLAIN.to_string()][..], 0), "{color}");
+            continue;
+        }
+        assert_eq!((s.warnings.len(), graphs.len()), (0, 1), "{color}: {:?}", s.warnings);
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_columns.iter().flatten().filter(|c| c.design == "Bars").count(), 2, "{color}");
+        let kept = vectorcraft_doc::SeriesPaint { fill: Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), ..Default::default() };
+        assert_eq!(g.series_paints, [vectorcraft_doc::SeriesPaint::default(), kept], "{color}");
+    }
+    let (design, whole) = customs.split_once("%_1 Gl\n").unwrap();
+    let whole = format!("%_1 Gl\n{whole}");
+    let legend = whole.replace("%_2 0 Gx", "%_19 0 Gx");
+    let marks = whole.replace("%_2 0 Gx", "%_6 0 Gx");
+    let other_marks = marks.replace("%_0 1 0 0 k", "%_1 0 0 0 k");
+    for (what, paints) in [
+        ("whole series then legend", format!("{whole}{legend}")),
+        ("legend then whole series", format!("{legend}{whole}")),
+        ("marks alone", marks),
+        ("whole series then different marks", format!("{whole}{other_marks}")),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}{paints}"))));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+    }
+}
+
 /// The one live graph of a file whose layer holds `text`, read without a warning.
 fn one_live_graph(text: &str) -> Box<vectorcraft_doc::GraphSpec> {
     one_live_graph_with_header(text, "")

@@ -4111,8 +4111,7 @@ fn a_graph_design_is_defined_once_in_the_setup() {
 }
 
 /// A graph with a series filled with a gradient of opaque stops opens live with it, read from the art, and the save says
-/// that the records don't have it. The form writes a pattern as the art of its tiles, so a graph with a series filled
-/// with one is written as its art.
+/// that the records don't have it.
 #[test]
 fn a_graph_with_a_gradient_on_a_series_opens_live_with_it() {
     use crate::ai_graph::sample;
@@ -4132,26 +4131,109 @@ fn a_graph_with_a_gradient_on_a_series_opens_live_with_it() {
         assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.geom, g.angle), (ramp, 2, None, 0.0), "{kind:?}");
         assert!(!matches!(slots[1].fill, Some(Paint::Gradient(_))), "{kind:?}, {ramp:?}: {:?}", slots[1]);
     }
-    let mut doc = sample::inked(GraphKind::Column, &Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, false);
-    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(red(), Paint::None, 0.0));
-    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
-    let out = write(&doc);
-    assert!(out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
 }
 
-/// A series color that only copies of a design would cover isn't in the records: the save says so, and
-/// the graph is still written live.
+/// The paint of the pattern `Dots`, moved by 3, 4.
+fn dots() -> Paint {
+    Paint::Pattern { pattern: "Dots".into(), xf: Affine::translate((3.0, 4.0)) }
+}
+
+/// Whether `p` is [`dots`], placed to a thousandth of a point.
+fn is_dots(p: Option<&Paint>) -> bool {
+    let Some(Paint::Pattern { pattern, xf }) = p else { return false };
+    let want = Affine::translate((3.0, 4.0)).as_coeffs();
+    pattern == "Dots" && xf.as_coeffs().iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// `doc` with the pattern `Dots`: a tile 10 points square with the red rectangle `dot`.
+fn dotted(mut doc: Document, dot: Rect) -> Document {
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(dot), Appearance::basic(red(), Paint::None, 0.0));
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+    doc
+}
+
+/// A graph with a series filled or stroked with a pattern opens live with it, beside a series in a solid color. The
+/// setup defines the pattern once, with its tile and art, and the save says how a PostScript device prints it.
 #[test]
-fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
+fn a_graph_with_a_pattern_on_a_series_opens_live_with_it() {
     use crate::ai_graph::sample;
-    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
-    assert_eq!(write(&doc).warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 0);
-    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
-    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![vectorcraft_doc::SeriesPaint { fill: Some(red()), ..Default::default() }];
-    let out = write(&doc);
-    assert_eq!(out.warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 1, "{:?}", out.warnings);
-    assert_eq!(sample::graphs(&crate::import(&out.bytes).unwrap().document).len(), 1);
+    use vectorcraft_doc::GraphKind;
+    let dot = Rect::new(0.0, 0.0, 4.0, 4.0);
+    for (kind, stroke) in [(GraphKind::Column, false), (GraphKind::Column, true), (GraphKind::Pie, false), (GraphKind::Line, false)] {
+        let doc = dotted(sample::inked(kind, &dots(), stroke), dot);
+        // Not [`write`]: the canvas draws the pattern, not the color that stands in for it.
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS || w == SERIES_PAINT), "{kind:?}, {stroke}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().filter(|w| *w == SERIES_PATTERNS).count(), 1, "{kind:?}, {stroke}: {:?}", out.warnings);
+        let text = String::from_utf8(out.bytes.clone()).unwrap();
+        let (setup, _) = text.split_once("%%EndSetup").unwrap();
+        assert_eq!((text.matches("%AI3_BeginPattern: (Dots)").count(), setup.matches("(Dots) 0 0 10 10 [").count()), (1, 1), "{kind:?}: {text}");
+        let read = crate::import(&out.bytes).unwrap().document;
+        let graphs = sample::graphs(&read);
+        assert_eq!(graphs.len(), 1, "{kind:?}, {stroke}");
+        assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0), "{kind:?}, {stroke}: {:#?}", graphs[0].0);
+        let slots = &graphs[0].0.series_paints;
+        let of = |s: usize| if stroke { slots[s].stroke.as_ref() } else { slots[s].fill.as_ref() };
+        assert!(is_dots(of(0)), "{kind:?}, {stroke}: {:?}", slots[0]);
+        assert!(!matches!(of(1), Some(Paint::Pattern { .. })), "{kind:?}, {stroke}: {:?}", slots[1]);
+        // The dot is in the upper left corner of the tile, as it was.
+        let [def] = &read.patterns[..] else { panic!("{kind:?}, {stroke}: one pattern: {:?}", read.patterns) };
+        assert_eq!((def.name.as_str(), def.tile.width(), def.tile.height(), def.art.len()), ("Dots", 10.0, 10.0, 1), "{kind:?}");
+        let place = def.art[0].geometric_bounds().unwrap() - def.tile.origin().to_vec2();
+        assert_eq!((place, def.art[0].appearance.fill().map(|f| f.paint.color())), (dot, Some(red().color())), "{kind:?}");
+    }
+}
+
+/// A pattern definition of the format holds the art within its tile, so a graph with a series filled with a pattern
+/// whose art reaches past the tile is written as its art, without the definition. So is one whose tile is wider than
+/// the coordinates the reader takes.
+#[test]
+fn a_graph_with_a_pattern_no_definition_holds_is_written_as_art() {
+    use crate::ai_graph::sample;
+    let column = || sample::inked(vectorcraft_doc::GraphKind::Column, &dots(), false);
+    let past = dotted(column(), Rect::new(8.0, 0.0, 12.0, 4.0));
+    let mut wide = dotted(column(), Rect::new(0.0, 0.0, 4.0, 4.0));
+    wide.patterns[0].tile.x1 = crate::import::MAX_AI_ART_COORD + 1.0;
+    for (what, doc) in [("art past the tile", past), ("a wide tile", wide)] {
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == SERIES_PATTERNS), "{what}: {:?}", out.warnings);
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert_eq!((text.contains("%_Gs"), text.contains("%AI3_BeginPattern")), (false, false), "{what}");
+    }
+}
+
+/// A color given to a series that is drawn with a design is in the records, though none of its copies shows it: the
+/// graph opens with the design and that color.
+#[test]
+fn a_series_paint_under_a_design_opens_with_the_graph() {
+    use crate::ai_graph::sample;
+    // The copies are red.
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let slot = vectorcraft_doc::SeriesPaint { fill: Some(green), stroke: Some(red()), stroke_width: Some(2.0), ..Default::default() };
+    for case in ["vertically scaled columns", "markers"] {
+        let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == case).unwrap();
+        let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+        let mut kept = slot.clone();
+        if case == "markers" {
+            // The lines that join the markers show the stroke.
+            (kept.stroke, kept.stroke_width) = (None, None);
+        }
+        graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![kept.clone()];
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == SERIES_PAINT || w == GRAPHS), "{case}: {:?}", out.warnings);
+        let read = crate::import(&out.bytes).unwrap().document;
+        let graphs = sample::graphs(&read);
+        assert_eq!(graphs.len(), 1, "{case}");
+        let written = &sample::graphs(&doc)[0].0;
+        assert_eq!((&graphs[0].0.series_columns, &graphs[0].0.series_markers), (&written.series_columns, &written.series_markers), "{case}");
+        let read = &graphs[0].0.series_paints[0];
+        assert_eq!((&read.fill, read.fill_overprint), (&kept.fill, false), "{case}");
+        if case != "markers" {
+            assert_eq!((&read.stroke, read.stroke_width), (&kept.stroke, kept.stroke_width), "{case}");
+        }
+    }
 }
 
 /// The reader reads 4,096 pattern definitions: a graph whose design would be one more is written as its

@@ -28453,18 +28453,35 @@ fn sample_graph(case: &str) -> Document {
     crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}")).1
 }
 
-/// A series color that only copies of a design would cover isn't in the records: the export says so, and
-/// the graph is still written live.
+/// A color given to a series that is drawn with a design is in the records, though none of its copies shows it: the
+/// graph opens with the design and that color. A gradient there is left out with the warning, and a graph whose copies
+/// aren't in the design's own paint leaves out the series' color, as the reader keeps such a painted graph as art.
 #[test]
-fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
-    let mut doc = sample_graph("vertically scaled columns");
-    let notes = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count();
-    assert_eq!(notes(&doc), 0);
-    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
-    let red = vectorcraft_doc::SeriesPaint { fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() };
-    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![red];
-    assert_eq!(notes(&doc), 1);
-    assert_eq!(crate::ai_graph::sample::graphs(&read_back(&doc)).len(), 1);
+fn a_series_paint_under_a_design_opens_with_the_graph() {
+    use crate::ai_graph::sample;
+    let green = || solid(Color::rgb(0.0, 1.0, 0.0));
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (what, fill, blue, left_out) in [("a color", green(), false, 0), ("a gradient", ramp, false, 1), ("blue copies", green(), true, 1)] {
+        let mut doc = sample_graph("vertically scaled columns");
+        let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+        if let Some(g) = graph.extras_mut().graph.as_mut() {
+            g.series_paints = vec![vectorcraft_doc::SeriesPaint { fill: Some(fill.clone()), ..Default::default() }];
+        }
+        let series = graph.children_mut().into_iter().flatten().filter(|c| blue && c.extras().series_index == Some(0));
+        for copy in series.flat_map(|c| Arc::make_mut(c).children_mut().into_iter().flatten()) {
+            for mark in Arc::make_mut(copy).children_mut().into_iter().flatten() {
+                Arc::make_mut(mark).appearance = Appearance::basic(solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+            }
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count(), left_out, "{what}: {:?}", out.warnings);
+        let graphs = sample::graphs(&read_back(&doc));
+        assert_eq!(graphs.len(), 1, "{what}");
+        assert_eq!(graphs[0].0.series_columns, sample::graphs(&doc)[0].0.series_columns, "{what}");
+        assert_eq!(graphs[0].0.series_paints[0].fill, (left_out == 0).then_some(fill), "{what}");
+    }
 }
 
 /// A graph design's definition counts towards the object limit: near it, the program never holds more

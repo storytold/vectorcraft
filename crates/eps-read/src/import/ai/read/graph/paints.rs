@@ -4,8 +4,8 @@
 //! The drawn art of a customized series shows its paint, and the graph keeps that. Where the art shows a series as the
 //! graph draws it by default ([`default_look`]), the graph keeps the paint of the customizations of the whole series
 //! or of its marks, and draws the series with it the next time. An unfilled line series with no drawn fill takes its
-//! fill from the marks' style or, when absent, from the whole-series style. Unconnected points with unstroked marks
-//! can keep a default-width connecting line style alongside their drawn fill.
+//! fill from the marks' style or, when absent, from the whole-series style. Unstroked marks without a drawn connecting
+//! line can keep a default-width connecting line style alongside their drawn fill.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -44,7 +44,7 @@ pub(super) struct FileInks<'a> {
 }
 
 /// A color operator, or one that paints with a pattern, and its operands, whose name is read when a graph keeps the paint.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct ColorOp {
     op: &'static str,
     vals: Vec<V>,
@@ -99,7 +99,7 @@ impl ColorOp {
 
 /// The paint style set so far in a graph's customizations. Each setting stays until another one is given. A width or a
 /// color of `--`, which the file leaves out, is none, and so is a pattern the file doesn't define.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PaintStyle {
     /// Whether a valid `Gf` specifies if the part is filled and stroked.
     given: bool,
@@ -190,7 +190,105 @@ struct Painted {
     marks: Option<Rc<PaintStyle>>,
 }
 
+/// How a graph draws one of its series.
+#[derive(Clone, Copy, Debug)]
+struct Drawing {
+    series: usize,
+    kind: GraphKind,
+    /// As lines or scattered points.
+    lines: bool,
+    /// As lines drawn as filled shapes.
+    bands: bool,
+    /// The graph connects the points of its lines.
+    connected: bool,
+    /// The art shows a connecting line for this series.
+    drawn_line: bool,
+    /// In a CMYK document's file: how near a default color its CMYK equivalent is read.
+    cmyk: Option<f32>,
+}
+
 impl Painted {
+    /// Whether the series or its marks have a style.
+    fn any(&self) -> bool {
+        self.whole.is_some() || self.marks.is_some()
+    }
+
+    /// Give `slot`, the paint of the art of a series drawn as `of`, the paint of these styles ([`SeriesStyles::keep`]).
+    fn keep(&self, of: Drawing, slot: &mut SeriesPaint, inks: &mut FileInks) {
+        let Self { whole, marks } = self;
+        let Drawing { series, kind, lines, bands, connected, drawn_line, cmyk } = of;
+        let default = default_look(series, slot, (kind, bands), cmyk);
+        let fill = match (lines, bands, default) {
+            (true, false, true) => marks.as_ref().or(whole.as_ref()),
+            (false, _, true) => whole.as_ref(),
+            (true, false, false) if slot.fill.is_none() => marks.as_ref().or(whole.as_ref()),
+            _ => None,
+        };
+        if let Some(style) = fill {
+            style.keep_fill(slot, inks);
+        }
+        let bare_marks = marks.as_ref().is_some_and(|style| !style.strokes);
+        let missing_line = lines && !bands && !drawn_line;
+        let default_line = whole
+            .as_ref()
+            .filter(|style| missing_line && bare_marks && style.strokes && style.width.map_or(SERIES_LINE_WIDTH, line_width) == SERIES_LINE_WIDTH);
+        if !default && (default_line.is_none() || slot.stroke.is_some()) {
+            return;
+        }
+        let stroke = match (lines, bands, connected) {
+            (true, true, _) => marks.as_ref().filter(|style| style.strokes),
+            (true, false, false) => default_line.or(marks.as_ref().filter(|style| style.strokes || whole.is_some())).or(whole.as_ref()),
+            _ => whole.as_ref(),
+        };
+        if let Some(style) = stroke {
+            let mode = if cmyk.is_some() { ColorMode::Cmyk } else { ColorMode::Rgb };
+            let default_color = (lines && !bands).then(|| default_series_color(series, mode));
+            style.keep_stroke(slot, kind, default_color, inks);
+            // The connecting line uses its default width, and the marks use theirs.
+            if lines && !bands && bare_marks && slot.stroke_width == Some(SERIES_LINE_WIDTH) {
+                slot.stroke_width = None;
+            }
+        } else if let Some(outline) = whole.as_ref().filter(|style| bands && style.strokes) {
+            slot.stroke_overprint = outline.stroke_overprint;
+        }
+        if bands {
+            self.keep_band_fill(series, slot, cmyk, inks);
+        }
+    }
+
+    /// [`Self::keep`] for a series drawn with a graph design, whose copies don't show the paint the series is drawn in
+    /// without the design. The paint shown beside them stays: that of a connecting line, a band or a flat column. Bands
+    /// show no paint of the marks alone. A fill, or the stroke of a series that isn't drawn as lines, that is the
+    /// graph's default is as if the graph kept none, except the fill of bands beside a stroke.
+    fn keep_under_design(&self, of: Drawing, slot: &mut SeriesPaint, inks: &mut FileInks) {
+        if !self.any() {
+            return;
+        }
+        let Drawing { series, kind, lines, bands, cmyk, .. } = of;
+        let hides_marks = bands && !default_look(series, slot, (kind, bands), cmyk);
+        self.keep(of, slot, inks);
+        if hides_marks {
+            if let Some(marks) = self.marks.as_deref().filter(|style| style.strokes && slot.stroke.is_none()) {
+                marks.keep_stroke(slot, kind, None, inks);
+            }
+            let band =
+                self.whole.as_deref().filter(|style| style.fills).and_then(|style| style.fill.as_ref()?.paint_with(inks)).map(|(paint, _)| paint);
+            if slot.fill.is_none() || slot.fill == band {
+                self.keep_band_fill(series, slot, cmyk, inks);
+            }
+        }
+        // Bands without a fill of their own take the color of the stroke.
+        let covers_stroke = bands && slot.stroke.as_ref().is_some_and(|paint| !paint.is_none());
+        let covers = slot.fill_overprint || covers_stroke;
+        if !covers && slot.fill.as_ref().is_some_and(|paint| default_series_fill(series, paint, cmyk)) {
+            slot.fill = None;
+        }
+        let unfilled = SeriesPaint { fill: None, fill_overprint: false, ..slot.clone() };
+        if !lines && default_look(series, &unfilled, (kind, bands), cmyk) {
+            (slot.stroke, slot.stroke_width, slot.stroke_style, slot.stroke_overprint) = (None, None, None, false);
+        }
+    }
+
     /// Keep the whole-series fill when there is no marks' style, or the shared fill when the bands and marks agree.
     /// The bands can also take their color from the stroke and the marks from the series' default color.
     fn keep_band_fill(&self, s: usize, slot: &mut SeriesPaint, cmyk: Option<f32>, inks: &mut FileInks) {
@@ -259,59 +357,29 @@ impl SeriesStyles {
     /// With filled lines the stroke comes from the marks. If the marks have no stroke, the band outline supplies the
     /// overprint, and the band fill supplies the stroke color when the marks use the default fill.
     /// With unfilled lines, the whole-series stroke applies when points are connected or the marks have no style
-    /// of their own. For unconnected points whose style turns off the marks' stroke, the whole-series stroke at
-    /// the default line width applies even if the marks have a custom drawn fill, provided they have no drawn stroke.
+    /// of their own. If the art shows no connecting line and the marks' style turns off their stroke, the whole-series
+    /// stroke at the default line width applies even if the marks have a custom drawn fill, provided they have no drawn stroke.
     /// Without a whole-series style, unstroked marks leave the connecting line at its default paint.
-    /// A series drawn with a graph design keeps none. `cmyk`: the file says it is a CMYK document's. `inks`: what the
-    /// styles paint with.
-    pub(super) fn keep(&self, spec: &mut GraphSpec, cmyk: bool, inks: &mut FileInks) {
-        let mode = if cmyk { ColorMode::Cmyk } else { ColorMode::Rgb };
-        let cmyk = cmyk.then_some(NEAR_DEFAULT);
+    /// A series drawn with a graph design keeps the paint it is drawn in without the design
+    /// ([`Painted::keep_under_design`]). `cmyk`: the file says it is a CMYK document's. `inks`: what the styles paint with.
+    pub(super) fn keep(&self, spec: &mut GraphSpec, drawn_lines: &HashSet<usize>, cmyk: bool, inks: &mut FileInks) {
         for (s, painted) in self.0.iter().enumerate() {
-            let Painted { whole, marks } = painted;
-            let look = (spec.series_kind(s), spec.filled_lines);
-            if draws_design(spec, s) {
-                continue;
-            }
+            let kind = spec.series_kind(s);
+            let lines = draws_lines(kind);
+            let (bands, connected) = (lines && spec.filled_lines, spec.connect_points);
+            let of = Drawing { series: s, kind, lines, bands, connected, drawn_line: drawn_lines.contains(&s), cmyk: cmyk.then_some(NEAR_DEFAULT) };
+            let design = draws_design(spec, s);
             let Some(slot) = spec.series_paints.get_mut(s) else { continue };
-            let default = default_look(s, slot, look, cmyk);
-            let lines = draws_lines(look.0);
-            let bands = lines && look.1;
-            let fill = match (lines, bands, default) {
-                (true, false, true) => marks.as_ref().or(whole.as_ref()),
-                (false, _, true) => whole.as_ref(),
-                (true, false, false) if slot.fill.is_none() => marks.as_ref().or(whole.as_ref()),
-                _ => None,
-            };
-            if let Some(style) = fill {
-                style.keep_fill(slot, inks);
-            }
-            let bare_marks = marks.as_ref().is_some_and(|style| !style.strokes);
-            let unconnected = lines && !bands && !spec.connect_points;
-            let default_line = whole
-                .as_ref()
-                .filter(|style| unconnected && bare_marks && style.strokes && style.width.map_or(SERIES_LINE_WIDTH, line_width) == SERIES_LINE_WIDTH);
-            if !default && (default_line.is_none() || slot.stroke.is_some()) {
-                continue;
-            }
-            let stroke = match (lines, look.1, spec.connect_points) {
-                (true, true, _) => marks.as_ref().filter(|style| style.strokes),
-                (true, false, false) => default_line.or(marks.as_ref().filter(|style| style.strokes || whole.is_some())).or(whole.as_ref()),
-                _ => whole.as_ref(),
-            };
-            if let Some(style) = stroke {
-                let default_color = (lines && !bands).then(|| default_series_color(s, mode));
-                style.keep_stroke(slot, look.0, default_color, inks);
-                // The connecting line uses its default width, and the marks use theirs.
-                if lines && !bands && bare_marks && slot.stroke_width == Some(SERIES_LINE_WIDTH) {
-                    slot.stroke_width = None;
-                }
-            } else if let Some(outline) = whole.as_ref().filter(|style| bands && style.strokes) {
-                slot.stroke_overprint = outline.stroke_overprint;
-            }
-            if bands {
-                painted.keep_band_fill(s, slot, cmyk, inks);
+            if design {
+                painted.keep_under_design(of, slot, inks);
+            } else {
+                painted.keep(of, slot, inks);
             }
         }
+    }
+
+    /// Whether the graph can keep the styles of series `s` under a design. A series drawn without lines uses one style.
+    pub(super) fn styles(&self, s: usize, lines: bool) -> bool {
+        self.0.get(s).is_some_and(|p| p.any() && (lines || p.marks.is_none() || p.marks == p.whole))
     }
 }

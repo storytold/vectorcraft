@@ -49,8 +49,8 @@ use vectorcraft_doc::{
     default_series_color, graph::graph_art_without_type,
 };
 
-pub(crate) use self::designs::{Copies, draws_design, framed_by};
-pub use self::designs::{Designs, definition};
+pub(crate) use self::designs::{Copies, copies_in_own_paint, design_of, draws_design, framed_by};
+pub use self::designs::{Designs, definition, pattern_placement};
 pub(crate) use self::inks::SeriesInks;
 pub use self::inks::{EditingForm, series_patterns};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
@@ -113,6 +113,9 @@ pub struct Records {
     /// The graph designs the records name, each once: the setup holds their definitions
     /// ([`definition`]).
     pub designs: Vec<String>,
+    /// The pattern paints the graph's series are drawn in, each once, whose patterns the setup defines too: in the
+    /// version 7 form as the designs are, from [`Designs::pattern`], placed by [`pattern_placement`].
+    pub patterns: Vec<Paint>,
     /// The graph records leave out a fill or stroke the graph keeps for a series.
     pub paint_left_out: bool,
     /// A series gradient changes how its placement follows a redrawn mark on reopen.
@@ -221,7 +224,13 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form
     let step = columns_per_series(g.kind);
     (0..series).all(|s| kind_code(g.series_kind(s)).is_some()).then_some(())?;
     let file_unit = to_art.determinant().abs().sqrt().recip();
-    let (tags, paint_left_out, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, file_unit)?;
+    let patterns = series_patterns(n);
+    let defined = match form {
+        Some(form) => patterns.iter().all(|p| form.patterns.contains(p)),
+        None => designs.hold_patterns(&patterns, to_art),
+    };
+    defined.then_some(())?;
+    let (tags, gradient_anchoring_changes) = series_groups(children, g, (&right, first_col), cmyk, form, file_unit)?;
     if g.kind == GraphKind::Pie {
         let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
         (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
@@ -241,8 +250,7 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form
             Some((paint, width, g.kind == GraphKind::Scatter))
         }
     };
-    let (painted, customization_paint_left_out) = series::looks(g, series, designs.document().color_mode, form);
-    let paint_left_out = paint_left_out || customization_paint_left_out;
+    let (painted, paint_left_out) = series::looks(g, children, series, designs.document(), &patterns);
     let copies_before = designs.copies();
     let (designed, designs) = designs::customizations(g, width, designs)?;
 
@@ -343,7 +351,7 @@ pub fn records(n: &Node, to_art: Affine, cmyk: bool, designs: &mut Designs, form
     if !styled.is_empty() || !designed.is_empty() {
         let _ = write!(head, "%_2 Gt\n{styled}{designed}{END_CUSTOM}");
     }
-    Some(Records { head, tags, designs, paint_left_out, gradient_anchoring_changes, axis_line, labels, series: painted, copies_before })
+    Some(Records { head, tags, designs, patterns, paint_left_out, gradient_anchoring_changes, axis_line, labels, series: painted, copies_before })
 }
 
 /// Whether each of the `series` series of graph `g` is measured against the right axis, and `useBothAxis`:
@@ -1136,7 +1144,7 @@ pub(crate) fn flat(p: &Node) -> bool {
 /// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
 /// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
 /// first of the columns the series takes ([`columns_per_series`]), after the label column when there is
-/// one (`first_col`). The flags report paint hidden by a series design and gradient anchoring changes.
+/// one (`first_col`). The flag reports gradient anchoring changes.
 /// `None` when a series has no such group. The lines are
 /// compared in the colors written for them ([`paint_as_written`], which takes `cmyk`).
 fn series_groups(
@@ -1146,8 +1154,7 @@ fn series_groups(
     cmyk: Option<&Document>,
     form: Option<&EditingForm>,
     file_unit: f64,
-) -> Option<(HashMap<NodeId, String>, bool, bool)> {
-    let mut left_out = false;
+) -> Option<(HashMap<NodeId, String>, bool)> {
     let mut gradient_anchoring_changes = false;
     let step = columns_per_series(g.kind);
     let mut tags = HashMap::new();
@@ -1192,13 +1199,6 @@ fn series_groups(
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
-        // The reader keeps an empty stroke for a series whose copies no line joins.
-        let empty_line = |p: &Paint| line && g.connect_points && !bands && p.is_none();
-        left_out |= design
-            && g.series_paints.get(s).is_some_and(|p| {
-                let stroke = p.stroke_overprint || p.stroke.as_ref().is_some_and(|p| !empty_line(p));
-                ((p.fill.is_some() || p.fill_overprint) && fill.is_none()) || (paints.is_empty() && stroke)
-            });
         // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.map(|_| 0.0));
         let stroke = one_stroke(&lines, &marks);
@@ -1208,7 +1208,7 @@ fn series_groups(
         gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.anchoring_changes(slot));
         tags.insert(c.id, format!("%_2 {} 0 {axis} Go", s * step + first_col));
     }
-    seen.iter().all(|s| *s).then_some((tags, left_out, gradient_anchoring_changes))
+    seen.iter().all(|s| *s).then_some((tags, gradient_anchoring_changes))
 }
 
 /// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
@@ -2553,29 +2553,35 @@ mod tests {
         super::records(n, to_art, false, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)), None)
     }
 
-    /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
+    /// A paint kept for a series drawn with a design is in the records, though none of its marks shows it. Only the part
+    /// a paint style can't give, a gradient, is noted as left out.
     #[test]
-    fn a_paint_only_a_design_covers_is_noted_as_left_out() {
+    fn a_paint_a_design_covers_is_in_the_records() {
         let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
         let fill = vectorcraft_doc::SeriesPaint { fill: Some(red.clone()), ..Default::default() };
-        let line = vectorcraft_doc::SeriesPaint { stroke: Some(red), stroke_width: Some(1.0), ..Default::default() };
-        for (case, paint, left_out) in [
-            ("vertically scaled columns", None, false),
-            ("vertically scaled columns", Some(&fill), true),
-            ("vertically scaled columns", Some(&line), true),
-            ("markers", Some(&fill), true),
-            // The series' lines show it.
-            ("markers", Some(&line), false),
-            // The columns of a series without a design show it.
-            ("column", Some(&fill), false),
+        let translucent = vectorcraft_doc::SeriesPaint { fill_opacity: Some(0.5), ..fill.clone() };
+        let line = vectorcraft_doc::SeriesPaint { stroke: Some(red.clone()), stroke_width: Some(1.0), ..Default::default() };
+        let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::gradient::Gradient::default());
+        let gradient = vectorcraft_doc::SeriesPaint { fill: Some(Paint::Gradient(Box::new(gradient))), stroke: Some(red), ..Default::default() };
+        for (case, paint, given, left_out) in [
+            ("vertically scaled columns", None, 0, false),
+            ("vertically scaled columns", Some(&fill), 1, false),
+            ("vertically scaled columns", Some(&translucent), 1, true),
+            ("vertically scaled columns", Some(&line), 1, false),
+            ("markers", Some(&fill), 1, false),
+            // One style for the lines and one for the markers.
+            ("markers", Some(&line), 2, false),
+            ("markers", Some(&gradient), 2, true),
+            ("column", Some(&fill), 1, false),
         ] {
             let (_, doc) = sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}"));
             let mut n = doc.layers[0].children().map(|c| Node::clone(&c[0])).unwrap_or_else(|| panic!("{case}: a graph"));
             if let Some(g) = n.extras_mut().graph.as_deref_mut() {
                 g.series_paints = paint.cloned().into_iter().collect();
             }
-            let r = super::records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
-            assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
+            let mut r = super::records(&n, Affine::IDENTITY, false, &mut Designs::new(&doc), None).unwrap_or_else(|| panic!("{case}: records"));
+            r.paint_series(|_, stroke| if stroke { "0 G\n".into() } else { "0 g\n".into() });
+            assert_eq!((r.head.matches("%_1 Gp\n").count(), r.paint_left_out), (given, left_out), "{case}: {paint:?}");
         }
     }
 
