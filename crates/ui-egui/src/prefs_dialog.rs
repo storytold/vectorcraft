@@ -23,6 +23,7 @@ use crate::i18n::LangExt as _;
 mod controls;
 mod descriptions;
 mod model;
+pub(crate) mod moved;
 mod placement;
 mod runtime;
 mod script_access;
@@ -131,6 +132,8 @@ pub(crate) struct SettingsHost {
     mac_modifiers: bool,
     language_packs: bool,
     artcraft_account: bool,
+    /// Whether Image Trace offers AI Enlarge.
+    ai_enlarge: bool,
     export_for_screens_extended: bool,
     /// Whether text panels offer East Asian settings.
     show_east_asian_options: bool,
@@ -151,6 +154,7 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
         artcraft_account: crate::artcraft_account::available(app),
+        ai_enlarge: crate::ai_enlarge::offered(app),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,
         show_east_asian_options: app.session.prefs.show_east_asian_options,
         show_indic_options: app.session.prefs.show_indic_options,
@@ -202,6 +206,10 @@ pub struct PrefsWindow {
     templates_default: Option<String>,
     /// The page a link on another page goes to, once the running pass has given the page state back.
     go_to: Option<&'static str>,
+    /// Whether the search field holds text: the pages then list the preferences whose control is elsewhere ([`moved`]).
+    searching: bool,
+    /// The preference whose panel or dialog a search result opens, once the running pass has given the page state back.
+    leave_for: Option<&'static moved::Moved>,
 }
 
 impl PrefsWindow {
@@ -427,6 +435,8 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
         automated: false,
         templates_default: vectorcraft_engine::cmd::fileio::templates_folder(&vectorcraft_engine::Prefs::default()),
         go_to: None,
+        searching: false,
+        leave_for: None,
     };
     w.state.selected = selected.to_string();
     w.sync_strings();
@@ -445,6 +455,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     // Rows drawn by `PathSetting` edit the draft directly.
     w.sync_strings();
+    w.searching = !w.state.search.trim().is_empty();
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
@@ -460,6 +471,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         // A search would keep the page it found in view.
         w.state.search.clear();
         ui.ctx().request_repaint();
+    }
+    // The pass built its pages before the search field took its first letter or lost its last.
+    if w.searching == w.state.search.trim().is_empty() {
+        ui.ctx().request_repaint();
+    }
+    if let Some(moved) = w.leave_for.take()
+        && out.closed.is_none()
+    {
+        // As OK does: a change that is refused keeps the window open and says why.
+        let applied = Live { app: &mut *app, w: &mut w }.apply();
+        match applied {
+            Ok(()) => {
+                if let Err(e) = moved::open(app, moved) {
+                    app.status(e);
+                }
+                return;
+            }
+            Err(e) => w.state.error = Some(e),
+        }
     }
     if let Some(request) = out.pick_color {
         w.nested.open(ColorPickerDialog::from_request(request).swatch_view(crate::dialogs::color_picker::swatch_view(app)));

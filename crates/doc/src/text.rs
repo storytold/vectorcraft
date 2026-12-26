@@ -179,6 +179,12 @@ pub struct TextObject {
     /// text edits, and stale once `cached_bounds` differs ([`Self::ink`]). Not serialized.
     #[serde(skip)]
     pub cached_ink: Option<(Rect, Option<Rect>)>,
+    /// The factor the layout scaled the characters' sizes by (Dynamic Text on a path, Shrink Text
+    /// to Fit), with the `cached_bounds` it was laid out with: filled in by [`Self::cache_fit`],
+    /// `None` at the stored sizes, and stale once `cached_bounds` differs ([`Self::fit_scale`]). Not
+    /// serialized.
+    #[serde(skip)]
+    pub cached_fit: Option<(Rect, f64)>,
 }
 
 /// Conversion from stored character attributes to document-space type controls.

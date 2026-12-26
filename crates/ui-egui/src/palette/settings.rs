@@ -16,6 +16,7 @@ use craft::color_ui::{CmykModel, GrayModel};
 use craft::keymap::CommandRef;
 use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
+use vectorcraft_engine::cmd::prefscmds::spec;
 
 use super::{full_name, last_segment, without_ellipsis};
 use crate::VectorcraftApp;
@@ -110,6 +111,7 @@ const PANELS: &[(&str, &[&str])] = &[
         &[
             "Preset",
             "Enhanced",
+            "AI Enlarge",
             "View",
             "Divider",
             "Mode:",
@@ -194,6 +196,7 @@ const PANELS: &[(&str, &[&str])] = &[
             "Angle:",
             "Fixed Tile Count",
             "Vertical First",
+            "Resize Changes Copy Count",
             "Rotation:",
             "Clipped Content",
             "Colorizer:",
@@ -1296,6 +1299,11 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let names = labels.iter().map(|label| in_both(lang, label));
         found.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
     }
+    // The preferences whose control is on a panel or in a dialog, by their own names, which can differ from the control's.
+    for moved in crate::prefs_dialog::moved::MOVED {
+        let order = if moved.target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
+        found.add(moved.target, None, order, spec(moved.key).map(|sp| in_both(lang, sp.label)));
+    }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {
         let Some(id) = window.ids().first() else { continue };
@@ -1340,6 +1348,7 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
         ) => prefs.show_east_asian_options,
         ("panel:character", "Kashidas" | "Character Direction" | "Horizontal Diacritic Position" | "Vertical Diacritic Position")
         | ("panel:paragraph", "Insert Kashidas" | "Direction") => prefs.show_indic_options,
+        ("panel:imageTrace", "AI Enlarge") => crate::ai_enlarge::offered(app),
         ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
         ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),

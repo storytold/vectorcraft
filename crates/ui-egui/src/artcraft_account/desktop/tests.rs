@@ -166,6 +166,8 @@ struct Kept {
     /// The list of accounts can't be read.
     unlisted: AtomicBool,
     locked: AtomicBool,
+    /// The session is gone, though the list has its account.
+    lost: AtomicBool,
     no_saving: AtomicBool,
     /// Saving fails after it removed what was there.
     loses: AtomicBool,
@@ -202,7 +204,7 @@ impl SignInStore for Kept {
             let _ = slow.recv();
         }
         self.refuse(&self.locked)?;
-        Ok(self.saved.lock().unwrap().clone())
+        Ok(self.saved.lock().unwrap().clone().filter(|_| !self.lost.load(Ordering::SeqCst)))
     }
 
     fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
@@ -916,6 +918,37 @@ fn signing_out_ends_the_session_and_removes_it() {
     assert!(!rig.kept.holds_session());
     assert!(rig.says("Sign In with Browser"));
     assert!(rig.app.ui.artcraft.known.is_empty());
+}
+
+/// An account that the list still has once the person signed out is no sign-in, until another app signs somebody in.
+#[test]
+fn an_account_left_in_the_list_does_not_count_after_a_sign_out() {
+    let signed_in = |rig: &Rig| match access(&rig.app) {
+        Access::SignedOut => false,
+        Access::Ask(ask) => ask(),
+    };
+    let mut rig = Rig::signed_in();
+    assert!(signed_in(&rig));
+    rig.kept.lost.store(true, Ordering::SeqCst);
+    rig.click("Sign Out...");
+    rig.click("Sign Out");
+    rig.jobs_end();
+    assert!(rig.kept.holds_session(), "the list has it");
+    assert!(!signed_in(&rig));
+    rig.kept.sign_in_as("user_2", "ana");
+    assert!(signed_in(&rig));
+}
+
+/// Another app can sign somebody in between the end of a sign-out and its news.
+#[test]
+fn a_sign_in_just_after_a_sign_out_counts() {
+    let mut rig = Rig::signed_in();
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+    rig.settle();
+    assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+    let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
+    assert!(ask());
 }
 
 #[test]

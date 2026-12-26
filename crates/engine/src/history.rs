@@ -1453,11 +1453,11 @@ fn trim_parked_redo(histories: &mut [(&mut History, Holds<'_>)], budget: usize) 
 
 /// Let steps go while the histories together keep more than `budget` ([`History::bytes`]).
 /// Parked redo goes first, then the oldest undo steps across all histories, then live redo steps,
-/// the furthest ahead first. Each history keeps its last [`History::MIN_STEPS`] undo (and redo)
+/// the furthest ahead first. Each history keeps its last `least` undo (and redo)
 /// steps, and a held one ([`History::mark`]) keeps all of its steps; their memory still counts.
 /// Bookmarks on states out of reach go first ([`Holds`]), and the bookmarks of the steps let go
 /// follow them.
-fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut History, Holds<'a>)>, budget: usize) {
+pub(crate) fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut History, Holds<'a>)>, budget: usize, least: usize) {
     let mut all: Vec<(&mut History, Holds<'_>)> = histories.into_iter().collect();
     for (h, holds) in &mut all {
         h.release_unreachable_returns(*holds);
@@ -1479,7 +1479,7 @@ fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut History, Holds
                 .iter()
                 .zip(&gone)
                 .enumerate()
-                .filter(|(_, ((h, _), n))| !h.held && steps(h, redo).len().saturating_sub(**n) > History::MIN_STEPS)
+                .filter(|(_, ((h, _), n))| !h.held && steps(h, redo).len().saturating_sub(**n) > least)
                 .filter_map(|(i, ((h, _), n))| steps(h, redo).get(*n).map(|e| (e.serial, i, *n)))
                 .min();
             let Some((_, i, n)) = next else { break };
@@ -1502,8 +1502,9 @@ fn trim_together<'a>(histories: impl IntoIterator<Item = (&'a mut History, Holds
 
 /// What [`Session::trim_histories`](crate::Session::trim_histories) last left: the budget, and for
 /// each open document its uid and what a new, undone, redone, merged, recosted, removed or put-back
-/// step changes in its history.
-pub(crate) type HistoriesSeen = (usize, Vec<(u64, (u64, u64), usize, usize, usize, usize, u64, bool)>);
+/// step changes in its history, then the closed documents kept
+/// ([`Session::closed_documents`](crate::Session::closed_documents)).
+pub(crate) type HistoriesSeen = (usize, Vec<(u64, (u64, u64), usize, usize, usize, usize, u64, bool)>, Vec<(u64, bool)>);
 
 impl crate::Session {
     /// Whether the shared history budget can be applied now.
@@ -1524,7 +1525,8 @@ impl crate::Session {
     }
 
     /// Trim the open documents' histories to [`Session::history_budget`](crate::Session::history_budget),
-    /// dropping parked redo before live steps ([`trim_together`]). While a
+    /// dropping parked redo before live steps ([`trim_together`]), after what the closed documents keep
+    /// ([`Session::trim_closed`](crate::Session::trim_closed)). While a
     /// script runs, its commands leave the histories as they are: the run's end trims them. While an
     /// undo group is open in any document, the histories stay as they are too, so a canceled group
     /// leaves the other documents' steps in place: closing the groups trims them. When
@@ -1542,8 +1544,9 @@ impl crate::Session {
         if self.histories_seen.as_ref() == Some(&self.histories_now()) {
             return;
         }
+        self.trim_closed();
         let histories = self.docs.iter_mut().map(|d| (&mut d.history, Holds::new(&d.doc, d.interaction.as_ref(), d.undo_group.as_ref())));
-        trim_together(histories, self.history_budget);
+        trim_together(histories, self.history_budget, History::MIN_STEPS);
         for d in self.docs.iter_mut().filter(|d| d.interaction.is_none()) {
             d.history.remember_current(&d.doc);
         }
@@ -1556,7 +1559,7 @@ impl crate::Session {
             let marks = h.bookmarks.iter().map(Bookmark::bytes).sum::<usize>();
             (d.uid, h.step(), h.undo.len(), h.redo.len(), h.undo.last().map_or(0, |e| e.bytes), marks, h.rewrites, h.held)
         };
-        (self.history_budget, self.docs.iter().map(doc).collect())
+        (self.history_budget, self.docs.iter().map(doc).collect(), self.closed.seen())
     }
 }
 

@@ -720,6 +720,18 @@ impl Session {
         }
     }
 
+    /// Whether a command can take a value from the preferences and note it for a replay ([`Session::note_journal`]):
+    /// not in a replay, nor in a command that a running filter plug-in calls, whose notes are not kept.
+    pub(crate) fn notes_preferences(&self) -> bool {
+        !self.replaying() && self.keeps_notes()
+    }
+
+    /// Whether a journal entry or a batch step keeps what the running command notes ([`Session::note_journal`]). It
+    /// keeps nothing from a command that a running filter plug-in calls, live or in a replay.
+    pub(crate) fn keeps_notes(&self) -> bool {
+        self.depth == 0 || self.depth == self.note_depth
+    }
+
     /// Journal the running query command when it is the top-level command: it changed the
     /// selection (`document.find {select: true}`), so an action recorded around it repeats that.
     pub(crate) fn journal_query(&mut self) {

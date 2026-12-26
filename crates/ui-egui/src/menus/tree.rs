@@ -4,6 +4,7 @@ use super::{Node, Sep, c, cp, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
+use crate::closed_docs;
 use crate::i18n::LangExt as _;
 
 /// `label` running `id`, and with Shift+Alt held as it is chosen, `id` within the selected object's group.
@@ -91,6 +92,11 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Close", "file.close"),
                 c("Close All", "file.closeAll"),
+                sub("Reopen Closed Document", {
+                    let mut v = vec![c("Last Closed", closed_docs::LAST), Sep];
+                    v.extend(closed_docs::SLOTS.iter().map(|id| c("Closed Document", id)));
+                    v
+                }),
                 c("Save", "file.save"),
                 c("Save As…", "file.saveAs"),
                 c("Save a Copy…", "file.saveCopy"),
