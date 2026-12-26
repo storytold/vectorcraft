@@ -3059,9 +3059,11 @@ or a group, layer or symbol instance with effects, holds one of those, it holds 
 in that object. It leaves more room for that art when the object holds a placed file, or an object with Rasterize, an
 SVG filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one
 measurement makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the
-objects in it. Each symbol instance, blend, envelope and repeat counts too, and so do those on other artboards. The
-objects that effects make count as well, those of a blend, envelope or repeat twice. A repeat of one path reaches the
-limit at about 2,000 copies, and at about 1,000 when it has an effect that reshapes it.
+objects in it. Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
+inline graphic counts only in a blend, envelope or repeat, or in an Intertwine group or object with effects that holds
+one, and an instance with effects that holds one counts itself. The objects that effects make count as well, those of a
+blend, envelope or repeat twice. A repeat of one path reaches the limit at about 2,000 copies, and at about 1,000 when
+it has an effect that reshapes it.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
