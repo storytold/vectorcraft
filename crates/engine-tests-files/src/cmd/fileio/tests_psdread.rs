@@ -1091,6 +1091,58 @@ fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
     assert!(clip_group(d, inner).1, "the file's clip group is even-odd");
 }
 
+/// A drawing placed into a rectangle after the artboard changed fills it by the clipping path of the PSD
+/// file it links to, also when that file is gone by then.
+#[test]
+fn a_drawing_laid_out_again_is_measured_with_the_clipping_path_of_a_psd_that_is_gone() {
+    let left_half = saved_path(false, &[(true, &[[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]])]);
+    let cut = red_psd(&[resource(2000, b"Half", &left_half), clipping_name(b"Half")].concat());
+    let pairs = [
+        (0, "SECTION"),
+        (2, "ENTITIES"),
+        (0, "IMAGE"),
+        (8, "0"),
+        (10, "0"),
+        (20, "0"),
+        (11, "1"),
+        (21, "0"),
+        (12, "0"),
+        (22, "1"),
+        (13, "100"),
+        (23, "50"),
+        (340, "1F"),
+        (0, "ENDSEC"),
+        (0, "SECTION"),
+        (2, "OBJECTS"),
+        (0, "IMAGEDEF"),
+        (5, "1F"),
+        (1, "cut.psd"),
+        (10, "100"),
+        (20, "50"),
+        (0, "ENDSEC"),
+        (0, "EOF"),
+    ];
+    let drawing: String = pairs.iter().map(|(code, value)| format!("{code:>3}\n{value}\n")).collect();
+    let place = |gone: bool| {
+        let dir = vectorcraft_testkit::TempDir::new("psd-drawing-again");
+        let file = write_file(&dir, "cut.psd", &cut);
+        let path = write_file(&dir, "plan.dxf", drawing.as_bytes());
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let params = json!({"path": path, "rect": [0, 0, 200, 200], "dxf": {"fit": true}});
+        let read = s.prepare_place(&params).unwrap().read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(file).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().geometric_bounds().unwrap()
+    };
+    let (there, gone) = (place(false), place(true));
+    let off = [gone.x0 - there.x0, gone.y0 - there.y0, gone.x1 - there.x1, gone.y1 - there.y1].into_iter().fold(0.0f64, |m, d| m.max(d.abs()));
+    assert!(off < 1e-6, "{gone:?}, not {there:?}");
+}
+
 #[test]
 fn a_fill_that_starts_with_all_pixels_puts_the_image_around_the_path() {
     let hole = saved_path(true, &[(true, &[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]])]);

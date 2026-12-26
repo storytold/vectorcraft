@@ -4262,10 +4262,16 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
   can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
-  warning. A CDR, FreeHand or Affinity drawing with bitmaps whose inks were converted to RGB when it was read is decoded
-  again the same way, and the linked files of a document are read again when the settings their inks went through
-  changed. That is VectorCraft's own rule. It does not cover a CMYK image with transparency in an SVG or Word file (one
-  that the SVG file links to included), or one that a placed document links to: such an image keeps the colors it was
+  warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
+  converted to RGB when it was read is decoded again the same way, and the linked files of a document are read again
+  when the settings their inks went through changed. When one of them is gone by then, the document keeps the image
+  or placed document it first read, with the same warning. Another file of the same name beside the document does
+  not replace a file that is gone. A copy with the same bytes can be read from its new location. A linked file that
+  was read at first and is gone when the policies are applied again also keeps what it was first read with: a warning
+  says that linked files couldn't be read again, `missingLinks` leaves the file out, and the warning about the inks
+  comes only when they would have other colors by then. A linked file that was missing at first and still is stays in
+  `missingLinks`, without that warning. A linked file that changed and is not updated keeps it too and
+  is in `modifiedLinks`. That is VectorCraft's own rule. It does not cover a CMYK image with transparency that a placed document links to: such an image keeps the colors it was
   first read in. The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is
   in front. The inks of a file that a placed document links to, or that the defaults `file.newProfiles.applyDefaults`
@@ -4298,10 +4304,18 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `cmykPolicy` is. For a file that is opened these are the working color settings, whatever profiles the document in
   front is assigned, with the CMYK profile that `profileChoice` assigns the file, if any. For an image that is placed,
   embedded or pasted they are those of the document that takes it in. When they changed since the image was read, it is
-  decoded again, or keeps the colors it was read with, with a warning, when that fails. That is VectorCraft's own rule.
-  The CMYK bitmaps with
-  transparency of a CDR, FreeHand or Affinity drawing, and the 1-bit bitmaps of a CDR drawing that show a CMYK color,
-  are stored as RGB the same way when the drawing is opened, and through the document's settings when it is placed. An
+  decoded again, or keeps the colors it was read with, with a warning, when that fails. A drawing or Word file whose art
+  is embedded when it is placed is read again the same way. One that stays linked as a document, such as an EPS file
+  placed with `link`, is not: its art is kept apart from the document's color settings. A file that comes without an
+  image it had when it is read again, such as one that links to a file that is gone, keeps its images as they were first
+  read, with the same warning. This also applies when a different file of the same name is found beside the drawing.
+  A copy with the same bytes can be read from its new location. That is VectorCraft's own rule. So is this one: a DXF or DWG drawing or an HP-GL plot
+  that is read again because the artboard it is placed on changed since is placed there from what was first read of
+  each of its files that is gone or can't be read by then, with a warning that says so.
+  The CMYK bitmaps with transparency of a CDR, FreeHand, Affinity or SVG drawing or a Word file, the files an SVG links
+  to included, the 1-bit bitmaps of a CDR drawing that show a CMYK color, and the images of an EPS or PostScript file in
+  an indexed, Separation or DeviceN color space whose colors are CMYK are stored as RGB the same way when the file is
+  opened, and through the document's settings when it is placed. An
   Affinity document that embeds a usable CMYK profile converts its pixel layers through that profile. The images of an RGB PSD
   or PSB file, its layers included, follow the policies when they carry the file's profile. The policies don't act on what is converted to sRGB from that profile when the file is read: the color
   of a shape that comes in as a path, and the images stored without the profile. An RGB JPEG 2000

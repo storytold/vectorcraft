@@ -59,16 +59,20 @@ pub(super) mod text;
 pub(crate) use doc::PRLS_READ;
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_color::cms::{self, Cms};
+use vectorcraft_doc::source_icc::InkSource;
 use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
 pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
+use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, RasterImage};
 use super::{
@@ -170,7 +174,16 @@ struct Loaded {
     link: Option<LinkInfo>,
     /// The artboard a DXF drawing fitted to an artboard, or not centred, was laid out on: it lands
     /// on the target artboard the same way.
-    board: Option<Rect>,
+    board: Option<LaidOut>,
+}
+
+/// The artboard a DXF or DWG drawing was laid out on.
+struct LaidOut {
+    rect: Rect,
+    /// The paths the drawing names its linked images by ([`super::links::image_paths`]), from its folder.
+    images: Vec<(NodeId, String)>,
+    /// The color settings each linked image's inks go through when they become RGB.
+    inks: BTreeMap<String, InkSource>,
 }
 
 /// A PSD or PSB file's slices, embedded with `importSlices`: their rectangles over the natural box
@@ -189,14 +202,76 @@ pub fn head_is_dcs(head: &[u8], size: u64) -> Option<bool> {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, limit: f64) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, None, &mut vec![], (None, limit))
+    load_into(p, cmd, board, link_pdf, None, &mut vec![], (None, limit, None))
 }
 
 /// [`load_into`], with the slices of a PSD or PSB file that `importSlices` brings in.
-fn load_sliced(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, given: Option<&[u8]>, limit: f64) -> Result<(Loaded, Slices)> {
+fn load_sliced(
+    p: &Value,
+    cmd: &str,
+    board: Option<Rect>,
+    link_pdf: bool,
+    given: Option<&[u8]>,
+    limit: f64,
+    xrefs: Option<&KeptXrefs>,
+) -> Result<(Loaded, Slices)> {
     let mut slices = vec![];
-    let l = load_into(p, cmd, board, link_pdf, given, &mut slices, (None, limit))?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut slices, (None, limit, xrefs))?;
     Ok((l, slices))
+}
+
+/// The note for art read again for where it is placed, when files of it that were read before are gone or
+/// can't be read by then.
+pub const KEPT_FILES: &str = "files of the placed art couldn't be read again, so it shows them as they were first read";
+
+/// Gives the art of `loaded`, a drawing read from `path`, the linked images that `first`, the same file read
+/// before, shows and `loaded` has only placeholders of, or another file of the same name in the place of one
+/// that is gone. Removes their missing-image notes and warns if `through` would give their inks other colors →
+/// whether it gives any images back.
+fn keep_images(loaded: &mut Loaded, first: Loaded, through: &Cms, path: Option<&str>) -> bool {
+    let (Some(board), Some(first_board)) = (&loaded.board, &first.board) else { return false };
+    let (Art::Vector { src, nodes, .. }, Art::Vector { src: mut was, nodes: shown, .. }) = (&mut loaded.art, first.art) else { return false };
+    let paths: HashMap<NodeId, &str> = board.images.iter().map(|(id, path)| (*id, path.as_str())).collect();
+    let mut named: HashMap<&str, Vec<NodeId>> = HashMap::new();
+    for (id, path) in &first_board.images {
+        named.entry(path.as_str()).or_default().push(*id);
+    }
+    src.layers = std::mem::take(nodes).into_iter().map(Arc::new).collect();
+    was.layers = shown.into_iter().map(Arc::new).collect();
+    let mut links = super::links::unread(src);
+    let notes = fileio::dxfimport::missing_image_notes(&links.missing);
+    let source = |id: NodeId| paths.get(&id).and_then(|path| named.get(path)).into_iter().flatten().copied();
+    let restored = super::links::give_back(src, &was, source, &mut links, true, path);
+    *nodes = std::mem::take(&mut src.layers).into_iter().map(Arc::unwrap_or_clone).collect();
+    if restored.is_empty() {
+        return false;
+    }
+    // A restored image can have a clipping path, which its placeholder is drawn without.
+    let natural = placed_bounds(&src.without_template_sublayers().symbol_boxes(), nodes, false);
+    if let Some(natural) = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+        loaded.natural = natural;
+    }
+    // Two files of one name in different folders have the same note: one is dropped for each file given back.
+    let mut dropped: HashMap<String, usize> = HashMap::new();
+    for note in notes {
+        *dropped.entry(note).or_default() += 1;
+    }
+    for left in fileio::dxfimport::missing_image_notes(&links.missing) {
+        dropped.entry(left).and_modify(|n| *n = n.saturating_sub(1));
+    }
+    loaded.warnings.retain(|w| match dropped.get_mut(w) {
+        Some(n) if *n > 0 => {
+            *n -= 1;
+            false
+        }
+        _ => true,
+    });
+    if restored.iter().any(|path| first_board.inks.get(path).is_some_and(|ink| ink.changed(through)))
+        && !loaded.warnings.iter().any(|w| w == fileio::OLD_INK_COLORS)
+    {
+        loaded.warnings.push(fileio::OLD_INK_COLORS.to_owned());
+    }
+    true
 }
 
 /// The initial transform for [`vectorcraft_cad::hpgl::import_to_place`] moves the plot from the
@@ -320,7 +395,8 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
 /// file's slices go to `slices`. A file an importer plug-in places (the one `importer` names, or one
 /// no built-in format reads) is read by it ([`plugin_art`]). `given`: the bytes of the file `p`'s
 /// `path` names, read already ([`PlaceJob::with_bytes`]). `placed`: the transform an HP-GL plot
-/// takes once its center is at the origin, when `apply` knows it, else [`hpgl_placed`]'s.
+/// takes once its center is at the origin, when `apply` knows it, else [`hpgl_placed`]'s. `xrefs` keeps
+/// the external references of a drawing laid out on `board`, which is read again when that changes.
 fn load_into(
     p: &Value,
     cmd: &str,
@@ -328,7 +404,7 @@ fn load_into(
     link_pdf: bool,
     given: Option<&[u8]>,
     slices_out: &mut Slices,
-    (placed, limit): (Option<Affine>, f64),
+    (placed, limit, xrefs): (Option<Affine>, f64, Option<&KeptXrefs>),
 ) -> Result<Loaded> {
     let src = fileio::importer::place_source(p, cmd, given)?;
     let name = fileio::file_name(src.name);
@@ -495,6 +571,8 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
+    let mut images = vec![];
+    let mut inks = BTreeMap::new();
     let (mut doc, mut warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
@@ -508,8 +586,12 @@ fn load_into(
     } else {
         // Of the open options, only a DXF or DWG drawing's apply (the colour mode stays the file's).
         // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
-        let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), ..Default::default() };
+        let xrefs = xrefs.filter(|_| anchored);
+        let o = fileio::LoadOptions { dxf: opts.dxf, path: src.path.map(str::to_string), xrefs: xrefs.cloned(), ..Default::default() };
         let mut l = fileio::load_with(src.name, &src.bytes, &o)?;
+        if xrefs.is_some_and(KeptXrefs::take_used) {
+            l.warnings.push(KEPT_FILES.to_owned());
+        }
         // An Affinity file whose native document couldn't be read is only its preview: it
         // must never silently stand in for the art.
         if l.preview_only {
@@ -520,6 +602,11 @@ fn load_into(
                 ),
             ));
         }
+        if anchored {
+            // One spelling for the paths that name the same file from the drawing's folder.
+            let full = |path: String| fileio::document_path(&path, src.path).unwrap_or(path);
+            images = super::links::image_paths(&l.doc).into_iter().map(|(id, path)| (id, full(path))).collect();
+        }
         // Linked images show their files, found from its folder.
         let links = super::links::resolve(&mut l.doc, super::links::LinkBase::file(src.path), false, false);
         vectorcraft_doc::cancel::check()?;
@@ -528,6 +615,7 @@ fn load_into(
             l.warnings.extend(fileio::dxfimport::missing_image_notes(&links.missing));
             super::links::anchor_missing_relative(&mut l.doc, super::links::LinkBase::file(src.path));
         }
+        inks = links.inks;
         (l.doc, l.warnings, l.format)
     };
     doc.drop_edit_modes();
@@ -538,7 +626,7 @@ fn load_into(
     {
         doc = filled;
     }
-    let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
+    let board = doc.artboards.first().filter(|_| anchored).map(|a| LaidOut { rect: a.rect, images, inks });
     if matches!(format.id, "svg" | "svgz") {
         group_knockout_layers(&mut doc, true, &mut warnings);
     }
@@ -1338,6 +1426,13 @@ pub struct PlaceJob {
     /// The bytes of the file `path` names, read already: those [`PlaceJob::with_bytes`] was given, or
     /// those [`PlaceJob::read`] read, which it keeps only when inks of an image became RGB.
     bytes: Option<GivenBytes>,
+    /// Whether [`Self::read`] reads the bytes at `path`.
+    read_path_bytes: bool,
+    /// The bytes [`PlaceJob::read`] read of a drawing or plot that placing it can read again
+    /// ([`Self::read_again`]), for when the file can't be read then.
+    first_bytes: Option<GivenBytes>,
+    /// The external references of such a drawing.
+    xrefs: KeptXrefs,
 }
 
 /// The bytes of a file read already, shared with whoever read them ([`PlaceJob::with_bytes`]).
@@ -1352,8 +1447,7 @@ pub struct PlaceRead {
     before: Option<BeforePolicies>,
     /// How many of the first `loaded.warnings` the reader gave, before those of the policies.
     reader_warnings: usize,
-    /// The colors inks of the image, or of the layers of a PSD or PSB file, have. `None` when none became
-    /// RGB, and for other files.
+    /// The colors inks of the art have. `None` when none became RGB, and for a linked placed document.
     inks: Option<fileio::InkColors>,
 }
 
@@ -1389,24 +1483,82 @@ impl PlaceJob {
         let given = self.bytes.is_some();
         if !given {
             self.bytes = fileio::importer::place_bytes(&self.params, PLACE)?.map(|bytes| Arc::new(bytes) as GivenBytes);
+            self.read_path_bytes = self.bytes.is_some();
         }
         let (loaded, slices, inks) = self.decode()?;
         if !given && inks.is_none() {
-            self.bytes = None;
+            self.first_bytes = self.bytes.take().filter(|_| loaded.board.is_some() || loaded.format.id == "hpgl");
         }
         let reader_warnings = loaded.warnings.len();
         PlaceRead { job: self, loaded, slices, before: None, reader_warnings, inks }.taken(false)
     }
 
     /// The file's art and slices, with the document's color settings for the inks that become RGB, and
-    /// the colors those of an image or of a PSD or PSB file's layers have.
+    /// the colors those have. A linked placed document gives none: its art is kept apart from the color
+    /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, Slices, Option<fileio::InkColors>)> {
         let bytes: Option<&[u8]> = self.bytes.as_deref().map(AsRef::as_ref);
-        let read = || load_sliced(&self.params, PLACE, self.target, true, bytes, self.limit);
+        let read = || load_sliced(&self.params, PLACE, self.target, true, bytes, self.limit, Some(&self.xrefs));
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (loaded, slices) = read?;
-        let inks = inks.filter(|_| holds_images(&loaded));
+        let inks = inks.filter(|_| !matches!(loaded.art, Art::Document(..)));
         Ok((loaded, slices, inks))
+    }
+
+    /// Whether `bytes` pass the named HP-GL format check or the DXF or DWG drawing info check.
+    fn can_be_read(bytes: &[u8], format: &str) -> bool {
+        match format {
+            "hpgl" => vectorcraft_cad::hpgl::is_named_hpgl(bytes),
+            _ => vectorcraft_cad::info(bytes).is_ok(),
+        }
+    }
+
+    /// The file `first` was read from, read again: a DXF or DWG drawing laid out on `target`, or an HP-GL
+    /// plot for the transform `placed`, for the document's coordinate `limit`. Of the files that can't be
+    /// read this time (the file itself, the drawings of external references and the linked images), what
+    /// was read of them first is used, with a note ([`KEPT_FILES`]). An error when the work is canceled,
+    /// when the file can be read but its art can't be placed, and when what was kept of it can't either.
+    fn read_again(&self, first: Loaded, doc: &Document, target: Option<Rect>, placed: Option<Affine>, limit: f64) -> Result<Loaded> {
+        crate::cancel::check()?;
+        let given: Option<&[u8]> = self.bytes.as_deref().filter(|_| !self.read_path_bytes).map(AsRef::as_ref);
+        let fresh = if given.is_none() { fileio::importer::place_bytes(&self.params, PLACE) } else { Ok(None) };
+        if given.is_some() {
+            self.xrefs.use_first_drawing();
+        }
+        let through = super::colormgmt::doc_cms(doc);
+        let read = |bytes: Option<&[u8]>| {
+            let read = cms::with_active(Arc::clone(&through), || {
+                load_into(&self.params, PLACE, target, true, bytes, &mut vec![], (placed, limit, Some(&self.xrefs)))
+            });
+            crate::cancel::check()?;
+            read
+        };
+        let (bytes, again) = match fresh {
+            Ok(ref fresh) => {
+                let bytes = given.or(fresh.as_deref());
+                (bytes, read(bytes))
+            }
+            Err(e) => (None, Err(e)),
+        };
+        crate::cancel::check()?;
+        let first_bytes = self.first_bytes.as_ref().or(self.bytes.as_ref().filter(|_| self.read_path_bytes));
+        let (mut loaded, mut kept) = match (again, first_bytes) {
+            (Err(e), Some(first_bytes)) if !matches!(e, EngineError::Cancelled) => {
+                let readable = bytes.is_some_and(|bytes| Self::can_be_read(bytes, first.format.id));
+                crate::cancel::check()?;
+                if readable {
+                    return Err(e);
+                }
+                self.xrefs.use_first_drawing();
+                (read(Some((**first_bytes).as_ref()))?, true)
+            }
+            (again, _) => (again?, false),
+        };
+        kept |= keep_images(&mut loaded, first, &through, str_param(&self.params, "path"));
+        if kept && !loaded.warnings.iter().any(|w| w == KEPT_FILES) {
+            loaded.warnings.push(KEPT_FILES.to_owned());
+        }
+        Ok(loaded)
     }
 }
 
@@ -1416,6 +1568,23 @@ fn holds_images(loaded: &Loaded) -> bool {
     match loaded.art {
         Art::Image(..) => true,
         Art::Vector { .. } => matches!(loaded.format.id, "psd" | "psb"),
+        _ => false,
+    }
+}
+
+/// Whether a second read of the file at `path` loses artwork, replaces a missing linked file, or changes the
+/// number of text pictures.
+fn lost_images(first: &Art, second: &Art, path: Option<&str>) -> bool {
+    match (first, second) {
+        (Art::Vector { src: first, nodes: shown, .. }, Art::Vector { src: second, nodes: reread, .. }) => {
+            let document = |src: &Document, nodes: &[Node]| {
+                let mut doc = src.clone();
+                doc.layers = nodes.iter().cloned().map(Arc::new).collect();
+                doc
+            };
+            fileio::lost_images(&document(first, shown), &document(second, reread), path)
+        }
+        (Art::Text(first), Art::Text(second)) => first.pictures.shown.len() != second.pictures.shown.len(),
         _ => false,
     }
 }
@@ -1438,9 +1607,9 @@ impl PlaceRead {
     }
 
     /// Decode the file again when its inks would become other colors in the color settings of the job's
-    /// policies. When it can't be decoded again, such as for lack of memory, its art keeps the colors it
-    /// has, with a note ([`fileio::InkColors::kept`]) → whether it was decoded again. An error when the
-    /// work is canceled.
+    /// policies. When it can't be decoded again, such as for lack of memory, or comes without an image it
+    /// had, or a different file replaces a linked file that is gone, its art keeps the colors it has, with a note
+    /// ([`fileio::InkColors::kept`]) → whether it was decoded again. An error when the work is canceled.
     fn decode_again(&mut self) -> Result<bool> {
         let Some(inks) = self.inks.clone() else { return Ok(false) };
         let now = self.job.policies.color_settings().clone();
@@ -1448,9 +1617,10 @@ impl PlaceRead {
             let again = self.job.decode();
             crate::cancel::check()?;
             // A file whose layers can't be read this time gives its merged image, which doesn't replace
-            // them.
+            // them, and neither does art that lost images.
             if let Ok((loaded, slices, inks)) = again
                 && std::mem::discriminant(&loaded.art) == std::mem::discriminant(&self.loaded.art)
+                && !lost_images(&self.loaded.art, &loaded.art, str_param(&self.job.params, "path"))
             {
                 // The link is the one to the file as it was when its bytes were read.
                 let link = self.loaded.link.take();
@@ -1745,6 +1915,9 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         limit,
         policies,
         bytes: None,
+        read_path_bytes: false,
+        first_bytes: None,
+        xrefs: KeptXrefs::default(),
     })
 }
 
@@ -1802,8 +1975,8 @@ impl ParentState {
 
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
-    let PlaceRead { job: PlaceJob { params, old, target: read_for, limit: read_limit, bytes, .. }, mut loaded, slices: read_slices, .. } = read;
-    let p = &params;
+    let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
+    let (p, old, read_for, read_limit) = (&job.params, job.old, job.target, job.limit);
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
     let rect = rect_param(p)?;
@@ -1814,11 +1987,11 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     };
     // The artboard under `at` as it is now, as a replay of the journal finds it: a DXF drawing laid
     // out on the artboard it was read for is read again when that artboard changed meanwhile, from
-    // the same bytes when the job was given them.
+    // the same bytes when the job was given them. What can't be read this time stays as it was read.
     let target = board_at(&st.doc, at);
     let limit = st.doc.coord_limit();
     if loaded.board.is_some() && target != read_for {
-        loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![], (None, limit))?;
+        loaded = job.read_again(loaded, &st.doc, target, None, limit)?;
     }
     // An HP-GL plot at its size keeps the pages that stay on the canvas where it is placed: it is
     // read again when Replace places it elsewhere (maybe scaled or turned with the image it
@@ -1831,7 +2004,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None => Affine::translate(at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default().to_vec2()),
         };
         if read_limit != limit || hpgl_placed(p, read_for, PLACE)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
-            loaded = load_into(p, PLACE, target, true, bytes.as_deref().map(AsRef::as_ref), &mut vec![], (Some(placed), limit))?;
+            loaded = job.read_again(loaded, &st.doc, target, Some(placed), limit)?;
         }
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
@@ -1865,7 +2038,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (Some(o), _) => replace_xf(&st.doc, o, natural, !is_text, new_image),
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.
-        (None, None) if let (Some(src), Some(to)) = (loaded.board, target) => Affine::translate((to.x0 - src.x0, to.y1 - src.y1)),
+        (None, None) if let (Some(src), Some(to)) = (&loaded.board, target) => Affine::translate((to.x0 - src.rect.x0, to.y1 - src.rect.y1)),
         (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
     let mut retained = natural;
@@ -2264,7 +2437,7 @@ pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None, limit)?;
+    let (mut l, slices) = load_sliced(p, "file.place.info", None, false, None, limit, None)?;
     let natural = l.natural;
     let mut out = json!({
         "name": l.name,

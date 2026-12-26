@@ -4672,7 +4672,7 @@ fn pixels(doc: &Document) -> (image::RgbaImage, kurbo::Affine) {
 }
 
 /// A 1-bit image's row holds each pixel's channels in turn, one bit each, padded to whole bytes;
-/// a set bit is the channel at full strength.
+/// a set bit is the channel at full strength. A CMYK image keeps the four as its ink amounts.
 #[test]
 fn one_bit_images_read_each_channel() {
     let one_bit = |src: Vec<u8>, kind: u32| {
@@ -4687,11 +4687,10 @@ fn one_bit_images_read_each_channel() {
     assert_eq!(row(1), [[255, 255, 255, 255], [0, 0, 0, 255], [255, 255, 0, 255]]);
     // 2 × 1 CMYK: cyan, then black (1000 0001).
     let doc = read(&one_bit(image("[ 1 0 0 1 0 100 ]", (2, 1), ("DeviceCMYK", 4, 0), b"81", 5), 4)).unwrap().doc;
-    let img = pixels(&doc).0;
-    for (x, ink) in [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]].into_iter().enumerate() {
-        let [r, g, b, _] = Color::cmyk(ink[0], ink[1], ink[2], ink[3]).to_rgba8(1.0);
-        assert_eq!(img.get_pixel(x as u32, 0).0, [r, g, b, 255], "pixel {x}");
-    }
+    let a = art(&doc);
+    let NodeKind::Image(im) = &a[0].kind else { panic!("{:?}", a[0].kind) };
+    let inks = doc.images[&im.key].cmyk().map(|i| (i.width, i.height, i.data));
+    assert_eq!(inks, Some((2, 1, vec![255, 0, 0, 0, 0, 0, 0, 255])));
     // 3 × 1 gray: a bit a pixel (101).
     let doc = read(&one_bit(image("[ 1 0 0 1 0 100 ]", (3, 1), ("DeviceGray", 1, 0), b"a0", 5), 1)).unwrap().doc;
     let img = pixels(&doc).0;

@@ -10,7 +10,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
-use vectorcraft_engine::cmd::fileio::OLD_INK_COLORS;
+use vectorcraft_engine::cmd::fileio::{KEPT_LINKS, OLD_INK_COLORS};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
@@ -1661,6 +1661,443 @@ fn a_read_document_follows_policies_changed_before_it_opens() {
     assert!(template.ask().is_none() && template.read_left());
     open_read(&mut s, template).unwrap();
     assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "converted");
+}
+
+/// Of two linked files, only the RGB one is gone when they are read again in other CMYK settings: it keeps
+/// its image, and no note is given, because the inks of the other one go through the settings now.
+#[test]
+fn a_kept_image_without_inks_gives_no_note_about_the_inks_of_another_linked_file() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-other-link-gone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (plain, inks, document) = (dir.join("plain.png"), dir.join("inks.tif"), dir.join("both.vectorcraft"));
+    let document = document.to_str().unwrap();
+    let png = tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb([200, 30, 30])).into(), &cms::icc_bytes(cms::SRGB).unwrap());
+    std::fs::write(&plain, png).unwrap();
+    std::fs::write(&inks, see_through_cmyk_tiff(300, 20)).unwrap();
+    let mut s = session();
+    exec(
+        &mut s,
+        "edit.colorSettings",
+        json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK}),
+    );
+    for path in [&plain, &inks] {
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    }
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    let bytes = std::fs::read(document).unwrap();
+    let mut s = session();
+    let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), false, false, true).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmyk": cms::DEVICE_CMYK}));
+    std::fs::remove_file(&plain).unwrap();
+    read.finish_read().unwrap();
+    let r = open_read(&mut s, read).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let shown: Vec<bool> = image_nodes(&s)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            vectorcraft_doc::NodeKind::Image(im) => Some(!doc.images[&im.key].is_proxy()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [true, true], "{r}");
+    assert_eq!(r["missingLinks"].as_array().map_or(0, Vec::len), 0, "{r}");
+    let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == OLD_INK_COLORS).count());
+    assert_eq!(notes, 0, "{r}");
+}
+
+/// The linked file of a document tagged with a profile is read again when other policies apply to the
+/// document before it opens. When the file is gone by then, the image keeps the pixels read first, with a
+/// note only when its inks would take other colors now. A modified file keeps the first pixels and is
+/// reported as modified with Update Links set to Manually. A file missing from the start keeps its preview.
+#[test]
+fn a_document_that_follows_changed_policies_keeps_a_linked_image_that_is_gone() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-link-gone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let png = tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb([200, 30, 30])).into(), &cms::icc_bytes(cms::SRGB).unwrap());
+    let policies = json!({"rgbPolicy": "convert"});
+    let inks = json!({"rgbPolicy": "convert", "cmyk": cms::DEVICE_CMYK});
+    // A saved preview is smaller than 300 pixels.
+    for (name, file, change, notes) in [("plain.png", &png, &policies, 0), ("inks.tif", &see_through_cmyk_tiff(300, 20), &inks, 1)] {
+        let (path, document) = (dir.join(name), dir.join(format!("{name}.vectorcraft")));
+        let document = document.to_str().unwrap();
+        std::fs::write(&path, file).unwrap();
+        let start = json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK});
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", start.clone());
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+        exec(&mut s, "file.saveAs", json!({"path": document}));
+        let bytes = std::fs::read(document).unwrap();
+        let cases = [(true, true, false), (true, false, false), (false, false, false)];
+        let modified_case = (name == "plain.png").then_some((true, true, true));
+        for (first, second, modified) in cases.into_iter().chain(modified_case) {
+            let case = format!("{name}, first: {first}, second: {second}, modified: {modified}");
+            let set = |there: bool| if there { std::fs::write(&path, file) } else { std::fs::remove_file(&path).or(Ok(())) };
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", start.clone());
+            set(first).unwrap();
+            let mut at_first = session();
+            at_first.prefs.update_links = "manually".into();
+            exec(&mut at_first, "document.open", json!({"path": document}));
+            let was = only_image(&at_first).0;
+            assert_eq!(was.is_proxy(), !first, "{case}");
+            let update = at_first.prefs.update_links == "automatically";
+            let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), update, false, true).unwrap();
+            exec(&mut s, "edit.colorSettings", change.clone());
+            assert!(read.read_left(), "{case}");
+            if modified {
+                let changed =
+                    tagged_png(&image::RgbImage::from_pixel(400, 20, image::Rgb([30, 30, 200])).into(), &cms::icc_bytes(cms::SRGB).unwrap());
+                std::fs::write(&path, changed).unwrap();
+            } else {
+                set(second).unwrap();
+            }
+            read.finish_read().unwrap();
+            assert!(!read.read_left(), "{case}: done");
+            let r = open_read(&mut s, read).unwrap();
+            assert_eq!(doc_profiles(&s.doc().unwrap().doc).0, None, "{case}: converted");
+            let now = only_image(&s).0;
+            assert_eq!(now.is_proxy(), !first, "{case}");
+            if !second || modified {
+                assert!(now.bytes == was.bytes, "{case}: other pixels");
+            }
+            if modified {
+                assert_eq!(r["modifiedLinks"].as_array().unwrap().len(), 1, "{case}: {r}");
+                assert_eq!(r["modifiedLinks"][0]["name"], name, "{case}: {r}");
+            }
+            let missing = r["missingLinks"].as_array().map_or(0, Vec::len);
+            assert_eq!(missing, usize::from(!first), "{case}: {r}");
+            let count = |note: &str| r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == note).count());
+            let kept = first && !second;
+            assert_eq!(count(OLD_INK_COLORS), if kept { notes } else { 0 }, "{case}: {r}");
+            assert_eq!(count(KEPT_LINKS), usize::from(kept), "{case}: {r}");
+        }
+    }
+}
+
+/// A linked CMYK image that is gone when its document is read again keeps its inks and its choice of
+/// profile. Its preview is made again in the colors the inks have now, so no note says that they have
+/// other ones: with the working CMYK profile changed, an image without a profile shows through the new
+/// one, and one that shows its inks through its own profile looks as before.
+#[test]
+fn a_kept_linked_cmyk_image_has_a_preview_in_the_new_colors() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-cmyk-link-gone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let magenta = [0.0, 1.0, 0.0, 0.0];
+    let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
+    for (name, profile) in [("untagged.tif", None), ("tagged.tif", Some(&icc[..]))] {
+        let (path, document) = (dir.join(name), dir.join(format!("{name}.vectorcraft")));
+        let document = document.to_str().unwrap();
+        // A preview is at most 256 pixels wide.
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], profile)).unwrap();
+        let mut s = session();
+        exec(
+            &mut s,
+            "edit.colorSettings",
+            json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK}),
+        );
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+        assert_eq!(shown_through_own(&s), [profile.is_some()], "{name}");
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+        exec(&mut s, "file.saveAs", json!({"path": document}));
+        let bytes = std::fs::read(document).unwrap();
+        let mut s = session();
+        let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), false, false, true).unwrap();
+        let shown = || match profile {
+            Some(icc) => rgb8(cms::working().with_cmyk_icc(icc).unwrap().cmyk_to_srgb(magenta, false)),
+            None => rgb8(cms::working().cmyk_to_srgb(magenta, false)),
+        };
+        let first = shown();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert", "cmyk": cms::DEVICE_CMYK}));
+        let want = shown();
+        assert_eq!(near_rgb(first, want), profile.is_some(), "{name}: {first:?} and {want:?}");
+        std::fs::remove_file(&path).unwrap();
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+
+        let nodes = image_nodes(&s);
+        let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("an image") };
+        let blob = s.doc().unwrap().doc.images[&im.key].clone();
+        assert!(!blob.is_proxy() && blob.is_cmyk(), "{name}: {r}");
+        assert_eq!(shown_through_own(&s), [profile.is_some()], "{name}");
+        let preview = image::load_from_memory(&blob.proxy.expect("a preview")).unwrap().to_rgb8();
+        assert_eq!(preview.dimensions(), (256, 256), "{name}");
+        let got = preview.get_pixel(128, 128).0.map(i32::from);
+        assert!(near_rgb(got, want), "{name}: {got:?}, not {want:?}");
+        let warnings = r["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w == KEPT_LINKS), "{name}: {r}");
+        assert!(!warnings.iter().any(|w| w == OLD_INK_COLORS), "{name}: {r}");
+    }
+}
+
+/// An image updated on open from a file whose CMYK profile can't be used keeps the note that says so,
+/// once, when the file is gone at the second read.
+#[test]
+fn a_kept_updated_image_keeps_the_note_about_its_profile() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-updated-link-note");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("magenta.tif"), dir.join("linked.vectorcraft"));
+    let document = document.to_str().unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+    let mut s = session();
+    exec(
+        &mut s,
+        "edit.colorSettings",
+        json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK}),
+    );
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    std::fs::write(&path, cmyk_tiff(320, [0, 255, 0, 0], Some(&broken_cmyk_icc()))).unwrap();
+    let bytes = std::fs::read(document).unwrap();
+    let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), true, false, true).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    std::fs::remove_file(&path).unwrap();
+    read.finish_read().unwrap();
+    let r = open_read(&mut s, read).unwrap();
+    assert_eq!(r["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+    let nodes = image_nodes(&s);
+    let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("an image") };
+    assert_eq!((im.width, im.height), (320, 320), "{r}");
+    let notes = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str());
+    let notes = notes.filter(|w| w.starts_with("magenta.tif: the CMYK profile the image embeds can't be used")).count();
+    assert_eq!(notes, 1, "{r}");
+}
+
+/// A policy reread keeps the first read and its profile warning when a different file is found beside the document.
+#[test]
+fn a_policy_reread_reports_only_the_first_update_for_a_missing_file() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("policy-substitute-link-note");
+    let assets = dir.join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let path = assets.join("magenta.tif");
+    let saved = dir.join("linked.vectorcraft");
+    let saved = saved.to_str().unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let broken = broken_cmyk_icc();
+    std::fs::write(dir.join("magenta.tif"), cmyk_tiff(340, [0, 255, 0, 0], Some(&broken))).unwrap();
+
+    for (update, first_warns) in [(true, false), (true, true), (false, false)] {
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
+        let mut s = session();
+        exec(
+            &mut s,
+            "edit.colorSettings",
+            json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded", "cmyk": cms::GENERIC_CMYK}),
+        );
+        exec(&mut s, "file.place", json!({"path": path, "link": true}));
+        exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+        exec(&mut s, "file.saveAs", json!({"path": saved}));
+        if update {
+            let updated_icc = if first_warns { &broken[..] } else { &icc[..] };
+            std::fs::write(&path, cmyk_tiff(320, [0, 255, 0, 0], Some(updated_icc))).unwrap();
+        }
+        let bytes = std::fs::read(saved).unwrap();
+        let mut read = read_for_open_asking(saved, &bytes, Some(saved.into()), &json!({}), update, false, true).unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        std::fs::remove_file(&path).unwrap();
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(only_image(&s).1.width(), if update { 320 } else { 300 }, "{r}");
+        assert_eq!(r["missingLinks"], json!([]), "{r}");
+        assert_eq!(r["modifiedLinks"], json!([]), "{r}");
+        assert_eq!(r["updatedLinks"].as_array().unwrap().len(), usize::from(update), "{r}");
+        if update {
+            assert_eq!(r["updatedLinks"][0]["name"], "magenta.tif", "{r}");
+        }
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == KEPT_LINKS).count(), 1, "{r}");
+        let profile = warnings.iter().filter_map(|w| w.as_str()).filter(|w| w.contains("the CMYK profile the image embeds can't be used"));
+        assert_eq!(profile.count(), usize::from(first_warns), "{r}");
+    }
+}
+
+/// A linked document that is gone when the document that shows it is read again under a new color policy
+/// is reported as an image is: not as missing when the first read found it, and as missing when it was
+/// gone from the start.
+#[test]
+fn a_kept_placed_document_is_missing_only_when_it_was_from_the_start() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-placed-document-missing");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (part, document) = (dir.join("part.vectorcraft"), dir.join("whole.vectorcraft"));
+    let (part, document) = (part.to_str().unwrap(), document.to_str().unwrap());
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    exec(&mut s, "file.saveAs", json!({"path": part}));
+    let start = json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded"});
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", start.clone());
+    exec(&mut s, "file.place", json!({"path": part, "link": true}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    let bytes = std::fs::read(document).unwrap();
+    // The first pass removes the file after the first read, so it is gone from the start in the second.
+    for gone_from_start in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", start.clone());
+        let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), false, false, true).unwrap();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+        if !gone_from_start {
+            std::fs::remove_file(part).unwrap();
+        }
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(r["missingLinks"].as_array().unwrap().len(), usize::from(gone_from_start), "gone from the start: {gone_from_start}: {r}");
+        let kept = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == KEPT_LINKS).count());
+        assert_eq!(kept, usize::from(!gone_from_start), "gone from the start: {gone_from_start}: {r}");
+    }
+}
+
+/// A linked image found beside the moved document keeps that link when the second read cannot find it.
+#[test]
+fn a_kept_linked_image_points_to_where_the_first_read_finds_it() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-link-moved");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("image.png"), dir.join("linked.vectorcraft"));
+    let png = tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb([200, 30, 30])).into(), &cms::icc_bytes(cms::SRGB).unwrap());
+    std::fs::write(&path, png).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded"}));
+    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+
+    let moved = dir.join("moved");
+    std::fs::create_dir(&moved).unwrap();
+    let (moved_path, moved_document) = (moved.join("image.png"), moved.join("linked.vectorcraft"));
+    std::fs::rename(&path, &moved_path).unwrap();
+    std::fs::rename(&document, &moved_document).unwrap();
+    let document = moved_document.to_str().unwrap();
+    let bytes = std::fs::read(document).unwrap();
+    let mut s = session();
+    let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), false, false, true).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    std::fs::remove_file(&moved_path).unwrap();
+    read.finish_read().unwrap();
+    open_read(&mut s, read).unwrap();
+
+    assert!(!only_image(&s).0.is_proxy());
+    let nodes = image_nodes(&s);
+    let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("expected an image") };
+    assert_eq!(std::path::Path::new(&im.link.as_ref().unwrap().path), moved_path.as_path());
+}
+
+/// A linked image updated on open keeps the placement and pixels of the updated file when the
+/// document is read again under a new color policy and the file is gone.
+#[test]
+fn a_kept_linked_image_uses_the_updated_file_dimensions() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-link-file-dimensions");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (path, document) = (dir.join("image.png"), dir.join("linked.vectorcraft"));
+    let document = document.to_str().unwrap();
+    let icc = cms::icc_bytes(cms::SRGB).unwrap();
+    let png = |width| tagged_png(&image::RgbImage::from_pixel(width, 20, image::Rgb([200, 30, 30])).into(), &icc);
+    std::fs::write(&path, png(300)).unwrap();
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded"}));
+    let placed = exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+    exec(&mut s, "links.placementOptions", json!({"ids": placed["ids"], "preserve": "fileDimensions"}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    let bounds = |s: &Session| image_nodes(s)[0].geometric_bounds().unwrap();
+    let saved_bounds = bounds(&s);
+
+    std::fs::write(&path, png(400)).unwrap();
+    let bytes = std::fs::read(document).unwrap();
+    let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), true, false, true).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(read.read_left());
+    let mut with_file = session();
+    with_file.prefs.update_links = "automatically".into();
+    exec(&mut with_file, "document.open", json!({"path": document}));
+    let updated_bounds = bounds(&with_file);
+    let (_, updated, _) = only_image(&with_file);
+    assert_ne!(updated_bounds, saved_bounds);
+    assert_eq!((updated.width(), updated.height()), (400, 20));
+
+    std::fs::remove_file(&path).unwrap();
+    read.finish_read().unwrap();
+    let r = open_read(&mut s, read).unwrap();
+    assert_eq!(r["updatedLinks"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["updatedLinks"][0]["name"], "image.png", "{r}");
+    assert_eq!(r["missingLinks"].as_array().unwrap().len(), 0, "{r}");
+    let (_, kept, _) = only_image(&s);
+    assert_eq!(bounds(&s), updated_bounds);
+    assert_eq!((kept.width(), kept.height()), (updated.width(), updated.height()));
+}
+
+/// A linked document updated on open stays as it was updated when the document that shows it is read
+/// again under a new color policy and the linked file is gone.
+#[test]
+fn a_kept_placed_document_shows_the_updated_file() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let dir = fresh_dir("policy-placed-document-gone");
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let (part, document) = (dir.join("part.vectorcraft"), dir.join("whole.vectorcraft"));
+    let (part, document) = (part.to_str().unwrap(), document.to_str().unwrap());
+    let save_part = |width: u32| {
+        let mut s = Session::new();
+        exec(&mut s, "file.new", json!({"width": width, "height": 100}));
+        rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+        exec(&mut s, "file.saveAs", json!({"path": part}));
+    };
+    // The content and the size of the placed document.
+    let shown = |s: &Session| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::PlacedDocument(p) = &n.kind {
+                out.push((p.key.clone(), p.width, p.height));
+            }
+        });
+        out
+    };
+    save_part(100);
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"rgb": cms::SRGB, "rgbPolicy": "preserveEmbedded"}));
+    exec(&mut s, "file.place", json!({"path": part, "link": true}));
+    exec(&mut s, "edit.assignProfile", json!({"rgb": cms::WIDE_GAMUT_RGB}));
+    exec(&mut s, "file.saveAs", json!({"path": document}));
+    let saved = shown(&s);
+
+    save_part(2500);
+    let bytes = std::fs::read(document).unwrap();
+    let mut read = read_for_open_asking(document, &bytes, Some(document.into()), &json!({}), true, false, true).unwrap();
+    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "convert"}));
+    assert!(read.read_left());
+    let mut with_file = session();
+    with_file.prefs.update_links = "automatically".into();
+    exec(&mut with_file, "document.open", json!({"path": document}));
+    let updated = shown(&with_file);
+    assert_eq!(updated.len(), 1);
+    assert_ne!(updated, saved);
+
+    std::fs::remove_file(part).unwrap();
+    read.finish_read().unwrap();
+    let r = open_read(&mut s, read).unwrap();
+    assert_eq!(shown(&s), updated, "{r}");
+    assert_eq!(r["updatedLinks"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["missingLinks"].as_array().unwrap().len(), 0, "{r}");
 }
 
 /// An answer is taken only while the question it answers stands: once Color Settings change the
@@ -5758,6 +6195,152 @@ fn a_linked_file_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
         let shown = only_image(&s).0;
         assert!(shown.bytes == opened(&mut session()).bytes, "{name}: the pixels of a read under the new settings");
         assert_eq!(shown.bytes != old.bytes, converted, "{name}");
+    }
+}
+
+/// A placed document that is gone when the linked files are read again for another CMYK space isn't
+/// missing: the document stays as it was first read, with a note.
+#[test]
+fn a_link_reread_keeps_a_placed_document_whose_file_is_gone() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-inks-placed-document");
+    let (part, whole) = (dir.join("part.vectorcraft"), dir.join("whole.vectorcraft"));
+    let mut s = session();
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+    exec(&mut s, "file.saveAs", json!({"path": part}));
+
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": part, "link": true}));
+    exec(&mut s, "file.place", json!({"path": see_through_magenta(&dir), "link": true}));
+    exec(&mut s, "file.saveAs", json!({"path": whole}));
+    let bytes = std::fs::read(&whole).unwrap();
+    let mut s = session();
+    let mut read = read_for_open_asking("whole.vectorcraft", &bytes, whole.to_str().map(str::to_owned), &json!({}), false, false, false).unwrap();
+    assert!(!read.read_left());
+
+    exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+    assert!(read.read_left());
+    std::fs::remove_file(&part).unwrap();
+    read.finish_read().unwrap();
+    let r = open_read(&mut s, read).unwrap();
+    assert_eq!(r["missingLinks"], json!([]), "{r}");
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w == OLD_INK_COLORS), "{r}");
+}
+
+/// A link reread keeps an image or placed document over a substitute and accepts identical bytes at a new path.
+#[test]
+fn a_link_reread_keeps_first_content_over_same_name_substitutes() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    for (placed, same, moved) in [(false, false, true), (true, false, true), (false, true, true), (false, false, false)] {
+        let dir = fresh_dir("link-reread-substitutes");
+        let assets = dir.join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let (part, whole) = (assets.join("part.vectorcraft"), dir.join("whole.vectorcraft"));
+        let image = assets.join("ink.tif");
+        let save_part = |path: &std::path::Path, width| {
+            let mut s = Session::new();
+            exec(&mut s, "file.new", json!({"width": width, "height": 100}));
+            rect(&mut s, 10.0, 10.0, 50.0, 50.0);
+            exec(&mut s, "file.saveAs", json!({"path": path}));
+        };
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+        std::fs::write(&image, see_through_cmyk_tiff(300, 20)).unwrap();
+        exec(&mut s, "file.place", json!({"path": image, "link": true}));
+        if placed {
+            save_part(&part, 100);
+            exec(&mut s, "file.place", json!({"path": part, "link": true}));
+        }
+        exec(&mut s, "file.saveAs", json!({"path": whole}));
+        let bytes = std::fs::read(&whole).unwrap();
+        let mut read = read_for_open_asking("whole.vectorcraft", &bytes, whole.to_str().map(str::to_owned), &json!({}), true, false, false).unwrap();
+        assert!(!read.read_left());
+
+        let target = if placed { &part } else { &image };
+        let fallback = dir.join(target.file_name().unwrap());
+        if same {
+            std::fs::rename(target, &fallback).unwrap();
+        } else if moved {
+            std::fs::remove_file(target).unwrap();
+            if placed {
+                save_part(&fallback, 200);
+            } else {
+                std::fs::write(&fallback, see_through_cmyk_tiff(400, 20)).unwrap();
+            }
+        } else {
+            std::fs::write(target, see_through_cmyk_tiff(400, 20)).unwrap();
+        }
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+        assert!(read.read_left());
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(r["missingLinks"], json!([]), "{r}");
+        assert_eq!(r["updatedLinks"].as_array().unwrap().len(), usize::from(!moved), "{r}");
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| *w == OLD_INK_COLORS).count(), usize::from(moved && !same), "{r}");
+        if placed {
+            let mut shown = Vec::new();
+            s.doc().unwrap().doc.walk(|n| {
+                if let NodeKind::PlacedDocument(placed) = &n.kind {
+                    shown.push(placed.link.path.clone());
+                }
+            });
+            assert_eq!(shown, [part.to_str().unwrap()], "{r}");
+        } else {
+            assert_eq!(only_image(&s).1.width(), if moved { 300 } else { 400 }, "{r}");
+            let nodes = image_nodes(&s);
+            let NodeKind::Image(image) = &nodes[0].kind else { panic!("an image") };
+            let shown = if same { &fallback } else { target };
+            assert_eq!(std::path::Path::new(&image.link.as_ref().unwrap().path), shown.as_path(), "{r}");
+        }
+    }
+}
+
+/// An SVG file decoded again keeps the image it was first read with when that file is gone and another one of
+/// its name is beside the SVG file. An image that changed is read as it is now.
+#[test]
+fn an_svg_decoded_again_keeps_a_missing_image_over_a_same_name_fallback() {
+    use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("svg-ink-link-fallback");
+    let original = dir.join("images").join("image.tif");
+    std::fs::create_dir(original.parent().unwrap()).unwrap();
+    std::fs::write(dir.join("image.tif"), see_through_cmyk_tiff(40, 20)).unwrap();
+    let document = dir.join("drawing.svg");
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <image href="images/image.tif" width="100" height="100"/>
+    </svg>"#;
+    let read_svg = || read_for_open_asking("drawing.svg", svg, document.to_str().map(str::to_owned), &json!({}), false, false, false).unwrap();
+    for gone in [false, true] {
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+        std::fs::write(&original, see_through_cmyk_tiff(60, 20)).unwrap();
+        let mut read = read_svg();
+        assert!(!read.read_left());
+
+        exec(&mut s, "edit.colorSettings", json!({"cmyk": cms::DEVICE_CMYK}));
+        assert!(read.read_left());
+        if gone {
+            std::fs::remove_file(&original).unwrap();
+            let mut direct = session();
+            open_read(&mut direct, read_svg()).unwrap();
+            assert_eq!(only_image(&direct).1.width(), 40);
+        } else {
+            std::fs::write(&original, see_through_cmyk_tiff(80, 20)).unwrap();
+        }
+        read.finish_read().unwrap();
+        let r = open_read(&mut s, read).unwrap();
+        assert_eq!(only_image(&s).1.width(), if gone { 60 } else { 80 }, "{r}");
+        let nodes = image_nodes(&s);
+        let vectorcraft_doc::NodeKind::Image(im) = &nodes[0].kind else { panic!("expected an image") };
+        assert_eq!(std::path::Path::new(&im.link.as_ref().unwrap().path), original.as_path());
     }
 }
 
