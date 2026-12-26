@@ -1202,6 +1202,32 @@ fn a_preview_omits_overprint_in_a_repeat_outside_a_clipping_path() {
     }
 }
 
+/// The preview counts a Repeater whose repeated art has an overprint, and neither one whose boundary alone has
+/// an overprint nor the boundary named by its id: the boundary is not drawn.
+#[test]
+fn a_preview_counts_overprint_on_repeated_art_and_omits_the_boundary() {
+    use std::sync::Arc;
+    use vectorcraft_doc::RepeatSpec;
+
+    let _settings = settings_lock();
+    for on_art in [false, true] {
+        let mut s = session();
+        let boundary = NodeId(rect(&mut s, 20.0, 20.0, 100.0, 100.0, "#ffffff"));
+        let art = NodeId(rect(&mut s, 30.0, 30.0, 20.0, 20.0, "#ff0000"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let overprint = if on_art { art } else { boundary };
+        doc.node_mut(overprint).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let spec = RepeatSpec::repeater(vec![doc.remove(art).unwrap()], doc.remove(boundary).unwrap());
+        let id = doc.alloc_id();
+        let repeat = Node::new(id, NodeKind::Repeat(spec));
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(repeat));
+
+        let want: Vec<u64> = on_art.then_some(id.0).into_iter().collect();
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "repeated art overprints: {on_art}");
+        assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard", "ids": [boundary.0]})).is_empty());
+    }
+}
+
 /// The preview counts the back object's overprint in Subtract and omits source overprints that the Pathfinder result discards.
 #[test]
 fn a_preview_counts_overprint_kept_by_the_pathfinder_result() {

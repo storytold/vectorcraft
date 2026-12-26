@@ -1026,6 +1026,10 @@ impl Kept {
         let (mut opacity, mut knockout) = (1.0_f32, false);
         for pair in ancestry.windows(2) {
             let Some(parent) = d.node(pair[0]) else { continue };
+            // The boundary of a Repeater is not drawn.
+            if matches!(&parent.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|boundary| boundary.id == pair[1])) {
+                return false;
+            }
             if !knockout {
                 opacity *= parent.opacity;
             }
@@ -5209,6 +5213,9 @@ fn shows_overprint(symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node, around:
     let art = pathfinder.then(|| effects::evaluate_container(Some(d), n)).flatten();
     let n = art.as_ref().unwrap_or(n);
     let children = around.for_children(n);
+    if let NodeKind::Repeat(spec) = &n.kind {
+        return spec.repeated().iter().any(|c| shows_overprint(symbols, c, children.for_child(c.id), left));
+    }
     let outlined = |c: &Node| effects::outline_object(Some(d), c);
     !matches!(n.kind, NodeKind::Compound { .. })
         && any_drawn_member(
