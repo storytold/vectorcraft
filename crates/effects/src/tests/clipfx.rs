@@ -1593,6 +1593,26 @@ fn perspective_type_clips_where_its_glyphs_paint() {
 }
 
 #[test]
+fn a_perspective_type_stroke_does_not_widen_the_outer_clip_in_an_export() {
+    let region = |stroke| {
+        let mut text = painted_type(3, true, stroke);
+        let NodeKind::Text(t) = &mut text.kind else { unreachable!() };
+        // Stretch the type so the stroke bakes to a filled outline.
+        t.xf = craft_geom::Affine::scale_non_uniform(1.0, 1.5) * t.xf;
+        t.runs[0].style.stroke_width = 20.0;
+        let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+        attachment.projection = Some([1.0, 0.2, 40.0, 0.1, 1.0, 12.0, 0.002, 0.001, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(attachment));
+
+        let mut doc = Document::new(400.0, 400.0);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, clip_group(1, clip_group(2, text))).unwrap();
+        clip_outline(&baked_clip(&doc)).expect("the outer clip has a region")
+    };
+    assert_eq!(region(true), region(false));
+}
+
+#[test]
 fn painted_clipping_type_survives_enclosing_geometry_effect() {
     // Type that paints a fill, a stroke, both or neither clips a red square, in a group whose
     // Transform (moving everything 10 pt down, beside other type that stays type in the export) or
@@ -2203,11 +2223,15 @@ fn clipping_type_has_one_region_flat_in_an_envelope_and_under_an_effect() {
         let mut d = Document::new(400.0, 400.0);
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, enveloped(text)).unwrap();
+        // An export expands the envelope that its bake leaves live.
+        let exported = bake_document(&d).unwrap_or_else(|| d.clone());
+        let exported = crate::expand_live_deep(Some(&exported), &exported.layers[0].children().unwrap()[0]);
         let canvas = crate::expanded_live_group(Some(&d), &enveloped(text));
-        let clip = &canvas.children().unwrap()[0];
-        assert!(clip.clips(), "{what}: the envelope's art is the clip group");
-        assert_extent(extent(&clip.children().unwrap()[0]), want, &format!("{what}, in an envelope on the canvas"));
-        assert_extent(extent(&baked_clip(&d)), want, &format!("{what}, in an envelope in an export"));
+        for (output, art) in [("on the canvas", canvas), ("in an export", exported)] {
+            let clip = &art.children().unwrap()[0];
+            assert!(clip.clips(), "{what} {output}: the envelope's art is the clip group");
+            assert_extent(extent(&clip.children().unwrap()[0]), want, &format!("{what}, in an envelope {output}"));
+        }
 
         // The region grows by the offset on each side, and no farther.
         let grown = want.0.inflate(0.1, 0.1);
@@ -2414,15 +2438,127 @@ fn art_that_members_draw_beside_their_shapes_leaves_the_exported_region_as_it_is
     }
 }
 
+/// The frame of [`area_type`].
+const TYPE_FRAME: Rect = Rect::new(50.0, 50.0, 150.0, 150.0);
+
+/// The letter H in [`TYPE_FRAME`], which has no paint and, when `marked`, visible Crop Marks.
+fn area_type(marked: bool) -> Node {
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(TYPE_FRAME) };
+    let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+    look.effects.push(Effect { visible: marked, ..fx(crate::marks::CROP_MARKS, json!({})) });
+    text.type_path_paint = Some(Box::new(look));
+    Node::new(NodeId(3), NodeKind::Text(Box::new(text)))
+}
+
+/// An envelope bends the letters of area type and draws no Crop Marks of an unpainted frame, for type
+/// that clips and type that does not, on the canvas and in an export, also when an effect of another
+/// object in it makes the export bake its contents. The marks do not move the letters.
+#[test]
+fn an_envelope_bends_type_without_the_crop_marks_of_its_unpainted_frame() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    /// The bounds of the paths in what the canvas or, with `export`, an export draws for `envelope`.
+    fn drawn(envelope: &Node, export: bool) -> Vec<Rect> {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, envelope.clone()).unwrap();
+        let art = if export {
+            let d = bake_document(&d).unwrap_or(d);
+            crate::expand_live_deep(Some(&d), &d.layers[0].children().unwrap()[0])
+        } else {
+            crate::expanded_live_group(Some(&d), envelope)
+        };
+        let mut boxes = vec![];
+        art.walk(&mut |n| boxes.extend(n.path_data().and_then(|path| path.bounds())));
+        boxes
+    }
+    let same = |got: &[Rect], want: &[Rect], what: &str| {
+        assert_eq!(got.len(), want.len(), "{what}: {got:?}, want {want:?}");
+        for (got, want) in got.iter().zip(want) {
+            assert!(near_rect(*got, *want), "{what}: {got:?}, want {want:?}");
+        }
+    };
+    for (clips, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("clips: {clips}, beside an object with an effect: {beside}");
+        let envelope = |marked: bool| {
+            let text = area_type(marked);
+            let mut content = vec![Arc::new(if clips { clip_group(2, text) } else { text })];
+            if beside {
+                let square = shapes::rectangle(Rect::new(100.0, 100.0, 130.0, 130.0));
+                let mut square = Node::path(NodeId(20), square, Appearance::basic(blue(), Paint::None, 0.0));
+                square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+                content.push(Arc::new(square));
+            }
+            Node::new(
+                NodeId(10),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 40.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(craft_geom::Affine::IDENTITY),
+                    options: EnvelopeOptions::default(),
+                    fidelity: 50.0,
+                    editing: false,
+                },
+            )
+        };
+        let marked = envelope(true);
+        let plain = [false, true].map(|export| drawn(&envelope(false), export));
+        assert!(!plain[0].is_empty(), "{what}: the envelope draws the letter");
+        same(&drawn(&marked, false), &plain[0], &format!("{what}, canvas"));
+        let exported = drawn(&marked, true);
+        same(&exported, &plain[1], &format!("{what}, export"));
+        if !beside {
+            same(&exported, &plain[0], &format!("{what}, export and canvas"));
+            assert!(!crate::needs_bake(&marked) && !crate::needs_reshaping(&marked), "{what}: the marks do not draw");
+            assert!(!crate::clip::clip_draws_art(&marked), "{what}: the marks are not art of a clipping path");
+        }
+    }
+}
+
+/// A group with a Transform effect draws the Crop Marks of an unpainted type frame in it. With a fill
+/// of its own or a Pathfinder effect, which take the shapes of its members, it draws neither the marks
+/// nor the frame.
+#[test]
+fn the_unpainted_type_frame_of_crop_marks_is_no_shape_of_its_group() {
+    let moved = |x: f64| fx("distort.transform", json!({"moveH": x}));
+    let filled = Appearance { effects: vec![moved(5.0)], ..Appearance::basic(blue(), Paint::None, 0.0) };
+    let effects = |effects: Vec<Effect>| Appearance { effects, ..Default::default() };
+    let cases = [
+        ("a Transform effect", effects(vec![moved(5.0)]), true),
+        ("a fill and a Transform effect", filled, false),
+        ("a Pathfinder effect", effects(vec![fx("pathfinder.add", json!({}))]), false),
+    ];
+    for (what, look, marks) in cases {
+        for clips in [false, true] {
+            let drawn = |marked: bool| {
+                let square = |id: u64| {
+                    let path = shapes::rectangle(Rect::new(60.0, 60.0, 90.0, 90.0));
+                    Arc::new(Node::path(NodeId(id), path, Appearance::basic(green(), Paint::None, 0.0)))
+                };
+                let mut member = area_type(marked);
+                if clips {
+                    member = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(member), square(21)], clip: true });
+                }
+                member.appearance.effects.push(moved(3.0));
+                let mut group = Node::group(NodeId(1), vec![Arc::new(member), square(20)]);
+                group.appearance = look.clone().into();
+                let art = crate::evaluate_container(None, &group).expect("the group's art");
+                art.geometric_bounds().expect("the art has bounds")
+            };
+            let (plain, got) = (drawn(false), drawn(true));
+            assert!(plain.width() < TYPE_FRAME.width(), "{what}, clips: {clips}: {plain:?}");
+            if marks {
+                assert!(got.width() > TYPE_FRAME.width() - 1.0, "{what}, clips: {clips}: {got:?}");
+            } else {
+                assert!(near_rect(got, plain), "{what}, clips: {clips}: {got:?}, want {plain:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn crop_marks_on_an_unpainted_type_frame_leave_the_exported_region_as_it_is() {
-    let frame = Rect::new(50.0, 50.0, 150.0, 150.0);
-    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
-    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
-    let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
-    look.effects.push(fx(crate::marks::CROP_MARKS, json!({})));
-    text.type_path_paint = Some(Box::new(look));
-    let text = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+    let (frame, text) = (TYPE_FRAME, area_type(true));
     let moved = |mut group: Node| {
         group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
         group

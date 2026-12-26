@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
+use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
@@ -3692,17 +3693,19 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
     outline_nested_text_in(doc, n, clipping, false);
 }
 
-/// [`outline_nested_text`], keeping with `keep_marked_frames` the type frames that only Crop Marks
-/// draw ([`marked_frame_art`]). They stay out where the members' shapes are taken: in a clipping
-/// path, under a Pathfinder or 3D effect, and in a group with a fill or stroke of its own.
+/// [`outline_nested_text`]. Where members supply shapes, their unpainted type frames and Crop Marks
+/// are left out throughout the subtree. This applies in a clipping path, under [`PathShapes`],
+/// under a Pathfinder or 3D effect, and under an object with a fill or stroke of its own.
+/// With `keep_marked_frames`, ordinary text members in painted art use [`marked_frame_art`].
 pub(crate) fn outline_nested_text_in(doc: Option<&Document>, n: &mut Node, clipping: bool, keep_marked_frames: bool) {
-    let keep_marked_frames = keep_marked_frames
-        && !clipping
-        && !PathShapes::on()
-        && !crate::group::has_pathfinder(n)
-        && !crate::group::has_own_paint(n)
-        && !crate::has_solid(n)
-        && !crate::has_revolve(n);
+    let takes_shapes = clipping
+        || PathShapes::on()
+        || crate::group::has_pathfinder(n)
+        || crate::group::has_own_paint(n)
+        || crate::has_solid(n)
+        || crate::has_revolve(n);
+    let keep_marked_frames = keep_marked_frames && !takes_shapes;
+    let _frames = takes_shapes.then(MarkedFramesLeftOut::enter);
     if !clipping {
         paint_type_clip(doc, n);
     }

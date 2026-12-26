@@ -3737,7 +3737,8 @@ fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbo
     (opt.clip_outlines && editable_only).then(|| clip_outline(clip, p, opt)).flatten()
 }
 
-/// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
+/// Frame paint is outside its own glyph clip, but remains inside ancestor clips. A frame that only its
+/// Crop Marks draw is not hit, as for type that does not clip ([`hit_type_or_placed_document`]).
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
     if opt.fill_only && !opt.hides_below
         || opt.outline
@@ -3747,6 +3748,7 @@ fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolB
     {
         return None;
     }
+    let _frames = crate::marks::MarkedFramesLeftOut::enter();
     let background = clip.clip_paint().background?;
     object_hit(&background, p, opt, symbols, editable_only).then_some(HitKind::Bounds)
 }

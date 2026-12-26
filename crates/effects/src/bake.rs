@@ -28,6 +28,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
+use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
@@ -62,12 +63,14 @@ pub(crate) fn clear_item_effects(item: &mut AppearanceItem, seed: u64) {
 
 /// Does anything in `n`'s subtree need baking?
 pub fn needs_bake(n: &Node) -> bool {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     needs_own_bake(n) || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
 /// Does anything in `n`'s subtree need baking for more than its color adjustments, which leave the
 /// shape as it is?
 pub fn needs_reshaping(n: &Node) -> bool {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     needs_own_reshaping(n)
         || n.type_path_shape().is_some_and(|shape| needs_reshaping(&shape))
         || n.children().is_some_and(|ch| ch.iter().any(|c| needs_reshaping(c)))
@@ -1345,8 +1348,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         FACES.set(faces);
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }
-    if !baking_clipping_path()
-        && n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
+    if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         && let Some(group) = separate_type_path(d, n)
     {
         // The frame keeps a 3D effect that is only its own past the effects around the type.
@@ -1530,8 +1532,10 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
-/// members baked. `faces` is the [`FACES`] of `n`.
+/// members baked. `faces` is the [`FACES`] of `n`. In an envelope, type is baked without a frame that
+/// only its Crop Marks draw, as the envelope bends it.
 fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
+    let _frames = MarkedFramesLeftOut::for_members_of(n);
     if matches!(n.kind, NodeKind::Compound { .. })
         && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
     {
