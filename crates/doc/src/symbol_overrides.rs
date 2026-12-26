@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_color::{BlendMode, Color, Paint};
 
 use crate::pattern::MaskScope;
-use crate::{AppearanceItem, Effect, Node, NodeKind};
+use crate::{Appearance, AppearanceItem, Effect, ImageMarks, Node, NodeKind};
 
 /// Deepest object an override may name: groups nested this deep in the symbol's art.
 pub const MAX_PATH_DEPTH: usize = 64;
@@ -410,7 +410,8 @@ pub fn root_shown(art: &Arc<Node>) -> Arc<Node> {
 /// Symbol art `art` as instance `inst` shows it: a copy with a visible root ([`root_shown`]), the
 /// instance's overrides applied and its strokes scaled by the instance's
 /// [`Node::art_stroke_scale`]. Character strokes are left alone because they already scale with
-/// the instance's transform.
+/// the instance's transform. In the images that Transform effects place of `inst`, the objects in the
+/// copy that can place images of their own count those around the instance.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
     a.visible = true;
@@ -420,7 +421,72 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
     }
+    if let Some(around) = images_around(inst).filter(|_| holds_image_places(&a)) {
+        count_images_in(&mut a, around);
+    }
     a
+}
+
+/// The marks of `inst` ([`ImageMarks`]) when it is in images that Transform effects place.
+fn images_around(inst: &Node) -> Option<&ImageMarks> {
+    inst.extras().image_marks.as_deref().filter(|marks| marks.images > 0)
+}
+
+/// Whether `inst` is in images that Transform effects place and either `art` can place images of its
+/// own or the instance has fill or stroke effects to pass on. Those effects also use the instance's
+/// image counts when attached to paths. Instances with different image counts cannot share the art
+/// or its bounds.
+pub fn counts_images(art: &Node, inst: &Node) -> bool {
+    images_around(inst).is_some() && (has_instance_row_effects(inst) || holds_image_places(art))
+}
+
+/// Does the topmost fill or topmost stroke of `inst` have a visible effect to pass on to its art?
+/// Each of those rows must be visible and have opacity above zero to pass on its effects.
+fn has_instance_row_effects(inst: &Node) -> bool {
+    inst.appearance.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && f.effects.iter().any(|e| e.visible))
+        || inst.appearance.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && s.effects.iter().any(|e| e.visible))
+}
+
+/// Can `n` place images through its instance art or a visible effect on the object, on any fill or
+/// stroke, or on the painted frame or path of type ([`Node::type_path_shape`])?
+fn places_images(n: &Node) -> bool {
+    let has_effects = |a: &Appearance| a.effects.iter().any(|e| e.visible) || a.items.iter().any(|item| item.effects().iter().any(|e| e.visible));
+    has_effects(&n.appearance)
+        || match &n.kind {
+            NodeKind::SymbolInstance { .. } => true,
+            // Type in perspective draws no frame.
+            NodeKind::Text(t) => n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(has_effects),
+            _ => false,
+        }
+}
+
+/// Does `n` hold an object that [`places_images`], in it or in the opacity masks in it?
+fn holds_image_places(n: &Node) -> bool {
+    places_images(n)
+        || n.extras().mask.as_ref().is_some_and(|m| holds_image_places(&m.art))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_image_places(c)))
+}
+
+/// Count the images around a symbol instance for an object in its art.
+pub fn add_instance_image_marks(n: &mut Node, around: &ImageMarks) {
+    let mut extras = n.extras_mut();
+    let marks = extras.image_marks.get_or_insert_default();
+    marks.draws = marks.draws.max(1).saturating_mul(around.draws.max(1));
+    marks.images = marks.images.saturating_add(around.images);
+    marks.symbol_images = marks.symbol_images.saturating_add(around.images);
+}
+
+/// Add the images of `around` to the marks of each object under `n` that [`places_images`].
+fn count_images_in(n: &mut Node, around: &ImageMarks) {
+    if places_images(n) {
+        add_instance_image_marks(n, around);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        count_images_in(Arc::make_mut(&mut mask.art), around);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        count_images_in(Arc::make_mut(c), around);
+    }
 }
 
 /// Whether instance `inst` draws its symbol's art with its strokes scaled
@@ -648,7 +714,7 @@ pub fn retain_parts(overrides: &mut Vec<SymbolOverride>, art: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, NodeId};
+    use crate::NodeId;
     use craft_geom::{Rect, shapes};
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
@@ -740,6 +806,62 @@ mod tests {
         assert!(!hidden.visible, "the symbol's own art is unchanged");
         let visible = Arc::new(art());
         assert!(Arc::ptr_eq(&root_shown(&visible), &visible));
+    }
+
+    /// In the images that Transform effects place of an instance, the objects of its art that can place
+    /// images of their own count those images, in groups, in opacity masks and in nested instances too.
+    /// Those around an instance that is itself in such art add up. Paths and compound paths also count
+    /// them when the instance has fill or stroke effects to pass on.
+    #[test]
+    fn the_objects_of_an_instances_art_count_the_images_around_the_instance() {
+        let with_effect = |mut n: Node| {
+            n.appearance.effects = vec![Effect { id: "rasterize".into(), params: serde_json::json!({}), visible: true }];
+            n
+        };
+        let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut masked = (*square(6)).clone();
+        masked.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(with_effect((*square(7)).clone()), true)));
+        let inner = Node::group(NodeId(3), vec![Arc::new(with_effect((*square(4)).clone())), Arc::new(instance(5)), Arc::new(masked)]);
+        let art = Node::group(NodeId(1), vec![square(2), Arc::new(inner)]);
+        let marks = |n: &Node| n.extras().image_marks.as_ref().map(|m| (m.draws, m.images, m.symbol_images));
+
+        let mut around = instance(9);
+        assert!(!counts_images(&art, &around), "no image is around it");
+        around.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: 5, images: 2, ..Default::default() }));
+        assert!(counts_images(&art, &around));
+        assert!(!counts_images(&square(2), &around), "a path without effects places no image");
+        let shown = instance_art(&art, &around);
+        let [plain, group] = &shown.children().unwrap()[..] else { panic!("two members") };
+        let [effect, nested, masked] = &group.children().unwrap()[..] else { panic!("three members") };
+        let in_mask = &masked.extras().mask.as_ref().unwrap().art;
+        assert_eq!([&shown, &**plain, &**group, &**masked].map(marks), [None; 4]);
+        assert_eq!([effect, nested, in_mask].map(|n| marks(n)), [Some((5, 2, 2)); 3]);
+
+        let mut nested = Node::clone(nested);
+        nested.extras_mut().image_marks.as_mut().unwrap().images += 1;
+        let deeper = instance_art(&with_effect((*square(8)).clone()), &nested);
+        assert_eq!(marks(&deeper), Some((5, 3, 3)));
+
+        around.appearance.items.push(AppearanceItem::Fill(crate::FillLayer {
+            effects: effect.appearance.effects.clone(),
+            ..crate::FillLayer::new(Paint::solid(Color::BLACK))
+        }));
+        assert!(counts_images(&square(2), &around), "a plain path can take the instance's fill effects");
+        let shown = instance_art(&art, &around);
+        let [plain, group] = &shown.children().unwrap()[..] else { panic!("two members") };
+        assert_eq!(marks(plain), None);
+        assert_eq!(marks(group), None);
+
+        around.appearance.fill_mut().unwrap().visible = false;
+        assert!(!counts_images(&square(2), &around), "a hidden instance fill passes on no effects");
+        around.appearance.fill_mut().unwrap().visible = true;
+
+        around.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert!(!counts_images(&square(2), &around), "an instance fill at zero opacity passes on no effects");
+        around.appearance.fill_mut().unwrap().opacity = 1.0;
+
+        around.appearance.items.push(AppearanceItem::Fill(crate::FillLayer::new(Paint::solid(Color::BLACK))));
+        assert!(!counts_images(&square(2), &around), "an instance fill below an effect-free fill passes on no effects");
     }
 
     #[test]

@@ -192,9 +192,10 @@ fn holds_measured_art(n: &Node) -> bool {
     n.extras().measured_by_last || n.children().into_iter().flatten().any(|c| holds_measured_art(c))
 }
 
-/// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group in it that its last member
-/// measures measured by that member.
-pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
+/// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
+/// ([`Node::geometric_bounds_in`]), with each group in it that its last member measures measured by that
+/// member.
+pub(crate) fn measured_bounds(doc: Option<&Document>, n: &Node) -> Option<craft_geom::Rect> {
     fn keep_last(n: &mut Node) {
         let marked = n.extras().measured_by_last;
         let Some(children) = n.children_mut() else { return };
@@ -206,11 +207,11 @@ pub(crate) fn measured_bounds(n: &Node) -> Option<craft_geom::Rect> {
         }
     }
     if !holds_measured_art(n) {
-        return n.geometric_bounds();
+        return n.geometric_bounds_in(doc);
     }
     let mut art = n.clone();
     keep_last(&mut art);
-    art.geometric_bounds()
+    art.geometric_bounds_in(doc)
 }
 
 /// [`super::evaluate_container`] of `n` with the 3D effects of its members left on them, unprojected: each

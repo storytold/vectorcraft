@@ -136,11 +136,12 @@ fn image_marks_are_not_saved_or_read() {
     let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
     let saved = serde_json::to_value(&plain).unwrap();
     let mut marked = plain.clone();
-    marked.extras_mut().image_marks = Some(Box::new(crate::ImageMarks { draws: 7, images: 2, moves_art: vec![0], items_stay: true }));
+    let marks = crate::ImageMarks { draws: 7, images: 2, symbol_images: 1, moves_art: vec![0], items_stay: true };
+    marked.extras_mut().image_marks = Some(Box::new(marks));
     assert_ne!(marked, plain);
     assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
     let mut file = saved;
-    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "moves_art": [0], "items_stay": true});
+    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "symbol_images": 0, "moves_art": [0], "items_stay": true});
     let back: Node = serde_json::from_value(file).unwrap();
     assert!(back.extras().image_marks.is_none());
 }
