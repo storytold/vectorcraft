@@ -599,8 +599,14 @@ impl TypeTool {
         if !cx.typed_from_keyboard || !setup.typographers_quotes {
             return None;
         }
+        let (quotes, typed) = (&setup.quotes, s.chars().next());
+        // With these quotes and this character no letter before the quote makes an apostrophe, so the
+        // text is not read.
+        if !quotes.closed_as_apostrophe(Some('a'), quotes.single[1], typed) {
+            return None;
+        }
         let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
-        if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
+        if !quotes.closed_as_apostrophe(before, quote, typed) {
             return None;
         }
         let t = self.current(cx)?;

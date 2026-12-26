@@ -493,12 +493,11 @@ struct PunctCounts {
 /// The text before the run being rewritten, across the runs of one text object.
 #[derive(Default)]
 struct PunctState {
-    /// The characters before the run. Without Smart Quotes, only the last two are kept.
+    /// The characters before the run, back to an inline graphic. Without Smart Quotes, only the last
+    /// two are kept.
     before: QuoteContext,
     /// The number of spaces since the last period, while only spaces follow it.
     after_period: Option<usize>,
-    /// An inline graphic comes right before the run.
-    after_graphic: bool,
 }
 
 /// The fractions Expert Fractions writes as one character: every fraction Unicode encodes as a
@@ -666,10 +665,8 @@ fn smarten(text: &str, style: &CharStyle, next: [Option<char>; 2], o: &Punct, st
         .is_some_and(|f| f.covers(c))
     };
     if o.fractions && s.contains('/') {
-        let before = if st.after_graphic { None } else { st.before.chars[1] };
-        s = expert_fractions(&s, before, next, &mut covers, &mut n.fractions);
+        s = expert_fractions(&s, st.before.chars[1], next, &mut covers, &mut n.fractions);
     }
-    st.after_graphic = false;
     if (o.fi_ligatures || o.fl_ligatures) && s.contains('f') {
         s = ligatures(&s, o, &mut covers, n);
     }
@@ -734,10 +731,11 @@ fn smart_punctuation(s: &mut Session, p: &Value) -> Result<Value> {
                 let len = t.runs[i].text.len();
                 moved.push((old_at, new_at));
                 if t.runs[i].inline.is_some() {
-                    // A graphic separates the characters on either side of it for Smart Spaces and
-                    // Expert Fractions; quotes still read the character before it.
+                    // A graphic separates the characters on either side of it for Smart Spaces, Expert
+                    // Fractions and apostrophes; a quote after it still opens or closes by the
+                    // character before it.
                     st.after_period = None;
-                    st.after_graphic = true;
+                    st.before.chars = [None; 2];
                     (old_at, new_at) = (old_at + len, new_at + len);
                     continue;
                 }
