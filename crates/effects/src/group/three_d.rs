@@ -80,6 +80,34 @@ thread_local! {
     pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How the 3D effects of members are drawn at one moment. Two evaluations of the same members give the
+/// same shapes only when it is the same for both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MembersArt {
+    paths_only: bool,
+    /// `None` where members keep their 3D effects ([`State::kept`]).
+    drawn: Option<DrawnArt>,
+}
+
+/// What the 3D art of members is made with, and how much of its limits is taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnArt {
+    beside: bool,
+    build: Build,
+    nodes: u64,
+    flat: u64,
+    /// Have dropped evaluations made too much for another try ([`limiting_dropped_work`])?
+    no_more_tries: bool,
+}
+
+impl MembersArt {
+    pub(super) fn now() -> Self {
+        let State { nodes, flat, kept, paths_only, beside, build, dropped, .. } = STATE.get();
+        let no_more_tries = dropped.is_some_and(|dropped| dropped.objects >= crate::SYMBOL_ART_MAX_NODES);
+        Self { paths_only, drawn: (!kept).then_some(DrawnArt { beside, build, nodes, flat, no_more_tries }) }
+    }
+}
+
 /// Run `f` with the state that `change` makes of the current one, and then put the current one back,
 /// with the objects counted in between.
 fn with_state<T>(change: impl FnOnce(&mut State), f: impl FnOnce() -> T) -> T {
