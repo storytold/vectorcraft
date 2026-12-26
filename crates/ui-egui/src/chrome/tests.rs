@@ -3616,22 +3616,29 @@ fn the_selection_options_menu_stays_on_a_narrow_bar_after_snapping() {
     }
 }
 
-/// With a rectangle selected, the Selection Options menu takes no room from the Align buttons or the Transform fields:
-/// every width that shows it shows them too, and it stays after the Opacity field leaves.
+/// The Selection Options menu takes no room from the controls of a selected rectangle or of selected type: every width
+/// that shows it shows them too, and some width shows them without it.
 #[test]
-fn the_selection_options_menu_leaves_before_align_and_transform() {
+fn the_selection_options_menu_leaves_before_the_controls_of_the_selection() {
     let (mut bar, _language) = selection_tool_bar();
-    bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
     let [x, y, w, h] = BAR_FIELDS;
-    let names = ["Selection Options", "Opacity:", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
-    let seen = control_bar_widths(&mut bar, &names);
-    assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
-    for s in &seen {
-        assert!(!s[0] || s[2..].iter().all(|shown| *shown), "it shows only with {:?}: {s:?}", &names[2..]);
-        assert!(!s[1] || s[0], "Opacity shows only with it: {s:?}");
+    let shared = ["Opacity:", "Recolor Artwork", "Horizontal Align Left", "Transform", "Reference point", x, y, w, h];
+    let cases = [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20}), ["Profile", "Global Edit Options"]),
+        ("text.create", json!({"x": 10, "y": 100, "text": "Hi"}), ["Character:", "Paragraph:"]),
+    ];
+    for (command, params, own) in cases {
+        let id = bar.app().run(command, params).unwrap()["id"].clone();
+        bar.app().run("select.set", json!({ "ids": [id] })).unwrap();
+        let names: Vec<&str> = ["Selection Options"].into_iter().chain(own).chain(shared).collect();
+        let seen = control_bar_widths(&mut bar, &names);
+        assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "{command}: a wide bar shows {names:?}");
+        for s in &seen {
+            assert!(!s[0] || s[1..].iter().all(|shown| *shown), "{command}: it shows only with {:?}: {s:?}", &names[1..]);
+        }
+        let without = seen.iter().any(|s| !s[0] && s[1..].iter().all(|shown| *shown));
+        assert!(without, "{command}: some width shows {:?} without it", &names[1..]);
     }
-    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows it without Opacity");
-    assert!(seen.iter().any(|s| !s[0] && s[2..].iter().all(|shown| *shown)), "some width shows {:?} without it", &names[2..]);
 }
 
 /// The Selection tool's hint, with and without a Repeater's handles, names the key that switches the selection box's

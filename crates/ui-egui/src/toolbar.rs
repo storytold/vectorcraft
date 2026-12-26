@@ -1107,14 +1107,15 @@ pub fn control_bar_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// The Selection tool's Control bar: the Selection Options menu, whose rows run the commands of
 /// [`crate::menus::selection_options`]. The box's rules carry a radio mark, and the switches a check mark. A narrow bar
-/// leaves the menu out after Snapping and Opacity, and before a selected shape's Align buttons and Transform fields.
+/// leaves the menu out after Snapping, and before the controls of the selected objects.
 fn selection_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     use crate::menus::selection_options::{OPTIONS, SECTIONS, Section, states};
     let name = tl!("Selection Options");
     let on = states(&app.session.prefs);
-    let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-selection");
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
+    let icon = tool_info("selection").map_or("square-dashed", |t| tools.tool_icon(t.icon));
     let mut ran = None;
-    Row::new().fit_rank(crate::chrome::rank::OPACITY).show(ui, |ui, _| {
+    Row::new().fit_rank(crate::chrome::rank::SELECTION_OPTIONS).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
