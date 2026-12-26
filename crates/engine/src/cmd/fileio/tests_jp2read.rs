@@ -343,16 +343,49 @@ fn cielab_images_are_refused() {
 
 /// The checker with `icc` as its color space.
 fn with_profile(icc: &[u8]) -> Vec<u8> {
-    let mut colr_data = vec![2, 0, 0];
-    colr_data.extend_from_slice(icc);
+    with_color_box(&[&[2, 0, 0][..], icc].concat(), &[])
+}
+
+/// The checker with `colr` as the data of its color specification box, and the boxes `extra` at the
+/// end of its header.
+fn with_color_box(colr: &[u8], extra: &[Vec<u8>]) -> Vec<u8> {
     let header = super::jp2read::boxes(JP2).find_map(|(ty, data)| (ty == b"jp2h").then_some(data)).unwrap();
-    let children = super::jp2read::boxes(header)
-        .map(|(ty, data)| if ty == b"colr" { boxed(b"colr", &colr_data) } else { boxed(ty.try_into().unwrap(), data) })
+    let mut children = super::jp2read::boxes(header)
+        .map(|(ty, data)| if ty == b"colr" { boxed(b"colr", colr) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>();
+    children.extend_from_slice(extra);
     super::jp2read::boxes(JP2)
         .map(|(ty, data)| if ty == b"jp2h" { boxed(b"jp2h", &children.concat()) } else { boxed(ty.try_into().unwrap(), data) })
         .collect::<Vec<_>>()
         .concat()
+}
+
+/// A CMYK file without a profile opens in the working CMYK space in force, not the one it was read
+/// under. An RGB file is not decoded again.
+#[test]
+fn inks_without_a_profile_follow_the_cmyk_space_the_file_opens_in() {
+    use vectorcraft_color::cms;
+    // The checker's three components become C, M and Y through a palette whose fourth column is no K.
+    let mut palette = vec![1, 0, 4, 7, 7, 7, 7];
+    palette.extend((0..=255u8).flat_map(|i| [i, i, i, 0]));
+    let mapping = [[0, 0, 1, 0], [0, 1, 1, 1], [0, 2, 1, 2], [0, 0, 1, 3]].concat();
+    // Enumerated color space 12, CMYK.
+    let inks = with_color_box(&[1, 0, 0, 0, 0, 0, 12], &[boxed(b"pclr", &palette), boxed(b"cmap", &mapping)]);
+    let under = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let rgba = |read: &load::ReadFile| {
+        let blob = read.document().images.values().next().unwrap();
+        craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8().as_chunks::<4>().0.to_vec()
+    };
+    // Uncalibrated, each ink takes all of the light of its complement.
+    let device = [[0, 255, 255, 255], [255, 0, 255, 255], [255, 255, 0, 255], [0, 0, 0, 255]];
+    for (name, file, decodes, want) in [("inks.jp2", &inks[..], 2, device), ("checker.jp2", JP2, 1, COLORS)] {
+        load::DECODES.set(0);
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), || read_for_open(name, file, None, &json!({}), false, false)).unwrap();
+        assert_eq!(rgba(&read) == want, decodes == 1, "{name}: inks have other colors in the first space");
+        cms::with_active(under(cms::DEVICE_CMYK), || read.finish_read()).unwrap();
+        assert_eq!(rgba(&read), want, "{name}");
+        assert_eq!(load::DECODES.get(), decodes, "{name}");
+    }
 }
 
 /// The image `bytes` is stored as, with the profile it carries.
