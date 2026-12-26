@@ -431,6 +431,12 @@ pub(crate) fn source_symbols_read() -> usize {
     SOURCE_SYMBOLS_READ.with(std::cell::Cell::get)
 }
 
+/// Text space → device pixels where a drawing through a view, with the edge smoothing `anti_alias`,
+/// snaps type `t` to the pixel grid ([`AntiAlias::Type`]).
+pub(crate) fn text_snap((view, anti_alias): (Affine, AntiAlias), t: &TextObject) -> Option<Affine> {
+    (anti_alias == AntiAlias::Type).then(|| view * t.xf)
+}
+
 impl Frame<'_> {
     /// The size of this frame's own pixels in document units, which raster effects measure in.
     pub(crate) fn own_px(&self) -> f64 {
@@ -579,9 +585,20 @@ impl Frame<'_> {
         self.patch.is_some_and(std::cell::Cell::get)
     }
 
-    /// Text space → device pixels when type is snapped to the pixel grid (Type anti-aliasing).
+    /// [`text_snap`] of `t` in this frame.
     pub(crate) fn text_snap(&self, t: &TextObject) -> Option<Affine> {
-        (self.opts.anti_alias == AntiAlias::Type).then(|| self.view * t.xf)
+        text_snap((self.view, self.opts.anti_alias), t)
+    }
+
+    /// Where the view puts the document's origin between whole pixels, when the frame snaps type to
+    /// the pixel grid and what it draws holds type (`text`). Two frames at one zoom and rotation move
+    /// each glyph by the same part of a pixel when this is the same. The steps of 2^-30 pixels are
+    /// wider than the rounding errors that a pan by whole pixels adds.
+    pub(crate) fn type_phase(&self, text: bool) -> Option<[i64; 2]> {
+        const STEPS: i64 = 1 << 30;
+        let part = |v: f64| ((v - v.floor()) * STEPS as f64).round() as i64 % STEPS;
+        let at = self.view.translation();
+        (text && self.opts.anti_alias == AntiAlias::Type).then(|| [part(at.x), part(at.y)])
     }
 
     /// Stroke `st` as this frame draws it: a copy without its dashes when the frame draws dashed

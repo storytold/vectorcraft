@@ -207,6 +207,9 @@ pub struct Renderer {
     text_fonts: u64,
     /// Clip regions per clipping path (see [`Self::clip_of`]).
     clips: FrameCache<usize, ClipEntry>,
+    /// Clip regions of art whose type is on whole pixels of a view, by the art and the bits of the
+    /// view's coefficients (see [`Self::drawn_clip_of`]).
+    snapped_clips: FrameCache<(usize, [u64; 6]), ClipEntry>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
     geom: PtrMap<usize, GeomEntry>,
