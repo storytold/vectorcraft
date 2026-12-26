@@ -187,7 +187,7 @@ impl PlacedDocument {
     /// The effective read used by live expansion, and whether the brushed strokes of its art name
     /// this placement ([`crate::StrokeLayer::brush_placement`]): in a document prepared with
     /// [`Document::scope_placed_brushes`], and while [`BrushOwners`] is alive on this thread.
-    /// When only another caller's read is kept, use the document's own blob if present.
+    /// Use the document's own blob if present when only a cached preview or another caller's read is kept.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
         let (read, scoped_brushes) = match doc.and_then(|d| d.placed_reads.get(&self.key)) {
             Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
@@ -1268,6 +1268,16 @@ impl Entry {
         let scoped = self.scope.as_ref().map(|(p, _)| p);
         scoped.or_else(|| self.e.inks.through.as_ref().map(|read| &read.0)).cloned()
     }
+
+    /// The most recent read for this caller when none of its reads show the current inks.
+    /// When allowed, use another caller's read if this caller has none.
+    fn outdated<'a>(kept: &'a [Self], now: &Cms, allow_other_caller: bool) -> Option<&'a Self> {
+        let here = kept.iter().filter(|x| x.is_here());
+        if here.clone().any(|x| !x.e.inks.changed(now)) {
+            return None;
+        }
+        here.max_by_key(|x| x.used).or_else(|| if allow_other_caller { kept.iter().max_by_key(|x| x.used) } else { None })
+    }
 }
 
 /// Lets go of the least recently used of the reads that `counts` holds for, so that one more makes at
@@ -1286,15 +1296,28 @@ pub fn unread_links(d: &Document) -> usize {
     d.images.values().filter(|b| b.is_proxy()).count()
 }
 
-/// A kept read and, for a read made for another caller, what it was read for.
-type KeptRead = (Arc<ReadDocument>, Option<PlacedDocument>);
+/// A kept read, its source, and what it was read for if made for another caller.
+struct KeptRead {
+    read: Arc<ReadDocument>,
+    read_for: Option<PlacedDocument>,
+    cached: bool,
+}
 
-/// Reads by key and whether they are the preview's. None of the lists is empty. The reads in a list
-/// of more than one had inks become RGB, each to other colors ([`ReadInks`]), or were made for callers
-/// that may read different files ([`Entry::scope`]).
+/// The key of a file that earlier art stood in for, and what the caller that was given that art may
+/// read.
+type StandIn = (String, Option<Arc<dyn ReadScope>>);
+
+/// The most [`StandIn`] records kept.
+const MAX_STAND_INS: usize = 4096;
+
+/// Reads by key and preview status.None of the lists is empty. A preview list holds reads of
+/// distinct byte buffers. A full read list can hold reads whose inks became RGB in different colors
+/// ([`ReadInks`]) or reads for callers that may read different files ([`Entry::scope`]).
 #[derive(Default)]
 struct Cache {
-    entries: std::collections::HashMap<(String, bool), Vec<Entry>>,
+    entries: BTreeMap<(String, bool), Vec<Entry>>,
+    /// Files and caller scopes whose earlier art may still be drawn after eviction.
+    stand_ins: Vec<StandIn>,
     clock: u64,
 }
 
@@ -1310,11 +1333,11 @@ pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How many times a read found the files again that earlier art stood in for ([`stand_ins_revision`]).
+/// The redraw revision for art kept while linked files were missing ([`stand_ins_revision`]).
 static STAND_INS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A number that changes whenever a read takes the place of art kept from an earlier read while a linked
-/// file was gone, so that what was drawn from that art is drawn again.
+/// Changes when a read replaces earlier art kept while a linked file was missing, or when the
+/// cache drops its record of which files used such art, so that the art is drawn again.
 pub fn stand_ins_revision() -> u64 {
     STAND_INS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1325,6 +1348,28 @@ fn cache() -> MutexGuard<'static, Cache> {
 }
 
 impl Cache {
+    /// Track stand-in reads across eviction and report when their art needs to be redrawn.
+    fn update_stand_ins(stand_ins: &mut Vec<StandIn>, e: &ReadDocument, found: bool, unread: usize) -> bool {
+        let is_here = |(key, scope): &StandIn| key == &e.key && scope.as_ref().is_none_or(|s| s.same_here());
+        if found {
+            if e.preview || unread != 0 {
+                return false;
+            }
+            let count = stand_ins.len();
+            stand_ins.retain(|record| !is_here(record));
+            return stand_ins.len() != count;
+        }
+        if stand_ins.iter().any(is_here) {
+            return false;
+        }
+        let cleared = stand_ins.len() >= MAX_STAND_INS;
+        if cleared {
+            stand_ins.clear();
+        }
+        stand_ins.push((e.key.clone(), READ_SCOPE.get().map(|capture| capture())));
+        cleared
+    }
+
     /// The read of `key` (its preview's when `preview`) made from `bytes` that shows its inks in the
     /// active color settings and finds the linked files that the calling thread would
     /// ([`Entry::is_here`]), marked used.
@@ -1346,20 +1391,24 @@ impl Cache {
         let x = kept.iter_mut().max_by_key(|x| (x.shows(&now), x.is_here(), x.used))?;
         x.used = self.clock;
         let read_for = if x.is_here() { None } else { x.read_for() };
-        Some((x.e.clone(), read_for))
+        Some(KeptRead { read: x.e.clone(), read_for, cached: true })
     }
 
-    /// Keep `e`, made on this thread for `p` (`None`: a preview) in the active color settings, in place
-    /// of the reads of its key that show the same colors and find the linked files that the calling
-    /// thread would ([`Entry::is_here`]) → the read to use. When a file that it links to can't be read
-    /// any more, so that it shows a small preview which the last such read of the same bytes doesn't,
-    /// that is the art of that read, for these settings until a read finds the files again.
+    /// Keep `e`, made on this thread for `p` (`None`: a preview). A preview replaces a read of the
+    /// same byte buffer. A full read replaces reads of its key that show the same colors and find
+    /// the linked files that the calling thread would ([`Entry::is_here`]). While a linked file
+    /// is missing, use the art of the most recent read for this caller from the same bytes with
+    /// fewer unread links.
     fn insert(&mut self, p: Option<&PlacedDocument>, mut e: Arc<ReadDocument>) -> Arc<ReadDocument> {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         let kept = self.entries.entry((e.key.clone(), e.preview)).or_default();
-        let last = kept.iter().filter(|x| x.is_here()).max_by_key(|x| x.used).map(|x| &x.e);
-        let last = last.filter(|last| Arc::ptr_eq(&last.bytes, &e.bytes) && unread_links(&last.doc) < unread_links(&e.doc));
+        let unread = unread_links(&e.doc);
+        let last = kept
+            .iter()
+            .filter(|x| unread > 0 && Arc::ptr_eq(&x.e.bytes, &e.bytes) && x.is_here() && unread_links(&x.e.doc) < unread)
+            .max_by_key(|x| x.used)
+            .map(|x| &x.e);
         let earlier = last.map(|last| match &last.inks.through {
             Some(shown) => {
                 let through = Arc::new((shown.0.clone(), InkSource::through(cms::active())));
@@ -1370,11 +1419,17 @@ impl Cache {
         });
         let found = earlier.is_none();
         e = earlier.unwrap_or(e);
-        if found && kept.iter().any(|x| x.e.inks.stand_in && x.is_here()) {
+        let redraw = Self::update_stand_ins(&mut self.stand_ins, &e, found, unread);
+        if redraw || (found && kept.iter().any(|x| x.e.inks.stand_in && x.is_here())) {
             STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let now = e.inks.through.is_some().then(cms::active);
-        kept.retain(|x| !x.is_here() || (!(found && x.e.inks.stand_in) && now.as_ref().is_some_and(|now| x.e.inks.changed(now))));
+        kept.retain(|x| {
+            if e.preview {
+                return !Arc::ptr_eq(&x.e.bytes, &e.bytes);
+            }
+            !x.is_here() || (!(found && x.e.inks.stand_in) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)))
+        });
         drop_oldest(kept, COLOR_READS, Entry::is_here);
         drop_oldest(kept, FILE_READS, |_| true);
         // Files that the placed file links to become images of it.
@@ -1407,31 +1462,28 @@ impl Cache {
     /// inks. Nested reads are ordered by nesting depth and then by key, with fewer than
     /// [`MAX_DEPTH`] levels and at most [`MAX_PLACED_READS`] files.
     fn outdated(&self, key: &str, now: &Cms) -> (Option<KeptRead>, Vec<(PlacedDocument, Arc<ReadDocument>)>) {
-        let nested = prefix(key);
-        let mut file = None;
+        let file = self.entries.get(&(key.to_string(), false)).and_then(|kept| {
+            let x = Entry::outdated(kept, now, true)?;
+            let read_for = if x.is_here() { None } else { Some(x.read_for()?) };
+            Some(KeptRead { read: x.e.clone(), read_for, cached: true })
+        });
+        let mut nested_prefix = prefix(key);
         let mut children = Vec::new();
-        for ((k, preview), kept) in &self.entries {
-            let root = k == key;
-            if *preview || (!root && (!k.contains(&nested) || nesting(k) >= MAX_DEPTH)) {
-                continue;
+        for _ in nesting(key).saturating_add(1)..MAX_DEPTH {
+            let nested = self.entries.range((nested_prefix.clone(), false)..).take_while(|((k, _), _)| k.starts_with(&nested_prefix));
+            for ((_, preview), kept) in nested {
+                if !*preview
+                    && let Some(x) = Entry::outdated(kept, now, false)
+                    && let Some(p) = x.read_for()
+                {
+                    children.push((p, x.e.clone()));
+                    if children.len() == MAX_PLACED_READS {
+                        return (file, children);
+                    }
+                }
             }
-            let here = kept.iter().filter(|x| x.is_here());
-            if here.clone().any(|x| !x.e.inks.changed(now)) {
-                continue;
-            }
-            if root {
-                file = here.max_by_key(|x| x.used).map(|x| (x.e.clone(), None)).or_else(|| {
-                    let x = kept.iter().max_by_key(|x| x.used)?;
-                    Some((x.e.clone(), Some(x.read_for()?)))
-                });
-            } else if let Some(x) = here.max_by_key(|x| x.used)
-                && let Some(p) = x.read_for()
-            {
-                children.push((p, x.e.clone()));
-            }
+            nested_prefix.insert_str(0, RESOURCE_PREFIX);
         }
-        children.sort_unstable_by(|(a, _), (b, _)| (nesting(&a.key), &a.key).cmp(&(nesting(&b.key), &b.key)));
-        children.truncate(MAX_PLACED_READS);
         (file, children)
     }
 
@@ -1493,11 +1545,11 @@ pub fn read_in_active_colors(p: &PlacedDocument, blob: Option<&ImageBlob>) {
     }
     let now = cms::active();
     let (file, nested) = cache().outdated(&p.key, &now);
-    if let Some((old, read_for)) = file {
-        if read_for.is_some() {
-            let _ = read_for_caller((old, read_for), blob, Some(p));
+    if let Some(old) = file {
+        if old.read_for.is_some() {
+            let _ = read_for_caller(old, blob, Some(p));
         } else {
-            let _ = read(p, &old.bytes);
+            let _ = read(p, &old.read.bytes);
         }
     }
     for (p, old) in nested {
@@ -1628,14 +1680,15 @@ fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
 
 /// Find a kept read without reading any files, using the prepared selection when present.
 fn kept_read(key: &str) -> Option<KeptRead> {
+    let prepared = |read| KeptRead { read, read_for: None, cached: false };
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
         Some(collected.get(key).cloned().flatten())
     }) {
-        return read.map(|read| (read, None));
+        return read.map(prepared);
     }
-    prepared_read(key, None).map(|read| (read, None)).or_else(|| {
+    prepared_read(key, None).map(prepared).or_else(|| {
         let mut cache = cache();
         cache.last(key, false).or_else(|| cache.last(key, true))
     })
@@ -1644,7 +1697,15 @@ fn kept_read(key: &str) -> Option<KeptRead> {
 /// Use a kept read for this caller, or read again using `blob` and the bytes allowed for this caller.
 /// When supplied, `placement` gives the new read's link base and its path must also be readable
 /// before reusing another caller's bytes.
-fn read_for_caller((kept, read_for): KeptRead, blob: Option<&ImageBlob>, placement: Option<&PlacedDocument>) -> Option<Arc<ReadDocument>> {
+fn read_for_caller(
+    KeptRead { read: kept, read_for, cached }: KeptRead,
+    blob: Option<&ImageBlob>,
+    placement: Option<&PlacedDocument>,
+) -> Option<Arc<ReadDocument>> {
+    if cached && kept.preview && let Some(bytes) = blob.and_then(saved_preview) {
+        let frame = placement.map_or(kept.frame, PlacedDocument::natural);
+        return read_preview(&kept.key, frame, bytes);
+    }
     let Some(p) = read_for else { return Some(kept) };
     let shown = placement.unwrap_or(&p);
     let file = if let Some(blob) = blob.filter(|blob| !blob.is_proxy()) {
@@ -1656,7 +1717,7 @@ fn read_for_caller((kept, read_for): KeptRead, blob: Option<&ImageBlob>, placeme
     };
     file.or_else(|| match blob {
         Some(blob) => read_preview(&kept.key, kept.frame, saved_preview(blob)?),
-        None => cache().last(&kept.key, true).map(|(preview, _)| preview),
+        None => cache().last(&kept.key, true).map(|preview| preview.read),
     })
 }
 
@@ -1871,8 +1932,8 @@ impl Document {
                 }
                 let Some(kept) = kept_read(&key) else { continue };
                 let depth = nesting(&key);
-                if !kept.0.preview && (depth >= MAX_DEPTH || (depth > 0 && nested >= MAX_PLACED_READS)) {
-                    found.push((key, kept.0, true));
+                if !kept.read.preview && (depth >= MAX_DEPTH || (depth > 0 && nested >= MAX_PLACED_READS)) {
+                    found.push((key, kept.read, true));
                 } else if let Some(read) = read_for_caller(kept, d.images.get(&key), None) {
                     nested += usize::from(depth > 0 && !read.preview);
                     found.push((key, read, false));
@@ -3406,11 +3467,15 @@ mod tests {
             d.images.insert("gone".into(), blob);
             (d, art, frame)
         };
+        cms::with_active(all[0].clone(), || {
+            let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+            prime_with_inks(&p, Arc::new(b"other ink settings".to_vec()), inks, read());
+        });
         cms::with_active(all[0].clone(), || prime(&p, bytes.clone(), without_image()));
         let shown = kept();
         assert_eq!(shown.each_ref().map(Option::is_some), [true, false, true, true, true]);
         let art = |i: usize| shown[i].as_ref().map(|e| Arc::as_ptr(&e.art));
-        assert_eq!(art(0), Some(Arc::as_ptr(&other.art)), "the art of the read used last");
+        assert_eq!(art(0), Some(Arc::as_ptr(&other.art)), "the art of the most recent read with the same bytes");
         assert_eq!(art(2), by_settings[2].as_ref().map(|e| Arc::as_ptr(&e.art)), "the settings read before keep theirs");
         // The image is back, so the settings it was gone for read the file again.
         cms::with_active(all[1].clone(), || {
@@ -3431,6 +3496,39 @@ mod tests {
         // It stays in use when an image that it links to can't be read any more.
         prime(&p, bytes.clone(), without_image());
         assert!(Arc::ptr_eq(&read_cached_file(&p, &bytes).unwrap(), &first), "the read that shows the image");
+    }
+
+    #[test]
+    fn a_full_read_invalidates_a_stand_in_after_eviction() {
+        set_read_scope(|| Arc::new(Caller(CALLER.get())));
+        let p = placed("evicted-ink-stand-in");
+        let bytes = Arc::new(b"evicted ink stand-in".to_vec());
+        let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let art = Node::group(NodeId(0), vec![]);
+        let mut available = Document::new(40.0, 20.0);
+        let mut blob = ImageBlob::new("image/png", vec![1]);
+        available.images.insert("missing".into(), blob.clone());
+        let mut missing = available.clone();
+        blob.proxy = Some(blob.bytes.clone());
+        missing.images.insert("missing".into(), blob);
+
+        let full = prime_with_inks(&p, bytes.clone(), inks, (available, art.clone(), frame));
+        let stand_in = prime_with_inks(&p, bytes, None, (missing, art, frame));
+        assert!(stand_in.inks.stand_in);
+        let mut cache = cache();
+        CALLER.set(1);
+        let revision = stand_ins_revision();
+        cache.insert(Some(&p), full.clone());
+        CALLER.set(0);
+        assert_eq!(stand_ins_revision(), revision);
+        cache.remove(&p.key, false);
+        let revision = stand_ins_revision();
+        cache.insert(Some(&p), full.clone());
+        assert_eq!(stand_ins_revision(), revision.wrapping_add(1));
+        cache.remove(&p.key, false);
+        cache.insert(Some(&p), full);
+        assert_eq!(stand_ins_revision(), revision.wrapping_add(1));
     }
 
     thread_local! {
@@ -3521,6 +3619,48 @@ mod tests {
             assert!(preview.preview && Arc::ptr_eq(&preview.bytes, &blob.bytes));
         });
         CALLER.set(0);
+    }
+
+    #[test]
+    fn live_art_and_resources_use_the_documents_saved_preview() {
+        let p = placed("live-preview-ownership");
+        let other = PlacedDocument { width: p.width * 2.0, ..p.clone() };
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut other_blob = ImageBlob::new("image/png", png.into_inner());
+        other_blob.proxy = Some(other_blob.bytes.clone());
+        let mut blob = ImageBlob::new("image/png", crate::links::missing_placeholder().unwrap());
+        blob.proxy = Some(blob.bytes.clone());
+        let bytes = blob.bytes.clone();
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert(p.key.clone(), blob);
+
+        let other_read = read_saved_preview(&other, &other_blob).unwrap();
+        let live = p.art_read(Some(&host)).0.unwrap();
+        assert!(Arc::ptr_eq(&live.bytes, &bytes));
+        assert_eq!(live.frame, p.natural());
+        assert!(Arc::ptr_eq(&p.art_read(Some(&host)).0.unwrap(), &live));
+
+        assert!(Arc::ptr_eq(&read_saved_preview(&other, &other_blob).unwrap(), &other_read));
+        let resources = host.with_read_resources().unwrap();
+        let mounted = &resources.placed_reads.named[&p.key];
+        assert!(Arc::ptr_eq(mounted, &live));
+        assert!(Arc::ptr_eq(&p.art_read(Some(&host)).0.unwrap(), &live));
+
+        let _scope = host.use_prepared_placed_reads();
+        PREPARED.with_borrow_mut(|scope| {
+            let scope = scope.as_mut().unwrap();
+            Arc::make_mut(&mut scope.verified).insert(p.key.clone(), other_read.clone());
+        });
+        assert!(Arc::ptr_eq(&p.art_read(Some(&host)).0.unwrap(), &other_read));
+
+        PREPARED.with_borrow_mut(|scope| {
+            let scope = scope.as_mut().unwrap();
+            scope.collected = Some(Arc::new(BTreeMap::from([(p.key.clone(), Some(live.clone()))])));
+        });
+        assert!(Arc::ptr_eq(&p.art_read(Some(&host)).0.unwrap(), &live));
+        let resources = host.with_read_resources().unwrap();
+        assert!(Arc::ptr_eq(&resources.placed_reads.named[&p.key], &live));
     }
 
     #[test]
