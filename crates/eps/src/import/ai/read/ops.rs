@@ -1637,19 +1637,20 @@ fn tick(vals: &[V]) -> Option<(Affine, Rect, String)> {
 /// look's fills alone (type keeps taking it from either). `moved` gets each gradient and pattern that
 /// the look also places elsewhere than its first placement, as the topmost of them has it. A compound
 /// path draws with its own paint, so the paints its members were read with are left out, as are the
-/// objects that aren't `drawn`.
+/// objects that aren't `drawn` and the fills and strokes that aren't `painted`.
 fn placed_paints(
     look: &Node,
     out: &mut HashMap<String, Paint>,
     moved: &mut HashMap<String, Paint>,
     fill_patterns: bool,
     drawn: &dyn Fn(&Node) -> bool,
+    painted: &dyn Fn(&AppearanceItem) -> bool,
     depth: usize,
 ) {
     if depth > MAX_DEPTH || !drawn(look) {
         return;
     }
-    for item in &look.appearance.items {
+    for item in look.appearance.items.iter().filter(|i| painted(i)) {
         let key = match item.paint() {
             Paint::Gradient(g) => g.swatch.clone(),
             Paint::Pattern { pattern, .. } if item.is_fill() || !fill_patterns => Some(format!("{PATTERN_KEY}{pattern}")),
@@ -1676,8 +1677,13 @@ fn placed_paints(
         return;
     }
     for c in look.children().into_iter().flatten() {
-        placed_paints(c, out, moved, fill_patterns, drawn, depth + 1);
+        placed_paints(c, out, moved, fill_patterns, drawn, painted, depth + 1);
     }
+}
+
+/// Is fill or stroke `item` shown, with an opacity above 0?
+fn item_shows(item: &AppearanceItem) -> bool {
+    item.visible() && item.opacity() > 0.0
 }
 
 /// Do placed gradients `a` and `b` lie at the same place, within what the file's numbers round to (a
@@ -2172,7 +2178,8 @@ fn only_images(look: &Node, depth: usize) -> bool {
 
 /// Where `look`, the drawn look of an object with style `st`, has its gradients and patterns, and
 /// those it places in more than one way, as the topmost has each ([`placed_paints`]), and the names of
-/// those it draws, not only on copies, hidden objects and objects at 0% opacity. A style's
+/// those it draws, not only on copies, hidden objects and objects, fills and strokes that are hidden
+/// or at 0% opacity. A style's
 /// gradients are written in a space of the object's bounds that isn't documented; its drawn look has
 /// each where the app placed it. `stacked` is for several fills and strokes, `as_look` for Zig Zag
 /// with a look that draws.
@@ -2187,11 +2194,11 @@ fn look_placements(
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
     let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
-    placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), 0);
+    placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), &|_| true, 0);
     // Nothing at 0% opacity in the look draws. The look's own opacity is the object's.
     let mut shown = HashMap::new();
     let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
-    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, &shows, 0);
+    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, &shows, &item_shows, 0);
     let drawn = shown.into_keys().collect();
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
@@ -2211,7 +2218,7 @@ fn look_placements(
         .collect();
     if !only_off || !turned_off.is_empty() {
         let (mut every, mut every_moved) = (HashMap::new(), HashMap::new());
-        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, 0);
+        placed_paints(look, &mut every, &mut every_moved, stacked, &|_| true, &|_| true, 0);
         for (key, paint) in every {
             if only_off && !turned_off.contains(&key) {
                 continue;
@@ -2223,6 +2230,63 @@ fn look_placements(
         }
     }
     (placed, moved, drawn)
+}
+
+/// Gradient `name`, which the drawn look doesn't have (hidden, say): fitted to the object's bounds at
+/// `angle` (art space turns counter-clockwise, as the document's angles do), linked to its swatch as
+/// one that the look has is.
+fn fitted_gradient(name: &str, angle: f64, paints: &StylePaints) -> Option<Paint> {
+    let mut paint = named_gradient(name, angle, paints.gradients)?;
+    if let Paint::Gradient(g) = &mut paint {
+        g.swatch = Some(paints.names.get(Global::Gradient, name).to_string());
+    }
+    Some(paint)
+}
+
+/// Does a stroke of style `st` with brush `name` at `settings` draw on `object` as its look? Only with
+/// the brush the Brushes panel keeps under that name, at those settings, on a path, a compound path or
+/// type (an image draws no stroke). An Art brush is read on a path or a compound path with no effects.
+fn brush_draws(
+    object: &Node,
+    st: &crate::import::ai::style::ArtStyle,
+    name: &str,
+    settings: &super::super::brush::PathBrush,
+    paints: &StylePaints,
+) -> bool {
+    let art = matches!(settings, super::super::brush::PathBrush::Art(_));
+    let on_a_path = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let on_type = slot_of(object.name.as_deref()).is_some();
+    paints.brush(name).is_some_and(|draft| super::super::brush::draws_as(draft, settings, paints.art))
+        && (on_a_path || (on_type && !art))
+        && (!art || st.effects.is_empty())
+}
+
+/// Gradient `g` of a style's stroke, placed as the drawn look `look` has it (`placements`, from
+/// [`look_placements`]), else fitted at its angle. `shows`: the stroke isn't hidden. `None` when where
+/// the look has it isn't known.
+fn stroke_gradient(
+    g: &vectorcraft_color::gradient::GradientPaint,
+    shows: bool,
+    look: &Node,
+    (placed, moved, drawn): &(HashMap<String, Paint>, HashMap<String, Paint>, HashSet<String>),
+    paints: &StylePaints,
+) -> Option<Paint> {
+    let name = g.swatch.as_deref()?;
+    let shown = paints.names.get(Global::Gradient, name);
+    // At more than one place in the look, which one is the stroke's isn't known.
+    if moved.contains_key(shown) {
+        return None;
+    }
+    let none = HashSet::new();
+    let copies = paints.copies.unwrap_or(&none);
+    match placed.get(shown) {
+        // A copy or a hidden object says nothing of a stroke that shows beside what the look draws.
+        Some(p) if !shows || drawn.contains(shown) || !draws_opaque(look, copies, !look.visible) => Some(p.clone()),
+        // A stroke that shows has its gradient in the look, unless the look draws it another way (along
+        // the stroke, say) or draws nothing (type of spaces).
+        _ if shows && look.visual_bounds().is_some() => None,
+        _ => fitted_gradient(name, g.angle, paints),
+    }
 }
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
@@ -2267,7 +2331,8 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
         _ => None,
     };
-    let (placed, moved, drawn) = look_placements(look, st, paints, stacked, as_look);
+    let placements = look_placements(look, st, paints, stacked, as_look);
+    let (placed, moved, _) = &placements;
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
@@ -2299,16 +2364,6 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     {
         Some(p) => Some(p.clone()),
         None => style_pattern(name, matrix, controls, paints.patterns, paints.v7_patterns, paints.names, paints.space),
-    };
-    // A gradient that the drawn look doesn't have (hidden, say): fitted to the object's bounds at its
-    // angle (art space turns counter-clockwise, as the document's angles do), linked to its swatch as
-    // one that the look has is.
-    let fitted = |name: &str, angle: f64| {
-        let mut paint = named_gradient(name, angle, paints.gradients)?;
-        if let Paint::Gradient(g) = &mut paint {
-            g.swatch = Some(paints.names.get(Global::Gradient, name).to_string());
-        }
-        Some(paint)
     };
     // Does a Transform draw copies of what it is on? With Transform Objects off it draws none.
     let repeats = |e: &vectorcraft_doc::Effect| {
@@ -2358,29 +2413,16 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     // gradient would paint elsewhere than the file has it (its own placement isn't
                     // documented), so other objects than type keep that look.
                     _ if !slot && rasterized => return None,
-                    _ => fitted(name.as_ref()?, *angle)?,
+                    _ => fitted_gradient(name.as_ref()?, *angle, paints)?,
                 };
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place_pattern(name, *matrix, controls)?)),
             StyleItem::Stroke { brush, pattern, .. } => {
-                // A brushed stroke draws as its look only with the brush the Brushes panel keeps
-                // under its name, at the object's settings, on a path, a compound path or type (an
-                // image draws no stroke). An Art brush is read on a path or a compound path with
-                // no effects.
-                if let Some((name, settings)) = brush {
-                    let draft = paints.brush(name)?;
-                    if !super::super::brush::draws_as(draft, settings, paints.art) {
-                        return None;
-                    }
-                    let art = matches!(settings, super::super::brush::PathBrush::Art(_));
-                    let on_a_path = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-                    if !on_a_path && (art || !slot) {
-                        return None;
-                    }
-                    if art && !st.effects.is_empty() {
-                        return None;
-                    }
+                if let Some((name, settings)) = brush
+                    && !brush_draws(object, st, name, settings, paints)
+                {
+                    return None;
                 }
                 let mut layer = stroke_layer(item, paints.arrowheads)?;
                 if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
@@ -2391,22 +2433,8 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 if let AppearanceItem::Stroke(s) = &mut layer
                     && let Paint::Gradient(g) = &s.paint
                 {
-                    let name = g.swatch.as_deref()?;
-                    let shown = paints.names.get(Global::Gradient, name);
-                    // At more than one place in the look, which one is the stroke's isn't known.
-                    if moved.contains_key(shown) {
-                        return None;
-                    }
                     let shows = s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0);
-                    s.paint = match placed.get(shown) {
-                        // A copy or a hidden object says nothing of a stroke that shows beside what the
-                        // look draws.
-                        Some(p) if !shows || drawn.contains(shown) || !draws_opaque(look, copies, !look.visible) => p.clone(),
-                        // A stroke that shows has its gradient in the look, unless the look draws it
-                        // another way (along the stroke, say) or draws nothing (type of spaces).
-                        _ if shows && look.visual_bounds().is_some() => return None,
-                        _ => fitted(name, g.angle)?,
-                    };
+                    s.paint = stroke_gradient(g, shows, look, &placements, paints)?;
                 }
                 layer
             }
@@ -3042,11 +3070,15 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     }
 }
 
-/// [`draws_with`], without the objects at 0% opacity in the groups of `n`.
+/// [`draws_with`], without the objects at 0% opacity in the groups of `n` and the fills and strokes at
+/// 0% opacity of paths and compound paths.
 fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) if !hidden.contains(&n.id) => {
             children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque(c, hidden, all))
+        }
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {
+            draws_with(n, hidden, all) && n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none())
         }
         _ => draws_with(n, hidden, all),
     }
@@ -3758,6 +3790,28 @@ mod tests {
             *clip = true;
         }
         assert!(!moves_alike(&Node::group(NodeId(1), vec![Arc::new(clipped)]), 1));
+    }
+
+    /// A gradient that a look has only on a hidden fill, or on one at 0% opacity, isn't one it draws.
+    #[test]
+    fn a_look_draws_no_gradient_of_a_fill_that_does_not_show() {
+        use vectorcraft_color::gradient::GradientPaint;
+        let sky = || Paint::Gradient(Box::new(GradientPaint { swatch: Some("Sky".into()), ..GradientPaint::new(Gradient::default()) }));
+        for (visible, opacity, draws) in [(true, 1.0, true), (true, 0.5, true), (false, 1.0, false), (true, 0.0, false)] {
+            let mut n = Node::clone(&square(2, sky()));
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Fill(f) = item {
+                    (f.visible, f.opacity) = (visible, opacity);
+                }
+            }
+            let look = Node::group(NodeId(1), vec![Arc::new(n)]);
+            let (mut placed, mut shown) = (HashMap::new(), HashMap::new());
+            placed_paints(&look, &mut placed, &mut HashMap::new(), false, &|_| true, &|_| true, 0);
+            placed_paints(&look, &mut shown, &mut HashMap::new(), false, &|_| true, &item_shows, 0);
+            assert!(placed.contains_key("Sky"), "{visible} {opacity}");
+            assert_eq!(shown.contains_key("Sky"), draws, "{visible} {opacity}");
+            assert_eq!(draws_opaque(&look, &HashSet::new(), false), draws, "{visible} {opacity}");
+        }
     }
 
     #[test]
