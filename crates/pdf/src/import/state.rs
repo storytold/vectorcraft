@@ -616,6 +616,9 @@ pub(super) struct Builder<'p> {
     pub(super) stack: Vec<Frame>,
     /// The optional content group of each child of the root frame.
     pub(super) root_groups: Vec<Option<usize>>,
+    /// The objects of the page read last and their groups, in painting order, when it paints in more
+    /// than one group ([`Builder::end_page`]).
+    pub(super) drawn: Vec<(Option<usize>, NodeId)>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
     /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.

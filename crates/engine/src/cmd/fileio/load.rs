@@ -370,8 +370,8 @@ fn through_editing_data(
         warnings.retain(|w| !vectorcraft_pdf::is_outlines_note(w));
     }
     // The layers hold the art that the PDF part leaves out or, in a PDF, that the import clipped
-    // to the page.
-    warnings.retain(|w| w != vectorcraft_pdf::OFF_ARTBOARD_NOTE && w != vectorcraft_pdf::PAST_PAGE_NOTE);
+    // to the page, in the order the editor had.
+    warnings.retain(|w| !is_page_note(w) && !vectorcraft_pdf::is_layer_order_note(w));
     Ok((doc, warnings, true, false))
 }
 
@@ -3410,7 +3410,10 @@ pub(crate) fn file_clipped(d: &mut Document, image: Node, clip: Option<craft_geo
 
 /// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
+        || note == psdread::MULTICHANNEL_NOTE
+        || vectorcraft_pdf::is_layer_order_note(note)
+        || vectorcraft_eps::is_loss(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_testkit::ai;
-use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with, pdf_with_catalog};
 
 use super::*;
 
@@ -1263,6 +1263,44 @@ fn a_pdfs_art_past_the_page_opens_whole_from_its_editing_data() {
     let r = open(&mut s, "past.pdf", &file, json!({"editingData": false})).unwrap();
     assert_eq!(r["warnings"], json!([vectorcraft_pdf::PAST_PAGE_NOTE]), "{r}");
     assert!(s.doc().unwrap().doc.art_bounds().is_some_and(|b| b.x1 < 200.5));
+}
+
+/// The warning that overlapping art of layers painted in turns may be stacked in another order is of the
+/// PDF part's layers: a `.ai` whose editing data gives its layers opens without it.
+#[test]
+fn layers_painted_in_turns_warn_only_without_the_editing_data() {
+    let rects = [10.0, 30.0, 50.0].map(|x| format!("0 g\n{}f\n", ai::rect(x, 20.0, x + 30.0, 50.0)));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &rects.concat()));
+    let first = first_extra(1);
+    let page = PdfPage {
+        resources: format!("/Properties << /MC0 {first} 0 R /MC1 {} 0 R >>", first + 1),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", first + 2),
+        ..PdfPage::new(
+            200.0,
+            100.0,
+            "/OC /MC0 BDC 0 g 10 20 30 30 re f EMC /OC /MC1 BDC 0 g 30 20 30 30 re f EMC /OC /MC0 BDC 0 g 50 20 30 30 re f EMC",
+        )
+    };
+    let catalog = format!("/OCProperties << /OCGs [{first} 0 R {} 0 R] /D << >> >> ", first + 1);
+    let stream = format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let file = pdf_with_catalog(&[page], &["<< /Type /OCG /Name (Under) >>", "<< /Type /OCG /Name (Over) >>", &stream], &catalog, None);
+    let mut s = Session::new();
+    for (editing, layers, notes) in [(true, vec!["Art"], 0), (false, vec!["Under", "Over"], 1)] {
+        let r = open(&mut s, "turns.ai", &file, json!({"editingData": editing})).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), layers, "{r}");
+        let warnings = r["warnings"].as_array().unwrap();
+        let told = warnings.iter().filter(|w| w.as_str().is_some_and(vectorcraft_pdf::is_layer_order_note)).count();
+        assert_eq!(told, notes, "{r}");
+    }
+    // Written over the file, the document would lose the order the page paints in.
+    let path = std::env::temp_dir().join(format!("vc-aiturns-{}.ai", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let path = path.to_string_lossy().to_string();
+    s.execute("document.open", &json!({"path": path, "editingData": false})).unwrap();
+    let e = s.execute("document.export", &json!({"path": path})).unwrap_err().to_string();
+    assert!(e.contains("paints some layers in turns"), "{e}");
+    assert_eq!(std::fs::read(&path).unwrap(), file);
+    std::fs::remove_file(&path).ok();
 }
 
 /// A `.ai` or a PDF whose editing data can't be decompressed opens from its PDF part with a note

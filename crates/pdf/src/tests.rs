@@ -30,6 +30,7 @@ mod import_layers;
 mod import_lines;
 mod import_options;
 mod import_overprint;
+mod import_turns;
 pub(crate) mod jpegimages;
 mod layers;
 mod links;

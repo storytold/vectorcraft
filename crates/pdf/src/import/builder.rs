@@ -101,6 +101,7 @@ impl<'p> Builder<'p> {
             next,
             stack: vec![],
             root_groups: vec![],
+            drawn: vec![],
             blend: BlendMode::Normal,
             page: Rect::ZERO,
             page_boxes: vec![],
@@ -350,7 +351,8 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// The page's art, split by optional content group (in the order they first paint).
+    /// The page's art, split by optional content group (in the order they first paint). `drawn` keeps the
+    /// order of the art of several groups.
     pub(super) fn end_page(&mut self) -> Vec<(Option<usize>, Vec<Arc<Node>>)> {
         let mut children = self.close_frames();
         // The interpreter drew another number of paths than the file was read to paint: which
@@ -364,7 +366,9 @@ impl<'p> Builder<'p> {
         let mut parts: Vec<(Option<usize>, Vec<Arc<Node>>)> = vec![];
         // Thousands of groups: find each one's part by index.
         let mut at: HashMap<Option<usize>, usize> = HashMap::new();
+        self.drawn.clear();
         for (n, g) in children.into_iter().zip(groups.into_iter().chain(std::iter::repeat(None))) {
+            self.drawn.push((g, n.id));
             let i = *at.entry(g).or_insert_with(|| {
                 parts.push((g, vec![]));
                 parts.len() - 1
@@ -372,6 +376,9 @@ impl<'p> Builder<'p> {
             if let Some((_, v)) = parts.get_mut(i) {
                 v.push(n);
             }
+        }
+        if parts.len() < 2 {
+            self.drawn.clear();
         }
         parts
     }
@@ -1289,7 +1296,7 @@ impl<'p> Builder<'p> {
     /// one, and how far each paints within the clips and `within`, bottom first. A clip group with
     /// transparency of its own, a group in more of them than a document can nest and the patches of a
     /// shading count as one object. `depth`: the groups `art` is in.
-    fn painted_objects(&self, art: &[Arc<Node>], within: Option<Rect>, depth: usize, each: &mut dyn FnMut(&Arc<Node>, Rect)) {
+    pub(super) fn painted_objects(&self, art: &[Arc<Node>], within: Option<Rect>, depth: usize, each: &mut dyn FnMut(&Arc<Node>, Rect)) {
         let cut = |r: Rect| within.map_or(r, |w| w.intersect(r));
         for n in art {
             if let NodeKind::Group { children, clip: true } = &n.kind
