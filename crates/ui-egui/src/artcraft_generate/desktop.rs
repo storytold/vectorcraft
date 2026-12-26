@@ -305,7 +305,7 @@ pub struct Runtime {
     open: Option<Open>,
     /// Cancelled when the account changes. Turning ArtCraft off leaves it alone.
     work: CancelToken,
-    /// Stops an unsent request when the account changes, ArtCraft is turned off, or permission is revoked.
+    /// Stops an unsent request when the account changes, a sign-out starts, ArtCraft is turned off, or permission is revoked.
     unsent: CancelToken,
     /// The pictures being finished and whether a save failure was reported during that work.
     following: BTreeMap<JobId, bool>,
@@ -373,7 +373,7 @@ impl Default for Runtime {
 
 impl Runtime {
     /// Stops a request that has not gone out. One that has gone out goes on, since only its answer tells what was spent.
-    fn stop_unsent(&mut self) {
+    pub(crate) fn stop_unsent(&mut self) {
         self.unsent.cancel();
         self.unsent = CancelToken::new();
     }
@@ -803,15 +803,20 @@ fn take(app: &mut VectorcraftApp, ctx: &Context, Update { account, opening, news
                 Err(_) | Ok(Submitted::NotEnoughCredits | Submitted::SignInEnded) => true,
                 Ok(_) => false,
             };
-            let seen = shown_open(app).is_some_and(|open| open.account == account) && !matches!(result, Err(NotSent::Cancelled));
+            let shown = crate::panel_docking::panel_body_shown(app, ID) && shown_open(app).is_some_and(|open| open.account == account);
+            let seen = shown && !matches!(result, Err(NotSent::Cancelled));
+            let sets = app.ui.status_sets;
             if open_of(app, &account).is_some() {
                 take_sent(app, ctx, result);
             } else if matches!(result, Ok(Submitted::Unsure(_))) {
                 app.artcraft_generate.untold = Some(account);
             }
-            // The panel says why only while it shows the account that the request was for.
+            // The panel says why only while it is visible and shows the account that the request was for. A reason that the
+            // status bar already gives stays.
             if nothing_spent && !seen {
-                tell(app, ctx, tl!("The picture was not started, and no credits were used.").to_owned());
+                let is_told = app.ui.status_sets != sets;
+                let text = if is_told { app.ui.status.clone() } else { tl!("The picture was not started, and no credits were used.").to_owned() };
+                tell(app, ctx, text);
             }
         }
         news => {
@@ -1436,7 +1441,7 @@ fn tell_unsure(app: &mut VectorcraftApp, ctx: &Context) {
 }
 
 fn panel_shown(app: &VectorcraftApp) -> bool {
-    host(app).is_some() && crate::panel_docking::visible(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
+    host(app).is_some() && crate::panel_docking::panel_body_shown(app, ID) && (app.artcraft_generate.open.is_none() || shown_open(app).is_some())
 }
 
 /// Says `text` in the status bar when the panel is hidden.
@@ -1519,10 +1524,10 @@ fn go_on_placing(app: &mut VectorcraftApp, id: &JobId, step: Step) {
     }
 }
 
-/// Starts to decode the picture that was read, or places the decoded one, once no edit is under way and no dialog is open
-/// over the drawing.
+/// Starts to decode the picture that was read, or places the decoded one, once no script runs, no edit is under way and no
+/// dialog is open over the drawing.
 fn place_when_free(app: &mut VectorcraftApp, ctx: &Context) {
-    if app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
+    if app.session.script_running() || app.asking_dialog_open() || crate::canvas::edit_in_progress(app) {
         return;
     }
     let arrived = |placing: &mut Placing| !matches!(placing.step, Step::Running);

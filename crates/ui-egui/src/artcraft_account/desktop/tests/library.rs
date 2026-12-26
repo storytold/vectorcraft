@@ -784,7 +784,8 @@ fn turned_off_the_panel_asks_nothing_and_shows_no_pictures() {
     let mut rig = Rig::library(1);
     rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
     let asked = rig.service.total();
-    turn(&mut rig.app, false);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig.app, &ctx, false);
     assert!(rig.says("This app does not use ArtCraft now."));
     rig.frame(100.0, false, vec![]);
     rig.frame(100.0, true, vec![]);
@@ -1267,6 +1268,7 @@ fn the_libraries_panel_names_the_artcraft_library_while_artcraft_is_on() {
     let mut rig = Rig::with_lakes(1);
     rig.app.run("window.panel", json!({"panel": "libraries"})).unwrap();
     assert!(rig.says(line));
-    turn(&mut rig.app, false);
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    turn(&mut rig.app, &ctx, false);
     assert!(!rig.says(line));
 }

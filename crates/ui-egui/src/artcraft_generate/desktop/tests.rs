@@ -28,6 +28,11 @@ impl Runtime {
         self.sending = 1;
     }
 
+    /// What stops a request that has not gone out.
+    pub(crate) fn unsent(&self) -> CancelToken {
+        self.unsent.clone()
+    }
+
     /// The description in the panel.
     pub(crate) fn description(&mut self) -> &mut String {
         &mut self.draft.description
@@ -535,6 +540,33 @@ fn a_request_without_an_answer_is_asked_about_and_not_sent_again() {
 }
 
 #[test]
+fn a_request_refused_out_of_sight_is_told_in_the_status_bar() {
+    for (hide, params) in [("close", json!({"panel": ID})), ("minimize", json!({"panel": ID, "minimized": true}))] {
+        let mut rig = Rig::ready();
+        let answer = rig.service.hold(GENERATE);
+        rig.click("Generate for 5 credits");
+        rig.click("Send for 5 credits");
+        rig.until("the request", |rig| rig.service.count(GENERATE) == 1);
+        rig.app.run(&format!("window.panel.{hide}"), params).unwrap();
+        answer.send(Some((402, json!({"success": false}).to_string().into_bytes()))).unwrap();
+        rig.until("the answer", |rig| rig.app.artcraft_generate.sending == 0);
+        assert_eq!(rig.app.ui.status, "The picture was not started, and no credits were used.", "{hide}");
+    }
+}
+
+#[test]
+fn the_reason_nothing_was_sent_stays_in_the_status_bar() {
+    let mut rig = Rig::ready();
+    rig.app.run("window.panel.close", json!({"panel": ID})).unwrap();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    let with = rig.app.artcraft_generate.open.as_ref().unwrap().following.clone();
+    let news = News::Sent(Box::new((Err(NotSent::Busy), with)));
+    let opening = rig.app.artcraft_generate.opening;
+    take(&mut rig.app, &ctx, Update { account: "user_1".to_owned(), opening, news });
+    assert_eq!(rig.app.ui.status, "One picture is being made. You can start another when it finishes.");
+}
+
+#[test]
 fn automation_can_neither_generate_nor_answer_and_a_screen_reader_can() {
     let mut rig = Rig::ready();
     rig.agent_click("Generate for 5 credits");
@@ -751,6 +783,70 @@ fn a_picture_follows_color_settings_changed_after_it_was_decoded() {
 }
 
 #[test]
+fn a_picture_waits_until_a_running_script_ends() {
+    let mut rig = Rig::ready();
+    let file = rig.service.folder.path().join("small.png");
+    std::fs::write(&file, picture()).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    let id = JobId::parse(&"0".repeat(32)).unwrap();
+    let step = Step::Decoded(decoded(&mut rig.app, &file, drawing));
+    rig.app.run("script.run", json!({"source": "while (true) {}", "name": "long.js"})).unwrap();
+    rig.app.artcraft_generate.placing = Some(Placing { id, trace: false, drawing, step });
+    rig.settle();
+    assert!(rig.app.session.script_running() && !rig.app.asking_dialog_open(), "only the script keeps it waiting");
+    assert!(rig.images().is_empty());
+    assert!(rig.app.artcraft_generate.placing.as_ref().is_some_and(|placing| matches!(placing.step, Step::Decoded(Ok(_)))));
+
+    rig.app.run("script.stop", json!({})).unwrap();
+    rig.until("the picture", |rig| !rig.images().is_empty());
+    assert!(!rig.app.session.script_running());
+    assert_eq!((rig.images().len(), rig.app.ui.status.as_str()), (1, "Picture placed."));
+}
+
+/// The status bar names a color profile that can't be used, for a traced picture once its trace ends.
+#[test]
+fn a_warning_about_a_placed_picture_is_shown() {
+    use image::ImageEncoder as _;
+
+    if !crate::testing::in_own_process("artcraft_generate::desktop::tests::a_warning_about_a_placed_picture_is_shown") {
+        return;
+    }
+    let mut rig = Rig::ready();
+    let ctx = rig.app.ui_ctx.clone().unwrap();
+    rig.app.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+    let mut png = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(vec![7; 200]).unwrap();
+    image::RgbImage::from_pixel(8, 8, image::Rgb([200, 40, 40])).write_with_encoder(encoder).unwrap();
+    let file = rig.service.folder.path().join("damaged.png");
+    std::fs::write(&file, png).unwrap();
+    let drawing = place::active_drawing(&rig.app).unwrap();
+    let id = JobId::parse(&"0".repeat(32)).unwrap();
+    rig.app.trace_runs.off_the_ui_thread = true;
+    for trace in [false, true] {
+        rig.app.status("");
+        let step = Step::Decoded(decoded(&mut rig.app, &file, drawing));
+        rig.app.artcraft_generate.placing = Some(Placing { id: id.clone(), trace, drawing, step });
+        place_when_free(&mut rig.app, &ctx);
+        assert!(!rig.images().is_empty(), "trace {trace}");
+        assert_eq!(rig.app.trace_runs.running.len(), usize::from(trace));
+        crate::trace_runs::finish_all(&mut rig.app);
+        let status = &rig.app.ui.status;
+        assert!(status.starts_with("Placed with 1 note: ") && status.contains("RGB profile"), "trace {trace}: {status}");
+    }
+}
+
+#[test]
+fn a_trace_that_does_not_start_hides_no_warning() {
+    let mut rig = Rig::ready();
+    place::tell_not_traced(&mut rig.app, "no image", vec!["the first".to_owned(), "the second".to_owned()]);
+    let status = rig.app.ui.status.clone();
+    assert!(status.contains("could not be traced: no image"), "{status}");
+    let notes = vec![status.clone(), "the first".to_owned(), "the second".to_owned()];
+    assert_eq!(rig.app.ui.status_notes, Some((status, notes)));
+}
+
+#[test]
 fn a_list_read_before_the_picture_was_ready_does_not_undo_that() {
     let (mut rig, state) = Rig::making();
     let ctx = rig.app.ui_ctx.clone().unwrap();
@@ -778,7 +874,10 @@ fn a_list_read_drops_previews_past_the_first_rows() {
     let open = rig.app.artcraft_generate.open.as_mut().unwrap();
     let mut ready = open.list.jobs[0].clone();
     ready.state = JobState::Ready { file: PathBuf::from("picture.png") };
-    let jobs: Vec<_> = (0..=PREVIEWS).map(|n| Job { id: JobId::parse(&format!("{n:032x}")).unwrap(), ..ready.clone() }).collect();
+    let mut jobs = vec![ready; PREVIEWS + 1];
+    for (n, job) in jobs.iter_mut().enumerate() {
+        job.id = JobId::parse(&format!("{n:032x}")).unwrap();
+    }
     let kept = jobs[PREVIEWS - 1].id.clone();
     let dropped = jobs[PREVIEWS].id.clone();
     for id in [&kept, &dropped] {
