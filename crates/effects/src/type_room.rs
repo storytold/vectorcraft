@@ -3,25 +3,27 @@
 //! ([`vectorcraft_text::TextLayout::snap_to_pixels`]), so a letter at the edge of the art can pass
 //! the edge of an image that is sized from the art before the move.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use vectorcraft_doc::depth::MAX_DEPTH;
+use vectorcraft_doc::live::{generation_refusals, without_second_charge};
 use vectorcraft_doc::symbol_overrides::instance_art;
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeKind, SymbolBoxes, TextObject, charge_symbol_art};
-use vectorcraft_text::{FontDb, PositionedGlyph};
+use vectorcraft_text::{FontDb, PositionedGlyph, TextLayout};
 
 use crate::raster::drawn_rasterize;
 use crate::{RASTERIZE, RasterFx, Rasterize, item_effects_in, outer_effects, paints, raster_effects_of};
 
 /// How many times the letters are placed on an image that grew to hold them. A row or a column more
 /// leaves their places as they are, except where rounding decides a tie the other way.
-const PASSES: usize = 3;
+const PASSES: u32 = 3;
 
-/// Takes the box of what a moved letter paints.
-type AddLetter<'a> = &'a mut dyn FnMut(Rect);
+/// Takes the box of what a moved letter paints and the number of inline placements around it.
+type AddLetter<'a> = &'a mut dyn FnMut(Rect, u32);
 
-/// Is the type in `n` (`n` itself, or a member of a group or layer) drawn as live type? Effects that
+/// Is the type in `n` (`n` itself, or a member of the art around it) drawn as live type? Effects that
 /// reshape it, and perspective, draw outlines, and a Rasterize effect draws it on the pixels of an
 /// image of its own.
 pub fn draws_type_live(n: &Node) -> bool {
@@ -67,14 +69,16 @@ fn type_image(n: &Node) -> Option<(Vec<RasterFx>, Rasterize)> {
     None
 }
 
-/// `b`, what the raster effects of `n` start from, for the image of its Rasterize effect: with one
-/// pixel of that image more on each side where a letter in `n`, or its stroke, passes the edge of
-/// the image once it is on whole pixels. The other sides stay, so the image keeps its pixel grid. An
-/// image that holds the letters as drawn, or that does not move them, takes `b` as it is. Members that
-/// `left_out` holds are not drawn, so they need no room.
+/// `b`, what the raster effects of `n` start from, for the image of its Rasterize effect: grown in
+/// whole pixels where a letter in `n`, or its stroke, passes the edge of the image once it is on
+/// whole pixels. The image keeps its pixel grid. An image that holds the letters as drawn, or that
+/// does not move them, takes `b` as it is. Members that `left_out` holds need no room.
 pub fn with_letters_room(symbols: &SymbolBoxes, n: &Node, b: Rect, left_out: &dyn Fn(&Node) -> bool) -> Rect {
     let Some((before, r)) = type_image(n) else { return b };
-    grown(symbols, (before.as_slice(), &r), b, &|view, add| MovedLetters::new(symbols, view, left_out).each(n, add))
+    let placed = Cell::new(0);
+    let mut live = FindType::new(Drawing { symbols, left_out, placed: &placed });
+    live.each(n);
+    grown((before.as_slice(), &r), b, &live, &|_| true)
 }
 
 /// `b`, the box of `nodes`, for the one image that Rasterize `r` makes of them all for output, without
@@ -86,35 +90,32 @@ pub fn with_letters_room_of(symbols: &SymbolBoxes, nodes: &[Node], r: &Rasterize
     }
     let left_out = |n: &Node| n.hidden_by_view(true, true);
     let shows = |letter: Rect| clip.is_none_or(|c| letter.x0 < c.x1 && c.x0 < letter.x1 && letter.y0 < c.y1 && c.y0 < letter.y1);
-    grown(symbols, (&[], r), b, &|view, add| {
-        let mut letters = MovedLetters::new(symbols, view, &left_out);
-        let mut add_shown = |letter: Rect| {
-            if shows(letter) {
-                add(letter);
-            }
-        };
-        nodes.iter().for_each(|n| letters.member(n, &mut add_shown));
-    })
+    let placed = Cell::new(0);
+    let mut live = FindType::new(Drawing { symbols, left_out: &left_out, placed: &placed });
+    nodes.iter().for_each(|n| live.member(n));
+    grown((&[], r), b, &live, &shows)
 }
 
 /// The most that [`with_letters_room`] adds to a side of the image of the Rasterize effects in `fx`,
-/// at the raster effects resolution `ppi`, without looking for type: a pixel of the image that draws
-/// type on whole pixels, 0 when none does.
+/// at the raster effects resolution `ppi`, without looking for type: one pixel for each pass that
+/// can grow the image, or zero when no image draws type on whole pixels.
 pub fn most_letters_room(fx: &[RasterFx], ppi: f64) -> f64 {
     let first = drawn_rasterize(fx).iter().find_map(|fx| match fx {
         RasterFx::Rasterize(r) => Some(*r),
         _ => None,
     });
-    first.filter(|r| r.anti_alias && r.hinted).map_or(0.0, |r| r.cell(72.0 / ppi))
+    first.filter(|r| r.anti_alias && r.hinted).map_or(0.0, |r| f64::from(PASSES) * r.cell(72.0 / ppi))
 }
 
-/// `b` with room for the boxes that `letters` gives for the grid of an image of Rasterize `r`, which
-/// is made over `b` as far as the effects `before` spread it.
-fn grown(symbols: &SymbolBoxes, (before, r): (&[RasterFx], &Rasterize), b: Rect, letters: &dyn Fn(Affine, AddLetter<'_>)) -> Rect {
+/// `b` with room for the letters of `live`, those whose box `shows`, on the grid of an image of
+/// Rasterize `r`, which is made over `b` as far as the effects `before` spread it.
+fn grown((before, r): (&[RasterFx], &Rasterize), b: Rect, live: &FindType, shows: &dyn Fn(Rect) -> bool) -> Rect {
+    if live.found.is_empty() {
+        return b;
+    }
+    let symbols = live.drawing.symbols;
     let line = 72.0 / symbols.document().raster_ppi();
     let cell = r.cell(line);
-    // A letter moves by half a pixel at most: one farther past the edge is not in `b`.
-    let passes = |past: f64| past > 1e-6 && past < cell;
     let mut out = b;
     for _ in 0..PASSES {
         let area = spread(symbols, before, out);
@@ -123,7 +124,13 @@ fn grown(symbols: &SymbolBoxes, (before, r): (&[RasterFx], &Rasterize), b: Rect,
         let (x0, y0) = (image.x0 + out.x0 - area.x0, image.y0 + out.y0 - area.y0);
         let (x1, y1) = (image.x1 + out.x1 - area.x1, image.y1 + out.y1 - area.y1);
         let mut next = out;
-        letters(r.to_pixels(image, line), &mut |letter| {
+        live.moved(r.to_pixels(image, line), &mut |letter, inline_depth| {
+            if !shows(letter) {
+                return;
+            }
+            // Each inline placement can snap in addition to the letter itself.
+            let reach = cell * (1.0 + f64::from(inline_depth));
+            let passes = |past: f64| past > 1e-6 && past < reach;
             if passes(x0 - letter.x0) {
                 next.x0 = out.x0 - cell;
             }
@@ -151,122 +158,202 @@ fn spread(symbols: &SymbolBoxes, fx: &[RasterFx], b: Rect) -> Rect {
     fx.iter().fold(b, |b, fx| fx.at_document_ppi(ppi).spread(b, 72.0 / ppi))
 }
 
-/// Finds the letters that a drawing through `view` moves to whole pixels.
-struct MovedLetters<'a, 'd> {
+/// The drawing whose letters are measured.
+#[derive(Clone, Copy)]
+struct Drawing<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
-    view: Affine,
     /// Does the drawing leave out this object?
     left_out: &'a dyn Fn(&Node) -> bool,
-    /// The symbols whose art is looked at, each inside the one before it.
-    inside: Vec<&'d str>,
-    /// How many objects of symbol art have been placed ([`charge_symbol_art`]).
-    placed: u64,
+    /// How many objects of symbol art, and of the copies that live objects draw, have been made
+    /// ([`charge_symbol_art`]).
+    placed: &'a Cell<u64>,
 }
 
-impl<'a, 'd> MovedLetters<'a, 'd> {
-    fn new(symbols: &'a SymbolBoxes<'d>, view: Affine, left_out: &'a dyn Fn(&Node) -> bool) -> Self {
-        Self { symbols, view, left_out, inside: vec![], placed: 0 }
+/// A type object that a drawing draws live.
+struct LiveType<'d> {
+    node: Node,
+    /// The raster effects of the objects around it and its own, the innermost first.
+    around: Vec<RasterFx>,
+    /// The symbols whose art it is in, each inside the one before it.
+    inside: Vec<&'d str>,
+}
+
+/// Finds the type that a drawing draws live. The same type is then measured on more than one pixel grid
+/// ([`Self::moved`]).
+struct FindType<'a, 'd> {
+    drawing: Drawing<'a, 'd>,
+    /// The raster effects of the objects looked into, each inside the one before it.
+    around: Vec<Vec<RasterFx>>,
+    /// The symbols whose art is looked at, each inside the one before it.
+    inside: Vec<&'d str>,
+    found: Vec<LiveType<'d>>,
+}
+
+impl<'a, 'd> FindType<'a, 'd> {
+    fn new(drawing: Drawing<'a, 'd>) -> Self {
+        Self { drawing, around: vec![], inside: vec![], found: vec![] }
     }
 
-    /// Calls `add` with the box of what each moved letter in `n` paints, with the raster effects of the
-    /// members of `n`. Of a clip group, only the clipping path counts, since the group shows nothing
-    /// outside it.
-    fn each(&mut self, n: &Node, add: &mut dyn FnMut(Rect)) {
+    /// Calls `add` with the box of what each letter paints that a drawing through `view` moves to whole
+    /// pixels, with the raster effects and the depth of the inline placements around it.
+    fn moved(&self, view: Affine, add: AddLetter<'_>) {
+        let symbols = self.drawing.symbols;
+        for live in &self.found {
+            moved_letters(self.drawing, live, view, &mut |letter, depth| add(spread(symbols, &live.around, letter), depth));
+        }
+    }
+
+    /// Finds the type in `n`, without the raster effects of `n` itself. Of a clip group, only the
+    /// clipping path counts, since the group shows nothing outside it.
+    fn each(&mut self, n: &Node) {
         match &n.kind {
-            NodeKind::Text(t) => moved_letters(self.symbols, n, t, self.view, add),
+            NodeKind::Text(_) => {
+                let around = self.around.iter().rev().flatten().cloned().collect();
+                self.found.push(LiveType { node: n.clone(), around, inside: self.inside.clone() });
+            }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 let clips = matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. });
                 let shown = if clips { 1 } else { usize::MAX };
                 for c in children.iter().take(shown).filter(|c| clips || c.visible) {
-                    self.member(c, add);
+                    self.member(c);
                 }
             }
-            NodeKind::SymbolInstance { symbol, xf } => self.instance(n, symbol, *xf, add),
+            NodeKind::SymbolInstance { symbol, xf } => self.instance(n, symbol, *xf),
+            NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => self.copies(n),
             _ => {}
         }
     }
 
     /// [`Self::each`] of `c`, an object in the art, with its own raster effects.
-    fn member(&mut self, c: &Node, add: &mut dyn FnMut(Rect)) {
-        if draws_type_live(c) && !(self.left_out)(c) {
-            let (symbols, fx) = (self.symbols, raster_effects_of(outer_effects(c), c.id.0));
-            self.each(c, &mut |letter| add(spread(symbols, &fx, letter)));
+    fn member(&mut self, c: &Node) {
+        if draws_type_live(c) && !(self.drawing.left_out)(c) {
+            self.around.push(raster_effects_of(outer_effects(c), c.id.0));
+            self.each(c);
+            self.around.pop();
         }
     }
 
     /// [`Self::each`] of `n`, an instance of symbol `name` placed by `xf`: of the art it draws. An
     /// instance with effects of its own draws its type as outlines ([`crate::outline_art`]).
-    fn instance(&mut self, n: &Node, name: &str, xf: Affine, add: &mut dyn FnMut(Rect)) {
-        if n.appearance.effects.iter().any(|e| e.visible) {
+    fn instance(&mut self, n: &Node, name: &str, xf: Affine) {
+        if has_visible_effects(n) {
             return;
         }
-        let Some(symbol) = self.symbols.symbol(name) else { return };
-        if self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) {
+        let Some(symbol) = self.drawing.symbols.symbol(name) else { return };
+        if self.inside.len() >= MAX_DEPTH || self.inside.contains(&symbol.name.as_str()) || !may_draw_type(&symbol.art) {
             return;
         }
-        let mut holds_type = false;
-        symbol.art.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }));
-        if !holds_type {
-            return;
-        }
-        let doc = self.symbols.document();
-        let placed = charge_symbol_art(&mut self.placed, symbol.art.count() as u64, || {
+        let doc = self.drawing.symbols.document();
+        let art = self.charged(symbol.art.count() as u64, || {
             let art = doc.place_symbol_art(name, &instance_art(&symbol.art, n), xf);
             let count = art.as_ref().map_or(0, |art| art.count() as u64);
             (art, count)
         });
-        if let Some(art) = placed.flatten() {
+        if let Some(art) = art.flatten() {
             self.inside.push(symbol.name.as_str());
-            self.member(&art, add);
+            self.member(&art);
             self.inside.pop();
         }
     }
+
+    /// [`Self::each`] of blend, repeat or intertwine `n`: of the objects it draws. One with effects of
+    /// its own draws its type as outlines ([`crate::outline_art`]). Nothing is found in objects past the
+    /// limits of a drawing, which leaves some of them out.
+    fn copies(&mut self, n: &Node) {
+        if has_visible_effects(n) || !may_draw_type(n) {
+            return;
+        }
+        let doc = self.drawing.symbols.document();
+        let copies = self.charged(0, || {
+            let refusals = generation_refusals();
+            // Copies made here are measured, not drawn: the budget of an evaluation around this one keeps
+            // what it has left.
+            let copies = without_second_charge(refusals, || crate::expand_live_for_drawing(Some(doc), n));
+            let count = copies.iter().map(|c| c.count() as u64).sum();
+            ((generation_refusals() == refusals).then_some(copies), count)
+        });
+        for c in copies.flatten().iter().flatten().filter(|c| c.visible) {
+            self.member(c);
+        }
+    }
+
+    /// [`charge_symbol_art`] of the objects that this drawing has made.
+    fn charged<T>(&self, most: u64, make: impl FnOnce() -> (T, u64)) -> Option<T> {
+        let mut placed = self.drawing.placed.get();
+        let made = charge_symbol_art(&mut placed, most, make);
+        self.drawing.placed.set(placed);
+        made
+    }
 }
 
-/// [`MovedLetters::each`] of type `n`, which is `t`, in a drawing through `view`.
-fn moved_letters(symbols: &SymbolBoxes, n: &Node, t: &TextObject, view: Affine, add: &mut dyn FnMut(Rect)) {
-    let doc = symbols.document();
+fn has_visible_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible)
+}
+
+/// Can `n` draw type, its own or that in a symbol?
+fn may_draw_type(n: &Node) -> bool {
+    let mut holds_type = false;
+    n.walk(&mut |c| holds_type |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. }));
+    holds_type
+}
+
+/// Calls `add` with the box of what each letter of `live` paints that `drawing` moves to whole pixels
+/// through `view`, those in the art of its inline symbols included.
+fn moved_letters<'d>(drawing: Drawing<'_, 'd>, live: &LiveType<'d>, view: Affine, add: AddLetter<'_>) {
+    let n = &live.node;
+    let NodeKind::Text(t) = &n.kind else { return };
+    let doc = drawing.symbols.document();
     let t = doc.inline_resolved(t);
     let t = &*t;
-    let db = FontDb::global();
-    let laid = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
+    let laid = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(FontDb::global(), t)));
     let mut moved = Arc::clone(&laid);
-    if !Arc::make_mut(&mut moved).snap_to_pixels(view * t.xf) {
-        return;
+    if Arc::make_mut(&mut moved).snap_to_pixels(view * t.xf) {
+        moved_glyphs(drawing.symbols, (n, t), (&laid, &moved), add);
     }
+    for (before, inline) in laid.inlines.iter().zip(&moved.inlines) {
+        let Some(art) = t.runs.get(inline.run).and_then(|r| r.inline.as_ref()) else { continue };
+        let placement = doc.inline_placement(&art.symbol, t.xf * inline.xf);
+        let instance = doc.inline_instance(n.id, &art.symbol, placement);
+        if before.xf != inline.xf
+            && let Some(b) = instance.visual_bounds_with(drawing.symbols)
+        {
+            add(b, 1);
+        }
+        let mut letters = FindType { inside: live.inside.clone(), ..FindType::new(drawing) };
+        letters.each(&instance);
+        letters.moved(view, &mut |letter, depth| add(letter, depth + 1));
+    }
+}
+
+/// [`moved_letters`] of the glyphs of type `n`, which is `t`: those of layout `laid` that are in
+/// another place in `moved`.
+fn moved_glyphs(symbols: &SymbolBoxes, (n, t): (&Node, &TextObject), (laid, moved): (&TextLayout, &TextLayout), add: AddLetter<'_>) {
     // Each run's own paint, drawn in the space of the type, and the fills and strokes of the object,
     // drawn around the placed outlines, each with its raster effects.
     let runs: Vec<Appearance> = t.runs.iter().map(|r| r.style.appearance()).collect();
     let rows: Vec<(Appearance, Vec<RasterFx>)> = n.appearance.items.iter().filter(|i| paints(i)).map(|i| row(n, i)).collect();
     let mut outlined = |run: usize, outline: &BezPath| {
         let b = outline.bounding_box();
-        add(t.xf.transform_rect_bbox(runs.get(run).map_or(b, |run| run.stroked_bounds(b, || outline.clone()))));
+        add(t.xf.transform_rect_bbox(runs.get(run).map_or(b, |run| run.stroked_bounds(b, || outline.clone()))), 0);
         if rows.is_empty() {
             return;
         }
         let placed = t.xf * outline;
         let b = placed.bounding_box();
         for (paint, fx) in &rows {
-            add(spread(symbols, fx, paint.stroked_bounds(b, || placed.clone())));
+            add(spread(symbols, fx, paint.stroked_bounds(b, || placed.clone())), 0);
         }
     };
     let changed = |(before, after): &(&PositionedGlyph, &PositionedGlyph)| before.origin != after.origin;
     for (_, g) in laid.glyphs.iter().zip(&moved.glyphs).filter(changed).filter(|(_, g)| !g.outline.elements().is_empty()) {
         outlined(g.run, &g.outline);
     }
-    for (run, bar) in vectorcraft_text::decorations(&moved, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(moved, FontDb::global(), t) {
         outlined(run, &bar);
     }
-    // Images and color art of glyphs, and inline graphics.
+    // Images and color art of glyphs.
     for (_, g) in laid.glyphs.iter().zip(&moved.glyphs).filter(changed) {
-        vectorcraft_text::glyph_art_ink(g).for_each(|ink| add(t.xf.transform_rect_bbox(ink)));
-    }
-    for (_, inline) in laid.inlines.iter().zip(&moved.inlines).filter(|(before, after)| before.xf != after.xf) {
-        let Some(art) = t.runs.get(inline.run).and_then(|r| r.inline.as_ref()) else { continue };
-        let placement = doc.inline_placement(&art.symbol, t.xf * inline.xf);
-        if let Some(b) = doc.inline_instance(n.id, &art.symbol, placement).visual_bounds_with(symbols) {
-            add(b);
-        }
+        vectorcraft_text::glyph_art_ink(g).for_each(|ink| add(t.xf.transform_rect_bbox(ink), 0));
     }
 }
 

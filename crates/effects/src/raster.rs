@@ -1115,7 +1115,7 @@ pub(crate) fn placed_image_end(n: &Node) -> Option<usize> {
 const MAX_RASTERIZE: usize = 16;
 
 /// `fx` without the Rasterize effects before the last [`MAX_RASTERIZE`].
-pub(crate) fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+pub fn drawn_rasterize(fx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
     let is_rasterize = |fx: &RasterFx| matches!(fx, RasterFx::Rasterize(_));
     let count = fx.iter().filter(|fx| is_rasterize(fx)).count();
     if count <= MAX_RASTERIZE {

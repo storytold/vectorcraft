@@ -37,6 +37,27 @@ thread_local! {
 /// at `k << PLACEMENT_SLOT_SHIFT`, past those of its effects and of its fills and strokes.
 const PLACEMENT_SLOT_SHIFT: u32 = 20;
 
+/// The first Rasterize effect of `n` that is drawn, at the document's resolution, and the area of its
+/// image, when the effects of `n` start from `bounds`.
+fn first_image(n: &Node, bounds: Rect, ppi: f64) -> Option<(effects::Rasterize, Rect)> {
+    let mut spread = bounds;
+    for fx in effects::drawn_rasterize(&effects::raster_effects_of(effects::outer_effects(n), n.id.0)).iter() {
+        match fx.at_document_ppi(ppi) {
+            RasterFx::Rasterize(r) => return Some((r, r.image(spread, 72.0 / ppi))),
+            fx => spread = fx.spread(spread, 72.0 / ppi),
+        }
+    }
+    None
+}
+
+/// The view and edge smoothing of `n`'s own Rasterize image when drawing for output. Large images
+/// draw in bands on that same grid. `None` when `n` has no such effect or draws nothing.
+pub(crate) fn own_image_grid(symbols: &SymbolBoxes, n: &Node) -> Option<(Affine, crate::AntiAlias)> {
+    let ppi = doc_raster_ppi(symbols.document());
+    let (r, rect) = first_image(n, rasterize_bounds(symbols, n)?, ppi)?;
+    Some(image_grid(&r, rect, 72.0 / ppi))
+}
+
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
@@ -1768,6 +1789,15 @@ impl Renderer {
         } else {
             (f.view, f.opts.anti_alias)
         }
+    }
+
+    /// The view and edge smoothing that the image of the first Rasterize effect of type `a` draws its
+    /// letters with in frame `f`, as [`Self::raster_fx`] makes that image. `None` when `a` has no
+    /// Rasterize effect or draws nothing.
+    pub(crate) fn type_image_grid(&mut self, f: &Frame, a: &Arc<Node>) -> Option<(Affine, crate::AntiAlias)> {
+        let ppi = doc_raster_ppi(f.doc);
+        let (r, rect) = first_image(a, self.image_bounds(f, a, true)?, ppi)?;
+        Some(self.letters_grid(f, (&RasterFx::Rasterize(r), &r), rect, 72.0 / ppi))
     }
 
     /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the

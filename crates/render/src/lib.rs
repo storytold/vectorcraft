@@ -640,9 +640,9 @@ mod threads;
 mod view_items;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
-    rasterize_stage, rasterizes_in,
+    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outline_on_pixels, drawn_outlines, effect_bounds,
+    effect_bounds_without_brush_art, effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds,
+    rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

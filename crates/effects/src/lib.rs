@@ -117,9 +117,9 @@ pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
-    GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects,
-    item_effects_in, members_outline, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
-    raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
+    GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, drawn_rasterize, follow_items,
+    has_raster_effects, item_effects_in, members_outline, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects,
+    raster_effects_draw, raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::builds_solid;
 pub use reshape::{

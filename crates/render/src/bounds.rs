@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::placed_document::BrushOwners;
 
-use super::{BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
+use super::{AntiAlias, BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
 
 /// Bounds of everything `n` paints, as the renderer culls it: its members, strokes, brush art and
 /// geometry effects, and the shadows and glows of it and its members. Symbol instances are
@@ -431,9 +431,16 @@ pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom
 
 /// The outline, with `n`'s geometry effects applied, that the canvas clips `n`'s Rasterize with
 /// Create Clipping Mask to: after a Rasterize effect on white, the box of its image in each place it
-/// is drawn. Object › Rasterize's clipping mask follows it.
+/// is drawn. Use [`drawn_outline_on_pixels`] for the clipping mask of Object › Rasterize.
 pub fn drawn_outline(doc: &Document, n: &Node) -> Option<(BezPath, FillRule)> {
     as_drawn(doc, n, fx::drawn_outline)
+}
+
+/// [`drawn_outline`] of `n` for an image drawn with `view` and `anti_alias`. Type anti-aliasing
+/// snaps live type to the output image's whole pixels. A Rasterize effect of its own places the
+/// letters according to that effect's grid and anti-aliasing.
+pub fn drawn_outline_on_pixels(doc: &Document, n: &Node, view: craft_geom::Affine, anti_alias: AntiAlias) -> Option<(BezPath, FillRule)> {
+    as_drawn(doc, n, |symbols, n| fx::drawn_outline_on_pixels(symbols, n, (view, anti_alias)))
 }
 
 /// The outlines a drag draws for `nodes` with Real-time Drawing off: one for each object in them,

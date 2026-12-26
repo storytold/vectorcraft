@@ -588,6 +588,12 @@ impl Renderer {
         v
     }
 
+    /// What [`Self::live_expanded`] last made of `a`, when it is still kept. Nothing is evaluated.
+    pub(crate) fn kept_copies(&mut self, a: &Arc<Node>) -> Option<Expanded> {
+        let (node, copies, ..) = self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp)?;
+        Arc::ptr_eq(node, a).then(|| copies.clone())
+    }
+
     /// Distorted image `a`'s art for drawing through `view`
     /// ([`vectorcraft_doc::image_quad::distorted_art_at`] at the view's largest stretch, rounded to
     /// a quarter of an octave), kept with `cache` while the node stays the same. `None` when `a` is
