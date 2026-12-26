@@ -797,10 +797,10 @@ fn encode_carrying_at(
     // Count the type the pages draw, leaving out hidden type the file doesn't write.
     let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
-    // other artboards): the band warning covers the art they write.
+    // other artboards): the warnings cover the art they write.
     // The pages write the objects within 1 pt of their area.
     let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
-    let (written, band) = super::export::with_band_warning_over(
+    let (written, prepared) = super::export::with_band_warning_over(
         &art,
         &art,
         &shown,
@@ -858,7 +858,9 @@ fn encode_carrying_at(
     }
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
-    notes.extend(drawn.or(band).map(Note::loss));
+    for warning in drawn.into_iter().chain(prepared) {
+        super::encode::add_note(&mut notes, Note::loss(warning));
+    }
     let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.map(Note::loss));
     let uncut = if uncut_in_copy {

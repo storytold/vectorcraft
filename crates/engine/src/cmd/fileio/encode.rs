@@ -194,6 +194,15 @@ impl Encoded {
         enc
     }
 
+    /// Add each of `texts` to [`Self::warnings`] unless it is there already.
+    pub(super) fn add_warnings<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) {
+        for t in texts {
+            if !self.warnings.iter().any(|w| w == t) {
+                self.warnings.push(t.to_owned());
+            }
+        }
+    }
+
     /// Add each of `texts` to [`Self::setting_notes`] unless a note with its text is there already.
     pub(super) fn add_setting_notes(&mut self, texts: impl IntoIterator<Item = String>) {
         for t in texts {
@@ -1753,6 +1762,7 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = crate::cmd::rasterfx::contour_counts();
     let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = uncut_strokes();
     let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
@@ -1773,6 +1783,11 @@ fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) ->
         && !enc.warnings.iter().any(|note| note.as_str() == w)
     {
         enc.warnings.push(w.into());
+    }
+    // The encoders of vector files add the notes for the contour gradients their files hold. What the
+    // renderer draws besides them there can be a preview.
+    if f.raster {
+        enc.warnings.extend(crate::cmd::rasterfx::contour_warnings(contours).map(str::to_owned));
     }
     // A native file keeps the effects: only its PDF copy, whose warnings it does not give, lacks them.
     if !matches!(f.id, "vectorcraft" | "template") {

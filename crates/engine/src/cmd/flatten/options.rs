@@ -507,14 +507,18 @@ fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targe
     }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = rasterfx::contour_counts();
     let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.with_art_of_kept_layers(&src, &o)) };
     let planning_warnings = |d: &Document, planned: &Plan| {
-        let drawn =
-            [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks), rasterfx::uncut_strokes_warning(uncut_before)];
-        let mut warnings = drawn.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
+        let drawn = rasterfx::undecoded_warning(failed)
+            .into_iter()
+            .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+            .chain(rasterfx::contour_warnings(contours))
+            .chain(rasterfx::uncut_strokes_warning(uncut_before));
+        let mut warnings = drawn.map(str::to_owned).collect::<Vec<_>>();
         // The objects that are not flattened keep their effects.
         if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(|n| can_hold_group_effects(d, n))) {
             rasterfx::note_group_effects(effects_left_out, &mut warnings);

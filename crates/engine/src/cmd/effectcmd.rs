@@ -5,7 +5,7 @@
 //! own stacks, groups and layers included (layers through `ids`), or with `target: "contents"`
 //! the objects inside them (see `appearance`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData};
@@ -100,7 +100,7 @@ fn effect_specs() -> Vec<CommandSpec> {
             "Expand Appearance",
             ["Object"],
             None,
-            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency (type, an image or a symbol instance hidden or locked in a selected group stays so, except that the region of clipping type can lose its lock; a locked path whose Transform effect makes copies stays locked as its art, with the copies inside it unlocked, and a locked path that becomes a group of its fills and strokes stays locked as that group, with the pieces inside it unlocked), geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex, when the pattern nesting limit prevents a complete render, or when a geometry effect can't be applied in full: its result is too complex, a Transform effect can't make all its copies, its plug-in fails, is missing or is turned off, or a linked opacity mask can't take the effect. The object keeps its effects. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; white strokes stayed in the Vector Halftone dots because they could not be cut apart from the objects over them; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline, the pattern nesting limit prevented a complete render or a geometry effect could not be applied in full), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
+            "{ids?|id?: [..], target?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} turn each object's appearance into objects: every fill and stroke becomes an object of its own (a stroke stays a stroke, with its weight, dashes, arrowheads and width profile, on its own copy of the path, which object.expand or object.path.outlineStroke outline; brushed strokes become their brush art, or their outline if the brush is missing) grouped in paint order under the object's id and transparency (type, an image or a symbol instance hidden or locked in a selected group stays so, except that the region of clipping type can lose its lock; a locked path whose Transform effect makes copies stays locked as its art, with the copies inside it unlocked, and a locked path that becomes a group of its fills and strokes stays locked as that group, with the pieces inside it unlocked), geometry effects are baked, raster effects become an embedded image (shadows and outer glows below the art, those of a path's, group's or layer's upper fill or stroke over the art it paints on; blur, feather and inner glow replace it; an object whose only raster effect is its own Rasterize becomes the image object.rasterize makes with the effect's options), type with effects or fills of its own is outlined; Crop Marks become a group of the object and its marks; Vector Halftone (addon.color.halftone) becomes a group of its dot paths, one per ink; a group's or layer's own fills and strokes become objects among its members, which are expanded too; the clipping path of a clip group or clipping layer expands to the region it clips to, with what it paints as art beside it (a plain path made a clipping path keeps its effects, and type that paints nothing and has only raster effects stays type), and one given on its own leaves the art it clips as it is; a symbol instance whose topmost fill or stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art, that fill's effects reshaping the art's filled shapes and that stroke's effects reshaping its stroked shapes, as the canvas draws them, its raster effects an image as for other objects; a symbol instance in that art whose topmost fill or stroke has such an effect (its own or one the outer instance passes on) becomes its art and image in turn. An outlined frame of threaded text leaves its thread with the text it shows, and a frame kept as type in a group stays in its thread. A dimension whose art it changes becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines and label stay as they are, and if the new art no longer fits its link it stays where it was, no longer linked. Hidden fills, strokes and effects are dropped. One expansion makes at most 1,024 images of raster effects, 256 megapixels in all (VectorCraft's own limits): an object or symbol instance whose image would go past them stays as it is, with its effects, and when nothing else expands that is an error. Raster effects check the strokes drawn by Distort Appearance envelopes, including visible blend steps that use strokes from hidden keys. The check skips an envelope or a container holding one when its own opacity is 0% and its parent is not a knockout group. Inside a visible envelope that the check reaches, it still evaluates paths at 0% opacity. Expand Appearance skips an object when a stroke it needs to outline is too complex, when the pattern nesting limit prevents a complete render, or when a geometry effect can't be applied in full: its result is too complex, a Transform effect can't make all its copies, its plug-in fails, is missing or is turned off, or a linked opacity mask can't take the effect. The object keeps its effects. When nothing else expands that is an error. In Safe Mode, an object with a visible plug-in effect (in it, or in a symbol it places, a visible plain instance outside template layers in a group or layer whose raster effect makes an image of it included) is an error and nothing changes. Enabled when a selected or targeted object's appearance isn't basic (`ids` then pick which objects) → {ids, warning? (a stroke outline was too complex to trim; an image in the art couldn't be decoded, as object.rasterize says; a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says; a contour gradient was drawn with its first color stop or at a lower resolution; white strokes stayed in the Vector Halftone dots because they could not be cut apart from the objects over them; raster effects were left past the limits; or Expand Appearance skipped objects because a stroke was too complex to outline, the pattern nesting limit prevented a complete render or a geometry effect could not be applied in full), warningDetails? (the same warnings as separate strings), rasterLeft? (how many objects were left because of the raster limits)}",
             can_expand,
             expand_appearance
         ),
@@ -1464,7 +1464,15 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     let below = fx.iter().all(effects::RasterFx::is_below);
     let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
     budget.take(images, pixels)?;
+    let contours = rasterfx::contour_counts();
     let mut image = rasterfx::raster_image(d, n, below, true);
+    if let Some(image) = &image {
+        let drawn = rasterfx::contour_counts();
+        let drawn = (drawn.0 - contours.0, drawn.1 - contours.1);
+        if drawn != (0, 0) {
+            budget.contours.push((rasterfx::image_keys(image), drawn));
+        }
+    }
     // Images that weren't made take nothing from the budget.
     let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
     budget.images += unmade;
@@ -1520,11 +1528,21 @@ pub(crate) struct RasterBudget {
     pub(crate) patterns_left: usize,
     /// Objects left as they are because a geometry effect could not be applied in full.
     pub(crate) effects_left: usize,
+    /// The keys of the images made of raster effects that drew a contour gradient with its first stop
+    /// or at a lower resolution, with how many of each they drew ([`rasterfx::contour_counts`]).
+    contours: Vec<(BTreeSet<String>, (usize, usize))>,
 }
 
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0 }
+        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0, contours: vec![] }
+    }
+
+    /// How many contour gradients were drawn with their first stop, and at a lower resolution, for
+    /// the images with keys in `left_out`, but for those of which an image in `shown` remains.
+    pub(crate) fn contours_left_out(&self, left_out: &BTreeSet<String>, shown: &BTreeSet<String>) -> (usize, usize) {
+        let gone = self.contours.iter().filter(|(keys, _)| !keys.is_disjoint(left_out) && keys.is_disjoint(shown));
+        gone.fold((0, 0), |sum, (_, drawn)| (sum.0 + drawn.0, sum.1 + drawn.1))
     }
 
     fn left_counts(&self) -> (usize, usize, usize, usize) {
@@ -2869,6 +2887,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let failed = vectorcraft_render::decode_failures();
     let uncut_before = uncut_strokes();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let contours = rasterfx::contour_counts();
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let mut raster = RasterBudget::new();
     let (ids, copies) = s.edit("Expand Appearance", |d, sel| {
@@ -2932,6 +2951,7 @@ fn expand_appearance_of(s: &mut Session, roots: Vec<NodeId>, linked: &mut Vec<No
     let warnings: Vec<&str> = rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(rasterfx::rasterize_band_warning(band_fallbacks))
+        .chain(rasterfx::contour_warnings(contours))
         .chain(rasterfx::uncut_strokes_warning(uncut_before))
         .chain((raster.left > 0).then_some(RASTER_EFFECTS_LEFT))
         .chain((raster.strokes_left > 0).then_some(STROKES_LEFT))

@@ -17,6 +17,7 @@ mod cmykflatten;
 pub(super) mod colormgmt;
 mod colourfonts;
 mod compare;
+mod contour_warnings;
 mod css;
 mod cutjob;
 pub(super) mod dcs;

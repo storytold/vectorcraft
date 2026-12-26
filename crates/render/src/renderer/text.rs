@@ -528,17 +528,18 @@ impl Renderer {
                 }
                 e.nesting.note();
                 fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
+                (e.image.clone(), ox, oy, e.contours, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks, band_pixels)) => {
-                self.stats.contour_fallbacks += fallbacks;
+            Some((image, x, y, contours, band_pixels)) => {
+                self.stats.add_contours(contours);
                 self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
-                let before = self.stats.contour_fallbacks;
+                let before = self.stats.contours();
+                let sized = (self.stats.drafted, self.stats.view_sized);
                 let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
@@ -547,10 +548,13 @@ impl Renderer {
                 });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
+                // type drawn with a draft of its contour gradient or with cells that depend on the
+                // frame's size.
+                let same_size = (self.stats.drafted, self.stats.view_sized) == sized;
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && same_size) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
-                    let contour_fallbacks = self.stats.contour_fallbacks - before;
+                    let contours = self.stats.contours_since(before);
                     let e = TypeEdgeEntry {
                         node: n.clone(),
                         linear,
@@ -561,7 +565,7 @@ impl Renderer {
                         lobe_fallback,
                         nesting,
                         image: image.clone(),
-                        contour_fallbacks,
+                        contours,
                         rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                         band_pixels,
                     };
@@ -655,9 +659,9 @@ impl Renderer {
             // The coverage leaves out the opacity folded in from the object the type is drawn in
             // (a translucent brushed path), which the pixels already take.
             let folded = std::mem::replace(&mut r.alpha, 1.0);
-            let fallbacks = r.stats.contour_fallbacks;
+            let contours = r.stats.contours();
             let covered = draw(r, frame, &inked, &ink);
-            r.stats.contour_fallbacks = fallbacks;
+            r.stats.restore_contours(contours);
             r.alpha = folded;
             for (p, c) in pm.data_mut().iter_mut().zip(covered.data()) {
                 *p = edge_pixel(*p, c.a, t.anti_alias);

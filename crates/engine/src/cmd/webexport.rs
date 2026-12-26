@@ -721,9 +721,14 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
     let (region, scale) = region(&doc, &drawn, s)?;
-    let doc = drawn;
+    let img = draw_area(&drawn, s, rich_black, (region, scale));
+    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale })
+}
+
+/// Draw `doc`, which has no template sublayers, as [`render`] does, over a region at a scale ([`region`]).
+fn draw_area(doc: &Document, s: &WebSettings, rich_black: bool, (region, scale): (Rect, f64)) -> vectorcraft_render::Rendered {
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
-    let doc = filled.as_ref().unwrap_or(&doc);
+    let doc = filled.as_ref().unwrap_or(doc);
     let page = (doc.setup.background == vectorcraft_doc::Background::White).then_some([255; 4]);
     let opts = vectorcraft_render::RenderOptions {
         background: page,
@@ -735,8 +740,7 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
         rich_black,
         ..Default::default()
     };
-    let img = vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts);
-    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale })
+    vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts)
 }
 
 /// One entry of a palette format's colour table.
@@ -1204,6 +1208,8 @@ pub struct WebFiles {
     pub files: Vec<WebFile>,
     /// The size of the whole image.
     pub size: (u32, u32),
+    /// The area of the document that the whole image shows, and its pixels per point.
+    pub drawn: (Rect, f64),
     /// The areas of the document that the images show.
     pub shown: Vec<Rect>,
 }
@@ -1268,7 +1274,7 @@ pub fn export_files(
         files.push(WebFile { whole: false, name: format!("{stem}.html"), bytes: page.bytes(doc, s) });
     }
     files.extend(images);
-    Ok(WebFiles { files, size: (r.width, r.height), shown: written })
+    Ok(WebFiles { files, size: (r.width, r.height), drawn: (r.region, r.scale), shown: written })
 }
 
 // ---------- commands ----------
@@ -1317,8 +1323,10 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         settings.output_settings.check_reference(dir).map_err(|e| bad(C, e))?;
     }
     let uncut_before = uncut_strokes();
-    let (WebFiles { files, size: (width, height), shown }, mut warnings) =
+    let contours = super::rasterfx::contour_counts();
+    let (WebFiles { files, size: (width, height), drawn, shown }, mut warnings) =
         render_with_warnings(|| export_files(&st.doc, &selected, &settings, rich, &stem, when)).map_err(|e| bad(C, e))?;
+    warnings.extend(written_contour_warnings(&st.doc, &settings, rich, drawn, &shown, contours));
     warnings.extend(written_strokes_warning(&st.doc, &shown, uncut_before));
     warnings.extend(long_packet_warning(&st.doc, &settings).filter(|_| !shown.is_empty()));
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
@@ -1384,8 +1392,39 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
     super::fileio::uncut_strokes_warning_over(&doc, written, super::fileio::HiddenArtwork::Omitted, before)
 }
 
-/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the
-/// one for halftone strokes, which depends on the slices it writes.
+/// The warnings for contour gradients drawn with their first stop or at a lower resolution since the
+/// counts were `before`, in the `written` areas of `doc` that the images show. The whole image was
+/// drawn over the region and at the scale `drawn`: where the images show only parts of it, the art
+/// that reaches them is drawn again to tell. Without an image there is none.
+fn written_contour_warnings(
+    doc: &Document,
+    s: &WebSettings,
+    rich_black: bool,
+    drawn: (Rect, f64),
+    written: &[Rect],
+    before: (usize, usize),
+) -> Vec<&'static str> {
+    if written.is_empty() {
+        return vec![];
+    }
+    let found: Vec<_> = super::rasterfx::contour_warnings(before).collect();
+    let (region, scale) = drawn;
+    // Slices do not overlap: together they can show all of the image.
+    let covered: f64 = written.iter().map(|r| r.intersect(region).area()).sum();
+    if found.is_empty() || covered >= region.area() * (1.0 - 1e-9) {
+        return found;
+    }
+    // A slice ends on a whole pixel.
+    let areas: Vec<Rect> = written.iter().map(|r| r.inflate(1.0 / scale, 1.0 / scale)).collect();
+    let doc = doc.without_edit_modes();
+    super::fileio::contour_warnings_over(&doc.without_template_sublayers(), &areas, super::fileio::HiddenArtwork::Omitted, |art| {
+        draw_area(art, s, rich_black, drawn);
+        None
+    })
+}
+
+/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds those for contour
+/// gradients and halftone strokes, which depend on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
@@ -1454,6 +1493,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let areas = areas(doc, settings);
+    let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
@@ -1478,6 +1518,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         None => optimize(doc, &r.rgba, r.width, r.height, settings),
     }
     .map_err(|e| bad(cmd, e))?;
+    warnings.extend(written_contour_warnings(doc, settings, rich, (r.region, r.scale), &[written], contours));
     warnings.extend(written_strokes_warning(doc, &[written], uncut_before));
     warnings.extend(long_packet_warning(doc, settings));
     Ok(Shown { o, images, warnings })
@@ -1892,6 +1933,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
     let areas = areas(doc, &settings);
+    let contours = super::rasterfx::contour_counts();
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
@@ -1908,6 +1950,7 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         _ => image_cells,
     };
     let written: Vec<Rect> = if cells.is_empty() { vec![r.region] } else { picked.iter().map(|c| c.area.rect.intersect(r.region)).collect() };
+    warnings.extend(written_contour_warnings(doc, &settings, rich, (r.region, r.scale), &written, contours));
     warnings.extend(written_strokes_warning(doc, &written, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;

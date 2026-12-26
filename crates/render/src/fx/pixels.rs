@@ -509,7 +509,7 @@ impl Renderer {
             let fractional = !in_place(e, true);
             e.stamp = stamp;
             self.stats.moved += usize::from(e.moved);
-            self.stats.contour_fallbacks += e.contour_fallbacks;
+            self.stats.add_contours(e.contours);
             let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge.clone());
             e.failed.count_again();
             if e.lobe_fallback {
@@ -546,7 +546,7 @@ impl Renderer {
         let to_doc = view.inverse();
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
-        let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
+        let (before, decoded, contours) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contours());
         let raster_room = crate::images::RasterRoom::start();
         let band_fallbacks = rasterize_band_fallbacks();
         let work = self.start_raster_work(content);
@@ -575,7 +575,7 @@ impl Renderer {
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
-        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
+        let contours = self.stats.contours_since(contours);
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
         self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
         // Content drawn over moved rasters makes a moved raster, as does a drag.
@@ -626,7 +626,7 @@ impl Renderer {
                 image_left_out,
                 nesting,
                 lobe_fallback,
-                contour_fallbacks,
+                contours,
                 band_fallbacks,
                 work_fallback,
             ));
@@ -670,7 +670,7 @@ impl Renderer {
                 band_request,
                 charge,
                 image_left_out,
-                contour_fallbacks,
+                contours,
                 stamp,
             };
             self.keep_pixel_content(key, entry);
@@ -690,7 +690,7 @@ impl Renderer {
 
     /// Draw the raster kept by an earlier draw of the same part of a split stack.
     fn draw_split_raster(&mut self, ctx: &mut RenderContext, f: &Frame, content: &Content) -> bool {
-        let Some(KeptImage::Raster(image, place, failed, image_left_out, nesting, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
+        let Some(KeptImage::Raster(image, place, failed, image_left_out, nesting, lobe_fallback, contours, band_fallbacks, work_fallback)) =
             content.kept.and_then(|k| k.image(KeptMode::of(f.opts)).borrow().clone())
         else {
             return false;
@@ -700,7 +700,7 @@ impl Renderer {
         }
         note_band_work_fallback(work_fallback);
         nesting.note();
-        self.stats.contour_fallbacks += contour_fallbacks;
+        self.stats.add_contours(contours);
         failed.count_again();
         if lobe_fallback {
             note_lobe_fallback();
@@ -834,7 +834,7 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<RasterImage>> {
-        if let Some(KeptImage::Grid(image, failed, image_left_out, nesting, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
+        if let Some(KeptImage::Grid(image, failed, image_left_out, nesting, lobe_fallback, contours, band_fallbacks, work_fallback)) =
             content.kept.and_then(|k| k.image(KeptMode::of(f.opts)).borrow().clone())
         {
             if let Some(kept) = content.kept {
@@ -850,12 +850,12 @@ impl Renderer {
                 self.image_left_out = self.image_left_out.map(|_| true);
             }
             nesting.note();
-            self.stats.contour_fallbacks += contour_fallbacks;
+            self.stats.add_contours(contours);
             return Some(image);
         }
         let failures = crate::paint::decode_failures();
         let band_fallbacks = rasterize_band_fallbacks();
-        let fallbacks = self.stats.contour_fallbacks;
+        let contours = self.stats.contours();
         let outer_image_left_out = self.image_left_out.replace(false);
         let pattern_images_left_out = crate::pattern::images_left_out();
         let work_fallbacks = band_work_fallbacks();
@@ -871,7 +871,7 @@ impl Renderer {
                 left_out,
                 nesting,
                 lobe_fallback,
-                self.stats.contour_fallbacks - fallbacks,
+                self.stats.contours_since(contours),
                 rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                 work_fallback,
             ));
@@ -1029,7 +1029,7 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
-        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
+        let (before, decoded, raster_room) = (self.stats.contours(), crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &frame));
         // The frame charges the content, and counts the images that failed to decode in it, once:
@@ -1037,8 +1037,8 @@ impl Renderer {
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
         let failed = decoded.take();
-        let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
-        self.stats.contour_fallbacks = fallbacks;
+        let contours = self.stats.contours_since(before);
+        self.stats.restore_contours(before);
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
@@ -1050,7 +1050,7 @@ impl Renderer {
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
-            (e.contour_fallbacks, e.charge, e.failed) = (contour_fallbacks, charge, failed);
+            (e.contours, e.charge, e.failed) = (contours, charge, failed);
             self.pixel_fx.insert(key, e);
         }
     }
@@ -1554,11 +1554,11 @@ impl Renderer {
         }
         let opts = crate::RenderOptions { coverage_opacity: true, ..frame.opts.clone() };
         // The draw of the content itself reports what goes wrong in it.
-        let (failures, contour_fallbacks) = (crate::paint::DecodeMark::now(), self.stats.contour_fallbacks);
+        let (failures, contours) = (crate::paint::DecodeMark::now(), self.stats.contours());
         let (full, size) = (Frame { opts: &opts, ..*frame }, (pm.width(), pm.height()));
         let art = without_lobe_fallback(|| self.charge_with_last_draw(content, frame.opts, &before, |r| r.content_raster(&full, chain, size, paint)));
         failures.restore();
-        self.stats.contour_fallbacks = contour_fallbacks;
+        self.stats.restore_contours(contours);
         Some(art)
     }
 

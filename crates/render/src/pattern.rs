@@ -32,6 +32,7 @@ use vello_cpu::peniko::{ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
+use crate::contour::ContourCounts;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::{BandPixels, TileId};
 use crate::ink::Ink;
@@ -66,12 +67,12 @@ type TileKey = (
     (bool, bool, bool),
 );
 
-/// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour fallback and Rasterize band
+/// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour gradient and Rasterize band
 /// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, and
 /// the count of white strokes that Vector Halftone could not cut apart.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
 /// editor marks, and whether it fell back from the round lobe inside tight curves. Its nesting comes last.
-type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64, bool, BandPixels, u64), bool, bool, bool, bool, Nesting);
+type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, ContourCounts, u64, bool, BandPixels, u64), bool, bool, bool, bool, Nesting);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -153,7 +154,7 @@ struct TileEntry {
     band_work_fallback: bool,
     /// Pixels planned for Rasterize bands in this tile and in the tiles its art shows.
     band_pixels: BandPixels,
-    contour_fallbacks: usize,
+    contours: ContourCounts,
     /// Whether an image in the art failed to draw while the tile was drawn: each frame that draws
     /// from the tile counts it again ([`images_left_out`]).
     image_left_out: bool,
@@ -452,7 +453,7 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
 /// `ink` paints them. When it draws Rasterize images in bands, `band_pixels` is what the enclosing
 /// pass has charged for bands. Returns the pixmap, whether an image is left out, whether the tile
-/// holds editor marks, its contour fallbacks, the band pixels it plans and the draws it counts as repeats.
+/// holds editor marks, its contour gradients' counts, the band pixels it plans and the draws it counts as repeats.
 fn rasterize(
     r: &mut Renderer,
     f: &Frame,
@@ -461,7 +462,7 @@ fn rasterize(
     size: (u16, u16),
     images: (bool, bool, bool, bool),
     band_pixels: Option<BandPixels>,
-) -> (Pixmap, bool, bool, usize, BandPixels, BTreeSet<u64>) {
+) -> (Pixmap, bool, bool, ContourCounts, BandPixels, BTreeSet<u64>) {
     let marks = std::cell::Cell::new(false);
     let tile = TileDraw {
         ink: f.ink,
@@ -490,7 +491,7 @@ fn rasterize(
     if tests::REPORT_LOBE_FALLBACK.take() {
         note_lobe_fallback();
     }
-    (image, left_out, marks.get(), r.stats.contour_fallbacks, band_pixels, repeats)
+    (image, left_out, marks.get(), r.stats.contours(), band_pixels, repeats)
 }
 
 #[derive(Default)]
@@ -623,7 +624,7 @@ fn rasterize_as<T>(
     }
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
-    r.stats.contour_fallbacks = 0;
+    r.stats.restore_contours(ContourCounts::default());
     r.begin_frame();
     r.band_pixels = tile.band_pixels.unwrap_or_default();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
@@ -893,7 +894,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed.clone(), e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes),
+                        (e.failed.clone(), e.contours, e.rasterize_band_fallbacks, e.band_work_fallback, band_pixels, e.uncut_strokes),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -933,8 +934,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, nesting): TileHit| {
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
-        let (failed, fallbacks, band_fallbacks, band_work_fallback, band_pixels, uncut) = work;
-        r.stats.contour_fallbacks += fallbacks;
+        let (failed, contours, band_fallbacks, band_work_fallback, band_pixels, uncut) = work;
+        r.stats.add_contours(contours);
         r.replay_band_pixels(&band_pixels);
         keep_marks(editor_marks);
         failed.count_again();
@@ -987,7 +988,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             });
             let charged =
                 rasterize_bands.then(|| other.as_ref().map_or_else(|| r.band_pixels.clone(), |other| r.band_pixels.tile_start(tile_id, other)));
-            let ((((pm, image_left_out, editor_marks, fallbacks, band_pixels, repeats), nesting), lobe_fallback), unread) =
+            let ((((pm, image_left_out, editor_marks, contours, band_pixels, repeats), nesting), lobe_fallback), unread) =
                 crate::placed_document::with_unread(|| {
                     with_lobe_fallback(|| {
                         with_nesting(|| {
@@ -997,7 +998,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     })
                 });
             keep_marks(editor_marks);
-            r.stats.contour_fallbacks += fallbacks;
+            r.stats.add_contours(contours);
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
             let kept_as = (band_work_fallback.then_some(bitmap_depth), nesting.cut().then_some(depth));
             let key = key_for(images.3, kept_as, kept_view);
@@ -1042,7 +1043,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,
                     band_pixels,
-                    contour_fallbacks: fallbacks,
+                    contours,
                     image_left_out,
                     draft_sensitive,
                     view_sensitive,
@@ -1115,6 +1116,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let images = (false, true, true, false);
     let opts = RenderOptions::default();
     let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
+    crate::contour::begin_frame();
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {

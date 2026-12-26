@@ -459,8 +459,8 @@ impl GradientStop {
     pub fn half_mix(&self) -> f32 {
         if self.midpoint.is_nan() { 0.5 } else { self.midpoint.clamp(0.01, 0.99) }
     }
-    /// Is the midpoint off center, so that it needs a stop of its own?
-    fn has_moved_midpoint(&self) -> bool {
+    /// Whether the midpoint is far enough off center to need a stop of its own.
+    pub fn has_moved_midpoint(&self) -> bool {
         (self.midpoint - 0.5).abs() > 1e-3
     }
     /// The offset at which this stop and `next`, the stop after it, mix half and half
@@ -1993,6 +1993,11 @@ impl<const N: usize> Ramp<N> {
             }
         }
         Self { stops, ends }
+    }
+
+    /// The bytes the ramp holds outside its own struct.
+    pub fn heap_bytes(&self) -> usize {
+        self.stops.capacity() * std::mem::size_of::<(f32, [f32; N])>() + self.ends.capacity() * std::mem::size_of::<(f32, usize)>()
     }
 
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
