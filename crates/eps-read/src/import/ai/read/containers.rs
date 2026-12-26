@@ -32,7 +32,7 @@ struct NestedPathEffect {
 }
 
 /// The note for a group with clipping paths in a compound path that an effect keeps whole ([`Reader::holds_grouped_clip`]).
-const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path have an effect that reshapes them, so their paths don't clip";
+const GROUP_NOT_CLIPPED: &str = "some groups with clipping paths in a compound path don't clip, because an effect applies to the whole group";
 
 /// The note for a compound path in another whose effect goes to each of its paths ([`finish_nested_path_effects`]).
 const NESTED_PATHS_RESHAPED_APART: &str =
@@ -387,11 +387,21 @@ impl<'a> Reader<'a> {
     /// Move `k`, a member of a compound path that ends, to `out`, or its members where [`Self::holds_grouped_clip`] holds for
     /// it, with its transparency, effects, perspective plane and state. Its opacity mask is kept for them
     /// ([`Reader::masked_parts`]). The places of the paths of clipping groups go to `clips` when the compound path is
-    /// `clipping`.
+    /// `clipping`. Each copy of an effect counts toward the objects read. Past their limit `k` stays whole, with a warning.
     fn take_grouped_clips(&mut self, mut k: Node, clipping: bool, out: &mut Vec<Node>, clips: &mut Vec<usize>) {
         if !self.holds_grouped_clip(&k) {
             out.push(k);
             return;
+        }
+        let copied = k.appearance.effects.len();
+        if copied > 0 {
+            let read = self.nodes.saturating_add(copied.saturating_mul(ungrouped_count(&k)));
+            if read > MAX_NODES {
+                self.warn(GROUP_NOT_CLIPPED);
+                out.push(k);
+                return;
+            }
+            self.nodes = read;
         }
         let start = out.len();
         let clips_group = matches!(k.kind, NodeKind::Group { clip: true, .. });
@@ -4998,10 +5008,17 @@ mod tests {
         let moved = group(vec![path, fill]);
         let mut scaled = moved.clone();
         scaled.appearance.effects[0].params = serde_json::json!({"scaleH": 50});
-        let (kids, _) = reader.with_grouped_clips(vec![moved], vec![]);
+        let before = reader.nodes;
+        let (kids, _) = reader.with_grouped_clips(vec![moved.clone()], vec![]);
         let effects: Vec<_> = kids.iter().map(|n| n.appearance.effects.as_slice()).collect();
         assert_eq!(effects, [inner.appearance.effects.as_slice(); 2]);
-        assert_eq!(reader.warnings, Vec::<String>::new());
+        assert_eq!((reader.nodes - before, reader.warnings.len()), (2, 0));
+        // Two copies of the effect are past the limit of objects.
+        let mut full = Reader::new(&[]);
+        full.clip_fills.insert(NodeId(921));
+        full.nodes = MAX_NODES - 1;
+        assert_eq!(full.with_grouped_clips(vec![moved], vec![]).0.len(), 1);
+        assert_eq!((full.nodes, full.warnings.as_slice()), (MAX_NODES - 1, [GROUP_NOT_CLIPPED.to_string()].as_slice()));
         let (kids, _) = reader.with_grouped_clips(vec![scaled], vec![]);
         assert!(matches!(kids.as_slice(), [n] if matches!(n.kind, NodeKind::Group { clip: true, .. })), "{kids:?}");
         assert_eq!(reader.warnings, [GROUP_NOT_CLIPPED]);
