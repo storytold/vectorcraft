@@ -430,7 +430,7 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
     }
 }
 
-/// [`expand_patterns`] for only the pattern fills `which` picks: the others stay like the other
+/// The engine's `expand_patterns` for only the pattern fills `which` picks: the others stay like the other
 /// items, as does a pattern fill whose tiles would take the tiles of `l` past `budget` objects or
 /// whose tiles have a stroke that cannot be outlined for placement. A
 /// path that live-effect plug-ins paint is expanded piece by piece ([`expand_pieces`]).

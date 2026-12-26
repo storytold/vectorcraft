@@ -357,6 +357,10 @@ thread_local! {
     pub static SCRATCH_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The object limit each new [`Scratch`] starts with.
     pub static OBJECT_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(vectorcraft_doc::MAX_SYMBOL_NODES) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// The objects that [`Scratch::shown_in`] has read.
     static FAILED_BAKE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -962,7 +966,7 @@ impl Scratch {
 
     /// [`Self::shown_in`], also outside the clipping opacity mask of `n` itself.
     fn unmasked_bounds(&self, sought: &Sought<'_, '_>, n: &Node, parent_knockout: bool) -> (Vec<Rect>, bool) {
-        #[cfg(any(test, feature = "test-access"))]
+        #[cfg(test)]
         FAILED_BAKE_VISITS.with(|count| count.set(count.get() + 1));
         if !n.visible || (n.opacity <= 0.0 && !parent_knockout) {
             return (vec![], false);

@@ -54,7 +54,7 @@ pub fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 {
 }
 
 /// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
-/// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
+/// the engine's `expand` gives, from its file as `read` already. Its own fills and strokes are dropped: a
 /// placed document draws only its file's art, and a group would paint them. So are its visible
 /// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of

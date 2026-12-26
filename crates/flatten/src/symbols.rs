@@ -204,7 +204,7 @@ impl InstanceClip {
     }
 }
 
-/// How many objects [`break_links`] and [`expand_instances_under`] may make at once.
+/// How many objects the engine's `break_links` and `expand_instances_under` may make at once.
 pub const MAX_EXPAND_NODES: usize = 1_000_000;
 
 pub const SIZES_KEY: &str = vectorcraft_doc::SYMBOL_SIZES;

@@ -943,7 +943,7 @@ fn expand_pattern_fills(s: &mut Session, left: &mut bool) -> Result<()> {
 /// other than geometry effects, in appearance order: the other items stay on plain copies of the
 /// path. The path's geometry effects ([`reshaped`]) and each fill's own ([`fill_shape`]) shape
 /// that outline first, as on the canvas. The tiles are drawn as the canvas draws them
-/// ([`pattern_tiles`]). A pattern fill that lays no tile there stays. `None` when no pattern fill
+/// (`pattern_tiles` in vectorcraft-flatten). A pattern fill that lays no tile there stays. `None` when no pattern fill
 /// lays a tile.
 fn expand_patterns(d: &mut Document, l: &Node) -> Option<Node> {
     expand_patterns_where(d, l, |_, _| true, usize::MAX)
