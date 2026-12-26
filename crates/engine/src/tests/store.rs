@@ -818,6 +818,49 @@ fn a_linked_preset_comes_back_with_its_batch() {
     assert_eq!(std::fs::read(path).unwrap(), original);
 }
 
+/// A batch that saves the same preset again keeps the file's bytes for its rollback once.
+#[test]
+fn a_repeated_save_of_a_batch_is_recorded_once() {
+    let root = fresh_dir("rollback-repeated-save");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    save_proof(&mut a, "original");
+    let _saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    for _ in 0..3 {
+        save_proof(&mut a, "changed");
+    }
+    assert_eq!(crate::store::PDF_PRESET_FILES.lock().unwrap_or_else(|e| e.into_inner()).changes_in(&dir), 1);
+}
+
+/// A linked preset renamed only in case keeps one entry, under the new name, and under the old one when
+/// its batch fails.
+#[cfg(unix)]
+#[test]
+fn a_linked_preset_renamed_in_case_keeps_one_entry() {
+    let root = fresh_dir("linked-preset-case");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    let (path, target) = (dir.join(format!("{}.vcpdfpresets", file_stem("Web"))), root.join("web.json"));
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let before = std::fs::read(&target).unwrap();
+
+    let saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    saved.restore(&mut a);
+    assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("Web"))]);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))]);
+}
+
 /// A failed batch that saved a preset over a file the store can't read leaves no preset there.
 #[test]
 fn a_preset_saved_over_an_unreadable_file_goes_with_its_batch() {

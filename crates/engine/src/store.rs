@@ -889,18 +889,23 @@ struct PdfPresetChange {
 }
 
 impl PdfPresetJournal {
-    /// Whether it holds a change of `dir/file`, in any case.
-    fn changed(&self, dir: &Path, file: &str) -> bool {
-        self.changes.iter().any(|(_, _, change)| change.is_of(dir, file))
+    /// Tests: how many changes of files in `dir` it holds.
+    #[cfg(test)]
+    pub(crate) fn changes_in(&self, dir: &Path) -> usize {
+        let store = plugin_store_key(dir);
+        self.changes.iter().filter(|(_, _, change)| change.dir == store).count()
     }
 
-    /// Adds the change `setter` made. One that left the file as it was counts only after another one: it
-    /// keeps that one from being taken back.
+    /// Adds the change `setter` made. One that left the file as it was counts only after a change that
+    /// somebody else can take back or nobody can: it keeps that one from being taken back.
     fn record(&mut self, setter: Setter, change: PdfPresetChange) {
-        if change.before == change.after && change.moved_from.is_none() && !self.changed(&change.dir, &change.file) {
-            return;
-        }
         let by = self.open.contains(&setter).then_some(setter);
+        if change.before == change.after && change.moved_from.is_none() {
+            let last = self.changes.iter().rev().find(|(_, _, last)| last.is_of(&change.dir, &change.file));
+            if last.is_none_or(|(_, whose, last)| *whose == by && last.file == change.file) {
+                return;
+            }
+        }
         self.last += 1;
         self.changes.push((self.last, by, change));
         if by.is_none() {
@@ -994,18 +999,14 @@ impl Drop for SavedPdfPresets {
     }
 }
 
-/// The bytes of `dir/file`, `None` when it isn't there. With `linked`, a link is read as
-/// [`load_presets`] reads it. An error (not a plain file, or larger than [`MAX_PRESET_FILE`]) is
-/// logged.
-fn preset_before(dir: &Path, file: &str, linked: bool) -> Result<Option<Vec<u8>>, String> {
+/// The bytes of `dir/file`, `None` when it isn't there. A link is read as [`load_presets`] reads it.
+/// An error (not a regular file, or larger than [`MAX_PRESET_FILE`]) is logged.
+fn preset_before(dir: &Path, file: &str) -> Result<Option<Vec<u8>>, String> {
     let path = dir.join(file);
     let read = match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
-        Ok(_) if linked => {
-            open_regular_for_read(&path).map_err(|e| e.to_string()).and_then(|file| read_opened_capped(file, MAX_PRESET_FILE)).map(Some)
-        }
-        Ok(_) => read_capped_plain(&path, MAX_PRESET_FILE).map(Some),
+        Ok(_) => open_regular_for_read(&path).map_err(|e| e.to_string()).and_then(|file| read_opened_capped(file, MAX_PRESET_FILE)).map(Some),
     };
     read.inspect_err(|e| log::warn!("can't read {}: {e}", path.display()))
 }
@@ -1134,7 +1135,7 @@ impl PdfPresetChange {
 /// change goes to the journal while any session keeps a [`SavedPdfPresets`]. A file that can't be read
 /// counts as none there: the store holds no preset in it.
 fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal: &mut PdfPresetJournal, setter: Setter) -> bool {
-    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file, true).unwrap_or_default());
+    let before = (!journal.open.is_empty()).then(|| preset_before(dir, &file).unwrap_or_default());
     let saved = match &after {
         Some(bytes) => put(dir, &file, bytes),
         None => take(dir, &file),
@@ -1156,7 +1157,7 @@ fn change_preset_file(dir: &Path, file: String, after: Option<Vec<u8>>, journal:
 /// Names equal in any case get file names that differ only in case. A file system that ignores case
 /// holds them as one file, which removing the old name would delete.
 fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journal: &mut PdfPresetJournal, setter: Setter) {
-    let Ok(Some(before)) = preset_before(dir, old, false) else {
+    let Ok(Some(before)) = preset_before(dir, old) else {
         change_preset_file(dir, file, Some(bytes), journal, setter);
         return;
     };
@@ -1169,11 +1170,22 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
         // one than `old`.
         let original = if let [name] = names.as_slice() { name.clone() } else { old.to_string() };
         if original != file {
-            let replaced = if names.contains(&file) { preset_before(dir, &file, true).unwrap_or_default() } else { None };
+            let replaced = if names.contains(&file) { preset_before(dir, &file).unwrap_or_default() } else { None };
             moved_from = Some((original, replaced));
         }
     }
-    if !put(dir, old, &bytes) {
+    // A rename that can be taken back leaves the file that a link leads to alone: the renamed one is a
+    // file of its own.
+    if recorded && std::fs::symlink_metadata(dir.join(old)).is_ok_and(|m| is_link_entry(&m)) {
+        let new = format!("{file}.new");
+        if !put(dir, &new, &bytes) {
+            return;
+        }
+        if !rename_preset(dir, &new, old) {
+            take(dir, &new);
+            return;
+        }
+    } else if !put(dir, old, &bytes) {
         return;
     }
     if !rename_preset(dir, old, &file) {
