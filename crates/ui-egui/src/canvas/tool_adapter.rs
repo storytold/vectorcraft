@@ -67,6 +67,29 @@ const DIGITS: &[Chord] = &[
     Chord::plain(Key::Num8),
     Chord::plain(Key::Num9),
 ];
+const BRACKETS_PLANES: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+];
+const BRACKETS_DIGITS: &[Chord] = &[
+    Chord::plain(Key::OpenBracket),
+    Chord::plain(Key::CloseBracket),
+    Chord::plain(Key::Num0),
+    Chord::plain(Key::Num1),
+    Chord::plain(Key::Num2),
+    Chord::plain(Key::Num3),
+    Chord::plain(Key::Num4),
+    Chord::plain(Key::Num5),
+    Chord::plain(Key::Num6),
+    Chord::plain(Key::Num7),
+    Chord::plain(Key::Num8),
+    Chord::plain(Key::Num9),
+];
 const TAB: &[Chord] = &[Chord::plain(Key::Tab)];
 const HOME_END: &[Chord] = &[Chord::plain(Key::Home), Chord::plain(Key::End)];
 const LETTER_E: &[Chord] = &[Chord::plain(Key::E)];
@@ -699,11 +722,16 @@ impl CanvasTool for SessionTool<'_> {
             (true, true, true, true) => BRACKETS_CURLY_C,
             (true, true, true, false) => BRACKETS_CURLY,
             (true, true, false, true) => BRACKETS_C,
+            // Presentation Mode only shows the document: its number keys edit nothing, nor do the Paintbrush's brackets,
+            // which step the stroke weight.
+            (true, true, false, false) if app.ui.screen_mode == 3 && app.session.tool_id() == "paintbrush" => &[],
+            (true, true, false, false) if app.ui.screen_mode == 3 => BRACKETS,
+            // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
+            (true, true, false, false) if claim(&mut app, EngineKey::Digit(0)) => BRACKETS_DIGITS,
+            (true, true, false, false) if claim(&mut app, EngineKey::Digit(1)) => BRACKETS_PLANES,
             (true, true, false, false) => BRACKETS,
             (false, true, ..) => CLOSE_BRACKET,
-            // Presentation Mode only shows the document: its number keys edit nothing.
             _ if app.ui.screen_mode == 3 && claim(&mut app, EngineKey::Digit(1)) => &[],
-            // The Paintbrush's number keys set a Bristle brush's paint opacity; no plane has the 0.
             _ if claim(&mut app, EngineKey::Digit(0)) => DIGITS,
             _ if claim(&mut app, EngineKey::Digit(1)) => PLANES,
             _ if claim(&mut app, EngineKey::Tab) => TAB,

@@ -408,14 +408,52 @@ fn a_committed_preview_of_a_weight_step_sets_up_new_art() {
 /// its weight when the dialog commits before it previews again.
 #[test]
 fn a_weight_step_dropped_with_a_dialog_preview_leaves_new_art() {
-    let (mut s, a) = three_point_stroke();
-    s.begin_interaction("Weight").unwrap();
-    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
-    s.preview("stroke.weightUp", &json!({})).unwrap();
-    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
-    s.commit_interaction().unwrap();
-    assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0);
-    assert_eq!(s.paint.stroke_width, 1.0);
+    let batch = json!({"commands": [{"command": "stroke.weightUp", "params": {}}]});
+    for (command, params) in [("stroke.weightUp", json!({})), ("command.batch", batch)] {
+        let (mut s, a) = three_point_stroke();
+        s.begin_interaction("Weight").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview(command, &params).unwrap();
+        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        s.commit_interaction().unwrap();
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width(), 3.0, "{command}");
+        assert_eq!(s.paint.stroke_width, 1.0, "{command}");
+    }
+}
+
+/// In the preview of a batch, an object drawn after a weight step takes the stepped weight, as it does when the batch
+/// runs directly. Another preview starts from the weight new art had, a cancel puts it back, and a commit keeps the
+/// stepped one.
+#[test]
+fn a_previewed_batch_draws_with_the_weight_it_stepped() {
+    let batch = json!({"commands": [
+        {"command": "stroke.weightUp", "params": {}},
+        {"command": "shape.rectangle", "params": {"x": 100, "y": 10, "width": 20, "height": 20}},
+    ]});
+    let drawn = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().appearance.stroke_width()
+    };
+    let (mut s, _) = three_point_stroke();
+    run(&mut s, "command.batch", batch.clone());
+    assert_eq!((drawn(&s), s.paint.stroke_width), (4.0, 4.0), "run directly");
+
+    for commits in [false, true] {
+        let (mut s, _) = three_point_stroke();
+        s.begin_interaction("Weight").unwrap();
+        for _ in 0..2 {
+            s.preview("command.batch", &batch).unwrap();
+            assert_eq!(drawn(&s), 4.0, "previewed");
+        }
+        if commits {
+            s.commit_interaction().unwrap();
+            assert_eq!((drawn(&s), s.paint.stroke_width), (4.0, 4.0), "committed");
+            run(&mut s, "edit.undo", json!({}));
+        } else {
+            s.cancel_interaction().unwrap();
+        }
+        assert_eq!(s.paint.stroke_width, 1.0, "taken back, commits: {commits}");
+    }
 }
 
 /// A preview that replaces the preview of a weight step, or fails after it, leaves new art its weight on commit.

@@ -531,11 +531,12 @@ impl SteppedWeight {
     /// Gives the next object drawn the weight the strokes share, as `stroke.set` gives it the weight it sets.
     /// Without a shared weight it keeps its own. The undo step made since the one numbered `last`, or the one the
     /// interaction in progress ends as, keeps both weights, so undo and redo turn this back too; a step of an open undo
-    /// group does not. A preview leaves new art as it is until it is committed, so canceling it leaves no trace.
+    /// group does not. A preview leaves new art as it is until it is committed, so canceling it leaves no trace. In the
+    /// preview of a batch new art takes the weight at once, for the steps after it, and a cancel puts it back.
     fn give_new_art(self, s: &mut Session, last: Option<u64>) {
         let Self::Same(w) = self else { return };
         let before = s.paint.stroke_width;
-        let previewing = s.previewing;
+        let previewing = s.previewing && s.batch_stash.is_none();
         if !previewing {
             s.paint.stroke_width = w;
         }

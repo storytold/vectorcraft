@@ -104,8 +104,8 @@ pub struct Interaction {
     pub(crate) deferred_color_mode: Option<crate::cmd::colormgmt::DeferredColorMode>,
     pub(crate) color_mode_paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
     /// The stroke weight of new art before the weight steps made in this interaction, and the weight they give it
-    /// (`stroke.weightUp`). A command run directly gives it at once, and a preview when it is committed. The undo step
-    /// keeps both.
+    /// (`stroke.weightUp`). A command run directly or in a previewed batch gives it at once, and another preview when it
+    /// is committed. The undo step keeps both.
     pub(crate) new_art_weight: Option<(f64, f64)>,
     /// A preview ran while the active tool painted with the chosen fill or stroke
     /// ([`crate::Session::tool_paints`]): the next preview and a cancel put back the new-art paints

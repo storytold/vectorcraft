@@ -1649,6 +1649,10 @@ impl Session {
         });
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art), false);
         self.restore_baseline_text_place(text_place);
+        // The weight steps go with the strokes they stepped, so new art does not keep the weight they gave it.
+        if let Some((before, after)) = it.new_art_weight.take() {
+            crate::history::turn_new_art_weight(&mut self.paint, after, before);
+        }
         if ends {
             self.clear_deferred_overlay_cache();
             return;
@@ -1657,7 +1661,6 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
-        it.new_art_weight = None;
         it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
