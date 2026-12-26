@@ -983,6 +983,60 @@ fn a_mesh_spot_ink_keeps_its_link_when_a_local_swatch_has_the_same_name() {
     }
 }
 
+/// A type color of the name that a mesh spot ink and a local swatch share doesn't keep the ink from a
+/// swatch of its own. A process type color keeps its link and leaves that swatch the mesh's color, and a
+/// spot one defines it.
+#[test]
+fn a_mesh_spot_ink_keeps_its_link_when_a_type_color_and_a_local_swatch_have_the_same_name() {
+    let palette = "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0.5 k\n(Berry)\nPc\nPB\n%AI5_EndPalette\n";
+    let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Spot]", "0.5");
+    let spot = type_ink_style("0 1 0.5 0 1 0 0.5 (Berry)");
+    let process = spot.replace(" Xx\n", " Xk\n");
+    assert_ne!(spot, process);
+    let cases = [("process", process, Color::cmyk(0.0, 1.0, 0.0, 0.0), "Berry"), ("spot", spot, Color::rgb(1.0, 0.0, 0.5), "Berry 2")];
+    for (what, style, want, of_type) in cases {
+        let r = read_ok(&format!("{palette}{style}{}", layer(&mesh)));
+        let Some(Paint::Solid { swatch, .. }) = r.text_paints.get("Inked") else { panic!("{what}: the type's color") };
+        // GUARDS: process type followed the mesh's ink to its spot swatch.
+        assert_eq!(swatch.as_deref(), Some(of_type), "{what}");
+        assert!(!r.warnings.iter().any(|w| w.contains("lose their spot inks")), "{what}: {:?}", r.warnings);
+        let local = r.doc.swatch("Berry").unwrap();
+        assert!(!local.global && !local.spot, "{what}: {local:?}");
+        let nodes = art(&r.doc);
+        let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+        assert_eq!(mesh.points.len(), 4);
+        for point in &mesh.points {
+            // GUARDS: the points were linked to the local swatch, or to none of the ink's.
+            assert_eq!(point.swatch.as_deref(), Some("Berry 2"), "{what}");
+        }
+        let ink = r.doc.swatch("Berry 2").unwrap();
+        assert!(ink.global && ink.spot, "{what}: {ink:?}");
+        assert_eq!(ink.paint.color(), Some(want), "{what}");
+    }
+}
+
+/// A symbol library gives the swatch that a mesh corner and a type color share the type color's
+/// definition, as a document does. A process type color leaves a mesh's spot ink its swatch.
+#[test]
+fn a_symbol_librarys_type_color_defines_the_swatch_it_shares_with_a_mesh() {
+    let spot_type = type_ink_style(RGB_INK);
+    let process_type = spot_type.replace(" Xx\n", " Xk\n");
+    let mut visible = Document::new(1.0, 1.0);
+    visible.color_mode = ColorMode::Rgb;
+    let swatch = |styles: &str, kind: &str| {
+        let mesh = mesh_in(&format!("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /{kind}]"), "0.5");
+        let data = stream(&format!("{styles}{}", symbols(&symbol("Net", &mesh, 5))));
+        let read = super::symbols(data.as_bytes(), &visible, &mut Names::default()).expect("the library's symbol");
+        let swatch = read.swatches.into_iter().find(|s| s.name == "Ink Red").expect("the shared swatch");
+        (swatch.paint.color(), swatch.spot)
+    };
+    // GUARDS: the swatch had the mesh corner's CMYK color.
+    assert_eq!(swatch(&spot_type, "Process"), (Some(INK_RGB), true));
+    assert_eq!(swatch(&process_type, "Process"), (Some(INK_RGB), false));
+    // GUARDS: the mesh's spot ink became the type's process color.
+    assert_eq!(swatch(&process_type, "Spot"), (Some(Color::cmyk(0.5, 0.25, 0.0, 0.0)), true));
+}
+
 /// A gradient stop that names the same color as a mesh corner leaves the mesh's process swatch in place.
 #[test]
 fn a_gradient_stop_naming_a_mesh_process_color_leaves_its_swatch_process() {

@@ -323,7 +323,8 @@ private editing data. VectorCraft:
   order. A mesh point linked to a global or spot swatch is written in that color at its tint, and opens linked to the
   swatch when the editing data supports the link. A point in a global Lab swatch, a global gray swatch
   that black ink cannot match, or a global swatch whose name cannot be linked keeps its color without
-  the link if the mesh stays editable. So do the points of a mesh past 16 MiB of swatch names in the file's meshes,
+  the link if the mesh stays editable. So do the points of a mesh whose swatch names, with those kept for the
+  meshes written before it and the most extra room that reading any one of them takes, pass 16 MiB,
   or with more than 16 MiB of named color spaces of its own; one on a spot swatch is written as its drawn look.
   This produces a warning because editing the swatch in another app no longer changes those points.
   Where the colors between the points of a mesh would then show more than three 8-bit steps off, the
