@@ -107,14 +107,16 @@ struct Source<'t> {
 
 impl<'t> Source<'t> {
     /// `svg` as it is written. One nested too deep is refused before the XML reader, which recurses,
-    /// and one past [`budget`]'s limits before any style cascade.
-    fn of(svg: &'t str) -> Result<Self, SvgError> {
+    /// and one past [`budget`]'s limits before any style cascade. The selector tests made for one refused
+    /// are added to `refused`.
+    fn of(svg: &'t str, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let scan = depth::prescan(svg);
         if scan.too_deep {
             return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
         }
         let xml = parse(svg)?;
-        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        let (result, tests) = budget::check_spending(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH);
+        let spent = result.inspect_err(|_| *refused = refused.add(tests))?;
         Ok(Source { svg, scan, xml, spent, warnings: vec![], unread: colors::Unread::default(), written: None })
     }
 
@@ -122,11 +124,16 @@ impl<'t> Source<'t> {
     /// worked out ([`variables`]), its text in `texts` when it changes. The colors come first: a
     /// declaration that can't be read doesn't count, so one before it with a `var()` does.
     fn read(svg: &'t str, texts: &'t mut Texts) -> Result<Self, SvgError> {
+        Source::read_spending(svg, texts, &mut budget::Cost::default())
+    }
+
+    /// [`Source::read`], with the selector tests made for the texts refused added to `refused`.
+    fn read_spending(svg: &'t str, texts: &'t mut Texts, refused: &mut budget::Cost) -> Result<Self, SvgError> {
         let Texts { colored, resolved } = texts;
-        let mut source = Source::of(svg)?;
+        let mut source = Source::of(svg, refused)?;
         let (text, has_unread) = colors::readable(svg, &source.xml);
         *colored = text;
-        match colored.as_deref().map(Source::of) {
+        match colored.as_deref().map(|text| Source::of(text, refused)) {
             Some(Ok(mut readable)) => {
                 if has_unread {
                     readable.unread.find(&source.xml, &readable.xml);
@@ -143,7 +150,7 @@ impl<'t> Source<'t> {
         let mut room = MAX_STYLES;
         *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml, &mut room);
         let Some(variables::Resolved { svg, warnings, unread, .. }) = resolved else { return Ok(source) };
-        Ok(match Source::of(svg) {
+        Ok(match Source::of(svg, refused) {
             Ok(resolved) => {
                 source.unread.extend(unread);
                 source.warnings.append(warnings);

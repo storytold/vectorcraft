@@ -275,6 +275,91 @@ fn a_circle_across_files_can_close_through_a_group() {
     assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
 }
 
+/// The widths of the paths, in paint order.
+fn widths(doc: &Document) -> Vec<i64> {
+    let mut out = vec![];
+    doc.walk(|n| out.extend(n.path_data().and_then(|path| path.bounds()).map(|b| b.width().round() as i64)));
+    out
+}
+
+/// A rectangle `width` wide with id `r`.
+fn rect(width: u32) -> String {
+    format!(r#"<rect id="r" width="{width}" height="8"/>"#)
+}
+
+/// Each `<use>` of a group around it is left out and counted, and the art of another file still shows.
+#[test]
+fn each_use_of_a_group_around_it_is_left_out() {
+    let one = svg(&format!(r##"<g id="group"><g id="first"><use href="#group"/><use href="#group"/>{}</g></g>"##, rect(8)));
+    let files = [("one.svg", one), ("other.svg", svg(&rect(16)))];
+    let opened = open(&svg(r##"<use href="one.svg#first"/><use href="other.svg#r" y="20"/>"##), &files);
+    assert_eq!(widths(&opened.doc), [8, 16]);
+    assert_eq!(left_out(&opened.warnings), ["2 use elements were left out: the art they link to in another file wasn't read"]);
+}
+
+/// Two ways lead from an element back to the group around it. Both show their art, and each is cut where it
+/// leads back.
+#[test]
+fn two_ways_back_to_a_group_are_both_cut() {
+    let one = svg(r##"<g id="group"><g id="first"><use href="two.svg#s1"/><use href="two.svg#s2"/></g></g>"##);
+    let back = |id: &str, width: u32| format!(r##"<g id="{id}">{}<use href="one.svg#group"/></g>"##, rect(width));
+    let files = [("one.svg", one), ("two.svg", svg(&(back("s1", 8) + &back("s2", 16)))), ("other.svg", svg(&rect(24)))];
+    let opened = open(&svg(r##"<use href="one.svg#first"/><use href="other.svg#r" y="20"/>"##), &files);
+    assert_eq!(widths(&opened.doc), [8, 16, 24]);
+    assert_eq!(left_out(&opened.warnings), ["2 use elements were left out: the art they link to in another file wasn't read"]);
+}
+
+/// An element in the `<defs>` of a group leads back to the group, which is written around it.
+#[test]
+fn a_circle_through_the_definitions_of_a_group_is_cut() {
+    let one = svg(&format!(r##"<g id="group">{}<defs><g id="first">{}<use href="two.svg#second"/></g></defs></g>"##, rect(8), rect(16)));
+    let files = [("one.svg", one), ("two.svg", svg(r##"<use id="second" href="one.svg#group"/>"##)), ("other.svg", svg(&rect(24)))];
+    let opened = open(&svg(r##"<use href="one.svg#first"/><use href="other.svg#r" y="20"/>"##), &files);
+    assert_eq!(widths(&opened.doc), [16, 24]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// Two groups of an SVG link to each other through the name of its own file. The first shows the second, which
+/// leaves out the link back.
+#[test]
+fn a_circle_through_the_own_file_is_cut() {
+    let text = svg(&format!(
+        r##"<g id="a">{}<use href="own.svg#b"/></g><g id="b">{}<use href="own.svg#a"/></g><use href="other.svg#r"/>"##,
+        rect(8),
+        rect(16)
+    ));
+    let opened = open(&text, &[("own.svg", text.clone()), ("other.svg", svg(&rect(24)))]);
+    assert_eq!(widths(&opened.doc), [8, 16, 16, 24]);
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
+/// usvg reads nothing in a `<foreignObject>` and draws no marker inside itself, so a way back through either is
+/// no circle.
+#[test]
+fn a_way_back_that_is_not_drawn_leaves_nothing_out() {
+    let foreign = format!(r##"<g id="a"><use href="own.svg#b"/></g><g id="b">{}<foreignObject><use href="#a"/></foreignObject></g>"##, rect(8));
+    let marker = r##"<marker id="m"><use href="own.svg#p"/></marker><path id="p" d="M0 0h8v8z" marker-end="url(#m)"/>"##;
+    for body in [foreign.as_str(), marker] {
+        let text = svg(body);
+        let opened = open(&text, &[("own.svg", text.clone())]);
+        assert_eq!(widths(&opened.doc).first(), Some(&8), "{body}");
+        assert!(!opened.warnings.iter().any(|w| w == ONE_LEFT_OUT), "{body}: {:?}", opened.warnings);
+    }
+}
+
+/// A circle through a marker and a pattern is cut, and the art of another file still shows.
+#[test]
+fn a_circle_through_a_marker_and_a_pattern_is_cut() {
+    let one = svg(r##"<pattern id="pat" width="4" height="4" patternUnits="userSpaceOnUse"><use href="two.svg#p"/></pattern>
+        <path id="a" d="M0 0h8v8z" fill="url(#pat)"/>"##);
+    let two = svg(r##"<marker id="m"><use href="one.svg#a"/></marker><path id="p" d="M0 0h4v4z" marker-end="url(#m)"/>"##);
+    let files = [("one.svg", one), ("two.svg", two), ("other.svg", svg(&rect(24)))];
+    let opened = open(&svg(r##"<use href="one.svg#a"/><use href="other.svg#r" y="20"/>"##), &files);
+    let shown = widths(&opened.doc);
+    assert_eq!((shown.first(), shown.last()), (Some(&8), Some(&24)));
+    assert_eq!(left_out(&opened.warnings), [ONE_LEFT_OUT]);
+}
+
 /// A link of an SVG to its own file is one to its own art, which is left out where it leads back to art
 /// around the `<use>`. Element names may have a namespace prefix.
 #[test]
@@ -321,11 +406,14 @@ fn links_through_more_than_four_files_are_left_out() {
 /// A `<use>` whose art can't be read is left out with a warning, and the rest of the SVG opens.
 #[test]
 fn art_that_cannot_be_read_is_left_out_with_a_warning() {
-    let ring = r##"<pattern id="p" width="4" height="4"><rect width="2" height="2" fill="url(#q)"/></pattern>
-        <pattern id="q" width="4" height="4"><rect width="2" height="2" fill="url(#p)"/></pattern>
-        <rect id="a" width="9" height="9" fill="url(#p)"/>"##;
+    // Three patterns that paint with each other in a circle, for which an import is refused.
+    let pattern = |id: &str, fill: &str| {
+        format!(r#"<pattern id="{id}" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="url(#{fill})"/></pattern>"#)
+    };
+    let patterns = pattern("p", "q") + &pattern("q", "s") + &pattern("s", "p");
+    let ring = format!(r##"{patterns}<rect id="a" width="9" height="9" fill="url(#p)"/>"##);
     let good = svg(r#"<rect id="a" width="9" height="9"/>"#);
-    let files = [("good.svg", good), ("ring.svg", svg(ring)), ("broken.svg", "<svg><g id='a'></svg>".into())];
+    let files = [("good.svg", good), ("ring.svg", svg(&ring)),("broken.svg", "<svg><g id='a'></svg>".into())];
     let cases = [
         ("missing.svg#a", 1),
         ("good.svg#b", 1),

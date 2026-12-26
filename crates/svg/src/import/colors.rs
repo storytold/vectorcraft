@@ -1142,11 +1142,12 @@ mod tests {
                 r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{{fill:unset;font-family:{long}}}.b{{fill:red!important}}</style>{paths}</svg>"#
             )
         };
-        let bytes = |pad: usize| super::super::Source::of(&svg(pad)).unwrap().spent.bytes;
+        let mut refused = super::super::budget::Cost::default();
+        let mut bytes = |pad: usize| super::super::Source::of(&svg(pad), &mut refused).unwrap().spent.bytes;
         let each = (bytes(1001) - bytes(1)) / 1000;
         let svg = svg(1 + ((super::super::budget::MAX_COPIED_STYLES - bytes(1)) / each) as usize);
         let changed = readable(&svg, &super::super::parse(&svg).unwrap()).0.unwrap();
-        assert!(super::super::Source::of(&changed).is_err());
+        assert!(super::super::Source::of(&changed, &mut refused).is_err());
         let mut texts = super::super::Texts::default();
         let read = super::super::Source::read(&svg, &mut texts).unwrap();
         assert_eq!((read.svg.len(), read.warnings.as_slice()), (svg.len(), [UNCHANGED.to_string()].as_slice()));

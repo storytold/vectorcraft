@@ -1,0 +1,353 @@
+//! Which `<use>`s lead back to art around them, among elements that hold and link to each other. With the
+//! links of those cut, no loop goes through a link that can be cut.
+
+use std::collections::HashSet;
+
+/// The most steps [`Graph::leading_back`] may take up from elements to those around them: VectorCraft's own
+/// limit.
+pub(super) const MAX_STEPS: usize = 10_000_000;
+
+/// The most links a [`Graph`] may have, each of which takes about 100 bytes: VectorCraft's own limit.
+pub(super) const MAX_LINKS: usize = 4_000_000;
+
+/// How an element leads to another.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Way {
+    /// It holds it, or takes it for its paint, clip path, mask or filter.
+    Holds,
+    /// It takes it for a marker.
+    Marker,
+    /// It is a `<use>` that shows it by a link that can be cut.
+    Shows,
+}
+
+impl Way {
+    /// The way to an element named `name` that another takes.
+    pub(super) fn to(name: &str) -> Self {
+        if name == "marker" { Way::Marker } else { Way::Holds }
+    }
+}
+
+/// Elements, by number, and what each leads to.
+#[derive(Clone)]
+pub(super) struct Graph {
+    /// How many more links it may have; `None` once it was given too many.
+    room: Option<usize>,
+    /// The elements with the marker each takes: these links aren't in `to` and `from`.
+    markers: Vec<(usize, usize)>,
+    /// The patterns, masks, clip paths and filters.
+    resources: Vec<usize>,
+    /// The number of each element that each one leads to, and the `<use>` whose link leads there when it can
+    /// be cut.
+    to: Vec<Vec<(usize, Option<usize>)>>,
+    /// What leads to each element, in the same way.
+    from: Vec<Vec<(usize, Option<usize>)>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    New,
+    /// The search is in what the element leads to.
+    Open,
+    Done,
+}
+
+/// Where the search is.
+struct Search {
+    /// The number of the loops each element is in: two elements have the same one when each leads to the
+    /// other.
+    loops: Vec<usize>,
+    states: Vec<State>,
+    /// How many of the first elements that lead to each one the search needn't look at again.
+    passed: Vec<usize>,
+    /// The steps left.
+    left: usize,
+}
+
+impl Graph {
+    /// `count` elements with at most `most` links.
+    pub(super) fn new(count: usize, most: usize) -> Self {
+        Graph { room: Some(most), markers: vec![], resources: vec![], to: vec![vec![]; count], from: vec![vec![]; count] }
+    }
+
+    /// Element `n` is named `name`.
+    pub(super) fn name(&mut self, n: usize, name: &str) {
+        if matches!(name, "pattern" | "mask" | "clipPath" | "filter") {
+            self.resources.push(n);
+        }
+    }
+
+    /// Element `from` leads to `to`.
+    pub(super) fn lead(&mut self, from: usize, to: usize, way: Way) {
+        self.room = self.room.and_then(|room| room.checked_sub(1));
+        if self.room.is_none() {
+            return;
+        }
+        match way {
+            Way::Holds => self.link(from, to, None),
+            Way::Marker => self.markers.push((from, to)),
+            Way::Shows => self.link(from, to, Some(from)),
+        }
+    }
+
+    fn link(&mut self, from: usize, to: usize, by: Option<usize>) {
+        if let (Some(next), Some(back)) = (self.to.get_mut(from), self.from.get_mut(to)) {
+            next.push((to, by));
+            back.push((from, by));
+        }
+    }
+
+    /// The graph with the links to markers that are in a loop with a pattern, mask, clip path or filter. usvg
+    /// draws no marker inside itself, so other loops through markers end, but it converts one of those in each
+    /// marker again ([`circles`](super::super::circles)). `None` when there are no markers.
+    fn with_markers(&self) -> Option<Graph> {
+        if self.markers.is_empty() {
+            return None;
+        }
+        let mut all = self.clone();
+        for (from, to) in &self.markers {
+            all.link(*from, *to, None);
+        }
+        let loops = all.loops(true);
+        drop(all);
+        let with_resource: HashSet<usize> = self.resources.iter().filter_map(|n| loops.get(*n).copied()).collect();
+        let mut kept = self.clone();
+        for (from, to) in &self.markers {
+            let number = loops.get(*from);
+            if number == loops.get(*to) && number.is_some_and(|number| with_resource.contains(number)) {
+                kept.link(*from, *to, None);
+            }
+        }
+        Some(kept)
+    }
+
+    /// The `<use>`s whose links to cut, searching from `starts` and then from the other elements: each leads
+    /// back to an element the search came through. `None` when that takes more than `most` steps, or there are
+    /// too many links.
+    pub(super) fn leading_back(&self, starts: &[usize], most: usize) -> Option<HashSet<usize>> {
+        self.room?;
+        let with_markers = self.with_markers();
+        let whole = with_markers.as_ref().unwrap_or(self);
+        // Elements that hold or take each other in a loop count as one.
+        let rings = whole.loops(false);
+        let mut graph = Graph::new(rings.len(), 0);
+        for (from, links) in rings.iter().zip(&whole.to) {
+            for (to, by) in links {
+                if let Some(to) = rings.get(*to).filter(|to| *to != from || by.is_some()) {
+                    graph.link(*from, *to, *by);
+                }
+            }
+        }
+        let starts = starts.iter().filter_map(|start| rings.get(*start)).chain(&rings);
+        graph.search(starts.copied(), most)
+    }
+
+    /// [`Graph::leading_back`] where every loop has a link that can be cut. An element of a loop is entered
+    /// after those of the loop that hold or take it, so each loop closes at a link that can be cut.
+    fn search(&self, starts: impl Iterator<Item = usize>, most: usize) -> Option<HashSet<usize>> {
+        let count = self.to.len();
+        let mut search = Search { loops: self.loops(true), states: vec![State::New; count], passed: vec![0; count], left: most };
+        let mut cut = HashSet::new();
+        for start in starts {
+            while search.is_new(start) {
+                // Each element the search is in, with how many of its links are done.
+                let mut open = vec![(self.enter(start, &mut search)?, 0)];
+                while let Some((at, done)) = open.last_mut() {
+                    let Some(&(to, by)) = self.to.get(*at).and_then(|links| links.get(*done)) else {
+                        search.set(*at, State::Done);
+                        open.pop();
+                        continue;
+                    };
+                    if search.is_new(to) {
+                        // This link is looked at again later: an element around `to` may be entered first.
+                        open.push((self.enter(to, &mut search)?, 0));
+                        continue;
+                    }
+                    if search.states.get(to) == Some(&State::Open) {
+                        cut.extend(by);
+                    }
+                    *done += 1;
+                }
+            }
+        }
+        Some(cut)
+    }
+
+    /// Open `wanted`, or the outermost element not met yet that holds or takes it in a loop with it.
+    fn enter(&self, wanted: usize, search: &mut Search) -> Option<usize> {
+        let number = search.loops.get(wanted).copied();
+        let mut at = wanted;
+        loop {
+            let around = self.from.get(at).map(Vec::as_slice).unwrap_or_default();
+            let mut passed = search.passed.get(at).copied().unwrap_or_default();
+            let mut next = None;
+            while let Some((from, by)) = around.get(passed) {
+                search.left = search.left.checked_sub(1)?;
+                if by.is_none() && search.is_new(*from) && search.loops.get(*from).copied() == number {
+                    next = Some(*from);
+                    break;
+                }
+                passed += 1;
+            }
+            if let Some(old) = search.passed.get_mut(at) {
+                *old = passed;
+            }
+            let Some(from) = next else { break };
+            at = from;
+        }
+        search.set(at, State::Open);
+        Some(at)
+    }
+
+    /// The number of the loops each element is in, that of one of their elements (Kosaraju's strongly
+    /// connected components, without recursion). Links that can be cut count when `with_cut`.
+    fn loops(&self, with_cut: bool) -> Vec<usize> {
+        let count = self.to.len();
+        let counts = |link: &&(usize, Option<usize>)| with_cut || link.1.is_none();
+        let links = |n: usize| self.to.get(n).map(Vec::as_slice).unwrap_or_default().iter().filter(counts);
+        let mut met = vec![false; count];
+        // The elements, each after what it leads to outside its loops.
+        let mut done = Vec::with_capacity(count);
+        for start in 0..count {
+            if !meet(&mut met, start) {
+                continue;
+            }
+            let mut open = vec![(start, links(start))];
+            while let Some((at, left)) = open.last_mut() {
+                let Some(&(to, _)) = left.next() else {
+                    done.push(*at);
+                    open.pop();
+                    continue;
+                };
+                if meet(&mut met, to) {
+                    open.push((to, links(to)));
+                }
+            }
+        }
+        let mut loops: Vec<usize> = (0..count).collect();
+        let mut todo = vec![];
+        for start in done.into_iter().rev() {
+            todo.push(start);
+            while let Some(at) = todo.pop() {
+                // `met` is set for each element here, and cleared when it gets its number.
+                let Some(met) = met.get_mut(at).filter(|met| **met) else { continue };
+                *met = false;
+                if let Some(number) = loops.get_mut(at) {
+                    *number = start;
+                }
+                todo.extend(self.from.get(at).into_iter().flatten().filter(counts).map(|(from, _)| *from));
+            }
+        }
+        loops
+    }
+}
+
+/// Note that element `n` is met. Is this the first time?
+fn meet(met: &mut [bool], n: usize) -> bool {
+    met.get_mut(n).is_some_and(|met| !std::mem::replace(met, true))
+}
+
+impl Search {
+    fn is_new(&self, n: usize) -> bool {
+        self.states.get(n) == Some(&State::New)
+    }
+
+    fn set(&mut self, n: usize, state: State) {
+        if let Some(old) = self.states.get_mut(n) {
+            *old = state;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `<use>`s to cut among `count` elements, searched from the first one. `holds` lists the elements that
+    /// hold others, and `shows` the `<use>`s with what they show.
+    fn cut(count: usize, holds: &[(usize, usize)], shows: &[(usize, usize)]) -> Vec<usize> {
+        let mut graph = Graph::new(count, MAX_LINKS);
+        for (from, to) in holds {
+            graph.lead(*from, *to, Way::Holds);
+        }
+        for (from, to) in shows {
+            graph.lead(*from, *to, Way::Shows);
+        }
+        let mut cut: Vec<usize> = graph.leading_back(&[0], MAX_STEPS).unwrap().into_iter().collect();
+        cut.sort_unstable();
+        cut
+    }
+
+    #[test]
+    fn only_the_links_that_lead_back_are_cut() {
+        // 0 holds the `<use>`s 1 and 2 of 3, which holds the `<use>` 4 of 0.
+        let holds = [(0, 1), (0, 2), (3, 4)];
+        assert_eq!(cut(5, &holds, &[(1, 3), (2, 3), (4, 0)]), [4]);
+        // Without the last link nothing leads back.
+        assert!(cut(5, &holds, &[(1, 3), (2, 3)]).is_empty());
+        // A `<use>` of itself.
+        assert_eq!(cut(1, &[], &[(0, 0)]), [0]);
+    }
+
+    #[test]
+    fn each_link_to_a_group_around_the_first_element_is_cut() {
+        // Group 1 holds 0, which holds the `<use>`s 2 and 3 of the group.
+        assert_eq!(cut(4, &[(1, 0), (0, 2), (0, 3)], &[(2, 1), (3, 1)]), [2, 3]);
+        // The same through 4 and 6, which hold the `<use>`s 5 and 7 of the group.
+        let holds = [(1, 0), (0, 2), (0, 3), (4, 5), (6, 7)];
+        assert_eq!(cut(8, &holds, &[(2, 4), (3, 6), (5, 1), (7, 1)]), [5, 7]);
+    }
+
+    /// Elements that hold or take each other in a loop have no link to cut. A `<use>` that leads back to them
+    /// has one, whichever of them it shows.
+    #[test]
+    fn a_loop_without_a_use_counts_as_one_element() {
+        let ring = [(0, 1), (1, 0), (1, 2)];
+        assert!(cut(3, &ring, &[]).is_empty());
+        for shown in [0, 1] {
+            assert_eq!(cut(3, &ring, &[(2, shown)]), [2], "{shown}");
+        }
+    }
+
+    /// Shape 0 takes marker 1, which holds the `<use>` 2 of the shape or of what element 3 holds. A loop through
+    /// the marker alone is left, and one through element 3 is cut when that is a pattern.
+    #[test]
+    fn a_loop_through_a_marker_is_cut_with_a_pattern_in_it() {
+        for (name, shown, expected) in [("pattern", 0, vec![]), ("g", 3, vec![]), ("pattern", 3, vec![2])] {
+            let mut graph = Graph::new(4, MAX_LINKS);
+            graph.name(3, name);
+            graph.lead(0, 1, Way::Marker);
+            graph.lead(1, 2, Way::Holds);
+            graph.lead(2, shown, Way::Shows);
+            graph.lead(3, 0, Way::Holds);
+            let cut: Vec<usize> = graph.leading_back(&[0], MAX_STEPS).unwrap().into_iter().collect();
+            assert_eq!(cut, expected, "{name} {shown}");
+        }
+    }
+
+    /// Each of 100 elements holds the next one, and all but the last two show the last one, which shows the
+    /// first. A link to the last one is followed before the next element is met.
+    #[test]
+    fn the_steps_up_have_a_limit() {
+        let mut graph = Graph::new(100, MAX_LINKS);
+        for n in 0..98 {
+            graph.lead(n, 99, Way::Shows);
+        }
+        for n in 0..99 {
+            graph.lead(n, n + 1, Way::Holds);
+        }
+        graph.lead(99, 0, Way::Shows);
+        assert_eq!(graph.leading_back(&[0], MAX_STEPS), Some(HashSet::from([99])));
+        assert_eq!(graph.leading_back(&[0], 1_000), None);
+    }
+
+    #[test]
+    fn a_graph_with_too_many_links_is_not_searched() {
+        for (most, cut) in [(2, Some(HashSet::from([1]))), (1, None)] {
+            let mut graph = Graph::new(2, most);
+            graph.lead(0, 1, Way::Holds);
+            graph.lead(1, 0, Way::Shows);
+            assert_eq!(graph.leading_back(&[0], MAX_STEPS), cut, "{most}");
+        }
+    }
+}

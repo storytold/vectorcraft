@@ -14,19 +14,21 @@
 //! ([`without_sheets`]), so no style sheet reaches the elements of another file.
 //!
 //! The copied art's own links to other files are followed until [`MAX_FILE_DEPTH`] files lead to each
-//! other. A `<use>` whose link leads back to art around it isn't followed. A `<use>` with a link that isn't
-//! followed keeps it, and [`circles::outside`](super::circles::outside) counts it as left out. When the
-//! SVG with the copies can't be imported, it is imported without any of them.
+//! other. A `<use>` whose link leads back to art around it isn't followed ([`loops`]). A `<use>` with a link
+//! that isn't followed keeps it, and [`circles::outside`](super::circles::outside) counts it as left out.
+//! When the SVG with the copies can't be imported, it is imported without any of them.
+
+mod loops;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vectorcraft_doc::CharStyle;
 
-use super::budget::{Cost, is_part, link_attribute, link_of, svg_name};
+use super::budget::{Cost, is_part, is_svg_name, link_attribute, link_of, svg_name};
 use super::circles::outside::is_outside;
 use super::colors::Unread;
 use super::css::{Styles, XNode, parse_decls};
@@ -35,6 +37,7 @@ use super::layers::INKSCAPE;
 use super::prepass::without_sheets;
 use super::{DEFAULT_FONT_SIZE, Edits, MADE_UP_ID, MAX_STYLES, SVG_NS, Source, Texts, foreign_object, roxmltree};
 use crate::{ImportOptions, SvgError, fnv1a, xml_escape};
+use loops::{Graph, MAX_LINKS, MAX_STEPS, Way};
 
 /// The most files on the shortest way of links from the imported SVG to an element, that element's own
 /// included. Every `<use>` of an element shows the same copy, whichever way leads to it.
@@ -118,22 +121,10 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
         return None;
     }
     let mut texts = Texts::default();
-    let text = svg;
+    let mut art = Art::new(svg, opts);
     let Source { svg, xml, warnings, unread, written, .. } = Source::read(svg, &mut texts).ok()?;
-    let mut art = Art {
-        opts,
-        text,
-        own: None,
-        prefix: format!("{MADE_UP_ID}file-{:x}-", fnv1a(svg.as_bytes())),
-        files: vec![],
-        known: HashMap::new(),
-        uses: HashMap::new(),
-        circular: HashSet::new(),
-        spent: Cost::default(),
-        room: MAX_STYLES,
-        stopped: false,
-        before: Before { warnings, unread, foreign: foreign_object::note(written.as_ref().unwrap_or(&xml)), read: files::Spent::default() },
-    };
+    let foreign = foreign_object::note(written.as_ref().unwrap_or(&xml));
+    art.before = Before { warnings, unread, foreign, ..Before::default() };
     let flat = without_rules(svg, &xml, &mut art.room)?;
     let edited = match &flat {
         Cow::Borrowed(_) => None,
@@ -150,6 +141,8 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
     let mut shown = VecDeque::from(reach_links(xml.root_element(), &ids, &mut reached));
     let mut linked: HashMap<&str, Place> = HashMap::new();
     let mut first = vec![];
+    // The links to elements of the SVG's own file, by their `<use>`s.
+    let mut own = vec![];
     let mut edits = Edits::default();
     while let Some((n, a)) = shown.pop_front() {
         let link = a.value();
@@ -167,20 +160,25 @@ pub(super) fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)
             edits.set_value(a, &format!("#{}", art.id(place)));
         } else if let Some(id) = art.element(place).and_then(|(_, element)| element.id.as_deref())
             && let Some(&target) = ids.get(id)
-            && !n.ancestors().any(|around| around.attribute("id") == Some(id))
         {
-            edits.set_value(a, &format!("#{}", xml_escape(id)));
+            own.push(OwnLink { from: n, link: a, id: id.to_string(), to: target });
             shown.extend(reach_links(target, &ids, &mut reached));
         }
     }
     if linked.is_empty() {
         return None;
     }
+    let circular = own_circles(xml, &ids, &own)?;
+    for OwnLink { from, link, id, .. } in own {
+        if !circular.contains(&from.id().get_usize()) {
+            edits.set_value(link, &format!("#{}", xml_escape(&id)));
+        }
+    }
     first.sort_unstable();
     let mut last = vec![];
     art.gather(first.clone(), &mut last);
     art.finish_links(last);
-    art.circular = art.circles(&first);
+    art.circular = art.circles(&first)?;
     let mut images = art.images();
     // One the SVG has too is read as its own.
     for link in xml.descendants().filter(|n| svg_name(*n) == Some("image")).filter_map(link_of) {
@@ -210,6 +208,54 @@ fn may_link_out(svg: &str) -> bool {
         })
 }
 
+/// The link `link` of a `<use>` of the imported SVG, `from`, to the element `to` with `id` in the SVG's own
+/// file.
+struct OwnLink<'a, 'i> {
+    from: XNode<'a, 'i>,
+    link: roxmltree::Attribute<'a, 'i>,
+    id: String,
+    to: XNode<'a, 'i>,
+}
+
+/// The numbers of the `<use>`s in `xml` whose links in `own` lead back to art around them. `None` when that
+/// takes too long to find.
+fn own_circles<'a, 'i: 'a>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, XNode<'a, 'i>>, own: &[OwnLink<'a, 'i>]) -> Option<HashSet<usize>> {
+    if own.is_empty() {
+        return Some(HashSet::new());
+    }
+    let mut graph = Graph::new(xml.descendants().count(), MAX_LINKS);
+    for n in xml.descendants().filter(is_part) {
+        graph.name(n.id().get_usize(), n.tag_name().name());
+        for held in n.children().filter(is_part) {
+            graph.lead(n.id().get_usize(), held.id().get_usize(), Way::Holds);
+        }
+        for to in local_links(n, ids) {
+            graph.lead(n.id().get_usize(), to.id().get_usize(), Way::to(to.tag_name().name()));
+        }
+    }
+    for OwnLink { from, to, .. } in own {
+        graph.lead(from.id().get_usize(), to.id().get_usize(), Way::Shows);
+    }
+    graph.leading_back(&[xml.root_element().id().get_usize()], MAX_STEPS)
+}
+
+/// The elements that element `n` links to in its own SVG by `url(#id)`, each once, and the one it links to by
+/// `href`.
+fn local_links<'a, 'i: 'a>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>) -> Vec<XNode<'a, 'i>> {
+    let mut out = vec![];
+    let mut taken = HashSet::new();
+    if svg_name(n).is_some_and(|name| LINKING.contains(&name))
+        && let Some(id) = link_of(n).and_then(|link| link.trim().strip_prefix('#'))
+    {
+        out.extend(ids.get(id).copied());
+    }
+    for a in n.attributes().filter(|a| PAINTED.contains(&a.name())) {
+        let resources = url_ids(a.value()).filter_map(|id| ids.get(a.value().get(id)?).copied());
+        out.extend(resources.filter(|resource| taken.insert(resource.id())));
+    }
+    out
+}
+
 /// The external links newly reached from `start` through containment and local references, in document order.
 fn reach_links<'a, 'i: 'a>(
     start: XNode<'a, 'i>,
@@ -237,14 +283,7 @@ fn reach_links<'a, 'i: 'a>(
         ) {
             todo.extend(n.children().filter(|c| svg_name(*c).is_some_and(reached_child)));
         }
-        if LINKING.contains(&name)
-            && let Some(id) = link_of(n).and_then(|link| link.trim().strip_prefix('#'))
-        {
-            todo.extend(ids.get(id).copied());
-        }
-        for a in n.attributes().filter(|a| PAINTED.contains(&a.name())) {
-            todo.extend(url_ids(a.value()).into_iter().filter_map(|id| ids.get(a.value().get(id)?).copied()));
-        }
+        todo.extend(local_links(n, ids));
     }
     links.sort_unstable_by_key(|(n, _)| n.range().start);
     links
@@ -267,19 +306,23 @@ fn without_rules<'t>(svg: &'t str, xml: &roxmltree::Document, room: &mut usize) 
     (!kept).then_some(Cow::Owned(text))
 }
 
-/// Where the ids in the `url(#id)`s of `value` are.
-fn url_ids(value: &str) -> Vec<Range<usize>> {
-    let mut out = vec![];
-    for (at, _) in value.match_indices('#') {
-        let before = value.get(..at).unwrap_or_default().trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
-        let word = before.len().checked_sub(4).and_then(|from| before.get(from..));
-        if word.is_some_and(|w| w.eq_ignore_ascii_case("url(")) {
-            let rest = value.get(at + 1..).unwrap_or_default();
-            let len = rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')')).unwrap_or(rest.len());
-            out.push(at + 1..at + 1 + len);
+/// Where the ids in the `url(#id)`s of `value` are, one after the other.
+fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
+    let mut end = 0;
+    value.match_indices('#').filter_map(move |(at, _)| {
+        // A `#` in the id before it starts no other.
+        if at < end {
+            return None;
         }
-    }
-    out
+        let before = value.get(..at)?.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        let word = before.len().checked_sub(4).and_then(|from| before.get(from..))?;
+        if !word.eq_ignore_ascii_case("url(") {
+            return None;
+        }
+        let rest = value.get(at + 1..)?;
+        end = at + 1 + rest.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')')).unwrap_or(rest.len());
+        Some(at + 1..end)
+    })
 }
 
 /// An element of a file: the file's number, and the element's in it.
@@ -462,9 +505,20 @@ impl File {
     }
 
     /// The elements the `url(#id)`s of `attributes` link to.
-    fn resources(&self, attributes: &[(String, String)]) -> Vec<usize> {
+    fn resources(&self, attributes: &[(String, String)]) -> BTreeSet<usize> {
         let values = attributes.iter().filter(|(name, _)| PAINTED.contains(&name.as_str())).map(|(_, value)| value);
-        values.flat_map(|value| url_ids(value).into_iter().filter_map(move |id| self.ids.get(value.get(id)?).copied())).collect()
+        values.flat_map(|value| url_ids(value).filter_map(move |id| self.ids.get(value.get(id)?).copied())).collect()
+    }
+
+    /// The elements `element` links to in this file, each with whether that is a `<use>` showing it.
+    fn linked(&self, element: &Element) -> Vec<(usize, bool)> {
+        let resources = self.resources(&element.attributes).into_iter().map(|n| (n, false));
+        resources.chain(element.local_link().and_then(|id| self.ids.get(id)).map(|n| (*n, element.is_use()))).collect()
+    }
+
+    /// Is element `n` written with the art copied?
+    fn is_written(&self, n: usize) -> bool {
+        self.taken.contains(&n) || self.around.contains(&n)
     }
 }
 
@@ -492,7 +546,25 @@ struct Art<'o> {
     before: Before,
 }
 
-impl Art<'_> {
+impl<'o> Art<'o> {
+    /// None yet, for the SVG with text `text`.
+    fn new(text: &'o str, opts: &'o ImportOptions<'o>) -> Self {
+        Art {
+            opts,
+            text,
+            own: None,
+            prefix: format!("{MADE_UP_ID}file-{:x}-", fnv1a(text.as_bytes())),
+            files: vec![],
+            known: HashMap::new(),
+            uses: HashMap::new(),
+            circular: HashSet::new(),
+            spent: Cost::default(),
+            room: MAX_STYLES,
+            stopped: false,
+            before: Before::default(),
+        }
+    }
+
     /// Are the limits on the files reached?
     fn is_full(&self) -> bool {
         let left = Cost::limits().less(self.spent);
@@ -547,7 +619,8 @@ impl Art<'_> {
         }
         let text = crate::text_within(&bytes, &self.before.read.unpacked).ok()?;
         let mut texts = Texts::default();
-        let Source { svg, xml, spent, warnings, unread, .. } = match Source::read(&text, &mut texts) {
+        // A file that can't be read costs the selector tests made for it.
+        let Source { svg, xml, spent, warnings, unread, .. } = match Source::read_spending(&text, &mut texts, &mut self.spent) {
             Ok(source) => source,
             Err(e) => {
                 self.stopped |= !matches!(e, SvgError::Parse(_) | SvgError::TooDeep(_));
@@ -586,18 +659,36 @@ impl Art<'_> {
         Some((file, file.elements.get(element)?))
     }
 
-    /// What the element at `place` holds and links to in its own file, and whether it is a `<use>` that
-    /// shows it.
-    fn near(&self, place: Place) -> Vec<(Place, bool)> {
+    /// What the element at `place` shows of what it holds, and what it links to in its own file.
+    fn near(&self, place: Place) -> Vec<Place> {
         let Some((file, element)) = self.element(place) else { return vec![] };
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
-            (child.namespace.is_some() || reached_child(&child.name)).then_some((*n, false))
+            (child.namespace.is_some() || reached_child(&child.name)).then_some(*n)
         });
-        let resources = file.resources(&element.attributes).into_iter().map(|n| (n, false));
-        let linked = element.local_link().and_then(|id| file.ids.get(id)).map(|n| (*n, element.is_use()));
-        held.chain(resources).chain(linked).map(|(n, shown)| ((place.0, n), shown)).collect()
+        held.chain(file.linked(element).into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
+    }
+
+    /// The elements that the one at `place` holds, when usvg reads them, and links to in the text written.
+    fn leads_to(&self, place: Place) -> Vec<(Place, Way)> {
+        let Some((file, element)) = self.element(place) else { return vec![] };
+        let held = element.parts.iter().filter_map(|part| {
+            let Part::Element(n) = part else { return None };
+            let child = file.elements.get(*n)?;
+            (child.namespace.is_none() && is_svg_name(&child.name)).then_some((*n, Way::Holds))
+        });
+        let linked: Vec<(usize, bool)> = if file.taken.contains(&place.1) {
+            file.linked(element)
+        } else {
+            file.resources(&element.passed_on()).into_iter().map(|n| (n, false)).collect()
+        };
+        let linked = linked.into_iter().filter_map(|(n, shown)| {
+            let way = if shown { Way::Shows } else { Way::to(&file.elements.get(n)?.name) };
+            Some((n, way))
+        });
+        let other = self.uses.get(&place).map(|to| (*to, Way::Shows));
+        held.chain(linked).map(|(n, way)| ((place.0, n), way)).chain(other).collect()
     }
 
     /// Take the elements `first` and all they need, reading the files that leads to. The files of one
@@ -614,7 +705,7 @@ impl Art<'_> {
                 }
                 let Some(file) = self.files.get_mut(place.0) else { continue };
                 file.taken.insert(place.1);
-                todo.extend(self.near(place).into_iter().map(|(to, _)| to));
+                todo.extend(self.near(place).into_iter().filter(|to| !seen.contains(to)));
                 self.take_around(place, &mut around, &mut todo);
                 let Some((file, element)) = self.element(place) else { continue };
                 let Some(link) = element.link().filter(|link| element.is_use() && is_outside(link)) else { continue };
@@ -657,44 +748,26 @@ impl Art<'_> {
         }
     }
 
-    /// The `<use>`s in what the elements `first` show that lead back to art they are in.
-    fn circles(&self, first: &[Place]) -> HashSet<Place> {
-        let mut circular = HashSet::new();
-        // Each element met, with its depth while it is on the stack.
-        let mut met: HashMap<Place, Option<usize>> = HashMap::new();
-        for start in first {
-            let mut open = vec![];
-            let mut to = (!met.contains_key(start)).then_some((*start, None));
-            loop {
-                if let Some((entered, last_use)) = to.take() {
-                    met.insert(entered, Some(open.len()));
-                    let other = self.uses.get(&entered).map(|to| (*to, true));
-                    open.push((entered, self.near(entered).into_iter().chain(other).collect::<Vec<_>>(), last_use));
-                }
-                let depth = open.len().saturating_sub(1);
-                let Some((at, todo, last_use)) = open.last_mut() else { break };
-                match todo.pop() {
-                    Some((next, shown)) => {
-                        let edge = if shown { Some((*at, depth)) } else { *last_use };
-                        match met.get(&next) {
-                            None => to = Some((next, edge)),
-                            Some(Some(start)) => {
-                                // Containment can close a cycle after the last `<use>` on the path.
-                                if let Some((link, _)) = edge.filter(|(_, from)| from >= start) {
-                                    circular.insert(link);
-                                }
-                            }
-                            Some(None) => {}
-                        }
-                    }
-                    None => {
-                        met.insert(*at, None);
-                        open.pop();
-                    }
+    /// The copied `<use>`s that lead back to art around them, searching from the elements `first`. `None` when
+    /// that takes too long to find.
+    fn circles(&self, first: &[Place]) -> Option<HashSet<Place>> {
+        let mut written: Vec<Place> = vec![];
+        for (at, file) in self.files.iter().enumerate() {
+            written.extend((0..file.elements.len()).filter(|n| file.is_written(*n)).map(|n| (at, n)));
+        }
+        let numbers: HashMap<Place, usize> = written.iter().enumerate().map(|(n, place)| (*place, n)).collect();
+        let mut graph = Graph::new(written.len(), MAX_LINKS);
+        for (from, place) in written.iter().enumerate() {
+            graph.name(from, self.element(*place).map_or("", |(_, element)| element.name.as_str()));
+            for (to, way) in self.leads_to(*place) {
+                if let Some(to) = numbers.get(&to) {
+                    graph.lead(from, *to, way);
                 }
             }
         }
-        circular
+        let starts: Vec<usize> = first.iter().filter_map(|place| numbers.get(place).copied()).collect();
+        let circular = graph.leading_back(&starts, MAX_STEPS)?;
+        Some(circular.into_iter().filter_map(|n| written.get(n).copied()).collect())
     }
 
     /// The id the element at `place` is copied under.
@@ -735,7 +808,7 @@ impl Art<'_> {
     fn write(&self, place: Place, around: Option<&str>, out: &mut String) {
         let Some((file, element)) = self.element(place) else { return };
         let taken = file.taken.contains(&place.1);
-        if !taken && !file.around.contains(&place.1) {
+        if !file.is_written(place.1) {
             return;
         }
         let passed_on;
@@ -821,5 +894,39 @@ impl Art<'_> {
             file.image(element, link)
         };
         self.files.iter().flat_map(|file| file.taken.iter().filter_map(move |n| image(file, n))).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_doc::LinkInfo;
+
+    /// An id ends at a space, a quote or a `)`, and a `url(#` in it starts no other id: the ids of any value
+    /// are no longer than the value together.
+    #[test]
+    fn ids_in_a_value_do_not_overlap() {
+        let ids = |value: &str| url_ids(value).map(|id| value[id].to_string()).collect::<Vec<_>>();
+        assert_eq!(ids("fill:url(#a);stroke:URL( '#b' ) #c"), ["a", "b"]);
+        assert_eq!(ids("url(#url(#a) url(#b)"), ["url(#a", "b"]);
+        let nested = "url(#".repeat(1_000);
+        assert_eq!(ids(&nested), [&nested[5..]]);
+    }
+
+    /// A file whose `<use>`s nest too deep isn't read, and the selector tests made to find that count toward the
+    /// limits on the files.
+    #[test]
+    fn a_file_nested_too_deep_counts_toward_the_limits() {
+        // Each group shows the one before it: the last one, which nests the deepest, is measured first.
+        let chain: String = (1..=super::super::MAX_ELEMENT_DEPTH).map(|n| format!(r##"<g id="a{n}"><use href="#a{}"/></g>"##, n - 1)).collect();
+        let rects = "<rect/>".repeat(9);
+        let deep = format!(r#"<svg xmlns="{SVG_NS}"><style>g rect{{fill:red}}</style>{rects}{chain}{rects}</svg>"#);
+        let read = |path: &str| Some((deep.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let mut art = Art::new("", &opts);
+        assert!(art.read("/art/deep.svg").is_none());
+        assert!(!art.stopped);
+        let Cost { tests, rule_tests, .. } = art.spent;
+        assert!(tests + rule_tests > 0);
     }
 }
