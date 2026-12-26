@@ -704,14 +704,13 @@ fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
     assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
 
-    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
-    let (render, slices) = opening(&mut app, &natural);
-    let (_, image) = render.unwrap();
     // The nib paints 10 pt to each side of the line, from 130 to 170 pt down.
-    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
-    let covered = slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let covered = web_slices(&mut app).iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
     let nib = egui::Rect::from_min_max(egui::pos2(190.0, 130.0), egui::pos2(210.0, 170.0));
     assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let (_, image) = render_for(&mut app, &natural).unwrap();
+    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
 }
 
 /// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
@@ -732,8 +731,7 @@ fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clic
     app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
     let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
     let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
-    let (render, slices) = opening(&mut app, &natural);
-    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+    let (laid_out, image) = (covered(&web_slices(&mut app)), render_for(&mut app, &natural).unwrap().1);
 
     let view = ViewInfo::default();
     app.session.select_tool("dimension", view).unwrap();
@@ -756,10 +754,9 @@ fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clic
     let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
     assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
 
-    let (render, slices) = opening(&mut app, &natural);
-    let drawn = render.unwrap().1;
+    let now = covered(&web_slices(&mut app));
+    let drawn = render_for(&mut app, &natural).unwrap().1;
     assert_eq!((drawn.width, drawn.height), (image.width, image.height));
-    let now = covered(&slices);
     assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
     assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
 }

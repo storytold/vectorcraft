@@ -646,24 +646,29 @@ impl Session {
 
 // ---------- the pipeline ----------
 
-/// The region an export of `doc` covers and its pixels per point. `drawn` is `doc` as the export draws
-/// it, without template sublayers. The slices are those of `doc`, also on objects that `drawn` leaves
-/// out.
-fn region(doc: &Document, drawn: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64), String> {
+/// The region an export covers and its pixels per point.
+pub fn region(doc: &Document, s: &WebSettings) -> std::result::Result<(Rect, f64), String> {
+    region_of(doc, s, art_measured(doc, s))
+}
+
+/// The art of `doc` as the image draws it, when the region follows it: with `clip_to_artboard` off.
+fn art_measured(doc: &Document, s: &WebSettings) -> Option<Rect> {
+    if s.clip_to_artboard {
+        return None;
+    }
+    // Drawing the image reads the placed files, whose brush art the region holds.
+    vectorcraft_render::encode::read_output_bounds(doc)
+}
+
+/// [`region`] with the art as [`art_measured`] gives it. The slices are those of `doc`, also on objects
+/// in template sublayers, which the art leaves out.
+fn region_of(doc: &Document, s: &WebSettings, art: Option<Rect>) -> std::result::Result<(Rect, f64), String> {
     let r = if s.clip_to_artboard {
         let i = s.artboard.unwrap_or(0);
         doc.artboards.get(i).map(|a| a.rect).ok_or_else(|| format!("no artboard {i} (0-based; the document has {})", doc.artboards.len()))?
     } else {
-        // The auto slices of `doc` can reach template art, which the image leaves out.
-        let slices = if s.slices == SliceScope::None {
-            vec![]
-        } else {
-            drawn.slice_layout().into_iter().chain(doc.slice_layout().into_iter().filter(|a| a.id.is_some())).collect()
-        };
-        slices
-            .iter()
-            .fold(vectorcraft_render::encode::output_bounds(drawn), |acc, a| craft_geom::union_opt(acc, Some(a.rect)))
-            .ok_or("nothing to save: the document has no visible art")?
+        let slices = if s.slices == SliceScope::None { vec![] } else { doc.slice_layout(|_| art) };
+        slices.iter().fold(art, |acc, a| craft_geom::union_opt(acc, Some(a.rect))).ok_or("nothing to save: the document has no visible art")?
     };
     let scale = match (s.width, s.height, s.percent) {
         (Some(w), _, _) => f64::from(w) / r.width(),
@@ -685,6 +690,8 @@ pub struct WebRender {
     pub region: Rect,
     /// Pixels per point.
     pub scale: f64,
+    /// The art as measured for `region`, when it follows the art.
+    art: Option<Rect>,
 }
 
 /// Draw what `s` exports of `doc` (template layers left out; on white when the document's
@@ -694,7 +701,8 @@ pub struct WebRender {
 pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result::Result<WebRender, String> {
     let doc = doc.without_edit_modes();
     let drawn = doc.without_template_sublayers();
-    let (region, scale) = region(&doc, &drawn, s)?;
+    let art = art_measured(&drawn, s);
+    let (region, scale) = region_of(&doc, s, art)?;
     let doc = drawn;
     let filled = (s.clip_to_artboard && s.include_artboard_fill).then(|| doc.with_artboard_fills([s.artboard.unwrap_or(0)])).flatten();
     let doc = filled.as_ref().unwrap_or(&doc);
@@ -710,7 +718,7 @@ pub fn render(doc: &Document, s: &WebSettings, rich_black: bool) -> std::result:
         ..Default::default()
     };
     let img = vectorcraft_render::Renderer::new().render_region_with(doc, region, scale, &opts);
-    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale })
+    Ok(WebRender { rgba: img.to_straight(), width: img.width, height: img.height, region, scale, art })
 }
 
 /// One entry of a palette format's colour table.
@@ -1119,11 +1127,13 @@ struct Cell<'a> {
     px: [u32; 4],
 }
 
-/// The slices of `doc` as laid out ([`vectorcraft_render::encode::slice_layout`]) for [`cells`]; none
-/// when `s` saves one image. Taken before [`render`], whose drawing can read placed files that change
-/// the layout: the image's region and `slice.list` are measured without them.
-fn areas(doc: &Document, s: &WebSettings) -> Vec<SliceArea> {
-    if s.slices == SliceScope::None { vec![] } else { vectorcraft_render::encode::slice_layout(doc) }
+/// The slices of `doc` as laid out for `s` and its image `r`: none when `s` says none.
+fn slice_areas(doc: &Document, s: &WebSettings, r: &WebRender) -> Vec<SliceArea> {
+    match r.art {
+        _ if s.slices == SliceScope::None => vec![],
+        Some(art) => doc.slice_layout(|_| Some(art)),
+        None => vectorcraft_render::encode::output_slice_layout(doc),
+    }
 }
 
 /// The slices of `doc` that get cells (`selected`: the selected slice ids for
@@ -1185,8 +1195,8 @@ const IMAGES: &str = "images";
 /// slice (`images/<slice name>.<ext>`), and with HTML output the page (`<stem>.html`, its image in
 /// `images/`). The page comes first. `rich_black` is [`render`]'s.
 pub fn export_files(doc: &Document, selected: &[NodeId], s: &WebSettings, rich_black: bool, stem: &str) -> std::result::Result<WebFiles, String> {
-    let areas = areas(doc, s);
     let r = render(doc, s, rich_black)?;
+    let areas = slice_areas(doc, s, &r);
     let cells = cells(&areas, selected, s, &r)?;
     let ext = s.format.ext();
     let html = s.output == WebOutput::Html;
@@ -1472,9 +1482,10 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let areas = areas(doc, settings);
     let (r, mut warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;
-    let cells = if count_images || slice.is_some() {
+    let look_up = count_images || slice.is_some();
+    let areas = if look_up { slice_areas(doc, settings, &r) } else { vec![] };
+    let cells = if look_up {
         let selected = super::slices::selected_slices(doc, &st.selection);
         cells(&areas, &selected, settings, &r).map_err(|e| bad(cmd, e))?
     } else {
@@ -1910,8 +1921,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let uncut_before = uncut_strokes();
-    let areas = areas(doc, &settings);
     let (r, mut warnings) = render_with_warnings(|| render(doc, &settings, rich)).map_err(|e| bad(O, e))?;
+    let areas = slice_areas(doc, &settings, &r);
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
     let image_cells: Vec<&Cell> =

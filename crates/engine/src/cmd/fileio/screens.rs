@@ -19,7 +19,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param, switch_or};
 use super::encode::{HELD_BYTES, add_note, single_artboard};
-use super::export::{export_crop, export_reads, isolated, selected_artwork, without_artboards};
+use super::export::{OutputCrops, export_crop, export_reads, selected_artwork, without_artboards};
 use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::{
@@ -413,7 +413,7 @@ struct Item {
     region: Rect,
     /// Full Document: what a PDF row writes (every artboard of the document).
     every_artboard: Option<Arc<Document>>,
-    /// Does `doc` hold the art of an asset, a layer or the selection alone ([`isolated`])?
+    /// Does `doc` hold the art of an asset, a layer or the selection alone ([`OutputCrops::isolated`])?
     alone: bool,
     /// Where the effects in `doc` draw, shared by its artboards ([`board_document`]).
     drawn: Arc<OnceLock<super::save::DrawnBoxes>>,
@@ -1891,12 +1891,26 @@ fn items(
     rows: &[Row],
     art: bool,
 ) -> Result<Vec<Item>> {
+    // The objects of a layer that are cut out for its file.
+    let layer_art = |id: u64| {
+        let mut art = vec![];
+        crate::cmd::assets::art_under(doc, NodeId(id), &mut art);
+        art
+    };
+    // Without the Full Document or artboards, the crops of the objects cut out.
+    let cut_out: Option<Vec<NodeId>> = match (&o.assets, &o.layers) {
+        _ if !art || o.full_document => None,
+        (Some(ids), _) => Some(ids.iter().filter_map(|id| doc.asset(*id)).flat_map(|a| a.nodes.iter().copied()).collect()),
+        (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
+        (None, None) => selection.map(|_| selected.to_vec()),
+    };
+    let crops = cut_out.map(|ids| OutputCrops::of(doc, &ids));
     // The art of `ids` alone, as an item named `name`.
     let alone = |ids: &[NodeId], name: &str| -> Option<(Arc<Document>, Rect)> {
-        if !art {
+        let Some(crops) = &crops else {
             return Some((doc.clone(), Rect::ZERO));
-        }
-        isolated(doc, &doc.paint_order(ids.iter().copied()), name).map(|(d, r)| (Arc::new(d), r))
+        };
+        crops.isolated(&doc.paint_order(ids.iter().copied()), name).map(|(d, r)| (Arc::new(d), r))
     };
     // Each item's stem follows Windows' file-naming rules, and no two items share one, compared as
     // the item folders are (`fold`).
@@ -1918,8 +1932,8 @@ fn items(
         // SVG of one artboard takes the artboard's name as its title (#3544), and this one stands
         // for the whole document.
         let (whole, region) = if art && rows.iter().any(|r| r.format.id != "pdf") {
-            let bounds =
-                vectorcraft_render::encode::output_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
+            let bounds = crate::cmd::place::document::measured_full(doc, vectorcraft_render::encode::read_output_bounds)
+                .ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
             (Arc::new(single_artboard(doc, bounds, &doc.title)), bounds)
         } else {
             (doc.clone(), Rect::ZERO)
@@ -1948,10 +1962,8 @@ fn items(
         let mut pieces = vec![];
         for id in ids {
             let layer = doc.node(NodeId(*id)).filter(|n| n.is_layer()).ok_or_else(|| bad(C, format!("no layer {id} (see layer.list)")))?;
-            let mut art = vec![];
-            crate::cmd::assets::art_under(doc, layer.id, &mut art);
             let name = layer.display_name();
-            let (d, r) = alone(&art, &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
+            let (d, r) = alone(&layer_art(*id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
             pieces.push((name, d, Some(0), r));
         }
         if pieces.is_empty() {

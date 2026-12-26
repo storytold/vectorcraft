@@ -207,7 +207,7 @@ impl RasterSizes {
     fn for_document(doc: &vectorcraft_doc::Document) -> Self {
         let size = |rect: craft_geom::Rect| [rect.width(), rect.height()];
         Self {
-            artwork: fileio::export_art_bounds(doc, "png").map(size),
+            artwork: fileio::output_art_bounds(doc, "png").map(size),
             artboards: doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
         }
     }

@@ -16920,8 +16920,8 @@ With Use Preview Bounds off, these commands measure the paths. The three Align c
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
 inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
-of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of up to 4,096 symbol
-instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art of the rest from
+of a brushed stroke, except in HP-GL, DXF and DWG. Each top-level layer is measured on its own: up to 4,096 symbol
+instances, inline graphics, placed files, blends, envelopes and repeats have their brush art evaluated. The measurement estimates the brush art of the rest from
 their sources, so a brush with random variation can paint past the crop there. Fit to Artwork Bounds measures a
 brushed stroke by its width, and leaves room for the brush art of the brushed strokes in a blend, envelope or repeat.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
@@ -20654,8 +20654,8 @@ only `category` when given, else every category) and the package report write.
 Object → Slice cuts the art into the pieces web output saves. User slices are rectangles of their own (ids from the
 object id counter); `object.slice.make` turns the selected objects into object slices, whose slice follows the
 object's bounds; auto slices fill what no other slice covers (the artboards with Clip to Artboard on, the default,
-else the slices and the art with its brush art and effects). `slice.list` returns every slice as laid out,
-numbered left to right and top to bottom: `{number, id (null for auto slices), source: user|object|auto, name, x, y,
+else the slices and what the art draws, brush art and effects included; template layers do not count). `slice.list`
+returns every slice as laid out, numbered left to right and top to bottom: `{number, id (null for auto slices), source: user|object|auto, name, x, y,
 width, height, options, selected}`, plus `clipToArtboard`, `hidden` and `locked`.
 
 An object slice can belong to a layer too, and targeting the layer in the Layers panel selects that slice
@@ -20810,7 +20810,7 @@ Batch exports (#1935):
 `document.exportEps` (also `document.export` / `export` with format `eps`) writes Encapsulated PostScript: a DSC header
 (`%!PS-Adobe-3.0 EPSF-3.0`, `%%BoundingBox`, `%%HiResBoundingBox`, `%%LanguageLevel`, spot colours as
 `%%DocumentCustomColors`), then the page. Without `useArtboards` the file covers the visible art, brush art included
-(estimated past 4,096 placements, as the crop of Export Selection is), its bounding box y up
+(estimated past 4,096 placements in one top-level layer, as the crop of Export Selection is), its bounding box y up
 from the first artboard's bottom-left corner; `useArtboards: true` (or `range`, `artboards`, `artboard`) writes one file
 per artboard, `{stem}_{artboard}.eps`, each bounded by its artboard. When it writes two or more artboards, it also
 writes a central file first under the path's own name, `{stem}.eps`: the whole document, bounded by the visible art as
@@ -22169,7 +22169,8 @@ says when CSS can't describe the art exactly (`unsupported`: other shapes, image
 written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. A rule has
 `left` and `top` only with `position: true`, and no `width` and `height` with `dimensions: false`. For rasterized art
 these are the position and size of the picture, effects and brush art included; `left` and `top` start at the artboard
-that holds the center of the object's art, measured without brush art.
+that holds the center of the object's art, effects included, measured without brush art. When no artboard holds it, they
+start at the first artboard, and in a document without artboards at the document's origin.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With

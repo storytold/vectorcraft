@@ -432,8 +432,12 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
 /// How many times the draft tests tried to read `draft-3d-missing` again.
 static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The files the draft tests read again; `draft-3d-missing` cannot be read.
+/// The files the draft tests read again; `draft-3d-missing` cannot be read. `read-drawn-files-links`
+/// is read again only at `/art/moved.vectorcraft`.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key == "read-drawn-files-links" {
+        return (p.link.path == "/art/moved.vectorcraft").then(|| b"nib".to_vec());
+    }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return None;
@@ -1724,6 +1728,195 @@ fn installing_a_plugin_used_in_a_placed_document_in_brush_art_filters_its_raster
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
     installing_the_placed_plugin_filters_again(&d, "a placed document in brush art");
+}
+
+/// The files drawing shows are read, one in the art of a brush included; a hidden object's is not.
+#[test]
+fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let (brushed, hidden) = ("read-drawn-files-brush", "read-drawn-files-hidden");
+    let mut d = Document::new(100.0, 100.0);
+    for key in [brushed, hidden] {
+        d.images.insert(key.into(), ImageBlob::new("application/json", key.as_bytes().to_vec()));
+    }
+    let art = placed_node(d.alloc_id().0, brushed, 40.0, 20.0, Affine::IDENTITY);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let mut unseen = placed_node(d.alloc_id().0, hidden, 40.0, 20.0, Affine::IDENTITY);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    d.insert(Some(l), 0, unseen).unwrap();
+
+    let read = |key: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, key, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(!read(brushed) && !read(hidden), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(read(brushed), "the brush draws it");
+    assert!(!read(hidden), "nothing draws it");
+}
+
+/// The brush art of a placed file in a hidden layer paints over the orange on the layer below: with
+/// its own blend mode it is a layer of its own in the first PSD, before anything read the file.
+#[test]
+fn a_psd_splits_out_the_blending_brush_art_of_a_file_in_a_hidden_layer_not_read_yet() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let key = "psd-hidden-nib";
+    let mut d = Document::new(100.0, 60.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"nib hidden".to_vec()));
+    let orange = Appearance::basic(Paint::solid(Color::rgb8(255, 128, 0)), Paint::None, 0.0);
+    let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 60.0)), orange);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, below).unwrap();
+    // The 20 pt nib on the left edge of the file, at x 57, paints to x 47.
+    let mut placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((57.0, 20.0)));
+    placed.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut shading = Node::layer(d.alloc_id(), "Shading", vectorcraft_doc::LayerColor::Preset(1));
+    shading.visible = false;
+    shading.children_mut().unwrap().push(Arc::new(placed));
+    d.layers.push(Arc::new(shading));
+
+    let psd = encode::psd::PsdOptions { hidden_layers: true, embed_icc: false, ..Default::default() };
+    let opts = encode::RasterExportOptions { psd, ..Default::default() };
+    let (file, report) = Renderer::new().export_psd(&d, Rect::new(0.0, 0.0, 100.0, 60.0), &opts).unwrap();
+    assert!(file.windows(8).any(|w| w == b"8BIMmul "), "no layer multiplies");
+    assert!(report.lost.is_empty(), "{:?}", report.lost);
+}
+
+/// A placed file that shows one file twice, first through a link it can't be read by: the second link
+/// is tried too.
+#[test]
+fn read_drawn_files_tries_each_link_to_a_nested_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let (outer, nested) = ("read-drawn-files-outer", "read-drawn-files-links");
+    let broken = placed_node(2, nested, 40.0, 20.0, Affine::IDENTITY);
+    let mut moved = placed_node(3, nested, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &mut moved.kind else { panic!("a placed document") };
+    p.link.path = "/art/moved.vectorcraft".into();
+    let p = p.clone();
+    let mut file = Document::new(40.0, 20.0);
+    file.images.insert(nested.into(), preview_only_doc(nested).images[nested].clone());
+    let art = Node::group(NodeId(4), vec![Arc::new(broken), Arc::new(moved)]);
+
+    let mut d = doc_with(outer, b"outer");
+    let bytes = d.images[outer].bytes.clone();
+    let NodeKind::PlacedDocument(shown) = placed_node(50, outer, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+    d.keep_placed_read(&shown, bytes, (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let _reads = d.use_prepared_placed_reads();
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_none(), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(vectorcraft_doc::placed_document::read_cached(&p).is_some(), "the link that works is not tried");
+}
+
+/// Files in the art of brushes that only a hidden path, a path in a hidden group or one in a template
+/// layer draws with are not read, nor is a hidden object's file in the art of a brush that is drawn.
+#[test]
+fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let uses = ["shown", "hidden-path", "hidden-group", "template-layer", "hidden-blend-key"];
+    let key = |name: &str| format!("read-drawn-files-unseen-{name}");
+    let mut d = Document::new(100.0, 100.0);
+    for name in uses.iter().chain(&["hidden-in-brush", "in-disabled-mask"]) {
+        d.images.insert(key(name), ImageBlob::new("application/json", key(name).into_bytes()));
+    }
+    let brushes = uses.map(|name| {
+        let mut art = placed_node(d.alloc_id().0, &key(name), 40.0, 20.0, Affine::IDENTITY);
+        if name == "shown" {
+            let mut unseen = placed_node(d.alloc_id().0, &key("hidden-in-brush"), 40.0, 20.0, Affine::IDENTITY);
+            unseen.visible = false;
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(unseen)]);
+            // A brush draws its art whether or not the art itself is hidden.
+            art.visible = false;
+        }
+        Brush { name: name.into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }
+    });
+    vectorcraft_brush::store(&mut d, &brushes);
+    let [shown, mut hidden, in_group, in_template, mut key_path] = uses.map(|name| {
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().brush = Some(name.into());
+        Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance)
+    });
+    hidden.visible = false;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(in_group)]);
+    group.visible = false;
+    let mut sublayer = Node::layer(d.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(1));
+    let NodeKind::Layer { template, children, .. } = &mut sublayer.kind else { panic!("a layer") };
+    *template = true;
+    children.push(Arc::new(in_template));
+    key_path.visible = false;
+    let black = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    let mut other_key = Node::path(d.alloc_id(), shapes::line((20.0, 80.0).into(), (80.0, 80.0).into()), black);
+    let mask_art = placed_node(d.alloc_id().0, &key("in-disabled-mask"), 40.0, 20.0, Affine::IDENTITY);
+    let mask = vectorcraft_doc::OpacityMask { disabled: true, ..vectorcraft_doc::OpacityMask::new(mask_art, true) };
+    other_key.extras_mut().mask = Some(Box::new(mask));
+    let keys = vec![Arc::new(key_path), Arc::new(other_key)];
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+    let l = d.layers[0].id;
+    for n in [shown, hidden, group, sublayer, blend] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+
+    placed_document::read_drawn_files(&d);
+    let read = |name: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, &key(name), 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(read("shown"), "the brush of a visible path draws it");
+    assert!(read("hidden-blend-key"), "the steps of a blend draw the brush of its hidden key");
+    for name in ["hidden-path", "hidden-group", "template-layer", "hidden-in-brush", "in-disabled-mask"] {
+        assert!(!read(name), "nothing draws {name}");
+    }
+}
+
+/// A hidden placed file counts for the size of the art in a group with a Transform effect, whose
+/// reference box holds all its members, and in the art of a brush drawn with, and not in a plain
+/// group or a hidden one. The crop of an export counts them all.
+#[test]
+fn hidden_placed_files_are_measured_where_a_geometry_effect_counts_them() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut unseen_art = placed_node(d.alloc_id().0, "in-brush", 40.0, 20.0, Affine::IDENTITY);
+    unseen_art.visible = false;
+    let art = Node::group(d.alloc_id(), vec![Arc::new(unseen_art)]);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let names = ["shown", "in-plain-group", "in-transformed-group", "in-hidden-group"];
+    let [shown, plain, mut transformed, mut unseen] = names.map(|name| {
+        let mut n = placed_node(d.alloc_id().0, name, 40.0, 20.0, Affine::IDENTITY);
+        n.visible = name == "shown";
+        Node::group(d.alloc_id(), vec![Arc::new(n)])
+    });
+    let double = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+    transformed.appearance.effects.push(double.clone());
+    unseen.appearance.effects.push(double);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    for n in [shown, plain, transformed, unseen, brushed] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let sorted = |keys: std::collections::HashSet<String>| {
+        let mut keys: Vec<String> = keys.into_iter().collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(sorted(encode::measured_placed_keys(&d)), ["in-brush", "in-transformed-group", "shown"]);
+    assert_eq!(sorted(encode::held_placed_keys(&d)), ["in-brush", "in-hidden-group", "in-plain-group", "in-transformed-group", "shown"]);
 }
 
 /// A path with a whole-object effect filled with a pattern whose art is a placed document filters

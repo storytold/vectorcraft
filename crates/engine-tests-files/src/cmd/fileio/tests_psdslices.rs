@@ -245,7 +245,7 @@ fn version_6_slices_open_as_user_slices_with_their_options() {
             // An Image slice's cell text isn't kept; a background with no alpha is the matte.
             assert_eq!((got[3].1.text.as_str(), got[3].1.background.as_str()), ("", "matte"));
             // Web output lays them out with auto slices around them.
-            let layout = s.doc().unwrap().doc.slice_layout();
+            let layout = vectorcraft_render::encode::slice_layout(&s.doc().unwrap().doc);
             assert_eq!(layout.iter().filter(|a| a.source == vectorcraft_doc::SliceSource::User).count(), 4);
             assert!(layout.iter().any(|a| a.source == vectorcraft_doc::SliceSource::Auto));
         }
@@ -584,7 +584,7 @@ fn an_opened_files_slices_survive_a_psd_export() {
         order(&mut got);
         order(&mut want);
         assert_eq!(got, want);
-        let layout = again.doc().unwrap().doc.slice_layout();
+        let layout = vectorcraft_render::encode::slice_layout(&again.doc().unwrap().doc);
         assert!(layout.iter().any(|a| a.source == vectorcraft_doc::SliceSource::Auto));
         assert_eq!(s.execute("document.psdInfo", &json!({"dataBase64": b64(&out)})).unwrap()["slices"], json!(3));
     }

@@ -923,15 +923,27 @@ pub(super) enum OutputArt<'a> {
     Editable,
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
+    /// All the art but the placed documents whose keys are not given.
+    Placed(&'a std::collections::HashSet<String>),
 }
 
 impl OutputArt<'_> {
     pub(super) fn includes_all(self) -> bool {
-        !matches!(self, Self::Visible)
+        matches!(self, Self::All | Self::Editable | Self::AllWithReadableLinks(_))
     }
 
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
-        self.includes_all() || (mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template())
+        match self {
+            Self::All | Self::Editable | Self::AllWithReadableLinks(_) => true,
+            Self::Visible => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
+            Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
+        }
+    }
+
+    /// The art to prepare in the files that placed documents show. The keys of [`Self::Placed`] are
+    /// those of the document that places them, so all the art in the files counts.
+    pub(super) fn in_placed_files(self) -> Self {
+        if matches!(self, Self::Placed(_)) { Self::All } else { self }
     }
 }
 

@@ -127,9 +127,10 @@ pub struct CanvasCache {
     pub fill_worker: Option<render_worker::Worker>,
     pub worker: Option<render_worker::Worker>,
     pub worker_started: bool,
-    /// The slices as laid out for (document uid, revision): the canvas draws them every frame.
+    /// The slices as laid out for the document revision and what the art draws with from outside
+    /// the document: the canvas draws them every frame.
     pub slices: Option<SliceCache>,
-    /// The brush art and effects the auto slices of [`Self::slices`] hold.
+    /// The art the auto slices of [`Self::slices`] cover, brush art and effects included.
     pub slice_reach: Option<SliceReach>,
     /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
@@ -475,7 +476,8 @@ pub struct SliceKey {
 
 /// [`CanvasCache::slice_reach`]: [`vectorcraft_render::encode::slice_reach`] of a document, which
 /// measures all of its art. A selection change keeps it, and an interaction, whose every step is a
-/// new document, measures it again only when it ends.
+/// new document, measures it again when it ends; its steps measure only when nothing was measured
+/// before it, when the inputs changed or when the reach did not hold the art.
 pub struct SliceReach {
     pub uid: u64,
     pub doc: std::sync::Weak<vectorcraft_doc::Document>,
@@ -483,7 +485,7 @@ pub struct SliceReach {
     /// ([`vectorcraft_render::effects::stroke::trim_key`]), the plug-ins, the fonts and the placed
     /// files read.
     pub inputs: [u64; 4],
-    /// The art by its stroke widths ([`vectorcraft_doc::Document::art_bounds`]) at the time.
+    /// The art shown at the time by its stroke widths, without effects and brush art.
     pub art: Option<craft_geom::Rect>,
     pub reach: Option<craft_geom::Rect>,
 }

@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, WebOutput, WebRender, WebSettings};
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
@@ -214,10 +213,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let st = app.session.active().ok_or("no document")?;
         (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     };
+    let slices = web_slices(app);
     // The dialog sizes the output against the image at 100%.
     let natural = WebSettings { width: None, height: None, percent: None, ..s.clone() };
-    let (render, slices) = opening(app, &natural);
-    let (size, original) = match render {
+    let (size, original) = match render_for(app, &natural) {
         Ok((key, r)) => {
             let texture = original_texture(&ctx, &key, &r);
             app.web_export.original = Some(texture);
@@ -254,22 +253,20 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The image for `natural` and the document's slices, as the dialog opens with them. The slices are
-/// laid out after the image is drawn: drawing reads the placed files not read yet, whose brush art
-/// can move the slices that Save cuts. Like the image, they are those of the document laid out in the
-/// fonts now ([`vectorcraft_engine::Session::with_layout_now`]).
-fn opening(app: &mut VectorcraftApp, natural: &WebSettings) -> (Rendered, Vec<WebSlice>) {
-    let render = render_for(app, natural);
-    let areas =
-        app.session.with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::slice_layout(&st.doc)).unwrap_or_default());
-    let slices = areas
+/// The active document's slices as Save cuts them ([`vectorcraft_render::encode::output_slice_layout`]).
+/// Like the image, they are those of the document laid out in the fonts now
+/// ([`vectorcraft_engine::Session::with_layout_now`]).
+fn web_slices(app: &mut VectorcraftApp) -> Vec<WebSlice> {
+    let areas = app
+        .session
+        .with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::output_slice_layout(&st.doc)).unwrap_or_default());
+    areas
         .iter()
         .map(|a| {
             let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
             WebSlice::new(a.number as u32, rect)
         })
-        .collect();
-    (render, slices)
+        .collect()
 }
 
 /// The remembered settings (the defaults when none are remembered) on the document's active
@@ -441,23 +438,15 @@ pub(super) fn art_key(app: &VectorcraftApp) -> String {
     })
 }
 
-/// A rendering with its [`render_key`], or why there is none.
-type Rendered = Result<(String, Arc<WebRender>), String>;
-
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
-fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Rendered {
+fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
     let look = Look::of(app);
     let key = render_key(app, s, look).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let render = app.session.with_layout_now(|session| {
             let st = session.active().ok_or("no document")?;
-            let draw = || with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
-            let reads = reads_revision();
-            let render = draw();
-            // Drawing reads the placed files not read yet, and their brush art can widen an image of the
-            // art's size: it is drawn again at the size Save gives it.
-            if !s.clip_to_artboard && reads_revision() != reads { draw() } else { render }
+            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
         });
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
@@ -753,7 +742,7 @@ fn rename_preset(app: &mut VectorcraftApp, from: &str, to: &str) -> Result<Value
 
 /// Whether the active document has slices.
 fn has_slices(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| !st.doc.slice_layout().is_empty())
+    app.session.active().is_some_and(|st| !st.doc.slice_ids().is_empty())
 }
 
 /// The `webExport.optimizeToFileSize` params: `options`, the desired size and, with slices, what it covers.

@@ -14,9 +14,9 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lob
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
-    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads,
-    check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_crop, export_screens, image_maps, lossy_source, mesh_file_names,
-    mesh_files_in, replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads,
+    check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, image_maps, lossy_source, mesh_file_names, mesh_files_in,
+    replaced, replaces_reply, safe_file_name, screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -637,11 +637,16 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
+    if d.assets.is_empty() {
+        return Ok(json!({ "assets": [] }));
+    }
+    let nodes: Vec<NodeId> = d.assets.iter().flat_map(|a| a.nodes.iter().copied()).collect();
+    let crops = OutputCrops::of(d, &nodes);
     let rows: Vec<Value> = d
         .assets
         .iter()
         .map(|a| {
-            let bounds = export_crop(d, &a.nodes);
+            let bounds = crops.crop(&a.nodes);
             json!({
                 "id": a.id,
                 "name": a.name,
