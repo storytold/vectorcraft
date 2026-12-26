@@ -60,7 +60,7 @@ fn own(n: XNode, name: &str) -> Option<svgtypes::Transform> {
 }
 
 /// The link of element `n`: its `href`, which wins over `xlink:href`.
-fn href<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
+pub(super) fn href<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let href = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
     href(None).or_else(|| href(Some(XLINK_NS)))
 }

@@ -8,7 +8,7 @@
 //! our export writes, so export → import keeps the effects.
 
 use craft_svg::tree::usvg;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Vec2};
@@ -18,7 +18,7 @@ use craft_svg::tree::usvg::filter::{
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
-use vectorcraft_doc::Effect;
+use vectorcraft_doc::{Document, Effect};
 
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
 /// (filters composite normally; the mode comes back on import).
@@ -46,6 +46,10 @@ pub(crate) struct Source {
     primitives: Vec<String>,
     order: usize,
     styled: bool,
+    /// The bytes of its XML that are the data URLs of files it links to.
+    held: usize,
+    /// The names of those files.
+    files: Vec<Arc<str>>,
     name: std::cell::OnceCell<Option<String>>,
     forms: std::cell::OnceCell<Option<Vec<String>>>,
 }
@@ -65,9 +69,14 @@ impl Source {
 /// Each `<filter>` element with an id, as written, by id, with the document's style sheets read
 /// once for all of them. A source is checked and read by usvg only when art uses it, once.
 /// `markers` is the text with its data URLs left out ([`super::depth::prescan`]). `href` gives the
-/// href, as written, of each key the prepass wrote in place of an `<feImage>` href
-/// ([`super::files::Files::data_href`]): the source holds that href.
-pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&str) -> Option<Arc<str>>) -> HashMap<String, Source> {
+/// href of each key the prepass wrote in place of an `<feImage>` href, as written or as the data URL
+/// of the file it links to, with that file's name ([`super::files::Files::data_href`]): the source
+/// holds that href.
+pub(super) fn sources(
+    xml: &roxmltree::Document,
+    markers: &str,
+    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+) -> HashMap<String, Source> {
     if !markers.contains("<filter") && !markers.contains(":filter") {
         return HashMap::new();
     }
@@ -79,19 +88,26 @@ pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&s
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let xml = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let (xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
-            Some((id, Source { xml, primitives, order, styled, ..Default::default() }))
+            Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
         })
         .collect()
 }
 
 /// `xml`, the text of filter `n` ([`vectorcraft_effects::svg_filter::element_xml`]), with each
-/// `<feImage>` href that `href` gives a written href for put back as written, XML-escaped.
-fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) -> Option<Arc<str>>) -> String {
+/// `<feImage>` href that is a key replaced by the href that `href` gives for it, XML-escaped, and the
+/// bytes and the names of those that are files'.
+fn hrefs_as_written(
+    n: roxmltree::Node,
+    mut xml: String,
+    href: &impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
+) -> (String, usize, Vec<Arc<str>>) {
+    let mut held = 0;
+    let mut files = vec![];
     // `element_xml` adds namespace declarations to the start tag only, ahead of every child.
     let (start, end) = (n.range().start, n.range().end);
-    let Some(shift) = xml.len().checked_sub(end - start) else { return xml };
+    let Some(shift) = xml.len().checked_sub(end - start) else { return (xml, held, files) };
     let mut written: Vec<_> = n
         .descendants()
         .filter(|p| p.is_element() && p.tag_name().name() == "feImage")
@@ -105,12 +121,16 @@ fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) ->
         })
         .collect();
     written.sort_by_key(|(r, ..)| std::cmp::Reverse(r.start));
-    for (r, key, h) in written {
+    for (r, key, (h, file)) in written {
         if xml.get(r.clone()) == Some(key) {
             xml.replace_range(r, &crate::xml_escape(&h));
+            if let Some(file) = file {
+                held += h.len();
+                files.push(file);
+            }
         }
     }
-    xml
+    (xml, held, files)
 }
 
 /// The element name of primitive `k` (`feGaussianBlur`).
@@ -155,15 +175,79 @@ pub(super) fn kept(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String
     filters
         .iter()
         .map(|filter| {
-            // A filter styled by the document is left out rather than drawn differently.
-            let source = source_of(filter, sources).filter(|s| !s.styled)?;
-            let mut params = json!({ "name": source.name()?, "xml": source.xml, "scale": space.scale, "origin": space.origin });
+            let (source, name) = source_kept(filter, sources)?;
+            #[cfg(test)]
+            COPIED.set(COPIED.get() + 1);
+            let mut params = json!({ "name": name, "xml": source.xml, "scale": space.scale, "origin": space.origin });
             if let Some(axes) = space.axes {
                 params["axes"] = json!(axes);
             }
             Some(Effect { id: vectorcraft_effects::SVG_FILTER.into(), params, visible: true })
         })
         .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`kept`] copied a filter's XML on this thread.
+    pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The source of `filter` in `sources` and its name, when an effect can keep it ([`kept`]). A filter
+/// styled by the document is left out rather than drawn differently.
+fn source_kept<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Option<(&'a Source, &'a String)> {
+    let source = source_of(filter, sources).filter(|s| !s.styled)?;
+    Some((source, source.name()?))
+}
+
+/// Does [`kept`] take `filters`? Nothing is copied to find out.
+fn keeps(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>) -> bool {
+    vectorcraft_effects::svg_filter::user_space(ts).is_some() && filters.iter().all(|filter| source_kept(filter, sources).is_some())
+}
+
+/// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
+pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
+    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
+}
+
+/// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
+/// symbols, patterns and masks included.
+pub(super) fn files_in<'a>(doc: &Document, sources: &'a HashMap<String, Source>) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    let mut holding: HashMap<&str, &'a Source> = sources.values().filter(|s| !s.files.is_empty()).map(|s| (s.xml.as_str(), s)).collect();
+    if holding.is_empty() {
+        return names;
+    }
+    doc.visit_stored(|n, _| {
+        for effect in n.appearance.effects.iter().filter(|e| e.id == vectorcraft_effects::SVG_FILTER) {
+            if let Some(source) = effect.params["xml"].as_str().and_then(|xml| holding.remove(xml)) {
+                names.extend(source.files.iter().map(|name| &**name));
+            }
+        }
+    });
+    names
+}
+
+/// The images the `<feImage>`s of `filters` show.
+pub(super) fn images(filters: &[Arc<Filter>]) -> Vec<&usvg::Image> {
+    let primitives = filters.iter().flat_map(|f| f.primitives());
+    let mut groups: Vec<&usvg::Group> = primitives
+        .filter_map(|p| match p.kind() {
+            Kind::Image(image) => Some(image.root()),
+            _ => None,
+        })
+        .collect();
+    let mut images: Vec<&usvg::Image> = vec![];
+    while let Some(group) = groups.pop() {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(g) => groups.push(g),
+                usvg::Node::Image(i) => images.push(i),
+                _ => {}
+            }
+        }
+    }
+    images
 }
 
 /// The object's alpha, blurred (σ), moved and maybe inverted.
@@ -366,23 +450,32 @@ fn even_space(ts: Affine) -> bool {
     (near(a, d) && near(b, -c)) || (near(a, -d) && near(b, c))
 }
 
-/// `filters` (in the order they apply) imported in user space mapped to the document by `ts`: as
-/// the live effects they draw as ([`effects`]), else as SVG Filters effects that keep their XML
-/// ([`kept`]), else as the live effects nearest them (a blur that differs by direction drawn as
-/// an even one). With whether they are live effects. `None` when none of these takes them.
-pub(super) fn imported(
+/// `filters` (in the order they apply) as the live effects they draw as ([`effects`]), in user space
+/// mapped to the document by `ts`; `None` when they draw as none.
+pub(super) fn exact_effects(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>) -> Option<Vec<Effect>> {
+    effects(filters, ts, blends, Blurs::Exact)
+}
+
+/// `filters` that [`exact_effects`] doesn't take, as SVG Filters effects that keep their XML ([`kept`]),
+/// else as the live effects nearest them (a blur that differs by direction drawn as an even one). With
+/// whether they are live effects. `None` when neither takes them.
+pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
     blends: &HashMap<String, String>,
     sources: &HashMap<String, Source>,
 ) -> Option<(Vec<Effect>, bool)> {
-    if let Some(fx) = effects(filters, ts, blends, Blurs::Exact) {
-        return Some((fx, true));
-    }
     if let Some(fx) = kept(filters, ts, sources) {
         return Some((fx, false));
     }
     effects(filters, ts, blends, Blurs::Nearest).map(|fx| (fx, true))
+}
+
+/// Does the import make live effects of `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
+/// XML is copied to find out.
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, blends: &HashMap<String, String>, sources: &HashMap<String, Source>) -> bool {
+    let draws = |blurs| effects(filters, ts, blends, blurs).is_some();
+    draws(Blurs::Exact) || draws(Blurs::Nearest) && !keeps(filters, ts, sources)
 }
 
 fn color(c: usvg::Color) -> Color {

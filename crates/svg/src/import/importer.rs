@@ -16,6 +16,9 @@ use vectorcraft_color::GradientSpread;
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
 
+/// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
+const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+
 /// Points per inch.
 pub(crate) const PT_PER_IN: f64 = 72.0;
 
@@ -35,6 +38,26 @@ pub(super) struct SymbolMade {
 /// pixels have keys of their own, and reading one file's pixels in changes that file's images only.
 fn linked_key(bytes: &[u8], path: &str) -> String {
     format!("img-{:016x}-{}", fnv1a(bytes), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
+}
+
+/// The bytes and MIME type of the raster image usvg got as `kind`; `None` for an SVG.
+pub(super) fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
+    match kind {
+        usvg::ImageKind::JPEG(d) => Some((d, "image/jpeg")),
+        usvg::ImageKind::PNG(d) => Some((d, "image/png")),
+        usvg::ImageKind::GIF(d) => Some((d, "image/gif")),
+        usvg::ImageKind::WEBP(d) => Some((d, "image/webp")),
+        usvg::ImageKind::SVG(_) => None,
+    }
+}
+
+/// The raster dimensions in the header, or the rounded dimensions from usvg.
+fn image_pixel_size(bytes: &[u8], image: &usvg::Image) -> (u32, u32) {
+    if let Some(size) = vectorcraft_doc::header_size(bytes) {
+        return size;
+    }
+    let size = image.size();
+    (size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32)
 }
 
 /// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
@@ -410,6 +433,10 @@ impl Importer {
         let doc = self.doc.clone();
         let warnings = self.warnings.len();
         let converted_nodes = self.converted_nodes;
+        // Nothing is left to check pixels with here ([`Self::with_pixels_checked`]): the real
+        // import checks them.
+        let checked = std::mem::replace(&mut self.checked, u64::MAX);
+        let held = self.files.held_by_objects();
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -425,12 +452,15 @@ impl Importer {
         self.warnings.truncate(warnings);
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
+        self.checked = checked;
+        self.files.set_held_by_objects(held);
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
         self.symbol_suffixes.clear();
         self.pattern_suffixes.clear();
         self.image_keys.clear();
+        self.hidden_images.clear();
         self.sublayer_groups.clear();
         self.found.clear();
         self.nested_svg_images = 0;
@@ -519,7 +549,8 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        let mut kids = self.shared_children(inner, Affine::IDENTITY);
+        let comparing = self.symbols.contains_key(sym);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY, comparing);
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
@@ -659,28 +690,7 @@ impl Importer {
             [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
             _ => (false, None),
         };
-        // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
-        // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
-        let effects = match g.filters() {
-            [] => vec![],
-            _ if white => vec![],
-            filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
-                // usvg wraps a filtered element in a group of its own: name the element then.
-                let on = match g.children() {
-                    [usvg::Node::Group(_)] | [] => label.clone(),
-                    [one] if made_up(g.id()) || g.id().is_empty() => {
-                        if one.id().is_empty() || made_up(one.id()) {
-                            "an object".to_string()
-                        } else {
-                            format!("'{}'", one.id())
-                        }
-                    }
-                    _ => label.clone(),
-                };
-                self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
-                vec![]
-            }),
-        };
+        let effects = if white { vec![] } else { self.filter_effects(g, ts, &label) };
         let mut children = match text.or(ready) {
             Some(c) => c,
             None => self.children(g, ts),
@@ -740,6 +750,62 @@ impl Importer {
         Some(n)
     }
 
+    /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
+    /// document. Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs
+    /// that differ by direction in the document, become Effect › SVG Filters effects that keep their
+    /// XML.
+    fn filter_effects(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Vec<vectorcraft_doc::Effect> {
+        let filters = g.filters();
+        if filters.is_empty() {
+            return vec![];
+        }
+        if let Some(effects) = fx::exact_effects(filters, ts, &self.blends) {
+            return effects;
+        }
+        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
+        let held_before = self.files.held_by_objects();
+        let fits = held == 0 || self.files.fits_object(held);
+        if !fits {
+            self.warn(super::files::LINKED_FROM_FILTER.into());
+        }
+        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.blends, &self.filter_sources)).flatten();
+        if !matches!(imported, Some((_, false))) {
+            self.files.set_held_by_objects(held_before);
+        }
+        let Some((effects, live)) = imported else {
+            // usvg wraps a filtered element in a group of its own: name the element then.
+            let on = match g.children() {
+                [usvg::Node::Group(_)] | [] => label.to_string(),
+                [one] if made_up(g.id()) || g.id().is_empty() => {
+                    if one.id().is_empty() || made_up(one.id()) {
+                        "an object".to_string()
+                    } else {
+                        format!("'{}'", one.id())
+                    }
+                }
+                _ => label.to_string(),
+            };
+            self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
+            return vec![];
+        };
+        if !live {
+            self.keep_filter_images(filters);
+        }
+        effects
+    }
+
+    /// Keeps each raster image that `filters` hold, to have its pixels checked once the art is imported
+    /// ([`Self::check_hidden_images`]).
+    fn keep_filter_images(&mut self, filters: &[Arc<usvg::filter::Filter>]) {
+        for image in fx::images(filters) {
+            let kind = image.kind();
+            let Some((bytes, mime)) = raster(kind).filter(|_| !self.files.converted(kind)) else { continue };
+            let key = self.image_key(bytes, bytes, None);
+            let blob = || ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+            self.hidden_images.entry(key).or_insert_with(|| (blob(), image_pixel_size(bytes, image)));
+        }
+    }
+
     /// The children of group `g`, whose filter `f` only makes art white. True with them white and cut
     /// to the filter's region; false with them as they are, when their colors aren't all in their
     /// paints ([`can_whiten`]).
@@ -757,10 +823,14 @@ impl Importer {
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
-    /// too, so it isn't made for the mask.
-    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+    /// too, so it isn't made for the mask. Art made only to be compared with a symbol's (`comparing`)
+    /// doesn't count toward what the objects' filters may hold; the art of a new symbol or pattern does,
+    /// also while other art is compared.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, comparing: bool) -> Vec<Arc<Node>> {
         let in_mask = std::mem::take(&mut self.in_mask);
+        let previous_comparison = self.files.replace_comparison_budget(comparing.then_some(0));
         let children = self.children(g, acc);
+        self.files.replace_comparison_budget(previous_comparison);
         self.in_mask = in_mask;
         children
     }
@@ -770,7 +840,7 @@ impl Importer {
     /// (<https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion>) cuts a filter's result at
     /// its region. A filter that didn't import (drawn without it) clips nothing.
     fn filter_regions(&mut self, g: &usvg::Group, ts: Affine, mut n: Node) -> Option<Node> {
-        if g.filters().is_empty() || !fx::imported(g.filters(), ts, &self.blends, &self.filter_sources).is_some_and(|(_, live)| live) {
+        if g.filters().is_empty() || !fx::live(g.filters(), ts, &self.blends, &self.filter_sources) {
             return Some(n);
         }
         let id = n.id;
@@ -1081,7 +1151,7 @@ impl Importer {
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
-        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()), false);
         self.uneven.leave(outer);
         if content.is_empty() {
             self.patterns.insert(key, None);
@@ -1201,19 +1271,14 @@ impl Importer {
     }
 
     fn image(&mut self, i: &usvg::Image, acc: Affine) -> Option<Node> {
-        if !i.is_visible() {
-            return None;
-        }
+        let visible = i.is_visible();
         let (bytes, mime) = match i.kind() {
-            usvg::ImageKind::JPEG(d) => (d, "image/jpeg"),
-            usvg::ImageKind::PNG(d) => (d, "image/png"),
-            usvg::ImageKind::GIF(d) => (d, "image/gif"),
-            usvg::ImageKind::WEBP(d) => (d, "image/webp"),
+            usvg::ImageKind::SVG(_) if !visible => return None,
             usvg::ImageKind::SVG(tree) => return self.svg_image(tree, acc),
+            kind => raster(kind)?,
         };
         let source = bytes;
-        let size = i.size();
-        let (pw, ph) = vectorcraft_doc::header_size(bytes).unwrap_or((size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32));
+        let pixel_size = || image_pixel_size(source, i);
         // A turned CMYK image is stored as the CMYK TIFF of its inks, the size of the PNG usvg got.
         let cmyk = self.files.stored(i.kind());
         let (bytes, mime) = match &cmyk {
@@ -1225,10 +1290,25 @@ impl Importer {
         let missing = linked.is_some_and(|l| l.missing);
         let link = linked.map(|l| l.link.clone());
         let key = self.image_key(source, bytes, link.as_ref().map(|l| l.path.as_str()));
-        self.doc.images.entry(key.clone()).or_insert_with(|| {
+        let stored = self.doc.images.contains_key(&key);
+        if !visible {
+            if !stored && !missing && !self.files.converted(i.kind()) {
+                let blob = || ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+                self.hidden_images.entry(key).or_insert_with(|| (blob(), pixel_size()));
+            }
+            return None;
+        }
+        let (pw, ph) = pixel_size();
+        if !stored {
             let blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: missing.then(|| bytes.clone()), file_font: Default::default() };
-            if link.is_some() && !missing { blob.with_proxy() } else { blob }
-        });
+            let blob = match (missing, self.files.converted(i.kind()), link.is_some()) {
+                (false, false, preview) => self.with_pixels_checked(blob, preview, (pw, ph)),
+                (false, true, true) => blob.with_proxy(),
+                _ => blob,
+            };
+            self.doc.images.insert(key.clone(), blob);
+        }
+        let size = i.size();
         let xf = acc * Affine::scale_non_uniform(size.width() as f64 / pw as f64, size.height() as f64 / ph as f64);
         let mut node = self.named(
             i.id(),
@@ -1243,6 +1323,51 @@ impl Importer {
         }
 
         Some(node)
+    }
+
+    /// Checks the pixels of the hidden images and of those filters hold that no visible image shows,
+    /// within what the visible images left of the budget, and warns if they can't be read. Called once
+    /// the art is imported.
+    pub(super) fn check_hidden_images(&mut self) {
+        // The one warning is all a check can give.
+        if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
+            return;
+        }
+        let warnings = self.warnings.len();
+        for (key, (blob, size)) in std::mem::take(&mut self.hidden_images) {
+            if !self.doc.images.contains_key(&key) {
+                self.with_pixels_checked(blob, false, size);
+            }
+            if self.warnings.len() > warnings {
+                return;
+            }
+        }
+    }
+
+    /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
+    /// only linked images that need a preview are checked. An image too large to decode is neither
+    /// checked nor counted.
+    fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
+        let pixels = u64::from(width) * u64::from(height);
+        let checked = self.checked.saturating_add(pixels.saturating_mul(4));
+        let counted = checked <= vectorcraft_doc::MAX_RASTER_ALLOC;
+        if !counted && (!preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE) {
+            return blob;
+        }
+        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
+        if pixels.saturating_mul(16) > vectorcraft_doc::MAX_RASTER_ALLOC && blob.exceeds_decode_limit() {
+            return blob;
+        }
+        if counted {
+            self.checked = checked;
+        }
+        #[cfg(test)]
+        tests::PIXEL_CHECKS.set(tests::PIXEL_CHECKS.get() + 1);
+        if let Some(read) = blob.clone().checked_with_proxy(preview) {
+            return read;
+        }
+        self.warn(UNREADABLE_PIXELS.into());
+        blob
     }
 
     /// The image key of the raster image usvg got as `source`, stored as `bytes` (the CMYK TIFF
@@ -1326,12 +1451,12 @@ mod tests {
     use super::*;
     use crate::import::files::Files;
     use crate::import::text::TextSlots;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use vectorcraft_doc::Document;
 
-    #[test]
-    fn svg_image_cap_sets_too_many_images_error() {
-        let mut im = Importer {
+    /// An importer that has imported nothing yet.
+    fn importer() -> Importer {
+        Importer {
             doc: Document::new(100.0, 100.0),
             warnings: vec![],
             mask_flags: HashMap::new(),
@@ -1351,6 +1476,7 @@ mod tests {
             filter_sources: HashMap::new(),
             files: Files::default(),
             image_keys: HashMap::new(),
+            hidden_images: BTreeMap::new(),
             non_scaling: HashSet::new(),
             non_scaling_lost: HashSet::new(),
             uneven: super::uneven_stroke::Uneven::default(),
@@ -1371,11 +1497,100 @@ mod tests {
             converted_nodes: 0,
             max_nodes: 1000,
             error: None,
-            nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            nested_svg_images: 0,
+            checked: 0,
             in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
-        };
+        }
+    }
+
+    /// Images whose pixels can't be read give the warning, and count as RGBA, while they fit
+    /// `MAX_RASTER_ALLOC` together. Past it only a linked image that needs a preview is read, and
+    /// it isn't counted. The image itself stays as it is.
+    #[test]
+    fn pixels_are_checked_within_one_allowance_for_all_images() {
+        use vectorcraft_doc::{MAX_RASTER_ALLOC, links::PROXY_SIZE};
+        const DAMAGED: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+        // The size of the image, is it linked?, the bytes counted before it and after it, and is
+        // there a warning?
+        for (what, (w, h), linked, before, after, warned) in [
+            ("embedded, the first", (3, 2), false, 0, 24, true),
+            ("embedded, the last that fits", (3, 2), false, MAX_RASTER_ALLOC - 24, MAX_RASTER_ALLOC, true),
+            ("embedded, a byte too many", (3, 2), false, MAX_RASTER_ALLOC - 23, MAX_RASTER_ALLOC - 23, false),
+            ("embedded, large", (PROXY_SIZE + 1, 1), false, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, false),
+            ("linked, the first", (3, 2), true, 0, 24, true),
+            ("linked, too small for a preview", (PROXY_SIZE, 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, false),
+            ("linked, wide", (PROXY_SIZE + 1, 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, true),
+            ("linked, tall", (1, PROXY_SIZE + 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, true),
+        ] {
+            let mut im = importer();
+            im.checked = before;
+            // The signature and the header of a PNG file, without its pixels.
+            let header = png(w, h, 1)[..33].to_vec();
+            let blob = im.with_pixels_checked(ImageBlob::new("image/png", header.clone()), linked, (w, h));
+            assert_eq!(im.warnings, vec![DAMAGED; usize::from(warned)], "{what}");
+            assert_eq!(im.checked, after, "{what}");
+            assert_eq!(*blob.bytes, header, "{what}");
+            assert!(blob.proxy.is_none(), "{what}");
+        }
+    }
+
+    /// An image whose samples are too large to decode uses up none of the allowance, though its
+    /// pixels fit it as RGBA: a small damaged image after it is still checked.
+    #[test]
+    fn an_image_too_large_to_decode_is_not_counted_as_checked() {
+        use vectorcraft_doc::MAX_RASTER_ALLOC;
+        // The header of a PNG of 16-bit RGBA, which takes 8 bytes a pixel decoded and 4 as RGBA.
+        let (w, h) = (16_384_u32, u32::try_from(MAX_RASTER_ALLOC / 4 / 16_384).unwrap());
+        let mut deep = png(1, 1, 1)[..33].to_vec();
+        deep[16..20].copy_from_slice(&w.to_be_bytes());
+        deep[20..24].copy_from_slice(&h.to_be_bytes());
+        deep[24..26].copy_from_slice(&[16, 6]);
+        let deep = ImageBlob::new("image/png", deep);
+        assert!(deep.exceeds_decode_limit());
+        for linked in [false, true] {
+            let mut im = importer();
+            let kept = im.with_pixels_checked(deep.clone(), linked, (w, h));
+            assert_eq!((kept.bytes, im.checked), (deep.bytes.clone(), 0), "linked {linked}");
+            assert!(im.warnings.is_empty(), "{:?}", im.warnings);
+            im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
+            assert_eq!((im.warnings.len(), im.checked), (1, 24), "linked {linked}");
+        }
+    }
+
+    /// Hidden images are checked once each, after the visible ones, which take the allowance first. One
+    /// that a visible image shows too is not checked again.
+    #[test]
+    fn hidden_images_are_checked_after_the_visible_ones() {
+        let (hidden, shown) = (data_url("image/png", &png(3, 3, 1)), data_url("image/png", &png(3, 3, 2)));
+        let hide = |href: &str| format!(r#"<image href="{href}" width="9" height="9" visibility="hidden"/>"#);
+        let show = format!(r#"<image href="{shown}" width="9" height="9"/>"#);
+        let opts = crate::ImportOptions::default();
+        for (what, body, checks) in [
+            ("hidden twice", format!("{0}{0}{show}", hide(&hidden)), 2),
+            ("hidden, then shown", format!("{}{show}", hide(&shown)), 1),
+            ("shown, then hidden", format!("{show}{}", hide(&shown)), 1),
+        ] {
+            let (doc, warnings, checked) = import_counting_pixel_checks(&svg_of(&body), &opts);
+            assert!(warnings.is_empty(), "{what}: {warnings:?}");
+            assert_eq!((doc.images.len(), checked), (1, checks), "{what}");
+        }
+
+        let cut = |w: u32| ImageBlob::new("image/png", png(w, 1, 1)[..33].to_vec());
+        for (left, warned) in [(7, 0), (8, 1)] {
+            let mut im = importer();
+            im.checked = vectorcraft_doc::MAX_RASTER_ALLOC - left;
+            im.hidden_images.insert("a".into(), (cut(2), (2, 1)));
+            im.check_hidden_images();
+            assert_eq!(im.warnings.len(), warned, "{left} bytes left");
+        }
+    }
+
+    #[test]
+    fn svg_image_cap_sets_too_many_images_error() {
+        let mut im = importer();
+        im.nested_svg_images = crate::MAX_NESTED_SVG_IMAGES;
         let tree = usvg::Tree::from_str(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#, &usvg::Options::default()).unwrap();
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());
@@ -1386,6 +1601,8 @@ mod tests {
     thread_local! {
         /// How many times this thread's imports hashed an image's bytes for its key.
         pub(super) static IMAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many pixel checks this thread performs.
+        pub(super) static PIXEL_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// When set, this thread's imports hash the bytes of every image for its key, without
         /// the keys kept for earlier images.
         pub(super) static UNKEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1432,6 +1649,124 @@ mod tests {
 
     fn data_url(mime: &str, bytes: &[u8]) -> String {
         format!("data:{mime};base64,{}", crate::base64_encode(bytes))
+    }
+
+    /// `svg` imported with `opts`, and how many images had their pixels read to check them.
+    fn import_counting_pixel_checks(svg: &str, opts: &crate::ImportOptions) -> (Document, Vec<String>, usize) {
+        PIXEL_CHECKS.set(0);
+        let (doc, warnings) = crate::import::import(svg, opts, crate::MAX_NODES).unwrap();
+        (doc, warnings, PIXEL_CHECKS.get())
+    }
+
+    /// A filter that links to a file is copied once for each effect that keeps it, and isn't copied for
+    /// an object whose filters would hold more than the files of all objects may take.
+    #[test]
+    fn a_filter_is_copied_only_into_the_effects_that_keep_it() {
+        let dir = std::env::temp_dir().join(format!("vectorcraft-svg-filter-copies-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let picture = png(90, 90, 1);
+        std::fs::write(dir.join("a.png"), &picture).unwrap();
+        let folder = dir.to_string_lossy();
+        let read = |path: &str| Some((std::fs::read(path).ok()?, vectorcraft_doc::LinkInfo::new(path)));
+        let opts = crate::ImportOptions { folder: Some(&folder), read: Some(&read) };
+        let past = (64 << 20) / data_url("image/png", &picture).len() + 1;
+        let filter = r#"<filter id="f"><feImage href="a.png"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#;
+        let found = [1, 3, past].map(|uses| {
+            let body = format!(r#"{filter}<rect width="50" height="50" filter="{}"/>"#, "url(#f) ".repeat(uses));
+            fx::COPIED.set(0);
+            let (doc, _) = crate::import::import(&svg_of(&body), &opts, crate::MAX_NODES).unwrap();
+            let mut effects = 0;
+            doc.walk(|n| effects += n.appearance.effects.len());
+            (effects, fx::COPIED.get())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
+    }
+
+    /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again
+    /// to check them; the linked one has its preview. A PNG is checked.
+    #[test]
+    fn converted_images_skip_pixel_checks_and_linked_images_keep_previews() {
+        let width = vectorcraft_doc::links::PROXY_SIZE + 1;
+        let rgb = image::RgbImage::from_pixel(width, 2, image::Rgb([12, 34, 56]));
+        let mut tiff = Vec::new();
+        rgb.write_to(&mut std::io::Cursor::new(&mut tiff), image::ImageFormat::Tiff).unwrap();
+        let read = |path: &str| path.ends_with("a.tiff").then(|| (tiff.clone(), vectorcraft_doc::LinkInfo::new(path)));
+        let opts = crate::ImportOptions { folder: Some("/f"), read: Some(&read) };
+        let cases = [(data_url("image/tiff", &tiff), 0, false), ("a.tiff".into(), 0, true), (data_url("image/png", &png(3, 2, 1)), 1, false)];
+        for (href, checks, linked) in cases {
+            let svg = svg_of(&format!(r#"<image href="{href}" width="100" height="100"/>"#));
+            let (doc, warnings, actual) = import_counting_pixel_checks(&svg, &opts);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(actual, checks, "linked: {linked}");
+            let objects = image_objects(&doc);
+            assert_eq!(objects.len(), 1);
+            let object = &objects[0];
+            let blob = &doc.images[&object.key];
+            assert_eq!(blob.mime, "image/png");
+            assert_eq!(object.link.is_some(), linked);
+            assert_eq!(blob.proxy.is_some(), linked);
+        }
+    }
+
+    /// An image converted twice, as a guide's layer in a filtered group is, has its pixels checked
+    /// once.
+    #[test]
+    fn filter_clip_discovery_skips_embedded_image_pixel_checks() {
+        let href = data_url("image/png", &png(3, 2, 1)[..33]);
+        let svg = svg_of(&format!(
+            r#"<defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">
+  <feGaussianBlur stdDeviation="2"/>
+</filter></defs>
+<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+  <vc:guide orientation="vertical" position="12" layer="Destination"/>
+</vc:settings></metadata>
+<g id="Parent"><g filter="url(#Blur)"><g id="Destination" data-vc-layer="sublayer">
+  <image href="{href}" width="20" height="20"/>
+</g></g></g>"#
+        ));
+        let (_, warnings, checks) = import_counting_pixel_checks(&svg, &Default::default());
+        assert_eq!(checks, 1);
+        let damaged = "images can't be shown: their pixels can't be read, and the files may be damaged";
+        assert_eq!(warnings.iter().filter(|w| w.as_str() == damaged).count(), 1, "{warnings:?}");
+    }
+
+    /// A damaged image that a filter used many times holds has its pixels checked once, also when an
+    /// `<image>` before or after the filtered art shows it.
+    #[test]
+    fn images_in_filters_are_checked_once() {
+        let href = data_url("image/png", &png(3, 2, 1)[..33]);
+        let filter = format!(r#"<filter id="f"><feImage href="{href}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+        let filtered = r#"<rect width="20" height="20" filter="url(#f)"/>"#.repeat(3);
+        let image = format!(r#"<image href="{href}" width="20" height="20"/>"#);
+        for body in [filtered.clone(), format!("{image}{filtered}"), format!("{filtered}{image}")] {
+            let (_, warnings, checks) = import_counting_pixel_checks(&svg_of(&format!("{filter}{body}")), &Default::default());
+            assert_eq!(checks, 1, "{body}");
+            assert_eq!(warnings, ["images can't be shown: their pixels can't be read, and the files may be damaged"], "{body}");
+        }
+    }
+
+    /// The images filters hold are checked after those shown in the art, within what those leave of
+    /// the bytes that checked images may take.
+    #[test]
+    fn a_later_image_gets_checked_before_a_filter_image() {
+        let held = data_url("image/png", &png(3, 2, 1)[..33]);
+        let filter = format!(r#"<filter id="f"><feImage href="{held}"/><feComposite in2="SourceGraphic" operator="in"/></filter>"#);
+        let svg = svg_of(&format!(r#"{filter}<rect width="20" height="20" filter="url(#f)"/>"#));
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let [usvg::Node::Group(g)] = tree.root().children() else { panic!("one filtered group") };
+        // Each image takes 24 bytes.
+        for (left, checks, warnings) in [(24, 1, vec![]), (48, 2, vec![UNREADABLE_PIXELS])] {
+            let mut im = importer();
+            im.checked = vectorcraft_doc::MAX_RASTER_ALLOC - left;
+            PIXEL_CHECKS.set(0);
+            im.keep_filter_images(g.filters());
+            assert_eq!((im.hidden_images.len(), PIXEL_CHECKS.get()), (1, 0));
+            im.with_pixels_checked(ImageBlob::new("image/png", png(2, 3, 1)), false, (2, 3));
+            im.check_hidden_images();
+            assert_eq!(PIXEL_CHECKS.get(), checks, "{left} bytes left");
+            assert_eq!(im.warnings, warnings, "{left} bytes left");
+        }
     }
 
     /// A little-endian, uncompressed 1 × 1 CMYK TIFF of the inks `cmyk`.
@@ -1599,6 +1934,7 @@ mod tests {
     #[test]
     fn a_tiff_without_the_memory_for_its_pixels_is_called_too_large_linked_or_not() {
         const LEFT_OUT: &str = "images were left out: they are too large for the available memory";
+        const UNREADABLE: &str = "images were left out: their data URLs are damaged, or hold no image VectorCraft reads";
         const TOO_LARGE: &str = "linked image 'a.tif' is too large for the available memory: a placeholder keeps its place until it is relinked";
         const NOT_READ: &str = "linked image 'a.tif' is not an image VectorCraft reads: a placeholder keeps its place until it is relinked";
         // For each image imported, is it a placeholder?; and the warnings about images not shown.
@@ -1634,7 +1970,7 @@ mod tests {
         let mut damaged = fax;
         assert_eq!(damaged[106..108], 279u16.to_le_bytes(), "StripByteCounts");
         damaged[114..118].fill(0);
-        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![]), "damaged: held");
+        assert_eq!(import(&damaged, false, usize::MAX), (vec![], vec![UNREADABLE.to_string()]), "damaged: held");
         assert_eq!(import(&damaged, true, usize::MAX), (vec![true], vec![NOT_READ.to_string()]), "damaged: linked");
     }
 
