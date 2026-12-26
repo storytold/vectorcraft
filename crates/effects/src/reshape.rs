@@ -26,6 +26,7 @@ use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::placed_document::FileArt;
+use vectorcraft_doc::symbol_overrides::add_instance_image_marks;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageMarks, ImageObject, InlineBounds, InlinePlacement, Node, NodeId, NodeKind, ObjectAttributes,
     PerspectiveAttachment, SymbolBoxes, TextObject,
@@ -507,12 +508,14 @@ fn row_effects_of(fx: &[Effect]) -> Vec<Effect> {
     fx.iter().filter(|e| e.visible && (is_geometry(&e.id) || crate::is_raster(&e.id))).cloned().collect()
 }
 
-/// Effects an instance passes on to its artwork's fills and strokes, including outlined type.
+/// Effects an instance passes on to its artwork's fills and strokes, including outlined type,
+/// and the images around the instance that those effects count.
 #[derive(Default)]
 pub struct InstanceRowEffects {
     symbol: Option<String>,
     fill: Vec<Effect>,
     stroke: Vec<Effect>,
+    around: Option<Box<ImageMarks>>,
 }
 
 impl InstanceRowEffects {
@@ -658,12 +661,13 @@ fn add_instance_rows(n: &Node, art: &mut Node, transfer: RowTransfer<'_>) -> Opt
     if fill.is_empty() && stroke.is_empty() {
         return Some(InstanceRowEffects::default());
     }
-    let rows = InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke };
-    add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer).then_some(rows)
+    let around = n.extras().image_marks.as_ref().filter(|marks| marks.images > 0).cloned();
+    let rows = InstanceRowEffects { symbol: Some(symbol.clone()), fill, stroke, around };
+    add_row_effects(symbol, art, &rows, transfer).then_some(rows)
 }
 
 fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'_>) -> bool {
-    rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer))
+    rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, rows, transfer))
 }
 
 /// `n`, a live object in an instance's art, evaluated so that the instance's fill and stroke effects
@@ -959,13 +963,14 @@ fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String
     names.iter().any(|name| name == to || places_symbol(doc, name, to, seen))
 }
 
-/// [`add_instance_row_effects`] of `fill` and `stroke` to `n` and the art in it, the art of an
+/// [`add_instance_row_effects`] of `rows` to `n` and the art in it, the art of an
 /// instance of the symbol named `outer`. Without `live`, live objects are left as they are
 /// ([`add_instance_row_effects_to_parts`]).
-fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect], transfer: RowTransfer<'_>) -> bool {
+fn add_row_effects(outer: &str, n: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'_>) -> bool {
     if !transfer.print.is_none_or(|(_, reserve, _)| reserve(0)) {
         return false;
     }
+    let (fill, stroke) = (rows.fill.as_slice(), rows.stroke.as_slice());
     let mut evaluated_on_canvas = false;
     match &n.kind {
         NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => return true,
@@ -1000,6 +1005,12 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     let outlined_stroke = n.extras().outlined_text_stroke;
     let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
     if n.appearance.items.iter().any(|item| crate::paints(item) && !row(item).is_empty()) {
+        if let Some(around) = rows.around.as_deref()
+            && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && n.extras().image_marks.as_deref().is_none_or(|marks| marks.symbol_images == 0)
+        {
+            add_instance_image_marks(n, around);
+        }
         for item in n.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
             let fx = row(item);
             item.effects_mut().extend_from_slice(fx);
@@ -1015,7 +1026,7 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     let child = RowTransfer { level: transfer.level + 1, ..transfer };
     let added = n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
         let child = child.enter(c);
-        (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), fill, stroke, child)
+        (transfer.print.is_some() && !c.visible) || add_row_effects(outer, Arc::make_mut(c), rows, child)
     });
     if evaluated_on_canvas {
         // Expand Appearance can make this art objects of the document, which does not save the mark.

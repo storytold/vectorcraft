@@ -1475,26 +1475,40 @@ fn images_from_a_nested_instances_fill_effects_share_the_outer_image_limit() {
     let outer = instance_of("Outer", &[rasterize(), copies(1000)]);
     let stage = crate::staged(&outer, &crate::rasterize_stage(&outer).expect("the outer images fit on their own"));
 
-    for (inner_copies, fits) in [(3, true), (4, false)] {
-        let (nested, path) = instance(2, vec![]);
-        let nested = with_row(nested, false, vec![rasterize(), copies(inner_copies)]);
-        let path = Arc::new(path);
-        let outer_art = Arc::new(Node::group(NodeId(3), vec![Arc::new(nested)]));
-        let mut doc = Document::new(200.0, 200.0);
-        doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: path.clone() });
-        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: outer_art.clone() });
+    for (what, live_type) in [("path", false), ("point type", true)] {
+        if live_type && !fonts() {
+            eprintln!("skipped point type: built without the default font");
+            continue;
+        }
+        for (inner_copies, fits) in [(3, true), (4, false)] {
+            let (nested, square) = instance(2, vec![]);
+            let nested = with_row(nested, false, vec![rasterize(), copies(inner_copies)]);
+            let source = Arc::new(if live_type { type_node(900, vec![]) } else { square });
+            let outer_art = Arc::new(Node::group(NodeId(3), vec![Arc::new(nested)]));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: source.clone() });
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: outer_art.clone() });
 
-        let places_fill_image = |nested: &Node| {
-            let shown = dynamic_art(&path, nested);
-            let art = crate::outline_art(Some(&doc), nested, Some(&shown)).unwrap();
-            let [path] = &art.children().unwrap()[..] else { panic!("one path in the nested instance's art") };
-            crate::item_image_group(path).is_some()
-        };
-        let [alone] = &outer_art.children().unwrap()[..] else { panic!("one nested instance") };
-        assert!(places_fill_image(alone), "{} inner places fit on their own", inner_copies + 1);
-        let shown = dynamic_art(&outer_art, &stage);
-        let [nested] = &shown.children().unwrap()[..] else { panic!("one nested instance in the outer image") };
-        assert_eq!(places_fill_image(nested), fits, "1001 outer places times {} inner places", inner_copies + 1);
+            let places_fill_image = |nested: &Node| {
+                let shown = dynamic_art(&source, nested);
+                let art = crate::outline_art(Some(&doc), nested, Some(&shown)).unwrap();
+                let mut first = None;
+                art.walk(&mut |n| {
+                    if first.is_none()
+                        && matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+                        && n.appearance.items.iter().any(crate::paints)
+                    {
+                        first = Some(n);
+                    }
+                });
+                crate::item_image_group(first.expect("a painted path in the nested instance's art")).is_some()
+            };
+            let [alone] = &outer_art.children().unwrap()[..] else { panic!("one nested instance") };
+            assert!(places_fill_image(alone), "{what}: {} inner places fit on their own", inner_copies + 1);
+            let shown = dynamic_art(&outer_art, &stage);
+            let [nested] = &shown.children().unwrap()[..] else { panic!("one nested instance in the outer image") };
+            assert_eq!(places_fill_image(nested), fits, "{what}: 1001 outer places times {} inner places", inner_copies + 1);
+        }
     }
 }
 

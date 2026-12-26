@@ -1404,6 +1404,56 @@ fn the_places_of_a_symbol_instance_charge_its_symbol_once() {
     }
 }
 
+/// An image placed inside another image charges the symbol once and draws when that charge fits.
+#[test]
+fn nested_images_of_a_symbol_instance_charge_its_symbol_once() {
+    use crate::fx::RASTERIZE_BUDGET;
+    use crate::renderer::SYMBOL_START;
+
+    let turn = || ("distort.transform", json!({"rotate": 30}));
+    let single = art_doc(Art::Symbol, &[vec![white_raster(), turn()]]);
+    let nested = |last, resolution| {
+        let clear_raster = ("rasterize", hard(json!({"background": "transparent", "resolution": resolution})));
+        art_doc(Art::Symbol, &[vec![white_raster(), turn(), clear_raster, last]])
+    };
+    let copies = || ("distort.transform", json!({"moveH": 30, "copies": 2}));
+
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    draw_with(&mut renderer, &single);
+    let once = renderer.symbol_nodes;
+
+    for (what, d, places, budget) in [
+        ("one placement", nested(turn(), 72), 1, RASTERIZE_BUDGET.get()),
+        ("three placements", nested(copies(), 72), 3, RASTERIZE_BUDGET.get()),
+        // The inner image fits this budget at 72 ppi. The outer image at 300 ppi uses the canvas grid.
+        ("three placements on the canvas grid", nested(copies(), 300), 3, 1_000.0),
+    ] {
+        let budget = RASTERIZE_BUDGET.replace(budget);
+        draw_with(&mut renderer, &d);
+        let charged = renderer.symbol_nodes;
+
+        let start = SYMBOL_START.replace(vectorcraft_doc::MAX_SYMBOL_NODES - once);
+        let mut limited = Renderer::new();
+        limited.threads = 1;
+        let r = draw_with(&mut limited, &d);
+        SYMBOL_START.set(start);
+        RASTERIZE_BUDGET.set(budget);
+
+        assert_eq!(charged, once, "{what}: all placements charge one symbol");
+        for place in 0..places {
+            let left = 5 + 30 * place;
+            assert!(
+                (0..r.height as usize).any(|y| (left..left + 30).any(|x| {
+                    let p = pixel(&r, x, y);
+                    p[3] != 0 && p[0] != p[2]
+                })),
+                "{what}: placement {place} draws with room for one symbol charge"
+            );
+        }
+    }
+}
+
 /// Draws `d` with `renderer` over 100 × 100 device pixels, one a point.
 fn draw_with(renderer: &mut Renderer, d: &Document) -> Rendered {
     renderer.render(d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() })

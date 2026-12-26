@@ -831,16 +831,20 @@ impl Renderer {
         }
     }
 
-    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform effects
-    /// after it put it in. `false`, with nothing drawn, when no Transform effect places an image of
-    /// `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its
-    /// document.
+    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform
+    /// effects after it put it in. `false`, with nothing drawn, when no Transform effect places an image
+    /// of `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its document.
     fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
         if !stages_art(a) {
             return false;
         }
         let Some(stage) = self.rasterize_stage_of(f, a, cache.then(|| a.clone())) else { return false };
+        let previous = self.fx_stage_instance;
+        if matches!(a.kind, NodeKind::SymbolInstance { .. }) {
+            self.fx_stage_instance = Some(a.id);
+        }
         self.draw_staged(ctx, f, stage, None);
+        self.fx_stage_instance = previous;
         true
     }
 
@@ -1085,20 +1089,21 @@ impl Renderer {
         {
             return self.draw_crossed_placed(ctx, f, p);
         }
+        let charged = matches!(a.kind, NodeKind::SymbolInstance { .. }) && self.fx_stage_instance == Some(a.id);
         // A path whose Transform effects after its Rasterize effect hold options that reach its
         // fills and strokes: its image moves with them as for any other path, and raster effects
-        // after those paint around the image. The member of the group is charged when it is drawn, and
-        // nothing is painted around a symbol instance that the frame has no room for.
+        // after those paint around the image. The member charges any symbol work still due. Check
+        // for room before painting effects around an instance that still needs to be charged.
         if !f.opts.outline
             && let Some((group, kept)) = self.placed_group_of(a, cache.then(|| a.clone()))
         {
-            if self.fits_fx_instance(f.symbols, a) {
+            if charged || self.fits_fx_instance(f.symbols, a) {
                 self.draw_placed_group(ctx, f, &group, kept);
             }
             return;
         }
-        // Charged once for the image of a symbol instance, however many places it is drawn in.
-        if !self.charge_fx_instance(f.symbols, a) {
+        // Charge a symbol instance once for all the places its image is drawn in.
+        if !charged && !self.charge_fx_instance(f.symbols, a) {
             return;
         }
         if !f.opts.outline

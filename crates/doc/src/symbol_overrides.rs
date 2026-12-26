@@ -411,8 +411,7 @@ pub fn root_shown(art: &Arc<Node>) -> Arc<Node> {
 /// instance's overrides applied and its strokes scaled by the instance's
 /// [`Node::art_stroke_scale`]. Character strokes are left alone because they already scale with
 /// the instance's transform. In the images that Transform effects place of `inst`, the objects in the
-/// copy that can place images of their own count those around it, as do paths and compound paths
-/// when the instance has fill or stroke effects to pass on ([`counts_images`]).
+/// copy that can place images of their own count those around the instance.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
     a.visible = true;
@@ -422,9 +421,8 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
     }
-    let row_effects = has_instance_row_effects(inst);
-    if let Some(around) = images_around(inst).filter(|_| row_effects || holds_image_places(&a)) {
-        count_images_in(&mut a, around, row_effects);
+    if let Some(around) = images_around(inst).filter(|_| holds_image_places(&a)) {
+        count_images_in(&mut a, around);
     }
     a
 }
@@ -435,8 +433,9 @@ fn images_around(inst: &Node) -> Option<&ImageMarks> {
 }
 
 /// Whether `inst` is in images that Transform effects place and either `art` can place images of its
-/// own or the instance has fill or stroke effects to pass on. The art needs the instance's image counts
-/// and cannot be shared.
+/// own or the instance has fill or stroke effects to pass on. Those effects also use the instance's
+/// image counts when attached to paths. Instances with different image counts cannot share the art
+/// or its bounds.
 pub fn counts_images(art: &Node, inst: &Node) -> bool {
     images_around(inst).is_some() && (has_instance_row_effects(inst) || holds_image_places(art))
 }
@@ -462,22 +461,25 @@ fn holds_image_places(n: &Node) -> bool {
         || n.children().is_some_and(|ch| ch.iter().any(|c| holds_image_places(c)))
 }
 
+/// Count the images around a symbol instance for an object in its art.
+pub fn add_instance_image_marks(n: &mut Node, around: &ImageMarks) {
+    let mut extras = n.extras_mut();
+    let marks = extras.image_marks.get_or_insert_default();
+    marks.draws = marks.draws.max(1).saturating_mul(around.draws.max(1));
+    marks.images = marks.images.saturating_add(around.images);
+    marks.symbol_images = marks.symbol_images.saturating_add(around.images);
+}
+
 /// Add the images of `around` to the marks of each object under `n` that [`places_images`].
-/// With `row_effects`, also mark paths and compound paths so they count those images when they
-/// receive the instance's fill or stroke effects.
-fn count_images_in(n: &mut Node, around: &ImageMarks, row_effects: bool) {
-    if places_images(n) || (row_effects && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })) {
-        let mut extras = n.extras_mut();
-        let marks = extras.image_marks.get_or_insert_default();
-        marks.draws = marks.draws.max(1).saturating_mul(around.draws.max(1));
-        marks.images = marks.images.saturating_add(around.images);
-        marks.symbol_images = marks.symbol_images.saturating_add(around.images);
+fn count_images_in(n: &mut Node, around: &ImageMarks) {
+    if places_images(n) {
+        add_instance_image_marks(n, around);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        count_images_in(Arc::make_mut(&mut mask.art), around, row_effects);
+        count_images_in(Arc::make_mut(&mut mask.art), around);
     }
     for c in n.children_mut().into_iter().flatten() {
-        count_images_in(Arc::make_mut(c), around, row_effects);
+        count_images_in(Arc::make_mut(c), around);
     }
 }
 
@@ -841,7 +843,7 @@ mod tests {
         assert!(counts_images(&square(2), &around), "a plain path can take the instance's fill effects");
         let shown = instance_art(&art, &around);
         let [plain, group] = &shown.children().unwrap()[..] else { panic!("two members") };
-        assert_eq!(marks(plain), Some((5, 2, 2)));
+        assert_eq!(marks(plain), None);
         assert_eq!(marks(group), None);
 
         around.appearance.fill_mut().unwrap().visible = false;
