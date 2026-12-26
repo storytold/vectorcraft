@@ -1,6 +1,7 @@
 //! Marks on the art: what live-effect plug-ins show besides their geometry, the hidden characters of
 //! Show Hidden Characters, Auto Spell Check's waves, Draw Inside's corner arms, Simplify's
-//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_in`] gathers what one pass shows; [`show`] puts it on the
+//! original-path band, the print tiling, the slices, the font metric guides and the artboards' fade,
+//! bleed and marks. [`marks_in`] gathers what one pass shows; [`show`] puts it on the
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
@@ -17,13 +18,14 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SelectionOutline, path_runs};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
 use craft::ui::fonts::FontRef;
-use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth};
+use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
-use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
 use craft_geom::{BezPath, Point, Rect};
-use egui::{Color32, Pos2, Response, Vec2};
+use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::font_metric_guides::{GuideSettings, MetricGuides};
 use vectorcraft_pdf::TilingPage;
 use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
 use vectorcraft_tools::Overlay;
@@ -136,6 +138,18 @@ pub(crate) struct Tile {
     printed: bool,
 }
 
+/// One font metric guide: a line across a glyph artboard, in document space.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MetricGuide {
+    pub(crate) line: (Point, Point),
+    /// The name of the metric in the language of the interface.
+    pub(crate) name: String,
+    /// The id and the name of the artboard.
+    pub(crate) artboard: (u32, String),
+    /// Whether the artboard is the active one, on which the names are drawn.
+    pub(crate) active: bool,
+}
+
 /// Everything one pass shows on the art, in the order the pass gathers it.
 #[derive(Default)]
 pub(crate) struct Marks {
@@ -165,6 +179,8 @@ pub(crate) struct Marks {
     fade: Vec<[Pos2; 4]>,
     bleed: Vec<BezPath>,
     artboard_marks: Vec<BezPath>,
+    /// View › Show Font Metric Guides: the guides of the glyph artboards in view.
+    pub(crate) metric_guides: Vec<MetricGuide>,
     /// View › Show Missing Links: each visible missing linked image or placed document in view, as
     /// its box on the screen and where its badge sits (the box's top left corner in the document).
     pub(crate) missing: Vec<([Pos2; 4], Pos2)>,
@@ -202,6 +218,7 @@ impl WindowMemos {
 pub(crate) struct PaneMemos {
     text_nodes: TextNodes,
     slices: Option<crate::SliceCache>,
+    metric_guides: Option<crate::MetricGuidesCache>,
     print_tiling: Option<crate::PrintTilingCache>,
     print_tiling_failed: Option<crate::print::PpdInstant>,
     print_ppd_watch: crate::print::PpdWatch,
@@ -214,6 +231,7 @@ impl PaneMemos {
         use std::mem::swap;
         swap(&mut self.text_nodes, &mut canvas.text_nodes);
         swap(&mut self.slices, &mut canvas.slices);
+        swap(&mut self.metric_guides, &mut canvas.metric_guides);
         swap(&mut self.print_tiling, &mut canvas.print_tiling);
         swap(&mut self.print_tiling_failed, &mut canvas.print_tiling_failed);
         swap(&mut self.print_ppd_watch, &mut canvas.print_ppd_watch);
@@ -290,6 +308,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
     }
     let fades = artboards::fades_outside_artboards(app);
     let shows_artboards = artboards::shows_artboards(app);
+    let guides_gate = app.ui.view.font_metric_guides && shows_artboards && !app.ui.view.trim_view;
+    if guides_gate {
+        m.metric_guides = metric_guides(app, view, win);
+    } else {
+        app.canvas.metric_guides = None;
+    }
     let Some(st) = app.session.documents().get(win.0) else {
         release_text_marks(app);
         return m;
@@ -431,6 +455,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let marks = marks_in(app, &view, win);
     let rect = ui.max_rect();
     ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
+    describe_guides(ui, &view, &marks.metric_guides, super::canvas_id(win));
     for (boxes, share) in [(&marks.tile_boxes, 1.0), (&marks.tile_boxes_dim, UNPRINTED_SHARE)] {
         if !boxes.is_empty() {
             SelectionOutline::dashed("Print tiling", boxes).color(DataColor::new(PRINT_TILING.gamma_multiply(share))).show_at(ui, rect);
@@ -462,6 +487,102 @@ fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl Fn
     let v = Arc::new(make());
     *slot = Some((key, v.clone()));
     v
+}
+
+/// The font metric guides in `view` of window `win`'s document, with the settings that Create Font shows or else the saved
+/// ones. They are placed again when the drawing or those settings changed. Settings or artboard names that cannot be used
+/// for a font give no guides: the status bar gives the reason once.
+fn metric_guides(app: &mut VectorcraftApp, view: &CanvasView, win: Win) -> Vec<MetricGuide> {
+    let active = crate::doc_windows::view(app, win).map(|shown| shown.artboard);
+    let Some(st) = app.session.documents().get(win.0) else { return Vec::new() };
+    let settings = crate::font_studio::guide_settings(&app.ui, st);
+    let doc = (st.uid, st.revision);
+    let mut news = None;
+    let kept = app.canvas.metric_guides.take().filter(|kept| kept.doc.0 == st.uid);
+    let kept = match kept {
+        Some(kept) if kept.doc == doc && kept.settings == settings => kept,
+        before => {
+            let (guides, error) = match MetricGuides::of(&st.doc, settings.clone()) {
+                Ok(guides) => (guides, None),
+                Err(error) => (MetricGuides::default(), Some(error)),
+            };
+            if before.is_none_or(|before| before.error != error) {
+                news.clone_from(&error);
+            }
+            crate::MetricGuidesCache { doc, settings: settings.map(GuideSettings::into_owned), guides: Arc::new(guides), error }
+        }
+    };
+    let shown = guides_in_view(&kept.guides, &st.doc, view, active);
+    app.canvas.metric_guides = Some(kept);
+    if let Some(error) = news {
+        app.status(error);
+    }
+    shown
+}
+
+/// The guides of the glyph artboards of `doc` in view, the baseline of each artboard first. The names of those on the
+/// artboard `active` are drawn.
+fn guides_in_view(guides: &MetricGuides, doc: &Document, view: &CanvasView, active: Option<usize>) -> Vec<MetricGuide> {
+    let seen = view.visible();
+    let mut out = Vec::new();
+    for &(index, rect) in guides.boards().iter().filter(|(_, rect)| rect.x0 <= seen.x1 && seen.x0 <= rect.x1) {
+        let Some(artboard) = doc.artboards.get(index) else { continue };
+        for (metric, y) in guides.lines(rect).filter(|(_, y)| (seen.y0..=seen.y1).contains(y)) {
+            out.push(MetricGuide {
+                line: (Point::new(rect.x0, y), Point::new(rect.x1, y)),
+                name: tl!(metric.label()).to_string(),
+                artboard: (artboard.id, artboard.name.clone()),
+                active: active == Some(index),
+            });
+        }
+    }
+    out
+}
+
+/// Places the active artboard's guide names just below the left end of each visible guide, within the canvas.
+/// A name is left out if it is longer than its guide, larger than the canvas, or overlaps an earlier name.
+fn placed_names<'a>(view: &CanvasView, guides: &'a [MetricGuide], size: impl Fn(&str) -> Vec2) -> Vec<(&'a str, egui::Rect)> {
+    let mut placed: Vec<(&str, egui::Rect)> = Vec::new();
+    for guide in guides.iter().filter(|guide| guide.active) {
+        let (a, b) = guide.line;
+        let name = guide.name.as_str();
+        let Some(([start, end], _)) = super::overlays::visible_run(view, a, b, view.rect) else { continue };
+        let size = size(name);
+        let room = view.rect.size();
+        if size.x > view.to_screen(a).distance(view.to_screen(b)) || size.x > room.x || size.y > room.y {
+            continue;
+        }
+        // A guide that runs up the screen has no left end: rounding must not choose one for each guide.
+        let left = if end.x < start.x - 0.5 { end } else { start };
+        let at = (left + Vec2::new(0.0, 1.0)).min(view.rect.max - size).max(view.rect.min);
+        let place = egui::Rect::from_min_size(at, size);
+        if placed.iter().all(|(_, other)| !other.intersects(place)) {
+            placed.push((name, place));
+        }
+    }
+    placed
+}
+
+/// Gives screen readers each guide on the canvas `canvas`, named by its metric and its artboard.
+fn describe_guides(ui: &egui::Ui, view: &CanvasView, guides: &[MetricGuide], canvas: egui::Id) {
+    for guide in guides {
+        let (artboard, artboard_name) = &guide.artboard;
+        let Some(([a, b], _)) = super::overlays::visible_run(view, guide.line.0, guide.line.1, view.rect) else { continue };
+        let bounds = egui::Rect::from_two_pos(a, b).expand(1.0).intersect(view.rect);
+        let id = canvas.with(("font metric guide", artboard, &guide.name));
+        ui.ctx().register_accesskit_parent(id, canvas);
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::GraphicsObject);
+            node.set_label(format!("{}, {artboard_name}", guide.name));
+            node.set_read_only();
+            node.set_bounds(egui::accesskit::Rect {
+                x0: bounds.min.x.into(),
+                y0: bounds.min.y.into(),
+                x1: bounds.max.x.into(),
+                y1: bounds.max.y.into(),
+            });
+        });
+    }
 }
 
 /// The brush art and effects that the auto slices of `doc` hold ([`crate::SliceReach`]), measured
@@ -731,6 +852,13 @@ pub struct ArtMarksStyle {
     bleed: StyleColor,
     /// The artboards' marks (cross hairs, centre mark, video-safe areas).
     marks: StyleColor,
+    /// The font metric guides.
+    guide: StyleColor,
+    /// The fill behind a guide's name, the name on it, the room round it and its corners: as a measure's text.
+    name_fill: StyleColor,
+    name_ink: StyleColor,
+    name_pad: Vec2,
+    name_radius: CornerRadius,
     /// The spelling waves.
     bad: StyleColor,
 }
@@ -752,6 +880,8 @@ pub(crate) struct ArtMarks<'a> {
     fade: &'a [[Pos2; 4]],
     bleed: &'a [BezPath],
     artboard_marks: &'a [BezPath],
+    /// The font metric guides.
+    metric_guides: &'a [MetricGuide],
     /// Simplify's original paths with their layer colours.
     original: &'a [(BezPath, [u8; 3])],
     /// The Auto Spell Check segments, in document space.
@@ -775,6 +905,7 @@ impl<'a> ArtMarks<'a> {
             fade: &marks.fade,
             bleed: &marks.bleed,
             artboard_marks: &marks.artboard_marks,
+            metric_guides: &marks.metric_guides,
             original: &marks.original,
             spelling: &marks.spelling,
             arms: &marks.arms,
@@ -801,6 +932,11 @@ impl Component for ArtMarks<'_> {
             metrics: Metrics::new(),
             bleed: cx.color(cx.tokens.color.status.bad.solid),
             marks: cx.color(cx.tokens.color.overlay.grid),
+            guide: cx.color(cx.tokens.color.overlay.guide),
+            name_fill: cx.color(cx.tokens.color.overlay.halo),
+            name_ink: cx.color(cx.tokens.color.text.on_picture),
+            name_pad: Vec2::new(cx.tokens.space.pad.control, cx.tokens.space.gap.tight),
+            name_radius: UiTokens::corner(cx.tokens.shape.radius.control),
             bad: cx.tone(Tone::Bad),
         }
     }
@@ -825,6 +961,7 @@ impl Component for ArtMarks<'_> {
                 draw.stroke(&PaintShape::Path(ring(points, closed)), StrokeWidth::Thin, color);
             }
         }
+        paint_metric_guides(&draw, &self.view, self.metric_guides, style);
         draw.faded(BAND_SHARE, |d| {
             for (path, rgb) in self.original {
                 for (points, closed) in path_runs(&self.view, path) {
@@ -888,6 +1025,18 @@ fn paint_tile(draw: &Draw<'_>, tile: &Tile) {
     let run = [DocRun::new(tile.label.as_str(), FontRef::proportional(), TILE_NUMBER_SIZE, color)];
     let room = egui::Rect::from_min_size(tile.at, Vec2::new(TILE_NUMBER_SIZE * 0.7 * tile.label.len().max(1) as f32, TILE_NUMBER_SIZE * 1.4));
     draw.doc(room, &DocText::new(&run));
+}
+
+/// The font metric guides: thin lines, then the names that have room ([`placed_names`]).
+fn paint_metric_guides(draw: &Draw<'_>, view: &CanvasView, guides: &[MetricGuide], style: &ArtMarksStyle) {
+    for guide in guides {
+        super::overlays::thin_line(draw, view, guide.line.0, guide.line.1, DataColor::new(style.guide.egui()));
+    }
+    let text = |name: &str| draw.layout(&TextRun::new(name).role(TypeRole::Caption).color(style.name_ink), f32::INFINITY);
+    for (name, place) in placed_names(view, guides, |name| text(name).size() + 2.0 * style.name_pad) {
+        draw.fill(&PaintShape::Rect(place, style.name_radius), style.name_fill);
+        draw.galley(place.min + style.name_pad, &text(name));
+    }
 }
 
 /// One missing link: a thick outline round its box and, at the box's corner, a filled badge with a

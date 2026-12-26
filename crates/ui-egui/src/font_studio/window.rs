@@ -556,6 +556,7 @@ impl Contents<'_> {
             Text::new(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins.")).show(ui);
         }
         section(ui, tr("Font metrics"), |ui| {
+            Checkbox::new(Bind::bound(&mut self.state.view.font_metric_guides)).label(tr("Show Font Metric Guides")).show(ui);
             let baseline = s.baseline.unwrap_or(800) as i16;
             let metrics = &mut s.features.font_metrics;
             for (caption, field, initial, range) in [

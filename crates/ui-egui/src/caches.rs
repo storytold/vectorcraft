@@ -138,6 +138,8 @@ pub struct CanvasCache {
     pub(crate) print_ppd_watch: crate::print::PpdWatch,
     /// The gap lines View → Show Live Paint Gaps draws for (document uid, revision).
     pub live_paint_gaps: Option<LivePaintGapsCache>,
+    /// The guides View → Show Font Metric Guides draws. A frame that does not draw them drops them.
+    pub metric_guides: Option<MetricGuidesCache>,
     /// Type → Find Font's list of the document's fonts and whether the document misses one, for a
     /// version of the document's content and of the available fonts: the dialog reads them every
     /// frame.
@@ -495,6 +497,17 @@ pub type SliceCache = (SliceKey, std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).
 pub type LivePaintGapsCache = ((u64, u64), std::sync::Arc<Vec<vectorcraft_tools::Overlay>>);
+
+/// [`CanvasCache::metric_guides`]: the font metric guides of a document.
+pub struct MetricGuidesCache {
+    /// The document's uid and revision.
+    pub doc: (u64, u64),
+    /// The settings that Create Font showed for the document; `None` when its saved settings placed the guides.
+    pub settings: Option<vectorcraft_engine::font_metric_guides::GuideSettings<'static>>,
+    pub guides: Arc<vectorcraft_engine::font_metric_guides::MetricGuides>,
+    /// Why there are no guides, in English, when the settings or the glyph artboard names cannot be used for a font.
+    pub error: Option<String>,
+}
 
 /// [`CanvasCache::find_font`]: the document's fonts as `text.fonts` lists them, and whether
 /// [`vectorcraft_engine::cmd::fontfiles::missing_fonts`] finds any (`None` until it is asked).

@@ -559,6 +559,131 @@ fn the_curvature_comb_follows_the_selection_and_the_zoom() {
     assert!(app.run("view.curvatureComb", json!({})).unwrap() == json!(false));
 }
 
+/// The heights of the guides of the glyph artboards in `view`.
+fn metric_guides_of(app: &mut VectorcraftApp, view: &CanvasView) -> Vec<f64> {
+    marks_of(app, view).metric_guides.into_iter().map(|guide| guide.line.0.y).collect()
+}
+
+/// View → Show Font Metric Guides is off at first and takes no parameters. The guides cross each glyph artboard from side
+/// to side, and those of the active one have names. Trim View and Hide Artboards hide them.
+#[test]
+fn font_metric_guides_cross_the_glyph_artboards() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = app();
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+    app.session.execute("document.addGlyphArtboard", &json!({"character": "x"})).unwrap();
+    let metrics = json!({"capHeight": 700});
+    app.session.execute("document.setFontSettings", &json!({"family": "Guides", "baseline": 750, "features": {"fontMetrics": metrics}})).unwrap();
+    assert!(metric_guides_of(&mut app, &view()).is_empty(), "off at first");
+    assert!(app.run("view.fontMetricGuides", json!({"on": true})).is_err(), "it takes no parameters");
+    assert_eq!(app.run("view.fontMetricGuides", json!({})).unwrap(), json!(true));
+    let everything = CanvasView::new(view().rect, Point::new(400.0, 150.0), 0.5);
+    let shown = marks_of(&mut app, &everything).metric_guides;
+    let boards: Vec<Rect> = app.session.active().unwrap().doc.artboards.iter().map(|board| board.rect).collect();
+    for board in &boards {
+        let on_board: Vec<_> = shown.iter().filter(|guide| (guide.line.0.x, guide.line.1.x) == (board.x0, board.x1)).collect();
+        let heights: Vec<f64> = on_board.iter().map(|guide| ((guide.line.0.y - board.y0) / board.height() * 1000.0).round()).collect();
+        assert_eq!(heights, [750.0, 50.0, 0.0, 1000.0], "baseline, cap height, ascender and descender: {on_board:?}");
+        assert!(on_board.iter().all(|guide| guide.line.0.y == guide.line.1.y), "level: {on_board:?}");
+    }
+    let names: Vec<_> = shown.iter().map(|guide| (guide.name.as_str(), guide.artboard.1.as_str(), guide.active)).collect();
+    let (first, second) = names.split_at(4);
+    let metrics = ["Baseline", "Cap height", "Ascender", "Descender"];
+    let current = crate::doc_windows::current(&app).and_then(|win| crate::doc_windows::view(&app, win)).unwrap().artboard;
+    assert_eq!(first, metrics.map(|metric| (metric, "A", current == 0)));
+    assert_eq!(second, metrics.map(|metric| (metric, "U+0078", current == 1)));
+    let away = CanvasView::new(view().rect, Point::new(9000.0, 150.0), 1.0);
+    assert!(metric_guides_of(&mut app, &away).is_empty(), "no artboard is in view");
+    app.ui.view.trim_view = true;
+    assert!(metric_guides_of(&mut app, &view()).is_empty(), "Trim View");
+    app.ui.view.trim_view = false;
+    app.ui.view.artboards = false;
+    assert!(metric_guides_of(&mut app, &view()).is_empty(), "Hide Artboards");
+    assert!(app.canvas.metric_guides.is_none(), "hidden guides are not kept");
+}
+
+/// The names on the guides stay on the canvas and off one another, however the view is turned. One without room is left out.
+#[test]
+fn metric_names_keep_clear_of_one_another() {
+    let guide = |y: f64, name: &str| MetricGuide {
+        line: (Point::new(0.0, y), Point::new(400.0, y)),
+        name: name.into(),
+        artboard: (1, "A".into()),
+        active: true,
+    };
+    let other = MetricGuide { active: false, ..guide(150.0, "other artboard") };
+    let guides = [guide(240.0, "first"), guide(230.0, "near"), guide(200.0, "far"), other];
+    let names = |view: &CanvasView| {
+        let placed = placed_names(view, &guides, |_| Vec2::new(60.0, 20.0));
+        assert!(placed.iter().all(|(_, place)| view.rect.contains_rect(*place)), "{placed:?}");
+        placed.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let upright = view();
+    assert_eq!(names(&upright), ["first", "far"]);
+    let placed = placed_names(&upright, &guides, |_| Vec2::new(60.0, 20.0));
+    assert!(placed[0].1.min.y >= upright.to_screen(guides[0].line.0).y, "the name starts at or below its guide");
+    assert_eq!(names(&view().rotation(90.0)), ["first"], "40 points apart, and the names are 60 points wide");
+    let close = CanvasView::new(view().rect, Point::new(200.0, 215.0), 4.0);
+    assert_eq!(names(&close), ["first", "near", "far"], "there is room at a larger zoom");
+    let small = CanvasView::new(view().rect, Point::new(200.0, 150.0), 0.1);
+    assert!(names(&small).is_empty(), "the guides are shorter than the names");
+    let narrow = CanvasView::new(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(50.0, 600.0)), Point::new(200.0, 150.0), 1.0);
+    assert!(names(&narrow).is_empty(), "the canvas is narrower than the names");
+}
+
+/// The guides are kept from pass to pass. An edit of the font settings, its undo and a new artboard name place them again,
+/// and a name that cannot be used for a font hides them.
+#[test]
+fn font_metric_guides_follow_the_drawing() {
+    let mut app = app();
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+    app.ui.view.font_metric_guides = true;
+    let baseline = |app: &mut VectorcraftApp| metric_guides_of(app, &view()).first().map(|y| y.round());
+    let kept = |app: &VectorcraftApp| app.canvas.metric_guides.as_ref().unwrap().guides.clone();
+    assert_eq!(baseline(&mut app), Some(240.0), "800 of 1,000 units on an artboard 300 points high");
+    let first = kept(&app);
+    marks_of(&mut app, &CanvasView::new(view().rect, Point::new(100.0, 100.0), 2.0));
+    assert!(Arc::ptr_eq(&first, &kept(&app)), "another view keeps the guides");
+    app.session.execute("document.setFontSettings", &json!({"family": "Guides", "baseline": 500})).unwrap();
+    assert_eq!(baseline(&mut app), Some(150.0));
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(baseline(&mut app), Some(240.0), "undone");
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZ"})).unwrap();
+    app.ui.status.clear();
+    assert_eq!(baseline(&mut app), None, "no character has this code");
+    assert_eq!(app.ui.status, "Invalid Unicode artboard name.", "the status bar gives the reason");
+    app.status("Another message");
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "U+XYZW"})).unwrap();
+    assert_eq!(baseline(&mut app), None, "no character has this code either");
+    assert_eq!(app.ui.status, "Another message", "a reason is given once");
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "Sketch"})).unwrap();
+    assert_eq!(baseline(&mut app), None, "not a glyph artboard");
+}
+
+/// A pane of a document that is not current shows that document's guides, and keeps them from pass to pass.
+#[test]
+fn a_window_shows_the_metric_guides_of_its_own_document() {
+    let mut app = app();
+    app.session.execute("artboard.rename", &json!({"index": 0, "name": "A"})).unwrap();
+    let first = crate::doc_windows::current(&app).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let second = crate::doc_windows::current(&app).unwrap();
+    app.run("window.arrange.floatInWindow", json!({"index": first.0})).unwrap();
+    app.run("document.activate", json!({"index": second.0})).unwrap();
+    app.ui.view.font_metric_guides = true;
+    let shown = |app: &mut VectorcraftApp, win: Win| {
+        let mut guides = 0;
+        with_memos_of(app, win, |app| guides = marks_in(app, &view(), win).metric_guides.len());
+        guides
+    };
+    assert!(shown(&mut app, first) > 0, "the first document has a glyph artboard");
+    let kept = |app: &VectorcraftApp| app.canvas.pane_memos.values().next().unwrap().metric_guides.as_ref().unwrap().guides.clone();
+    let guides = kept(&app);
+    assert_eq!(shown(&mut app, second), 0, "the current document has none");
+    shown(&mut app, first);
+    assert!(Arc::ptr_eq(&guides, &kept(&app)), "the first document's guides are kept");
+}
+
 /// Draw Inside's arms: an open rectangle round the object, each arm a third of its side or 16
 /// points at most, kept with the object deselected and gone with the mode.
 #[test]

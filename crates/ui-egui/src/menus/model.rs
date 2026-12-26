@@ -193,7 +193,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     crate::application_frame::menu_key(app).hash(&mut h);
     prefs.menu_toggle_checkmarks.hash(&mut h);
     (v.edges, v.templates, v.corner_widgets, v.shape_widgets, v.text_threads, v.hidden_chars, v.gradient_annotator).hash(&mut h);
-    (v.live_paint_gaps, v.curvature_comb, v.artboards, v.rulers, v.video_rulers, v.bounding_box, v.guides, v.grid).hash(&mut h);
+    (v.live_paint_gaps, v.curvature_comb, v.font_metric_guides, v.artboards, v.rulers, v.video_rulers).hash(&mut h);
+    (v.bounding_box, v.guides, v.grid).hash(&mut h);
     (app.outline_view(), s.guides_locked(), s.slices_hidden()).hash(&mut h);
     // The Align To choice: Object › Align's checks and the Distribute buttons with the Artboard tool.
     app.ui.align_to.hash(&mut h);

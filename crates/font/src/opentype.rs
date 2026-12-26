@@ -111,7 +111,7 @@ impl FontMetrics {
     }
 
     /// The ascent and descent, from `baseline` where they are not set.
-    pub(crate) fn vertical(self, baseline: i16) -> (i16, i16) {
+    pub fn vertical(self, baseline: i16) -> (i16, i16) {
         (self.ascent.unwrap_or(baseline), self.descent.unwrap_or(baseline - 1000))
     }
 

@@ -1338,6 +1338,8 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["View"], "Hide Live Paint Gaps"),
     (&["View"], "Show Curvature Comb"),
     (&["View"], "Hide Curvature Comb"),
+    (&["View"], "Show Font Metric Guides"),
+    (&["View"], "Hide Font Metric Guides"),
     (&["View"], "Guides"),
     (&["View"], "Smart Guides"),
     (&["View"], "Perspective Grid"),
