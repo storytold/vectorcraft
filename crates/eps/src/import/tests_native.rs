@@ -5593,7 +5593,7 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
     // type the file strokes with round or bevel joins, or a lower limit, drew spikes at its corners.
     // Four runs over "abcdefgh": "ab" stroked with round caps and joins at a miter limit of 4, "cd"
     // with projecting caps and bevel joins at 2.5, "ef" stroked without the keys (the defaults), and
-    // "gh" with the keys but no stroke.
+    // "gh" with the keys but no stroke, which a stroke given to it takes.
     use vectorcraft_doc::{LineCap, LineJoin};
     let doc = text_document(&[("abcdefgh\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
     let run = |n: u32, own: &str| {
@@ -5626,7 +5626,7 @@ fn stroked_type_keeps_its_cap_join_and_miter_limit() {
             ("ab".to_string(), 3.0, LineCap::Round, LineJoin::Round, 4.0),
             ("cd".to_string(), 3.0, LineCap::Square, LineJoin::Bevel, 2.5),
             ("ef".to_string(), 3.0, LineCap::Butt, LineJoin::Miter, 10.0),
-            ("gh".to_string(), 0.0, LineCap::Butt, LineJoin::Miter, 10.0),
+            ("gh".to_string(), 0.0, LineCap::Round, LineJoin::Round, 4.0),
         ]
     );
 }
@@ -5657,7 +5657,7 @@ fn stroked_type_keeps_its_stroke_overprint() {
         .flat_map(|r| r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, r.style.overprint_stroke)))
         .map(|(c, on)| if on { c.to_ascii_uppercase() } else { c })
         .collect();
-    assert_eq!(flags, "ABcdefgh");
+    assert_eq!(flags, "ABcdefGH");
 }
 
 #[test]
@@ -6101,6 +6101,46 @@ fn a_text_document_with_named_keys_takes_a_runs_style_by_its_number() {
     assert_eq!(texts[1].para.direction, Some(vectorcraft_doc::ParaDirection::RightToLeft));
     assert_eq!(texts[1].para.justify, vectorcraft_doc::Justify::Right);
     assert_ne!(texts[1].runs[0].style.fill, magenta);
+}
+
+#[test]
+fn type_keeps_the_character_attributes_of_its_paragraph_styles() {
+    // Paragraph style 1 sets a size, a font and a color, and 2, based on it, tracking. One character
+    // run in the Normal style, with no attributes of its own, goes over a paragraph in each.
+    let magenta = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>";
+    let sheets = format!(
+        "/5 << /0 [ << /0 << /0 (Normal) /6 << /0 0 /1 14.0 >> >> >> ] >> \
+         /6 << /0 [ << /0 << /0 (Normal) /5 << /2 3 >> >> >> \
+         << /0 << /0 (Heading) /5 << /32 << /1 18.0 /0 0 {magenta} >> >> /6 0 >> >> \
+         << /0 << /0 (Wide) /5 << /32 << /8 50 >> >> /6 1 >> >> ] >>"
+    );
+    let mut doc = text_document(&[("One\rTwo\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)])
+        .replacen("/0 << /1 ", &format!("/0 << {sheets} /1 "), 1)
+        .replacen("<< /0 << /0 << /0 () /5 << /0 0 >> /6 0 >> >> /1 8 >>", "<< /0 << /0 1 >> /1 4 >> << /0 << /0 2 >> /1 4 >>", 1)
+        .replacen(&format!("/0 () /5 0 /6 << /0 0 /1 14.0 {magenta} >>"), "/0 () /5 0 /6 << >>", 1);
+    assert_eq!(doc.matches(magenta).count(), 1, "only the paragraph style has the color: {doc}");
+    // Keep ASCII85's end marker on one line.
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    let t = texts[0];
+    let runs: Vec<_> = t.runs.iter().map(|run| (run.text.trim_end(), run.style.size, run.style.tracking)).collect();
+    assert_eq!(runs, [("One", 18.0, 0.0), ("Two", 18.0, 50.0)]);
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    // Each paragraph style gives type those attributes, so the type has no overrides of them.
+    let styles = vectorcraft_doc::text::TypeStyles::of(&r.document);
+    let look = |s: &vectorcraft_doc::CharStyle| (s.size, s.tracking, s.fill.clone(), s.font_family.clone(), s.font_style.clone());
+    for ((i, run), name) in t.runs.iter().enumerate().zip(["Heading", "Wide"]) {
+        assert_eq!(t.para_at(i).style_name.as_deref(), Some(name));
+        assert_eq!((&run.style.style_name, &run.style.fill), (&None, &red), "{name}");
+        assert_eq!(look(&run.style), look(&styles.base(Some(name))), "{name}");
+    }
+    let names: Vec<_> = r.document.para_styles.iter().map(|s| (s.name.as_str(), s.char_attrs.contains_key("tracking"), s.char_attrs.len())).collect();
+    assert_eq!(names, [("[Normal Paragraph Style]", false, 0), ("Heading", false, 7), ("Wide", true, 8)]);
 }
 
 #[test]
