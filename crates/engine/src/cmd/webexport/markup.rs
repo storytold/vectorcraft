@@ -66,6 +66,13 @@ struct Attribute<'a> {
     quote: Option<char>,
 }
 
+impl Attribute<'_> {
+    /// Whether XML allows what stands before the name, and the value but for its references.
+    fn is_xml(&self) -> bool {
+        !self.before.is_empty() && !self.before.contains('/') && self.quote.is_some() && self.value.is_some_and(|value| !value.contains('<'))
+    }
+}
+
 /// The attributes of a tag, up to its `>`.
 pub(super) struct Attributes<'a> {
     list: Vec<Attribute<'a>>,
@@ -217,6 +224,7 @@ fn after_markup<'a>(html: &'a str, foreign: &mut usize) -> Option<&'a str> {
 /// Why markup cannot be written as XML.
 type Reason = &'static str;
 
+const NOT_XML: Reason = "it is not XML";
 const NOT_CLOSED: Reason = "an element or a tag is not closed";
 const WRONG_END: Reason = "an end tag does not close the element that was opened last";
 const PREFIX: Reason = "a name has a prefix that is not declared";
@@ -225,17 +233,19 @@ const CONTROL: Reason = "it has a control character";
 
 /// The slice markup `html` as well-formed XML: tags in lowercase, closed and with quoted attributes, an `&` that starts no
 /// reference escaped, and named characters as numeric references. Elements stay where the tags put them, and none are
-/// added. Markup that is well-formed already keeps its text. The error is why there is none.
+/// added. Markup whose structure an XML reader accepts is tried as XML first: `<a/>` holds nothing and `<br> </br>` is
+/// one line break. The HTML passes handle markup that the XML check or pass rejects. In both, a script, a style sheet and
+/// a text field hold text only. The error is why there is none.
 pub(super) fn xhtml(html: &str) -> Result<String, Reason> {
     if !html.chars().all(is_xml_char) {
         return Err(CONTROL);
     }
     let lower = html.to_ascii_lowercase();
-    // Markup that only needs reference fixes keeps its slashes.
-    let xml = match Writer::new(html, &lower, Pass::KeepSlash, false).write() {
-        Ok(xml) if references(html, false).is_ok_and(|normalized| xml == normalized) => xml,
-        _ => Writer::new(html, &lower, Pass::ExplicitEnds, false).write().or_else(|_| Writer::new(html, &lower, Pass::AddEnds, false).write())?,
-    };
+    let write = |pass| Writer::new(html, &lower, pass, false).write();
+    // The check leaves out references because the writer fixes or refuses them.
+    let is_xml = is_read(&html.replace('&', "&amp;"));
+    let xml = if is_xml { write(Pass::KeepSlash) } else { Err(NOT_XML) };
+    let xml = xml.or_else(|_| write(Pass::ExplicitEnds)).or_else(|_| write(Pass::AddEnds))?;
     if is_read(&xml) { Ok(xml) } else { Err("an XML reader does not accept it") }
 }
 
@@ -305,7 +315,8 @@ struct Open {
 /// How tags close elements.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pass {
-    /// As in XML: a slash closes any element.
+    /// As in XML, a slash closes any element, and an element of [`VOID`] may have a matching end tag after optional white
+    /// space. An element of [`VOID`] that holds text, such as `<br>x</br>`, is read as HTML. What XML does not allow is an error.
     KeepSlash,
     /// As in HTML, where a slash closes no element that has an end tag. Every end tag is there.
     ExplicitEnds,
@@ -358,6 +369,9 @@ impl<'a> Writer<'a> {
 
     /// The next `text`, in which a browser reads no tag.
     fn text(&mut self, text: &str) -> Result<(), Reason> {
+        if self.pass == Pass::KeepSlash && text.contains("]]>") {
+            return Err(NOT_XML);
+        }
         self.out.push_str(&references(text, false)?.replace('<', "&lt;").replace("]]>", "]]&gt;"));
         self.at += text.len();
         Ok(())
@@ -367,14 +381,7 @@ impl<'a> Writer<'a> {
     fn markup(&mut self, rest: &'a str) -> Result<(), Reason> {
         let inner = &rest[1..];
         if let Some(body) = rest.strip_prefix("<!--") {
-            let (text, after) = match comment(body) {
-                Some(read) => read,
-                None if self.pass == Pass::AddEnds => (body, ""),
-                None => return Err(NOT_CLOSED),
-            };
-            self.comment(text);
-            self.go_to(after);
-            return Ok(());
+            return self.write_comment(body);
         }
         if rest.starts_with("<![CDATA[") {
             return self.verbatim(rest, "]]>");
@@ -401,6 +408,9 @@ impl<'a> Writer<'a> {
         if inner.strip_prefix('/').unwrap_or(inner).starts_with(|c: char| !c.is_ascii() && c.is_alphabetic()) {
             return Err("a tag has a name HTML does not accept");
         }
+        if self.pass == Pass::KeepSlash {
+            return Err(NOT_XML);
+        }
         // Read as a comment up to the next `>`.
         if inner.starts_with(['!', '?', '/']) {
             let (text, after) = inner.split_once('>').ok_or(NOT_CLOSED)?;
@@ -409,6 +419,22 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.text("<")
+    }
+
+    /// Write the comment whose opening delimiter precedes `body`.
+    fn write_comment(&mut self, body: &str) -> Result<(), Reason> {
+        let (text, after) = if self.pass == Pass::KeepSlash {
+            body.split_once("-->").filter(|(text, _)| !text.contains("--") && !text.ends_with('-')).ok_or(NOT_XML)?
+        } else {
+            match comment(body) {
+                Some(read) => read,
+                None if self.pass == Pass::AddEnds => (body, ""),
+                None => return Err(NOT_CLOSED),
+            }
+        };
+        self.comment(text);
+        self.go_to(after);
+        Ok(())
     }
 
     /// `rest` up to its first `end`, as it is.
@@ -518,12 +544,26 @@ impl<'a> Writer<'a> {
             self.out.push_str(if closed { blank } else { " " });
             self.out.push_str("/>");
             self.prefixes.truncate(prefixes);
+            if !slash && self.pass == Pass::KeepSlash {
+                self.skip_end(&name);
+            }
             return Ok(());
         }
         self.out.push_str(blank);
         self.out.push('>');
         self.open.push(Open { name: name.clone(), space, holds_html: holds_html(names, &name, &tag), prefixes });
         if html { self.held_text(&name, &tag) } else { Ok(()) }
+    }
+
+    /// Skip a matching end tag for `name` and any white space immediately before it.
+    fn skip_end(&mut self, name: &str) {
+        let html = self.html;
+        if let Some(end) = html[self.at..].trim_start_matches(space).strip_prefix("</")
+            && tag_name(end).eq_ignore_ascii_case(name)
+            && let Some(tag) = attributes(&end[name.len()..])
+        {
+            self.go_to(tag.rest);
+        }
     }
 
     /// The namespace of names without a prefix in the element `name` that `tag` opens here.
@@ -556,6 +596,9 @@ impl<'a> Writer<'a> {
     /// The attributes of `tag`, whose names are read as in the namespace `names`, with the namespace `uri` when it is not
     /// the one around the element.
     fn attributes(&mut self, tag: &Attributes<'a>, names: Space, uri: Option<&str>) -> Result<(), Reason> {
+        if self.pass == Pass::KeepSlash && !tag.list.iter().all(Attribute::is_xml) {
+            return Err(NOT_XML);
+        }
         let mut seen: HashSet<String> = HashSet::new();
         let mut xlink = false;
         for attribute in &tag.list {
@@ -797,12 +840,35 @@ mod tests {
         }
     }
 
+    /// Each of these holds other elements when it is read as HTML.
+    #[test]
+    fn well_formed_markup_is_read_as_xml() {
+        for (html, xml) in [
+            ("a<br></br>b", "a<br />b"),
+            ("a<br></br><!--> b -->", "a<br /><!--> b -->"),
+            ("a<br> </br>b", "a<br />b"),
+            ("<IMG src=\"x\"></IMG >c", "<img src=\"x\" />c"),
+            ("<DIV class=\"a\"/><P>x</P>", "<div class=\"a\"/><p>x</p>"),
+            ("<a id = \"b\"/><b>c</b >", "<a id=\"b\"/><b>c</b>"),
+            ("<p><a id=\"b\"/>x</p><svg/>", "<p><a id=\"b\"/>x</p><svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            ("<a id=\"b\"/><!-- &nbsp; -->&nbsp;", "<a id=\"b\"/><!-- &nbsp; -->&#160;"),
+            ("<a id=\"b\"/><!-- &foo; -->&nbsp;", "<a id=\"b\"/><!-- &foo; -->&#160;"),
+        ] {
+            assert_eq!(xhtml(html).as_deref(), Ok(xml), "{html}");
+            read(xml);
+        }
+    }
+
     #[test]
     fn html_is_written_as_xml() {
         for (html, xml) in [
+            // Two line breaks in HTML.
+            ("a<br></br>b<br>", "a<br /><br />b<br />"),
             // Tags and attributes.
             ("<A HREF=a?b=1&copy=2&lt=3 Title='\"'>x</A >", "<a href=\"a?b=1&amp;copy=2&amp;lt=3\" title='\"'>x</a>"),
             ("<a b=1 B=2 c=\"<\"/d>x</a>", "<a b=\"1\" c=\"&lt;\" d=\"\">x</a>"),
+            ("<a id=\"b\"/><span title=\"x < y\">Open</span>", "<a id=\"b\"><span title=\"x &lt; y\">Open</span></a>"),
+            ("<a id=\"b\"/><span a=\"x\"b=\"y\">Open</span>", "<a id=\"b\"><span a=\"x\" b=\"y\">Open</span></a>"),
             ("<input disabled value>", "<input disabled=\"disabled\" value=\"\" />"),
             ("a</br>b<img src=x></img>", "a<br />b<img src=\"x\" />"),
             ("<div class=a />b", "<div class=\"a\">b</div>"),
@@ -815,11 +881,21 @@ mod tests {
             ("<p>a<h1>b</h1><b>c", "<p>a</p><h1>b</h1><b>c</b>"),
             // Text and references.
             ("a < b <3 ]]> &copy2 &amp &foo", "a &lt; b &lt;3 ]]&gt; &#169;2 &#38; &amp;foo"),
+            ("<a id=\"b\"/>x]]>y", "<a id=\"b\">x]]&gt;y</a>"),
+            ("<a id=\"b\"/>x <3/>", "<a id=\"b\">x &lt;3/></a>"),
             ("&#150;&#X41;&#66 &#0; &# &hearts;", "&#8211;&#65;&#66; &#65533; &amp;# &#9829;"),
             ("<br/> &", "<br/> &amp;"),
             ("<textarea />&nbsp;<b>After</b>", "<textarea />&#160;<b>After</b>"),
             // Comments and declarations.
             ("<!--a--b---><!--><!--c--!>d", "<!--a- -b- --><!----><!--c-->d"),
+            ("<a id=\"b\"/><!--a--b-->", "<a id=\"b\"><!--a- -b--></a>"),
+            ("<a id=\"b\"/><!--a--->", "<a id=\"b\"><!--a- --></a>"),
+            ("<a id=\"b\"/><!-->", "<a id=\"b\"><!----></a>"),
+            ("<a id=\"b\"/><!--a--!>", "<a id=\"b\"><!--a--></a>"),
+            ("<a id=\"b\"/><!--a", "<a id=\"b\"><!--a--></a>"),
+            ("<a id=\"b\"/><!x>", "<a id=\"b\"><!--x--></a>"),
+            ("<a id=\"b\"/></3>", "<a id=\"b\"><!--3--></a>"),
+            ("<a id=\"b\"/><!DOCTYPE html>", "<a id=\"b\"><!--DOCTYPE html--></a>"),
             ("<!DOCTYPE html>a<!--b", "<!--DOCTYPE html-->a<!--b-->"),
             ("<!-- &nbsp; -->&nbsp;", "<!-- &nbsp; -->&#160;"),
             // Elements that hold text only.
