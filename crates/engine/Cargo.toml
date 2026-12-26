@@ -46,7 +46,7 @@ craft-mesh = { workspace = true }
 craft-mesh-ops = { workspace = true }
 craft-pbr = { workspace = true, features = ["mesh", "materialx"] }
 craft-objects = { workspace = true, optional = true }
-write-fonts = "0.48.1"
+write-fonts = "0.55.0"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
 harfrust = { workspace = true }
