@@ -759,6 +759,51 @@ pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
     (triangle.closed && straight).then_some([a.p, b.p, c.p])
 }
 
+/// Whether triangle `clipped` is the outline that [`mesh_warp_image`] or a distorted image's mesh
+/// ([`crate::image_quad::distorted_art`]) gives a piece of a cell inside image `im`. The image covers
+/// the cell, and the outline can extend past it. An outline grown about its incenter can be at most
+/// 102% of the cell triangle's size.
+pub fn is_warp_cell(im: &ImageObject, clipped: [Point; 3]) -> bool {
+    /// How far past the image, in pixels, rounding can put a corner.
+    const OFF: f64 = 1e-6;
+    let inside = |v: f64, size: u32| (-OFF..=f64::from(size) + OFF).contains(&v);
+    piece_pixels(im, clipped).is_some_and(|cell| cell.iter().all(|p| inside(p.x, im.width) && inside(p.y, im.height))) || is_grown_cell(im, clipped)
+}
+
+/// Whether triangle `clipped` matches a cell triangle inside image `im` grown about its incenter
+/// ([`grown_triangle`]). The incenter locates the cell, and the growth is at most 2%.
+fn is_grown_cell(im: &ImageObject, clipped: [Point; 3]) -> bool {
+    /// The largest ratio of the clipped triangle's size to the cell triangle's size.
+    const MAX_GROWTH: f64 = 1.02;
+    /// How far, in cells, rounding can move a point.
+    const OFF: f64 = 1e-4;
+    let inverse = im.xf.inverse();
+    let at = clipped.map(|p| {
+        let p = inverse * p;
+        Point::new(p.x / f64::from(im.width), p.y / f64::from(im.height))
+    });
+    let sides = [0, 1, 2].map(|i: usize| clipped[(i + 1) % 3].distance(clipped[(i + 2) % 3]));
+    let perimeter: f64 = sides.iter().sum();
+    let incenter = |t: [Point; 3]| t.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+    [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], [(0.0, 0.0), (1.0, 1.0), (0.0, 1.0)]].into_iter().any(|corners| {
+        let corners = corners.map(Point::from);
+        let edge = corners[1] - corners[0];
+        let size = (at[1] - at[0]).dot(edge) / edge.hypot2();
+        let off = [1, 2].map(|i: usize| ((at[i] - at[0]) - (corners[i] - corners[0]) * size).hypot());
+        if !(size.is_finite() && size > 0.0 && off.iter().all(|o| *o <= OFF * size)) {
+            return false;
+        }
+        let (center, own) = (incenter(at), incenter(corners));
+        let (fewest, most) = (((1.0 - OFF) / size).ceil() as usize, (MAX_GROWTH / size).floor() as usize);
+        (fewest.max(1)..=most).take_while(|cells| mesh_warp_cost(*cells) <= MAX_GENERATED).any(|cells| {
+            let k = cells as f64;
+            let place = center * k - own;
+            let cell = Vec2::new(place.x.round(), place.y.round());
+            (place - cell).hypot() <= OFF && (0.0..k).contains(&cell.x) && (0.0..k).contains(&cell.y)
+        })
+    })
+}
+
 /// Move piece `n` of an image that [`mesh_warp_image`] cut into cells ([`warp_piece_corners`])
 /// through point map `f`, as that function places a piece: the image takes the affine map from the
 /// corners of the piece in its pixels to where `f` takes them, so pieces that share a corner still

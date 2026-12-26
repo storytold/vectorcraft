@@ -74,7 +74,7 @@ pub use expand::{
     expand_deep, expand_deep_hooks, expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group,
     expanded_group_bounded, expanded_group_charged, expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged,
     expanded_repeat_group_drawing, forget_generation_refusals, generation_left, generation_refusals, has_work_room, is_drawn_live, is_live,
-    mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
+    is_warp_cell, mesh_piece_nodes, mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, move_warp_piece, reserve_copy_work, reserve_placement_work,
     restore_generation, subtree_has_live, undoing_failed_work, warp_piece_corners, with_generation_budget, with_inner_placement_work,
     with_placement_work, without_second_charge, work_left,
 };
@@ -1771,6 +1771,48 @@ mod tests {
                 let got = warp_piece_corners(&piece).unwrap();
                 let off = [0, 1, 2].map(|i| got[i].distance(want[i])).into_iter().fold(0.0, f64::max);
                 assert!(off < 1e-6, "{cells} cells, piece {at}: {got:?} {want:?}");
+            }
+        }
+    }
+
+    /// A piece matches a cell with or without a half-point overlap, including when the whole group
+    /// scales. Moving the image can leave a cell under the clip, while shrinking the image about the
+    /// clip's incenter makes the outline too large to match.
+    #[test]
+    fn a_warp_cell_is_told_from_a_piece_whose_image_moved() {
+        let im = crate::ImageObject {
+            key: "pic".into(),
+            width: 400,
+            height: 400,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(NodeId(3), NodeKind::Image(Box::new(im.clone())));
+        let cells = 4;
+        for overlap in [None, Some(0.5)] {
+            for since in [Affine::IDENTITY, Affine::scale(0.1), Affine::scale(20.0)] {
+                let mut g = warp_image_pieces(&n, &im, &|p| p, (cells, None), (false, false), overlap, None);
+                g.transform(since, true);
+                let pieces = g.children().unwrap();
+                assert_eq!(pieces.len(), 2 * cells * cells);
+                for (at, piece) in pieces.iter().enumerate() {
+                    let clipped = warp_piece_corners(piece).unwrap();
+                    let NodeKind::Image(own) = &piece.children().unwrap()[1].kind else { panic!("an image") };
+                    assert!(is_warp_cell(own, clipped), "overlap {overlap:?}, {since:?}, piece {at}: {clipped:?}");
+                    // Two cells to the right, the image is still under the two right columns.
+                    let mut moved = own.clone();
+                    moved.xf = own.xf * Affine::translate((200.0, 0.0));
+                    let covered = at / 2 % cells >= 2;
+                    assert_eq!(is_warp_cell(&moved, clipped), covered, "overlap {overlap:?}, {since:?}, piece {at}: {clipped:?}");
+                    let sides = [0, 1, 2].map(|i| clipped[(i + 1) % 3].distance(clipped[(i + 2) % 3]));
+                    let perimeter: f64 = sides.iter().sum();
+                    let center = clipped.iter().zip(sides).fold(Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+                    let mut shrunk = own.clone();
+                    shrunk.xf = Affine::translate(center) * Affine::scale(0.6) * Affine::translate(-center) * own.xf;
+                    assert!(!is_warp_cell(&shrunk, clipped), "overlap {overlap:?}, {since:?}, piece {at}: {clipped:?}");
+                }
             }
         }
     }

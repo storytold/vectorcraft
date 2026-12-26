@@ -596,6 +596,8 @@ fn a_warp_piece_whose_opacity_defines_its_shape_knocks_out_by_its_own_alpha() {
         (128, true, BlendMode::Normal, [128, 0, 100]),
         (128, true, BlendMode::Multiply, [128, 0, 100]),
         (255, true, BlendMode::Multiply, [255, 0, 0]),
+        (128, false, BlendMode::Multiply, [255, 127, 127]),
+        (255, false, BlendMode::Multiply, [255, 0, 0]),
     ] {
         for (masked, beside) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut d = Document::new(100.0, 100.0);
@@ -626,6 +628,152 @@ fn a_warp_piece_whose_opacity_defines_its_shape_knocks_out_by_its_own_alpha() {
                 }
             }
         }
+    }
+}
+
+/// `svg` drawn over white at 1 px a point on a 100 × 100 pt page.
+fn drawn(svg: &str) -> Image {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+    pixmap.fill(resvg::tiny_skia::Color::WHITE);
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    Image { width: 100, height: 100, rgba: pixmap.data().to_vec() }
+}
+
+/// A 100 × 100 pt page with a knockout group of `pieces`, and of a green square when `beside`.
+fn knockout_page(mut d: Document, pieces: Vec<Node>, beside: bool) -> Document {
+    let mut children: Vec<std::sync::Arc<Node>> = pieces.into_iter().map(Into::into).collect();
+    if beside {
+        let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
+        children.push(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(90.0, 40.0, 98.0, 48.0)), green).into());
+    }
+    let mut group = Node::group(d.alloc_id(), children);
+    group.knockout = Knockout::On;
+    d.insert(d.default_layer(), 0, group).unwrap();
+    d
+}
+
+/// An opaque piece with a blend mode over an opaque one leaves no light line along its edge.
+#[test]
+fn a_blending_warp_piece_leaves_no_seam_along_its_edge() {
+    for masked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
+        upper.blend = BlendMode::Multiply;
+        let svg = export_full(&knockout_page(d, vec![lower, upper], false), &ExportOptions::default(), None).svg;
+        let image = drawn(&svg);
+        // Neither piece has green, so green along the edge from (100, 0) to (0, 100) is the paper.
+        for (x, y) in [(30, 68), (30, 69), (30, 70), (30, 71), (20, 78), (20, 79), (20, 80), (20, 81)] {
+            let got = image.over_white(x, y);
+            assert!(got[1] <= 8, "masked {masked}, {x},{y}: {got:?}\n{svg}");
+        }
+    }
+}
+
+/// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole
+/// triangle, alone in the group and beside another object, on the canvas and in the file.
+#[test]
+fn a_warp_piece_with_a_moved_image_knocks_out_its_whole_triangle() {
+    for (masked, beside) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
+        let image = if masked { &mut upper } else { std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[1]) };
+        let NodeKind::Image(im) = &mut image.kind else { panic!("the image") };
+        im.xf = Affine::translate((30.0, 0.0)) * im.xf;
+        let d = knockout_page(d, vec![lower, upper], beside);
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        for (what, image) in [("file", drawn(&svg)), ("canvas", render_artboard(&d))] {
+            // In the upper triangle left of its image and on it, and the lower piece alone.
+            for (x, y, want) in [(15, 50, [255, 255, 255]), (40, 50, [255, 0, 0]), (50, 85, [0, 0, 200])] {
+                let got = image.over_white(x, y);
+                let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                assert!(off <= Some(3), "masked {masked}, beside {beside}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// A piece beside another, whose clipping path an Offset Path effect grows over it, knocks it out
+/// there, alone in the group and beside another object, on the canvas and in the file.
+#[test]
+fn a_warp_piece_knocks_out_the_outline_its_effects_grow() {
+    for beside in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 0], false, true);
+        // 5 pt below the lower piece, and grown by 10 pt.
+        upper.transform(Affine::translate((0.0, 105.0)), false);
+        let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
+        clip.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10.0}), visible: true });
+        let d = knockout_page(d, vec![lower, upper], beside);
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        for (what, image) in [("file", drawn(&svg)), ("canvas", render_artboard(&d))] {
+            for (x, y, want) in [(20, 97, [255, 255, 255]), (20, 85, [0, 0, 200])] {
+                let got = image.over_white(x, y);
+                let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                assert!(off <= Some(3), "beside {beside}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
+}
+
+/// Pieces of a linked image that shows an opaque stand-in for its file are written through knockout
+/// masks, as the file can have transparent pixels. Those of an opaque file that was read, and of an
+/// embedded stand-in, need none.
+#[test]
+fn warp_pieces_of_a_linked_image_with_a_stand_in_take_knockout_masks() {
+    use vectorcraft_svg::ImageMode;
+
+    for (images, stand_in, masked) in [(ImageMode::Link, true, true), (ImageMode::Link, false, false), (ImageMode::Embed, true, false)] {
+        let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+        let blob = d.images.get_mut("pic").unwrap();
+        if stand_in {
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        let group = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        for piece in group.children_mut().unwrap() {
+            link_warp_piece(std::sync::Arc::make_mut(piece), Some("linked.png"));
+        }
+        let svg = export_full(&d, &ExportOptions { images, ..Default::default() }, None).svg;
+        assert_eq!(svg.contains("id=\"knockout"), masked, "{images:?}, stand-in {stand_in}: {svg}");
+    }
+}
+
+/// Two linked images of different opacity that show opaque stand-ins for their files take masks of
+/// their own over the art below them, as images with transparent pixels do. Images whose opaque files
+/// were read, and embedded stand-ins, share one mask.
+#[test]
+fn linked_images_with_stand_ins_count_as_partly_transparent_in_knockout_groups() {
+    use vectorcraft_svg::ImageMode;
+
+    for (images, stand_in, masks) in [(ImageMode::Link, true, 2), (ImageMode::Link, false, 1), (ImageMode::Embed, true, 1)] {
+        let mut d = warped_pixels(&|p| p, false, [255, 0, 0, 255], |_| {});
+        let blob = d.images.get_mut("pic").unwrap();
+        if stand_in {
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        let green = Appearance::basic(Paint::solid(Color::rgb8(0, 160, 0)), Paint::None, 0.0);
+        let square = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), green);
+        let mut elements = vec![square];
+        for opacity in [0.5, 0.75] {
+            let im = ImageObject {
+                key: "pic".into(),
+                width: 4,
+                height: 4,
+                xf: Affine::scale(20.0),
+                link: Some(vectorcraft_doc::LinkInfo::new("linked.png")),
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            image.opacity = opacity;
+            elements.push(image);
+        }
+        let d = knockout_page(d, elements, false);
+        let svg = export_full(&d, &ExportOptions { images, ..Default::default() }, None).svg;
+        assert_eq!(masks_around_the_fill(&svg), masks, "{images:?}, stand-in {stand_in}: {svg}");
     }
 }
 

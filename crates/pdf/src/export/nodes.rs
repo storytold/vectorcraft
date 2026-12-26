@@ -5,7 +5,7 @@ use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::{MaskId, OpacityMask};
-use vectorcraft_effects::{TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes};
+use vectorcraft_effects::{PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams};
 
 use crate::tags::Tagging;
 
@@ -62,6 +62,26 @@ impl PaintOverprint {
 struct Measured {
     bounds: Option<Rect>,
     members: Vec<Measured>,
+}
+
+/// The outline boxes and image alpha used to check overlaps between warp pieces in paint order.
+struct WarpPieceOverlaps {
+    outlines: PieceBoxes,
+    seams: WarpSeams,
+}
+
+impl WarpPieceOverlaps {
+    /// Whether a blending or overprinting piece overlaps a lower piece over opaque pixels.
+    fn mixes_over_opaque(&self, elements: &[(&Node, Measured)], mixes: &[bool]) -> bool {
+        for (i, (_, measured)) in elements.iter().enumerate() {
+            let Some(bounds) = measured.bounds else { continue };
+            let Some(above) = self.outlines.above(i, Some(bounds)) else { return false };
+            if above.into_iter().any(|j| mixes[j] && self.seams.overlaps_opaquely(i, j)) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// An image whose opacity mask shares its corners.
@@ -304,19 +324,7 @@ impl Exporter<'_> {
             return;
         }
         if elements.iter().all(|(c, _)| c.knockout_outline().is_some()) {
-            if isolated {
-                s.push_isolated();
-            }
-            if self.translucent_pieces(&elements) {
-                self.warp_pieces(s, &elements, page);
-            } else {
-                for (c, m) in &elements {
-                    self.measured_node(s, c, page, false, Some(m));
-                }
-            }
-            if isolated {
-                s.pop();
-            }
+            self.knockout_pieces(s, &elements, page, isolated);
             return;
         }
         let several = elements.len() > 1;
@@ -377,21 +385,68 @@ impl Exporter<'_> {
         }
     }
 
-    /// Whether the pieces of a mesh-warped image (`elements`) are drawn by [`Self::warp_pieces`].
+    /// Draws the pieces of a mesh-warped image as a knockout group, isolated when `isolated`.
+    /// A PDF knockout group (`/K`) lets a piece mix with the art below the group along its antialiased
+    /// edge (ISO 32000-1, 11.4.6). It requires a mixing piece above the lowest, clips or plain triangle
+    /// masks, and full outline coverage for pieces whose alpha defines their knockout shape.
+    /// When `unread_warp_pieces` reports translucency, a mixing piece must overlap a lower piece over
+    /// opaque pixels. Soft masks handle overlaps that show through ([`Self::warp_pieces`]).
     #[inline(never)]
-    fn translucent_pieces(&self, elements: &[(&Node, Measured)]) -> bool {
+    fn knockout_pieces(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect, isolated: bool) {
         let pieces: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
         let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
-        vectorcraft_effects::warp_pieces_translucent_under(self.doc, &pieces, under.as_ref())
+        let unread = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, under.as_ref(), false);
+        let mixes: Vec<bool> = pieces.iter().map(|c| self.piece_mixes(c)).collect();
+        let mix = mixes.iter().skip(1).any(|m| *m);
+        let by_outline = pieces.iter().enumerate().all(|(i, c)| !c.knockout_shape || unread.as_ref().is_some_and(|unread| !unread[i]));
+        let cut = |c: &Node| c.extras().mask.as_deref().is_none_or(|m| m.disabled) || vectorcraft_effects::clipped_warp_piece(c).is_some();
+        let can_knock_out = mix && by_outline && pieces.iter().all(|c| cut(c));
+        let can_show = vectorcraft_effects::warp_pieces_show_through(&pieces, unread.as_deref());
+        let overlaps = (can_show || mix && !can_knock_out).then(|| WarpPieceOverlaps {
+            outlines: PieceBoxes::new(pieces.iter().map(|c| vectorcraft_effects::knockout_outline_box(c)), 1.0),
+            seams: WarpSeams::under(self.doc, &pieces, under.as_ref()),
+        });
+        let knockout = can_knock_out && (unread.is_some() || overlaps.as_ref().is_some_and(|o| o.mixes_over_opaque(elements, &mixes)));
+        if knockout {
+            s.push_group(krilla::blend::GroupOptions { isolated, knockout: true });
+        } else if isolated {
+            s.push_isolated();
+        }
+        if let Some(overlaps) = &overlaps {
+            self.warp_pieces(s, elements, &mixes, overlaps, page, knockout);
+        } else {
+            for (c, m) in elements {
+                self.warp_piece(s, c, m, page, knockout);
+            }
+        }
+        if knockout || isolated {
+            s.pop();
+        }
     }
 
-    /// Whether piece `c` of a mesh-warped image, whose opacity and mask define its knockout shape, can
-    /// blend with or overprint the pieces below it.
-    fn shape_mixes(&self, c: &Node) -> bool {
-        c.knockout_shape && {
-            let mut search = self.brush_search();
-            search.node(c, false, 0) || search.mixes
+    /// Draws piece `c` of a mesh-warped image, with its box in `measured`. In a PDF knockout group
+    /// (`knockout`) its shape is the area it is cut to and it is one element: a piece cut by an opacity
+    /// mask is clipped instead ([`vectorcraft_effects::clipped_warp_piece`]), and one drawn with several
+    /// painting operations is a group.
+    fn warp_piece(&mut self, s: &mut Surface, c: &Node, measured: &Measured, page: Rect, knockout: bool) {
+        if !knockout {
+            return self.measured_node(s, c, page, false, Some(measured));
         }
+        let clipped = vectorcraft_effects::clipped_warp_piece(c);
+        let c = clipped.as_ref().unwrap_or(c);
+        if is_one_image(c) {
+            return self.measured_node(s, c, page, false, Some(measured));
+        }
+        let all = constant_mask(s, page, 1.0);
+        s.push_mask(all);
+        self.measured_node(s, c, page, false, Some(measured));
+        s.pop();
+    }
+
+    /// Whether piece `c` of a mesh-warped image can blend with or overprint what is below it.
+    fn piece_mixes(&self, c: &Node) -> bool {
+        let mut search = self.brush_search();
+        search.node(c, false, 0) || search.mixes
     }
 
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
@@ -483,45 +538,47 @@ impl Exporter<'_> {
         }
     }
 
-    /// The pieces of a partly transparent mesh-warped image (`elements`, each with its box) as the
-    /// elements of a knockout group ([`vectorcraft_effects::warp_pieces_translucent`]), the alpha
-    /// of an opacity mask written into their image ([`Self::piece_image`]) included. Each piece
-    /// is drawn through one soft mask of where the pieces above it that reach its box don't cover
-    /// ([`vectorcraft_effects::knockout_silhouette`]): only neighbors overlap, so each mask holds a
-    /// few triangles and no mask nests in another. A piece above that overlaps it only over opaque
-    /// pixels ([`vectorcraft_effects::WarpSeams`]) is left out of its mask, and so is one that knocks
-    /// out by its own alpha ([`Node::knocked_out_outline`]), unless it can blend with or overprint
-    /// the pieces below it ([`Self::shape_mixes`]). That one hides them under its whole triangle,
-    /// with a warning.
+    /// Draws each warp piece through one soft mask for higher pieces whose knockout outlines overlap
+    /// it and can show through. A mixing piece outside a PDF knockout group also contributes to the
+    /// mask over opaque overlaps. A mixing piece that knocks out by its own alpha uses its whole
+    /// triangle in the mask and warns when the overlap shows through.
     #[inline(never)]
-    fn warp_pieces(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) {
-        // Each piece's triangle and its box: a piece paints inside its triangle only.
-        let silhouette = |c: &Node| {
-            let b = c.knockout_outline()?.geometric_bounds()?;
-            Some((vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE)?, b))
-        };
-        let silhouettes: Vec<Option<(Node, Rect)>> = elements.iter().map(|(c, _)| silhouette(c)).collect();
-        let pieces: Vec<&Node> = elements.iter().map(|(c, _)| *c).collect();
-        let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
-        let seams = vectorcraft_effects::WarpSeams::under(self.doc, &pieces, under.as_ref());
-        let mixes: Vec<bool> = pieces.iter().map(|c| self.shape_mixes(c)).collect();
+    fn warp_pieces(
+        &mut self,
+        s: &mut Surface,
+        elements: &[(&Node, Measured)],
+        mixes: &[bool],
+        overlaps: &WarpPieceOverlaps,
+        page: Rect,
+        knockout: bool,
+    ) {
+        let silhouettes: Vec<Option<Node>> = elements
+            .iter()
+            .zip(mixes)
+            .map(|((c, _), mixes)| {
+                let knocks_out = *mixes || c.knocked_out_outline().is_some();
+                knocks_out.then(|| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE)).flatten()
+            })
+            .collect();
         for (i, (c, measured)) in elements.iter().enumerate() {
-            let Some((_, reach)) = &silhouettes[i] else { continue };
-            let reach = reach.inflate(1.0, 1.0);
+            let Some(near) = measured.bounds.map_or_else(|| Some(vec![]), |b| overlaps.outlines.above(i, Some(b))) else {
+                self.warn(KNOCKOUT_WARP_PIECES);
+                self.warp_piece(s, c, measured, page, knockout);
+                continue;
+            };
             let mut shapes: Vec<(&Node, Option<&Measured>)> = vec![];
             let mut hides = false;
-            for (j, silhouette) in silhouettes.iter().enumerate().skip(i + 1) {
-                if let Some((shape, b)) = silhouette
-                    && (mixes[j] || pieces[j].knocked_out_outline().is_some())
-                    && rects_overlap(*b, reach)
-                    && seams.shows_through(i, j)
+            for j in near {
+                let shows = overlaps.seams.shows_through(i, j);
+                if let Some(shape) = &silhouettes[j]
+                    && (shows || mixes[j] && !knockout)
                 {
                     shapes.push((shape, None));
-                    hides |= mixes[j];
+                    hides |= shows && elements[j].0.knockout_shape;
                 }
             }
             if shapes.is_empty() {
-                self.measured_node(s, c, page, false, Some(measured));
+                self.warp_piece(s, c, measured, page, knockout);
                 continue;
             }
             if hides {
@@ -529,7 +586,7 @@ impl Exporter<'_> {
             }
             let mask = self.shapes_mask(s, &shapes, page);
             s.push_mask(mask);
-            self.measured_node(s, c, page, false, Some(measured));
+            self.warp_piece(s, c, measured, page, knockout);
             s.pop();
         }
     }
@@ -643,7 +700,11 @@ impl Exporter<'_> {
         for &element in shapes {
             let (room, nested) = (self.tile_work.left(), self.nested_mask_tiles);
             let KnockoutShape { node: c, measured, .. } = element;
-            let shape = if c.knockout_shape {
+            // A piece of a mesh-warped image knocks out its whole outline.
+            let outline = c.knocked_out_outline().and_then(|_| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::WHITE));
+            let shape = if let Some(outline) = outline {
+                outline
+            } else if c.knockout_shape {
                 c.clone()
             } else {
                 let mut s = c.clone().with_mask(None);
@@ -721,13 +782,16 @@ impl Exporter<'_> {
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
-    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it.
+    /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. The box of a piece of a
+    /// mesh-warped image also holds the outline it can knock out
+    /// ([`vectorcraft_effects::knockout_outline_box`]).
     fn measure(&self, n: &Node) -> Measured {
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
             let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
-            return Measured { bounds: grown(n.visual_bounds_with(&self.symbols), reach), members: vec![] };
+            let painted = grown(n.visual_bounds_with(&self.symbols), reach);
+            return Measured { bounds: craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n)), members: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
         Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
@@ -2141,6 +2205,10 @@ pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes 
 pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
      their opacity masks hide too much of the elements below them";
 
+/// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
+/// others overlap them ([`PieceBoxes::above`]).
+const KNOCKOUT_WARP_PIECES:&str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
+
 /// The soft masks of a knockout group's elements ([`Exporter::element_masks`]).
 struct ElementMasks {
     /// The mask each element is drawn through, if it needs one.
@@ -2588,6 +2656,16 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
+}
+
+/// Whether piece `c` of a mesh-warped image is drawn with one painting operation: a clipping path that
+/// paints nothing around one image without effects, a color of its own or an opacity mask.
+fn is_one_image(c: &Node) -> bool {
+    let plain = |n: &Node| n.appearance.effects.is_empty() && n.appearance.items.iter().all(|i| !i.visible() || i.paint().is_none());
+    let image = |n: &Node| {
+        plain(n) && !n.is_distorted_image() && n.extras().colorize.is_none() && n.extras().mask.as_deref().is_none_or(|m| m.disabled)
+    };
+    plain(c) && c.warp_piece_image().is_some_and(image) && c.children().is_some_and(|c| c.len() == 2 && c.first().is_some_and(|clip| plain(clip)))
 }
 
 /// Whether element `c` of a knockout group is as opaque as its knockout shape wherever it paints: at

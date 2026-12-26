@@ -47,6 +47,7 @@ mod lighting;
 mod lighting_presets;
 mod live;
 mod marks;
+mod piece_boxes;
 pub mod pixel;
 mod placed;
 mod placement;
@@ -86,9 +87,9 @@ pub use bake::{
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use clip::{
-    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
-    expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, unread_warp_pieces,
-    warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
+    PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints,
+    clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, knockout_outline_box, knockout_silhouette, outline_clip_glyphs,
+    reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
@@ -112,6 +113,7 @@ pub use live::{
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
+pub use piece_boxes::PieceBoxes;
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
