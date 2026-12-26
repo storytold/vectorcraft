@@ -531,7 +531,8 @@ impl<'a> Writer<'a> {
                     }
                     self.nest += 1;
                     if let Some(children) = g.children() {
-                        self.group(children, false, locked);
+                        // The group of a Repeater that clips its copies is the clipping group itself.
+                        self.group(children, g.clips(), locked);
                     }
                     self.nest -= 1;
                 } else {

@@ -27705,7 +27705,8 @@ fn type_that_effects_put_in_a_group_keeps_its_text_variable() {
         ("a group's Transform with copies", in_group(), 3),
         ("Crop Marks, then a Transform", with(vec![marks(), moved()]), 1),
         ("a Transform, then Crop Marks", with(vec![moved(), marks()]), 1),
-        ("Crop Marks, then a Transform with copies", with(vec![marks(), copied()]), 3),
+        // Each copy carries the marks, and stays type where those of the copies are apart.
+        ("Crop Marks, then a Transform with copies", with(vec![marks(), fx("distort.transform", json!({"moveH": 200.0, "copies": 2}))]), 3),
         ("a Transform with copies, then Crop Marks", with(vec![copied(), marks()]), 3),
         ("a painted frame with Offset Path", framed(), 1),
     ];
@@ -27750,7 +27751,8 @@ fn copies_of_type_partly_written_as_outlines_have_no_text_variable() {
     n.kind = NodeKind::Text(Box::new(story()));
     n.appearance.effects = vec![
         vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true },
-        fx("distort.transform", serde_json::json!({"moveV": 20.0, "copies": 2})),
+        // Far enough apart that the marks of one copy are clear of the others, which so stay type.
+        fx("distort.transform", serde_json::json!({"moveV": 200.0, "copies": 2})),
     ];
     put_stories(&mut doc, fit - 1);
     put(&mut doc, n);

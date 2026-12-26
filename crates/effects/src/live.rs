@@ -101,9 +101,10 @@ fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool, fits: Opt
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
 /// a path's paints and clipping geometry. A group or layer keeps its members, and type becomes the
-/// glyph outlines its effects reshape. An image, gradient mesh or placed document with geometry
-/// effects becomes one path of its reshaped region; an image with a fill or stroke of its own that
-/// paints a shape ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
+/// glyph outlines its effects reshape, both without paint, as they clip without effects. An image,
+/// gradient mesh or placed document with geometry effects becomes one path of its reshaped region; an
+/// image with a fill or stroke of its own that paints a shape ([`crate::has_item_geometry`]) stays an
+/// image, as that path would not paint it.
 pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
     bake_clip_appearance_reserving(n, None)
 }
@@ -117,7 +118,19 @@ pub(crate) fn bake_clip_appearance_reserving(n: &Node, reserve: Option<&dyn Fn(u
         NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
         _ => false,
     };
-    if bakes { crate::clip::with_clip_effects_applied_reserving(n, || true, reserve) } else { None }
+    if !bakes {
+        return None;
+    }
+    let mut art = crate::clip::with_clip_effects_applied_reserving(n, || true, reserve)?;
+    // A group that is a clipping path paints nothing ([`Node::clip_paint`]). Type in it can have
+    // strokes, whose widths an Outline Stroke effect has taken.
+    if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Text(_)) {
+        crate::reshape::for_each_leaf(&mut art, &mut |glyphs| {
+            glyphs.appearance.items.clear();
+            glyphs.appearance.contents_index = None;
+        });
+    }
+    Some(art)
 }
 
 /// The hooks that evaluate a live object in a clipping path for the region it clips to: type as its
@@ -1118,6 +1131,9 @@ mod tests {
     #[test]
     fn envelopes_move_the_fitted_gradients_of_an_instance_in_perspective_with_its_art() {
         use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint};
+        /// The angle of the gradients in the flat art. The plane keeps vertical lines vertical, and so
+        /// the angle of a linear gradient across them.
+        const ANGLE: f64 = 30.0;
         fn gradient(n: &Node) -> (GradientPaint, Rect) {
             let mut found = None;
             n.walk(&mut |c| {
@@ -1134,7 +1150,7 @@ mod tests {
                     && let Paint::Gradient(g) = &mut f.paint
                 {
                     let angle = g.geom.take().expect("a placed gradient").angle_deg();
-                    assert!(angle.abs() > 1.0, "the plane turns the gradient: {angle}");
+                    assert!(angle.abs() > 1.0 && (angle.abs() - ANGLE).abs() > 1.0, "the plane turns the gradient: {angle}");
                     g.angle = angle;
                 }
             }
@@ -1144,7 +1160,7 @@ mod tests {
         let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
         for kind in [GradientKind::Linear, GradientKind::Radial] {
             for (placed, offset) in [(false, false), (false, true), (true, false), (true, true)] {
-                let fill = GradientPaint::new(Gradient { kind, ..Gradient::default() });
+                let fill = GradientPaint { angle: ANGLE, ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) };
                 let mut marked = square(31, Appearance::basic(Paint::Gradient(Box::new(fill)), Paint::None, 0.0));
                 if placed {
                     marked.pin_gradients();
@@ -1291,7 +1307,12 @@ mod tests {
             n.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
             n
         };
-        for (what, n) in [("instance", extruded(instance(10, "Mark"))), ("type", extruded(painted_type()))] {
+        // Type in perspective does not draw its frame ([`Node::type_path_shape`]).
+        let mut unframed = painted_type();
+        if let NodeKind::Text(t) = &mut unframed.kind {
+            t.type_path_paint = None;
+        }
+        for (what, n) in [("instance", extruded(instance(10, "Mark"))), ("type", extruded(unframed))] {
             let page = |n: &Node| crate::solid_art_drawn_in(Some(&doc), n).unwrap();
             assert_drawn_alike(&page(&on_plane(n.clone())), &page(&n), &format!("{what}, on the page"));
             for distort_appearance in [false, true] {
@@ -1363,7 +1384,12 @@ mod tests {
     /// instance, before the envelope bends it, as it does without an envelope.
     #[test]
     fn envelopes_bend_the_fills_that_transform_effects_move_on_the_plane() {
-        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        // A stroke without a paint would be a path of its own beside the fill that moves.
+        let black = || {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            look.items.retain(crate::paints);
+            look
+        };
         let mut moving = black();
         let params = serde_json::json!({"moveH": 20, "strokes": true});
         moving.items[0].effects_mut().push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });

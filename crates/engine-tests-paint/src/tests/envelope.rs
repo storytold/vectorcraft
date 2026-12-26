@@ -981,6 +981,8 @@ fn expand_and_release_keep_the_perspective_of_type_and_of_a_symbol_instance() {
     let place_type = |s: &mut Session| id_of(&s.execute("text.create", &json!({"x": 300, "y": 300, "text": "HH", "size": 60})).unwrap());
     let place_instance = |s: &mut Session| {
         rect(s, 300.0, 300.0, 80.0, 40.0);
+        // Expand would outline the stroke, which the envelope bends with Distort Appearance on.
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
         s.execute("symbol.new", &json!({"name": "Plate"})).unwrap();
         s.execute("edit.clear", &json!({})).unwrap();
         id_of(&s.execute("symbol.place", &json!({"name": "Plate", "x": 300, "y": 300})).unwrap())

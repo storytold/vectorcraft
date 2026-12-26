@@ -3631,7 +3631,10 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     if n.appearance.effects.iter().skip(t + 1).any(|e| e.visible && crate::is_geometry(&e.id) && !open_fills::keeps_ends(&e.id)) {
         settle_closed_parts(n.id, &mut piece);
     }
-    let marks = crate::marks::carried_marks(doc, &source, &mut piece);
+    // The source can hold its type as outlines already, whose marks go around the type itself.
+    let mut listed = m.clone();
+    listed.appearance.effects.clone_from(&source.appearance.effects);
+    let marks = crate::marks::carried_marks(doc, &listed, &mut piece);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };

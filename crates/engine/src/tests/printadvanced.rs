@@ -1555,6 +1555,23 @@ fn simulated_character_outlines_reshape_warped_clipping_type_with_its_paint() {
     }
 }
 
+/// The box of the paths that `n` paints, where the geometry effects on it and on its fills and strokes
+/// put them.
+fn moved_box(doc: &Document, n: &Node) -> Rect {
+    fn painted(doc: &Document, n: &Node) -> Option<Rect> {
+        use vectorcraft_render::effects;
+        if let NodeKind::Group { children, .. } = &n.kind {
+            let drawn = effects::evaluate_container(Some(doc), n);
+            let members = drawn.as_ref().and_then(Node::children).unwrap_or(children);
+            return members.iter().filter_map(|c| painted(doc, c)).reduce(|a, b| a.union(b));
+        }
+        let paints = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+        let moved = effects::bake_appearance(Some(doc), n);
+        moved.as_ref().unwrap_or(n).geometric_bounds().filter(|_| paints)
+    }
+    painted(doc, n).expect("painted paths")
+}
+
 /// Clipping type with an Outline Stroke effect without a width, in an envelope, clips to the outline
 /// of its characters' 6 pt strokes in simulated print artwork, as on the canvas, and the fill of the
 /// characters covers that region.
@@ -1600,7 +1617,7 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
         // The effect on the instance's fill moves the letters' fill 3 pt to the right, and that fill
         // paints the whole region there.
-        let fill = vectorcraft_render::painted_bounds(&doc, &members(&doc.layers[0])[1]).unwrap();
+        let fill = moved_box(&doc, &members(&doc.layers[0])[1]);
         assert!(near(fill.x0, printed.x0 + 3.0) && near(fill.x1, printed.x1 + 3.0), "{width} pt: the fill {fill:?} covers {printed:?}");
         assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
         canvas.push(drawn);
@@ -1769,8 +1786,12 @@ fn simulated_character_outlines_bend_a_projected_instance_where_the_canvas_does(
         insert(&mut doc, placed);
         outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
 
-        // The last chip of the Repeat is the one on its far side.
-        let chip = |art: &Node| named(art, "Envelope chip").expect("the symbol art").geometric_bounds().unwrap();
+        // What the chip paints, with the effects on its fill. The last chip of the Repeat is the one on
+        // its far side.
+        let chip = |art: &Node| {
+            let chip = named(art, "Envelope chip").expect("the symbol art");
+            moved_box(&doc, chip)
+        };
         let (shown, printed) = (chip(&canvas), chip(&doc.layers[0]));
         for (what, off) in [
             ("left", printed.x0 - 3.0 - shown.x0),

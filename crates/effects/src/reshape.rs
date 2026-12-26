@@ -3625,7 +3625,9 @@ fn draw_flat_art(doc: Option<&Document>, n: &mut Node, nodes: &SymbolNodes) {
             let shown = shown && c.visible;
             draw_members(doc, c, nodes, shown, fits);
             if let Some(h) = c.extras_if_any().and_then(|e| e.flat_of.take()) {
-                *fits = *fits && draw_instance_on_plane(doc, c, *h, nodes);
+                // What the effects of hidden art leave out is no loss either.
+                let mut draw = || draw_instance_on_plane(doc, c, *h, nodes);
+                *fits = *fits && if shown { draw() } else { crate::trial_effects(draw).0 };
                 if !*fits {
                     leave_out(c, shown);
                 }
@@ -10797,7 +10799,7 @@ pub(crate) fn outlined_members_with(
 /// Run `f` on every path and compound path under `n` (guides skipped). What `f` makes of a clipping
 /// path in its place (a group of its copies or of the pieces a live effect paints, a compound
 /// path) stays the clipping path: it keeps the mark ([`Node::is_clipping_path`]).
-fn for_each_leaf(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
+pub(crate) fn for_each_leaf(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
     match &mut n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             let marked = n.is_clipping_path();

@@ -398,7 +398,7 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
         let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
-    let marks = marks_around(n, at, drawn.or_else(|| n.visual_bounds())?);
+    let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, n))?);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();

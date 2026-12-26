@@ -1830,10 +1830,14 @@ fn exports_bake_the_masks_and_tiles_of_the_hidden_members_of_a_blend() {
     let hidden = |n: Node| Node { visible: false, ..n };
     let blend = |key: Node| NodeKind::Blend { children: vec![Arc::new(moved_square(720)), Arc::new(key)], spec: Default::default() };
     let still = |key: Node| NodeKind::Blend { children: vec![Arc::new(patterned(720, "None")), Arc::new(key)], spec: Default::default() };
-    for kind in [blend(hidden(masked_square(700, moved_square(800), false))), still(hidden(masked_square(700, moved_square(800), false)))] {
-        let out = bake_document_placing_symbols(&doc_with(Node::new(NodeId(710), kind)), true, ALL).unwrap();
-        assert!(mask_moved(&out, 700));
-    }
+    let key = || hidden(masked_square(700, moved_square(800), false));
+    let baked = |kind| bake_document_placing_symbols(&doc_with(Node::new(NodeId(710), kind)), true, ALL).unwrap();
+    assert!(mask_moved(&baked(still(key())), 700));
+    // The effect on its other key makes the blend its steps, which have no masks. The hidden key is
+    // left out of the export then, and so is its mask.
+    let out = baked(blend(key()));
+    assert!(matches!(out.node(NodeId(710)).unwrap().kind, NodeKind::Group { .. }) && !mask_moved(&out, 700));
+    out.walk(|n| assert_eq!(n.extras().mask.is_some(), n.id == NodeId(700) && !n.visible, "{n:?}"));
     // Also in a hidden group that is a key; a hidden blend is left out with all of it.
     let group = |key: Node| hidden(Node::group(NodeId(730), vec![Arc::new(hidden(key))]));
     for (key, shown, used) in
@@ -5105,8 +5109,10 @@ fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
             let repeater = || hidden(distorted_repeater(901));
             cases.push(("hidden in the art of a key", blend(moved(group(repeater()))), true));
             cases.push(("a hidden key in the art of a group", moved(group(blend(repeater()))), true));
+            // The steps do not show this one, but the effect of the shown group makes the export expand
+            // the blend, and all that this generates is charged.
             let bent = envelope(moved(group(repeater())), false);
-            cases.push(("hidden in the art of a group in an envelope that is a key", blend(bent), false));
+            cases.push(("hidden in the art of a group in an envelope that is a key", blend(bent), true));
         }
         for (place, n, charged) in cases {
             let mut d = doc_with(n);
@@ -5280,6 +5286,9 @@ fn the_repeater_in_an_instance_that_a_blend_can_show_is_charged() {
         assert!(cost > 0);
         for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
             let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+            // An export that places the shown instance in the mask expands the blend, and all that this
+            // generates is charged.
+            let charged = charged || (what == "in the mask of a key" && placing.is_some());
             assert_eq!(holds_live(out.node(NodeId(910)).unwrap()), charged, "{what}, symbols placed: {}", placing.is_some());
         }
     }
@@ -5446,10 +5455,10 @@ fn a_clear_key_that_shows_an_instance_is_charged() {
     }
 }
 
-/// The steps of a blend show the art of an instance as the instance does, so a hidden object in the
-/// art of an instance that is a key takes nothing from the allowance.
+/// The effect in the art of an instance that is a key makes the export expand the blend, which takes
+/// all that it generates from the allowance, the copies of a hidden Repeater in that art too.
 #[test]
-fn a_hidden_object_in_the_art_of_a_key_is_not_charged() {
+fn a_hidden_object_in_the_art_of_a_key_is_charged_with_the_expanded_blend() {
     let (_, holder) = holders()[0];
     for opacity in [1.0, 0.0] {
         let mut d = doc_with(blend(Node { opacity, ..shows("Moved") }));
@@ -5464,8 +5473,14 @@ fn a_hidden_object_in_the_art_of_a_key_is_not_charged() {
         d.fix_next_id();
         let cost = repeater_cost(&d, &holder(910));
         assert!(cost > 0);
-        let out = with_repeater_allowance(cost, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
-        assert!(!holds_live(out.node(NodeId(910)).unwrap()), "an instance at opacity {opacity}");
+        let placing = Some((true, u64::MAX, WrittenLayers::default()));
+        let most = vectorcraft_doc::live::MAX_GENERATED;
+        let every = most - within_allowance(most, || bake(&d, placing)).1;
+        assert!(every > cost, "the expansion of the blend is charged: {every} objects, {cost} for the shown Repeater");
+        for (allowance, live) in [(cost, true), (every, false)] {
+            let out = with_repeater_allowance(allowance, || bake(&d, placing)).unwrap();
+            assert_eq!(holds_live(out.node(NodeId(910)).unwrap()), live, "an instance at opacity {opacity}, {allowance} objects");
+        }
     }
 }
 
