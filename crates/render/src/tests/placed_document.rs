@@ -301,6 +301,8 @@ static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync:
 
 /// The bytes of a file whose loads are counted ([`placed_document::loads`]).
 const ONE_READ: &[u8] = b"counted reads";
+/// The bytes of a file whose loads are counted and that cannot be read.
+const UNREADABLE: &[u8] = b"counted failures";
 
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
@@ -308,7 +310,7 @@ const ONE_READ: &[u8] = b"counted reads";
 fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let here = std::thread::current().id();
     let holder = *GATE_HOLDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if bytes == ONE_READ {
+    if bytes == ONE_READ || bytes == UNREADABLE {
         placed_document::arrived(&p.key, true);
     }
     if holder != Some(here) {
@@ -316,6 +318,9 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, 
         while *shut {
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+    if bytes == UNREADABLE {
+        return None;
     }
     if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
         return Some(super::widenedcull::far_brushed_file());
@@ -1199,6 +1204,32 @@ fn a_bitmap_and_an_effect_load_a_file_once() {
     });
     assert_eq!(placed_document::loads(key), 1);
     assert!(vectorcraft_doc::placed_document::read_cached(&placed).is_some());
+}
+
+/// Jobs that wait while a file is tried do not try it again when it cannot be read. A job that
+/// starts later does.
+#[test]
+fn waiting_jobs_do_not_load_an_unreadable_file_again() {
+    let _serial = serial();
+    let key = "tried-once";
+    let d = doc_with(key, UNREADABLE);
+    let blob = d.images.get(key).unwrap().clone();
+    let mut placed = None;
+    d.visit_placed(|_, p| placed = Some(p.clone()));
+    let placed = placed.expect("the placed document");
+    let load = || assert!(placed_document::bitmap(&placed, &blob, 1.0, false).is_none(), "nothing can be drawn");
+    std::thread::scope(|threads| {
+        let gate = shut_gate();
+        threads.spawn(load);
+        threads.spawn(load);
+        threads.spawn(|| placed_document::read_for_effect(&placed, &blob));
+        // One is loading the file, and the others wait for it.
+        placed_document::wait_arrived(key, 3);
+        drop(gate);
+    });
+    assert_eq!(placed_document::loads(key), 1);
+    load();
+    assert_eq!(placed_document::loads(key), 2);
 }
 
 /// The placed file's line, in its art or in a symbol of the file (`-symbol`), runs along y 30 and its

@@ -39,7 +39,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::{MAX_DEPTH, MAX_PLACED_READS, RESOURCE_PREFIX, ReadDocument};
@@ -142,8 +142,11 @@ static FILE_READS: LazyLock<Mutex<HashMap<(String, String), FileReads>>> = LazyL
 const MOST_READS: u32 = 32;
 /// The most files [`FILE_READS`] tells of: more than a document shows at once.
 const FILE_READS_KEPT: usize = 65_536;
-/// The files that a background job is reading ([`ReadTurn`]).
-static READING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+/// The files that a background job is reading ([`ReadTurn`]), each with the bytes that job could not
+/// read.
+static READING: LazyLock<Mutex<HashMap<String, Arc<Unreadable>>>> = LazyLock::new(Default::default);
+/// The bytes of a file that a background job could not read, once it has tried.
+type Unreadable = OnceLock<Arc<Vec<u8>>>;
 /// Signaled, under [`READING`]'s lock, when a file is no longer being read.
 static READ_ENDED: Condvar = Condvar::new();
 /// Each background read of a file that has begun (true) or waits for another to end (tests).
@@ -782,37 +785,54 @@ fn read_placed_at_depth(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> O
 }
 
 /// While alive, the only background read of the file of its key.
-struct ReadTurn(String);
+struct ReadTurn {
+    key: String,
+    /// What this job tells those that wait for it.
+    unreadable: Arc<Unreadable>,
+    /// What the job this one waited for could not read.
+    told: Option<Arc<Vec<u8>>>,
+}
 
 impl ReadTurn {
     /// The turn to read file `key`, once no other background job is reading it.
     fn wait(key: &str) -> Self {
         let mut reading = lock(&READING);
         #[cfg(test)]
-        if reading.contains(key) {
+        if reading.contains_key(key) {
             arrived(key, false);
         }
-        while reading.contains(key) {
+        let mut told = None;
+        while let Some(other) = reading.get(key).cloned() {
             reading = READ_ENDED.wait(reading).unwrap_or_else(PoisonError::into_inner);
+            told = other.get().cloned().or(told);
         }
-        reading.insert(key.to_string());
-        Self(key.to_string())
+        let unreadable = Arc::new(Unreadable::new());
+        reading.insert(key.to_string(), unreadable.clone());
+        Self { key: key.to_string(), unreadable, told }
     }
 }
 
 impl Drop for ReadTurn {
     fn drop(&mut self) {
-        lock(&READING).remove(&self.0);
+        lock(&READING).remove(&self.key);
         READ_ENDED.notify_all();
     }
 }
 
 /// `p`'s file (`blob`) read for a background job, again when only its preview is stored: a bitmap
-/// and an effect that ask for one file at once have it read once, and the later job takes that read.
+/// and an effect that ask for one file at once have it read once, and the later job takes that read,
+/// or does not try the bytes again when the one it waited for could not read them.
 /// A job holds one turn at a time, and none while it draws.
 fn read_in_turn(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<ReadDocument>> {
-    let _turn = ReadTurn::wait(&p.key);
-    vectorcraft_doc::placed_document::full_bytes(p, blob).and_then(|bytes| vectorcraft_doc::placed_document::read(p, &bytes))
+    let turn = ReadTurn::wait(&p.key);
+    let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)?;
+    let read = if turn.told.as_ref() == Some(&bytes) { None } else { vectorcraft_doc::placed_document::read(p, &bytes) };
+    // A job that was canceled tells nothing of the file.
+    if read.is_none() && !vectorcraft_doc::cancel::is_cancelled() {
+        // Set once: each job has a turn of its own.
+        let _ = turn.unreadable.set(bytes);
+    }
+    read
 }
 
 /// Record that a background read of file `key` has begun to load it (`loads`), or waits for another.
