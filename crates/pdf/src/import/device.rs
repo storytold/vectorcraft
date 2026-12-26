@@ -90,6 +90,16 @@ fn stroke_filled(fill: &mut Node, path: PathData, mut st: StrokeLayer, rows: boo
 }
 
 impl Builder<'_> {
+    /// The part on the page of a stroke whose weight is uneven and whose path (`bp` in document space)
+    /// is outside the page.
+    fn uneven_off_page_stroke(&self, path: &BezPath, bp: &BezPath, transform: Affine, draw_mode: &PathDrawMode) -> Option<BezPath> {
+        let PathDrawMode::Stroke(props) = draw_mode else { return None };
+        if !self.has_uneven_weight(bp, transform, props) {
+            return None;
+        }
+        off_page_stroke_outline(self.page, path, transform, props)
+    }
+
     /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
     /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
     fn fills_by_sh(&self, area: craft_geom::Rect, drawn: Option<Walked>) -> bool {
@@ -316,12 +326,7 @@ impl<'a> Device<'a> for Builder<'_> {
         // Check the actual stroke before trying to join it to a preceding text fill. That
         // optimization keeps an average-width editable stroke, which may lose the visible part
         // of a nonuniform stroke whose path is outside the artboard.
-        let visible_off_page = match draw_mode {
-            PathDrawMode::Stroke(props) if self.has_uneven_weight(&bp, transform, props) => {
-                off_page_stroke_outline(self.page, path, transform, props)
-            }
-            _ => None,
-        };
+        let visible_off_page = self.uneven_off_page_stroke(path, &bp, transform, draw_mode);
         if visible_off_page.is_none() && self.hold_glyph_stroke(path, transform, paint, draw_mode, walked) {
             return;
         }
