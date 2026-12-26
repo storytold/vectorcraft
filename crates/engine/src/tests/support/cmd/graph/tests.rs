@@ -75,6 +75,12 @@ fn top_row(s: &Session, mark: NodeId, fill: bool) -> usize {
     s.doc().unwrap().doc.node(mark).unwrap().appearance.items.iter().rposition(|it| it.is_fill() == fill).unwrap()
 }
 
+/// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
+fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
+    let b = mark.geometric_bounds().unwrap();
+    if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
+}
+
 /// A new column graph, the fill of series 0's marks and those marks' ids.
 fn column_marks() -> (Session, NodeId, Paint, Vec<NodeId>) {
     let mut s = Session::new();

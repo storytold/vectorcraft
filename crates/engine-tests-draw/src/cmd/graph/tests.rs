@@ -4294,12 +4294,6 @@ fn gradient_place(paint: &Paint, b: craft_geom::Rect) -> Vec<f64> {
     points.flat_map(|p| [(p.x - b.x0) / b.width(), (p.y - b.y0) / b.height()]).collect()
 }
 
-/// The box a gradient on `mark`'s fill (`stroke` false) or stroke is placed on.
-fn paint_box_of(mark: &vectorcraft_doc::Node, stroke: bool) -> craft_geom::Rect {
-    let b = mark.geometric_bounds().unwrap();
-    if stroke { vectorcraft_doc::appearance::stroke_paint_bounds(b, mark.appearance.stroke_width()) } else { b }
-}
-
 /// The fill (`stroke` false) or stroke of every path of series 0, the legend swatch included, has a gradient at `place` on
 /// its own box, and the gradients are not all at one place in the document. Returns how many paths were checked.
 fn series_0_gradients_at(s: &Session, id: NodeId, stroke: bool, place: &[f64]) -> usize {
