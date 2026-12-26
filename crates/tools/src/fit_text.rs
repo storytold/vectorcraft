@@ -11,7 +11,6 @@
 //! Selection a round handle at the end of the text's line sets the tracking of all of the text
 //! ([`TrackingDrag`], `text.setStyle`). Each drag is one undo step, and Escape cancels it.
 
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use craft_geom::{ArcPath, BezPath, PathData, Point, SubPath, Vec2};
@@ -19,10 +18,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::fitted_text::{FittedPath, contours, fitted, nearest_contour, offset_at};
 use vectorcraft_doc::hit::{HitOptions, hit_test};
 use vectorcraft_doc::objects_on_path::{Held, held};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_text::{
-    FitAt, FontDb, LIGATURE_TRACKING_LIMITS, Side, fit_to_path, layout, ligatures_suppressed_by, side_of, spacing_scale, upright_spacing_scale,
-};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject};
+use vectorcraft_text::{FitAt, FontDb, LIGATURE_TRACKING_LIMITS, Side, fit_to_path, layout, side_of};
 
 use crate::builder::is_live_group;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -328,7 +325,7 @@ pub struct TrackingDrag {
     text: TextObject,
     arc: ArcPath,
     /// [`tracking_weights`] of the text, measured when a drag first needs them.
-    weights: OnceLock<([f64; 2], f64)>,
+    weights: OnceLock<Weights>,
     /// Where the handle stands along the type path.
     at: f64,
     /// Where the press was along it.
@@ -443,17 +440,19 @@ impl TrackingDrag {
             Side::Center => 2.0 * moved,
             Side::End => -moved,
         };
-        let ([kept, dropped], now) = *self.weights.get_or_init(|| tracking_weights(&self.text));
+        let Weights { now, kept, dropped } = *self.weights.get_or_init(|| tracking_weights(&self.text));
         let to = now + longer;
-        if !to.is_finite() || ![kept, dropped].iter().all(|em| em.is_finite() && *em > 0.0) {
+        if !to.is_finite() || ![kept, dropped].iter().all(|(em, plain)| em.is_finite() && *em > 0.0 && plain.is_finite()) {
             return None;
         }
+        let nearest = |(em, plain): (f64, f64)| ((to - plain) / em).round();
+        let off = |tracking: f64, (em, plain): (f64, f64)| (plain + tracking * em - to).abs();
         // The nearest tracking that keeps ligatures, and the nearest that drops them.
         let (tight, loose) = LIGATURE_TRACKING_LIMITS;
-        let within = (to / kept).round().clamp(tight, loose);
-        let past = (to / dropped).round();
-        let past = if to > 0.0 { past.max(loose + 1.0) } else { past.min(tight - 1.0) }.clamp(TRACKING.0, TRACKING.1);
-        Some(if (within * kept - to).abs() <= (past * dropped - to).abs() { within } else { past })
+        let within = nearest(kept).clamp(tight, loose);
+        let past = nearest(dropped);
+        let past = if past > (tight + loose) / 2.0 { past.max(loose + 1.0) } else { past.min(tight - 1.0) }.clamp(TRACKING.0, TRACKING.1);
+        Some(if off(within, kept) <= off(past, dropped) { within } else { past })
     }
 
     /// The handle on the text as it is `now`.
@@ -472,57 +471,40 @@ impl TrackingDrag {
     }
 }
 
-/// The total tracking weights, with a tracking that keeps standard ligatures and one that drops them, and
-/// the current tracking distance in text space. Tracking goes after each cluster of characters that are
-/// drawn together, such as a ligature or a letter with its marks.
-fn tracking_weights(text: &TextObject) -> ([f64; 2], f64) {
-    // The drag gives all of the text one tracking, which joins clusters that trackings of their own keep
-    // apart.
-    let em = |tracking: f64| {
-        let mut tracked = text.clone();
-        tracked.runs.iter_mut().for_each(|r| r.style.tracking = tracking);
-        cluster_weights(&tracked).0
-    };
-    ([em(0.0), em(LIGATURE_TRACKING_LIMITS.1 + 1.0)], cluster_weights(text).1)
+/// How the length of text along its path follows its tracking, in text space.
+#[derive(Clone, Copy, Debug)]
+struct Weights {
+    /// The length with the tracking the text has.
+    now: f64,
+    /// With a tracking that keeps standard ligatures: what each unit of it adds, and the length without any.
+    kept: (f64, f64),
+    /// The same with a tracking that drops them. A ligature is seldom as wide as its letters.
+    dropped: (f64, f64),
 }
 
-/// The weight of the clusters of `text` with its own tracking, and the distance that tracking adds.
-fn cluster_weights(text: &TextObject) -> (f64, f64) {
-    let characters = |s: &str| s.chars().filter(|c| *c != '\n').count() as f64;
-    let (mut base, mut room) = ((0.0, 0.0), 1.0);
-    for r in &text.runs {
-        let size = characters(&r.text) * r.style.size;
-        let weight = size * spacing_scale(&r.style, text.vertical) / 1000.0;
-        base = (base.0 + weight, base.1 + weight * r.style.tracking);
-        room += 4.0 * size * spacing_scale(&r.style, false).max(upright_spacing_scale(&r.style));
-    }
-    let own_scale = |r: &TextRun| text.vertical && upright_spacing_scale(&r.style) != 1.0;
-    let no_ligatures = |r: &TextRun| r.style.features.is_empty() && ligatures_suppressed_by(r.style.tracking);
-    if text.runs.iter().all(|r| r.text.is_ascii() && no_ligatures(r) && !own_scale(r)) {
-        return base;
-    }
-
-    // A line with room for all of the text.
+/// The [`Weights`] of `text`, measured from its layout with two trackings on the same side of the limit for
+/// ligatures. Tracking goes after each cluster of characters that are drawn together, such as a ligature or
+/// a letter with its marks, by the size and scale they are drawn at.
+fn tracking_weights(text: &TextObject) -> Weights {
+    // The length of the text along a straight line, also of what does not fit on it.
     let mut full = text.clone();
-    let line = SubPath::polyline(&[Point::ZERO, Point::new(room + 2.0 * base.1.abs(), 0.0)], false);
+    let line = SubPath::polyline(&[Point::ZERO, Point::new(1000.0, 0.0)], false);
     full.kind = TextKind::OnPath { path: PathData::single(line), start: 0.0, end: None };
-    // Each cluster by its first byte: its length, its run and whether it stands upright.
-    let mut clusters: BTreeMap<usize, (usize, usize, bool)> = BTreeMap::new();
-    for g in &layout(FontDb::global(), &full).glyphs {
-        clusters.entry(g.byte).or_insert((g.len, g.run, false)).2 |= g.upright;
-    }
-    let plain = text.plain_text();
-    clusters.into_iter().fold(base, |(em, now), (byte, (len, run, upright))| {
-        let Some(run) = text.runs.get(run) else { return (em, now) };
-        let counted = plain.get(byte..byte.saturating_add(len)).map_or(0.0, characters);
-        if counted == 0.0 {
-            return (em, now);
-        }
-        let own = spacing_scale(&run.style, text.vertical);
-        let scale = if upright { upright_spacing_scale(&run.style) } else { own };
-        let extra = run.style.size * (scale - counted * own) / 1000.0;
-        (em + extra, now + extra * run.style.tracking)
-    })
+    let length = |t: &TextObject| layout(FontDb::global(), t).path_fill.map_or(f64::NAN, |(length, _)| length);
+    let now = length(&full);
+    // The drag gives all of the text one tracking, which joins clusters that trackings of their own keep
+    // apart.
+    let mut tracked = |tracking: f64| {
+        full.runs.iter_mut().for_each(|r| r.style.tracking = tracking);
+        length(&full)
+    };
+    let mut between = |a: f64, b: f64| {
+        let (short, long) = (tracked(a), tracked(b));
+        let em = (long - short) / (b - a);
+        (em, short - a * em)
+    };
+    let loose = LIGATURE_TRACKING_LIMITS.1;
+    Weights { now, kept: between(0.0, loose), dropped: between(loose + 1.0, loose + 101.0) }
 }
 
 /// The tracking handle of the selected text that follows a path, and the tracking that `drag` sets.
@@ -541,7 +523,7 @@ mod tests {
     use crate::testutil::*;
     use craft_geom::{PathData, Rect, shapes};
     use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Justify, Selection};
+    use vectorcraft_doc::{Appearance, Justify, Selection, TextRun};
 
     /// A 200 x 200 circle from (100, 100) with a stroke, and "Round" as point type apart from it.
     fn circle_and_text() -> (Document, NodeId, NodeId) {
@@ -832,13 +814,63 @@ mod tests {
         let (mut d, _, text) = fitted_doc();
         let (selection, paint) = (select(text), paint());
         // At 20 pt a glyph takes 0.02 pt for each unit of tracking, and more than 55 units drop the ligature.
-        for (from, longer, expected) in [(50.0, -1.0, 0.0), (50.0, 0.1, 55.0), (50.0, 3.0, 100.0), (100.0, 2.0, 150.0), (100.0, -3.0, 50.0)] {
-            let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
-            let style = vectorcraft_doc::CharStyle { font_family: "Source Serif 4".into(), size: 20.0, tracking: from, ..t.first_style() };
-            t.runs = vec![TextRun::new("fi", style)];
+        for (from, longer, expected) in [(50.0, -1.0, 0.0), (50.0, 0.1, 55.0), (100.0, 2.0, 150.0)] {
+            track_fi(&mut d, text, from);
             let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
             assert_eq!(drag.tracking(drag.grab + longer), Some(expected), "{from} {longer}");
         }
+    }
+
+    /// A drag that drops a ligature, or makes one, counts how much wider its letters are than its glyph, so the text
+    /// becomes as much longer as the pointer moved.
+    #[test]
+    fn a_tracking_drag_counts_the_width_a_ligature_loses() {
+        let (mut d, _, text) = fitted_doc();
+        let (selection, paint) = (select(text), paint());
+        // The glyphs of "fi" and the length they take.
+        let measured = |d: &Document| {
+            let NodeKind::Text(t) = &d.node(text).unwrap().kind else { panic!("text") };
+            let laid = layout(FontDb::global(), &TextObject::point(Point::ZERO, "fi", t.first_style()));
+            (laid.glyphs.len(), laid.glyphs.iter().map(|g| g.advance).sum::<f64>())
+        };
+        track_fi(&mut d, text, 55.0);
+        let (one, joined) = measured(&d);
+        track_fi(&mut d, text, 56.0);
+        let (two, apart) = measured(&d);
+        // One glyph takes 1.1 pt of tracking, and two take 2.24 pt.
+        assert!((one, two) == (1, 2) && (apart - joined - 1.14).abs() > 0.2, "{joined} {apart}");
+        for (from, longer, glyphs) in [(50.0, 3.1, 2), (50.0, -4.1, 2), (100.0, -3.9, 1)] {
+            track_fi(&mut d, text, from);
+            let before = measured(&d).1;
+            let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
+            let tracking = drag.tracking(drag.grab + longer).unwrap();
+            track_fi(&mut d, text, tracking);
+            let (count, after) = measured(&d);
+            assert_eq!(count, glyphs, "{from} {longer}: {tracking}");
+            // Half a unit of tracking after each glyph.
+            let step = 0.01 * glyphs as f64 + 1e-6;
+            assert!((after - before - longer).abs() <= step, "{from} {longer}: {tracking} gives {}", after - before);
+        }
+    }
+
+    /// A superscript letter is tracked by the size it is drawn at.
+    #[test]
+    fn a_tracking_drag_uses_the_drawn_size_of_a_superscript() {
+        let (mut d, _, text) = fitted_doc();
+        let (selection, paint) = (select(text), paint());
+        let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
+        let position = vectorcraft_doc::CharPosition::Superscript(vectorcraft_doc::ScriptMetrics::DEFAULT);
+        t.runs = vec![TextRun::new("q", vectorcraft_doc::CharStyle { size: 20.0, tracking: 500.0, position, ..t.first_style() })];
+        let drag = TrackingDrag::selected(&cx(&d, &selection, &paint)).unwrap();
+        // At 58.3% of 20 pt, 1 pt takes 85.8 units of tracking.
+        assert_eq!(drag.tracking(drag.grab + 1.0), Some(586.0));
+    }
+
+    /// Makes `text` "fi" in a 20 pt font with that ligature, tracked by `tracking`.
+    fn track_fi(d: &mut Document, text: NodeId, tracking: f64) {
+        let NodeKind::Text(t) = &mut d.node_mut(text).unwrap().kind else { panic!("text") };
+        let style = vectorcraft_doc::CharStyle { font_family: "Source Serif 4".into(), size: 20.0, tracking, ..t.first_style() };
+        t.runs = vec![TextRun::new("fi", style)];
     }
 
     /// Text whose distance has no room is drawn on its path, and a small drag starts from there.
