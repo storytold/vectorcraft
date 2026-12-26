@@ -148,7 +148,8 @@ fn hyphenated_type_is_laid_out_again_when_its_pack_changes() {
 
 /// The first part of a word at the start of the second frame moves up into the free line at the end
 /// of the first when a pack lets the word break, though no frame's own text wraps another way.
-/// Without the pack the word is whole again.
+/// Without the pack the word is whole again. When laying the document out with the pack failed, the
+/// word moves at the next change of the fonts.
 #[test]
 fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
     let _turn = packs_lock();
@@ -167,11 +168,18 @@ fn a_word_at_a_frame_boundary_moves_when_its_pack_changes() {
     s.execute("text.thread.create", &json!({})).unwrap();
     assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "no pack");
     write_swedish_pack(&store.packs_dir());
-    packs::set_backend(Some(store));
+    packs::set_backend(Some(store.clone()));
     s.poll_language_packs();
     assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"]);
     s.execute("proof.removePack", &json!({"locale": "sv"})).unwrap();
     assert_eq!(frames(&s, [first, second]), ["Het", "huizenblok"], "the pack removed");
+    write_swedish_pack(&store.packs_dir());
+    packs::set_backend(Some(store));
+    let st = s.doc_mut().unwrap();
+    st.measuring_failed(st.doc.clone(), crate::cmd::fonts::generation());
+    crate::cmd::fonts::fonts_changed();
+    s.poll_fonts();
+    assert_eq!(frames(&s, [first, second]), ["Het huizen", "blok"], "after a layout that failed");
 }
 
 /// The text of each of the frames `ids`, without the space at its end.
