@@ -4103,7 +4103,7 @@ as images and report the conversion. PDF 1.3 clips opaque contour images at thei
 PDF 1.3 requires flattening if a covered contour sample has ramp opacity below 100% or
 a solid fallback uses a translucent first stop. Zero-opacity paint rows are skipped.
 Editable `.ai` and metafile exports report their flat-color fallback.
-Resolution decreases for large or complex paths. There, PDF and EPS sample only the part that the page shows. When sampling exceeds its limits, the canvas
+Resolution decreases for large or complex paths. There, PDF and EPS sample only the part that the page shows, or the whole contour at a lower resolution if that image does not fit a PDF 1.3 clip or the EPS size limit. When sampling exceeds its limits, the canvas
 and exports report the first-stop fallback when used. PDF and EPS warn when that fallback
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.
