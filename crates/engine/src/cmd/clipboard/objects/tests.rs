@@ -1976,7 +1976,7 @@ fn copies_made_by_effects_in_inline_graphics_count_against_one_budget() {
         let mut w = Writer::new(&clip, usize::MAX);
         w.symbols = SymbolBudget::with_room(3 * each - 1);
         assert_eq!([made(&mut w), made(&mut w), made(&mut w)], [true, true, false], "{what}");
-        assert_eq!((w.symbols.left(), w.symbols.refusals()), (each - 1, 1), "{what}");
+        assert_eq!(w.symbols.left(), each - 1, "{what}");
     }
 }
 
@@ -2223,13 +2223,42 @@ fn the_picture_of_a_distorted_image_holds_the_brush_art_of_its_clip() {
     assert!(bounds.inflate(0.5, 0.5).contains_rect(Rect::new(330.0, 330.0, 370.0, 370.0)), "{bounds:?}");
 }
 
-/// Brush art too large for a picture of all of it leaves the picture the size of the strokes.
+/// A picture holds all of the brush art of an object, however far that reaches past its strokes. When it
+/// is too large for a picture of all of it, the copy goes without this format instead of with a picture
+/// that leaves art out.
 #[test]
-fn an_object_with_brush_art_too_large_for_a_picture_pastes_at_the_size_of_its_strokes() {
-    // 1296 × 400 pt wide, which the smallest scale brings to more than 4096 pixels.
+fn an_object_with_brush_art_too_large_for_a_picture_leaves_the_format_out() {
+    // 12,960 pt wide.
+    let (doc, stroke) = nib(1296.0, 10.0);
+    let (picture, _) = pasted_picture("a large nib", &doc, clipped_by_stroked_square(stroke));
+    assert!(picture.width() > 12_000.0 && picture.height() > 12_000.0, "{picture:?}");
+    // 518,400 pt wide, which the smallest scale brings to more than 4096 pixels.
     let (doc, stroke) = nib(1296.0, 400.0);
-    let (picture, _) = pasted_picture("a huge nib", &doc, clipped_by_stroked_square(stroke));
-    assert_bounds_near(picture, Rect::new(140.0, 140.0, 560.0, 560.0), 0.5);
+    let clip = Clipboard::gather(&doc, vec![clipped_by_stroked_square(stroke)]);
+    assert!(super::to_objects_with_limit(&clip, usize::MAX).is_none());
+}
+
+/// A path whose brush draws its art far to one side copies with a picture that reaches the art, and
+/// without this format when that is too far for a picture.
+#[test]
+fn a_path_with_brush_art_far_away_copies_with_that_art_or_not_at_all() {
+    // The brush places its art once, ten times the art's height from the path.
+    let brushed = |height: f64| {
+        let mut multiply = FillLayer::new(Paint::solid(Color::BLACK));
+        multiply.blend = BlendMode::Multiply;
+        let art = path(5, shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, height)), vec![AppearanceItem::Fill(multiply)]);
+        let scatter = vectorcraft_brush::Scatter { art, spacing: (10.0, 10.0), scatter: (1000.0, 1000.0), ..Default::default() };
+        let mut doc = vectorcraft_doc::Document::new(900.0, 900.0);
+        vectorcraft_brush::append(&mut doc, &[vectorcraft_brush::Brush { name: "Far".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }]);
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Far".into());
+        (doc, path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]))
+    };
+    let (doc, n) = brushed(10_000.0);
+    let (picture, _) = pasted_picture("within reach", &doc, n);
+    assert!(picture.y0.abs().max(picture.y1.abs()) > 104_000.0, "{picture:?}");
+    let (doc, n) = brushed(100_000.0);
+    assert!(super::to_objects_with_limit(&Clipboard::gather(&doc, vec![n]), usize::MAX).is_none());
 }
 
 /// An image's `file:` link reads as RFC 8089 spells it: any letter case in the scheme and
@@ -2561,26 +2590,70 @@ fn an_instance_that_has_no_room_and_no_image_leaves_the_format_out() {
     }
 }
 
-/// A group with a fill of its own, whose fallback has no room for the symbol art in it a second time and
-/// is too large for a PNG, keeps the members written with it, all of that art included.
+/// A group too large for a PNG, with room to write the symbol art in it once, copies with all of that
+/// art. With a fill of its own, which only a fallback can show and which needs the art a second time, the
+/// copy goes without this format: nothing in the group would say that its fill is missing.
 #[test]
-fn a_group_without_a_fallback_keeps_the_symbol_art_written_in_it() {
+fn a_group_whose_fill_has_no_fallback_leaves_the_format_out() {
     use super::budget::SymbolBudget;
     use crate::tests_persp_select::images_and_paths;
 
     let mut clip = doubling_symbols(3);
     clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S3".into(), xf: Affine::scale(1e6) };
     let member = clip.nodes.remove(0);
-    clip.nodes.push(painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![member]));
-    let mut w = super::write::Writer::new(&clip, usize::MAX);
-    w.symbols = SymbolBudget::with_room(S3_OBJECTS);
+    for painted in [false, true] {
+        let mut group = painted_group(9001, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![member.clone()]);
+        if !painted {
+            group.appearance.items.clear();
+        }
+        clip.nodes = vec![group];
+        let mut w = super::write::Writer::new(&clip, usize::MAX);
+        w.symbols = SymbolBudget::with_room(S3_OBJECTS);
 
-    let payload = w.payload().expect("the art is complete");
+        let payload = w.payload();
 
-    assert!(payload.nodes[0].fallback.is_none() && payload.nodes[0].requires.is_empty());
-    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
-    let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert_eq!(images_and_paths(&back.nodes[0]), (0, 8));
+        assert_eq!(payload.is_none(), painted, "painted {painted}");
+        let Some(payload) = payload else { continue };
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        assert_eq!(images_and_paths(&back.nodes[0]), (0, 8));
+    }
+}
+
+/// Objects that only a PNG can show as drawn, because a fill in them has a blending mode of its own, copy
+/// with that PNG while one can hold them. When they are too large for one, the copy goes without this
+/// format: a Repeat would paste as nothing, and a path without its blending.
+#[test]
+fn an_object_too_large_for_the_picture_it_needs_leaves_the_format_out() {
+    for (extent, offered) in [(1_000.0, true), (500_000.0, false)] {
+        let (mut repeat, _, resources, _) = repeat_of_image_and_squares(true);
+        let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a Repeat") };
+        *spec = vectorcraft_doc::RepeatSpec::radial(spec.source.clone(), 3, Some(extent));
+        let [_, mut square] = brand_and_black(20, 0.0, true);
+        square.transform(Affine::scale_non_uniform(extent / 10.0, 1.0), true);
+        for (what, n) in [("a Repeat", repeat), ("a path", square)] {
+            let clip = Clipboard { nodes: vec![n], images: resources.images.clone(), swatches: vec![brand_swatch()], ..Clipboard::default() };
+            let payload = super::to_objects_with_limit(&clip, usize::MAX);
+            let picture = payload.as_ref().is_some_and(|p| matches!(p.nodes[0].fallback, Some(Fallback::Image { .. })));
+            assert_eq!((payload.is_some(), picture), (offered, offered), "{what}, {extent} points");
+        }
+    }
+}
+
+/// An image whose pixels are far smaller than a point copies with a picture for its opacity mask.
+#[test]
+fn a_dense_image_with_a_mask_copies_with_a_picture() {
+    let blob = ImageBlob::png(noise_png(1024));
+    let key = blob.content_key();
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(0.004);
+    let image = ImageObject { key: key.clone(), width: 1024, height: 1024, xf, link: None, placement: Default::default(), pixels: None };
+    let n = masked(Node::new(NodeId(1), NodeKind::Image(Box::new(image))));
+    let clip = Clipboard { nodes: vec![n], images: [(key, blob)].into(), ..Clipboard::default() };
+
+    let payload = super::to_objects_with_limit(&clip, usize::MAX).expect("the picture fits");
+
+    assert_eq!(payload.nodes[0].requires, ["vectorcraft_opacity_mask"]);
+    assert!(matches!(payload.nodes[0].fallback, Some(Fallback::Image { .. })), "{:?}", payload.nodes[0].fallback);
 }
 
 /// The pieces of a warped image paste as one image. When that image is too large to make, the copy goes
@@ -2636,7 +2709,7 @@ fn the_symbol_art_limit_counts_what_each_object_shows() {
     assert_eq!(budget.left(), S3_OBJECTS - 1);
     assert_eq!(budget.take(&doc, &repeat), Err(NoRoom));
     assert_eq!(budget.spend(S3_OBJECTS), Err(NoRoom));
-    assert_eq!((budget.left(), budget.refusals()), (S3_OBJECTS - 1, 2));
+    assert_eq!(budget.left(), S3_OBJECTS - 1);
     // Dropped art gives its room back.
     assert_eq!(budget.spend(3), Ok(()));
     budget.give_back(S3_OBJECTS - 1);
@@ -2646,6 +2719,89 @@ fn the_symbol_art_limit_counts_what_each_object_shows() {
     other.symbols[3].art = other.symbols[0].art.clone();
     budget.forget_symbols();
     assert_eq!(budget.room_for(&other, &clip.nodes[0]), Ok(2));
+}
+
+/// `keys` in a blend whose steps are spaced by `spacing`.
+fn blend(id: u64, keys: Vec<Node>, spacing: vectorcraft_doc::BlendSpacing) -> Node {
+    let spec = vectorcraft_doc::BlendSpec { spacing, ..Default::default() };
+    Node::new(NodeId(id), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec: Box::new(spec) })
+}
+
+/// Each step of a blend counts what it copies from the key it is nearer to, without the opacity mask of
+/// that key.
+#[test]
+fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{BlendSpacing, OpacityMask};
+
+    let doc = doubling_symbols(3).to_document();
+    let instance = |id: u64, level: usize| {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Affine::translate((id as f64 * 50.0, 0.0)) })
+    };
+    let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Arc::new).collect());
+    let mut masked = instance(1, 0);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(3, 0), true)));
+    let nested = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 2, 0)], BlendSpacing::Steps(2));
+    // Keys 50 pt apart, with 4 steps between them, and keys twice as far, with 9.
+    let near = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 2, 0)], BlendSpacing::Distance(10.0));
+    let far = |id: u64| blend(id, vec![instance(id + 1, 0), instance(id + 3, 0)], BlendSpacing::Distance(10.0));
+    // An instance of "S0" shows 2 objects.
+    for (what, keys, steps, want) in [
+        ("equal keys", vec![instance(1, 3), instance(2, 3)], 7, 9 * S3_OBJECTS),
+        ("one step", vec![instance(1, 3), instance(2, 3)], 1, 3 * S3_OBJECTS),
+        // The step halfway is one of the second key's.
+        ("a heavy and a light key", vec![instance(1, 3), instance(2, 0)], 5, 3 * S3_OBJECTS + 4 * 2),
+        ("groups", vec![group(10, vec![instance(1, 3)]), group(11, vec![instance(2, 0)])], 5, 3 * S3_OBJECTS + 4 * 2),
+        ("three keys", vec![instance(1, 0), instance(2, 0), instance(3, 0)], 4, 11 * 2),
+        ("a masked key", vec![masked, instance(2, 0)], 5, 7 * 2 + 2),
+        ("blends as keys", vec![nested(20), nested(30)], 3, 5 * 4 * 2),
+        ("blends with a distance as keys", vec![near(20), near(30)], 3, 5 * 6 * 2),
+        // How many steps the copies between them make depends on their size, so only their keys count.
+        ("such blends of two sizes", vec![near(20), far(30)], 3, (6 + 11 + 3 * 2) * 2),
+        ("keys without symbol art", vec![small_square(1, 0.0), small_square(2, 50.0)], 9, 0),
+    ] {
+        let n = blend(9000, keys, BlendSpacing::Steps(steps));
+        assert_eq!(SymbolBudget::with_room(want).room_for(&doc, &n), Ok(want), "{what}");
+        if want > 0 {
+            assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, &n), Err(NoRoom), "{what}");
+        }
+    }
+}
+
+/// The PNG of a blend counts the art that its steps draw against the room for the images of a copy.
+#[test]
+fn a_picture_of_a_blend_counts_its_steps() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::MAX_SYMBOL_NODES;
+
+    let clip = doubling_symbols(3);
+    let keys = vec![clip.nodes[0].clone(), clip.nodes[0].clone()];
+    let (doc, n) = (clip.to_document(), blend(9001, keys, vectorcraft_doc::BlendSpacing::Steps(50)));
+    for (room, want) in [(52 * S3_OBJECTS, Ok(())), (52 * S3_OBJECTS - 1, Err(NoRoom))] {
+        let used = MAX_SYMBOL_NODES - room;
+        let mut budget = SymbolBudget::with_room(used);
+        budget.spend(used).unwrap();
+        budget.give_back(used);
+        assert_eq!(budget.fallback(&doc, &n, true, false), want, "room for {room} objects");
+    }
+}
+
+/// A shown member of an Intertwine group counts once more for each area where it is raised above the
+/// others.
+#[test]
+fn the_symbol_art_limit_counts_the_raised_parts_of_intertwined_objects() {
+    let clip = doubling_symbols(3);
+    let area = |x: f64| shapes::rectangle(Rect::new(x, 0.0, x + 5.0, 5.0));
+    let mut raised = clip.nodes[0].clone();
+    raised.extras_mut().intertwine = Some(Box::new(area(0.0)));
+    raised.extras_mut().intertwine_tiers = vec![area(10.0)];
+    let mut hidden = raised.clone();
+    hidden.visible = false;
+    let n = Node::new(NodeId(9001), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(hidden)] });
+
+    let mut budget = super::budget::SymbolBudget::with_room(u64::MAX);
+
+    assert_eq!(budget.room_for(&clip.to_document(), &n), Ok(4 * S3_OBJECTS));
 }
 
 /// PNG work excludes disabled masks, while retained symbol art includes them.

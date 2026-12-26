@@ -7630,6 +7630,18 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
     StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
 }
 
+/// The steps of [`blend_steps`] between each pair of keys that copy what they can't interpolate from the
+/// first key of the pair, and those that copy it from the second. The steps are not made.
+pub fn blend_steps_by_key(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<[usize; 2]> {
+    let rail = Rail::new(keys, spec);
+    let (steps, _) = StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ());
+    let by_key = |n: usize| {
+        let first = (1..=n).filter(|&j| step_position(spec, rail.is_some(), j, n).0 < 0.5).count();
+        [first, n - first]
+    };
+    steps.into_iter().map(by_key).collect()
+}
+
 /// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them
 /// ([`blend_expand_with`]) does not turn the keys' strokes again.
 pub(crate) struct CountedBlend {

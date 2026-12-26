@@ -117,9 +117,6 @@ pub(super) struct Writer<'a> {
     /// The bytes of [`Self::images`], or more than any limit once a file did not fit.
     stored_image_bytes: usize,
     offer_limit: usize,
-    /// How many times nodes were dropped after an image in them did not fit in the offer limit, and how
-    /// many times the picture of a distorted image did not fit ([`Self::draw_distorted_images`]).
-    too_large: u64,
     swatches: HashMap<String, Option<SwatchId>>,
     /// The profiles RGB and CMYK colours are given in; `None` for sRGB, or for objects from
     /// outside an open document.
@@ -138,7 +135,8 @@ pub(super) struct Writer<'a> {
     pub(super) symbols: SymbolBudget,
     /// The copy goes without this format because its fallbacks draw too much symbol art.
     left_out: bool,
-    /// Requirements of objects written without art that a fallback still needs to show.
+    /// The requirements of the objects written without a fallback. The fallback of an object that holds
+    /// them has to show what they lack, or the copy goes without this format.
     missing: Vec<&'static str>,
 }
 
@@ -155,7 +153,6 @@ impl<'a> Writer<'a> {
             text_frames: HashMap::new(),
             stored_image_bytes: 0,
             offer_limit,
-            too_large: 0,
             swatches: HashMap::new(),
             profiles: [None, None],
             session: None,
@@ -227,7 +224,6 @@ impl<'a> Writer<'a> {
     /// art is given back too, and counts with the fallbacks ([`SymbolBudget::give_back`]). Nodes of the
     /// core kinds add no stories, fonts or text styles. Their ids are not used again.
     pub(super) fn drop_since(&mut self, mark: Mark) {
-        self.too_large += u64::from(self.over_offer_limit());
         self.images.truncate(mark.images);
         self.stored_image_bytes = mark.stored_image_bytes;
         for swatch in self.payload.swatches.drain(mark.swatches..) {
@@ -308,8 +304,9 @@ impl<'a> Writer<'a> {
     }
 
     /// `n` as a node. Returns `None` for guides or when the copy has run out of room. In
-    /// [`Mode::Full`] a fallback lists the requirements of the node and any members whose art
-    /// is missing. If art is still missing, its requirements pass to the enclosing node.
+    /// [`Mode::Full`] a node with a fallback lists its requirements and those of the members that have
+    /// none. The requirements of a node that draws something and has no fallback pass to the enclosing
+    /// node.
     /// In [`Mode::Core`] features the core can't carry go to `lost`.
     pub(super) fn node(&mut self, n: &Node, knockout: bool, mode: Mode, lost: &mut Vec<&'static str>) -> Option<co::Node> {
         if self.over_offer_limit() {
@@ -359,17 +356,7 @@ impl<'a> Writer<'a> {
             own.push(needs::ARROWHEAD_SUBPATH);
         }
         let text = matches!(node.kind, CoKind::Text(_));
-        // Written as an empty group: only its fallback has its art.
-        let undrawn = match &n.kind {
-            NodeKind::SymbolInstance { .. } => own.contains(&needs::LIVE_OBJECT),
-            NodeKind::Group { .. } => is_warped_image(n) || n.is_compound_shape(),
-            _ => false,
-        };
-        // Live objects and the inline graphics of type are in the fallback only. The members of other
-        // groups are written with them.
-        let unwritten = own.iter().any(|f| [needs::LIVE_OBJECT, needs::INLINE_ART].contains(f));
-        let missing_inner = mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty());
-        if missing_inner {
+        if mode == Mode::Full && !inner.is_empty() && (n.clips() || !own.is_empty()) {
             own.extend(inner);
         } else {
             self.missing.extend(inner);
@@ -384,8 +371,6 @@ impl<'a> Writer<'a> {
         {
             self.text_frames.insert(n.id, (node.id, text.story));
         }
-        let refusals = self.symbols.refusals();
-        let too_large = self.too_large;
         match mode {
             Mode::Core => lost.append(&mut own),
             Mode::Full if self.clipping && !own.is_empty() => {
@@ -404,12 +389,11 @@ impl<'a> Writer<'a> {
             }
             Mode::Full => {}
         }
-        // A copy without room for the images of a fallback offers no part of the object in its place.
-        let no_room = self.too_large > too_large || unwritten && self.symbols.refusals() > refusals;
-        let missing = undrawn || no_room || missing_inner;
         if node.fallback.is_some() {
             node.requires = own.into_iter().map(String::from).collect();
-        } else if missing && mode == Mode::Full && !self.clipping && self.drawn_bounds(&unshown(n)).is_some() {
+        } else if mode == Mode::Full && !own.is_empty() && !self.clipping && self.draws(&unshown(n)) {
+            // The format has no requirements without a fallback, so nothing in it would say what the
+            // node lacks.
             self.missing.extend(own);
         }
         Some(node)
@@ -836,8 +820,8 @@ impl<'a> Writer<'a> {
     /// `transform` (the node's) places it in: the members of the outlines or art drawn on the plane
     /// ([`on_plane`]) when `n` has no effects or opacity mask of its own (`own`), the projected
     /// art is complete, and the core carries every member as it is, with an image of each distorted
-    /// image as drawn ([`Self::draw_distorted_images`]). Otherwise use a PNG of `n` as drawn, or the
-    /// node's flat fallback when the PNG cannot be made.
+    /// image as drawn ([`Self::draw_distorted_images`]). Otherwise use a PNG of `n` as drawn, or, when
+    /// the PNG cannot be made, what Object › Expand makes of the node.
     fn on_plane_fallback(&mut self, n: &Node, transform: Option<Affine>, own: &[&'static str]) -> Option<Fallback> {
         let to_local = match transform {
             Some(xf) if invertible(xf) => xf.inverse(),
@@ -966,29 +950,27 @@ impl<'a> Writer<'a> {
     }
 
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
-    /// (`unit`: the points one unit of `n`'s space covers). It covers all the node draws, its brush
-    /// art and the reach of its effects included. When that is too large for a PNG, it covers the
-    /// node's [`vectorcraft_render::drawn_bounds`].
+    /// (`unit`: the points one unit of `n`'s space covers), or at [`MIN_FALLBACK_SCALE`] where that is
+    /// finer. It covers all the node draws, its brush art and the reach of its effects included.
+    /// `None` when that is too large for a PNG.
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
         if self.over_offer_limit() {
             return None;
         }
         self.count_fallback(&n, true)?;
-        let sized = |b: Option<Rect>| {
-            let b = b.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
-            let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
-            (scale >= MIN_FALLBACK_SCALE).then_some((b, scale))
-        };
-        let (b, scale) = sized(vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n))
-            .or_else(|| sized(vectorcraft_render::drawn_bounds(&self.doc, &n)))?;
+        let b = vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+        let scale = (FALLBACK_SCALE * unit).max(MIN_FALLBACK_SCALE).min(FALLBACK_SIDE / b.width().max(b.height()));
+        if scale < MIN_FALLBACK_SCALE {
+            return None;
+        }
         let (png, _, xf) = Self::picture(self.clip, n, b, scale)?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: xf })
     }
 
-    /// The bounds of all that `n` draws; `None` when it draws nothing.
-    fn drawn_bounds(&self, n: &Node) -> Option<Rect> {
-        vectorcraft_render::drawn_bounds(&self.doc, n).filter(|b| b.width() > 0.0 && b.height() > 0.0)
+    /// Whether `n` draws anything, brush art included.
+    fn draws(&self, n: &Node) -> bool {
+        vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, n).is_some_and(|b| b.width() > 0.0 && b.height() > 0.0)
     }
 
     /// A PNG of `n` over `b` at `scale` pixels a unit, drawn with the resources in `clip`, its size
@@ -1050,11 +1032,7 @@ impl<'a> Writer<'a> {
             let blob = ImageBlob::png(png);
             let key = blob.content_key();
             if keys.insert(key.clone()) && !self.images.contains("image/png", &blob.bytes) {
-                let Some(left) = bytes.checked_sub(blob.bytes.len()) else {
-                    self.too_large += 1;
-                    return None;
-                };
-                bytes = left;
+                bytes = bytes.checked_sub(blob.bytes.len())?;
             }
             let image = ImageObject { key, width, height, xf, link: None, placement: Default::default(), pixels: Some(Arc::new(blob)) };
             let mut drawn = Node::new(n.id, NodeKind::Image(Box::new(image)));

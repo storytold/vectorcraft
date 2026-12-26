@@ -2,9 +2,12 @@
 //! others multiply at each level, which the limit on nesting does not stop.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData};
-use vectorcraft_doc::{Document, MAX_SYMBOL_NODES, Node, NodeKind};
+use vectorcraft_doc::blend::{blend_steps_by_key, member_pairs_of};
+use vectorcraft_doc::intertwine::tier_areas;
+use vectorcraft_doc::{BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
 
 /// A path counts as one more object for each of this many anchor points, and an image for each of
@@ -30,11 +33,28 @@ pub(super) struct SymbolBudget {
     /// Objects of symbol art that the PNGs of fallbacks draw, those made and then dropped for lack of
     /// room, and the cost of the fallbacks in symbol art.
     fallbacks_left: u64,
-    /// How many times there was no room for art.
-    refusals: u64,
-    /// The objects that the art of each symbol counted so far shows, by name and by whether a PNG draws
-    /// it ([`Self::shown`]).
-    arts: HashMap<(String, bool), u64>,
+    /// The objects that the art of each symbol counted so far shows, by name ([`Self::shown`]).
+    arts: HashMap<(String, Counted), u64>,
+    /// The objects that each blend in the object being counted shows, by address: a blend that is a key
+    /// of another is counted with the steps on both sides of it.
+    blends: HashMap<(usize, Counted), u64>,
+}
+
+/// How [`SymbolBudget::shown`] counts an object.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Counted {
+    /// What a PNG of the object draws: placed documents count too ([`PLACED_FILE_OBJECTS`]), and
+    /// disabled opacity masks do not.
+    drawn: bool,
+    /// The object is shown at a size that can differ from its own.
+    resized: bool,
+}
+
+impl Counted {
+    /// Resized too when `resized`.
+    fn resized_if(self, resized: bool) -> Self {
+        Self { resized: self.resized || resized, ..self }
+    }
 }
 
 impl Default for SymbolBudget {
@@ -46,12 +66,7 @@ impl Default for SymbolBudget {
 impl SymbolBudget {
     /// A budget with room for `left` objects of symbol art.
     pub(super) fn with_room(left: u64) -> Self {
-        Self { left, fallbacks_left: MAX_SYMBOL_NODES, refusals: 0, arts: HashMap::new() }
-    }
-
-    /// How many times there was no room for art so far.
-    pub(super) fn refusals(&self) -> u64 {
-        self.refusals
+        Self { left, fallbacks_left: MAX_SYMBOL_NODES, arts: HashMap::new(), blends: HashMap::new() }
     }
 
     /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
@@ -102,12 +117,8 @@ impl SymbolBudget {
     /// The objects that the symbol instances and inline graphics in `n`, an object of `doc`, show, the
     /// instances in that art included, when there is room for all of them. They are not counted yet.
     pub(super) fn room_for(&mut self, doc: &Document, n: &Node) -> Result<u64, NoRoom> {
-        let all = self.shown(doc, n, false);
-        if all > self.left {
-            self.refusals += 1;
-            return Err(NoRoom);
-        }
-        Ok(all)
+        let all = self.count(doc, n, false);
+        if all > self.left { Err(NoRoom) } else { Ok(all) }
     }
 
     /// Count all that [`Self::room_for`] finds.
@@ -120,7 +131,6 @@ impl SymbolBudget {
     /// with the fallbacks.
     pub(super) fn spend(&mut self, objects: u64) -> Result<(), NoRoom> {
         let Some(left) = self.left.checked_sub(objects) else {
-            self.refusals += 1;
             self.fallbacks_left = self.fallbacks_left.saturating_sub(objects);
             return Err(NoRoom);
         };
@@ -132,55 +142,129 @@ impl SymbolBudget {
     /// as one PNG draws at most. One that draws such art, or of an object in it (`inside`), counts at
     /// least [`FALLBACK_OBJECTS`].
     pub(super) fn fallback(&mut self, doc: &Document, n: &Node, drawn: bool, inside: bool) -> Result<(), NoRoom> {
-        let art = if drawn { self.shown(doc, n, true).min(MAX_SYMBOL_NODES) } else { 0 };
+        let art = if drawn { self.count(doc, n, true).min(MAX_SYMBOL_NODES) } else { 0 };
         let cost = if inside || art > 0 { art.max(FALLBACK_OBJECTS) } else { 0 };
         self.fallbacks_left = self.fallbacks_left.checked_sub(cost).ok_or(NoRoom)?;
         Ok(())
     }
 
+    /// [`Self::shown`] of an object that no other one is counted for.
+    fn count(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
+        // An address stands for its object only while that is counted.
+        self.blends.clear();
+        self.shown(doc, n, Counted { drawn, resized: false })
+    }
+
     /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
     /// holds its art and with what the instances in that art show, all the way down. What a Repeat holds
-    /// counts for each of its copies. With `drawn`, what a PNG of `n` draws: placed documents count too
-    /// ([`PLACED_FILE_OBJECTS`]), and disabled opacity masks do not. Hidden members count, because the
-    /// steps of a blend draw them.
-    fn shown(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
+    /// counts for each of its copies, what the keys of a blend hold also for each step that copies it,
+    /// and a member of an Intertwine group also for each area where it is raised. Hidden members count,
+    /// because the steps of a blend draw them.
+    fn shown(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        let mut all = self.shown_unmasked(doc, n, how);
+        if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !how.drawn || !mask.disabled) {
+            all = all.saturating_add(self.shown(doc, &mask.art, how));
+        }
+        all
+    }
+
+    /// [`Self::shown`] without the opacity mask of `n`.
+    fn shown_unmasked(&mut self, doc: &Document, n: &Node, how: Counted) -> u64 {
+        if let NodeKind::Blend { children, spec } = &n.kind {
+            let key = (std::ptr::from_ref(n) as usize, how);
+            if let Some(all) = self.blends.get(&key) {
+                return *all;
+            }
+            let all = self.blend(doc, children, spec, how);
+            self.blends.insert(key, all);
+            return all;
+        }
+        let intertwined = matches!(n.kind, NodeKind::Intertwine { .. });
         let mut all = 0_u64;
         for c in n.children().into_iter().flatten() {
-            all = all.saturating_add(self.shown(doc, c, drawn));
+            let raised = if intertwined && c.visible { tier_areas(c).count() as u64 } else { 0 };
+            all = all.saturating_add(self.shown(doc, c, how).saturating_mul(raised.saturating_add(1)));
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
+                let art = self.art(doc, symbol, how.resized_if(xf.as_coeffs()[..4] != [1.0, 0.0, 0.0, 1.0]));
                 // Placing art through 9-slice guides keeps an instance in it whole.
-                all = self.art(doc, symbol, drawn).saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
+                all = art.saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
             }
-            NodeKind::PlacedDocument(_) if drawn => all = PLACED_FILE_OBJECTS,
+            NodeKind::PlacedDocument(_) if how.drawn => all = PLACED_FILE_OBJECTS,
             NodeKind::Text(t) => {
                 for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
-                    all = all.saturating_add(self.art(doc, &graphic.symbol, drawn)).saturating_add(1);
+                    // The type can be scaled.
+                    all = all.saturating_add(self.art(doc, &graphic.symbol, how.resized_if(true))).saturating_add(1);
                 }
             }
             NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(Some(doc)) as u64),
             _ => {}
         }
-        if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
-            all = all.saturating_add(self.shown(doc, &mask.art, drawn));
+        all
+    }
+
+    /// What a blend of `keys` shows: its keys, and the steps between them. The steps are counted
+    /// ([`blend_steps_by_key`]) and not made. The spacing of a resized blend can make more or fewer steps
+    /// than at its own size. For a PNG the steps at its own size count. For the objects of a fallback only
+    /// its keys do, so that art that fits is not refused: [`Self::spend`] counts what Object › Expand makes.
+    fn blend(&mut self, doc: &Document, keys: &[Arc<Node>], spec: &BlendSpec, how: Counted) -> u64 {
+        let mut all = 0_u64;
+        for key in keys {
+            all = all.saturating_add(self.shown(doc, key, how));
+        }
+        let depends_on_size = how.resized && !matches!(spec.spacing, BlendSpacing::Steps(_));
+        if all == 0 || depends_on_size && !how.drawn {
+            return all;
+        }
+        for (pair, [like_a, like_b]) in keys.windows(2).zip(blend_steps_by_key(keys, spec)) {
+            let [a, b] = pair else { continue };
+            let [near_a, near_b] = self.step(doc, a, b, how);
+            all = all.saturating_add(near_a.saturating_mul(like_a as u64)).saturating_add(near_b.saturating_mul(like_b as u64));
+        }
+        all
+    }
+
+    /// What one step between keys `a` and `b` of a blend shows when it is nearer to `a`, and when it is
+    /// nearer to `b`. Steps go without the opacity masks of the keys and of the members that pair up.
+    fn step(&mut self, doc: &Document, a: &Node, b: &Node, how: Counted) -> [u64; 2] {
+        let Some(pairs) = member_pairs_of(a, b) else {
+            // A copy of one key takes a size between those of both.
+            let how = how.resized_if(!same_size(a, b));
+            return [self.shown_unmasked(doc, a, how), self.shown_unmasked(doc, b, how)];
+        };
+        let mut all = [0_u64; 2];
+        for pair in pairs {
+            let of_pair = match pair {
+                (Some(a), Some(b)) => self.step(doc, a, b, how),
+                // It grows out of a point, or shrinks to one, in every step.
+                (Some(alone), None) | (None, Some(alone)) => self.step(doc, alone, alone, how.resized_if(true)),
+                (None, None) => continue,
+            };
+            all = [all[0].saturating_add(of_pair[0]), all[1].saturating_add(of_pair[1])];
         }
         all
     }
 
     /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
     /// it show. An instance inside its own symbol shows nothing.
-    fn art(&mut self, doc: &Document, symbol: &str, drawn: bool) -> u64 {
-        let key = (symbol.to_string(), drawn);
+    fn art(&mut self, doc: &Document, symbol: &str, how: Counted) -> u64 {
+        let key = (symbol.to_string(), how);
         if let Some(art) = self.arts.get(&key) {
             return *art;
         }
         self.arts.insert(key.clone(), 0);
         let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
-        let art = weight_for(doc, &found.art, drawn).saturating_add(self.shown(doc, &found.art, drawn));
+        let art = weight_for(doc, &found.art, how.drawn).saturating_add(self.shown(doc, &found.art, how));
         self.arts.insert(key, art);
         art
     }
+}
+
+/// Whether `a` and `b` are as wide and as high as each other, or one of them has no size.
+fn same_size(a: &Node, b: &Node) -> bool {
+    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return true };
+    (a.width() - b.width()).abs() < 1e-6 && (a.height() - b.height()).abs() < 1e-6
 }
 
 /// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
