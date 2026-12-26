@@ -468,14 +468,44 @@ fn a_placed_document_draws_exactly_with_its_own_art() {
 
 #[test]
 fn separations_preview_uses_the_placed_documents_separated_art() {
-    let d = doc_with("separations-black-plate", b"black-plate");
-    let mut renderer = Renderer::new();
-    let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
-    let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
-    assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4]);
-    opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
-    let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
-    assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
+    let linked = doc_with("separations-black-plate", b"black-plate");
+    // A document prepared for output holds the art of its placed files itself.
+    let mut prepared = linked.with_placed_art().into_owned();
+    prepared.change_placed_art(|_, _| {});
+    assert_eq!(prepared.replaced_placed_art().len(), 1);
+    for (d, how) in [(linked, "linked"), (prepared, "prepared")] {
+        let mut renderer = Renderer::new();
+        let cyan = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+        let mut opts = RenderOptions { background: Some([255; 4]), proof: Some(cyan), color_single_plate: true, ..Default::default() };
+        assert_eq!(renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30), [255; 4], "{how}");
+        opts.proof.as_mut().unwrap().separations = Some(vec!["Black".into()]);
+        let [r, g, b, _] = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+        assert!(r < 100 && g < 100 && b < 100, "{how}: the art marks the Black plate: {r}, {g}, {b}");
+    }
+}
+
+/// Art given in place of that of a file placed in another placed file is drawn and measured there.
+#[test]
+fn replaced_art_of_a_nested_file_draws_in_the_file_around_it() {
+    let _serial = serial();
+    let d = doc_with("nested-replaced", b"nested-extent");
+    let mut prepared = d.with_placed_art().into_owned();
+    let nested = format!("{}nested-replaced/inner-extent", vectorcraft_doc::placed_document::RESOURCE_PREFIX);
+    assert!(prepared.prepared_placement(&nested));
+    // The nested file's own art reaches 40 pt down, and this 45 pt: 100 pt down the document.
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 45.0)), red);
+    prepared.set_placed_art(&nested, Arc::new(Node::group(NodeId(0), vec![Arc::new(square)])));
+
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let drawn = Renderer::new().render(&prepared, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(drawn.pixel(80, 80), [255, 0, 0, 255], "the art given");
+    let top = &prepared.layers[0].children().unwrap()[0];
+    let symbols = prepared.symbol_boxes();
+    for budget in [0, 3] {
+        let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, top, budget).unwrap();
+        assert!(bounds.y1 > 99.0, "budget {budget}: {bounds:?}");
+    }
 }
 
 /// Two vector placements of one document filter its effect at their own device pixel phases.

@@ -169,11 +169,12 @@ impl PlacedDocument {
             return None;
         }
         let around = n.extras().placed_around.as_deref().copied();
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes })) {
+        let unsliced = doc.map(|d| &*d.placed_reads.unsliced_copies);
+        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, around, scoped_brushes, unsliced })) {
             g.id = n.id;
             return Some(g);
         }
-        Some(self.art_node(n, &read, xf, scoped_brushes.then_some(self.key.as_str())))
+        Some(self.art_node(n, &read, xf, scoped_brushes.then_some(self.key.as_str()), unsliced))
     }
 
     /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
@@ -225,9 +226,9 @@ impl PlacedDocument {
     /// strokes in the art of its symbols scale with it: the canvas draws the file's art, symbols and
     /// masks together, under the placement. Under a placement that scales, its symbols are shown
     /// without their 9-slice guides ([`FileArt::show_unsliced`]).
-    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, brush_owner: Option<&str>) -> Node {
+    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, brush_owner: Option<&str>, unsliced: Option<&UnslicedCopies>) -> Node {
         let mut g = e.named_art(&prefix(&self.key), brush_owner);
-        show_unsliced(&mut g, &e.doc, m, &e.mounted_prefix(&self.key));
+        show_unsliced(&mut g, &e.doc, m, &e.mounted_prefix(&self.key), unsliced);
         crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
@@ -253,6 +254,8 @@ pub struct FileArt<'a> {
     /// document shows it ([`crate::NodeExtras::placed_around`]).
     pub around: Option<[Affine; 2]>,
     scoped_brushes: bool,
+    /// The copies without 9-slice guides that the document showing the file has.
+    unsliced: Option<&'a UnslicedCopies>,
 }
 
 /// Gives the art a placed document shows, placed by [`FileArt::xf`]; `None` places the file's art
@@ -277,7 +280,7 @@ impl FileArt<'_> {
     /// of the placement too. An instance at its natural size in the file draws as its file does; one
     /// resized there scales as a whole.
     pub fn show_unsliced(&self, art: &mut Node) {
-        show_unsliced(art, &self.read.doc, self.xf, &self.resource_prefix());
+        show_unsliced(art, &self.read.doc, self.xf, &self.resource_prefix(), self.unsliced);
     }
 
     /// What the names of the file's resources start with in [`Self::art`].
@@ -1037,6 +1040,8 @@ fn prepared_entry<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Opti
 type PlacementFiles = BTreeMap<String, Option<Arc<ReadDocument>>>;
 type MountedBrushArt = BTreeMap<String, BTreeMap<String, (String, Vec<Node>)>>;
 type MountedSwatchLinks = BTreeMap<String, Arc<PlacedSwatchLinks>>;
+/// The names of the symbols' copies without 9-slice guides, by symbol name.
+type UnslicedCopies = BTreeMap<String, String>;
 /// Placement dependencies of resources owned by a higher layer, such as stored brushes.
 pub type PlacementDependencies = fn(&Document, &[&Node]) -> Vec<PlacedDocument>;
 
@@ -1046,6 +1051,8 @@ pub(crate) struct PlacedReads {
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     pub(crate) symbol_guides: Arc<BTreeMap<String, SymbolNineSlice>>,
     unsliced_symbols: Arc<BTreeSet<String>>,
+    /// See [`Document::unsliced_copy`].
+    unsliced_copies: Arc<UnslicedCopies>,
     brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
     /// The reads whose resources [`Document::with_read_resources`] added, by placement key.
@@ -1543,10 +1550,12 @@ fn unsliced_name(prefix: &str, name: &str) -> String {
 }
 
 /// Points the instances of the symbols `sliced` of a file, inline ones included, at the copies
-/// without 9-slice guides. The names in `n` are under `prefix`.
-fn point_at_unsliced(n: &mut Node, sliced: &HashSet<&str>, prefix: &str) {
+/// without 9-slice guides. The names in `n` are under `prefix`, or have their copy in `copies`.
+fn point_at_unsliced(n: &mut Node, sliced: &HashSet<&str>, prefix: &str, copies: Option<&UnslicedCopies>) {
     let rename = |symbol: &mut String| {
-        if let Some(name) = symbol.strip_prefix(prefix).filter(|name| sliced.contains(name)) {
+        if let Some(copy) = copies.and_then(|copies| copies.get(symbol.as_str())) {
+            symbol.clone_from(copy);
+        } else if let Some(name) = symbol.strip_prefix(prefix).filter(|name| sliced.contains(name)) {
             *symbol = unsliced_name(prefix, name);
         }
     };
@@ -1558,14 +1567,15 @@ fn point_at_unsliced(n: &mut Node, sliced: &HashSet<&str>, prefix: &str) {
 }
 
 /// Makes the instances in `art` of a file `doc`, its names under `prefix`, show their symbols
-/// without 9-slice guides when placing it by `xf` scales it.
-fn show_unsliced(art: &mut Node, doc: &Document, xf: Affine, prefix: &str) {
+/// without 9-slice guides when placing it by `xf` scales it. `copies` are those of the document
+/// showing the file ([`Document::unsliced_copy`]).
+fn show_unsliced(art: &mut Node, doc: &Document, xf: Affine, prefix: &str, copies: Option<&UnslicedCopies>) {
     if keeps_slices(xf) {
         return;
     }
     let sliced = doc.symbols_with_slices();
-    if !sliced.is_empty() {
-        point_at_unsliced(art, &sliced, prefix);
+    if !sliced.is_empty() || copies.is_some_and(|copies| !copies.is_empty()) {
+        point_at_unsliced(art, &sliced, prefix, copies);
     }
 }
 
@@ -1905,9 +1915,30 @@ impl Document {
     /// Show `art`, a changed copy of the art that [`Self::placed_art`] gives for `key`, wherever this
     /// document shows that file, also once the document is prepared again. Mounts of the file elsewhere
     /// keep their art, and so do the private names that [`Self::mount_placed_aliases`] mounts from this
-    /// document.
+    /// document. The files that this one is placed in show their own art as this document names it, so
+    /// that drawing and measuring them find `art` here and not in the file they were read from. Their
+    /// brushed strokes keep the brushes of their own file.
     pub fn set_placed_art(&mut self, key: &str, art: Arc<Node>) {
         self.copy_placed_art(key, key, art);
+        // The key of a nested file is that of the file around it with a prefix, a slash and its own.
+        // Both can have slashes of their own, and the file around it holds an image under the last.
+        let Some(nested) = key.strip_prefix(RESOURCE_PREFIX) else { return };
+        for (at, _) in nested.match_indices('/') {
+            let (outer, inner) = (&nested[..at], &nested[at + 1..]);
+            if let Some(Some(read)) = self.placed_reads.files.get(outer)
+                && read.replaced.is_none()
+                && read.doc.images.contains_key(inner)
+            {
+                let art = Arc::new(read.named_art(&prefix(outer), Some(outer)));
+                self.set_placed_art(outer, art);
+            }
+        }
+    }
+
+    /// The art that [`Self::set_placed_art`] and [`Self::copy_placed_art`] gave files, by key.
+    pub fn replaced_placed_art(&self) -> Vec<(String, Arc<Node>)> {
+        let files = self.placed_reads.files.iter();
+        files.filter_map(|(key, read)| Some((key.clone(), read.as_ref()?.replaced_art()?.clone()))).collect()
     }
 
     /// Show `art`, as [`Self::set_placed_art`] does, where this document places the file of `key` under
@@ -2008,6 +2039,17 @@ impl Document {
         self.placed_reads.unsliced_symbols.contains(name)
     }
 
+    /// The symbol without 9-slice guides that a placed file's art shows in place of symbol `name` when
+    /// the file is placed at another scale. `None` for a symbol that shows no guides.
+    pub fn unsliced_copy(&self, name: &str) -> Option<&str> {
+        self.placed_reads.unsliced_copies.get(name).map(String::as_str)
+    }
+
+    /// Give symbol `name` the symbol `copy` as its [`Self::unsliced_copy`].
+    pub fn set_unsliced_copy(&mut self, name: &str, copy: &str) {
+        Arc::make_mut(&mut self.placed_reads.unsliced_copies).insert(name.to_owned(), copy.to_owned());
+    }
+
     /// Identity of the mounted brush library, shared by clones with the same reads.
     pub fn mounted_brush_identity(&self) -> Option<PlacedBrushIdentity> {
         self.placed_reads.brush_dependencies?;
@@ -2096,7 +2138,11 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
     let sliced = if prefix.is_empty() { HashSet::new() } else { src.symbols_with_slices() };
     for s in &src.symbols {
         let name = format!("{prefix}{}", s.name);
-        let copy = sliced.contains(s.name.as_str()).then(|| unsliced_name(prefix, &s.name)).filter(|copy| symbols.insert(copy.clone()));
+        let copy = sliced.contains(s.name.as_str()).then(|| unsliced_name(prefix, &s.name));
+        if let Some(copy) = &copy {
+            d.set_unsliced_copy(&name, copy);
+        }
+        let copy = copy.filter(|copy| symbols.insert(copy.clone()));
         let add = symbols.insert(name.clone());
         if !add && copy.is_none() {
             continue;
@@ -2105,7 +2151,7 @@ fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
         rename(&mut s.art);
         if let Some(copy) = copy {
             let mut copy = Symbol { name: copy, ..s.clone() };
-            point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix);
+            point_at_unsliced(Arc::make_mut(&mut copy.art), &sliced, prefix, None);
             d.copy_symbol_natural_size(src, &s.name, &copy.name);
             Arc::make_mut(&mut d.placed_reads.unsliced_symbols).insert(copy.name.clone());
             Arc::make_mut(&mut d.placed_reads.mounted).symbols.insert(copy.name.clone());

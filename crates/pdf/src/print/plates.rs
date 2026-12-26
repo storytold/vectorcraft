@@ -413,9 +413,10 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
                 d.copy_placed_art(&source, &key, art.clone());
                 placed.push((key, art));
             } else {
-                return;
+                break;
             }
         }
+        keep_unsliced_copies(copies.masks.doc, d, &copies.symbols);
     }
 
     /// Points `n`, in an object drawn as `within`, and its members at the copies where they isolate.
@@ -471,7 +472,8 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
     }
 
     /// Points `name` at the copy of the symbol. It stays when the document has no such symbol or no
-    /// IDs left for the copy.
+    /// IDs left for the copy. The symbol shown in its place without 9-slice guides
+    /// ([`Document::unsliced_copy`]) gets a copy too.
     fn symbol(&mut self, name: &mut String) {
         if let Some(copy) = self.symbols.get(name.as_str()) {
             name.clone_from(copy);
@@ -481,7 +483,11 @@ impl<'m, 'a> IsolatedCopies<'m, 'a> {
                 symbol.name = self.masks.private_name(name, "isolated");
                 let source = std::mem::replace(name, symbol.name.clone());
                 self.symbols.insert(source.clone(), symbol.name.clone());
+                let unsliced = self.masks.doc.unsliced_copy(&source).map(str::to_owned);
                 self.pending_symbols.push((source, symbol));
+                if let Some(mut unsliced) = unsliced {
+                    self.symbol(&mut unsliced);
+                }
             }
         }
     }
@@ -1089,6 +1095,16 @@ fn copy_symbol_metadata(source: &Document, d: &mut Document, from: &str, to: &st
     }
 }
 
+/// Pair the `copies` in `d` of the symbols of `source`, by name, as the symbols are paired there: each
+/// with the one shown in its place without 9-slice guides ([`Document::unsliced_copy`]).
+fn keep_unsliced_copies(source: &Document, d: &mut Document, copies: &BTreeMap<String, String>) {
+    for (name, copy) in copies {
+        if let Some(unsliced) = source.unsliced_copy(name).and_then(|unsliced| copies.get(unsliced)) {
+            d.set_unsliced_copy(copy, unsliced);
+        }
+    }
+}
+
 /// Copies named definitions once per plate, preserving sharing and cycles.
 struct MaskArt<'a> {
     doc: &'a Document,
@@ -1222,7 +1238,11 @@ impl<'a> MaskArt<'a> {
                 symbol.name = self.private_name(name, "opacity-mask");
                 self.symbols.insert(name.clone(), symbol.name.clone());
                 let source = std::mem::replace(name, symbol.name.clone());
+                let unsliced = self.doc.unsliced_copy(&source).map(str::to_owned);
                 self.pending.push((source, symbol));
+                if let Some(mut unsliced) = unsliced {
+                    self.symbol(&mut unsliced);
+                }
             }
         }
     }
@@ -1391,6 +1411,7 @@ impl<'a> MaskArt<'a> {
                 break;
             }
         }
+        keep_unsliced_copies(self.doc, d, &self.symbols);
         private_brushes
     }
 
@@ -2395,6 +2416,54 @@ mod mask_tests {
             assert!(pixels.over_white(20, 20)[0] < 32, "{name}: the cyan below the overprint prints");
             assert!(pixels.over_white(70, 20)[0] > 240, "{name}: the isolating object covers the cyan");
         }
+    }
+
+    /// In an isolating object, a file placed at twice its size shows the copy of its symbol without
+    /// 9-slice guides, as the file does outside: the guides would cut the scale of the placement too.
+    #[test]
+    fn the_isolated_symbols_of_a_scaled_placed_file_show_without_their_guides() {
+        use vectorcraft_doc::SymbolNineSlice;
+        let guides = SymbolNineSlice::default();
+        let mut file = Document::new(100.0, 100.0);
+        let bounds = file.artboards[0].rect;
+        let yellow = square((10.0, 10.0), Color::cmyk(0.0, 0.0, 1.0, 0.0), true);
+        file.symbols.push(Symbol { name: "Badge".into(), art: yellow, dynamic: false });
+        file.set_symbol_nine_slice("Badge", Some(guides));
+        let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(Node::new(vectorcraft_doc::NodeId(2), kind))]);
+        let mut doc = Document::new(200.0, 200.0);
+        doc.color_mode = ColorMode::Cmyk;
+        let placed = place_brush_file(&mut doc, "plate-placed-isolated-guides", craft_geom::Affine::scale(2.0), (file, art, bounds));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed.clone())]);
+        group.isolate = true;
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        let plate = super::super::plate_document(&doc, &process_plate("Cyan"), "Cyan");
+        let isolated = plate.node(placed.id).unwrap();
+        let NodeKind::PlacedDocument(mut link) = isolated.kind.clone() else { panic!("placed artwork") };
+        let instances = |art: &[Node]| {
+            let mut names = vec![];
+            for n in art {
+                n.walk(&mut |n| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        names.push(symbol.clone());
+                    }
+                });
+            }
+            names
+        };
+        let scaled = instances(&link.art_in(isolated, Some(&plate)));
+        assert_eq!(scaled.len(), 1);
+        assert!(plate.symbol(&scaled[0]).is_some() && scaled[0].ends_with(".isolated"), "a copy for the isolating object: {scaled:?}");
+        assert_eq!(plate.symbol_nine_slice(&scaled[0]), None);
+        // Effects and envelopes evaluate that art as they evaluate the file's own.
+        let own = vectorcraft_effects::expand_live(Some(&doc.with_placed_art()), &placed);
+        let copy = vectorcraft_effects::expand_live(Some(&plate), isolated);
+        assert_eq!(instances(&copy).len(), instances(&own).len());
+
+        link.xf = craft_geom::Affine::IDENTITY;
+        let natural = instances(&link.art_in(isolated, Some(&plate)));
+        assert_eq!(natural.iter().map(|name| plate.symbol_nine_slice(name)).collect::<Vec<_>>(), [Some(guides)]);
     }
 
     /// The composite page of In-RIP Separations holds the CMYK amounts of the RGB art of a file.

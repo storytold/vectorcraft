@@ -694,6 +694,9 @@ pub(crate) struct Prepared {
     layers: (Vec<Arc<Node>>, Vec<Arc<Node>>),
     art: ArtPair,
     patterns: Vec<ArtPair>,
+    /// The art the document holds in place of that of placed files
+    /// ([`Document::replaced_placed_art`]).
+    placed: ArtPair,
 }
 
 impl Prepared {
@@ -878,14 +881,18 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let earlier = kept.take().filter(|k| k.inputs == inputs);
     let how = How { doc, discard_white: &inputs.discard_white, plates: seps.map(|(proof, visible)| (&*c, proof, visible.as_slice())) };
     let none = (vec![], vec![]);
-    let (layers, art) = earlier.as_ref().map_or((&none, &none), |k| (&k.layers, &k.art));
+    let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
     let made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
     let symbol_art: Vec<Arc<Node>> = doc.symbols.iter().map(|s| s.art.clone()).collect();
     let made_art = prepare_list(&symbol_art, &art.0, &art.1, &how);
+    // The renderer prepares the art of the other placed files with their own documents.
+    let (placed_keys, placed_art): (Vec<String>, Vec<Arc<Node>>) = doc.replaced_placed_art().into_iter().unzip();
+    let made_placed = prepare_list(&placed_art, &placed.0, &placed.1, &how);
     let same = |made: &[Arc<Node>], from: &[Arc<Node>]| made.iter().zip(from).all(|(a, b)| Arc::ptr_eq(a, b));
     let patterns = prepare_patterns(doc, earlier.as_ref(), &how);
     let same_patterns = patterns.iter().all(|(original, drawn)| same(original, drawn));
-    let out = if same(&made_layers, &doc.layers) && same(&made_art, &symbol_art) && same_patterns {
+    let same_placed = same(&made_placed, &placed_art);
+    let out = if same(&made_layers, &doc.layers) && same(&made_art, &symbol_art) && same_patterns && same_placed {
         Cow::Borrowed(doc)
     } else {
         let mut d = doc.clone();
@@ -896,9 +903,15 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         for (def, (_, drawn)) in d.patterns.iter_mut().zip(&patterns) {
             def.art.clone_from(drawn);
         }
+        if !same_placed {
+            for (key, art) in placed_keys.iter().zip(&made_placed) {
+                d.set_placed_art(key, art.clone());
+            }
+        }
         Cow::Owned(d)
     };
-    *kept = Some(Prepared { inputs, spots, layers: (doc.layers.clone(), made_layers), art: (symbol_art, made_art), patterns });
+    let layers = (doc.layers.clone(), made_layers);
+    *kept = Some(Prepared { inputs, spots, layers, art: (symbol_art, made_art), patterns, placed: (placed_art, made_placed) });
     out
 }
 
