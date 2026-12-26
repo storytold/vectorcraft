@@ -175,6 +175,64 @@ fn an_image_map_area_covers_a_path_with_a_line_and_a_square() {
     assert!(!map.contains("rect "), "{map}");
 }
 
+/// Only the line with an arrowhead reaches as far as that does. A 1 pt line 1 pt below the image, without the
+/// arrowhead of the other line, leaves the square's polygon, in a path and in a compound path.
+#[test]
+fn an_image_map_area_reaches_for_an_arrowhead_on_its_own_line() {
+    use craft_geom::{FillRule, PathData, Point, Rect, shapes};
+    use vectorcraft_doc::{Appearance, Arrowhead, ImageMap, Node, NodeKind};
+
+    let areas = |lines: [[Point; 2]; 2], appearance: &Appearance, compound: bool| {
+        let mut s = session();
+        s.edit("Insert", |d, _| {
+            let mut parts: Vec<PathData> = lines.map(|[from, to]| shapes::line(from, to)).into();
+            parts.push(shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)));
+            let mut node = if compound {
+                let children = parts.into_iter().map(|path| std::sync::Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))).collect();
+                Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero })
+            } else {
+                let mut path = PathData::default();
+                path.subpaths.extend(parts.into_iter().flat_map(|part| part.subpaths));
+                Node::path(d.alloc_id(), path, Appearance::default())
+            };
+            node.appearance = appearance.clone().into();
+            node.edit_attrs(|attrs| {
+                attrs.url = "https://example.com/path".into();
+                attrs.image_map = ImageMap::Polygon;
+            });
+            d.insert(Some(d.layers[0].id), 0, node).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        String::from_utf8(b64(&r["linked"][0])).unwrap()
+    };
+
+    let mut start = Appearance::default_art();
+    start.stroke_mut().unwrap().start_arrow = Some(Arrowhead::Triangle);
+    // The path ends with the closed square, so the stroke names the line with its end arrowhead.
+    let mut end = Appearance::default_art();
+    let stroke = end.stroke_mut().unwrap();
+    (stroke.end_arrow, stroke.end_arrow_subpath) = (Some(Arrowhead::Triangle), Some(1));
+    let (near, far) = ([Point::new(5.0, 41.0), Point::new(15.0, 41.0)], [Point::new(5.0, 100.0), Point::new(15.0, 100.0)]);
+    // Two lines from one point 10 pt below the image: the first, with the arrowhead, leads away from it.
+    let shared = Point::new(5.0, 50.0);
+    let from_one_point = [[shared, Point::new(5.0, 60.0)], [shared, near[0]]];
+    for (name, look, lines, shape) in [
+        ("start", &start, [near, far], "rect"),
+        ("start", &start, [far, near], "poly"),
+        ("start", &start, from_one_point, "poly"),
+        ("end", &end, [far, near], "rect"),
+        ("end", &end, [near, far], "poly"),
+    ] {
+        for compound in [false, true] {
+            let map = areas(lines, look, compound);
+            assert_eq!(map.matches(&format!("{shape} https://example.com/path ")).count(), 1, "{name} {lines:?} {compound}: {map}");
+            assert_eq!(map.matches("https://example.com/path ").count(), 1, "{name} {lines:?} {compound}: {map}");
+        }
+    }
+}
+
 /// A line of three anchors outlines no area: with a stroke in the image the area is a rectangle, as it
 /// is for a line of two.
 #[test]

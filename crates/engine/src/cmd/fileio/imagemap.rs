@@ -4,9 +4,9 @@
 
 use std::fmt::Write as _;
 
-use craft_geom::Rect;
+use craft_geom::{PathData, Rect, SubPath};
 use kurbo::{PathEl, Shape};
-use vectorcraft_doc::stroke_geometry::{aligned_width, is_closed};
+use vectorcraft_doc::stroke_geometry::aligned_width;
 use vectorcraft_doc::{Document, ImageMap, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 /// Where the image map goes.
@@ -134,7 +134,7 @@ fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut 
     {
         if may_link(href) {
             let mut outlines = vec![];
-            let outlined = shape == ImageMap::Polygon && polygons(n, region, 0.5 / scale, &[], &mut outlines);
+            let outlined = shape == ImageMap::Polygon && polygons(n, region, 0.5 / scale, &[], 0, &mut outlines);
             // Where the image shows only strokes, no outline is in it.
             let shapes: Vec<Outline> = if outlined && !outlines.is_empty() {
                 outlines.into_iter().map(|pts| Outline::Poly(pts.into_iter().map(|p| px(p.x, p.y)).collect())).collect()
@@ -156,38 +156,72 @@ fn collect(n: &Node, region: Rect, scale: f64, symbols: &SymbolBoxes, out: &mut 
 /// The most polygons one object makes; the area of an object with more is a rectangle.
 const MAX_POLYGONS: usize = 64;
 
+/// What the whole path that a stroke draws along decides about the stroke on each of its subpaths.
+#[derive(Clone, Copy)]
+struct Whole {
+    closed: bool,
+    /// The numbers of the subpaths that the start and the end arrowhead are on. A closed one gets none.
+    heads: [Option<usize>; 2],
+}
+
+impl Whole {
+    /// Of `n`, a path or a compound path. `None` for a group: its strokes draw along each object in it on
+    /// its own.
+    fn of(s: &StrokeLayer, n: &Node) -> Option<Self> {
+        let paths: Vec<&PathData> = match &n.kind {
+            NodeKind::Path { path, .. } => vec![path],
+            NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).collect(),
+            _ => return None,
+        };
+        let numbered = || paths.iter().flat_map(|path| &path.subpaths).filter(|sp| is_numbered(sp));
+        let open = |i: &usize| numbered().nth(*i).is_some_and(|sp| !sp.closed);
+        let start = s.start_arrow.as_ref().map(|_| 0);
+        let end = s.end_arrow.as_ref().map(|_| s.end_arrow_index(numbered().count()));
+        // The last subpath ends the whole.
+        let last = paths.iter().rev().flat_map(|path| path.subpaths.iter().rev()).find(|sp| !sp.anchors.is_empty());
+        Some(Self { closed: last.is_some_and(|sp| sp.closed), heads: [start.filter(open), end.filter(open)] })
+    }
+}
+
+/// Does `sp` count among the subpaths that arrowheads are placed by? An open lone anchor doesn't.
+fn is_numbered(sp: &SubPath) -> bool {
+    sp.anchors.len() > usize::from(!sp.closed)
+}
+
 /// Adds the distinct polygon outlines in `region` from a path, the paths in a compound path or group,
 /// or the clipping path of a clip group. `around` holds the strokes of the enclosing objects that draw
-/// along these paths, and whether the path they draw along is closed when that is not each of these on
-/// its own (a compound path's strokes draw along all of its paths as one). Subpaths without an area are
-/// skipped unless stroked. Returns `false` for one of them whose stroke `region` shows, a path without
-/// a drawn subpath, an unsupported object, or more than [`MAX_POLYGONS`] outlines. The caller uses
-/// bounds on failure or when no outlines are added.
-fn polygons<'a>(n: &'a Node, region: Rect, tolerance: f64, around: &[(&'a StrokeLayer, Option<bool>)], all: &mut Vec<Vec<kurbo::Point>>) -> bool {
+/// along these paths, each with the [`Whole`] of a compound path around them, whose paths a stroke draws
+/// along as one. `before` counts the subpaths of that compound path before these. Subpaths without an area
+/// are skipped unless stroked. Returns `false` for one of them whose stroke `region` shows, a path without
+/// a drawn subpath, an unsupported object, or more than [`MAX_POLYGONS`] outlines. The caller uses bounds
+/// on failure or when no outlines are added.
+fn polygons<'a>(
+    n: &'a Node,
+    region: Rect,
+    tolerance: f64,
+    around: &[(&'a StrokeLayer, Option<Whole>)],
+    before: usize,
+    all: &mut Vec<Vec<kurbo::Point>>,
+) -> bool {
     let own = n.appearance.painted_strokes().filter(|s| s.width > 0.0 && s.opacity > 0.0);
-    let compound = match &n.kind {
-        // Its last drawn path ends the whole.
-        NodeKind::Compound { children, .. } => {
-            let mut paths = children.iter().rev().filter_map(|c| Some(c.path_data()?.to_bezpath()));
-            paths.find(|path| !path.elements().is_empty()).map(|path| is_closed(&path))
-        }
-        _ => None,
-    };
-    let strokes: Vec<(&StrokeLayer, Option<bool>)> = around.iter().copied().chain(own.map(|s| (s, compound))).collect();
+    let strokes = around.iter().copied().chain(own.map(|s| (s, None)));
+    let strokes: Vec<(&StrokeLayer, Option<Whole>)> = strokes.map(|(s, whole)| (s, whole.or_else(|| Whole::of(s, n)))).collect();
     match &n.kind {
         NodeKind::Path { path, .. } => {
-            let path = path.to_bezpath();
-            let outlines = subpaths(&path, tolerance);
+            let outlines = subpaths(&path.to_bezpath(), tolerance);
             if outlines.is_empty() {
                 return false;
             }
-            for (mut pts, closed) in outlines {
+            for (i, mut pts, closed) in outlines {
                 let Some(b) = bounds(&pts) else { continue };
                 if on_a_line(&pts) {
                     if !strokes.is_empty() {
                         let line = polyline(&pts, closed);
                         // Overlap includes bounds with zero width or height.
-                        if strokes.iter().any(|(s, whole)| stroke_box(s, &line, b, whole.unwrap_or_else(|| is_closed(&path))).overlaps(region)) {
+                        let shows = |(s, whole): &(&StrokeLayer, Option<Whole>)| {
+                            whole.is_some_and(|whole| stroke_box(s, &line, b, whole, before + i).overlaps(region))
+                        };
+                        if strokes.iter().any(shows) {
                             return false;
                         }
                     }
@@ -205,8 +239,16 @@ fn polygons<'a>(n: &'a Node, region: Rect, tolerance: f64, around: &[(&'a Stroke
             }
             true
         }
-        NodeKind::Group { children, clip: true } => children.first().is_some_and(|clip| polygons(clip, region, tolerance, &strokes, all)),
-        NodeKind::Group { .. } | NodeKind::Compound { .. } => n.drawn_children().all(|c| polygons(c, region, tolerance, &strokes, all)),
+        NodeKind::Group { children, clip: true } => children.first().is_some_and(|clip| polygons(clip, region, tolerance, &strokes, 0, all)),
+        NodeKind::Group { .. } => n.drawn_children().all(|c| polygons(c, region, tolerance, &strokes, 0, all)),
+        NodeKind::Compound { .. } => {
+            let mut before = 0;
+            n.drawn_children().all(|c| {
+                let outlined = polygons(c, region, tolerance, &strokes, before, all);
+                before += c.path_data().map_or(0, |path| path.subpaths.iter().filter(|sp| is_numbered(sp)).count());
+                outlined
+            })
+        }
         _ => false,
     }
 }
@@ -222,18 +264,21 @@ fn on_a_line(pts: &[kurbo::Point]) -> bool {
     pts.iter().all(|p| far.cross(*p - *first).abs() <= ON_LINE * length)
 }
 
-/// The box that stroke `s` paints along `line`, one subpath of a path, with bounds `b`. Which ends have
-/// arrowheads depends on the whole path, so with an arrowhead the box covers one at any end, and the
-/// line at its whole length. So does the side of an outside stroke: when the whole path is `closed`, it
-/// is drawn twice as wide along every subpath, open ones too, and cut to the outside of the path.
-fn stroke_box(s: &StrokeLayer, line: &kurbo::BezPath, b: Rect, closed: bool) -> Rect {
+/// The box that stroke `s` paints along `line`, subpath `number` of the path `whole`, with bounds `b`. It
+/// covers the line at its whole length, and the reach of the arrowheads that this subpath has. When the
+/// whole path is closed, an outside stroke is drawn twice as wide along every subpath, open ones too, and
+/// cut to the outside of the path.
+fn stroke_box(s: &StrokeLayer, line: &kurbo::BezPath, b: Rect, whole: Whole, number: usize) -> Rect {
     let mut plain = StrokeLayer { start_arrow: None, end_arrow: None, ..s.clone() };
     if s.align == StrokeAlign::Outside {
-        (plain.width, plain.align) = (aligned_width(s, closed), StrokeAlign::Center);
+        (plain.width, plain.align) = (aligned_width(s, whole.closed), StrokeAlign::Center);
     }
     let mut painted = plain.bounds_on(line, b);
-    if s.start_arrow.is_some() || s.end_arrow.is_some() {
-        painted = painted.union(b.inflate(s.arrow_reach(), s.arrow_reach()));
+    for (head, end) in whole.heads.into_iter().zip([false, true]) {
+        if head == Some(number) {
+            let reach = s.head_reach(end);
+            painted = painted.union(b.inflate(reach, reach));
+        }
     }
     painted.inflate(s.paint.contour_outset(), s.paint.contour_outset())
 }
@@ -261,9 +306,10 @@ fn bounds(pts: &[kurbo::Point]) -> Option<Rect> {
     Some(pts.iter().fold(start, |b, p| Rect::new(b.x0.min(p.x), b.y0.min(p.y), b.x1.max(p.x), b.y1.max(p.y))))
 }
 
-/// Each drawn subpath of `path` as straight segments within `tolerance`, and whether it is closed.
-/// Skips lone moves and removes consecutive duplicate points.
-fn subpaths(path: &kurbo::BezPath, tolerance: f64) -> Vec<(Vec<kurbo::Point>, bool)> {
+/// Each drawn subpath of `path`: its number, its points as straight segments within `tolerance`, and
+/// whether it is closed. Skips subpaths of one anchor and removes consecutive duplicate points. The numbers
+/// are those that arrowheads are placed by ([`is_numbered`]).
+fn subpaths(path: &kurbo::BezPath, tolerance: f64) -> Vec<(usize, Vec<kurbo::Point>, bool)> {
     let mut all: Vec<(Vec<kurbo::Point>, bool)> = vec![];
     kurbo::flatten(path.path_elements(tolerance), tolerance, |el| match el {
         PathEl::MoveTo(p) => all.push((vec![p], false)),
@@ -279,9 +325,14 @@ fn subpaths(path: &kurbo::BezPath, tolerance: f64) -> Vec<(Vec<kurbo::Point>, bo
         }
         _ => {}
     });
-    all.retain(|(pts, _)| pts.len() > 1);
-    all.iter_mut().for_each(|(pts, _)| pts.dedup());
-    all
+    let counted = all.into_iter().filter(|(pts, closed)| pts.len() > 1 || *closed).enumerate();
+    let drawn = counted.filter(|(_, (pts, _))| pts.len() > 1);
+    drawn
+        .map(|(i, (mut pts, closed))| {
+            pts.dedup();
+            (i, pts, closed)
+        })
+        .collect()
 }
 
 /// Escape text for an HTML attribute (or element text).
