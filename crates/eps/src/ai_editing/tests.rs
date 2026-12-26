@@ -3864,6 +3864,36 @@ fn a_masked_layer_in_an_opacity_masks_art_keeps_its_mask() {
     same_picture(&back, &doc, "a masked layer in a mask");
 }
 
+/// A layer nested too deep in opacity masks for its own to be written is written as one without a mask: its
+/// sublayer stays a layer.
+#[test]
+fn a_layer_nested_too_deep_for_its_opacity_mask_keeps_its_sublayers() {
+    for (levels, kept) in [(writer::MAX_NEST - 1, true), (writer::MAX_NEST, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let shade = |doc: &mut Document| square(doc, Rect::new(10.0, 10.0, 50.0, 80.0), Color::gray(0.6));
+        let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(2));
+        *sub.children_mut().unwrap() = vec![Arc::new(shade(&mut doc))];
+        let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(1));
+        *inner.children_mut().unwrap() = vec![Arc::new(sub)];
+        inner.extras_mut().mask = Some(Box::new(OpacityMask::new(shade(&mut doc), true)));
+        let mut n = group(&mut doc, vec![inner], false);
+        for _ in 0..levels {
+            let mut owner = shade(&mut doc);
+            owner.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+            n = owner;
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let warned = |w: &str| out.warnings.iter().any(|x| x == w);
+        assert_eq!((warned(writer::DEEP_MASKS), warned(writer::MASKED_SUBLAYERS)), (!kept, kept), "{levels} deep: {:?}", out.warnings);
+        let program = String::from_utf8(out.program).unwrap();
+        assert!(program.contains("(Inner) Ln"), "{levels} deep");
+        assert_eq!(program.contains("(Sub) Ln"), !kept, "{levels} deep: the sublayer is a layer");
+    }
+}
+
 /// An empty layer keeps its opacity mask, and so does one whose clipping object is a group, whose art
 /// is cut to that object with a warning, as it is on a layer without a mask.
 #[test]

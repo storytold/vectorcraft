@@ -1218,8 +1218,13 @@ impl<'a> Writer<'a> {
         // The last flag makes the layer a clipping layer: its top object clips the rest. Only a
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others). The art of a layer with an opacity mask is
-        // clipped in its group ([`Self::masked_layer_art`]).
-        let mask = n.extras().mask.clone();
+        // clipped in its group ([`Self::masked_layer_art`]). A mask nested too deep is left out
+        // ([`Self::dictionary`]), and the layer is written as one without a mask.
+        let mut mask = n.extras().mask.clone();
+        if mask.is_some() && self.nest >= MAX_NEST {
+            self.warn(DEEP_MASKS);
+            mask = None;
+        }
         let clips = *clip && mask.is_none() && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
         // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
         // has the layer's own Print and Dim Images settings beside the flag.
