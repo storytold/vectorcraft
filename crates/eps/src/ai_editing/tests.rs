@@ -18077,34 +18077,106 @@ fn an_image_with_a_warp_that_draws_the_same_with_either_map_stays_live() {
     }
 }
 
-/// An image with a Warp and an opacity mask and an image with two Warps are written as their drawn
-/// art, with no art style, linked or embedded.
+/// An image, embedded or linked, with a Warp under its opacity mask keeps the Warp, alone and with a
+/// shadow, a second Warp or a Transform with a copy, and draws as before. The mask is in the file once
+/// and covers the place it did, neither bent nor moved with the image, linked to the image or not.
 #[test]
-fn other_warped_images_are_written_as_their_drawn_art() {
-    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
-    let flag = || fx("warp.flag", serde_json::json!({"bend": 20.0}));
-    let linked_masked = photo_doc(|d| {
-        let mut n = linked_warped_photo(d, vec![arc()]);
-        let white =
-            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 10.0, 100.0, 90.0)), Appearance::basic(solid(Color::WHITE), Paint::None, 0.0));
-        n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, false)));
-        n
-    });
-    let linked_stacked = photo_doc(|d| linked_warped_photo(d, vec![arc(), flag()]));
-    let masked = photo_doc(|d| {
-        let mut n = warped_photo(d, vec![arc()]);
-        let white =
-            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 10.0, 100.0, 90.0)), Appearance::basic(solid(Color::WHITE), Paint::None, 0.0));
-        n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, false)));
-        n
-    });
-    let stacked = photo_doc(|d| warped_photo(d, vec![arc(), flag()]));
-    for (what, doc) in [("linked masked", linked_masked), ("linked stacked", linked_stacked), ("masked", masked), ("stacked", stacked)] {
-        assert!(!program_shown(&doc).contains("1 (Anon"), "{what}");
-        let back = read_back(&doc);
-        let art = back.layers[0].children().unwrap();
-        assert!(!art.is_empty() && art.iter().all(|n| n.appearance.effects.is_empty()), "{what}: {art:#?}");
+fn a_warped_image_keeps_its_warp_under_its_opacity_mask() {
+    use serde_json::json;
+    type Make = fn(&mut Document, Vec<vectorcraft_doc::Effect>) -> Node;
+    let arc = || fx("warp.arc", json!({"bend": 40.0}));
+    let cases = [
+        vec![arc()],
+        vec![arc(), drop_shadow()],
+        vec![arc(), fx("warp.flag", json!({"bend": 20.0}))],
+        vec![arc(), fx("distort.transform", json!({"moveH": 90.0, "copies": 1}))],
+    ];
+    let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
+    for (kind, make) in makes {
+        for effects in &cases {
+            for linked in [true, false] {
+                let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
+                let what = format!("{kind} {ids:?}, mask linked {linked}");
+                let doc = photo_doc(|d| {
+                    let mut n = make(d, effects.clone());
+                    let mut mask = OpacityMask::new(square(d, Rect::new(30.0, 0.0, 150.0, 60.0), Color::WHITE), true);
+                    mask.linked = linked;
+                    n.extras_mut().mask = Some(Box::new(mask));
+                    n
+                });
+                let back = read_back_live(&what, &doc);
+                same_lines(&images_of(&back), &images_of(&doc));
+                let mut masks = vec![];
+                vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| masks.extend(n.extras().mask.as_deref().cloned()));
+                let [mask] = masks.as_slice() else { panic!("{what}: {} masks", masks.len()) };
+                assert_eq!((mask.linked, mask.clip, mask.invert, mask.disabled), (linked, true, false, false), "{what}");
+                let place = mask.art.path_data().map(|p| p.to_bezpath().bounding_box()).expect("the mask's square");
+                for (got, want) in [(place.x0, 30.0), (place.y0, 0.0), (place.x1, 150.0), (place.y1, 60.0)] {
+                    assert!((got - want).abs() < 6e-3, "{what}: {place:?}");
+                }
+            }
+        }
     }
+}
+
+/// An image whose style bends or moves it another way than its drawn look keeps that look, with the
+/// note, when it has a Warp and a Transform, two Warps, or a Warp under an opacity mask, which then
+/// covers the look.
+#[test]
+fn an_image_whose_effects_together_draw_otherwise_than_its_look_keeps_its_look() {
+    use serde_json::json;
+    let arc = || fx("warp.arc", json!({"bend": 40.0}));
+    let bend = ("0.4 /Real (DeformValue)", "-0.4 /Real (DeformValue)");
+    let moved = ("60 /Real (moveH_Pts)", "10 /Real (moveH_Pts)");
+    let cases = [
+        ("a bend before a move", vec![arc(), fx("distort.transform", json!({"moveH": 60.0}))], false, bend),
+        ("a move after a bend", vec![arc(), fx("distort.transform", json!({"moveH": 60.0}))], false, moved),
+        ("a bend after a move", vec![fx("distort.transform", json!({"moveH": 60.0})), arc()], false, bend),
+        ("a bend before another", vec![arc(), fx("warp.flag", json!({"bend": 20.0}))], false, bend),
+        ("a bend under a mask", vec![arc()], true, bend),
+    ];
+    for (what, effects, masked, (from, to)) in cases {
+        let count = effects.len();
+        let doc = photo_doc(|d| {
+            let n = warped_photo(d, effects);
+            if !masked {
+                return n;
+            }
+            let white = square(d, Rect::new(0.0, 0.0, 200.0, 100.0), Color::WHITE);
+            with_mask(n, white)
+        });
+        let program = export_ai_editing(&doc, &opts()).unwrap().program;
+        let at = program.windows(from.len()).position(|w| w == from.as_bytes()).expect("the effect's setting");
+        let mut other = program.clone();
+        other.splice(at..at + from.len(), to.bytes());
+        for (file, live) in [(program, true), (other, false)] {
+            let (back, notes) = crate::ai_alone(&file).unwrap();
+            let [n] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", lines(&back)) };
+            assert_eq!(matches!(n.kind, NodeKind::Image(_)), live, "{what}: {:?}", n.kind);
+            assert_eq!(n.appearance.effects.len(), if live { count } else { 0 }, "{what}: {:?}", n.appearance);
+            assert_eq!(notes.iter().any(|w| w.contains("drawn look")), !live, "{what}: {notes:?}");
+            assert_eq!(n.extras().mask.is_some(), masked, "{what}");
+        }
+    }
+}
+
+/// An image with one Warp and nothing else is written the same whether or not an image above it has a
+/// Warp with a Transform.
+#[test]
+fn a_lone_warp_is_written_the_same_beside_a_warp_with_a_transform() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    let alone = program_shown(&photo_doc(|d| warped_photo(d, vec![arc()])));
+    let object = |p: &str| {
+        let from = p.find("\nu\n").expect("the drawn look");
+        let to = from + p[from..].find("1 (Anon 1) XW").expect("the style's name");
+        p[from..to].to_string()
+    };
+    let mut both = photo_doc(|d| warped_photo(d, vec![arc()]));
+    let other = linked_warped_photo(&mut both, vec![arc(), fx("distort.transform", serde_json::json!({"moveH": 60.0}))]);
+    put(&mut both, other);
+    let both = program_shown(&both);
+    assert_eq!(object(&both), object(&alone));
+    assert_eq!((both.matches("1 (Anon 1) XW").count(), both.matches("1 (Anon 2) XW").count()), (1, 1), "{both}");
 }
 
 /// How often the samples of an image are in the program written from `doc`, on `%_` lines too.
@@ -18508,9 +18580,9 @@ fn read_back_live(what: &str, doc: &Document) -> Document {
 
 /// An image, embedded or linked, keeps its Transforms, one or several, with copies too, alone and
 /// with shadows, glows, feathers and blurs, a blur before a Transform that scales evenly too, and a
-/// Warp with those, in their order, with its name, opacity, place, pixels and link. It is one object
-/// that draws as before, and with Transforms its pixels are in the data once for each image they
-/// draw and once for the image itself.
+/// Warp with those, with a Transform before or after it and with another Warp, in their order, with its
+/// name, opacity, place, pixels and link. It is one object that draws as before, and with Transforms
+/// alone its pixels are in the data once for each image they draw and once for the image itself.
 #[test]
 fn images_keep_their_transforms_and_the_effects_beside_them() {
     use serde_json::json;
@@ -18523,6 +18595,8 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
     let halved = || fx("distort.transform", json!({"moveH": 30.0, "rotate": 30.0, "scaleH": 50.0, "scaleV": 50.0, "reflectY": true}));
     let stepped = || fx("distort.transform", json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0, "scaleV": 80.0}));
     let arc = || fx("warp.arc", json!({"bend": 40.0}));
+    let flag = || fx("warp.flag", json!({"bend": -30.0, "horizontal": 10.0, "orientation": "vertical"}));
+    let apart = || fx("distort.transform", json!({"moveH": 90.0, "copies": 1}));
     let hidden = vectorcraft_doc::Effect { visible: false, ..mirrored() };
     // The images that Transforms draw; none for the pieces of a Warp, which aren't counted.
     let cases = [
@@ -18541,6 +18615,14 @@ fn images_keep_their_transforms_and_the_effects_beside_them() {
         (vec![arc(), drop_shadow()], None),
         (vec![feather(), arc()], None),
         (vec![arc(), blur()], None),
+        (vec![arc(), moved()], None),
+        (vec![moved(), arc()], None),
+        (vec![arc(), apart()], None),
+        (vec![apart(), arc()], None),
+        (vec![arc(), flag()], None),
+        (vec![flag(), mirrored(), arc()], None),
+        (vec![arc(), blur(), halved()], None),
+        (vec![arc(), drop_shadow(), moved(), feather()], None),
     ];
     let makes: [(&str, Make); 2] = [("embedded", warped_photo), ("linked", linked_warped_photo)];
     for (kind, make) in makes {
@@ -18834,32 +18916,25 @@ fn an_image_with_copies_leaves_other_objects_their_checks() {
 }
 
 /// Transforms and Warps that the data has no form for on an image are applied to the art written: a
-/// random Transform, a Warp with a Transform, a Gaussian Blur before a Warp or before a Transform
-/// that scales more one way than the other, and a Warp with a shadow under an opacity mask. So is a
-/// Transform in a symbol, and one in a graph, which stays a graph.
+/// random Transform, alone and after a Warp, and a Gaussian Blur before a Warp or before a Transform
+/// that scales more one way than the other. So is a Transform in a symbol, and one in a graph, which
+/// stays a graph.
 #[test]
 fn other_transformed_images_are_written_as_their_drawn_art() {
     use serde_json::json;
     let moved = || fx("distort.transform", json!({"moveH": 20.0}));
     let arc = || fx("warp.arc", json!({"bend": 40.0}));
     let blur = || fx("blur.gaussian", json!({"radius": 2.0}));
+    let random = || fx("distort.transform", json!({"moveH": 20.0, "random": true}));
     let cases = [
-        ("random", vec![fx("distort.transform", json!({"moveH": 20.0, "random": true}))]),
-        ("a warp with a transform", vec![arc(), moved()]),
+        ("random", vec![random()]),
+        ("a warp with a random transform", vec![arc(), random()]),
         ("a blur before a transform that scales one way", vec![blur(), fx("distort.transform", json!({"scaleV": 50.0}))]),
         ("a blur before a warp", vec![blur(), arc()]),
+        ("a blur before a transform and a warp", vec![blur(), moved(), arc()]),
     ];
-    let mut docs: Vec<(&str, Document)> = cases.into_iter().map(|(what, effects)| (what, photo_doc(|d| warped_photo(d, effects)))).collect();
-    docs.push((
-        "a masked warp with a shadow",
-        photo_doc(|d| {
-            let mut n = warped_photo(d, vec![arc(), drop_shadow()]);
-            let white = square(d, Rect::new(20.0, 10.0, 100.0, 90.0), Color::WHITE);
-            n.extras_mut().mask = Some(Box::new(OpacityMask::new(white, false)));
-            n
-        }),
-    ));
-    for (what, doc) in docs {
+    for (what, effects) in cases {
+        let doc = photo_doc(|d| warped_photo(d, effects));
         assert!(!program_shown(&doc).contains("1 (Anon"), "{what}");
         let back = read_back(&doc);
         let found = images_under(&back.layers[0]);
@@ -19318,6 +19393,89 @@ fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() 
     let live = art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
     assert_eq!(live, 1, "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+}
+
+/// A document of `envelopes` envelopes, which take one of the reader's checks each, and above them an
+/// embedded photo with each of `images`.
+fn envelopes_and_photos(envelopes: usize, images: Vec<Vec<vectorcraft_doc::Effect>>) -> Document {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = Document::new(200.0, 100.0);
+    for _ in 0..envelopes {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        put(&mut doc, envelope);
+    }
+    for effects in images {
+        let photo = warped_photo(&mut doc, effects);
+        put(&mut doc, photo);
+    }
+    doc
+}
+
+/// How many effects each object of `doc`'s first layer has, those above the first `envelopes`.
+fn effects_above(doc: &Document, envelopes: usize) -> Vec<usize> {
+    doc.layers[0].children().unwrap().iter().skip(envelopes).map(|n| n.appearance.effects.len()).collect()
+}
+
+/// An image with a Warp takes one of the checks for each copy and each Warp and Transform it has. With
+/// one check too few it is written as its drawn look, with the warning, and leaves the check to the
+/// image above it. So is an image that needs more than 32 checks, which takes none.
+#[test]
+fn a_warped_image_takes_a_check_for_each_copy_and_each_effect() {
+    use serde_json::json;
+    let arc = || fx("warp.arc", json!({"bend": 40.0}));
+    let copied = |copies: usize| fx("distort.transform", json!({"moveH": 90.0, "copies": copies}));
+    let limit = crate::import::ENVELOPE_CHECKS;
+    for (effects, needed) in [(vec![arc(), arc()], 2), (vec![arc(), copied(0)], 2), (vec![copied(1), arc()], 4)] {
+        for left in [needed + 1, needed] {
+            let envelopes = limit - left;
+            // The last image needs one check: it is live where the first one leaves it.
+            let doc = envelopes_and_photos(envelopes, vec![effects.clone(), vec![arc()]]);
+            let (p, warnings) = private_data(&doc, &opts()).unwrap();
+            let (back, notes) = crate::ai_alone(&p.data).unwrap();
+            let want = if left > needed { vec![2, 1] } else { vec![2, 0] };
+            assert_eq!(effects_above(&back, envelopes), want, "{needed} of {left}: {notes:?}");
+            assert_eq!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), left == needed, "{needed} of {left}: {warnings:?}");
+        }
+        let envelopes = limit - (needed - 1);
+        let (p, warnings) = private_data(&envelopes_and_photos(envelopes, vec![effects, vec![arc()]]), &opts()).unwrap();
+        assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{needed}: {warnings:?}");
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        assert_eq!(effects_above(&back, envelopes), [0, 1], "{needed}: {notes:?}");
+    }
+    // 17 images under 2 effects would take 34 checks.
+    let many = fx("distort.transform", json!({"moveH": 5.0, "copies": 16}));
+    let doc = envelopes_and_photos(0, vec![vec![many, arc()], vec![arc()]]);
+    let (p, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{warnings:?}");
+    let (back, notes) = crate::ai_alone(&p.data).unwrap();
+    assert_eq!(effects_above(&back, 0), [0, 1], "{notes:?}");
+}
+
+/// Opening a file counts an image's checks by its effects there: a Transform that moves nothing, hidden
+/// as saved and shown in the file, takes one more, and with none left for it the image opens as its
+/// drawn look, with the note.
+#[test]
+fn a_file_with_a_warped_image_past_the_checks_opens_with_its_look() {
+    use serde_json::json;
+    let still = vectorcraft_doc::Effect { visible: false, ..fx("distort.transform", json!({})) };
+    let limit = crate::import::ENVELOPE_CHECKS;
+    for (envelopes, live) in [(limit - 2, true), (limit - 1, false)] {
+        let doc = envelopes_and_photos(envelopes, vec![vec![fx("warp.arc", json!({"bend": 40.0})), still.clone()]]);
+        let program = export_ai_editing(&doc, &opts()).unwrap().program;
+        let hidden = b"\n0 /Visible".as_slice();
+        let places: Vec<usize> = (0..program.len()).filter(|&at| program[at..].starts_with(hidden)).collect();
+        let [at] = places.as_slice() else { panic!("{envelopes}: {} hidden effects", places.len()) };
+        let mut visible = program.clone();
+        visible[at + 1] = b'1';
+        for (file, live) in [(program, true), (visible, live)] {
+            let (back, notes) = crate::ai_alone(&file).unwrap();
+            let want = if live { 2 } else { 0 };
+            assert_eq!(effects_above(&back, envelopes), [want], "{envelopes}: {notes:?}");
+            assert_eq!(notes.iter().any(|n| n.contains("drawn look")), !live, "{envelopes}: {notes:?}");
+        }
+    }
 }
 
 /// Paths above an image with a Transform are not left out for the two more objects the live Transform

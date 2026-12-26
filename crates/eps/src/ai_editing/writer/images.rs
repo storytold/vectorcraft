@@ -464,7 +464,7 @@ impl Writer<'_> {
     /// can be written with an art style whose drawn look holds the image too
     /// ([`Self::styled_object`]): its pixels can be read. `None` for an image whose alpha channel
     /// opens as an opacity mask, as that of CMYK pixels and of an ink's tints does: the mask would
-    /// hide the effects around the image, and Transforms don't move it.
+    /// hide the effects around the image, and Warps and Transforms don't bend or move it.
     pub(super) fn style_image_bytes(&mut self, n: &Node, im: &ImageObject) -> Option<usize> {
         let doc = self.doc;
         let blob = doc.image_blob(im)?;

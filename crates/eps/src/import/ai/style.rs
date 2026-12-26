@@ -215,10 +215,10 @@ pub(super) struct ArtStyle {
     /// paints: what a path or compound path is read with when each gradient and pattern is placed as
     /// its drawn look has it (`read::ops`' `styled`).
     pub stacked: bool,
-    /// It is one Warp, or one or several Transforms (with copies too), on the whole object, alone or
-    /// with [`RASTER_EFFECTS`] in an order VectorCraft draws a blur in ([`blur_in_order`]), over fills and
-    /// strokes that paint nothing and have no effects of their own: what an image is read with when
-    /// it draws with its Warp or its Transforms as its drawn look (`read::ops`' `styled`).
+    /// It is one or several Warps and Transforms (with copies too), in any order, on the whole object,
+    /// alone or with [`RASTER_EFFECTS`] in an order VectorCraft draws a blur in ([`blur_in_order`]), over
+    /// fills and strokes that paint nothing and have no effects of their own: what an image is read
+    /// with when it draws with its Warps and Transforms as its drawn look (`read::ops`' `styled`).
     pub image_shape: bool,
     /// Its fills and strokes, bottom first.
     pub items: Vec<StyleItem>,
@@ -2143,13 +2143,11 @@ fn any_object_takes(e: &Effect) -> bool {
 /// with them whatever its drawn look, which is drawn without them.
 pub(crate) const RASTER_EFFECTS: [&str; 5] = ["stylize.dropShadow", "stylize.innerGlow", "stylize.outerGlow", "stylize.feather", "blur.gaussian"];
 
-/// Are `effects` one Warp, or one or several Transforms, with any number of [`RASTER_EFFECTS`]?
+/// Are `effects` one or several Warps and Transforms, in any order, with any number of
+/// [`RASTER_EFFECTS`]?
 fn reshapes_images(effects: &[Effect]) -> bool {
-    let shapes: Vec<&Effect> = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).collect();
-    match shapes.as_slice() {
-        [e] if e.id.starts_with("warp.") => true,
-        shapes => !shapes.is_empty() && shapes.iter().all(|e| e.id == "distort.transform"),
-    }
+    let mut shapes = effects.iter().filter(|e| !RASTER_EFFECTS.contains(&e.id.as_str())).peekable();
+    shapes.peek().is_some() && shapes.all(|e| e.id.starts_with("warp.") || e.id == "distort.transform")
 }
 
 /// Does a Gaussian Blur among `effects`, on the whole object, draw in VectorCraft in the order they

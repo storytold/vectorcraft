@@ -274,7 +274,8 @@ struct EnvelopeContents {
 /// for a Warp alone ([`Writer::check_left`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageEffects {
-    /// Those with shadows, glows, feathers, blurs and Transforms, and with a Warp beside the others.
+    /// Those with shadows, glows, feathers, blurs and Transforms, with a Warp beside the others, with
+    /// several Warps, and with a Warp under an opacity mask.
     All,
     /// Those with shadows, glows, feathers and blurs alone.
     Raster,
@@ -405,7 +406,8 @@ pub(super) struct Writer<'a> {
     pub(super) image_effects: ImageEffects,
     /// An image was written so with shadows, glows, feathers and blurs alone.
     image_effects_written: bool,
-    /// An image was written so with Transforms, or with a Warp and such effects.
+    /// An image was written so with Transforms, or with a Warp and such effects, another Warp or an
+    /// opacity mask.
     image_shapes_written: bool,
     /// One of those has shadows, glows, feathers or blurs as well, which its drawn look leaves out.
     shaped_effects_written: bool,
@@ -436,8 +438,8 @@ pub(super) struct Writer<'a> {
     definition_compared: usize,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
-    /// How many images with a Warp or Transforms were written as their drawn look with no check left
-    /// ([`Self::check_left`]), and how many of them are in those definitions.
+    /// How many images with a Warp or Transforms were written as their drawn look with too few checks
+    /// left ([`Self::check_left`]), and how many of them are in those definitions.
     drawn_warps: usize,
     definition_drawn_warps: usize,
     /// The Repeaters in those definitions written without their distortion ([`Self::undistorted`]).
@@ -658,8 +660,9 @@ pub(super) struct Writer<'a> {
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
-    /// How many more envelopes and images with a Warp or Transforms may be written live: as many as
-    /// the reader checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
+    /// How many more checks envelopes and images with a Warp or Transforms written live may take: as
+    /// many as the reader makes in one file ([`crate::import::ENVELOPE_CHECKS`]), one for an envelope
+    /// and one or more for an image ([`crate::import::image_checks`]).
     checks_left: usize,
     /// How many more objects with a Transform that makes copies may be written live, and how much
     /// those may hold: as much as the reader checks in one file.

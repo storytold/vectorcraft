@@ -29,7 +29,7 @@ pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
-pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform after the first 256 envelopes and such images are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
+pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes and such images share, and images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
 /// How many objects of `doc`'s layers, opacity masks, symbols and pattern tiles are linked to a
@@ -301,18 +301,22 @@ fn raster_effect(e: &Effect) -> bool {
     crate::import::IMAGE_RASTER_EFFECTS.contains(&e.id.as_str())
 }
 
-/// Is `n` an image as in [`raster_effects_image`] whose effects are one or several Transforms, alone
-/// or with the effects of such an image, or one Warp with one or several of them and no opacity mask?
+/// Is `n` an image as in [`raster_effects_image`] whose effects are one or several Warps and
+/// Transforms, in any order, alone or with the effects of such an image, but not a [`warped_image`]?
 /// The reader takes its style ([`crate::import::read_parsed_style`]'s `image_shape`) where the image
-/// draws with the Transforms or the Warp as its drawn look ([`draws_as_look`]).
+/// draws with the Warps and Transforms as its drawn look ([`draws_as_look`]).
 fn shaped_image(n: &Node) -> bool {
-    let effects = &n.appearance.effects;
-    let shapes: Vec<&Effect> = effects.iter().filter(|e| !raster_effect(e)).collect();
+    let mut shapes = n.appearance.effects.iter().filter(|e| !raster_effect(e)).peekable();
     flat_unpainted_image(n)
-        && match shapes.as_slice() {
-            [e] if e.id.starts_with("warp.") => effects.len() > 1 && n.extras().mask.is_none(),
-            shapes => !shapes.is_empty() && shapes.iter().all(|e| e.id == "distort.transform"),
-        }
+        && !warped_image(n)
+        && shapes.peek().is_some()
+        && shapes.all(|e| e.id.starts_with("warp.") || e.id == "distort.transform")
+}
+
+/// How many of the reader's checks `orig`, a [`warped_image`] or a [`shaped_image`], takes
+/// ([`crate::import::image_checks`]).
+fn checks_of(orig: &Node) -> usize {
+    crate::import::image_checks(&orig.appearance)
 }
 
 /// Is `n` an image that keeps several effects, or one that isn't a Warp, in an art style
@@ -324,13 +328,16 @@ pub(super) fn live_effects_image(n: &Node) -> bool {
 /// How deep the groups of an image's drawn look may nest for the image to have an art style.
 const MAX_LOOK_DEPTH: usize = 32;
 
-/// How many times over the drawn look of an embedded image with a Warp and the image itself can hold
-/// its pixels: whole in the first piece and in the image itself, and in the other pieces the boxes
-/// around them, which overlap.
-const WARPED_COPIES: usize = 4;
+/// How many times over the drawn look of `orig`, an embedded image with a Warp, and the image itself
+/// can hold its pixels: whole in the first piece and in the image itself, and in the other pieces of
+/// the image and of each copy that Transforms make the boxes around them, which overlap.
+fn warped_copies(orig: &Node) -> usize {
+    crate::import::transform_copies(&orig.appearance).saturating_add(1).saturating_mul(2).saturating_add(2)
+}
 
 /// The objects and the images that [`Writer::styled_object`] writes in the group of a drawn look of
-/// `n`, an image as baking left it: its copies, each in its clipping path, or the pieces of its Warp.
+/// `n`, an image as baking left it: its copies, each in its clipping path, or the pieces that its
+/// Warps cut it and its copies into.
 /// `None` for art that isn't made of those.
 fn look_size(n: &Node) -> Option<(usize, usize)> {
     match &n.kind {
@@ -368,15 +375,15 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
 
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
-/// holds the texts already parsed. A comparison that finds it doesn't takes one of `checks_left`; an
-/// image that can't be compared, or whose blur draws in another order
+/// holds the texts already parsed. A comparison that finds it doesn't takes its checks ([`checks_of`])
+/// from `checks_left`; an image that can't be compared, or whose blur draws in another order
 /// ([`crate::import::blurs_follow`]), takes none, as in the reader.
 fn draws_as_look(doc: &Document, n: &Node, orig: &Node, text: &str, parsed: &mut Parsed, checks_left: &mut usize) -> bool {
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, None));
     let read = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance));
     let alike = read.and_then(|read| crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images));
     if alike == Some(false) {
-        *checks_left = checks_left.saturating_sub(1);
+        *checks_left = checks_left.saturating_sub(checks_of(orig));
     }
     alike == Some(true)
 }
@@ -1215,9 +1222,10 @@ impl Writer<'_> {
     /// either. A gradient fill is placed on `n`'s outline, as the object draws it; one in a stack
     /// ([`paint_stack`]) on an outline that the object's effects leave empty has no place in the
     /// drawn look for the reader to take. A style of its own that isn't written leaves no gradient
-    /// definition or warning behind. An image with Transforms, or with a Warp and other effects, has
-    /// one only where it draws as its drawn look `n` ([`draws_as_look`]); a comparison that finds it
-    /// doesn't takes one of the checks left, so a save makes no more of them than the reader.
+    /// definition or warning behind. An image with Transforms, or with a Warp and other effects or an
+    /// opacity mask, has one only where it draws as its drawn look `n` ([`draws_as_look`]); a comparison
+    /// that finds it doesn't takes its checks from those left, so a save makes no more of them than the
+    /// reader.
     pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
@@ -1238,8 +1246,8 @@ impl Writer<'_> {
         {
             return Some(name.clone());
         }
-        // The comparison with its graphic style took the last check.
-        if compared && self.checks_left == 0 {
+        // The comparison with its graphic style left too few checks for another.
+        if compared && self.checks_left < checks_of(orig) {
             self.drawn_warps += 1;
             self.warn(WARPED_IMAGES);
             return None;
@@ -1397,7 +1405,8 @@ impl Writer<'_> {
     /// written once, without its effects, when the data has no room for it twice, in the group of its
     /// drawn look and as itself ([`Self::style_image_bytes`]), or for all the document's images with
     /// such effects written so ([`Self::image_effects`]). One with Transforms, or with a Warp and
-    /// such effects, takes a check and needs room as well ([`Self::shape_check_left`]).
+    /// such effects, a Transform, another Warp or an opacity mask, takes the checks it needs
+    /// ([`checks_of`]) and needs room as well ([`Self::shape_check_left`]).
     pub(super) fn check_left(&mut self, n: &Node, orig: &Node) -> bool {
         if let NodeKind::Image(im) = &orig.kind
             && live_effects_image(orig)
@@ -1464,9 +1473,10 @@ impl Writer<'_> {
         held
     }
 
-    /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: one of the
-    /// reader's checks is left for it, and the data has room for the objects and the images of its
-    /// drawn look `n` ([`look_size`]), one for each copy a Transform makes, and for the image itself.
+    /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: the reader's
+    /// checks it takes ([`checks_of`]) are left for it, and the data has room for the objects and the
+    /// images of its drawn look `n` ([`look_size`]), one for each copy a Transform makes or the pieces
+    /// of each ([`warped_copies`]), and for the image itself.
     /// Without that room it is written as its drawn look, where what doesn't fit is left out as in
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
@@ -1477,7 +1487,7 @@ impl Writer<'_> {
         let effects = &orig.appearance.effects;
         // A placed file has its preview whole in each piece.
         let pieces = effects.iter().any(|e| e.id.starts_with("warp.")) && !self.image_placed(shown);
-        let copies = if pieces { WARPED_COPIES } else { images.saturating_add(1) };
+        let copies = if pieces { warped_copies(orig) } else { images.saturating_add(1) };
         if !self.has_room(objects.saturating_add(2)) {
             return false;
         }
@@ -1486,7 +1496,7 @@ impl Writer<'_> {
             return false;
         }
         let map_changes = effects.iter().any(warp_map_changes);
-        if self.checks_left > 0 && !map_changes {
+        if self.checks_left >= checks_of(orig) && !map_changes {
             return true;
         }
         self.drawn_warps += usize::from(!map_changes);
@@ -1514,7 +1524,7 @@ impl Writer<'_> {
     /// Writes object `n` (as baking left it; `orig` before baking) with an art style, when there is
     /// one that the reader reads as its appearance ([`Self::object_style`]) with its copies
     /// ([`Self::copies_after`]). False, writing nothing, when there isn't, or the definitions of the
-    /// symbols in an image's opacity mask leave none of the reader's checks for its Transforms, with a
+    /// symbols in an image's opacity mask leave too few of the reader's checks for the image, with a
     /// warning ([`Self::check_left`]), or the type's look or stub is
     /// cut short at the object limit ([`Styling::Cut`]); another object cut short so is written here
     /// as its drawn look, and a frame of a thread is left out. The look of a group with Pathfinder
@@ -1536,8 +1546,8 @@ impl Writer<'_> {
             // is taken out again; the stories of type in those masks go with it. They take their checks
             // before the object does.
             self.define_mask_symbols(orig);
-            // An image with Transforms, checked before them, needs one that they left.
-            let unchecked = self.checks_left == 0 && shaped_image(orig);
+            // An image with Transforms, checked before them, needs what they left.
+            let unchecked = shaped_image(orig) && self.checks_left < checks_of(orig);
             if unchecked {
                 self.drawn_warps += 1;
                 self.warn(WARPED_IMAGES);
@@ -1756,7 +1766,7 @@ impl Writer<'_> {
     /// image with effects ([`live_effects_image`]) go past the limit on image data
     /// ([`Styling::Cut`]): what was written
     /// is taken out again, with what it counted. An image with a Warp or Transforms written as an image
-    /// takes one of the reader's checks ([`Self::check_left`]), and an object written leaves
+    /// takes the reader's checks it needs ([`checks_of`]), and an object written leaves
     /// `copies_left` of those of Transform's copies ([`Self::copies_after`]). A linked image with other
     /// effects than a Warp alone is itself bound to its image variables, as a placed file
     /// ([`Self::image`]).
@@ -1857,7 +1867,7 @@ impl Writer<'_> {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
                 let before = self.payload_bytes;
                 if self.image(orig, &self.doc.shown_image(orig, im), xy) && (shaped || warped_image(orig)) {
-                    self.checks_left = self.checks_left.saturating_sub(1);
+                    self.checks_left = self.checks_left.saturating_sub(checks_of(orig));
                 }
                 own_bytes = self.payload_bytes.saturating_sub(before);
                 self.styled_copy = was;
@@ -2167,8 +2177,8 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no fills or
 /// strokes of its own, with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), or an image with a style of one Warp ([`warped_image`]),
-/// of Transforms or a Warp with other effects ([`shaped_image`]) or of shadows, glows, feathers and
-/// blurs ([`raster_effects_image`]) it reads on any object?
+/// of Warps and Transforms with or without other effects ([`shaped_image`]) or of shadows, glows,
+/// feathers and blurs ([`raster_effects_image`]) it reads on any object?
 /// The reader takes an image's Warp and Transforms where it draws with them as its drawn look. A path
 /// or compound path keeps its own fill rule, which the reader takes from the object and not from the
 /// style. A group

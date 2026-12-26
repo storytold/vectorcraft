@@ -249,11 +249,13 @@ private editing data. VectorCraft:
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
   link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
-  Transform effects, copies included, alone or with those, or, without an opacity mask, with one Warp and those: its
-  drawn look is the moved images or the bent pieces without them, and both saving and opening keep the effects only where
-  the image draws with them as that look, with the last copy showing, for at most 256 envelopes and images with a Warp or
-  Transforms. A random Transform and a Warp with a Transform are applied to the drawn art. A Gaussian Blur may be listed
-  before Transforms that scale the width and the height by the same percentage or have Transform Objects off. A Gaussian
+  Transform effects, copies included, and Warps, one or several in any order, alone or with those: its drawn look is the
+  moved images or the bent pieces without them, and both saving and opening keep the effects only where the image draws
+  with them as that look, with the last copy showing, within 256 checks for one file: an envelope and an image with
+  Transforms alone take one, and an image with a Warp takes one for each image drawn under each Warp and Transform (one
+  in all for a single Warp), 32 at most. The image's opacity mask is neither bent nor moved. A random Transform is applied
+  to the drawn art. A Gaussian Blur may be listed before Transforms that scale the width and the height by the same
+  percentage or have Transform Objects off. A Gaussian
   Blur together with a shadow or a glow, or listed before a Feather, a Warp, any other Transform, one that makes copies
   of an image with a linked opacity mask, or Transforms that scale it past the largest radius (1000 pt), is left out with
   the image's other effects, and so is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an

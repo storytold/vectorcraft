@@ -1,4 +1,4 @@
-//! Images with live effects that change their shape or place, a Warp or Transforms: whether such an
+//! Images with live effects that change their shape or place, Warps and Transforms: whether such an
 //! image draws as the drawn look a file has for it. The reader takes an image's art style where it
 //! does (`read::ops`' `style_marker`), and the writer writes one where the reader will take it
 //! ([`image_draws_as`]).
@@ -59,6 +59,29 @@ pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
     let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
     let asked = copying.fold(1_u64, |n, e| n.saturating_mul(e.params["copies"].as_u64().unwrap_or(0).saturating_add(1)));
     asked <= 1 || asked <= images_in(look)
+}
+
+/// The most checks one image with a Warp may take ([`checks_needed`]): an eighth of those that one
+/// import shares between envelopes and images.
+const MAX_IMAGE_CHECKS: usize = super::envelope::MAX_CHECKED / 8;
+
+/// How many of an import's checks ([`super::envelope::MAX_CHECKED`]) comparing an image with
+/// `appearance` with its drawn look takes, told before anything is drawn. A Warp cuts an image into
+/// pieces, and with a Warp the pieces of each copy that the Transforms make are cut again to measure
+/// the art for each effect that reshapes it: such an image takes a check for each copy, the image
+/// itself counted, and each visible Warp and Transform. An image with one Warp takes one check, and
+/// so does one without a Warp, whatever its Transforms. An image that would take more than
+/// [`MAX_IMAGE_CHECKS`] gets more than any import has left ([`usize::MAX`]), so it isn't compared and
+/// leaves the checks to the other objects.
+pub(crate) fn checks_needed(appearance: &Appearance) -> usize {
+    let shown = |e: &&Effect| e.visible;
+    let warps = appearance.effects.iter().filter(shown).filter(|e| e.id.starts_with("warp.")).count();
+    if warps == 0 {
+        return 1;
+    }
+    let transforms = appearance.effects.iter().filter(shown).filter(|e| e.id == "distort.transform").count();
+    let needed = copies(appearance).saturating_add(1).saturating_mul(warps + transforms);
+    if needed > MAX_IMAGE_CHECKS { usize::MAX } else { needed }
 }
 
 /// Does VectorCraft draw each Gaussian Blur of `appearance` on `object`, an image, moved, turned and
@@ -198,6 +221,33 @@ mod tests {
 
     fn effect(id: &str, visible: bool) -> Effect {
         Effect { id: id.into(), params: json!({}), visible }
+    }
+
+    /// An image with a Warp takes a check for each image drawn under each visible Warp and Transform, one
+    /// without a Warp takes one, and one that would take more than 32 gets more than there are, however
+    /// many copies or effects it has.
+    #[test]
+    fn checks_needed_counts_copies_and_effects_with_a_warp() {
+        let arc = || effect("warp.arc", true);
+        let copied = |copies: u64| Effect { params: json!({"copies": copies}), ..effect("distort.transform", true) };
+        for (effects, want) in [
+            (vec![arc()], 1),
+            (vec![arc(), effect("stylize.feather", true)], 1),
+            (vec![copied(1000), copied(1000)], 1),
+            (vec![effect("warp.arc", false), copied(9)], 1),
+            (vec![arc(), effect("warp.flag", true)], 2),
+            (vec![arc(), effect("distort.transform", false)], 1),
+            (vec![arc(), copied(0)], 2),
+            (vec![copied(3), arc()], 8),
+            (vec![copied(3), arc(), copied(1), arc()], 32),
+            (vec![copied(15), arc()], 32),
+            (vec![copied(16), arc()], usize::MAX),
+            (vec![arc(); 33], usize::MAX),
+            (vec![copied(u64::MAX), arc(), copied(u64::MAX)], usize::MAX),
+        ] {
+            let appearance = Appearance { effects, ..Appearance::default() };
+            assert_eq!(checks_needed(&appearance), want, "{:?}", appearance.effects);
+        }
     }
 
     /// `first`, then `transforms` Transform effects that make no copies.
