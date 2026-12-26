@@ -231,7 +231,7 @@ enum State {
     /// Dragging a bracket of type on a path.
     Bracket(BracketDrag),
     /// The round handle at the end of text that follows a path.
-    Tracking(TrackingDrag),
+    Tracking(Box<TrackingDrag>),
     /// Dragging a point of a blend's spine from `from`.
     SpinePoint {
         id: NodeId,
@@ -1013,7 +1013,7 @@ fn over_path_type_anchor(cx: &ToolContext, p: Point) -> bool {
 fn path_type_drag(cx: &ToolContext, ev: &PointerEvent) -> Option<State> {
     let bracket = pathtype::bracket_distance(cx, ev.pos);
     let state = match TrackingDrag::hit(cx, ev.pos) {
-        Some((handle, away)) if bracket.is_none_or(|d| away < d) => State::Tracking(handle),
+        Some((handle, away)) if bracket.is_none_or(|d| away < d) => State::Tracking(Box::new(handle)),
         _ => State::Bracket(BracketDrag::hit_any(cx, ev)?),
     };
     (!over_path_type_anchor(cx, ev.pos)).then_some(state)
@@ -1939,7 +1939,7 @@ impl Tool for DirectSelectionTool {
                     out.extend(picked_handle_overlays(cx, &self.picked_handles(cx)));
                     let drag = if let State::Bracket(b) = &self.state { Some(b) } else { None };
                     out.extend(pathtype::overlays(cx, self.bracket_hover, drag));
-                    let drag = if let State::Tracking(t) = &self.state { Some(t) } else { None };
+                    let drag = if let State::Tracking(t) = &self.state { Some(&**t) } else { None };
                     out.extend(tracking_overlays(cx, drag));
                 }
                 if matches!(self.state, State::Handle { .. } | State::Handles { .. } | State::MoveAnchors { .. } | State::MoveObject { .. }) {
@@ -2437,7 +2437,7 @@ impl DirectSelectionTool {
             }
             State::Corner(c) => *c = c.on_resized(now, ev, true),
             State::Bracket(b) => *b = b.clone().on_resized(now),
-            State::Tracking(t) => *t = t.clone().on_resized(now),
+            State::Tracking(t) => **t = (**t).clone().on_resized(now),
             State::Mesh => self.mesh.on_resized(now),
             State::Handle { id, si, ai, out, drag: Some(drag) } => {
                 if let Some((at, handle)) = handle_ends(now, *id, (*si, *ai, *out)) {
