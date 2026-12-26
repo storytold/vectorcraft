@@ -310,6 +310,11 @@ impl TypedBlends {
         self.blends.iter().flat_map(|b| &b.slots).copied().collect()
     }
 
+    /// The ids of the groups [`Self::own_art`] gives.
+    pub(crate) fn own_groups(&self) -> HashSet<NodeId> {
+        self.blends.iter().map(|b| b.edit).collect()
+    }
+
     /// The waiting blends' own art in `doc`: for each, the group of its key objects and spine.
     pub(crate) fn own_art<'a>(&self, doc: &'a Document) -> Vec<&'a Node> {
         if self.blends.is_empty() {

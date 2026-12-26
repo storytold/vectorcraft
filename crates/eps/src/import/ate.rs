@@ -2359,6 +2359,19 @@ impl Story {
         r.is_finite().then_some(r)
     }
 
+    /// Roughly where the type of the story's frame `frame` lies, as [`Self::region`] has it for the
+    /// first one: area type in `own`, the box of its text object's own frame, or else in the story's.
+    /// `None` for a frame the story doesn't have, and for type on a path in a frame after the first or
+    /// with a path of its own, since the type stands off that path.
+    pub(super) fn frame_region(&self, frame: usize, own: Option<Rect>, template: (f64, f64), to_doc: Affine) -> Option<Rect> {
+        match (self.frames.get(frame)?, own) {
+            (FrameKind::Area(..), Some(own)) => Some(own),
+            (FrameKind::Area(segments, ..), None) => path_of(segments, template, to_doc).bounds(),
+            (FrameKind::Point(_), _) | (FrameKind::OnPath { .. }, None) if frame == 0 => self.region(template, to_doc),
+            _ => None,
+        }
+    }
+
     /// The story as the text object of its frame `frame` (`to_doc` takes the art's units onto the
     /// document), or `None` for a story of only spaces and line ends, or a frame [`frame_turn`]
     /// refuses. The first frame of threaded type holds the whole story, and the others no text.

@@ -8,13 +8,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use kurbo::BezPath;
-use vectorcraft_doc::TextObject;
+use vectorcraft_doc::symbol_overrides::root_shown;
+use vectorcraft_doc::{Symbol, TextKind, TextObject};
 
 use super::build::{SlotFonts, frames_join_slots, place_frame_paint};
-use super::plan::{Made, StoryReads, blank_frame, make_slots};
+use super::plan::{Made, StoryReads, TypeNotes, blank_frame, make_slots};
 use super::slots::{
-    Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, private_use, words,
+    Content, Filled, MAX_PAIRS, MAX_TEXT, OUTLINE_REACH, SlotInfo, box_with_line, collect_slots, drawn_box, extent, fill_slots, path_glyph_box,
+    private_use, words,
 };
+use super::symbols_left_out::{LeftOut, Waiting, box_slots, shown_symbols, shows, with_users};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, Rect, ai};
 
 /// How deep instances inside symbols' art are followed to find where their type draws.
@@ -29,15 +32,12 @@ const MAX_PLACES: usize = 10_000;
 /// How many objects [`instance_type_boxes`] visits at most, inside instances included.
 const MAX_VISITS: usize = 100_000;
 
-/// Why a file whose symbols hold type the text document doesn't make isn't read from its layers.
-const SYMBOL_TYPE_UNREAD: &str = "a symbol holds type that its text document doesn't make";
-
 /// Why a file whose symbols hold more type than an import makes isn't read from its layers.
 const SYMBOL_TYPE_TOO_LONG: &str = "it has too much text";
 
 /// Why a file isn't read from its layers when the placement walk hits a visit, placement, depth,
 /// or nesting limit, or when comparing the places with the page exceeds a comparison or search limit.
-const SYMBOL_TYPE_PLACES: &str = "its symbols' type is placed too many times, or too deep in other symbols, to compare with its page";
+pub(super) const SYMBOL_TYPE_PLACES: &str = "its symbols' type is placed too many times, or too deep in other symbols, to compare with its page";
 
 /// The most texts next to each other on the page that are compared with a region as one.
 const MAX_SPLIT: usize = 16;
@@ -189,7 +189,7 @@ fn to_symbol(template: (f64, f64)) -> Affine {
 }
 
 /// Does the art of any of `doc`'s symbols hold a text slot?
-pub(super) fn symbols_hold_type(doc: &Document) -> bool {
+fn symbols_hold_type(doc: &Document) -> bool {
     doc.symbols.iter().any(|s| holds_slot(&s.art, 0))
 }
 
@@ -233,9 +233,9 @@ pub(super) fn symbol_objects(doc: &Document) -> HashMap<NodeId, &Node> {
 /// symbol's space as the file writes them, and `bind` sets type in the fonts the file's PDF part
 /// carries for it. The slots come with what they take. Each slot's story size
 /// ([`StoryReads::size`]) and frame's path elements count against `budget` before any story is
-/// decoded and any frame path or type is made. An error when the text document doesn't make one of
-/// the stories, when a story flows through more than one frame, or when the slots would take more
-/// than `budget`.
+/// decoded and any frame path or type is made. `None` when the text document doesn't make one of
+/// the stories, or when a story flows through more than one frame, and an error when the slots would
+/// take more than `budget`.
 fn symbol_content(
     art: &Arc<Node>,
     read: &mut StoryReads<'_>,
@@ -243,39 +243,48 @@ fn symbol_content(
     template: (f64, f64),
     budget: &mut usize,
     bind: &mut dyn FnMut(&mut TextObject) -> bool,
-) -> Result<(Vec<Content>, Vec<SlotInfo>), &'static str> {
+) -> Result<Option<(Vec<Content>, Vec<SlotInfo>)>, &'static str> {
     let mut infos: Vec<SlotInfo> = vec![];
     collect_slots(std::slice::from_ref(art), true, &mut infos);
-    if infos.iter().any(|i| i.look.is_some() || i.story.is_none() || i.frame > 0) {
-        return Err(SYMBOL_TYPE_UNREAD);
+    let whole = infos.iter().all(|i| i.look.is_none() && i.frame == 0 && read.size(i).is_some_and(|(frames, _)| frames == 1));
+    if !whole {
+        return Ok(None);
     }
-    let mut length = 0usize;
-    for info in &infos {
-        let (_, size) = read.size(info).filter(|(frames, _)| *frames == 1).ok_or(SYMBOL_TYPE_UNREAD)?;
-        let frame_len = frames.get(&info.id).and_then(Option::as_ref).map_or(0, |p| p.elements().len());
-        length = length.saturating_add(size).saturating_add(frame_len);
-    }
-    *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
+    charge(&infos, read, frames, budget)?;
     let stories = read.stories(&infos);
     if stories.iter().any(Option::is_none) {
-        return Err(SYMBOL_TYPE_UNREAD);
+        return Ok(None);
     }
-    for info in &mut infos {
-        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
-    }
+    take_frames(&mut infos, frames);
     let to = to_symbol(template);
     let made = make_slots(&infos, &stories, Some(template), to, &mut read.notes, bind);
     let mut content = Vec::with_capacity(infos.len());
     for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
-        let story = story.as_ref().ok_or(SYMBOL_TYPE_UNREAD)?;
+        let Some(story) = story else { return Ok(None) };
         let made = made.or_else(|| story.is_blank().then(|| blank_frame(info, story, template, to)).flatten());
         match made {
             Some((node, region)) => content.push(Content::Made(node, region, true)),
             None if story.blank_point(info.frame) => content.push(Content::Empty),
-            None => return Err(SYMBOL_TYPE_UNREAD),
+            None => return Ok(None),
         }
     }
-    Ok((content, infos))
+    Ok(Some((content, infos)))
+}
+
+/// Counts the story size and the elements of the frame's path of each of `infos` against `budget`. An
+/// error when they would take more.
+fn charge(infos: &[SlotInfo], read: &mut StoryReads<'_>, frames: &Frames, budget: &mut usize) -> Result<(), &'static str> {
+    let elements = |info: &SlotInfo| frames.get(&info.id).and_then(Option::as_ref).map_or(0, |p| p.elements().len());
+    let length = infos.iter().map(elements).fold(read.size_of_all(infos), usize::saturating_add);
+    *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
+    Ok(())
+}
+
+/// Gives each of `infos` the frame or path of its text object that `frames` has.
+fn take_frames(infos: &mut [SlotInfo], frames: &Frames) {
+    for info in infos {
+        info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
+    }
 }
 
 /// The regions of the type in `content` (a symbol's, [`symbol_content`], with its slots `infos`) in
@@ -292,40 +301,233 @@ fn type_regions(content: &[Content], infos: &[SlotInfo]) -> Vec<Region> {
     content.iter().zip(infos).filter_map(region).collect()
 }
 
-/// Gives the total story sizes and frame path elements the symbols' slots take, as
-/// [`fill_symbol_type`] counts them. Gives `None` when any slot's type isn't made or the total
-/// exceeds [`MAX_TEXT`].
-pub(super) fn symbol_type_made(doc: &Document, read: &mut StoryReads<'_>, frames: &Frames, template: Option<(f64, f64)>) -> Option<usize> {
-    let mut budget = MAX_TEXT;
-    for symbol in doc.symbols.iter().filter(|s| holds_slot(&s.art, 0)) {
-        symbol_content(&symbol.art, read, frames, template?, &mut budget, &mut |_| false).ok()?;
-    }
-    Some(MAX_TEXT - budget)
+/// The type of one symbol: its place among the document's, its art, what each text slot there takes
+/// ([`symbol_content`]), and what the notes say about it.
+struct Planned {
+    at: usize,
+    art: Arc<Node>,
+    content: Vec<Content>,
+    infos: Vec<SlotInfo>,
+    notes: TypeNotes,
 }
 
-/// Fills the text slots in the art of `doc`'s symbols with the type that the text document makes of
-/// their stories, taken from `read` (see [`symbol_content`]), with the text objects' own `frames`
-/// and the center `template` of the file's template box, set in the fonts `fonts` has for it. Gives
-/// the regions of the type in each symbol's space, by the symbol's name (none unless `place`: they
-/// are for comparing with the page's type), the total story sizes and frame path elements its slots
-/// take, the text objects made, and what each slot became. An error when a symbol holds type that
-/// isn't made, or when the slots take more than [`MAX_TEXT`] in all: the file then isn't
-/// read from its layers.
-fn fill_symbol_type(
+/// The symbols with type of a document, by whether it is made.
+#[derive(Default)]
+struct Plan {
+    made: Vec<Planned>,
+    /// The names of those whose type isn't.
+    unmade: BTreeSet<String>,
+    /// The names of those whose type was counted against the limit ([`charge`]).
+    charged: HashSet<String>,
+}
+
+/// Where the type of symbols is read: the text objects' own frames, and the center of the file's
+/// template box.
+type Placed<'a> = (&'a Frames, Option<(f64, f64)>);
+
+/// What the text slots of each of `symbols` take ([`symbol_content`]), each symbol by itself, with one
+/// `budget` for all. Those named in `outlined` aren't looked at: their type is to come in as outlines. An
+/// error when the slots take more than `budget`.
+fn plan_symbol_type(
+    symbols: &[Symbol],
+    read: &mut StoryReads<'_>,
+    (frames, template): Placed<'_>,
+    outlined: &BTreeSet<String>,
+    budget: &mut usize,
+    bind: &mut dyn FnMut(&mut TextObject) -> bool,
+) -> Result<Plan, &'static str> {
+    let mut plan = Plan::default();
+    for (at, symbol) in symbols.iter().enumerate().filter(|(_, s)| holds_slot(&s.art, 0)) {
+        let Some(template) = template.filter(|_| !outlined.contains(&symbol.name)) else {
+            plan.unmade.insert(symbol.name.clone());
+            continue;
+        };
+        let (left, others) = (*budget, std::mem::take(&mut read.notes));
+        let taken = symbol_content(&symbol.art, read, frames, template, budget, bind)?;
+        let notes = std::mem::replace(&mut read.notes, others);
+        if *budget != left {
+            plan.charged.insert(symbol.name.clone());
+        }
+        match taken {
+            Some((content, infos)) => plan.made.push(Planned { at, art: symbol.art.clone(), content, infos, notes }),
+            None => _ = plan.unmade.insert(symbol.name.clone()),
+        }
+    }
+    Ok(plan)
+}
+
+/// Gives the total story sizes and frame path elements the symbols' slots take, as
+/// [`take_symbol_type`] counts them, and the text slots' frames of the symbols that are left out because
+/// their type isn't made. Gives `None` when an instance of one of those needs the page's art
+/// ([`LeftOut::alone`]), or when the total exceeds [`MAX_TEXT`].
+pub(super) fn symbol_type_made(
+    doc: &Document,
+    read: &mut StoryReads<'_>,
+    placed: Placed<'_>,
+    waiting: &Waiting<'_>,
+) -> Option<(usize, Vec<(u32, usize)>)> {
+    let mut budget = MAX_TEXT;
+    let plan = plan_symbol_type(&doc.symbols, read, placed, &BTreeSet::new(), &mut budget, &mut |_| false).ok()?;
+    let left = with_users(doc, plan.unmade);
+    let frames = if left.is_empty() { vec![] } else { LeftOut::alone(doc, &left, waiting)? };
+    Some((MAX_TEXT - budget, frames))
+}
+
+/// The boxes in a symbol's space of the text slots `infos` of its art that show, by the slots' ids: where
+/// their type draws, including glyphs along a path, and their frame when available. Blank point type
+/// has no box. The slots count against `budget` unless already `charged`. Gives `None` when the text
+/// document doesn't say where one draws, and an error when the slots would exceed `budget`.
+fn slot_boxes(
+    mut infos: Vec<SlotInfo>,
+    read: &mut StoryReads<'_>,
+    (frames, template): Placed<'_>,
+    charged: bool,
+    budget: &mut usize,
+    bind: &mut dyn FnMut(&mut TextObject) -> bool,
+) -> Result<Option<HashMap<NodeId, Rect>>, &'static str> {
+    if infos.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    let Some(template) = template.filter(|_| infos.iter().all(|i| i.look.is_none() && read.size(i).is_some())) else { return Ok(None) };
+    if !charged {
+        charge(&infos, read, frames, budget)?;
+    }
+    let stories = read.stories(&infos);
+    take_frames(&mut infos, frames);
+    let to = to_symbol(template);
+    let made = make_slots(&infos, &stories, Some(template), to, &mut TypeNotes::default(), bind);
+    let mut boxes = HashMap::with_capacity(infos.len());
+    for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
+        let Some(story) = story else { return Ok(None) };
+        if story.blank_point(info.frame) {
+            continue;
+        }
+        let point = made.as_ref().is_some_and(|(n, _)| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Point)));
+        let drawn = made.as_ref().and_then(|(n, _)| drawn_box(n)).filter(|b| b.is_finite() && !b.is_zero_area());
+        let drawn = match (drawn, point) {
+            (Some(drawn), true) => drawn,
+            (drawn, _) => {
+                let own = info.art_path.as_ref().and_then(PathData::bounds);
+                let glyphs = if let Some((node, _)) = &made
+                    && let NodeKind::Text(text) = &node.kind
+                    && matches!(text.kind, TextKind::OnPath { .. })
+                {
+                    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+                    path_glyph_box(node, text, &laid)
+                } else {
+                    None
+                };
+                if let Some(frame) = story.frame_region(info.frame, own, template, to) {
+                    drawn.into_iter().chain(glyphs).fold(frame, |bounds, b| bounds.union(b))
+                } else if let Some(glyphs) = glyphs {
+                    glyphs
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+        boxes.insert(info.id, drawn);
+    }
+    Ok(Some(boxes))
+}
+
+/// Adds the ids of the text slots in `n` that show, those at 0% opacity too when `ignore_opacity`.
+fn shown_slot_ids(n: &Node, ignore_opacity: bool, ids: &mut HashSet<NodeId>) {
+    if !shows(n, true) && !(ignore_opacity && n.visible) {
+        return;
+    }
+    if ai::slot_of(n.name.as_deref()).is_some() {
+        ids.insert(n.id);
+    } else if !matches!(n.kind, NodeKind::Compound { .. }) {
+        n.children().into_iter().flatten().for_each(|c| shown_slot_ids(c, ignore_opacity, ids));
+    }
+}
+
+/// The names of the symbols the page draws with a shown slot whose story is nonblank, missing, or over budget.
+fn showing_type(doc: &Document, waiting: &Waiting<'_>, read: &mut StoryReads<'_>, frames: &Frames) -> BTreeSet<String> {
+    let shown = shown_symbols(doc, waiting);
+    let mut budget = MAX_TEXT;
+    let mut names = BTreeSet::new();
+    for symbol in &doc.symbols {
+        let Some(&overrides_opacity) = shown.get(&symbol.name) else { continue };
+        let mut ids = HashSet::new();
+        shown_slot_ids(&root_shown(&symbol.art), overrides_opacity, &mut ids);
+        if ids.is_empty() {
+            continue;
+        }
+        let mut infos = vec![];
+        collect_slots(std::slice::from_ref(&symbol.art), true, &mut infos);
+        infos.retain(|i| ids.contains(&i.id));
+        if infos.iter().any(|i| read.size(i).is_none())
+            || charge(&infos, read, frames, &mut budget).is_err()
+            || read.stories(&infos).iter().any(|story| story.as_ref().is_none_or(|story| !story.is_blank()))
+        {
+            names.insert(symbol.name.clone());
+        }
+    }
+    names
+}
+
+/// Does `n` or any of its members have zero opacity?
+fn has_zero_opacity(n: &Node) -> bool {
+    n.opacity == 0.0 || n.children().into_iter().flatten().any(|c| has_zero_opacity(c))
+}
+
+/// Takes the symbols `names` out of `doc` ([`LeftOut::take`]). Measures those the page draws first by
+/// the boxes of their text slots ([`slot_boxes`]), whose type counts against `budget` except in those
+/// `charged`. An error when that takes more, or when the page's art can't stand for their instances.
+fn leave_out(
     doc: &mut Document,
     read: &mut StoryReads<'_>,
-    (frames, template): (&Frames, Option<(f64, f64)>),
+    source: &SymbolSource<'_>,
+    names: BTreeSet<String>,
+    charged: &HashSet<String>,
+    budget: &mut usize,
+    fonts: &mut SlotFonts<'_>,
+) -> Result<LeftOut, &'static str> {
+    if names.is_empty() {
+        return Ok(LeftOut::default());
+    }
+    let shown = shown_symbols(doc, &source.waiting);
+    let (mut frames, mut unmeasured) = (vec![], BTreeSet::new());
+    let images = &mut doc.images;
+    for symbol in doc.symbols.iter_mut().filter(|s| names.contains(&s.name)) {
+        let drawn = shown.get(&symbol.name).copied();
+        if drawn.is_some() {
+            symbol.art = root_shown(&symbol.art);
+        }
+        let mut infos = vec![];
+        collect_slots(std::slice::from_ref(&symbol.art), true, &mut infos);
+        frames.extend(infos.iter().filter_map(|i| Some((i.story?, i.frame))));
+        let Some(overrides_opacity) = drawn else { continue };
+        if overrides_opacity && has_zero_opacity(&symbol.art) {
+            unmeasured.insert(symbol.name.clone());
+            continue;
+        }
+        let mut ids = HashSet::new();
+        shown_slot_ids(&symbol.art, false, &mut ids);
+        infos.retain(|i| ids.contains(&i.id));
+        match slot_boxes(infos, read, source.placed, charged.contains(&symbol.name), budget, &mut |t| fonts.bind(t, images))? {
+            Some(boxes) => box_slots(&mut symbol.art, &boxes),
+            None => _ = unmeasured.insert(symbol.name.clone()),
+        }
+    }
+    let unmeasured = with_users(doc, unmeasured);
+    LeftOut::take(doc, names, &unmeasured, frames, &source.waiting, source.outlined)
+}
+
+/// Fills the text slots in the art of `doc`'s symbols with the type `planned` for them, whose groups take
+/// `names`. Gives the regions of the type in each symbol's space, by the symbol's name (none unless
+/// `place`: they are for comparing with the page's type), the text objects made, and what each slot became.
+fn fill_symbol_type(
+    doc: &mut Document,
+    planned: Vec<Planned>,
     names: &HashMap<NodeId, String>,
     place: bool,
-    fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
-) -> Result<(Regions, usize, MadeText, FilledSlots), String> {
+) -> Result<(Regions, MadeText, FilledSlots), String> {
     let (mut regions, mut made, mut filled) = (HashMap::new(), vec![], HashMap::new());
-    let mut budget = MAX_TEXT;
-    for i in 0..doc.symbols.len() {
-        let Some(art) = doc.symbols.get(i).map(|s| s.art.clone()).filter(|a| holds_slot(a, 0)) else { continue };
-        let Some(template) = template else { return Err(SYMBOL_TYPE_UNREAD.into()) };
-        let (mut content, infos) = symbol_content(&art, read, frames, template, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
+    for Planned { at, art, mut content, infos, .. } in planned {
         let boxes = if place { type_regions(&content, &infos) } else { vec![] };
         // The art takes the layers' place while its text objects' frames are painted. A symbol
         // whose type clips its group is left out when it is read.
@@ -340,12 +542,12 @@ fn fill_symbol_type(
             Some(one) if nodes.is_empty() => one,
             last => Arc::new(Node::group(doc.alloc_id(), nodes.into_iter().chain(last).collect())),
         };
-        if let Some(s) = doc.symbols.get_mut(i) {
+        if let Some(s) = doc.symbols.get_mut(at) {
             regions.insert(s.name.clone(), boxes);
             s.art = art;
         }
     }
-    Ok((regions, MAX_TEXT - budget, made, filled))
+    Ok((regions, made, filled))
 }
 
 /// The page's text objects, each with the strokes around it.
@@ -359,6 +561,8 @@ type PageType<'a> = [Option<&'a mut TextObjects>; 2];
 pub(super) struct InstanceType {
     boxes: Vec<Region>,
     filtered: [bool; 2],
+    /// Whether an instance that doesn't show went with a symbol left out ([`LeftOut::had_hidden`]).
+    left_hidden: bool,
 }
 
 impl InstanceType {
@@ -367,13 +571,15 @@ impl InstanceType {
         if self.filtered[0] { &[] } else { &self.boxes }
     }
 
-    /// Checks whether unmade hidden slots could take a symbol instance's hidden page type.
+    /// Checks whether unmade hidden slots could take a symbol instance's hidden page type. Where the type of
+    /// a symbol left out is isn't known, so any hidden page type can be that of its hidden instance.
     pub(super) fn check_hidden(&self, infos: &[SlotInfo], made: &[Option<Made>], hidden: &[Vec<Arc<Node>>]) -> Result<(), &'static str> {
-        if self.filtered[1] || self.boxes.is_empty() || hidden.is_empty() {
+        let placed = !self.filtered[1] && !self.boxes.is_empty();
+        if hidden.is_empty() || !(placed || self.left_hidden) {
             return Ok(());
         }
         let unmade = infos.iter().zip(made).any(|(i, m)| !i.shown && !i.key && i.look.is_none() && m.is_none());
-        if unmade && page_shares_instance_type(hidden, &self.boxes, false)? {
+        if unmade && (self.left_hidden || page_shares_instance_type(hidden, &self.boxes, false)?) {
             return Err(SYMBOL_TYPE_SHARED_PAGE);
         }
         Ok(())
@@ -393,17 +599,33 @@ pub(super) struct SymbolType {
     pub(super) made: MadeText,
     /// What each text slot of the symbols' art became.
     pub(super) filled: FilledSlots,
+    /// The symbols whose type isn't made, left out with those that hold an instance of one.
+    pub(super) left_out: LeftOut,
 }
 
-/// Fills the type of `doc`'s symbols ([`fill_symbol_type`]).
+/// What [`take_symbol_type`] fills symbols' type from.
+pub(super) struct SymbolSource<'a> {
+    /// The text objects' own frames, and the center of the file's template box.
+    pub(super) placed: Placed<'a>,
+    /// The names the text objects' groups take ([`ai::Structure::slot_names`]).
+    pub(super) names: &'a HashMap<NodeId, String>,
+    /// Does type that shows come in as outlines, which only the page has?
+    pub(super) outlined: bool,
+    pub(super) waiting: Waiting<'a>,
+}
+
+/// Fills the type of `doc`'s symbols that the text document makes of their stories, taken from `read`
+/// ([`plan_symbol_type`]), set in the fonts `fonts` has for it ([`fill_symbol_type`]), and leaves out the
+/// symbols whose type it doesn't make ([`leave_out`]).
 /// Takes the page type their instances draw from the shown and hidden lists selected for filtering.
 /// With no page text, skips placing and matching the regions. If the walk, comparisons, or substring
-/// searches exceed their limits, returns an error before taking any page type.
+/// searches exceed their limits, returns an error before taking any page type. An error when the slots take
+/// more than [`MAX_TEXT`] in all, or when symbols can't be left out: the file then isn't read from its
+/// layers.
 pub(super) fn take_symbol_type(
     doc: &mut Document,
     read: &mut StoryReads<'_>,
-    frames: (&Frames, Option<(f64, f64)>),
-    names: &HashMap<NodeId, String>,
+    source: &SymbolSource<'_>,
     [(shown, filter_shown), (hidden, filter_hidden)]: [(&mut TextObjects, bool); 2],
     fonts: &mut SlotFonts<'_>,
     notes: &mut Vec<String>,
@@ -412,9 +634,18 @@ pub(super) fn take_symbol_type(
         return Ok(SymbolType::default());
     }
     let place = !shown.is_empty() || !hidden.is_empty();
-    let (regions, size, made, filled) = fill_symbol_type(doc, read, frames, names, place, fonts, notes)?;
-    let (instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
-    Ok(SymbolType { size, instances, removed, made, filled })
+    let mut budget = MAX_TEXT;
+    let outlined = if source.outlined { showing_type(doc, &source.waiting, read, source.placed.0) } else { BTreeSet::new() };
+    let Plan { made: mut planned, unmade, charged } =
+        plan_symbol_type(&doc.symbols, read, source.placed, &outlined, &mut budget, &mut |t| fonts.bind(t, &mut doc.images))?;
+    let left = with_users(doc, unmade);
+    planned.retain(|p| doc.symbols.get(p.at).is_some_and(|s| !left.contains(&s.name)));
+    planned.iter().for_each(|p| read.notes.merge(&p.notes));
+    let (regions, made, filled) = fill_symbol_type(doc, planned, source.names, place, notes)?;
+    let left_out = leave_out(doc, read, source, left, &charged, &mut budget, fonts)?;
+    let (mut instances, removed) = take_page_type(doc, &regions, [shown, hidden], [filter_shown, filter_hidden])?;
+    instances.left_hidden = left_out.had_hidden();
+    Ok(SymbolType { size: MAX_TEXT - budget, instances, removed, made, filled, left_out })
 }
 
 /// Places symbol type and filters the selected page lists when there is page type to compare.
@@ -433,7 +664,7 @@ fn take_page_type(
     }
     let removed = take_instance_type(&boxes, [filter[0].then_some(shown), filter[1].then_some(hidden)])?;
     let boxes = if filter == [true, true] { vec![] } else { boxes };
-    Ok((InstanceType { boxes, filtered: filter }, removed))
+    Ok((InstanceType { boxes, filtered: filter, left_hidden: false }, removed))
 }
 
 /// Removes shown page text drawn by symbol instances, within the same comparison and substring

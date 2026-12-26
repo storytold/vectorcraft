@@ -9,9 +9,10 @@ use super::slots::{
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSource, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, take_symbol_type,
     without_instance_type,
 };
+use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting};
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
@@ -282,11 +283,11 @@ fn nothing_waits_on_page(structure: &Structure) -> bool {
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
 /// that don't show included, with at least one that shows, and none of them type that a look draws?
-/// Neither may the type of a symbol's art or of an opacity mask's art be left out. The type of the key
-/// objects of blends that wait for it isn't looked at: a blend whose keys don't get theirs keeps its
-/// drawn steps, the page there or not. A story that flows from such a key object into a text object
-/// outside the keys isn't made there ([`leave_later_frames`]). The frames and the text document are
-/// read into `text` when it doesn't have them yet.
+/// Neither may the type of an opacity mask's art be left out, nor that of a symbol with an instance that
+/// shows ([`symbol_type_made`]). The type of the key objects of blends that wait for it isn't looked at:
+/// a blend whose keys don't get theirs keeps its drawn steps, the page there or not. A story that flows
+/// from such a key object into a text object outside the keys isn't made there ([`leave_later_frames`]).
+/// The frames and the text document are read into `text` when it doesn't have them yet.
 fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> bool {
     let mut infos = vec![];
     collect_slots(&structure.doc.layers, true, &mut infos);
@@ -294,7 +295,7 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
     let own_art = structure.typed_blends.own_art(&structure.doc);
     let left = [structure.frames_of_left_keys.as_slice(), &mask_frames(own_art.iter().copied())].concat();
-    let broken = stories_broken_by_keys(&infos, &left);
+    let mut broken = stories_broken_by_keys(&infos, &left);
     infos.retain(|i| !i.key);
     if !infos.iter().any(|i| i.shown) || infos.iter().any(|i| i.look.is_some()) {
         return false;
@@ -304,8 +305,12 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let Some(texts) = text.texts(data, &structure.page_widths) else { return false };
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
-    // The symbols' type is made too: the page isn't there to draw it.
-    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
+    // The symbols' type is made too, or their instances need no page art.
+    let waiting = Waiting::new(&structure.envelopes_drawn, &structure.warped_type, &structure.typed_blends, &structure.unread, false);
+    let Some((symbol_text, frames)) = symbol_type_made(&structure.doc, &mut read, (&structure.slot_frames, template), &waiting) else {
+        return false;
+    };
+    broken.extend(stories_broken_by_keys(&infos, &frames));
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     // Each slot needs its story, and the layers, symbols and masks share the text limit.
     let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
@@ -527,8 +532,8 @@ pub(super) fn build_weighing(
         bbox,
         artboard,
         template,
-        hidden_unread,
-        unread,
+        mut hidden_unread,
+        mut unread,
         unread_elsewhere,
         slot_names,
         slot_frames,
@@ -697,16 +702,15 @@ pub(super) fn build_weighing(
     let of_keys = typed_blends.slots();
     infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
     let left = [frames_of_left_keys, mask_frames(typed_blends.own_art(&doc))].concat();
-    let broken = stories_broken_by_keys(&infos, &left);
+    let mut broken = stories_broken_by_keys(&infos, &left);
     blends_sharing_no_story(&mut typed_blends, &mut doc, &mut infos, &mut warnings);
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
     let scanned = text.frames(data);
     place_frames(&mut infos, &slot_frames, &scanned, to_doc);
-    let in_symbols = symbols_hold_type(&doc);
-    // Type asked for as outlines is the page's: the text objects that show, the symbols' type and that
-    // of the opacity masks of what shows can't be filled.
-    if outlined && (in_symbols || infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
-        return Err("its type is to come in as outlines, which only its page has".into());
+    // Type asked for as outlines is the page's: the text objects that show and the type of the opacity
+    // masks of what shows can't be filled. Symbols whose type shows are left out one by one.
+    if outlined && (infos.iter().any(|i| i.shown) || doc.layers.iter().any(|l| masks_show_type(l))) {
+        return Err(TYPE_AS_OUTLINES.into());
     }
     let texts = text.texts_with(data, text_paints, doc.color_mode, &page_widths);
     let center = template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
@@ -718,15 +722,15 @@ pub(super) fn build_weighing(
     let mut read = StoryReads::of(texts);
     let mut derived = None;
     let mut page_fonts = SlotFonts::new(SlotFonts::of(fonts, visible.filter(|_| !page.of_art()), &mut derived));
-    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
-        &mut doc,
-        &mut read,
-        (&slot_frames, center),
-        &slot_names,
-        [(&mut shown, none_shown), (&mut hidden, no_slots)],
-        &mut page_fonts,
-        &mut warnings,
-    )?;
+    let waiting = Waiting::new(&envelopes_drawn, &warped_type, &typed_blends, &unread, frame.as_ref().is_some_and(|f| f.non_printing));
+    let source = SymbolSource { placed: (&slot_frames, center), names: &slot_names, outlined, waiting };
+    let page_type = [(&mut shown, none_shown), (&mut hidden, no_slots)];
+    let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled, left_out } =
+        take_symbol_type(&mut doc, &mut read, &source, page_type, &mut page_fonts, &mut warnings)?;
+    // The later frames of a story whose earlier one goes with its symbol don't flow it as the file does.
+    broken.extend(stories_broken_by_keys(&infos, &left_out.frames));
+    let page_objects = frame.as_ref().map(|_| [shown.as_slice(), &lone]);
+    warnings.extend(left_out.settle(page_objects, &mut unread, &mut hidden_unread)?);
     warnings.extend(crate::symbol_guides::settle(&mut doc, &symbol_guides));
     // The sizes of the layers' and the opacity masks' stories are held to the limit before any of them is decoded.
     // The type of blends' key objects gives way to the masks' ([`slots_within_limits`]).
@@ -1523,7 +1527,7 @@ struct PageArt {
 
 const ART_MARGIN: f64 = 1.0;
 
-fn inside(art: Rect, bounds: Rect) -> bool {
+pub(super) fn inside(art: Rect, bounds: Rect) -> bool {
     art.x0 >= bounds.x0 - ART_MARGIN && art.y0 >= bounds.y0 - ART_MARGIN && art.x1 <= bounds.x1 + ART_MARGIN && art.y1 <= bounds.y1 + ART_MARGIN
 }
 

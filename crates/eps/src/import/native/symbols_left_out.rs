@@ -1,0 +1,512 @@
+//! The symbols of a `.ai` file that the import leaves out alone: those with type that its text
+//! document doesn't make, those with type that is to come in as outlines, and those that hold an
+//! instance of one. An instance the page draws leaves its box on the layers for the page's art, as
+//! the reader leaves one for an object it can't read ([`ai::Structure::unread`]). A hidden instance
+//! or one on a layer the page doesn't draw leaves the layers.
+
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
+
+use craft_geom::shapes;
+use vectorcraft_doc::swatches::walk_with_masks;
+use vectorcraft_doc::symbol_overrides::root_shown;
+use vectorcraft_doc::{Appearance, Knockout, SymbolBoxes, SymbolRegistration};
+
+use super::build::inside;
+use super::compare::{non_printing_in, on_page};
+use super::slots::{MAX_PAIRS, MAX_SLOTS, SYMBOLS_LEFT_OUT, collect_slots, extent, few};
+use super::symbol_type::SYMBOL_TYPE_PLACES;
+use super::{Arc, BlendMode, Document, Node, NodeId, NodeKind, Rect, ai};
+
+/// Why a file isn't read from its layers when the page's art can't stand for an instance of a symbol
+/// with type that the text document doesn't make.
+const SYMBOL_TYPE_UNREAD: &str = "a symbol holds type that its text document doesn't make";
+
+/// Why a file isn't read from its layers when type that shows on them is to come in as outlines.
+pub(super) const TYPE_AS_OUTLINES: &str = "its type is to come in as outlines, which only its page has";
+
+/// What the notes call the instances of symbols that the page's art stands for, as the reader does.
+const KIND: &str = "symbols";
+
+/// The page's text objects, each with the strokes around it.
+type Objects = [Vec<Arc<Node>>];
+
+/// What the import can still put on the layers in place of what they hold.
+pub(super) struct Waiting<'a> {
+    /// The art kept beside the document.
+    art: Vec<&'a Node>,
+    /// The groups of the key objects of the blends that wait for their type.
+    keys: HashSet<NodeId>,
+    /// The objects that the page's art takes the place of.
+    unread: HashSet<NodeId>,
+    /// Whether the page draws layers with Print off, as in [`super::build::Frame::non_printing`].
+    non_printing: bool,
+}
+
+impl<'a> Waiting<'a> {
+    /// The drawn art of live envelopes, what `warped_type` and `blends` keep until their type is made, and
+    /// the objects `unread` ([`ai::Structure::unread`]), with the page's `non_printing` setting.
+    pub(super) fn new(
+        envelopes_drawn: &'a [(NodeId, Node)],
+        warped_type: &'a ai::WarpedType,
+        blends: &ai::TypedBlends,
+        unread: &[(NodeId, Vec<String>)],
+        non_printing: bool,
+    ) -> Self {
+        Self {
+            art: envelopes_drawn.iter().map(|(_, n)| n).chain(warped_type.art()).collect(),
+            keys: blends.own_groups(),
+            unread: unread.iter().map(|(id, _)| *id).collect(),
+            non_printing,
+        }
+    }
+}
+
+/// Is `n` visible and above 0% opacity, with ancestors that meet those conditions when `shown`?
+pub(super) fn shows(n: &Node, shown: bool) -> bool {
+    shown && n.visible && n.opacity > 0.0
+}
+
+/// Does the group `n` clip its art or change how it draws? The page's art in it then stands for all of it
+/// or for nothing. Groups are written with knockout off, which changes nothing.
+fn draws_as_one(n: &Node) -> bool {
+    let extras = n.extras();
+    n.clips()
+        || extras.clip_intersect
+        || extras.mask.is_some()
+        || n.opacity < 1.0
+        || n.blend != BlendMode::Normal
+        || n.isolate
+        || n.knockout == Knockout::On
+        || !n.appearance.items.is_empty()
+        || !n.appearance.effects.is_empty()
+}
+
+/// Gives `f` the name of the symbol of each instance in `n`, those in opacity masks included.
+fn instances<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks(n, &mut |n| {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            f(symbol);
+        }
+    });
+}
+
+/// Does `n` hold an instance of one of the symbols `left`?
+fn holds(n: &Node, left: &BTreeSet<String>) -> bool {
+    let mut any = false;
+    instances(n, &mut |name| any |= left.contains(name));
+    any
+}
+
+/// The art of `doc` outside its layers and symbols: graph designs and pattern tiles.
+fn other_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
+    doc.graph_designs.iter().map(|g| &g.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()))
+}
+
+/// Adds to `out` the names of the symbols of the instances in `n` that the page draws. In opacity
+/// masks, groups of `keys`, and art beside the layers, visibility and opacity are ignored. Records
+/// whether each instance overrides opacity.
+fn shown_in<'a>(n: &'a Node, keys: &HashSet<NodeId>, non_printing: bool, include_hidden: bool, out: &mut Vec<(&'a str, bool)>) {
+    let include_hidden = include_hidden || keys.contains(&n.id);
+    if !on_page(n, non_printing) || (!include_hidden && !shows(n, true)) {
+        return;
+    }
+    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+        out.push((symbol, n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some())));
+    }
+    let non_printing = non_printing_in(n, non_printing);
+    if let Some(mask) = n.extras().mask.as_deref() {
+        shown_in(&mask.art, keys, non_printing, true, out);
+    }
+    n.children().into_iter().flatten().for_each(|c| shown_in(c, keys, non_printing, include_hidden, out));
+}
+
+/// The names of the symbols the page draws in `doc` or `waiting`, directly or in other symbols,
+/// and whether any drawn instance overrides their opacity. An opacity override skips visibility
+/// and opacity checks in the symbol's art. Each symbol's art is searched at most twice, once with
+/// those checks and once without.
+pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<String, bool> {
+    let arts: HashMap<&str, Arc<Node>> = doc.symbols.iter().map(|s| (s.name.as_str(), root_shown(&s.art))).collect();
+    let mut open = vec![];
+    doc.layers.iter().for_each(|l| shown_in(l, &waiting.keys, waiting.non_printing, false, &mut open));
+    let beside = other_art(doc).map(|n| &**n).chain(waiting.art.iter().copied());
+    beside.for_each(|n| shown_in(n, &waiting.keys, true, true, &mut open));
+    let mut shown = HashMap::new();
+    while let Some((name, overrides_opacity)) = open.pop() {
+        match shown.entry(name) {
+            Entry::Occupied(mut entry) if overrides_opacity && !*entry.get() => {
+                entry.insert(true);
+            }
+            Entry::Occupied(_) => continue,
+            Entry::Vacant(entry) => {
+                entry.insert(overrides_opacity);
+            }
+        }
+        if let Some(art) = arts.get(name) {
+            shown_in(art, &waiting.keys, true, overrides_opacity, &mut open);
+        }
+    }
+    shown.into_iter().map(|(name, overrides_opacity)| (name.to_owned(), overrides_opacity)).collect()
+}
+
+/// `names` with the names of the symbols of `doc` that hold an instance of one of them, directly or in
+/// other symbols. Each symbol's art is searched once.
+pub(super) fn with_users(doc: &Document, mut names: BTreeSet<String>) -> BTreeSet<String> {
+    if names.is_empty() {
+        return names;
+    }
+    let mut users: HashMap<&str, Vec<&str>> = HashMap::new();
+    for s in &doc.symbols {
+        instances(&s.art, &mut |held| users.entry(held).or_default().push(s.name.as_str()));
+    }
+    let mut open: Vec<String> = names.iter().cloned().collect();
+    while let Some(name) = open.pop() {
+        for user in users.get(name.as_str()).into_iter().flatten() {
+            if names.insert((*user).to_string()) {
+                open.push((*user).to_string());
+            }
+        }
+    }
+    names
+}
+
+/// The instances of the symbols left out that are on the layers.
+#[derive(Default)]
+struct Instances {
+    /// Each stand-in's box in the document: `None` for a dropped instance the page doesn't draw.
+    found: HashMap<NodeId, Option<Rect>>,
+    /// Whether a dropped instance is hidden on a layer the page otherwise draws.
+    hidden: bool,
+    /// The layers and groups that hold them.
+    holders: HashSet<NodeId>,
+    /// What the page's art takes the place of for each drawn instance, in order and each once: the
+    /// outermost enclosing group that clips or changes how its art draws, or that is already unread,
+    /// and without one the instance itself.
+    tops: Vec<NodeId>,
+    /// The boxes of the retained instances the page draws outside the replacement targets.
+    live: Vec<Rect>,
+}
+
+impl Instances {
+    /// The instances of the symbols `left` on `doc`'s layers, where only layers and groups hold them. `None`
+    /// when `waiting` or anything else holds one, such as a blend or an opacity mask, when a drawn instance is
+    /// of a symbol in `unmeasured` or in perspective, or when its box is empty. Also `None` when a layer
+    /// that draws as one has a new replacement target inside it and no enclosing candidate group. The
+    /// page's art can already carry the layer's look, which would then apply twice.
+    fn of(doc: &Document, left: &BTreeSet<String>, unmeasured: &BTreeSet<String>, waiting: &Waiting<'_>) -> Option<Self> {
+        if other_art(doc).map(|n| &**n).chain(waiting.art.iter().copied()).any(|n| holds(n, left)) {
+            return None;
+        }
+        let Waiting { keys, unread, .. } = waiting;
+        let mut finder = Finder {
+            left,
+            unmeasured,
+            keys,
+            unread,
+            boxes: doc.symbol_boxes(),
+            instances: Self::default(),
+            targets: HashSet::new(),
+            drawn: vec![],
+            retained: vec![],
+        };
+        for l in &doc.layers {
+            finder.find(l, true, true, waiting.non_printing, None)?;
+        }
+        if !finder.targets.is_empty() {
+            finder.measure()?;
+        }
+        Some(finder.instances)
+    }
+
+    /// Puts the stand-ins in `nodes`, with the look of their instances, and takes out the dropped
+    /// instances the page doesn't draw.
+    fn replace(&self, nodes: &mut Vec<Arc<Node>>) {
+        nodes.retain(|n| self.found.get(&n.id) != Some(&None));
+        for n in nodes {
+            if let Some(Some(bounds)) = self.found.get(&n.id) {
+                let mut stand_in = Node::path(n.id, shapes::rectangle(*bounds), Appearance::default());
+                stand_in.name.clone_from(&n.name);
+                (stand_in.visible, stand_in.locked) = (n.visible, n.locked);
+                (stand_in.opacity, stand_in.blend) = (n.opacity, n.blend);
+                (stand_in.isolate, stand_in.knockout) = (n.isolate, n.knockout);
+                *n = Arc::new(stand_in);
+            } else if self.holders.contains(&n.id)
+                && let Some(children) = Arc::make_mut(n).children_mut()
+            {
+                self.replace(children);
+            }
+        }
+    }
+}
+
+/// The search of [`Instances::of`].
+struct Finder<'a> {
+    left: &'a BTreeSet<String>,
+    unmeasured: &'a BTreeSet<String>,
+    keys: &'a HashSet<NodeId>,
+    unread: &'a HashSet<NodeId>,
+    boxes: SymbolBoxes<'a>,
+    instances: Instances,
+    targets: HashSet<NodeId>,
+    /// The instances the page draws, in measurement order.
+    drawn: Vec<Drawn<'a>>,
+    /// The indices of the retained instances outside targets found so far.
+    retained: Vec<usize>,
+}
+
+/// Where a drawn instance's box goes.
+enum Drawn<'a> {
+    Dropped(&'a Node),
+    Retained(&'a Node),
+    InTarget(&'a Node),
+}
+
+impl<'a> Finder<'a> {
+    /// Finds instances in `n`, with candidate group `top`. Layers pass the candidate to their children.
+    /// Ancestors pass the visibility and opacity checks when `shown` and the page's layer rules when
+    /// `drawn_layer`.
+    /// Gives whether it holds an instance that may need replacing, or `None` as in [`Instances::of`],
+    /// including when a layer that draws as one gains a target without an enclosing candidate group.
+    fn find(&mut self, n: &'a Node, shown: bool, drawn_layer: bool, non_printing: bool, top: Option<NodeId>) -> Option<bool> {
+        let shown = shows(n, shown);
+        let drawn_layer = drawn_layer && on_page(n, non_printing);
+        if n.extras().mask.as_deref().is_some_and(|m| holds(&m.art, self.left)) {
+            return None;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+            return self.find_instance(n, symbol, shown, drawn_layer, top);
+        }
+        if self.keys.contains(&n.id) || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+            let inside = n.children().into_iter().flatten().any(|c| holds(c, self.left));
+            return (!inside).then_some(false);
+        }
+        let draws_as_one = draws_as_one(n);
+        let whole = draws_as_one || self.unread.contains(&n.id);
+        let top = top.or((!n.is_layer() && whole).then_some(n.id));
+        let start = self.retained.len();
+        let targets_before = self.targets.len();
+        let mut any = false;
+        let non_printing = non_printing_in(n, non_printing);
+        for c in n.children().into_iter().flatten() {
+            any |= self.find(c, shown, drawn_layer, non_printing, top)?;
+        }
+        if self.targets.len() > targets_before && top.is_none() && n.is_layer() && draws_as_one {
+            return None;
+        }
+        if self.targets.contains(&n.id) {
+            // Every retained instance the page draws in this group gets a stand-in.
+            for index in self.retained.drain(start..) {
+                if let Some(entry) = self.drawn.get_mut(index)
+                    && let Drawn::Retained(node) = *entry
+                {
+                    *entry = Drawn::InTarget(node);
+                }
+            }
+        }
+        if any {
+            self.instances.holders.insert(n.id);
+        }
+        Some(any)
+    }
+
+    /// Records a dropped instance or a retained instance the page draws.
+    fn find_instance(&mut self, n: &'a Node, symbol: &str, shown: bool, drawn_layer: bool, top: Option<NodeId>) -> Option<bool> {
+        let drawn = shown && drawn_layer;
+        if !self.left.contains(symbol) {
+            if drawn {
+                self.retained.push(self.drawn.len());
+                self.drawn.push(Drawn::Retained(n));
+                return Some(top.is_some());
+            }
+            return Some(false);
+        }
+        self.instances.hidden |= drawn_layer && !shown;
+        if !drawn {
+            self.instances.found.insert(n.id, None);
+            return Some(true);
+        }
+        if self.unmeasured.contains(symbol) || n.extras().perspective.is_some() {
+            return None;
+        }
+        self.drawn.push(Drawn::Dropped(n));
+        let target = top.unwrap_or(n.id);
+        if self.targets.insert(target) {
+            self.instances.tops.push(target);
+        }
+        Some(true)
+    }
+
+    /// Measures drawn instances in order for stand-ins and overlap checks.
+    fn measure(&mut self) -> Option<()> {
+        let bounds = |n: &Node| n.visual_bounds_with(&self.boxes).filter(|b| b.is_finite());
+        for entry in &self.drawn {
+            match *entry {
+                Drawn::Dropped(n) => {
+                    self.instances.found.insert(n.id, Some(bounds(n).filter(|b| b.area() > 0.0)?));
+                }
+                Drawn::Retained(n) => self.instances.live.extend(bounds(n)),
+                Drawn::InTarget(n) => {
+                    if let Some(b) = bounds(n).filter(|b| b.area().is_finite() && b.area() > 0.0) {
+                        self.instances.found.insert(n.id, Some(b));
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Puts boxes in place of text slots and empty groups in place of art that doesn't show, preserving
+/// child indices for instance overrides.
+pub(super) fn box_slots(n: &mut Arc<Node>, boxes: &HashMap<NodeId, Rect>) {
+    if shows(n, true) {
+        box_members(n, boxes);
+    } else {
+        *n = Arc::new(Node::group(n.id, vec![]));
+    }
+}
+
+/// Boxes the slots in `n`, which shows or serves as a clipping path, including their painted frames.
+fn box_members(n: &mut Arc<Node>, boxes: &HashMap<NodeId, Rect>) {
+    if let Some(r) = boxes.get(&n.id) {
+        let mut bounds = *r;
+        if !n.appearance.items.is_empty()
+            && let Some(paint) = n.visual_bounds().filter(|b| b.is_finite())
+        {
+            bounds = bounds.union(paint);
+        }
+        *n = Arc::new(Node::path(n.id, shapes::rectangle(bounds), Appearance::default()));
+        return;
+    }
+    let clips = matches!(n.kind, NodeKind::Group { clip: true, .. });
+    if n.children().is_some_and(|c| !c.is_empty())
+        && let Some(children) = Arc::make_mut(n).children_mut()
+    {
+        // The first object of a clipping group clips the others, shown or not.
+        let mut first = clips;
+        for c in children {
+            if std::mem::take(&mut first) {
+                box_members(c, boxes);
+            } else {
+                box_slots(c, boxes);
+            }
+        }
+    }
+}
+
+/// The story and frame of each text slot in the art of the symbols `names` of `doc`.
+fn frames_in(doc: &Document, names: &BTreeSet<String>) -> Vec<(u32, usize)> {
+    let mut infos = vec![];
+    for s in doc.symbols.iter().filter(|s| names.contains(&s.name)) {
+        collect_slots(std::slice::from_ref(&s.art), true, &mut infos);
+    }
+    infos.iter().filter_map(|i| Some((i.story?, i.frame))).collect()
+}
+
+/// The symbols left out of a document, and what their instances leave on its layers.
+#[derive(Default)]
+pub(super) struct LeftOut {
+    names: BTreeSet<String>,
+    /// The story and frame of each text slot in their art.
+    pub(super) frames: Vec<(u32, usize)>,
+    /// The replacement targets in order, with the boxes the page's art fills.
+    targets: Vec<(NodeId, Rect)>,
+    live: Vec<Rect>,
+    hidden: bool,
+    outlined: bool,
+}
+
+impl LeftOut {
+    /// The text slots' frames of the symbols `names`, for a file that opens without a page to take their
+    /// art from. `None` when the page draws an instance of one or it is where [`Instances::of`] doesn't look.
+    pub(super) fn alone(doc: &Document, names: &BTreeSet<String>, waiting: &Waiting<'_>) -> Option<Vec<(u32, usize)>> {
+        Instances::of(doc, names, names, waiting)?;
+        Some(frames_in(doc, names))
+    }
+
+    /// Takes the symbols `names`, which have the text slots `frames`, out of `doc`, with what it keeps by
+    /// their names, and puts a box in place of each instance the page draws. The box is that
+    /// of the symbol's art, whose text slots have theirs ([`box_slots`]) but in the symbols `unmeasured`. An
+    /// error when the page's art can't stand for the instances.
+    pub(super) fn take(
+        doc: &mut Document,
+        names: BTreeSet<String>,
+        unmeasured: &BTreeSet<String>,
+        frames: Vec<(u32, usize)>,
+        waiting: &Waiting<'_>,
+        outlined: bool,
+    ) -> Result<Self, &'static str> {
+        let Some(instances) = Instances::of(doc, &names, unmeasured, waiting) else { return Err(why(outlined)) };
+        doc.symbols.retain(|s| !names.contains(&s.name));
+        for name in &names {
+            doc.set_symbol_registration(name, SymbolRegistration::CENTER);
+            doc.clear_symbol_export_type(name);
+        }
+        doc.drop_broken_variants();
+        if !instances.found.is_empty() {
+            instances.replace(&mut doc.layers);
+            doc.drop_lookup_cache();
+        }
+        let mut targets = Vec::with_capacity(instances.tops.len());
+        for id in instances.tops {
+            let bounds = doc.node(id).and_then(Node::visual_bounds).filter(|b| b.area().is_finite() && b.area() > 0.0).ok_or_else(|| why(outlined))?;
+            targets.push((id, bounds));
+        }
+        Ok(Self { names, frames, targets, live: instances.live, hidden: instances.hidden, outlined })
+    }
+
+    /// Does a hidden instance on a layer the page otherwise draws go with the symbols? The page's
+    /// hidden type can be its type.
+    pub(super) fn had_hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// Adds the objects that the page's art takes the place of ([`Instances::tops`]) to `unread`, and what
+    /// the hidden layers miss to `hidden_unread`. Gives the note that names the symbols, if there are any.
+    /// `page` has the page's text objects that show and its lone glyphs. An error when there is no page to
+    /// take the instances' art from, when a text object that shows or a glyph straddles a target's box,
+    /// or when a drawn retained instance's box is inside a target's box or overlaps it with positive area.
+    /// At most [`MAX_SLOTS`] replacement targets and [`MAX_PAIRS`] pairs are allowed.
+    pub(super) fn settle(
+        self,
+        page: Option<[&Objects; 2]>,
+        unread: &mut Vec<(NodeId, Vec<String>)>,
+        hidden_unread: &mut BTreeSet<String>,
+    ) -> Result<Option<String>, &'static str> {
+        if self.names.is_empty() {
+            return Ok(None);
+        }
+        if self.targets.len() > MAX_SLOTS {
+            return Err(SYMBOL_TYPE_PLACES);
+        }
+        if !self.targets.is_empty() {
+            let Some([shown, lone]) = page else { return Err(why(self.outlined)) };
+            let compared = shown.len().saturating_add(lone.len()).saturating_add(self.live.len());
+            if compared.saturating_mul(self.targets.len()) > MAX_PAIRS {
+                return Err(SYMBOL_TYPE_PLACES);
+            }
+            let sticks_out = |r: Rect| self.targets.iter().any(|(_, b)| b.intersect(r).area() > 0.0 && !inside(r, *b));
+            if shown.iter().chain(lone).filter_map(|o| extent(o)).any(sticks_out)
+                || self.live.iter().any(|r| self.targets.iter().any(|(_, b)| inside(*r, *b) || b.intersect(*r).area() > 0.0))
+            {
+                return Err(why(self.outlined));
+            }
+        }
+        if self.had_hidden() {
+            hidden_unread.insert(KIND.into());
+        }
+        let known: HashMap<NodeId, usize> = unread.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        for (id, _) in self.targets {
+            match known.get(&id).and_then(|i| unread.get_mut(*i)) {
+                Some((_, kinds)) if kinds.iter().any(|k| k == KIND) => {}
+                Some((_, kinds)) => kinds.push(KIND.into()),
+                None => unread.push((id, vec![KIND.into()])),
+            }
+        }
+        Ok(Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))))
+    }
+}
+
+/// Why a file isn't read from its layers when symbols can't be left out alone, with type `outlined` or not.
+fn why(outlined: bool) -> &'static str {
+    if outlined { TYPE_AS_OUTLINES } else { SYMBOL_TYPE_UNREAD }
+}

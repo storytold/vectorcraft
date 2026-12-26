@@ -39,6 +39,15 @@ pub(super) struct TypeNotes {
 }
 
 impl TypeNotes {
+    /// Adds what `other` says, about other type of the file.
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.taller += other.taller;
+        self.deeper += other.deeper;
+        self.tabs_left_out |= other.tabs_left_out;
+        self.kinsoku_left_out |= other.kinsoku_left_out;
+        self.mojikumi_left_out |= other.mojikumi_left_out;
+    }
+
     /// Adds the notes to `warn`, each once for the file, with the whole count.
     pub(super) fn add_to(&self, warn: &mut Vec<String>) {
         if self.taller > 0 {

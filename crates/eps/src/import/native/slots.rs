@@ -12,6 +12,10 @@ pub(super) const TYPE_LEFT_OUT: &str = "text objects of kinds VectorCraft doesn'
 
 pub(super) const ART_LEFT_OUT: &str = "hidden layers have art this can't read";
 
+/// Symbols with type that isn't made, or that is to come in as outlines, and those that hold an instance
+/// of one, left out. Their names follow.
+pub(super) const SYMBOLS_LEFT_OUT: &str = "symbols with type that wasn't made from the file's text document are left out";
+
 /// The page's type that no text object takes, left out.
 pub(super) const PAGE_TYPE_LEFT_OUT: &str = "some of the page's type has no text object in the layers, so it is left out";
 
@@ -40,9 +44,16 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
-        || [ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, crate::import::graphics::TOO_MUCH, crate::import::graphics::FAR_AWAY]
-            .iter()
-            .any(|n| note.starts_with(n))
+        || [
+            ART_LEFT_OUT,
+            SYMBOLS_LEFT_OUT,
+            LAYERS_UNREAD,
+            DREW_DIFFERENTLY,
+            crate::import::graphics::TOO_MUCH,
+            crate::import::graphics::FAR_AWAY,
+        ]
+        .iter()
+        .any(|n| note.starts_with(n))
 }
 
 /// Most text objects in the layers, and most pieces of type in one place on the page, that are matched

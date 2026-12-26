@@ -1072,6 +1072,13 @@ impl WarpedType {
         !self.envelopes.is_empty()
     }
 
+    /// The art these keep beside the document's: the drawn looks of warped type, the slots of type with
+    /// dashes aligned to corners, and the parts of the envelopes of type.
+    pub(crate) fn art(&self) -> impl Iterator<Item = &Node> {
+        let looks = self.looks.iter().map(|l| &l.look).chain(self.dashed.iter().map(|d| &*d.styled));
+        looks.chain(self.envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)))
+    }
+
     /// These, for layers `compared` with a page. Layers that aren't leave the envelopes of type
     /// their drawn art and their hidden type, with the note ([`TYPE_DRAWN`]) added to `notes`: a
     /// live envelope opens only where the page chooses it. Unless [`Self::open_alone`] names some:
