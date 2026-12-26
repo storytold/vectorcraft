@@ -7,26 +7,43 @@
 //! fill from the marks' style or, when absent, from the whole-series style. Unconnected points with unstroked marks
 //! can keep a default-width connecting line style alongside their drawn fill.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
 use vectorcraft_color::Color;
 use vectorcraft_doc::{ColorMode, GraphKind, GraphSpec, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeLayer, default_series_color};
 
-use super::super::ops::{dashes, line_cap, line_join, miter_limit};
+use super::super::ops::{FilePatterns, dashes, line_cap, line_join, miter_limit};
 use super::super::types::line_width;
 use super::super::{Dash, LineCap, LineJoin, Named, Paint, V, obj, paint};
 use super::{NEAR_DEFAULT, flag};
 use crate::ai_graph::{MAX_SWATCH_NAME, default_look, default_series_fill, draws_design, draws_lines};
 
-/// Most operands of a color operator: the CMYK and RGB values of a color, its name, its tint and its type.
+/// Most operands of a color operator: the CMYK and RGB values of a color, its name, its tint and its type. Those of a
+/// pattern are fewer: its name, nine numbers and its matrix.
 const MAX_COLOR_OPERANDS: usize = 12;
 
-/// Longest name of a color as the file encodes it, in bytes. Each series may get a copy of the name. The longest one
+/// Numbers of a pattern's matrix.
+const MATRIX_NUMBERS: usize = 6;
+
+/// Longest name of a color or pattern as the file encodes it, in bytes. Each series may get a copy of the name. The longest one
 /// that a graph's records have ([`MAX_SWATCH_NAME`]) fits in any encoding.
 const MAX_ENCODED_NAME: usize = 4 * MAX_SWATCH_NAME;
 
-/// A color operator and its operands, whose name is read when a graph keeps the color.
+/// What the file's color operators paint with.
+pub(super) struct FileInks<'a> {
+    pub(super) names: &'a mut obj::Names,
+    /// Gets the named colors used.
+    pub(super) spots: &'a mut Vec<Named>,
+    pub(super) patterns: FilePatterns<'a>,
+    /// Gets the names of the patterns used, as the file gives them.
+    pub(super) painted_patterns: &'a mut HashSet<String>,
+    /// Whether a pattern requested by a kept style could not be painted.
+    pub(super) pattern_unread: bool,
+}
+
+/// A color operator, or one that paints with a pattern, and its operands, whose name is read when a graph keeps the paint.
 #[derive(Debug)]
 struct ColorOp {
     op: &'static str,
@@ -34,27 +51,54 @@ struct ColorOp {
 }
 
 impl ColorOp {
-    /// `None` with operands no color operator has.
+    /// Keeps an unreadable pattern with empty operands so the reader can warn if the graph uses the style.
     fn read(op: &'static str, vals: &[V]) -> Option<Rc<Self>> {
+        let pattern = Self::is_pattern(op);
+        let number = |v: &V| matches!(v, V::Num(n) if n.is_finite());
         let sound = |v: &V| match v {
-            V::Num(n) => n.is_finite(),
             V::Str(s) => s.len() <= MAX_ENCODED_NAME,
             V::Name(n) => n.len() <= MAX_ENCODED_NAME,
-            _ => false,
+            V::Arr(a) => pattern && a.len() == MATRIX_NUMBERS && a.iter().all(number),
+            v => number(v),
         };
-        (vals.len() <= MAX_COLOR_OPERANDS && vals.iter().all(sound)).then(|| Rc::new(ColorOp { op, vals: vals.to_vec() }))
+        if vals.len() <= MAX_COLOR_OPERANDS
+            && vals.iter().all(sound)
+            && (!pattern || matches!(vals, [V::Str(_), controls @ .., V::Arr(_)] if controls.iter().all(number)))
+        {
+            Some(Rc::new(ColorOp { op, vals: vals.to_vec() }))
+        } else {
+            pattern.then(|| Rc::new(ColorOp { op, vals: vec![] }))
+        }
     }
 
-    /// The solid paint, and the named color it uses, which `spots` gets.
-    fn paint(&self, names: &mut obj::Names, spots: &mut Vec<Named>) -> Option<Paint> {
-        let (paint, named) = paint::color_op_in(self.op, &self.vals, names)?;
-        spots.extend(named);
+    /// Whether `op` paints with a pattern.
+    fn is_pattern(op: &str) -> bool {
+        matches!(op, "p" | "P")
+    }
+
+    /// The paint, a color or a pattern the file defines, and the named color it uses.
+    fn paint_with(&self, inks: &mut FileInks) -> Option<(Paint, Option<Named>)> {
+        if !Self::is_pattern(self.op) {
+            return paint::color_op_in(self.op, &self.vals, inks.names);
+        }
+        let Some((name, paint)) = inks.patterns.paint(&self.vals, inks.names) else {
+            inks.pattern_unread = true;
+            return None;
+        };
+        inks.painted_patterns.insert(name);
+        Some((paint, None))
+    }
+
+    /// The paint ([`Self::paint_with`]), whose named color [`FileInks::spots`] gets.
+    fn paint(&self, inks: &mut FileInks) -> Option<Paint> {
+        let (paint, named) = self.paint_with(inks)?;
+        inks.spots.extend(named);
         Some(paint)
     }
 }
 
 /// The paint style set so far in a graph's customizations. Each setting stays until another one is given. A width or a
-/// color of `--`, which the file leaves out, and a pattern are none.
+/// color of `--`, which the file leaves out, is none, and so is a pattern the file doesn't define.
 #[derive(Clone, Debug, Default)]
 pub(super) struct PaintStyle {
     /// Whether a valid `Gf` specifies if the part is filled and stroked.
@@ -75,8 +119,8 @@ pub(super) struct PaintStyle {
 impl PaintStyle {
     /// Take operator `w` with its operands `vals` when it is one of a paint style.
     pub(super) fn set(&mut self, w: &str, vals: &[V]) {
-        const FILLS: [&str; 7] = ["g", "k", "x", "Xa", "Xx", "Xk", "Xs"];
-        const STROKES: [&str; 7] = ["G", "K", "X", "XA", "XX", "XK", "XS"];
+        const FILLS: [&str; 8] = ["g", "k", "x", "Xa", "Xx", "Xk", "Xs", "p"];
+        const STROKES: [&str; 8] = ["G", "K", "X", "XA", "XX", "XK", "XS", "P"];
         let on = |v: Option<&V>| v.and_then(V::num) == Some(1.0);
         match w {
             "Gf" => {
@@ -86,8 +130,6 @@ impl PaintStyle {
                     (self.given, self.fills, self.strokes) = (true, fill, stroke);
                 }
             }
-            "p" => self.fill = None,
-            "P" => self.stroke = None,
             "O" => self.fill_overprint = on(vals.last()),
             "R" => self.stroke_overprint = on(vals.last()),
             "w" => self.width = vals.last().and_then(V::num).filter(|v| v.is_finite() && *v >= 0.0),
@@ -106,24 +148,24 @@ impl PaintStyle {
     }
 
     /// Give `slot` this fill, or none when the part has none.
-    fn keep_fill(&self, slot: &mut SeriesPaint, names: &mut obj::Names, spots: &mut Vec<Named>) {
+    fn keep_fill(&self, slot: &mut SeriesPaint, inks: &mut FileInks) {
         if !self.fills {
             (slot.fill, slot.fill_overprint) = (Some(Paint::None), false);
             return;
         }
         slot.fill_overprint = self.fill_overprint;
-        if let Some(paint) = self.fill.as_ref().and_then(|op| op.paint(names, spots)) {
+        if let Some(paint) = self.fill.as_ref().and_then(|op| op.paint(inks)) {
             slot.fill = Some(paint);
         }
     }
 
     /// Give `slot` this stroke, using its drawn paint or a connecting line's default color when the style supplies no color.
-    fn keep_stroke(&self, slot: &mut SeriesPaint, kind: GraphKind, default_color: Option<Color>, names: &mut obj::Names, spots: &mut Vec<Named>) {
+    fn keep_stroke(&self, slot: &mut SeriesPaint, kind: GraphKind, default_color: Option<Color>, inks: &mut FileInks) {
         if !self.strokes {
             (slot.stroke, slot.stroke_width, slot.stroke_style, slot.stroke_overprint) = (Some(Paint::None), None, None, false);
             return;
         }
-        let paint = self.stroke.as_ref().and_then(|op| op.paint(names, spots)).or_else(|| slot.stroke.as_ref().filter(|p| !p.is_none()).cloned());
+        let paint = self.stroke.as_ref().and_then(|op| op.paint(inks)).or_else(|| slot.stroke.as_ref().filter(|p| !p.is_none()).cloned());
         let uses_default = paint.is_none() && slot.stroke.is_none();
         let paint = if uses_default { default_color.map(Paint::solid) } else { paint };
         let Some(paint) = paint else { return };
@@ -151,21 +193,21 @@ struct Painted {
 impl Painted {
     /// Keep the whole-series fill when there is no marks' style, or the shared fill when the bands and marks agree.
     /// The bands can also take their color from the stroke and the marks from the series' default color.
-    fn keep_band_fill(&self, s: usize, slot: &mut SeriesPaint, cmyk: Option<f32>, names: &mut obj::Names, spots: &mut Vec<Named>) {
+    fn keep_band_fill(&self, s: usize, slot: &mut SeriesPaint, cmyk: Option<f32>, inks: &mut FileInks) {
         let Some(whole) = self.whole.as_deref() else { return };
         let Some(marks) = self.marks.as_deref() else {
-            whole.keep_fill(slot, names, spots);
+            whole.keep_fill(slot, inks);
             return;
         };
         if whole.fills != marks.fills || whole.fill_overprint != marks.fill_overprint {
             return;
         }
         if !marks.fills {
-            marks.keep_fill(slot, names, spots);
+            marks.keep_fill(slot, inks);
             return;
         }
-        let fill = |style: &PaintStyle, names: &mut obj::Names| style.fill.as_ref().and_then(|op| paint::color_op_in(op.op, &op.vals, names));
-        let ((band, band_named), (mark, mark_named)) = match (fill(whole, names), fill(marks, names)) {
+        let fill = |style: &PaintStyle, inks: &mut FileInks| style.fill.as_ref().and_then(|op| op.paint_with(inks));
+        let ((band, band_named), (mark, mark_named)) = match (fill(whole, inks), fill(marks, inks)) {
             (Some(band), Some(mark)) => (band, mark),
             (None, None) => {
                 slot.fill_overprint = marks.fill_overprint;
@@ -176,11 +218,11 @@ impl Painted {
         if band == mark {
             slot.fill = Some(mark);
             slot.fill_overprint = marks.fill_overprint;
-            spots.extend(mark_named);
+            inks.spots.extend(mark_named);
         } else if (slot.stroke.as_ref() == Some(&band) || !marks.strokes) && default_series_fill(s, &mark, cmyk.map(|_| 0.0)) {
             if !marks.strokes {
                 (slot.stroke, slot.stroke_width) = (Some(band), None);
-                spots.extend(band_named);
+                inks.spots.extend(band_named);
             }
             slot.fill = None;
             slot.fill_overprint = marks.fill_overprint;
@@ -220,9 +262,9 @@ impl SeriesStyles {
     /// of their own. For unconnected points whose style turns off the marks' stroke, the whole-series stroke at
     /// the default line width applies even if the marks have a custom drawn fill, provided they have no drawn stroke.
     /// Without a whole-series style, unstroked marks leave the connecting line at its default paint.
-    /// A series drawn with a graph design keeps none. `cmyk`: the file says it is a CMYK document's. `spots` gets the
-    /// named colors.
-    pub(super) fn keep(&self, spec: &mut GraphSpec, cmyk: bool, names: &mut obj::Names, spots: &mut Vec<Named>) {
+    /// A series drawn with a graph design keeps none. `cmyk`: the file says it is a CMYK document's. `inks`: what the
+    /// styles paint with.
+    pub(super) fn keep(&self, spec: &mut GraphSpec, cmyk: bool, inks: &mut FileInks) {
         let mode = if cmyk { ColorMode::Cmyk } else { ColorMode::Rgb };
         let cmyk = cmyk.then_some(NEAR_DEFAULT);
         for (s, painted) in self.0.iter().enumerate() {
@@ -242,7 +284,7 @@ impl SeriesStyles {
                 _ => None,
             };
             if let Some(style) = fill {
-                style.keep_fill(slot, names, spots);
+                style.keep_fill(slot, inks);
             }
             let bare_marks = marks.as_ref().is_some_and(|style| !style.strokes);
             let unconnected = lines && !bands && !spec.connect_points;
@@ -259,7 +301,7 @@ impl SeriesStyles {
             };
             if let Some(style) = stroke {
                 let default_color = (lines && !bands).then(|| default_series_color(s, mode));
-                style.keep_stroke(slot, look.0, default_color, names, spots);
+                style.keep_stroke(slot, look.0, default_color, inks);
                 // The connecting line uses its default width, and the marks use theirs.
                 if lines && !bands && bare_marks && slot.stroke_width == Some(SERIES_LINE_WIDTH) {
                     slot.stroke_width = None;
@@ -268,7 +310,7 @@ impl SeriesStyles {
                 slot.stroke_overprint = outline.stroke_overprint;
             }
             if bands {
-                painted.keep_band_fill(s, slot, cmyk, names, spots);
+                painted.keep_band_fill(s, slot, cmyk, inks);
             }
         }
     }

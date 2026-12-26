@@ -4110,6 +4110,36 @@ fn a_graph_design_is_defined_once_in_the_setup() {
     assert_eq!(vectorcraft_doc::GraphDesign::frame(kept).map(|r| (r.width(), r.height())), Some((10.0, 20.0)));
 }
 
+/// A graph with a series filled with a gradient of opaque stops opens live with it, read from the art, and the save says
+/// that the records don't have it. The form writes a pattern as the art of its tiles, so a graph with a series filled
+/// with one is written as its art.
+#[test]
+fn a_graph_with_a_gradient_on_a_series_opens_live_with_it() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    let stops = || vec![GradientStop::new(0.0, Color::rgb(1.0, 1.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.1, 0.2, 0.8))];
+    for (kind, ramp) in [(GraphKind::Column, GradientKind::Linear), (GraphKind::Column, GradientKind::Radial), (GraphKind::Pie, GradientKind::Linear)]
+    {
+        let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(ramp, stops()))));
+        let doc = sample::inked(kind, &fill, false);
+        let out = write(&doc);
+        assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{kind:?}, {ramp:?}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 1, "{kind:?}, {ramp:?}: {:?}", out.warnings);
+        let graphs = sample::graphs(&crate::import(&out.bytes).unwrap().document);
+        assert_eq!(graphs.len(), 1, "{kind:?}, {ramp:?}");
+        let slots = &graphs[0].0.series_paints;
+        let Some(Paint::Gradient(g)) = &slots[0].fill else { panic!("{kind:?}, {ramp:?}: {:?}", slots[0]) };
+        assert_eq!((g.gradient.kind, g.gradient.stops.len(), g.geom, g.angle), (ramp, 2, None, 0.0), "{kind:?}");
+        assert!(!matches!(slots[1].fill, Some(Paint::Gradient(_))), "{kind:?}, {ramp:?}: {:?}", slots[1]);
+    }
+    let mut doc = sample::inked(GraphKind::Column, &Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, false);
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(red(), Paint::None, 0.0));
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+    let out = write(&doc);
+    assert!(out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
+}
+
 /// A series color that only copies of a design would cover isn't in the records: the save says so, and
 /// the graph is still written live.
 #[test]

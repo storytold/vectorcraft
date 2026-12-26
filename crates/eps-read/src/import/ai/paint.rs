@@ -779,7 +779,7 @@ impl Instance {
 
 /// The semi-axes of the ellipse the unit circle maps to under the linear map with columns `u` and `v`,
 /// the major one first.
-fn principal_axes(u: Vec2, v: Vec2) -> (Vec2, Vec2) {
+pub(crate) fn principal_axes(u: Vec2, v: Vec2) -> (Vec2, Vec2) {
     let (xx, yy, xy) = (u.x * u.x + v.x * v.x, u.y * u.y + v.y * v.y, u.x * u.y + v.x * v.y);
     let angle = 0.5 * (2.0 * xy).atan2(xx - yy);
     let spread = (0.25 * (xx - yy).powi(2) + xy * xy).sqrt();

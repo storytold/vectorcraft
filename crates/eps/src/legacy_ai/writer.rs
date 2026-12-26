@@ -559,6 +559,9 @@ impl<'a> Writer<'a> {
         if records.paint_left_out {
             self.warn(SERIES_PAINT);
         }
+        if records.gradient_anchoring_changes {
+            self.warn(crate::ai_graph::SERIES_GRADIENT_ANCHORING);
+        }
         Some(records)
     }
 
