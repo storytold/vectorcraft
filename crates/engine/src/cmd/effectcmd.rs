@@ -1462,7 +1462,8 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
         return Ok(None);
     }
     let below = fx.iter().all(effects::RasterFx::is_below);
-    let (images, pixels) = budget.with_render_allowance(|| (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true)))?;
+    let (images, pixels) =
+        budget.with_render_allowance(|| (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true)))?;
     let kept = (budget.images, budget.pixels);
     budget.take(images, pixels)?;
     let Ok(mut image) = budget.with_render_allowance(|| rasterfx::raster_image(d, n, below, true)) else {
