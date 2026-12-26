@@ -483,8 +483,8 @@ fn flattening_for_pdfx_keeps_the_art_of_a_clipping_layer_over_its_clipping_path_
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A PDF 1.4 file, whose type is outlined, keeps the opacity of a layer at the top of the document.
-/// The flattener, which outlines type for files without transparency, leaves none on the layer.
+/// PDF 1.4 keeps the top layer's opacity with type outlined or kept as text. The flattened copy
+/// has an opaque layer and no live type.
 #[test]
 fn pdf_1_4_keeps_the_opacity_of_a_top_layer_that_the_flattener_flattens() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,11 +492,18 @@ fn pdf_1_4_keeps_the_opacity_of_a_top_layer_that_the_flattener_flattens() {
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
     let layer1 = s.doc().unwrap().doc.layers[0].id.0;
     run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80}));
+    run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24, "font": "Source Sans 3", "parent": layer1}));
     run(&mut s, "transparency.set", json!({"ids": [layer1], "opacity": 60}));
 
     let (text, warnings) = pdf(&mut s, json!({"compatibility": "1.4", "preserveEditing": false, "advanced": {"outlineText": true}}));
     assert!(text.replace(' ', "").contains("/ca0.6"), "the file keeps the opacity");
     assert!(!warnings.iter().any(|w| w.contains("flattened")), "{warnings:?}");
+    // Real type is written in an embedded font with a map to its characters.
+    let has_font = |pdf: &str| pdf.contains("/ToUnicode");
+    assert!(!has_font(&text), "outlined type needs no font");
+    let (live, _) = pdf(&mut s, json!({"compatibility": "1.4", "preserveEditing": false, "advanced": {"outlineText": false}}));
+    assert!(has_font(&live), "live type uses a font");
+    assert!(live.replace(' ', "").contains("/ca0.6"), "the file with live type keeps the opacity");
 
     let o = crate::cmd::FlattenOptions { text_to_outlines: true, ..Default::default() };
     let doc = &s.doc().unwrap().doc;
@@ -505,4 +512,7 @@ fn pdf_1_4_keeps_the_opacity_of_a_top_layer_that_the_flattener_flattens() {
     assert_eq!(flat.layers[0].opacity, 1.0);
     assert!(!flat.layers[0].shows_transparency());
     assert_eq!(doc.layers[0].opacity, 0.6);
+    let is_type = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Text(_));
+    assert!(!flat.any_node(is_type));
+    assert!(doc.layers[0].children().unwrap().iter().any(|n| is_type(n)));
 }
