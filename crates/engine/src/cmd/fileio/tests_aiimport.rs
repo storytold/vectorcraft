@@ -1731,6 +1731,42 @@ fn an_ai_save_keeps_the_graph_values_of_its_data_sets() {
     assert_eq!(s.doc().unwrap().doc.variables.datasets.len(), 2);
 }
 
+/// Type with Crop Marks and a Transform that copies it opens from a `.ai` save's editing copy as its
+/// copies, and a data set changes the text of each, as it changes what the effect draws.
+#[test]
+fn a_data_set_changes_every_copy_of_type_in_an_ai_save() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Ann"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("variable.define", &json!({"name": "Name", "kind": "text"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Name", "ids": [id]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "B", "values": {"Name": "Bob"}})).unwrap();
+    for (effect, params) in [("cropMarks", json!({})), ("distort.transform", json!({"moveV": 100, "copies": 2}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id], "item": null})).unwrap();
+    }
+
+    let saved = s.execute("file.saveCopy", &json!({"format": "ai"})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let l = load_with("copies.ai", &bytes, &LoadOptions { native: false, ..Default::default() }).unwrap();
+    assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
+
+    let mut t = Session::new();
+    t.add_document(l.doc, None);
+    let texts = |t: &Session| {
+        let mut out = vec![];
+        t.doc().unwrap().doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push(t.plain_text());
+            }
+        });
+        out
+    };
+    assert_eq!(texts(&t), ["Ann"; 3]);
+    let applied = t.execute("dataset.select", &json!({"name": "B"})).unwrap();
+    assert_eq!((&applied["applied"], &applied["skipped"]), (&json!(3), &json!(0)), "{applied}");
+    assert_eq!(texts(&t), ["Bob"; 3]);
+}
+
 /// An Objects on Path group in a `.ai` file opens as one: its record names the group's children by
 /// their ids in the opened document.
 #[test]
