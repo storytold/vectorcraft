@@ -3395,8 +3395,7 @@ pub fn map_surfaces_at_checked(doc: Option<&Document>, n: &Node, item: Option<us
     };
     let mut out = vec![];
     if fx.id == crate::CLASSIC_REVOLVE {
-        // Shapes swept together share one sampling of their curves.
-        let options = match revolve_map_options(n, &p, &shapes) {
+        let options = match revolve_map_options(&p, &shapes) {
             Ok(options) => options,
             Err(why) => return Some(Err(why)),
         };
@@ -3485,11 +3484,10 @@ fn with_effect(n: &Node, (item, index): (Option<usize>, Option<usize>), id: &str
     Some((n, index))
 }
 
-/// The options Revolve (Classic) with parameters `p` sweeps `shapes`, the shapes of `n` (resolved),
-/// with. The members of a group, and the copies of one object, share one sampling of their curves.
-fn revolve_map_options(n: &Node, p: &Value, shapes: &[Profile]) -> Result<vectorcraft_three_d::Revolve, String> {
+/// Check sweep limits and choose shared curve sampling before numbering surfaces.
+fn revolve_map_options(p: &Value, shapes: &[Profile]) -> Result<vectorcraft_three_d::Revolve, String> {
     let options = crate::revolve::options_of(crate::CLASSIC_REVOLVE, p);
-    if is_container(n) || shapes.len() > 1 { crate::revolve::shared_options(shapes, options) } else { Ok(options) }
+    crate::revolve::shared_options(shapes, options)
 }
 
 /// Parameters `p` of the Revolve (Classic) of `n` that [`map_surfaces_with`] finds at `at`, whose map
@@ -3506,7 +3504,7 @@ pub fn split_side_map(doc: Option<&Document>, n: &Node, at: (Option<usize>, Opti
     let (_, shapes) = found.ok_or(NO_ART)?;
     let p = crate::merged_params(crate::CLASSIC_REVOLVE, p);
     let b = union_bounds(&shapes).ok_or(NO_ART)?;
-    crate::revolve::split_side(&p, &shapes, b, revolve_map_options(n, &p, &shapes)?)
+    crate::revolve::split_side(&p, &shapes, b, revolve_map_options(&p, &shapes)?)
 }
 
 /// The 3D effect `pick` finds in the effects of `n` (resolved) or of its `item`, with the shapes
