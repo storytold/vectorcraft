@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::Vec2;
@@ -13,6 +13,23 @@ use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
     NormalizedF32, Paint, Path, Rect, Shape, Stroke, StrokeAlign, StrokeDash, StrokeLayer, Surface, SymbolBoxes, WrittenShape, krilla, stroke,
 };
+
+/// Does `n`, or the art of a symbol it shows, paint a stroke?
+fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
+    let shows = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if st.visible && st.width > 0.0 && !st.paint.is_none());
+    let (mut left, mut seen, mut strokes) = (vec![n], HashSet::new(), false);
+    while let Some(art) = left.pop() {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            strokes |= n.appearance.items.iter().any(shows);
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && seen.insert(symbol.as_str())
+            {
+                left.extend(doc.symbols.iter().find(|s| s.name == *symbol).map(|s| &*s.art));
+            }
+        });
+    }
+    strokes
+}
 
 /// The warnings for a pattern fill of too many tiles that is written as one color, and that is left out
 /// of a plate.
@@ -1471,11 +1488,7 @@ impl Exporter<'_> {
                             let mut n = n.clone();
                             // The placement scales strokes and effects, as in the space of the tile. An
                             // uneven one scales them by its mean scale, as it scales any art.
-                            let shows = |st: &StrokeLayer| st.visible && st.width > 0.0 && !st.paint.is_none();
-                            let strokes_shown = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(st) if shows(st));
-                            let mut strokes = false;
-                            vectorcraft_doc::swatches::walk_with_masks(&n, &mut |n| strokes |= n.appearance.items.iter().any(strokes_shown));
-                            if strokes && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() {
+                            if vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() && shows_stroke(self.doc, &n) {
                                 self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
                             }
                             let scaling = vectorcraft_doc::Scaling {

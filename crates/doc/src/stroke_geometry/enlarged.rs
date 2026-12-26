@@ -77,15 +77,16 @@ impl EnlargedStroke {
     }
 
     /// [`Self::region`] of a stroke whose own space `shown` places. Where that draws the enlarged
-    /// stroke larger still, its area is outlined larger by the rest.
+    /// stroke larger still, its area is outlined larger by the rest, unless that is too complex to
+    /// outline.
     fn region_shown(&self, rule: FillRule, shown: Affine) -> Option<PathData> {
         let rest = shown * Affine::scale(self.scale.recip());
         let more = max_stretch(rest);
-        if more <= 1.0 + 1e-6 {
-            return self.region(rule);
-        }
-        let (path, stroke, back) = enlarged(&self.path, &self.stroke, rest)?;
-        Some(Self { path, stroke, scale: self.scale * more }.region(rule)?.transformed(back))
+        let larger = || {
+            let (path, stroke, back) = enlarged(&self.path, &self.stroke, rest)?;
+            Some(Self { path, stroke, scale: self.scale * more }.region(rule)?.transformed(back))
+        };
+        (more > 1.0 + 1e-6).then(larger).flatten().or_else(|| self.region(rule))
     }
 }
 

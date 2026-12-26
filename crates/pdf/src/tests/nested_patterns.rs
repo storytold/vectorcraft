@@ -223,18 +223,27 @@ fn a_stroke_in_a_tile_drawn_already_placed_is_scaled_with_it() {
     let mut def = PatternDef::new("Tile", vec![Arc::new(Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line), look))]);
     def.tile = Rect::new(0.0, 0.0, 4e9, 4e9);
     d.patterns.push(def);
-    let written = |xf| {
-        let mut d = d.clone();
-        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
-        let report = export_with_report(&d, &PdfOptions::default()).unwrap();
-        (render_artboard(&crate::import(&report.bytes).unwrap()), report.warnings)
-    };
-    // The line is 10 pt wide on the page, down the middle of the tile.
-    let (image, warnings) = written(Affine::scale(1e-8));
-    assert_eq!([10, 17, 22, 30].map(|x| red(&image, x, 20)), [false, true, true, false]);
-    assert!(!warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
-    let (_, warnings) = written(Affine::scale_non_uniform(1e-8, 4e-8));
-    assert!(warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
+    // The same with the line in the art of a symbol.
+    let mut of_symbol = d.clone();
+    let line = std::mem::replace(
+        &mut of_symbol.patterns[0].art[0],
+        Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY })),
+    );
+    of_symbol.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: line });
+    for d in [d, of_symbol] {
+        let written = |xf| {
+            let mut d = d.clone();
+            add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
+            let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+            (render_artboard(&crate::import(&report.bytes).unwrap()), report.warnings)
+        };
+        // The line is 10 pt wide on the page, down the middle of the tile.
+        let (image, warnings) = written(Affine::scale(1e-8));
+        assert_eq!([10, 17, 22, 30].map(|x| red(&image, x, 20)), [false, true, true, false]);
+        assert!(!warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
+        let (_, warnings) = written(Affine::scale_non_uniform(1e-8, 4e-8));
+        assert!(warnings.iter().any(|w| w.contains("even width")), "{warnings:?}");
+    }
 }
 
 /// Art that reaches past a PDF's number limits where it is stored, but not where one of the tiles in
