@@ -43,6 +43,7 @@ mod entry;
 mod reshaped;
 mod state;
 mod stretched;
+mod type3_size;
 
 pub(crate) use cid::replacement;
 #[cfg(test)]
