@@ -1509,7 +1509,8 @@ fn placed_art(
         let e = ran.get(i)?;
         let mut p = geometry_params(&ran, e, None, seed);
         crate::distort::pin_reference(&e.id, &mut p, seed, |back| art.bounds_moved(back));
-        each(&mut p, crate::distort::transform_map(b, &p, seed).0)?;
+        let (step, _) = crate::distort::transform_map(b, &p, seed);
+        each(&mut p, step)?;
         let (m, copies) = crate::distort::transform_map(b, &p, seed);
         if copies == 0 {
             maps.iter_mut().for_each(|x| *x = m * *x);
