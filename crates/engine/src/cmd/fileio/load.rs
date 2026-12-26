@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks};
 use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, ImageBlob, ImageObject, Node, NodeId, NodeKind, TextObject};
@@ -484,7 +485,8 @@ fn is_page_note(w: &str) -> bool {
 /// frames leave their threads. Each outline group keeps its type's transparency, opacity mask and
 /// effects. The type of opacity masks and of the definitions of symbols, graph designs, patterns and
 /// brushes becomes outlines too. Type in a live clipping object that makes too many objects stays
-/// type, with a warning, and so does type of a definition that would look different as outlines.
+/// type, with a warning, and so does type that would look different as outlines, such as the type of a
+/// Repeat or a Blend.
 pub(super) fn outlined_if_asked(mut doc: Document, warnings: Vec<String>, opts: &LoadOptions) -> (Document, Vec<String>) {
     if opts.text_as != vectorcraft_pdf::TextAs::Outlines {
         return (doc, warnings);
@@ -1649,13 +1651,62 @@ impl InkFile {
     /// The file `name` (`bytes`) that `loaded` was decoded from. `None` when no inks became RGB.
     fn of(name: &str, bytes: &[u8], loaded: &Loaded, rest: Rest) -> Option<Self> {
         let inks = loaded.inks.clone()?;
-        let mut kept = Vec::new();
-        let bytes = kept.try_reserve_exact(bytes.len()).is_ok().then(|| {
-            kept.extend_from_slice(bytes);
-            kept
-        });
-        Some(Self { name: name.to_owned(), bytes, rest, inks })
+        Some(Self { name: name.to_owned(), bytes: kept_bytes(bytes), rest, inks })
     }
+}
+
+/// Runs `decode`, which reads an image, with `through` as the color settings for the inks it turns into
+/// RGB → its result, and the colors those inks have, `None` when it turned none.
+pub(crate) fn with_ink_colors<R>(through: &std::sync::Arc<Cms>, decode: impl FnOnce() -> R) -> (R, Option<InkColors>) {
+    let mut inks = None;
+    let r = noting_inks(&mut inks, through, decode);
+    // Inks that went through other settings would go through those again each time.
+    (r, inks.filter(|inks| !inks.changed(through)).map(|source| InkColors { source, kept_for: None }))
+}
+
+/// The colors the inks of an image have that became RGB as it was decoded, to decode it again for a
+/// document with other color settings.
+#[derive(Clone)]
+pub(crate) struct InkColors {
+    /// The color settings the inks went through.
+    source: InkSource,
+    /// The color settings the image couldn't be decoded again for, while it is taken in with those.
+    kept_for: Option<std::sync::Arc<Cms>>,
+}
+
+impl InkColors {
+    /// Whether the inks would become other colors in the color settings `now`.
+    pub(crate) fn changed(&self, now: &Cms) -> bool {
+        self.source.changed(now)
+    }
+
+    /// Whether the image is as a document with the color settings `now` takes it: its inks have their
+    /// colors in them, or it couldn't be decoded again for them. The CMYK profile counts, not only its
+    /// name: a profile file loaded again can hold another profile under the same name.
+    pub(crate) fn follows(&self, now: &Cms) -> bool {
+        use vectorcraft_color::cms::ProfileKind;
+        let same = |kept_for: &Cms| kept_for.same_source_profile(now, ProfileKind::Cmyk) && kept_for.settings().bpc == now.settings().bpc;
+        self.kept_for.as_ref().map_or_else(|| !self.changed(now), |kept_for| same(kept_for))
+    }
+
+    /// The same colors, for an image that comes with them into a document with the color settings `now`.
+    pub(crate) fn kept(self, now: &std::sync::Arc<Cms>) -> Self {
+        let kept_for = self.changed(now).then(|| std::sync::Arc::clone(now));
+        Self { source: self.source, kept_for }
+    }
+
+    /// The note for an image that couldn't be decoded again ([`OLD_INK_COLORS`]).
+    pub(crate) fn note(&self) -> Option<String> {
+        self.kept_for.as_ref().map(|_| OLD_INK_COLORS.to_owned())
+    }
+}
+
+/// A copy of a file's `bytes`, to decode it again. `None` when there isn't the memory for it.
+pub(crate) fn kept_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(bytes.len()).ok()?;
+    kept.extend_from_slice(bytes);
+    Some(kept)
 }
 
 /// The color settings that turn the inks of `doc`, read from a raster image file or a drawing, into RGB
@@ -2359,9 +2410,11 @@ impl ReadFile {
     }
 }
 
-/// The note for a raster image file or a drawing that [`ReadFile::decode_again`] couldn't decode again.
+/// The note for images whose inks became RGB and that couldn't be decoded again for the color settings of
+/// their document: those of a raster image file or a drawing that opens ([`ReadFile::decode_again`]), or
+/// a placed, embedded or pasted one ([`InkColors::note`]).
 pub(super) const OLD_INK_COLORS: &str =
-    "the inks of the file's images couldn't be converted again for the color settings it opens with, so they keep the colors they were read with";
+    "the inks of the file's images couldn't be converted again for the document's color settings, so they keep the colors they were read with";
 
 /// The note for the answer to use the CMYK profile of a file that is not a TIFF.
 const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and its inks show through the working CMYK profile";
@@ -2774,8 +2827,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// read with [`jxlread`] and stored as PNG, with the ICC profile their colors are left in.
 /// A PNG, JPEG, GIF, WebP or TIFF whose orientation ([`vectorcraft_doc::cmyk::exif_orientation`]) turns or flips it is
 /// stored as it is shown, with its resolution's axes swapped when it turns a quarter; a CMYK JPEG
-/// or TIFF keeps its inks, at the 8 or 16 bits the file has, and its CMYK ICC profile as a CMYK
-/// TIFF ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
+/// or TIFF keeps its inks at the 8 or 16 bits the file has, or at 16 bits when its samples are
+/// deeper, and keeps its CMYK ICC profile as a CMYK TIFF
+/// ([`vectorcraft_doc::cmyk::turned_cmyk`]). An image the decoder reads and that is stored as
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
