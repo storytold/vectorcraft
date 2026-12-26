@@ -1961,6 +1961,8 @@ fn expand_node_except(
     raster: &mut RasterBudget,
 ) {
     let Some(n) = d.node(id).cloned() else { return };
+    // An operation around the object takes the shapes from its art that it took from it live.
+    let _marks = super::intertwine::marks_around(d, id);
     let mut listed = vec![];
     let (at, m) = match clip_place(d, id) {
         Some(ClipPlace::Clips(group)) => (group, expanded_clip_alone(d, group, brushes, skip, &mut listed, raster)),
@@ -1993,6 +1995,8 @@ fn expand_node_except(
         if effects::settle_object_pieces(d, &mut m, super::flatten::in_clipping_path(d, at)) {
             fresh_ids_listed(d, &mut m, &mut HashSet::new(), &mut [], skip);
         }
+        // The Pathfinder effects that are left tell where the copies of raised members stay marked.
+        effects::settle_raised_copies(&mut m);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }

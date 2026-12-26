@@ -453,6 +453,8 @@ pub(crate) fn settle(
             restore_peer_profiles(before, Arc::make_mut(doc), &spread.edited);
         }
     }
+    // After Global Edit, which can take the Pathfinder effect around a copy from the other members too.
+    cmd::intertwine::settle_moved_copies(before, doc);
     // The whole key moves, with the objects in it that the edit did not name. A clipping
     // group measures as its mask, so each object inside the key is checked on its own.
     let held_ids = held_keys.map(|keys| keys.hold(Arc::make_mut(doc))).unwrap_or_default();
