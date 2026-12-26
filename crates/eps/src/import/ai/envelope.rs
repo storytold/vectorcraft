@@ -1547,51 +1547,78 @@ fn put_type(n: &mut Node, texts: &HashMap<NodeId, Node>) {
     }
 }
 
+/// The symbols of a document, for measuring their instances ([`shown_bounds`]).
+pub(crate) struct SymbolArt<'a> {
+    boxes: SymbolBoxes<'a>,
+    /// The names of the symbols whose art is plain ([`plain_art`]) and holds no instances.
+    plain: HashSet<&'a str>,
+}
+
+impl<'a> SymbolArt<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        let plain = doc.symbols.iter().filter(|s| plain_art(&s.art, None)).map(|s| s.name.as_str()).collect();
+        Self { boxes: doc.symbol_boxes(), plain }
+    }
+
+    /// The visual box of `n` ([`Node::visual_bounds_with`]). An instance of a symbol whose art is a group
+    /// or layer without members draws nothing and has none.
+    fn measured(&self, n: &Node) -> Option<Rect> {
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && self.boxes.symbol(symbol).is_some_and(|s| s.art.children().is_some_and(|c| c.is_empty()))
+        {
+            return None;
+        }
+        n.visual_bounds_with(&self.boxes)
+    }
+}
+
 /// The visual box of what `n` draws when it shows, symbol instances measured by their art in `symbols`
-/// ([`Node::visual_bounds_with`]): the hidden members of groups, at any depth, add nothing to it. One at
+/// ([`SymbolArt::measured`]): the hidden members of groups, at any depth, add nothing to it. One at
 /// 0% opacity does only where a group round it has a fill or stroke that draws, which is drawn along it.
 /// When `n` holds only plain art ([`plain_art`]), a clipping group in it whose clipping path paints
 /// nothing has the box of what that path shows of the other members.
-pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+pub(crate) fn shown_bounds(n: &Node, symbols: Option<&SymbolArt>) -> Option<Rect> {
     fn paints(n: &Node) -> bool {
         n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()
     }
+    fn measured(n: &Node, symbols: Option<&SymbolArt>) -> Option<Rect> {
+        symbols.map_or_else(|| n.visual_bounds(), |s| s.measured(n))
+    }
     /// `plain`: the object measured is plain art. `painted`: a group round `n` paints along its members.
-    fn within(n: &Node, symbols: Option<&SymbolBoxes>, plain: bool, painted: bool) -> Option<Rect> {
+    fn within(n: &Node, symbols: Option<&SymbolArt>, plain: bool, painted: bool) -> Option<Rect> {
         if let NodeKind::Group { clip: false, .. } = n.kind {
             let painted = painted || paints(n);
             let shown = n.editing_children().iter().filter(|c| c.visible && (painted || c.opacity > 0.0));
-            return n.visual_of_measured_members(shown.map(|c| (c.as_ref(), within(c, symbols, plain, painted))), symbols);
+            let shown = shown.map(|c| (c.as_ref(), within(c, symbols, plain, painted)));
+            return n.visual_of_measured_members(shown, symbols.map(|s| &s.boxes));
         }
-        let whole = match symbols {
-            Some(symbols) => n.visual_bounds_with(symbols),
-            None => n.visual_bounds(),
-        };
-        if plain && !painted && n.clips() { through(n, whole?) } else { whole }
+        let whole = measured(n, symbols);
+        if plain && !painted && n.clips() { through(n, symbols, whole?) } else { whole }
     }
     /// The box of what `region` shows of plain art `n`.
-    fn through(n: &Node, region: Rect) -> Option<Rect> {
+    fn through(n: &Node, symbols: Option<&SymbolArt>, region: Rect) -> Option<Rect> {
         let bare = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !paints(n);
         let (members, region) = match &n.kind {
             // A path that paints nothing has a box all the same.
             _ if bare(n) => return None,
             NodeKind::Group { children, clip: false } if !paints(n) => (children.as_slice(), region),
             NodeKind::Group { children, clip: true } if !paints(n) && children.first().is_some_and(|c| bare(c)) => {
-                (&children[1..], region.intersect(n.visual_bounds()?))
+                (&children[1..], region.intersect(measured(n, symbols)?))
             }
-            _ => return Some(n.visual_bounds()?.intersect(region)).filter(|b| b.area() > 0.0),
+            _ => return Some(measured(n, symbols)?.intersect(region)).filter(|b| b.area() > 0.0),
         };
         let shown = members.iter().filter(|c| c.visible && c.opacity > 0.0);
-        shown.filter_map(|c| through(c, region)).reduce(|a, b| a.union(b))
+        shown.filter_map(|c| through(c, symbols, region)).reduce(|a, b| a.union(b))
     }
-    within(n, symbols, plain_art(n), false)
+    within(n, symbols, plain_art(n, symbols), false)
 }
 
-/// Is `n` art whose box holds all that it draws: paths, compound paths, images and groups of these, with
-/// no live effects, brushes or slots of type?
-fn plain_art(n: &Node) -> bool {
-    let measured = match n.kind {
+/// Is `n` art whose box holds all that it draws: paths, compound paths, images, instances of the plain
+/// symbols of `symbols` and groups of these, with no live effects, brushes or slots of type?
+fn plain_art(n: &Node, symbols: Option<&SymbolArt>) -> bool {
+    let measured = match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => true,
+        NodeKind::SymbolInstance { symbol, .. } => symbols.is_some_and(|s| s.plain.contains(symbol.as_str())),
         NodeKind::Group { .. } => !n.is_compound_shape() && super::slot_of(n.name.as_deref()).is_none(),
         _ => false,
     };
@@ -1599,7 +1626,7 @@ fn plain_art(n: &Node) -> bool {
     measured
         && !n.appearance.effects.iter().any(|e| e.visible)
         && !n.appearance.items.iter().any(reaches)
-        && n.children().is_none_or(|c| c.iter().all(|c| plain_art(c)))
+        && n.children().is_none_or(|c| c.iter().all(|c| plain_art(c, symbols)))
 }
 
 /// Add to `out` the ids of `n` and what is in it, unless hidden.

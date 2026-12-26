@@ -382,7 +382,7 @@ fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rec
     }
     let drawn = without_undrawn(doc, non_printing);
     let doc = drawn.as_deref().unwrap_or(doc);
-    let symbols = doc.symbol_boxes();
+    let symbols = ai::SymbolArt::new(doc);
     let paths = doc.index_paths(ids.iter().copied());
     let mut clips = ai::ClipBoxes::new(doc);
     let shown = |id| {
@@ -4493,6 +4493,52 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+        }
+    }
+
+    /// An instance of a symbol whose art is a template layer draws nothing, so its box isn't left out.
+    #[test]
+    fn an_instance_of_a_template_layer_has_no_box() {
+        // GUARDS: the square that stands for a symbol without a box hid a difference near the instance.
+        for (is_template, boxes) in [(false, 1), (true, 0)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = Node::layer(doc.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+            art.children_mut().unwrap().push(Arc::new(boxed));
+            if let NodeKind::Layer { template, .. } = &mut art.kind {
+                *template = is_template;
+            }
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(art), dynamic: false });
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let id = placed.id;
+            doc.insert(Some(doc.layers[0].id), 0, placed).unwrap();
+            assert_eq!(super::instance_boxes(&doc, &[id], false).len(), boxes, "template: {is_template}");
+        }
+    }
+
+    /// A clipping group round a symbol instance has the box of what its clipping path shows of the
+    /// instance. Where the symbol's art has an effect, it has the clipping path's box.
+    #[test]
+    fn a_clipped_instance_has_the_box_of_what_shows() {
+        // GUARDS: a clipping path over most of a page hid a difference of other art from the page check.
+        let (all, small) = (Rect::new(0.0, 0.0, 90.0, 90.0), Rect::new(80.0, 20.0, 100.0, 40.0));
+        for (effect, want) in [(false, small.intersect(all)), (true, all)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(small), Default::default());
+            if effect {
+                let params = serde_json::json!({"moveX": -50.0});
+                boxed.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            }
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(all), Default::default());
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(clip), Arc::new(placed)]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            let id = group.id;
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "effect: {effect}");
         }
     }
 
