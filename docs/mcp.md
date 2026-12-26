@@ -438,8 +438,8 @@ have the height of the first mapped character's artboard, and art that is too
 tall for them is made smaller. It returns
 `characters` (each with `character`, the artboard's zero-based `index` and the
 art's `id`), the `scale` in percent, and `issues`, what
-`document.auditFontOutlines` finds in the new characters. When they could not
-be checked, `warning` says why. When the characters can be added, typing in
+`document.auditFontOutlines` finds in the new characters with the saved font
+features. When all or a part of that check could not run, `warning` says why. When the characters can be added, typing in
 progress ends first, as an undo step of its own, and they are checked again: the
 typing stays when the finished text then makes the command report an error. The
 command reports an error, adds no character and moves no art when the counts

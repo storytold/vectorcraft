@@ -447,6 +447,8 @@ fn the_new_characters_are_checked_with_the_saved_font_features() {
         (json!({"weightMasters": "A=B"}), Some("contour counts"), None),
         (json!({"weightMasters": ""}), None, None),
         (json!({"weightMasters": 1}), None, Some("weightMasters must be text.")),
+        // Z has no artboard, so the weight masters are not compared.
+        (json!({"weightMasters": "A=Z"}), None, Some("Z")),
     ] {
         let mut s = session(600., 400.);
         s.edit("Font settings", |d, _| {
@@ -460,7 +462,9 @@ fn the_new_characters_are_checked_with_the_saved_font_features() {
         let found: Vec<_> = reply["issues"].as_array().unwrap().iter().map(|found| found["message"].as_str().unwrap()).collect();
         assert_eq!(found.is_empty(), issue.is_none(), "{features}: {reply}");
         assert!(issue.is_none_or(|issue| found.iter().any(|found| found.contains(issue))), "{features}: {reply}");
-        assert_eq!(reply["warning"].as_str(), warning, "{features}: {reply}");
+        let said = reply["warning"].as_str();
+        assert_eq!(said.is_some(), warning.is_some(), "{features}: {reply}");
+        assert!(warning.is_none_or(|warning| said.is_some_and(|said| said.contains(warning))), "{features}: {reply}");
     }
 }
 

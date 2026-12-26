@@ -445,7 +445,10 @@ fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
     let count = characters.len().to_string();
     let mut unfinished: Vec<&str> = made["issues"].as_array().into_iter().flatten().filter_map(|issue| issue["character"].as_str()).collect();
     unfinished.dedup();
-    if let Some(warning) = made["warning"].as_str() {
+    // Issues say that the characters were checked, though a check of the font settings may not have run.
+    if unfinished.is_empty()
+        && let Some(warning) = made["warning"].as_str()
+    {
         return Ok(crate::i18n::fmt(
             tl!("Characters added: {count}. They could not be checked: {reason}"),
             &[("count", &count), ("reason", warning)],
