@@ -3757,22 +3757,286 @@ fn objects_after_a_clipping_group_keep_their_transparency() {
     }
 }
 
-#[test]
-fn opacity_masks_on_layers_are_reported_left_out() {
+/// A 200 × 100 document whose one layer holds two squares, clipped by a third named `Edge` when
+/// `clip`, and has an opacity mask whose art, a gray square, has an opacity mask of its own.
+fn masked_layer(clip: bool) -> Document {
     let mut doc = Document::new(200.0, 100.0);
-    let layer = doc.layers[0].id;
-    let n = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
-    doc.insert(Some(layer), usize::MAX, n).unwrap();
-    let art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::gray(0.5));
-    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
-    // A disabled one too.
-    if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {
-        m.disabled = true;
+    if clip {
+        let edge = clipping(&mut doc, shapes::rectangle(Rect::new(30.0, 15.0, 120.0, 70.0)));
+        put(&mut doc, named(edge, "Edge"));
     }
+    for (r, c) in [(Rect::new(10.0, 10.0, 90.0, 60.0), Color::rgb(1.0, 0.0, 0.0)), (Rect::new(60.0, 30.0, 150.0, 90.0), Color::rgb(0.0, 0.0, 1.0))] {
+        let n = square(&mut doc, r, c);
+        put(&mut doc, n);
+    }
+    let mut gray = square(&mut doc, Rect::new(20.0, 20.0, 110.0, 80.0), Color::gray(0.7));
+    let inner = square(&mut doc, Rect::new(45.0, 5.0, 130.0, 90.0), Color::gray(0.4));
+    gray.extras_mut().mask = Some(Box::new(OpacityMask::new(inner, true)));
+    let layer = Arc::make_mut(&mut doc.layers[0]);
+    if let NodeKind::Layer { clip: clips, .. } = &mut layer.kind {
+        *clips = clip;
+    }
+    layer.extras_mut().mask = Some(Box::new(OpacityMask::new(gray, true)));
+    doc
+}
+
+/// `doc` written and read by an app that doesn't know the entries that mark a masked layer's art and
+/// the sublayers in it.
+fn read_without_layer_marks(doc: &Document) -> Document {
+    let text = program(doc);
+    assert!(text.contains("%_1 /Bool (VectorCraftLayerMask) ,\n"), "{text}");
+    let unknown = text.replace("VectorCraftLayerMask", "OtherLayerMask").replace("VectorCraftSublayer", "OtherSublayer");
+    crate::ai_alone(unknown.as_bytes()).unwrap().0
+}
+
+/// A layer's opacity mask comes back on the layer with its settings, its art and the mask on that
+/// art, and the layer's objects directly on the layer. An app that knows masks on groups only opens
+/// the layer with one masked group, which draws the same.
+#[test]
+fn a_layer_keeps_its_opacity_mask() {
+    // Clip, Invert Mask, disabled, linked.
+    for (clip, invert, disabled, linked) in
+        [(true, false, false, true), (false, false, false, true), (true, true, false, true), (false, true, false, false), (true, false, true, true)]
+    {
+        let what = format!("clip {clip}, invert {invert}, disabled {disabled}, linked {linked}");
+        let mut doc = masked_layer(false);
+        if let Some(m) = Arc::make_mut(&mut doc.layers[0]).extras_mut().mask.as_mut() {
+            (m.clip, m.invert, m.disabled, m.linked) = (clip, invert, disabled, linked);
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.layers.len(), 1, "{what}");
+        same_lines(&all_looks(&back), &all_looks(&doc));
+        same_lines(&lines(&back), &lines(&doc));
+        same_picture(&back, &doc, &what);
+        // The mask on the mask's art, inside the mask's own lines.
+        let art = &back.layers[0].extras().mask.as_ref().unwrap().art;
+        assert!(art.extras().mask.as_ref().is_some_and(|m| m.clip && m.linked && !m.invert && !m.disabled), "{what}: {art:?}");
+
+        let elsewhere = read_without_layer_marks(&doc);
+        let [group] = elsewhere.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:?}", all_looks(&elsewhere)) };
+        assert!(elsewhere.layers[0].extras().mask.is_none() && group.extras().mask.is_some(), "{what}");
+        same_picture(&elsewhere, &doc, &what);
+    }
+}
+
+/// The layer's own state stays beside its opacity mask: hidden, locked, a template, see-through in a
+/// blending mode, isolated, and a clipping layer.
+#[test]
+fn a_masked_layer_keeps_its_own_state() {
+    type State = (&'static str, fn(&mut Node));
+    let states: [State; 5] = [
+        ("plain", |_| {}),
+        ("hidden", |l| l.visible = false),
+        ("locked", |l| l.locked = true),
+        ("template", |l| {
+            if let NodeKind::Layer { template, .. } = &mut l.kind {
+                *template = true;
+            }
+        }),
+        ("see-through", |l| (l.opacity, l.blend, l.isolate, l.knockout) = (0.5, BlendMode::Multiply, true, Knockout::On)),
+    ];
+    for clip in [false, true] {
+        for (what, set) in states {
+            let mut doc = masked_layer(clip);
+            set(Arc::make_mut(&mut doc.layers[0]));
+            let back = read_back(&doc);
+            let (read, layer) = (&back.layers[0], &doc.layers[0]);
+            assert_eq!((read.visible, read.locked, read.is_template()), (layer.visible, layer.locked, layer.is_template()), "{what}, clip {clip}");
+            same_lines(&all_looks(&back), &all_looks(&doc));
+            same_picture(&back, &doc, what);
+            same_picture(&read_without_layer_marks(&doc), &doc, what);
+        }
+    }
+}
+
+/// The sublayers of a masked layer, which are written as groups, come back as sublayers with their
+/// names, settings, state, opacity masks and visibility variables, at any depth. An app that doesn't
+/// know the entries of their settings opens them as groups that draw the same.
+#[test]
+fn the_sublayers_of_a_masked_layer_come_back() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    let mut doc = masked_layer(false);
+    let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Custom([10, 200, 30]));
+    let hidden = square(&mut doc, Rect::new(30.0, 30.0, 50.0, 50.0), Color::BLACK);
+    *inner.children_mut().unwrap() = vec![Arc::new(hidden)];
+    inner.visible = false;
+    let mut notes = see_through(Node::layer(doc.alloc_id(), "Notes (1)", LayerColor::Preset(5)), 0.5, BlendMode::Multiply);
+    let green = square(&mut doc, Rect::new(25.0, 25.0, 80.0, 75.0), Color::rgb(0.0, 1.0, 0.0));
+    *notes.children_mut().unwrap() = vec![Arc::new(green), Arc::new(inner)];
+    if let NodeKind::Layer { printable, preview, dim_images, .. } = &mut notes.kind {
+        (*printable, *preview, *dim_images) = (false, false, Some(30));
+    }
+    notes.locked = true;
+    let mask = square(&mut doc, Rect::new(25.0, 25.0, 60.0, 75.0), Color::gray(0.5));
+    notes.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    let id = notes.id;
+    put(&mut doc, notes);
+    doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+    doc.variables.bind(id, "show");
+
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|x| x == writer::LAYER_MASKS), "{:?}", out.warnings);
+    assert_eq!(out.warnings, [writer::MASKED_SUBLAYERS]);
+    let back = read_back(&doc);
+    same_lines(&all_looks(&back), &all_looks(&doc));
+    same_lines(&lines(&back), &lines(&doc));
+    same_picture(&back, &doc, "sublayers");
+    assert_eq!(back.variables.objects_of("show"), [back.layers[0].children().unwrap()[2].id]);
+
+    let elsewhere = read_without_layer_marks(&doc);
+    let group = &elsewhere.layers[0].children().unwrap()[0];
+    assert!(matches!(group.children().unwrap()[2].kind, NodeKind::Group { .. }), "{:?}", all_looks(&elsewhere));
+    same_picture(&elsewhere, &doc, "sublayers as groups");
+}
+
+/// Layers that aren't in the group of a masked layer's art itself stay what they are: a sublayer that
+/// Crop Marks put in a group with its marks, and a sublayer in the art of the layer's mask.
+#[test]
+fn layers_deeper_in_a_masked_layer_stay_layers() {
+    let holder = |doc: &mut Document| {
+        let mut n = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(2));
+        let art = square(doc, Rect::new(40.0, 40.0, 70.0, 60.0), Color::gray(0.5));
+        *n.children_mut().unwrap() = vec![Arc::new(art)];
+        if let NodeKind::Layer { printable, .. } = &mut n.kind {
+            *printable = false;
+        }
+        n
+    };
+    let unprinted = |n: &Node| {
+        let mut found = 0;
+        n.walk(&mut |n| found += usize::from(matches!(n.kind, NodeKind::Layer { printable: false, color: LayerColor::Preset(2), .. })));
+        found
+    };
+    let mut doc = masked_layer(false);
+    let mut marked = holder(&mut doc);
+    let marks = vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+    marked.appearance.effects.push(marks);
+    put(&mut doc, marked);
+    let back = read_back(&doc);
+    assert!(back.layers[0].extras().mask.is_some(), "{:?}", all_looks(&back));
+    let with_marks = &back.layers[0].children().unwrap()[2];
+    assert!(matches!(with_marks.kind, NodeKind::Group { .. }), "{:?}", all_looks(&back));
+    assert_eq!(unprinted(with_marks), 1, "beside its crop marks: {:?}", all_looks(&back));
+
+    let mut doc = masked_layer(false);
+    let in_mask = holder(&mut doc);
+    let more = square(&mut doc, Rect::new(10.0, 10.0, 40.0, 40.0), Color::gray(0.8));
+    let art = group(&mut doc, vec![more, in_mask], false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    let text = program(&doc);
+    assert!(text.contains("%_%AI5_BeginLayer\n") && !text.contains("VectorCraftSublayer"), "{text}");
+}
+
+/// A layer in the art of an opacity mask keeps its own opacity mask and its sublayers.
+#[test]
+fn a_masked_layer_in_an_opacity_masks_art_keeps_its_mask() {
+    let mut doc = masked_layer(false);
+    let shade = |doc: &mut Document, x: f64, gray: f32| square(doc, Rect::new(x, 10.0, x + 40.0, 80.0), Color::gray(gray));
+    let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(2));
+    *sub.children_mut().unwrap() = vec![Arc::new(shade(&mut doc, 60.0, 0.9))];
+    let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(1));
+    *inner.children_mut().unwrap() = vec![Arc::new(shade(&mut doc, 40.0, 0.6)), Arc::new(sub)];
+    let of_inner = shade(&mut doc, 50.0, 0.5);
+    inner.extras_mut().mask = Some(Box::new(OpacityMask::new(of_inner, true)));
+    let more = shade(&mut doc, 10.0, 0.8);
+    let art = group(&mut doc, vec![more, inner], false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+
+    let back = read_back(&doc);
+    let art = |doc: &Document| {
+        let mut out = vec![];
+        looks(std::slice::from_ref(&doc.layers[0].extras().mask.as_ref().unwrap().art), 0, &mut out);
+        out
+    };
+    same_lines(&art(&back), &art(&doc));
+    same_picture(&back, &doc, "a masked layer in a mask");
+}
+
+/// A layer nested too deep in opacity masks for its own to be written is written as one without a mask: its
+/// sublayer stays a layer.
+#[test]
+fn a_layer_nested_too_deep_for_its_opacity_mask_keeps_its_sublayers() {
+    for (levels, kept) in [(writer::MAX_NEST - 1, true), (writer::MAX_NEST, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let shade = |doc: &mut Document| square(doc, Rect::new(10.0, 10.0, 50.0, 80.0), Color::gray(0.6));
+        let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(2));
+        *sub.children_mut().unwrap() = vec![Arc::new(shade(&mut doc))];
+        let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(1));
+        *inner.children_mut().unwrap() = vec![Arc::new(sub)];
+        inner.extras_mut().mask = Some(Box::new(OpacityMask::new(shade(&mut doc), true)));
+        let mut n = group(&mut doc, vec![inner], false);
+        for _ in 0..levels {
+            let mut owner = shade(&mut doc);
+            owner.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+            n = owner;
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let warned = |w: &str| out.warnings.iter().any(|x| x == w);
+        assert_eq!((warned(writer::DEEP_MASKS), warned(writer::MASKED_SUBLAYERS)), (!kept, kept), "{levels} deep: {:?}", out.warnings);
+        let program = String::from_utf8(out.program).unwrap();
+        assert!(program.contains("(Inner) Ln"), "{levels} deep");
+        assert_eq!(program.contains("(Sub) Ln"), !kept, "{levels} deep: the sublayer is a layer");
+    }
+}
+
+/// An empty layer keeps its opacity mask, and so does one whose clipping object is a group, whose art
+/// is cut to that object with a warning, as it is on a layer without a mask.
+#[test]
+fn a_masked_layer_without_art_or_a_clipping_path_keeps_its_mask() {
+    let mut empty = masked_layer(false);
+    Arc::make_mut(&mut empty.layers[0]).children_mut().unwrap().clear();
+    let back = read_back(&empty);
+    same_lines(&all_looks(&back), &all_looks(&empty));
+
+    let mut doc = masked_layer(true);
+    let edge = doc.layers[0].children().unwrap()[0].as_ref().clone();
+    let by_group = group(&mut doc, vec![edge], false);
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0] = Arc::new(by_group);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::CLIPPING]);
+    let back = read_back(&doc);
+    assert!(back.layers[0].extras().mask.is_some(), "{:?}", all_looks(&back));
+    same_picture(&back, &doc, "clipped by a group");
+}
+
+/// A masked layer with a fill of its own, or with an effect that moves its art, draws through its opacity
+/// mask once.
+#[test]
+fn a_masked_layer_with_a_look_of_its_own_draws_through_its_mask() {
+    for (what, moved) in [("a fill", false), ("a Transform effect", true)] {
+        let mut doc = masked_layer(false);
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        if moved {
+            let params = serde_json::json!({"copies": 0, "moveH": 15.0});
+            layer.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        } else {
+            layer.appearance.set_fill(solid(Color::rgb(0.0, 1.0, 0.0)));
+        }
+        let back = read_back(&doc);
+        let mut masks = 0;
+        back.walk(|n| masks += usize::from(n.extras().mask.is_some()));
+        assert_eq!(masks, 1, "{what}: {:?}", all_looks(&back));
+        same_picture(&back, &doc, what);
+    }
+}
+
+/// A layer without an opacity mask, and a sublayer in it, are written without a group around their art.
+#[test]
+fn a_layer_without_an_opacity_mask_has_no_group_around_its_art() {
+    let mut doc = masked_layer(false);
+    Arc::make_mut(&mut doc.layers[0]).extras_mut().mask = None;
+    let mut sub = Node::layer(doc.alloc_id(), "Sub", LayerColor::Preset(1));
+    let n = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    *sub.children_mut().unwrap() = vec![Arc::new(n)];
+    put(&mut doc, sub);
+    let text = program(&doc);
+    assert_eq!(text.matches("%AI5_BeginLayer\n").count(), 2, "{text}");
+    let layers = text.split_once("%AI5_BeginLayer\n").unwrap().1;
+    assert!(!layers.contains("\nu\n") && !text.contains("VectorCraftLayerMask") && !text.contains("VectorCraftSublayer"), "{layers}");
 }
 
 /// A fill of `paint` at `opacity` in `blend`.
@@ -10384,7 +10648,9 @@ fn paragraph_styles_the_reader_would_not_take_are_reported() {
 #[test]
 fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
     use serde_json::json;
-    use vectorcraft_doc::{ParaDirection, ParaStyle};
+    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, ParaDirection, ParaStyle, SingleWordJustify, TabAlign, TabStop};
+    let stop = |position: f64, align: TabAlign, leader: &str, align_on: char| TabStop { position, align, leader: leader.into(), align_on };
+    let leading = JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() };
     for (attrs, set) in [
         (json!({"roman_hanging": true, "left_indent": 7.0, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
         (
@@ -10394,11 +10660,119 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
         (json!({"left_indent": "wide", "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 1e9, "space_after": 4.0}), json!({"space_after": 4.0})),
         (json!({"left_indent": 7.0, "no_such_attribute": 1, "space_after": 4.0}), json!({"left_indent": 7.0, "space_after": 4.0})),
+        (json!({"tabs": [stop(30.0, TabAlign::Right, ". ", '.')]}), json!({"tabs": [stop(30.0, TabAlign::Right, "", '.')]})),
+        (json!({"tabs": [stop(40.0, TabAlign::Decimal, "", ',')]}), json!({"tabs": [stop(40.0, TabAlign::Decimal, "", '.')]})),
+        (
+            json!({"justification": JustificationOptions { single_word: SingleWordJustify::AlignLeft, ..leading.clone() }}),
+            json!({"justification": leading}),
+        ),
+        (
+            json!({"hyphenation": HyphenationOptions { words_longer_than: 26, after_first: 2, ..HyphenationOptions::default() }}),
+            json!({"hyphenation": HyphenationOptions { after_first: 2, ..HyphenationOptions::default() }}),
+        ),
     ] {
         let doc = in_paragraph_styles((200.0, 100.0), &[("Body", attrs.clone())], &[ParaStyle::default()]);
         assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{attrs}");
         assert_eq!(set_attributes(&read_back(&doc).para_styles, "Body"), numbers(&set), "{attrs}");
     }
+    // The warning lists the options and tab stops as held.
+    for held in ["hyphenation on or off and its options", "justification spacing and auto leading", "tab stops (without leaders"] {
+        assert!(writer::PARAGRAPH_STYLES.contains(held), "{held}: {}", writer::PARAGRAPH_STYLES);
+    }
+}
+
+/// The hyphenation options, justification options and tab stops of a paragraph style that differ from
+/// the ones paragraphs start with.
+fn paragraph_options() -> (vectorcraft_doc::HyphenationOptions, vectorcraft_doc::JustificationOptions, Vec<vectorcraft_doc::TabStop>) {
+    use vectorcraft_doc::{HyphenationOptions, JustificationOptions, TabAlign, TabStop};
+    let stop = |position: f64, align: TabAlign| TabStop { position, align, leader: String::new(), align_on: '.' };
+    (
+        HyphenationOptions { words_longer_than: 8, after_first: 2, before_last: 4, hyphen_limit: 3, zone: 36.5, capitalized: false },
+        JustificationOptions {
+            word_spacing: [75.0, 110.5, 250.0],
+            letter_spacing: [-5.0, 2.25, 25.0],
+            glyph_scaling: [97.0, 101.0, 103.0],
+            auto_leading: 145.0,
+            ..JustificationOptions::default()
+        },
+        vec![stop(12.5, TabAlign::Left), stop(30.0, TabAlign::Center), stop(48.0, TabAlign::Right), stop(60.0, TabAlign::Decimal)],
+    )
+}
+
+/// Paragraphs without the hyphenation options, justification options and tab stops that their style
+/// sets keep none, in a style that follows a Normal style with them too, and under that Normal style
+/// alone. A paragraph with its style's writes none of its own, and one with others keeps those.
+#[test]
+fn paragraphs_keep_their_options_and_tab_stops_over_a_style_that_sets_others() {
+    use serde_json::json;
+    use vectorcraft_doc::{HyphenationOptions, ParaStyle, TabAlign, TabStop};
+    let (hyphenation, justification, tabs) = paragraph_options();
+    let set = json!({"hyphenation": hyphenation, "justification": justification, "tabs": tabs});
+    let full = ParaStyle { hyphenation, justification, tabs, ..ParaStyle::default() };
+    let other = ParaStyle {
+        hyphenation: HyphenationOptions { hyphen_limit: 1, ..HyphenationOptions::default() },
+        tabs: vec![TabStop { position: 20.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
+        ..ParaStyle::default()
+    };
+    let linked = |p: &ParaStyle| ParaStyle { style_name: Some("Body".into()), ..p.clone() };
+    let held = |p: &ParaStyle| (p.style_name.clone(), numbers(&json!([p.hyphenation, p.justification, p.tabs])));
+    for (styles, indent) in [
+        // The style sets them.
+        (vec![("Body", set.clone())], 0.0),
+        // Normal sets them, and the style follows it.
+        (vec![(NORMAL_PARAGRAPH, set), ("Body", json!({"left_indent": 5.0}))], 5.0),
+    ] {
+        let normal = styles[0].0;
+        let body = |p: &ParaStyle| ParaStyle { left_indent: indent, ..linked(p) };
+        let paras = [body(&full), body(&ParaStyle::default()), body(&other), ParaStyle::default(), other.clone()];
+        let doc = in_paragraph_styles((200.0, 100.0), &styles, &paras);
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{normal}: {warnings:?}");
+        let read = first_type(&read_back(&doc)).paragraph_styles();
+        assert_eq!(read.iter().map(held).collect::<Vec<_>>(), paras.iter().map(held).collect::<Vec<_>>(), "{normal}");
+        // Only the sheet that sets them writes them.
+        let decoded = text_document(&program(&doc));
+        for key in ["/7 1.45 ", "/10 8 ", "/14 36.5 ", "/0 12.5 "] {
+            assert_eq!(decoded.matches(key).count(), 1, "{normal}: {key}: {decoded}");
+        }
+    }
+}
+
+/// The tab stops of a document's paragraph styles are written up to the number that the reader reads
+/// of them all, Normal's counted again for each style that has them. A style whose own stops are past
+/// it is written without them, one that can't have Normal's either is left out, and both are reported.
+#[test]
+fn paragraph_style_tab_stops_past_the_readers_limit_are_reported() {
+    use crate::import::{MAX_PARA_STYLE_TABS, MAX_TABS};
+    use serde_json::json;
+    use vectorcraft_doc::{ParaStyle, TabAlign, TabStop};
+    let stop = |i: usize| TabStop { position: i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+    let stops = |n: usize| (0..n).map(stop).collect::<Vec<_>>();
+    let with = |styles: &[(&str, serde_json::Value)]| in_paragraph_styles((200.0, 100.0), styles, &[ParaStyle::default()]);
+    let filled = MAX_PARA_STYLE_TABS / MAX_TABS;
+    let names: Vec<String> = (0..=filled).map(|i| format!("S{i}")).collect();
+    let count = |doc: &Document, name: &str| paragraph_style_attr(doc, name, "tabs").as_array().unwrap().len();
+
+    // The last style is one stop past the limit: only it loses its stops.
+    let mut styles: Vec<_> = names.iter().take(filled).map(|n| (n.as_str(), json!({"tabs": stops(MAX_TABS)}))).collect();
+    let within = with(&styles);
+    assert!(export_ai_editing(&within, &opts()).unwrap().warnings.is_empty());
+    assert_eq!(count(&read_back(&within), &names[filled - 1]), MAX_TABS);
+    styles.push((names[filled].as_str(), json!({"tabs": stops(1), "left_indent": 5.0})));
+    let past = with(&styles);
+    assert_eq!(export_ai_editing(&past, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES]);
+    let back = read_back(&past);
+    assert_eq!(count(&back, &names[filled - 1]), MAX_TABS);
+    assert_eq!(set_attributes(&back.para_styles, &names[filled]), numbers(&json!({"left_indent": 5.0})));
+
+    // Under a Normal with as many stops as a paragraph can have, the last style would have them again.
+    let mut styles: Vec<_> = names.iter().take(filled).map(|n| (n.as_str(), json!({"left_indent": 5.0}))).collect();
+    styles.push((NORMAL_PARAGRAPH, json!({"tabs": stops(MAX_TABS)})));
+    let doc = with(&styles);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES]);
+    let back = read_back(&doc);
+    assert_eq!((back.para_styles.len(), count(&back, NORMAL_PARAGRAPH)), (filled, MAX_TABS));
+    assert_eq!(paragraph_style_names(&back).last().copied(), Some(names[filled - 2].as_str()));
 }
 
 /// A paragraph style comes back with the attributes it sets and no others, each alone, so that
@@ -10407,8 +10781,17 @@ fn paragraph_style_attributes_the_data_cant_hold_are_reported() {
 #[test]
 fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
     use serde_json::json;
-    use vectorcraft_doc::{Burasagari, Kinsoku, KinsokuShoriType, ParaDirection};
+    use vectorcraft_doc::{Burasagari, HyphenationOptions, JustificationOptions, Kinsoku, KinsokuShoriType, ParaDirection};
+    let (hyphenation, justification, tabs) = paragraph_options();
+    let same = |name: &'static str, attrs: serde_json::Value| (name, attrs.clone(), attrs);
     let styles = [
+        same("Hyphenation", json!({"hyphenation": HyphenationOptions { zone: 18.0, ..HyphenationOptions::default() }})),
+        same("Default hyphenation", json!({"hyphenation": HyphenationOptions::default()})),
+        same("Justification", json!({"justification": JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() }})),
+        same("Default justification", json!({"justification": JustificationOptions::default()})),
+        same("Tabs", json!({"tabs": tabs[1..]})),
+        same("No tabs", json!({"tabs": []})),
+        same("All", json!({"hyphenation": hyphenation, "justification": justification, "tabs": tabs})),
         ("Justify", json!({"justify": "Center"}), json!({"justify": "Center"})),
         ("First", json!({"first_line_indent": 5.0}), json!({"first_line_indent": 5.0})),
         ("Left", json!({"left_indent": 6.0}), json!({"left_indent": 6.0})),
@@ -10424,8 +10807,10 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         ("None", json!({}), json!({})),
     ];
     let mut defs: Vec<_> = styles.iter().map(|(name, set, _)| (*name, set.clone())).collect();
-    // Normal's own space after differs from the 0 that After sets.
-    defs.push((NORMAL_PARAGRAPH, json!({"space_after": 9.0})));
+    // Normal's own space after differs from the 0 that After sets, and its options and tab stops from
+    // the defaults that styles set.
+    let normal = json!({"space_after": 9.0, "hyphenation": hyphenation, "justification": justification, "tabs": tabs});
+    defs.push((NORMAL_PARAGRAPH, normal.clone()));
     let mut doc = Document::new(200.0, 100.0);
     add_rect(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
     let page = doc.clone();
@@ -10436,7 +10821,10 @@ fn a_paragraph_style_comes_back_setting_only_what_it_sets() {
         for (name, _, set) in &styles {
             assert_eq!(set_attributes(&back.para_styles, name), numbers(set), "{form}: {name}");
         }
-        assert_eq!(paragraph_style_attr(&back, NORMAL_PARAGRAPH, "space_after"), json!(9.0), "{form}");
+        let read = set_attributes(&back.para_styles, NORMAL_PARAGRAPH);
+        for (key, value) in normal.as_object().unwrap() {
+            assert_eq!(read[key], numbers(value), "{form}: Normal's {key}");
+        }
     }
 }
 
@@ -10535,9 +10923,12 @@ fn paragraph_styles_come_back_without_type() {
     // The first font, which the character attributes stories start from name, isn't the hidden
     // characters'.
     assert_eq!(text_document(&program(&doc)).matches("/CoolTypeFont").count(), 2);
-    let back = read_back(&with(&[(NORMAL_PARAGRAPH, json!({"space_after": 2.0}))]));
-    assert_eq!(paragraph_style_attr(&back, NORMAL_PARAGRAPH, "space_after"), json!(2.0));
-    for styles in [vec![], vec![(NORMAL_PARAGRAPH, json!({"space_after": 0.0}))]] {
+    let (_, _, tabs) = paragraph_options();
+    for (key, value) in [("space_after", json!(2.0)), ("tabs", json!(tabs))] {
+        let back = read_back(&with(&[(NORMAL_PARAGRAPH, json!({key: value}))]));
+        assert_eq!(numbers(&paragraph_style_attr(&back, NORMAL_PARAGRAPH, key)), numbers(&value), "{key}");
+    }
+    for styles in [vec![], vec![(NORMAL_PARAGRAPH, json!({"space_after": 0.0}))], vec![(NORMAL_PARAGRAPH, json!({"tabs": []}))]] {
         assert_eq!(text_document(&program(&with(&styles))), "", "{styles:?}");
     }
 }
@@ -10700,6 +11091,8 @@ fn character_styles_the_reader_would_not_take_are_reported() {
         // Written without its whole turn.
         (json!({"rotation": 400.0}), vec!["rotation"]),
         (json!({"akiLeft": 5000.0, "akiRight": 20.0}), vec!["akiRight"]),
+        // A language the data has no number for.
+        (json!({"language": "hr", "tracking": 5.0}), vec!["tracking"]),
         // A stroke's attributes without a stroke.
         (json!({"stroke_width": 2.0}), vec![]),
         (json!({"stroke_cap": "Round"}), vec![]),
@@ -10769,6 +11162,9 @@ fn a_character_style_comes_back_setting_only_what_it_sets() {
         (json!({"tateChuYoko": true}), json!({"tateChuYoko": true, "standardVerticalRoman": false})),
         (json!({"standardVerticalRoman": true}), json!({"tateChuYoko": false, "standardVerticalRoman": true})),
         (json!({"tateChuYoko": false}), json!({"tateChuYoko": false, "standardVerticalRoman": false})),
+        same(json!({"language": "de"})),
+        // The default language, which the data has a number for.
+        (json!({"language": null}), json!({"language": "en-US"})),
         same(json!({"akiLeft": 0.0})),
         same(json!({"akiRight": 500.0})),
         same(json!({"stroke_width": 3.0})),
@@ -10778,7 +11174,7 @@ fn a_character_style_comes_back_setting_only_what_it_sets() {
         same(json!({"overprint_stroke": false})),
     ];
     let normal = json!({
-        "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
+        "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "language": "fr", "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
         "stroke_cap": LineCap::Round, "overprint_stroke": true,
     });
     let names: Vec<String> = (0..styles.len()).map(|i| format!("Style {i}")).collect();
@@ -10855,6 +11251,36 @@ fn type_keeps_its_attributes_over_a_character_style_that_sets_others() {
         for key in ["/10 30.0 ", "/49 100.0 ", "/50 50.0 ", "/60 true "] {
             assert_eq!(decoded.matches(key).count(), writers, "{normal}: {key}: {decoded}");
         }
+    }
+}
+
+/// Type in a style with a language, or that follows a Normal style with one, writes a language only
+/// where its own differs. Type in the default language comes back in English: USA, the same
+/// language, and not in its style's; without a style that sets one, it writes none.
+#[test]
+fn type_keeps_its_language_over_a_character_style_that_sets_another() {
+    use serde_json::json;
+    use vectorcraft_doc::CharStyle;
+    let run = |style: Option<&str>, language: Option<&str>| CharStyle {
+        style_name: style.map(Into::into),
+        language: language.map(Into::into),
+        ..CharStyle::default()
+    };
+    let body = Some("Body");
+    let runs = [run(body, Some("de")), run(body, Some("it")), run(body, None), run(None, None)];
+    let german = json!({"language": "de"});
+    for (styles, read, defaults) in [
+        (vec![("Body", german.clone())], [Some("de"), Some("it"), Some("en-US"), None], 1),
+        (vec![(NORMAL_CHARACTER, german), ("Body", json!({}))], [Some("de"), Some("it"), Some("en-US"), Some("en-US")], 2),
+    ] {
+        let doc = in_character_styles((200.0, 100.0), &styles, runs.to_vec());
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        assert!(warnings.is_empty(), "{}: {warnings:?}", styles[0].0);
+        let back = first_type(&read_back(&doc));
+        assert_eq!(back.runs.iter().map(|r| r.style.language.as_deref()).collect::<Vec<_>>(), read, "{}", styles[0].0);
+        let decoded = text_document(&program(&doc));
+        // The sheet writes German, and the runs only the others.
+        assert_eq!(["/38 4 ", "/38 7 ", "/38 0 "].map(|key| decoded.matches(key).count()), [1, 1, defaults], "{}: {decoded}", styles[0].0);
     }
 }
 

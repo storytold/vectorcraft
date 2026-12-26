@@ -834,11 +834,12 @@ fn use_palette(data: &[u8], doc: &mut Document, names: &mut ai::Names) -> bool {
         doc.patterns.push(p);
     }
     let named = |name: &str| swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|s| s.name == name);
+    // An ink that took a default swatch's place may be in a color group.
     let art: Vec<_> =
-        doc.swatches.iter().filter(|s| (s.spot || matches!(s.paint, vectorcraft_color::Paint::Pattern { .. })) && !named(&s.name)).cloned().collect();
+        doc.swatches_iter().filter(|s| (s.spot || matches!(s.paint, vectorcraft_color::Paint::Pattern { .. })) && !named(&s.name)).cloned().collect();
     // The palette has a spot swatch that tints another one as a plain color: the art's ink of its
     // name takes its place, so that the art keeps its plate.
-    let inks: HashMap<&str, &vectorcraft_color::Swatch> = doc.swatches.iter().filter(|s| s.spot).map(|s| (s.name.as_str(), s)).collect();
+    let inks: HashMap<&str, &vectorcraft_color::Swatch> = doc.swatches_iter().filter(|s| s.spot).map(|s| (s.name.as_str(), s)).collect();
     let plain: Vec<_> = swatches
         .iter_mut()
         .chain(groups.iter_mut().flat_map(|g| &mut g.swatches))

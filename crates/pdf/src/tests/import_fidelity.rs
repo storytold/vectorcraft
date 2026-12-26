@@ -1297,24 +1297,39 @@ fn a_fill_and_a_stroke_blend_as_their_group_does() {
     assert_eq!(found, [(Normal, vec![Normal, Multiply])]);
 }
 
-/// Each run of objects takes a copy of the mask's art out of the objects of the import, of which half stay
-/// for the art the file draws. Without room for the copies the objects share one mask, which the import
-/// says, and none is left out.
+/// `bytes` opened by an import of at most `limit` objects, and a quarter as many more that only mask
+/// objects one by one.
+fn read_within(limit: usize, bytes: &[u8]) -> ImportReport {
+    let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
+    let r = crate::import::read(bytes, &ImportOptions::default());
+    crate::import::TEST_MAX_OBJECTS.set(old);
+    r.unwrap()
+}
+
+/// Does the import say that objects that overlap share a soft mask?
+fn shares_a_mask(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("too many objects through soft masks"))
+}
+
+/// Does the import say that it left art out?
+fn leaves_out(r: &ImportReport) -> bool {
+    r.warnings.iter().any(|w| w.contains("left out"))
+}
+
+/// A soft mask of a group of five rectangles, six objects.
+fn five_rectangles() -> String {
+    (0..5).map(|i| format!("0.5 g {} 0 20 100 re f ", i * 20)).collect()
+}
+
+/// The copies of a soft mask for objects that overlap have a limit of their own. Without room for one the
+/// objects share a mask, which the import says, and none is left out.
 #[test]
 fn the_copies_of_a_soft_mask_for_objects_that_overlap_are_limited() {
-    // The mask: a group of five rectangles.
-    let mask: String = (0..5).map(|i| format!("0.5 g {} 0 20 100 re f ", i * 20)).collect();
+    let mask = five_rectangles();
     let copy = 6;
-    let within = |limit: usize, content: &str| {
-        let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
-        let r = crate::import::read(&under_soft_mask(&mask, content, &[]), &ImportOptions::default());
-        crate::import::TEST_MAX_OBJECTS.set(old);
-        r.unwrap()
-    };
-    let shared = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("too many objects through soft masks"));
-    let left_out = |r: &ImportReport| r.warnings.iter().any(|w| w.contains("left out"));
+    let within = |limit: usize, content: &str| read_within(limit, &under_soft_mask(&mask, content, &[]));
+    let (shared, left_out) = (shares_a_mask, leaves_out);
     let enough = (10..100).find(|&limit| painted_under_masks(&within(limit, OVERLAPPING).document) == [1, 1]).expect("room for a mask on each");
-    assert!(2 * copy <= enough / 2, "{enough}: half of the objects stay for the art");
     assert!(!shared(&within(enough, OVERLAPPING)));
     let short = within(enough - 1, OVERLAPPING);
     assert_eq!((painted_under_masks(&short.document), shared(&short), left_out(&short)), (vec![2], true, false));
@@ -1326,6 +1341,71 @@ fn the_copies_of_a_soft_mask_for_objects_that_overlap_are_limited() {
     let masks = painted_under_masks(&many.document);
     assert_eq!((masks.iter().sum::<usize>(), shared(&many), left_out(&many)), (200, true, false));
     assert!((2..=200 / copy).contains(&masks.len()), "{} masks", masks.len());
+}
+
+/// A see-through pattern stroke is an object of its own without the mask too, so it takes nothing from the
+/// limit of the copies.
+#[test]
+fn tiling_pattern_strokes_leave_room_for_separate_soft_masks() {
+    let content = "40 40 20 20 re f /Half gs /Pattern CS /P0 SCN 10 w 40 40 20 20 re S \
+                   75 75 15 15 re f 75 75 15 15 re S";
+    let bytes = under_soft_mask(&five_rectangles(), content, &["0 1 1 rg 0 0 20 20 re f"]);
+    // Each of the two splits costs six mask objects and one group.
+    let r = read_within(4 * 2 * (6 + 1), &bytes);
+    assert_eq!(painted_under_masks(&r.document), [1, 2, 1]);
+}
+
+/// The lower left corners of 60 squares of 5 pt, apart from each other.
+fn sixty_places() -> impl Iterator<Item = (usize, usize)> {
+    (0..60).map(|i| (4 + i % 12 * 8, 4 + i / 12 * 8))
+}
+
+/// Objects that overlap under a soft mask take copies of it, and those take nothing from the art drawn after
+/// them: a file whose art fits in the import opens whole.
+#[test]
+fn the_copies_of_a_soft_mask_for_objects_that_overlap_leave_no_art_out() {
+    let after: String = sixty_places().map(|(x, y)| format!("{x} {y} 5 5 re f ")).collect();
+    let page = |first: &str| under_soft_mask(&five_rectangles(), &format!("1 0 0 rg {first}{after}"), &[]);
+    let apart: String = (0..10).map(|i| format!("{} 80 5 5 re f ", 4 + i * 8)).collect();
+    let (apart, stacked) = (page(&apart), page(&"4 80 5 5 re f ".repeat(10)));
+    // The least limit at which the file opens whole when none of its objects overlap.
+    let limit = (10..200).find(|&limit| !leaves_out(&read_within(limit, &apart))).expect("room for the art");
+    let r = read_within(limit, &stacked);
+    let masks = painted_under_masks(&r.document);
+    assert_eq!((masks.iter().sum::<usize>(), leaves_out(&r)), (70, false), "{masks:?}");
+    assert!(masks.len() > 1, "some have a mask of their own");
+}
+
+/// A stroke that a soft mask keeps apart from the fill of its path is one more object, which takes nothing
+/// from the art drawn after it either. Those without room join the fill.
+#[test]
+fn the_strokes_a_soft_mask_keeps_apart_leave_no_art_out() {
+    let half = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> \
+                /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>";
+    let mask = format!("/ExtGState << /Soft << /SMask << /Type /Mask /S /Alpha /G {} 0 R >> >> >>", first_extra(1));
+    let one_opacity = |content: &str| one_page(&format!("/Soft gs {content}"), &mask, &[&stream(half, "/Half gs 0 0 100 100 re f")]);
+    let of_art = |content: &str| under_soft_mask(&five_rectangles(), content, &[]);
+    type Page<'a> = &'a dyn Fn(&str) -> Vec<u8>;
+    let pages: [(&str, Page<'_>); 2] = [("one opacity", &one_opacity), ("mask art", &of_art)];
+    for (case, page) in pages {
+        let drawn = |stroke: &str| -> Vec<u8> {
+            let squares = sixty_places().map(|(x, y)| (format!("{x} {y} 5 5 re f "), format!("{x} {y} 5 5 re S ")));
+            page(&squares.map(|(f, s)| if stroke.is_empty() { f } else { format!("{f}{stroke} {s}") }).collect::<String>())
+        };
+        let (filled, stroked) = (drawn(""), drawn("0 0 1 RG 1 w"));
+        // The least limit at which the file opens whole without its strokes.
+        let limit = (10..200).find(|&limit| !leaves_out(&read_within(limit, &filled))).expect("room for the fills");
+        let r = read_within(limit, &stroked);
+        let (mut fills, mut strokes, mut apart) = (0, 0, 0);
+        for n in all(&r.document) {
+            let (fill, stroke) = (n.appearance.fill().is_some(), n.appearance.stroke().is_some());
+            fills += usize::from(fill);
+            strokes += usize::from(stroke);
+            apart += usize::from(stroke && !fill);
+        }
+        assert_eq!((fills, strokes, leaves_out(&r), shares_a_mask(&r)), (60, 60, false, true), "{case}");
+        assert!(apart > 0, "{case}: some strokes are masked alone");
+    }
 }
 
 /// A pattern whose cell always draws the same is read only so often, also when some of what it paints

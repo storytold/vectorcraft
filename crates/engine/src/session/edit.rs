@@ -2403,12 +2403,7 @@ impl Session {
             }
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            // The preview already noted repeaterExtent if it was enabled by default.
-            let mut params = preview.1.clone();
-            if let Some(params) = params.as_object_mut() {
-                params.insert("repeaterExtent".into(), serde_json::json!(cmd::repeater_extent_option(&preview.1, false)));
-            }
-            Some(LastTransform::Each(params))
+            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
         } else {
             None
         };
@@ -3315,17 +3310,17 @@ fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
 
 /// Record the resolved preview options, omitting its targets so Transform Again uses the
 /// current selection and omitting Draw Behind so its copies are placed above. A given
-/// `repeaterExtent` is recorded as whether it applied.
+/// `repeaterExtent` is recorded as whether it applied, and without it each Repeater follows its own choice again.
 pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform> {
     let matrix = cmd::matrix_param(params, "matrix")?;
     let mut options = params.clone();
     if let Some(options) = options.as_object_mut() {
-        for key in ["matrix", "ids", "drawBehind"] {
+        for key in ["matrix", "ids", "drawBehind", "repeaterExtentDefault"] {
             options.remove(key);
         }
     }
-    if options.get("repeaterExtent").is_some() {
-        options["repeaterExtent"] = serde_json::json!(cmd::can_resize_repeater_extent(matrix) && cmd::repeater_extent_option(&options, false));
+    if let Some(on) = cmd::repeater_extent_option(&options) {
+        options["repeaterExtent"] = serde_json::json!(on && cmd::can_resize_repeater_extent(matrix));
     }
     Some(LastTransform::Matrix(matrix, options))
 }
