@@ -1,5 +1,5 @@
-//! Pathfinder panel operations on groups and compound shapes with a live Pathfinder effect: they
-//! take part as the shapes that effect leaves, as the canvas draws them.
+//! Pathfinder panel operations on groups and compound shapes with a live Pathfinder effect, a
+//! geometry effect or hidden members: they take part as the shapes that show, as the canvas draws them.
 
 use craft_geom::{Rect, shapes};
 use serde_json::json;
@@ -325,7 +325,8 @@ fn past_the_effects_budget_the_members_take_part() {
 }
 
 /// A clipping layer in a group takes part as its effect leaves it: the canvas combines the clipping
-/// path with the other members and does not clip the result.
+/// path with the other members and does not clip the result. With the other members hidden it is the
+/// shape of the clipping path.
 #[test]
 fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
     let mut s = session();
@@ -356,4 +357,512 @@ fn a_clipping_layers_effect_combines_its_clipping_path_with_the_members() {
     let n = run(&mut s, "unite").unwrap();
     assert_area(Ok(area(&n)), 15_000.0);
     assert_eq!(n.appearance.fill_paint(), blue());
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    assert_eq!(shape_count(&node(&s, g)), 3);
+    for id in [back, front] {
+        edit(&mut s, id, |n| n.visible = false);
+    }
+    assert_eq!(shape_count(&node(&s, g)), 1);
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "unite"), 6_000.0);
+}
+
+/// `ids` as one group without effects.
+fn plain_group(s: &mut Session, ids: &[NodeId]) -> NodeId {
+    select(s, ids);
+    s.execute("object.group", &json!({})).unwrap();
+    s.doc().unwrap().selection.objects[0]
+}
+
+/// Two overlapping shown bars from 0 to 150 in a group, with a yellow one from 25 to 300 in front of
+/// them that is hidden, in a hidden group of its own when `nested`.
+fn group_with_a_hidden_member(s: &mut Session, nested: bool) -> NodeId {
+    let (back, front) = (bar(s, 0.0, 100.0, red()), bar(s, 50.0, 150.0, blue()));
+    let mut hidden = bar(s, 25.0, 300.0, yellow());
+    if nested {
+        hidden = plain_group(s, &[hidden]);
+    }
+    let g = plain_group(s, &[back, front, hidden]);
+    edit(s, hidden, |n| n.visible = false);
+    g
+}
+
+/// A hidden member, or everything in a hidden group, takes no part in the panel's operations, and
+/// the panel does not count it. The result replaces the group in one undo step.
+#[test]
+fn hidden_members_take_no_part() {
+    for nested in [false, true] {
+        let mut s = session();
+        let g = group_with_a_hidden_member(&mut s, nested);
+        assert_eq!(shape_count(&node(&s, g)), 2, "nested: {nested}");
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        for (op, want, paint) in [("unite", 15_000.0, blue()), ("minusFront", 5_000.0, red())] {
+            select(&mut s, &[g]);
+            let n = run(&mut s, op).unwrap();
+            assert_area(Ok(area(&n)), want);
+            assert_eq!(n.appearance.fill_paint(), paint, "{op}, nested: {nested}");
+            assert!(s.doc().unwrap().doc.node(g).is_none(), "{op} replaces the group");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{op}, nested: {nested}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before, "{op}, nested: {nested}");
+        }
+        select(&mut s, &[g]);
+        let made = run(&mut s, "divide").unwrap();
+        let areas: Vec<f64> = made.children().unwrap().iter().map(|c| area(c).round()).collect();
+        assert_eq!(areas, [5_000.0; 3], "nested: {nested}");
+    }
+}
+
+/// A selected group or compound shape whose members are all hidden, and a selected hidden object, stay
+/// in the document beside the result, and alone they give an operation nothing to take.
+#[test]
+fn selected_art_that_is_all_hidden_stays() {
+    for kind in ["object", "group", "compound shape"] {
+        let mut s = session();
+        let (a, b) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue()));
+        let hidden = [bar(&mut s, 200.0, 300.0, yellow()), bar(&mut s, 250.0, 350.0, yellow())];
+        let kept = match kind {
+            "object" => hidden[0],
+            "group" => plain_group(&mut s, &hidden),
+            _ => {
+                select(&mut s, &hidden);
+                let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+                NodeId(made["id"].as_u64().unwrap())
+            }
+        };
+        for id in hidden {
+            edit(&mut s, id, |n| n.visible = false);
+        }
+        assert_eq!(shape_count(&node(&s, kept)), 0, "{kind}");
+        let before = s.doc().unwrap().doc.clone();
+        select(&mut s, &[kept]);
+        for op in ["unite", "minusFront", "divide"] {
+            let e = area_of(&mut s, op).unwrap_err();
+            assert!(e.contains("select paths, compound paths, groups or text"), "{op}, {kind}: {e}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{kind}");
+
+        select(&mut s, &[a, b, kept]);
+        assert_area(area_of(&mut s, "unite"), 15_000.0);
+        assert!(s.doc().unwrap().doc.node(kept).is_some(), "{kind}");
+    }
+}
+
+/// A compound shape whose only member is hidden takes no part inside a clip group or a group with an
+/// effect: Intersect gives the overlap of the shapes that show.
+#[test]
+fn a_nested_compound_shape_that_is_all_hidden_takes_no_part() {
+    for effect in [false, true] {
+        let mut s = session();
+        let mask = bar(&mut s, 0.0, 400.0, Paint::None);
+        let (a, b) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue()));
+        let hidden = bar(&mut s, 200.0, 300.0, yellow());
+        let empty = plain_group(&mut s, &[hidden]);
+        edit(&mut s, empty, |n| n.extras_mut().compound_shape = true);
+        edit(&mut s, hidden, |n| n.visible = false);
+        let g = if effect { plain_group(&mut s, &[a, b, empty]) } else { plain_group(&mut s, &[mask, a, b, empty]) };
+        if effect {
+            add_effect_with(&mut s, g, "distort.transform", json!({"moveH": 10.0}));
+        } else {
+            clip_by_back_member(&mut s, g);
+        }
+        select(&mut s, &[g]);
+        assert_area(area_of(&mut s, "intersect"), 5_000.0);
+    }
+}
+
+/// A selected object inside a hidden group takes no part and stays there.
+#[test]
+fn selected_art_inside_a_hidden_group_stays() {
+    let mut s = session();
+    let (a, b) = (bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue()));
+    let kept = bar(&mut s, 100.0, 250.0, yellow());
+    let hidden = plain_group(&mut s, &[kept]);
+    edit(&mut s, hidden, |n| n.visible = false);
+
+    select(&mut s, &[a, b, kept]);
+    assert!(s.doc().unwrap().selection.objects.contains(&kept));
+    assert_area(area_of(&mut s, "unite"), 15_000.0);
+    assert_eq!(s.doc().unwrap().doc.parent_of(kept), Some(hidden));
+}
+
+/// The paint of a new compound shape is not that of a hidden member in front.
+#[test]
+fn a_hidden_member_gives_a_compound_shape_no_paint() {
+    let mut s = session();
+    let back = bar(&mut s, 0.0, 50.0, red());
+    let g = group_with_a_hidden_member(&mut s, false);
+    select(&mut s, &[back, g]);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), blue());
+
+    // Nor is it the paint of a compound shape in front whose only member is hidden.
+    let mut s = session();
+    let (back, hidden) = (bar(&mut s, 0.0, 50.0, red()), bar(&mut s, 0.0, 100.0, yellow()));
+    let empty = plain_group(&mut s, &[hidden]);
+    edit(&mut s, empty, |n| {
+        n.extras_mut().compound_shape = true;
+        n.appearance = Appearance::basic(yellow(), Paint::None, 1.0).into();
+    });
+    edit(&mut s, hidden, |n| n.visible = false);
+    select(&mut s, &[back, empty]);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), red());
+}
+
+/// Mark group `g` as a clip group with its back member as the clipping path.
+fn clip_by_back_member(s: &mut Session, g: NodeId) {
+    edit(s, g, |n| {
+        let NodeKind::Group { children, clip } = &mut n.kind else { panic!("a group") };
+        *clip = true;
+        std::sync::Arc::make_mut(&mut children[0]).set_clipping_path(true);
+    });
+}
+
+/// Type in perspective takes part where the canvas draws it, as a clip or as a regular member.
+#[test]
+fn type_in_perspective_takes_part_in_a_reshaped_group_where_it_shows() {
+    let left_edge = |shift: f64, clips: bool| {
+        let mut s = session();
+        let wide_bar = |s: &mut Session| bar(s, 0.0, 400.0, blue());
+        let back = (!clips).then(|| wide_bar(&mut s));
+        let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "H", "size": 40})).unwrap();
+        let text = NodeId(made["id"].as_u64().unwrap());
+        edit(&mut s, text, |n| {
+            let projection = Some([1.0, 0.0, shift, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            n.extras_mut().perspective =
+                Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..vectorcraft_doc::PerspectiveAttachment::new("left", 0.0) }));
+        });
+        let g = if let Some(back) = back {
+            plain_group(&mut s, &[back, text])
+        } else {
+            let art = wide_bar(&mut s);
+            let g = plain_group(&mut s, &[text, art]);
+            clip_by_back_member(&mut s, g);
+            g
+        };
+        add_effect_with(&mut s, g, "distort.transform", json!({"moveH": 10.0}));
+        select(&mut s, &[g]);
+        let op = if clips { "unite" } else { "intersect" };
+        run(&mut s, op).unwrap().geometric_bounds().unwrap().x0
+    };
+    for clips in [true, false] {
+        let moved = left_edge(100.0, clips) - left_edge(0.0, clips);
+        assert!((moved - 100.0).abs() < 0.5, "clipping: {clips}, the letter moved {moved}");
+    }
+}
+
+/// Add a visible live `effect` with `params` to object `id`.
+fn add_effect_with(s: &mut Session, id: NodeId, effect: &str, params: serde_json::Value) {
+    let effect = Effect { id: effect.into(), params, visible: true };
+    edit(s, id, |n| n.appearance.effects.push(effect));
+}
+
+/// A Transform effect that makes the art twice as wide from its left edge.
+fn widen(s: &mut Session, id: NodeId) {
+    add_effect_with(s, id, "distort.transform", json!({"scaleH": 200.0, "reference": 0}));
+}
+
+/// A group and a compound shape take part as their own Transform effect draws them, alone, nested
+/// and among other objects, with a Pathfinder effect of the group applied first.
+#[test]
+fn a_transform_on_a_group_or_compound_shape_reshapes_what_takes_part() {
+    let bars = |s: &mut Session| [bar(s, 0.0, 100.0, red()), bar(s, 50.0, 150.0, blue())];
+    for nested in [false, true] {
+        for (op, want) in [("unite", 30_000.0), ("minusFront", 10_000.0), ("intersect", 10_000.0)] {
+            let mut s = session();
+            let members = bars(&mut s);
+            let mut g = plain_group(&mut s, &members);
+            widen(&mut s, g);
+            assert_eq!(shape_count(&node(&s, g)), 2);
+            if nested {
+                g = plain_group(&mut s, &[g]);
+            }
+            select(&mut s, &[g]);
+            assert_area(area_of(&mut s, op), want);
+        }
+    }
+
+    // The far bar from 200 to 300 is only under the widened group.
+    let mut s = session();
+    let members = bars(&mut s);
+    let g = plain_group(&mut s, &members);
+    widen(&mut s, g);
+    let far = bar(&mut s, 200.0, 300.0, yellow());
+    select(&mut s, &[g, far]);
+    assert_area(area_of(&mut s, "intersect"), 10_000.0);
+
+    let mut s = session();
+    let g = cut_group(&mut s);
+    let back = node(&s, g).children().unwrap()[0].id;
+    edit(&mut s, back, |n| n.name = Some("back".into()));
+    widen(&mut s, g);
+    select(&mut s, &[g]);
+    let n = run(&mut s, "unite").unwrap();
+    assert_area(Ok(area(&n)), 10_000.0);
+    assert_eq!((n.appearance.fill_paint(), n.name.as_deref()), (red(), Some("back")));
+
+    let mut s = session();
+    let members = bars(&mut s);
+    select(&mut s, &members);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "subtract"})).unwrap();
+    let shape = NodeId(made["id"].as_u64().unwrap());
+    widen(&mut s, shape);
+    select(&mut s, &[shape]);
+    assert_area(area_of(&mut s, "unite"), 10_000.0);
+}
+
+/// Minus Front keeps the opacity and blend mode of a transformed compound shape at the back.
+#[test]
+fn a_transformed_compound_shape_keeps_its_opacity_and_blend_mode() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    select(&mut s, &members);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    let shape = NodeId(made["id"].as_u64().unwrap());
+    edit(&mut s, shape, |n| (n.opacity, n.blend) = (0.5, vectorcraft_color::BlendMode::Multiply));
+    widen(&mut s, shape);
+    let front = bar(&mut s, 200.0, 250.0, yellow());
+    select(&mut s, &[shape, front]);
+    let n = run(&mut s, "minusFront").unwrap();
+    assert_eq!((n.opacity, n.blend), (0.5, vectorcraft_color::BlendMode::Multiply));
+}
+
+/// The copies that a Transform effect makes of a group take part, each once. A path with a
+/// fill and a stroke and its copy are two shapes.
+#[test]
+fn the_copies_of_a_groups_transform_take_part() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 20.0, red()), bar(&mut s, 10.0, 30.0, blue())];
+    let g = plain_group(&mut s, &members);
+    add_effect_with(&mut s, g, "distort.transform", json!({"moveH": 100.0, "copies": 3}));
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "unite"), 12_000.0);
+
+    let mut s = session();
+    let one = bar(&mut s, 0.0, 100.0, red());
+    // With a fill and a stroke each copy is an object of its own, below the one before.
+    edit(&mut s, one, |n| n.appearance = Appearance::basic(red(), blue(), 2.0).into());
+    let g = plain_group(&mut s, &[one]);
+    add_effect_with(&mut s, g, "distort.transform", json!({"moveH": 50.0, "copies": 1}));
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "minusFront"), 5_000.0);
+}
+
+/// Operations on a group with a warp give what they give on the group's expanded art.
+#[test]
+fn a_warped_group_takes_part_as_its_expanded_art() {
+    for op in ["unite", "minusFront"] {
+        let [live, expanded] = [false, true].map(|expand| {
+            let mut s = session();
+            let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+            let g = plain_group(&mut s, &members);
+            add_effect_with(&mut s, g, "warp.arc", json!({"bend": 50.0}));
+            select(&mut s, &[g]);
+            if expand {
+                s.execute("effect.expandAppearance", &json!({})).unwrap();
+            }
+            run(&mut s, op).unwrap()
+        });
+        assert_area(Ok(area(&live)), area(&expanded));
+        let (live, expanded) = (live.geometric_bounds().unwrap(), expanded.geometric_bounds().unwrap());
+        assert!((live.y0 - expanded.y0).abs() < 0.1 && (live.x1 - expanded.x1).abs() < 0.1, "{op}: {live:?}, expanded {expanded:?}");
+        assert!((expanded.height() - 100.0).abs() > 5.0, "the arc gives the flat bars another height: {expanded:?}");
+    }
+}
+
+/// A group that its own Offset Path leaves nothing of is an operand without area, and a member that
+/// it leaves nothing of gives no paint.
+#[test]
+fn a_group_its_offset_path_leaves_nothing_of_is_an_operand_without_area() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
+    let over = bar(&mut s, 0.0, 200.0, yellow());
+    let before = s.doc().unwrap().doc.clone();
+    select(&mut s, &[g]);
+    for op in ["unite", "minusFront", "divide"] {
+        let e = area_of(&mut s, op).unwrap_err();
+        assert!(e.contains("effects of the selected art leave nothing"), "{op}: {e}");
+    }
+    select(&mut s, &[g, over]);
+    let e = area_of(&mut s, "intersect").unwrap_err();
+    assert!(e.contains("empty result"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    let mut s = session();
+    let far = bar(&mut s, 200.0, 300.0, yellow());
+    let (outer, inner) = frame(&mut s);
+    edit(&mut s, inner, |n| n.appearance = Appearance::basic(red(), Paint::None, 0.0).into());
+    let g = plain_group(&mut s, &[outer, inner]);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -30.0}));
+    select(&mut s, &[far, g]);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    assert_eq!(node(&s, NodeId(made["id"].as_u64().unwrap())).appearance.fill_paint(), blue());
+}
+
+/// Stencil Bridges replaces the art, so it cuts a group where the group's own geometry effects show it,
+/// and a group that they leave nothing of is an error.
+#[test]
+fn stencil_bridges_cut_a_group_as_its_own_effects_show_it() {
+    let mut s = session();
+    let (outer, hole) = frame(&mut s);
+    let ring = group(&mut s, &[outer, hole], "pathfinder.subtract");
+    add_effect_with(&mut s, ring, "distort.transform", json!({"moveH": 200.0}));
+    select(&mut s, &[ring]);
+    let r = s.execute("addon.cutting.bridges", &json!({"width": 4})).unwrap();
+    assert_eq!((r["islands"].clone(), r["bridges"].clone()), (json!(1), json!(1)), "{r}");
+    // The ring from 200 to 300 without a bridge 4 pt wide across its 25 pt bar.
+    let made = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    assert_area(Ok(area(&made)), 7_400.0);
+    let bounds = made.geometric_bounds().unwrap();
+    assert!((bounds.x0 - 200.0).abs() < 0.01 && (bounds.x1 - 300.0).abs() < 0.01, "{bounds:?}");
+
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
+    select(&mut s, &[g]);
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("addon.cutting.bridges", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("effects of the selected art leave nothing"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Trap takes a group without its Offset Path, so where the group's clipping path hides everything the
+/// error does not name the effects, although they would leave nothing of the members.
+#[test]
+fn trap_does_not_blame_a_geometry_effect_it_leaves_out() {
+    let mut s = session();
+    let mask = bar(&mut s, 200.0, 300.0, yellow());
+    let members = [mask, bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    clip_by_back_member(&mut s, g);
+    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
+    select(&mut s, &[g]);
+    let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("select two or more objects"), "{e}");
+}
+
+/// In a group with a Transform effect, a member stays one shape when one of its strokes has a geometry
+/// effect, which its shape keeps, a path that has no points takes no part, and a member that its own
+/// Pathfinder effect leaves nothing of is an operand without area.
+#[test]
+fn the_members_of_a_reshaped_group_take_part_as_one_shape_each() {
+    let offset = || Effect { id: "path.offsetPath".into(), params: json!({"offset": 5.0}), visible: true };
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    edit(&mut s, members[0], |n| {
+        let mut own = Appearance::basic(red(), yellow(), 2.0);
+        own.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(offset()));
+        n.appearance = own.into();
+    });
+    let g = plain_group(&mut s, &members);
+    widen(&mut s, g);
+    select(&mut s, &[g]);
+    let n = run(&mut s, "minusFront").unwrap();
+    assert_area(Ok(area(&n)), 10_000.0);
+    let kept: Vec<&Effect> = n.appearance.items.iter().flat_map(|i| i.effects()).collect();
+    assert_eq!(kept, [&offset()]);
+
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let g = plain_group(&mut s, &members);
+    s.edit("test", |d, _| {
+        let empty = Node::path(d.alloc_id(), Default::default(), Appearance::default());
+        d.node_mut(g).unwrap().children_mut().unwrap().insert(0, std::sync::Arc::new(empty));
+        Ok(())
+    })
+    .unwrap();
+    widen(&mut s, g);
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "intersect"), 10_000.0);
+
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, red())];
+    let gone = compound(&mut s, &members, "add", red(), "pathfinder.crop");
+    let over = bar(&mut s, 0.0, 100.0, yellow());
+    let g = plain_group(&mut s, &[gone, over]);
+    widen(&mut s, g);
+    select(&mut s, &[g]);
+    let e = area_of(&mut s, "intersect").unwrap_err();
+    assert!(e.contains("empty result"), "{e}");
+}
+
+/// A group's Transform with Scale Strokes & Effects scales the effect that a member's stroke keeps.
+#[test]
+fn a_transform_scales_the_stroke_effects_of_the_members() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    edit(&mut s, members[0], |n| {
+        let mut own = Appearance::basic(red(), yellow(), 2.0);
+        let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 5.0}), visible: true };
+        own.items.iter_mut().filter(|i| !i.is_fill()).for_each(|i| i.effects_mut().push(offset.clone()));
+        n.appearance = own.into();
+    });
+    let g = plain_group(&mut s, &members);
+    add_effect_with(&mut s, g, "distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0, "strokes": true}));
+    select(&mut s, &[g]);
+    let n = run(&mut s, "minusFront").unwrap();
+    let kept: Vec<(bool, Option<f64>)> =
+        n.appearance.items.iter().flat_map(|i| i.effects()).map(|e| (e.visible, e.params["offset"].as_f64())).collect();
+    assert_eq!(kept, [(true, Some(10.0))]);
+}
+
+/// In a group with a Transform effect, a member with a Transform and a Drop Shadow of its own keeps the
+/// shadow, and a warped compound shape whose members are all hidden takes no part.
+#[test]
+fn the_effects_of_members_of_a_reshaped_group_stay_on_what_shows() {
+    let mut s = session();
+    let members = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 150.0, 250.0, blue())];
+    widen(&mut s, members[0]);
+    add_effect_with(&mut s, members[0], "stylize.dropShadow", json!({}));
+    let g = plain_group(&mut s, &members);
+    widen(&mut s, g);
+    select(&mut s, &[g]);
+    // From 0 to 400, less what the bar from 300 covers.
+    let n = run(&mut s, "minusFront").unwrap();
+    assert_area(Ok(area(&n)), 30_000.0);
+    let kept: Vec<&str> = n.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(kept, ["stylize.dropShadow"]);
+
+    let mut s = session();
+    let shown = [bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+    let hidden = [bar(&mut s, 0.0, 60.0, yellow()), bar(&mut s, 20.0, 80.0, yellow())];
+    select(&mut s, &hidden);
+    let made = s.execute("object.compoundShape.make", &json!({"mode": "add"})).unwrap();
+    let shape = NodeId(made["id"].as_u64().unwrap());
+    widen(&mut s, shape);
+    let g = plain_group(&mut s, &[shown[0], shown[1], shape]);
+    for id in hidden {
+        edit(&mut s, id, |n| n.visible = false);
+    }
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "intersect"), 5_000.0);
+}
+
+/// Type of two styles in a group with a Transform effect is one shape, as in a group without one:
+/// Intersect keeps all its letters.
+#[test]
+fn type_in_a_reshaped_group_takes_part_as_one_shape() {
+    let mut s = session();
+    let back = bar(&mut s, 0.0, 400.0, blue());
+    let made = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "H", "size": 40})).unwrap();
+    let text = NodeId(made["id"].as_u64().unwrap());
+    edit(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let mut style = t.runs[0].style.clone();
+        style.size = 30.0;
+        t.runs.push(vectorcraft_doc::TextRun::new("I", style));
+        crate::cmd::typecmd::refresh_bounds(t);
+    });
+    let letters = area(&node(&s, text));
+    let g = plain_group(&mut s, &[back, text]);
+    widen(&mut s, g);
+    assert_eq!(shape_count(&node(&s, g)), 2);
+    select(&mut s, &[g]);
+    assert_area(area_of(&mut s, "intersect"), 2.0 * letters);
 }
