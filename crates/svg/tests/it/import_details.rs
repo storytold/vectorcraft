@@ -761,10 +761,13 @@ fn clip_path_child_with_empty_linked_clip_clips_everything() {
 
 #[test]
 fn undisplayed_objects_import_hidden() {
-    let body = r##"<rect width="10" height="10" display="none"/><g style="display:none"><circle cx="50" cy="50" r="5"/></g>
-        <path id="p" d="M0 0H5V5Z" style="display: none"/><image width="4" height="4" display="none" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
-        <defs><rect id="t" width="3" height="3" display="none"/></defs><rect x="20" width="10" height="10"/>"##;
-    let (d, w) = import_with_report(&svg(body)).unwrap();
+    let png = vectorcraft_svg::base64_encode(&png(1, 1));
+    let body = format!(
+        r##"<rect width="10" height="10" display="none"/><g style="display:none"><circle cx="50" cy="50" r="5"/></g>
+        <path id="p" d="M0 0H5V5Z" style="display: none"/><image width="4" height="4" display="none" href="data:image/png;base64,{png}"/>
+        <defs><rect id="t" width="3" height="3" display="none"/></defs><rect x="20" width="10" height="10"/>"##
+    );
+    let (d, w) = import_with_report(&svg(&body)).unwrap();
     assert!(w.is_empty(), "{w:?}");
     let top = d.layers[0].children().unwrap();
     let hidden: Vec<bool> = top.iter().map(|n| !n.visible).collect();
@@ -1329,7 +1332,7 @@ fn nested_svg_images_past_count_cap_are_left_out() {
 /// image shown at each use.
 #[test]
 fn data_url_images_shown_by_uses_import_at_each_use() {
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+    let png = vectorcraft_svg::base64_encode(&png(1, 1));
     let image = format!(r#"<image id="p" href="data:image/png;base64,{png}" width="4" height="4"/>"#);
     let uses = r##"<use href="#p" x="5"/>"##.repeat(3);
     let inner = format!(r#"<svg {SVG_NS} width="20" height="10"><defs>{image}</defs>{uses}</svg>"#);
