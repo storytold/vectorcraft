@@ -27,10 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{} select the instances of the symbol of the first selected object that can be selected, including a group member selected on its own; when that object is not a symbol instance, such as a group, nothing is selected; objects that are hidden or locked, inside a hidden or locked object or layer, on a template layer, on a locked artboard while nothing is isolated (new art while it stays selected excepted), or outside the isolated group or layer are passed over → {count}",
             has_selection,
-            |s, _| same(s, "select.same.symbolInstance", |a, b| match (&a.kind, &b.kind) {
-                (NodeKind::SymbolInstance { symbol: x, .. }, NodeKind::SymbolInstance { symbol: y, .. }) => x == y,
-                _ => false,
-            })
+            same_symbol_instance
         ),
         cmd!(
             "select.same.linkBlockSeries",
@@ -266,7 +263,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File Info…",
             ["File"],
             Some("Cmd+Alt+Shift+I"),
-            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF and PNG exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
+            "{title?, author?, authorTitle?, description?, keywords?: [string…]|\"a, b\" (each once), rating?: 0–5, copyrightStatus?: \"unknown\"|\"copyrighted\"|\"publicDomain\", copyrightNotice?, copyrightUrl?, created?, modified?, colorMode?, units?, artboards?, objects? (the last six only as read back; ignored)} set the File Info in one undo step (SVG with metadata, PDF, PNG, JPEG, TIFF, WebP and PSD exports carry it); no params → {title, author, authorTitle, description, keywords, rating, copyrightStatus, copyrightNotice, copyrightUrl, created, modified (ISO 8601 UTC or null; read-only), colorMode, units, artboards, objects}",
             has_doc,
             super::fileinfo::file_info
         ),
@@ -347,11 +344,23 @@ fn finish_same(s: &mut Session, cmd: &str, ids: Vec<NodeId>) -> Result<Value> {
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
-/// The objects `eq` matches with the [`first_selectable`] selected object.
-fn same(s: &mut Session, cmd: &str, eq: fn(&Node, &Node) -> bool) -> Result<Value> {
-    let r = first_selectable(s.doc()?).cloned().ok_or_else(|| bad(cmd, "nothing selected"))?;
-    let ids = candidates(s, |n| eq(n, &r))?;
-    finish_same(s, cmd, ids)
+/// The instances of the symbol that the [`first_selectable`] selected object places, those with a
+/// nested symbol replaced among them.
+fn same_symbol_instance(s: &mut Session, _: &Value) -> Result<Value> {
+    const C: &str = "select.same.symbolInstance";
+    fn symbol_of<'a>(d: &'a vectorcraft_doc::Document, n: &'a Node) -> Option<&'a str> {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(d.base_symbol(symbol)),
+            _ => None,
+        }
+    }
+    let st = s.doc()?;
+    let picked = first_selectable(st).ok_or_else(|| bad(C, "nothing selected"))?;
+    let ids = match symbol_of(&st.doc, picked) {
+        Some(symbol) => candidates(s, |n| symbol_of(&st.doc, n) == Some(symbol))?,
+        None => vec![],
+    };
+    finish_same(s, C, ids)
 }
 
 /// The first character style of the first type object [`each_selected_text`] gives.

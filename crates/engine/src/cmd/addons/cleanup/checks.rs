@@ -413,25 +413,6 @@ fn clips_past_members(clip: &Node) -> bool {
     clip.is_compound_shape() || vectorcraft_render::effects::clip_members(clip).any(|(_, c)| clips_past_members(c))
 }
 
-/// Does `clip` clip by a live object whose source has a placed document that is not read, or whose
-/// art places another document? What such a clipping path shows is not known. A placed document
-/// outside a live object clips by its frame.
-fn clips_by_unread_art(clip: &Node) -> bool {
-    let unread = |c: &Node| {
-        let NodeKind::PlacedDocument(p) = &c.kind else { return false };
-        let nested = |n: &Node| {
-            let mut found = false;
-            n.walk(&mut |c| found |= matches!(c.kind, NodeKind::PlacedDocument(_)));
-            found
-        };
-        vectorcraft_doc::placed_document::read_cached(p).is_none_or(|read| nested(&read.art))
-    };
-    if is_live(clip) {
-        return clip.live_clip_source_has(&unread);
-    }
-    vectorcraft_render::effects::clip_members(clip).any(|(_, c)| clips_by_unread_art(c))
-}
-
 /// Does `n` hold type, whose glyphs can stand outside its path or frame, or a blend, whose steps can
 /// follow a spine away from its keys?
 fn leaves_box(n: &Node) -> bool {
@@ -465,7 +446,7 @@ fn needless_compound(n: &Node) -> Option<Vec<Node>> {
 
 /// A plain clip group whose unpainted clipping path changes nothing: it clips nothing or lies wholly
 /// away from its art (nothing shows: nothing is left), or it is a rectangle around all its art (its
-/// art is left). One that clips by art that is not read is kept ([`clips_by_unread_art`]).
+/// art is left).
 fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     let NodeKind::Group { children, clip: true } = &n.kind else { return None };
     if !is_plain(n) {
@@ -473,7 +454,7 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     }
     let Some((clip, art)) = children.split_first() else { return Some(vec![]) };
     let paint = clip.clip_paint();
-    if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || clips_by_unread_art(clip) {
+    if paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() {
         return None;
     }
     // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;

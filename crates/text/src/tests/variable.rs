@@ -85,6 +85,7 @@ fn an_instance_draws_and_measures_its_own_glyphs() {
     // Laid out (shaped with the instance): the glyphs come from the Bold face, advance as it does
     // and are drawn with its outlines (what the canvas, Create Outlines and hit tests use).
     let (lr, lb) = (layout(&db, &text(FAMILY, "Regular", VARIABLE_CHARS)), layout(&db, &text(FAMILY, "Bold", VARIABLE_CHARS)));
+    assert_eq!(lb.glyphs.len(), VARIABLE_CHARS.chars().count());
     assert!(lb.glyphs.iter().all(|g| g.font_id == bold.id()));
     let width = |l: &TextLayout| l.glyphs.iter().map(|g| g.advance).sum::<f64>();
     let expected: f64 = VARIABLE_CHARS.chars().map(|c| bold.advance(bold.glyph_for(c))).sum::<f64>() * 100.0 / bold.units_per_em();
