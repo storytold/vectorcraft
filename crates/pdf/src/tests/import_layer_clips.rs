@@ -203,6 +203,16 @@ fn gradients_that_fill_the_clip_of_the_sublayers_stay_under_it() {
     let d = page_document(&format!("{CLIP} {filled} Q"), "[{0} [{1}] {2}]");
     assert_eq!(layer_rows(&d), ["0 P", "1 A", "2 -/-", "0 B", "1 -/-"]);
     assert_eq!(shares(&d), [50.0, 50.0]);
+
+    let d = page_document(&format!("/OC /MC0 BDC {CLIP} /Sh sh {RED_ON_A} {BLUE_ON_B} Q EMC"), SUBLAYERS);
+    assert_eq!(layer_rows(&d), ["0 P clipping", "1 clip -/-", "1 -/-", "1 A", "2 red/-", "1 B", "2 blue/-"]);
+    assert!(d.layers[0].children().unwrap()[0].appearance.items.is_empty());
+    assert_eq!(shares(&d), [100.0]);
+
+    // The sides and bottom of the rectangular clip cut the sublayers' art.
+    let d = page_document(&format!("/OC /MC0 BDC q 20 10 50 80 re W n /Sh sh {RED_ON_A} {BLUE_ON_B} Q EMC"), SUBLAYERS);
+    assert_eq!(layer_rows(&d), ["0 P clipping", "1 clip -/-", "1 A", "2 red/-", "1 B", "2 blue/-"]);
+    assert_eq!(shares(&d), [100.0]);
 }
 
 #[test]

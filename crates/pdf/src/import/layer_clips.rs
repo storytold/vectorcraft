@@ -8,7 +8,7 @@ use kurbo::Insets;
 
 use super::cid::same_shape;
 use super::state::same_outline;
-use super::{Arc, BezPath, HashMap, HashSet, MAX_NESTING, Node, NodeId, NodeKind, Ocgs, PathEl, Rect};
+use super::{Arc, BezPath, HashMap, HashSet, MAX_NESTING, Node, NodeId, NodeKind, Ocgs, PathEl, Rect, is_rectangle};
 
 /// How far apart, in points, the points of a clip and of what its own fill or stroke paints may be. A
 /// clip can be written in other coordinates than the paint, and both are rounded to single precision,
@@ -163,7 +163,12 @@ impl<'a> Clips<'a> {
         // Its fill is drawn first in the clip.
         let lowest = before.get(&layer).and_then(|a| a.first()).filter(|n| first.group == Some(layer) && first.id == n.id);
         let fill = lowest
-            .and_then(|n| cut(n).map_or(Some(n), |(_, inside)| inside.first()))
+            .and_then(|n| match cut(n) {
+                Some((_, inside)) => inside.first(),
+                // A gradient shaped to the clip stays as art so the outline clips its rectangle only once.
+                // A rectangular outline can carry the gradient as its own fill.
+                None => clip.path_data().is_some_and(|path| is_rectangle(&path.to_bezpath())).then_some(n),
+            })
             .filter(|n| paints_path(n, &clip, true) && stroke.as_ref().is_none_or(|s| same_look(n, s)))
             .cloned();
         let own = |n: &Node| [&fill, &stroke].into_iter().flatten().any(|part| part.id == n.id);
