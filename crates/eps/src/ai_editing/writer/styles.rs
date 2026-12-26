@@ -1439,7 +1439,8 @@ impl Writer<'_> {
     }
 
     /// The room that the art of `orig`'s opacity mask takes, at least: an object for each object and
-    /// group in it, and the data of its images, which are embedded there even when they are linked.
+    /// group in it, and the data of its images, which are embedded there even when they are linked. The
+    /// opacity masks of its objects count too.
     fn mask_room(&mut self, orig: &Node) -> ImageRoom {
         let (doc, mut room) = (self.doc, ImageRoom::default());
         if let Some(mask) = &orig.extras().mask {
@@ -1449,7 +1450,7 @@ impl Writer<'_> {
                     NodeKind::Image(im) => self.style_image_bytes(m, &doc.shown_image(m, im)).unwrap_or(0),
                     _ => 0,
                 };
-                room = room.plus(ImageRoom { objects: 1, bytes });
+                room = room.plus(ImageRoom { objects: 1, bytes }).plus(self.mask_room(m));
             });
             self.hidden -= 1;
             // A plain group of several objects, or of none, isn't written itself ([`Self::mask`]).

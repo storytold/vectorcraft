@@ -19456,13 +19456,13 @@ fn a_transformed_image_at_the_object_limit_leaves_another_image_its_shadow() {
 }
 
 /// An image keeps its Transform where applying it would not keep the shadow of the image above it,
-/// whose opacity mask takes the room, the first of two images in it too, or would cost it a shadow of
-/// its own.
+/// whose opacity mask takes the room, the first of two images in it and an image in that one's own mask
+/// too, or would cost it a shadow of its own.
 #[test]
 fn a_transform_that_saves_no_shadow_stays_live() {
     let moved = fx("distort.transform", serde_json::json!({"moveH": 20.0}));
     let (large, small, inside) = (SPECKLED_WHOLE - 2, 8 * 8 * 3 + 2, 16 * 16 * 3 + 2);
-    let masked = |images: usize| {
+    let masked = |images: usize, nested: bool| {
         let mut doc = Document::new(200.0, 200.0);
         let below = warped_photo(&mut doc, vec![moved.clone()]);
         put(&mut doc, below);
@@ -19471,11 +19471,15 @@ fn a_transform_that_saves_no_shadow_stays_live() {
         let mut art: Vec<Node> = (0..images)
             .map(|_| image_node(&mut doc, ImageBlob::png(seeded_png(3, (16, 16))), (16, 16), Affine::new([8.0, 0.0, 0.0, 8.0, 20.0, 10.0]), None))
             .collect();
-        let art = if images == 1 { art.remove(0) } else { group(&mut doc, art, false) };
+        let art = match (images, nested) {
+            (1, _) => art.remove(0),
+            (_, true) => with_mask(art.remove(0), art.remove(0)),
+            _ => group(&mut doc, art, false),
+        };
         put(&mut doc, with_mask(above, art));
         doc
     };
-    let (one, two) = (masked(1), masked(2));
+    let (one, two, nested) = (masked(1, false), masked(2, false), masked(2, true));
     let mut shadowed = Document::new(200.0, 200.0);
     for effects in [vec![moved, drop_shadow()], vec![drop_shadow()]] {
         let mut n = speckled_photo(&mut shadowed);
@@ -19485,6 +19489,7 @@ fn a_transform_that_saves_no_shadow_stays_live() {
     for (what, doc, limit, kept) in [
         ("a mask", one, 2 * large + small, [1, 0]),
         ("a mask of two images", two, 2 * large + small + 2 * inside - 1, [1, 0]),
+        ("a mask in a mask", nested, 2 * large + small + 2 * inside - 1, [1, 0]),
         ("its own shadow", shadowed, 4 * large - 1, [2, 0]),
     ] {
         let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
