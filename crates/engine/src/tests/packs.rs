@@ -47,6 +47,216 @@ fn a_pack_in_the_font_store_checks_its_language_until_it_is_removed() {
     assert!(s.execute("proof.removePack", &json!({"locale": "nl"})).is_err(), "no longer installed");
 }
 
+/// Writes a small Portuguese pack into `packs/<locale>` that knows one `word` and has one hyphenation
+/// `pattern`.
+fn write_portuguese_pack(packs: &Path, locale: &str, word: &str, pattern: &str) {
+    let dir = packs.join(locale);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("pack.toml"), format!("locale = \"{locale}\"\nname = \"Portuguese (test)\"\nlicence = \"MIT\"\n")).unwrap();
+    std::fs::write(dir.join("spelling.aff"), "SET UTF-8\n").unwrap();
+    std::fs::write(dir.join("spelling.dic"), format!("1\n{word}\n")).unwrap();
+    std::fs::write(dir.join("hyphenation.pat"), format!("{pattern}\n")).unwrap();
+}
+
+fn listed_pack(locale: &str) -> Pack {
+    Pack { locale: locale.into(), name: locale.into(), size: 1, licence: "MIT".into(), class: "Embeddable".into(), spelling: true, hyphenation: true }
+}
+
+/// The pack offered for a tag is the one craft-proof reads the tag from: Brazil's for Portuguese with
+/// no region, Portugal's where Portuguese is written as in Portugal, and Switzerland's for the German
+/// of Liechtenstein. A pack listed under the tag itself comes first.
+#[test]
+fn a_tag_finds_the_pack_that_its_spelling_is_read_from() {
+    let index = ["de", "de-at", "de-ch", "es", "es-ar", "es-mx", "pt-br", "pt-pt", "sr", "sr-latn"].map(listed_pack);
+    let found = |tag: &str| packs::pack_for_tag(tag, &index).map(|p| p.locale.as_str());
+    for (tag, locale) in [
+        ("pt", "pt-br"),
+        ("PT", "pt-br"),
+        ("pt-US", "pt-br"),
+        ("por", "pt-br"),
+        ("pt-BR", "pt-br"),
+        ("pt-PT", "pt-pt"),
+        ("pt-AO", "pt-pt"),
+        ("pt_MZ", "pt-pt"),
+        ("por-PT", "pt-pt"),
+        ("de", "de"),
+        ("de-AT", "de-at"),
+        ("de-CH", "de-ch"),
+        ("de-LI", "de-ch"),
+        ("de-LU", "de"),
+        ("deu", "de"),
+        ("deu-AT", "de-at"),
+        ("de_AT.UTF-8", "de-at"),
+        ("deu_AT.UTF-8", "de-at"),
+        ("de_AT@euro", "de-at"),
+        ("pt@br", "pt-br"),
+        ("sr@latin", "sr-latn"),
+        ("es-419", "es"),
+        ("spa-MX", "es-mx"),
+        ("spa-Latn-MX", "es-mx"),
+        ("spa_MX.UTF-8", "es-mx"),
+        ("es-Latn-MX", "es-mx"),
+        ("es-Latn-AR", "es-ar"),
+        ("spa-Latn-AR", "es-ar"),
+        ("de-Latn-AT", "de-at"),
+        ("de-x-at", "de"),
+        ("es-UY", "es"),
+        ("spa", "es"),
+        ("sr-RS", "sr"),
+        ("sr-Latn-RS", "sr-latn"),
+    ] {
+        assert_eq!(found(tag), Some(locale), "{tag}");
+    }
+    for tag in ["en", "eng", "zxx", "fy", "no", ""] {
+        assert_eq!(found(tag), None, "{tag}");
+    }
+    let own = ["pt", "pt-ao", "pt-br", "pt-pt"].map(listed_pack);
+    for (tag, locale) in [("pt", "pt"), ("pt-AO", "pt-ao"), ("pt-BR", "pt-br"), ("pt-PT", "pt-pt")] {
+        assert_eq!(packs::pack_for_tag(tag, &own).map(|p| p.locale.as_str()), Some(locale), "{tag}: a pack of its own");
+    }
+    let script = ["es-latn", "es-mx", "es-uy"].map(listed_pack);
+    for (tag, locale) in [("es-Latn-MX", "es-mx"), ("spa-Latn-UY", "es-uy"), ("es-Latn-AR", "es-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &script).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region before the script");
+    }
+    let variant = ["de", "de-at", "de-latn-1996", "es", "es-ar", "es-latn", "es-latn-tradnl"].map(listed_pack);
+    for (tag, locale) in [
+        ("es-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("spa-Latn-AR-tradnl", "es-latn-tradnl"),
+        ("de-Latn-AT-1996", "de-latn-1996"),
+        ("es-Latn-AR-abcde", "es-ar"),
+        ("es-Latn-AR-u-ca-gregory", "es-ar"),
+        ("es-Latn-AR", "es-ar"),
+    ] {
+        assert_eq!(packs::pack_for_tag(tag, &variant).map(|p| p.locale.as_str()), Some(locale), "{tag}: the variant, the region, the script");
+    }
+    let three_letter = ["spa-latn", "es-ar"].map(listed_pack);
+    for (tag, locale) in [("spa-Latn-AR-tradnl", "es-ar"), ("spa-Latn-AR", "es-ar"), ("spa-Latn", "spa-latn")] {
+        assert_eq!(packs::pack_for_tag(tag, &three_letter).map(|p| p.locale.as_str()), Some(locale), "{tag}: the region under either code");
+    }
+    let portugal_only = [listed_pack("pt-pt")];
+    for (tag, locale) in [("pt", Some("pt-pt")), ("por", Some("pt-pt")), ("pt-BR", None)] {
+        assert_eq!(packs::pack_for_tag(tag, &portugal_only).map(|p| p.locale.as_str()), locale, "{tag}: Brazil's pack is not listed");
+    }
+}
+
+/// Spanish under its three-letter code breaks at the points of the pack it is offered, which Spanish
+/// under `es` does not read.
+#[test]
+fn a_three_letter_code_needs_its_pack_to_hyphenate() {
+    let mexico = listed_pack("es-mx");
+    assert!(packs::needs_pack_to_hyphenate("spa-MX", Some(&mexico)));
+    assert!(!packs::needs_pack_to_hyphenate("spa-MX", Some(&Pack { hyphenation: false, ..mexico.clone() })), "a pack without patterns");
+    assert!(!packs::needs_pack_to_hyphenate("es-MX", Some(&mexico)), "VectorCraft's own patterns");
+}
+
+/// The list of offers holds sixteen. A region of Portuguese that comes after them is still offered when
+/// plain Portuguese is among them, which leaves the list for it.
+#[test]
+fn a_region_of_portuguese_past_the_limit_is_offered_before_plain_portuguese() {
+    let _turn = packs_lock();
+    let root = folder("portuguese-limit");
+    let _reset = Reset(root.clone());
+    // Private-use codes: no system has a dictionary for them.
+    let others: Vec<String> = ('a'..='q').map(|c| format!("qa{c}")).collect();
+    let index = others.iter().map(String::as_str).chain(["pt-br", "pt-pt"]).map(listed_pack).collect::<Vec<_>>();
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index })));
+    let offered = |tags: &[&str]| packs::missing_of(tags.iter().copied()).into_iter().map(|m| m.tag).collect::<Vec<_>>();
+    // A Hunspell dictionary that the system has serves its language without a pack.
+    let without_system = |tag: &'static str| craft_proof::missing_dictionary(Some(tag)).map(|_| tag);
+    for count in [15, 17] {
+        let others: Vec<&str> = others.iter().take(count).map(String::as_str).collect();
+        let offered_with = |last: Option<&'static str>| {
+            let tags: Vec<&str> = std::iter::once("pt").chain(others.iter().copied()).chain(last).collect();
+            offered(&tags)
+        };
+        let plain: Vec<&str> = without_system("pt").into_iter().chain(others.iter().copied()).take(16).collect();
+        assert_eq!(offered_with(None), plain, "no region after {count} others");
+        let room = 16 - usize::from(without_system("pt").is_some());
+        for region in ["pt-PT", "pt-BR"] {
+            let before = others.iter().copied().take(room);
+            let expected = without_system(region).map_or_else(|| plain.clone(), |region| before.chain([region]).take(16).collect());
+            assert_eq!(offered_with(Some(region)), expected, "{region} after {count} others");
+        }
+    }
+    // Before the first fetch no pack is known, so each of these tags is an offer of its own.
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    let first: Vec<&str> = ["pt", "por"].into_iter().chain(others.iter().take(14).map(String::as_str)).collect();
+    let both_regions = offered(&[first.as_slice(), &["pt-PT", "pt-BR"]].concat());
+    for region in ["pt-PT", "pt-BR"] {
+        assert_eq!(both_regions.iter().any(|tag| tag == region), without_system(region).is_some(), "{region} before the first fetch");
+    }
+}
+
+/// Type in Portuguese with no region is offered Brazil's pack, once for `pt` and `pt-BR`, and after
+/// the pack of a region that other type names. Either installed pack serves it, so nothing more is
+/// offered then. With both installed, it is spelled and hyphenated with Brazil's, and type of Angola
+/// with Portugal's.
+#[test]
+fn portuguese_with_no_region_is_offered_and_reads_the_brazilian_pack() {
+    use craft_proof::ProofLang;
+
+    let _turn = packs_lock();
+    let root = folder("portuguese");
+    let _reset = Reset(root.clone());
+    let index = ["pt-br", "pt-pt", "qaa"].map(listed_pack);
+    let read_packs = || packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: index.to_vec() })));
+    let offered = |tags: &[&str]| {
+        let missing = packs::missing_of(tags.iter().copied());
+        missing.into_iter().map(|m| (m.tag, m.pack.map(|p| p.locale))).collect::<Vec<_>>()
+    };
+    // A Hunspell dictionary that the system has serves its language without a pack.
+    let without_system = |rows: &[(&str, Option<&str>)]| {
+        let missing = rows.iter().filter(|(tag, _)| craft_proof::missing_dictionary(Some(*tag)).is_some());
+        missing.map(|(tag, locale)| (tag.to_string(), locale.map(str::to_string))).collect::<Vec<_>>()
+    };
+    packs::set_backend(Some(Arc::new(Listing { dir: root.clone(), packs: vec![] })));
+    assert_eq!(offered(&["pt", "pt-PT"]), without_system(&[("pt-PT", None), ("pt", None)]), "before the first fetch");
+    read_packs();
+    assert_eq!(offered(&["pt", "por"]), without_system(&[("pt", Some("pt-br"))]), "no region");
+    let both = without_system(&[("pt-PT", Some("pt-pt")), ("pt", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", "pt-PT"]), both, "Portugal's pack first");
+    for plain in ["pt-x-br", "pt-a-br", "pt-u-br", "pt_US_br", "pt@br", "pt.UTF-8@br"] {
+        let portugal_first = without_system(&[("pt-PT", Some("pt-pt")), (plain, Some("pt-br"))]);
+        assert_eq!(offered(&[plain, "pt-PT"]), portugal_first, "{plain} does not name Brazil as its region");
+    }
+    assert_eq!(offered(&["pt", "pt-u-br", "pt-PT"]), both, "an extension does not take the place of pt");
+    let in_document_order = without_system(&[("pt-PT", Some("pt-pt")), ("pt-BR", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", "pt-PT", "pt-BR"]), in_document_order, "the regions keep the order of the type");
+    let spaced = without_system(&[(" pt-PT ", Some("pt-pt")), ("pt", Some("pt-br"))]);
+    assert_eq!(offered(&["pt", " pt-PT "]), spaced, "spaces around the tag");
+    for brazil in [" pt-BR ", "pt_BR.UTF-8", "pt-Latn-BR", "pt-BR-u-ca-gregory"] {
+        let in_place = without_system(&[(brazil, Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
+        assert_eq!(offered(&["pt", brazil, "pt-PT"]), in_place, "{brazil} names Brazil");
+    }
+    let regions = without_system(&[("pt-BR", Some("pt-br")), ("pt-AO", Some("pt-pt"))]);
+    assert_eq!(offered(&["pt", "pt-BR", "pt-AO"]), regions, "each pack once");
+    let brazil_first = without_system(&[("por-BR", Some("pt-br")), ("pt-PT", Some("pt-pt"))]);
+    assert_eq!(offered(&["por-BR", "pt-PT"]), brazil_first, "por-BR names its region");
+    // A private-use code: no system has a dictionary for it.
+    let in_order = without_system(&[("pt", Some("pt-br")), ("qaa", Some("qaa"))]);
+    assert_eq!(offered(&["pt", "qaa"]), in_order, "before another language that comes later");
+
+    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    read_packs();
+    assert!(offered(&["pt"]).is_empty(), "Portugal's pack installed");
+    std::fs::remove_dir_all(root.join("pt-pt")).unwrap();
+    write_portuguese_pack(&root, "pt-br", "fato", "comp1utador");
+    read_packs();
+    assert!(offered(&["pt"]).is_empty(), "Brazil's pack installed");
+
+    write_portuguese_pack(&root, "pt-pt", "facto", "com1putador");
+    read_packs();
+    let open = vectorcraft_doc::HyphenationOptions { words_longer_than: 0, after_first: 1, before_last: 1, ..Default::default() };
+    for (tag, known, other, point) in
+        [("pt", "fato", "facto", 4), ("pt-BR", "fato", "facto", 4), ("pt-PT", "facto", "fato", 3), ("pt-AO", "facto", "fato", 3)]
+    {
+        let marked = |word: &str| craft_proof::check_spelling_in(word, ProofLang::from_tag(Some(tag))).len();
+        assert_eq!((marked(known), marked(other)), (0, 1), "{tag}: spelling");
+        let points = vectorcraft_text::hyphen::hyphen_points_for_language("computador", &open, Some(tag));
+        assert_eq!(points, [point], "{tag}: hyphenation");
+    }
+}
+
 /// Swedish area type on screen breaks a line at the pack's point once the pack is installed, and stops
 /// once it is removed: a renderer that drew it before draws what a new one does, both times.
 #[test]

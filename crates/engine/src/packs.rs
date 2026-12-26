@@ -14,7 +14,7 @@
 //! own ([`run_in_background`]) and [`crate::Session::poll_language_packs`] lays out the documents
 //! again when one ends; elsewhere they return once installed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -414,25 +414,32 @@ pub struct Missing {
 /// no break points of its own in this build, and `pack` gives it some. With no `pack`, before the
 /// index is first fetched, that is only known of the languages whose pack is known to have patterns.
 pub fn needs_pack_to_hyphenate(tag: &str, pack: Option<&Pack>) -> bool {
-    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_pack_has_patterns(Some(tag)), Pack::hyphenates)
+    // The type's tag decides: `spa` breaks at the patterns of the `es` pack, and `es` at the bundled ones.
+    let from_pack = |p: &Pack| p.hyphenation && hyphen::language_reads_pack_patterns(Some(tag));
+    !hyphen::language_has_patterns(Some(tag)) && pack.map_or_else(|| hyphen::language_pack_has_patterns(Some(tag)), from_pack)
 }
 
 /// Of the language tags `tags` (a document's type's, in order, repeats allowed), those with no
 /// dictionary: each with the pack the index lists for it, or, before the index is first fetched,
 /// with none. A language the fetched index has no pack for is left out, and so is any language
-/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags).
+/// while there is no store to install into ([`crate::cmd::packs::missing`] reads the tags). At most
+/// [`MAX_MISSING`] are listed. When plain Portuguese is one of them, a region of Portuguese that comes
+/// after the last is listed too, and the plain one makes room.
 pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
     if backend().is_none() {
         return Vec::new();
     }
     let index = available();
     let mut out: Vec<Missing> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for tag in tags {
-        if seen.contains(&tag) {
+        // A full list is read on only for the region that goes before plain Portuguese.
+        if out.len() >= MAX_MISSING && !names_portuguese_region(tag) {
             continue;
         }
-        seen.push(tag);
+        if !seen.insert(tag) {
+            continue;
+        }
         // English spells from built-in data; a tag that is no language (`und`, `zxx`) has none.
         let lang = craft_proof::ProofLang::from_tag(Some(tag));
         if lang == craft_proof::ProofLang::Other || lang.is_english() || craft_proof::missing_dictionary(Some(tag)).is_none() {
@@ -443,16 +450,47 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
             continue;
         }
         // Two tags of one pack (`nl`, `nl-BE`) offer it once.
-        if pack.is_some() && out.iter().any(|m| m.pack == pack) {
-            continue;
+        if pack.is_some()
+            && let Some(at) = out.iter().position(|m| m.pack == pack)
+        {
+            if is_plain_portuguese(tag) || !out.get(at).is_some_and(|m| is_plain_portuguese(&m.tag)) {
+                continue;
+            }
+            // The offer for `pt` becomes the one for `pt-BR`, after the regions that come before it.
+            out.remove(at);
         }
         let hyphenation = needs_pack_to_hyphenate(tag, pack.as_ref());
         out.push(Missing { tag: tag.to_string(), pack, hyphenation });
-        if out.len() >= MAX_MISSING {
+        // Once this many keep their place, no later tag changes the list.
+        if out.iter().filter(|m| !is_plain_portuguese(&m.tag)).count() >= MAX_MISSING {
             break;
         }
     }
+    regions_before_plain_portuguese(&mut out);
+    out.truncate(MAX_MISSING);
     out
+}
+
+/// Whether `tag` is Portuguese that names neither Brazil nor a region that writes as Portugal does.
+/// A POSIX tail (`pt.UTF-8`, `pt@br`) names no region.
+fn is_plain_portuguese(tag: &str) -> bool {
+    let locale = tag.trim().split(['.', '@']).next().unwrap_or("");
+    craft_proof::ProofLang::from_tag(Some(tag)) == craft_proof::ProofLang::Pt && region_of(locale).is_none_or(|r| !r.eq_ignore_ascii_case("br"))
+}
+
+/// Whether `tag` is Portuguese of Brazil or of a region that writes as Portugal does.
+fn names_portuguese_region(tag: &str) -> bool {
+    let primary = tag.trim().split(['-', '_', '.', '@']).next().unwrap_or("");
+    (primary.eq_ignore_ascii_case("pt") || primary.eq_ignore_ascii_case("por")) && !is_plain_portuguese(tag)
+}
+
+/// Moves the offers for plain Portuguese behind those for Portuguese of a region. Either pack serves
+/// plain Portuguese, and one installed for it would end the region's offer.
+fn regions_before_plain_portuguese(offers: &mut [Missing]) {
+    let last = offers.iter().rposition(|m| names_portuguese_region(&m.tag));
+    if let Some(up_to_region) = last.and_then(|last| offers.get_mut(..=last)) {
+        up_to_region.sort_by_key(|m| is_plain_portuguese(&m.tag));
+    }
 }
 
 /// The pack that spell-checks a language tag: the whole tag's (`pt-pt`), else each shorter prefix's
@@ -460,7 +498,71 @@ pub fn missing_of<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<Missing> {
 /// region is tried without the region before the region alone (`ca-ES-valencia` is the
 /// `ca-valencia` pack's). `None` for English and for a tag no pack with a dictionary is for.
 pub fn pack_for_tag<'a>(tag: &str, packs: &'a [Pack]) -> Option<&'a Pack> {
-    pack_candidates(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
+    pack_locales(tag).iter().find_map(|c| packs.iter().find(|p| p.spelling && &p.locale == c))
+}
+
+/// The pack locales [`pack_for_tag`] tries for `tag`, best first: its [`pack_candidates`], and the
+/// locale that craft-proof reads the tag as, whose pack it spells and hyphenates the type with. That
+/// is `pt-br` for Portuguese with no region (`pt`; `pt-pt` where that is not listed), `pt-pt` for the
+/// regions that write as Portugal does (`pt-AO`), `de-ch` for Liechtenstein (`de-LI`) and the tag with
+/// the two-letter code for a language named with three (`es-mx` for `spa-MX`). None for English.
+fn pack_locales(tag: &str) -> Vec<String> {
+    use craft_proof::ProofLang;
+
+    let mut out = pack_candidates(tag);
+    let Some(whole) = out.first().cloned() else { return out };
+    let lang = ProofLang::from_tag(Some(&whole));
+    if lang.is_english() {
+        return Vec::new();
+    }
+    if matches!(lang, ProofLang::Pack(_)) {
+        // The region's own pack comes before the one of the language alone.
+        let read_as = lang.tag().into_owned();
+        if !out.contains(&read_as) {
+            out.insert(1, read_as);
+        }
+        return out;
+    }
+    // An encoding or a modifier (`de_AT.UTF-8`) is no part of a pack's locale.
+    let locale = whole.split(['.', '@']).next().unwrap_or("");
+    if locale != whole {
+        out = pack_candidates(locale);
+    }
+    let code = lang.code();
+    let (primary, rest) = locale.split_at(locale.find('-').unwrap_or(locale.len()));
+    if !code.is_empty() && primary != code {
+        out.extend(pack_candidates(&format!("{code}{rest}")));
+    }
+    // The locales of the tag's region or variant come before those of its script or language alone, under both codes.
+    let general = |c: &String| region_of(c).is_none() && !names_variant(c);
+    out.sort_by_key(general);
+    // The region counts wherever the tag has it, also after a script (`es-Latn-MX`), and after the variant
+    // (`es-latn-tradnl` for `es-Latn-AR-tradnl`).
+    if let Some(regional) = region_of(locale).map(|region| format!("{code}-{region}")).filter(|r| !out.contains(r)) {
+        let at = out.iter().position(general).unwrap_or(out.len());
+        out.insert(at, regional);
+    }
+    if lang == ProofLang::Pt {
+        out.push("pt-br".to_string());
+        // Portugal's pack serves plain Portuguese too, so it is offered where Brazil's is not listed.
+        if is_plain_portuguese(locale) {
+            out.push("pt-pt".to_string());
+        }
+    }
+    out
+}
+
+/// The region that a tag without its POSIX tail names: the first region subtag after the language and
+/// before a singleton (`x` for private use, `u` and the other extensions).
+fn region_of(locale: &str) -> Option<&str> {
+    locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).find(|subtag| is_region(subtag))
+}
+
+/// Whether a tag without its POSIX tail names a variant (`valencia`, `1996`) before a singleton: a subtag of five or
+/// more characters, or of four that start with a digit.
+fn names_variant(locale: &str) -> bool {
+    let is_variant = |s: &str| s.len() > 4 || (s.len() == 4 && s.starts_with(|c: char| c.is_ascii_digit()));
+    locale.split(['-', '_']).skip(1).take_while(|subtag| subtag.len() != 1).any(is_variant)
 }
 
 /// Whether `subtag`, after a tag's language (and script), is a region: two letters or three digits.
@@ -468,7 +570,7 @@ fn is_region(subtag: &str) -> bool {
     (subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic())) || (subtag.len() == 3 && subtag.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The pack locales [`pack_for_tag`] tries for `tag`, best first.
+/// The pack locales that the subtags of `tag` name, best first.
 fn pack_candidates(tag: &str) -> Vec<String> {
     // A tag is a handful of short subtags; anything longer is junk and only its start is read.
     let tag: String = tag.trim().chars().take(64).collect::<String>().replace('_', "-").to_ascii_lowercase();
