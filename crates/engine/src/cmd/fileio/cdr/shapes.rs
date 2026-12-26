@@ -80,7 +80,10 @@ pub(super) struct Builder {
     /// How many text objects were left out because their matrices placed them nowhere or past the
     /// document's range.
     pub(super) text_left_out: usize,
-    /// A container was left clipping nothing because its bitmaps or text were left out.
+    /// How many shapes were left out because they had no path or lay past the document's range, and
+    /// how many lists of objects because they were nested past [`MAX_DEPTH`].
+    shapes_left_out: usize,
+    /// A container was left clipping nothing because its shapes, bitmaps or text were left out.
     pub(super) frames_emptied: bool,
     /// Text stretched or skewed by its matrix carries an outline that keeps its width on the page,
     /// which the type's stroke only approximates.
@@ -115,6 +118,7 @@ impl Builder {
             pattern_inks_lost: false,
             bitmaps_left_out: 0,
             text_left_out: 0,
+            shapes_left_out: 0,
             frames_emptied: false,
             text_strokes_approximated: false,
             text_repaired: false,
@@ -187,6 +191,7 @@ impl Builder {
 
     fn objects_at(&mut self, objects: &[cd::Object], to_doc: Affine, depth: usize) -> Vec<Arc<Node>> {
         if depth > MAX_DEPTH {
+            self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return Vec::new();
         }
@@ -218,10 +223,9 @@ impl Builder {
                     };
                     let Some(clip) = clip else { continue };
                     let mut children = vec![clip];
-                    let dropped = self.bitmaps_left_out;
-                    let text_dropped = self.text_left_out;
+                    let dropped = (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out);
                     children.extend(self.objects_at(objects, to_doc, depth + 1));
-                    if children.len() == 1 && (self.bitmaps_left_out > dropped || self.text_left_out > text_dropped) {
+                    if children.len() == 1 && dropped != (self.shapes_left_out, self.bitmaps_left_out, self.text_left_out) {
                         self.frames_emptied = true;
                     }
                     let mut group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
@@ -265,6 +269,7 @@ impl Builder {
             }
         };
         if path.is_empty() || !in_range(&path) {
+            self.shapes_left_out += 1;
             self.note(Warning::TooDeep);
             return None;
         }

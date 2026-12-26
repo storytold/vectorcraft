@@ -255,10 +255,15 @@ fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
         let b = paint.art_bounds().unwrap();
         assert!(b.x0 > 99.99 && b.y0 > 99.99 && b.x1 < 200.01 && b.y1 < 200.01, "{id}: {b:?}");
         assert_eq!(meshes(id, pattern.clone(), Paint::None)[0].paint.as_ref().map(|p| &p.paint), Some(&pattern), "{id}");
-        // A solid color and a gradient along the outline keep the one color.
-        for one in [Paint::solid(RED), gradient(GradientKind::Contour)] {
-            assert!(meshes(id, one, Paint::None)[0].paint.is_none(), "{id}");
-        }
+        // A solid color keeps the one color.
+        assert!(meshes(id, Paint::solid(RED), Paint::None)[0].paint.is_none(), "{id}");
+        // A contour gradient follows the outline of the square, which fits no box.
+        let contour = gradient(GradientKind::Contour);
+        let made = meshes(id, contour.clone(), Paint::None);
+        let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{id}: no paint for a contour gradient"));
+        let art = paint.traced.as_ref().unwrap_or_else(|| panic!("{id}: no outline"));
+        assert_eq!((art.path_data(), art.appearance.items.len()), (square_node(1, 100.0).path_data(), 1), "{id}");
+        assert_eq!((art.appearance.items[0].paint(), paint.fit, made[0].averaged), (&contour, None, false), "{id}");
     }
     // A stroke's gradient is placed on the bounds its outline is drawn in.
     let made = meshes(EXTRUDE, Paint::None, gradient(GradientKind::Linear));

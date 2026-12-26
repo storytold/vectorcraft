@@ -501,7 +501,8 @@ pub enum SvgError {
     #[error("the SVG's styles expand to more than {0} MB")]
     StylesTooLarge(usize),
     /// Matching the style sheets' selectors against the elements the SVG expands to, `<use>`
-    /// copies and SVG images included, takes more tests than the reader allows.
+    /// copies and SVG images included, takes more tests than the reader allows. The rules that later
+    /// style sheets put in order again count as tests too.
     #[error("the SVG's style sheets take too long to match")]
     StylesTooComplex,
     /// The style sheets, or a `style` attribute, have more selectors, declarations and values than
