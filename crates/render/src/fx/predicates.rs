@@ -189,7 +189,8 @@ fn object_fx(n: &Node, containers: bool) -> bool {
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
-/// raster effects paints through art made from `n` rather than on its path.
+/// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
+/// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
     if effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
@@ -198,7 +199,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
     {
         return false;
     }
-    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
+    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
     on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
