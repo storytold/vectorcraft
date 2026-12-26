@@ -1298,8 +1298,8 @@ fn gray_and_indexed_conversions_take_a_cmyk_image_as_each_object_shows_it() {
         let documents = place_blob(&mut s, file.clone());
         let shown = |embedded: bool| -> [u8; 3] {
             let d = &s.doc().unwrap().doc;
-            let (_, _, px) =
-                cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(&file, embedded)).expect("a CMYK image");
+            let pixels = cms::with_active(crate::cmd::colormgmt::doc_cms(d), || vectorcraft_render::cmyk_rgba(&file, embedded));
+            let (_, _, px) = pixels.unwrap().expect("a CMYK image");
             [px[0], px[1], px[2]]
         };
         let shown = [shown(true), shown(false)];

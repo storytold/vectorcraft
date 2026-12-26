@@ -1075,7 +1075,7 @@ impl Panel {
     }
 
     /// [`Panel::toggled`] for the control of `role` named `name`, where controls of other roles share the name.
-    pub(crate) fn toggled_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<craft::behavior::Mixed<bool>> {
+    pub fn toggled_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<craft::behavior::Mixed<bool>> {
         self.fixture.tree().toggled_of(self.look_role(name, role).node)
     }
 

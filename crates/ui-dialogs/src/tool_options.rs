@@ -31,15 +31,14 @@ pub fn set_options(app: &mut VectorcraftApp, tool: &str, values: Map<String, Val
 
 /// Sets the options of `tool` its dialog changed: those in `values` that differ from `opened`, the options the dialog
 /// opened with. An option the dialog left alone is not sent, so a value set some other way while it was open stays.
-pub(crate) fn set_changed_options(
-    app: &mut VectorcraftApp,
-    tool: &str,
-    opened: &Map<String, Value>,
-    mut values: Map<String, Value>,
-) -> Result<(), String> {
+pub fn set_changed_options(app: &mut VectorcraftApp, tool: &str, opened: &Map<String, Value>, mut values: Map<String, Value>) -> Result<(), String> {
     values.retain(|key, value| opened.get(key) != Some(value));
     if values.is_empty() { Ok(()) } else { set_options(app, tool, values) }
 }
+
+/// The key of the options dialog of the freehand tools (the Pencil, the Paintbrush, Smooth, the Blob Brush and the
+/// Eraser).
+pub const FREEHAND: &str = "freehandOptions";
 
 /// A kept switch's last seen value, edit flag, and announcement baseline. These keys have no rows, and
 /// [`form::json_of`] leaves them out.
@@ -64,27 +63,27 @@ const KEPT: &[KeptSpec; 3] = &[
     KeptSpec { tool: "ellipse", dialog: "ellipse", field: "live", pref: "keepEllipseAnchorsLive", read: |prefs| prefs.keep_ellipse_anchors_live },
     KeptSpec {
         tool: "paintbrush",
-        dialog: super::freehand::KIND,
+        dialog: FREEHAND,
         field: "clickDrawsDot",
         pref: "paintbrushClickDrawsDot",
         read: |prefs| prefs.paintbrush_click_draws_dot,
     },
 ];
 
-/// The preferences of [`KEPT`], in its order.
+/// The preferences that the tools' dialogs show and set, in the order of the table of their switches.
 #[derive(Default)]
-pub(crate) struct KeptPreferences {
+pub struct KeptPreferences {
     /// Their current values, which the open dialogs read.
     live: [Arc<AtomicBool>; KEPT.len()],
 }
 
 /// Each frame and before a dialog request of automation: gives the open dialogs the current values of the preferences
 /// their switches follow.
-pub(crate) fn sync(app: &VectorcraftApp) {
-    for (spec, live) in KEPT.iter().zip(&app.object_dialogs.kept.live) {
-        let now = (spec.read)(&app.session.prefs);
+pub fn sync(app: &VectorcraftApp) {
+    for (spec, live) in KEPT.iter().zip(&app.open_dialogs().kept.live) {
+        let now = (spec.read)(&app.session().prefs);
         if live.swap(now, Ordering::Relaxed) != now
-            && let Some(ctx) = &app.ui_ctx
+            && let Some(ctx) = app.ui_ctx()
         {
             ctx.request_repaint();
         }
@@ -92,7 +91,7 @@ pub(crate) fn sync(app: &VectorcraftApp) {
 }
 
 /// Announces the switches of the window's dialogs that followed their preferences.
-pub(super) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     dialogs.with(|host| {
         for kept in KEPT {
@@ -104,7 +103,7 @@ pub(super) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Announces a preference change in the dialog host's viewport and advances that dialog's baseline.
-pub(crate) fn announce_move(ctx: &egui::Context, pref: &str, dialog: &mut HostedParamDialog) {
+pub fn announce_move(ctx: &egui::Context, pref: &str, dialog: &mut HostedParamDialog) {
     let fields = dialog.fields();
     if let Some(kept) = KEPT.iter().find(|kept| kept.pref == pref)
         && let (Some(before), Some(on)) = (fields.bool(ANNOUNCED), fields.bool(SEEN))
@@ -121,27 +120,27 @@ pub(crate) fn announce_move(ctx: &egui::Context, pref: &str, dialog: &mut Hosted
 /// The switch of an open dialog that shows and sets a preference. Until it is changed in the dialog, it follows the
 /// preference.
 #[derive(Clone)]
-pub(crate) struct KeptSwitch {
+pub struct KeptSwitch {
     spec: &'static KeptSpec,
     live: Arc<AtomicBool>,
 }
 
 impl KeptSwitch {
     /// The switch of `tool`'s dialogs, if they have one.
-    pub(crate) fn of(app: &VectorcraftApp, tool: &str) -> Option<Self> {
+    pub fn of(app: &VectorcraftApp, tool: &str) -> Option<Self> {
         let at = KEPT.iter().position(|spec| spec.tool == tool)?;
-        let (spec, live) = (KEPT.get(at)?, app.object_dialogs.kept.live.get(at)?.clone());
-        live.store((spec.read)(&app.session.prefs), Ordering::Relaxed);
+        let (spec, live) = (KEPT.get(at)?, app.open_dialogs().kept.live.get(at)?.clone());
+        live.store((spec.read)(&app.session().prefs), Ordering::Relaxed);
         Some(Self { spec, live })
     }
 
     /// The dialog's field, which is also the parameter of the shape's command that takes its value.
-    pub(crate) fn field(&self) -> &'static str {
+    pub fn field(&self) -> &'static str {
         self.spec.field
     }
 
     /// Gives a dialog's start `values` the switch at the preference.
-    pub(crate) fn start(&self, values: &mut Map<String, Value>) {
+    pub fn start(&self, values: &mut Map<String, Value>) {
         let now = self.live.load(Ordering::Relaxed);
         values.insert(self.spec.field.into(), json!(now));
         values.insert(SEEN.into(), json!(now));
@@ -150,13 +149,13 @@ impl KeptSwitch {
     }
 
     /// Whether the switch in `fields` was changed in the dialog.
-    pub(crate) fn changed(&self, fields: &DialogFields) -> bool {
+    pub fn changed(&self, fields: &DialogFields) -> bool {
         switch_changed(fields, self.spec.field)
     }
 
     /// Moves a switch that was not changed in the dialog to the preference's current value, which [`announce_move`]
     /// then announces. Returns the values Reset gives it.
-    pub(crate) fn follow(&self, fields: &mut DialogFields) -> DialogFields {
+    pub fn follow(&self, fields: &mut DialogFields) -> DialogFields {
         let now = self.live.load(Ordering::Relaxed);
         if self.changed(fields) {
             fields.set(CHANGED, true);
@@ -170,14 +169,14 @@ impl KeptSwitch {
     }
 
     /// The value OK uses: the switch as it was changed in the dialog, otherwise the preference as it is now.
-    pub(crate) fn value(&self, app: &VectorcraftApp, fields: &DialogFields) -> bool {
-        fields.bool(self.spec.field).filter(|_| self.changed(fields)).unwrap_or_else(|| (self.spec.read)(&app.session.prefs))
+    pub fn value(&self, app: &VectorcraftApp, fields: &DialogFields) -> bool {
+        fields.bool(self.spec.field).filter(|_| self.changed(fields)).unwrap_or_else(|| (self.spec.read)(&app.session().prefs))
     }
 
     /// Stores a switch changed in the dialog in its preference (`prefs.set`), unless the preference holds that value.
-    pub(crate) fn store(&self, app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
+    pub fn store(&self, app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
         let on = self.value(app, fields);
-        if on == (self.spec.read)(&app.session.prefs) {
+        if on == (self.spec.read)(&app.session().prefs) {
             return Ok(());
         }
         app.run("prefs.set", json!({"key": self.spec.pref, "value": on})).map(|_| ())
@@ -185,7 +184,7 @@ impl KeptSwitch {
 }
 
 /// Whether the [`KeptSwitch`] `field` of a dialog holding `fields` was changed there, also when it was then set back.
-pub(crate) fn switch_changed(fields: &DialogFields, field: &str) -> bool {
+pub fn switch_changed(fields: &DialogFields, field: &str) -> bool {
     fields.bool(CHANGED) == Some(true) || fields.bool(field) != fields.bool(SEEN)
 }
 

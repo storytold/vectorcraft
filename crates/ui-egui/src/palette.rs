@@ -1132,10 +1132,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let uses: &CommandUses = command_uses;
     let count = |command: &CommandRef| uses.count_of(&window_command(command).key_text());
     let before = recent_commands.clone();
-    let shown = CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open))
-        .recents(Bind::bound(recent_commands))
-        .uses(&count)
-        .show(ui);
+    let shown =
+        CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
     // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
     if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
         let panel = window_command(setting);

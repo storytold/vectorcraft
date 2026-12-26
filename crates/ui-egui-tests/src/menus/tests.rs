@@ -5,11 +5,6 @@ use crate::i18n::LangExt;
 
 include!("../../../ui-egui/src/tests/support/menus/tests.rs");
 
-/// The command ids of the items labelled `label` directly among `nodes`.
-fn ids_labelled(nodes: &[Node], label: &str) -> Vec<String> {
-    command_rows(nodes).into_iter().filter(|(l, ..)| *l == label).map(|(_, id, _)| id.to_string()).collect()
-}
-
 #[test]
 fn discover_rejects_invalid_search_and_selection_parameters() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());

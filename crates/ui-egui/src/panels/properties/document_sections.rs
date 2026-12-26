@@ -18,7 +18,7 @@ use super::artboard_sections::rearrange_button;
 use super::selection_sections::{Live, SectionProps};
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
-use crate::panels::{Live, transform};
+use crate::panels::{self, transform};
 
 /// The panel with nothing selected: the document's units, Document Setup and artboards, the
 /// Appearance fill and stroke, the view's rulers, grids, guides and snapping (unless Preferences hide
@@ -83,7 +83,7 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
                     && !reason.document_moved()
                     && *reason != CancelReason::Removed
                 {
-                    set(app, before, Live::Released);
+                    set(app, before, panels::Live::Released);
                 }
             }
             PreferencePick::ScaleStrokes(on) => transform::set_pref(app, "scaleStrokes", on),

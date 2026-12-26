@@ -43,7 +43,7 @@ use super::variation::variation_param;
 use crate::VectorcraftApp;
 
 /// The dialog kind of the freehand tools' Tool Options.
-pub const KIND: &str = "freehandOptions";
+pub const KIND: &str = tool_options::FREEHAND;
 
 /// The tools the dialog serves.
 pub const TOOLS: [&str; 5] = ["pencil", "paintbrush", "smooth", "blobBrush", "eraser"];
