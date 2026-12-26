@@ -911,16 +911,6 @@ pub(super) struct LiveArt {
     strokes: bool,
 }
 
-/// What the outline options leave as it is once the files are opened.
-#[derive(Default)]
-pub(super) struct LeftArt {
-    /// How many placed documents, those in symbol instances included, still hold art that an
-    /// outline option leaves as it is ([`Kept::unread`]): one placed document can hold several.
-    pub(super) unread: usize,
-    /// The objects with symbol instances that stay ([`Kept::live`]).
-    pub(super) live: Vec<LiveArt>,
-}
-
 /// One object [`apply`] outlines.
 enum Step {
     /// Type; `leaf`: only groups and layers hold it, so its outlines are leaf shapes for the
@@ -3693,9 +3683,9 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    let mut left = LeftArt::default();
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut left)?;
-    notes.note_live(&d, &left.live, note_regions);
+    let mut applied = Applied::default();
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut applied)?;
+    notes.note_live(&d, &applied.live, note_regions);
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -4238,16 +4228,31 @@ fn sanitize_container_transparency(n: &mut Node) {
 
 // ---------- apply ----------
 
+/// What applying a plan leaves for the command to report or finish.
+#[derive(Default)]
+pub(super) struct Applied {
+    /// How many placed documents, those in symbol instances included, still hold art that an outline
+    /// option leaves as it is ([`Kept::unread`]) once the files are opened: one placed document can
+    /// hold several.
+    pub(super) unread: usize,
+    /// The objects with symbol instances that stay once the files are opened ([`Kept::live`]).
+    pub(super) live: Vec<LiveArt>,
+    /// The paths made of [`Flat::covered`], which are there only for type to run around.
+    pub(super) covered: HashSet<NodeId>,
+    /// Whether a limit on work or outlines removes text wrap options from the new art.
+    pub(super) wrap_dropped: bool,
+}
+
 pub(super) fn apply(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
     o: &FlattenOptions,
     placed: &mut HashSet<NodeId>,
-    left: &mut LeftArt,
+    applied: &mut Applied,
 ) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, left)?;
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, applied)?;
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
@@ -4262,20 +4267,24 @@ fn unpainted(d: &mut Document, path: PathData, open: OpenFill) -> Node {
 /// text wrap options `wrap` of the wrap objects when it holds nothing else; next to other pieces,
 /// theirs are in a group of their own that has them, over the paths [`Flat::covered`]. When the
 /// pieces and those paths together cannot keep the options ([`pieces_keep`]), nothing has any, and
-/// the paths are left out.
-fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: Option<TextWrap>, sources: &[NodeId]) -> Node {
+/// the paths are left out. `applied` takes the ids of the paths, or that the options were lost.
+fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: Option<TextWrap>, sources: &[NodeId], applied: &mut Applied) -> Node {
     let [mut children, wrapped] = pieces.map(|p| p.into_nodes(d));
     let source_units = wrap.map_or(0, |_| wrapped_units(sources.iter().filter_map(|r| d.node(*r))));
-    let mut all: Vec<Arc<Node>> = vec![];
+    let (mut all, mut outlines): (Vec<Arc<Node>>, usize) = (vec![], 0);
     if wrap.is_some() && !wrapped.is_empty() {
         all.extend(covered.into_iter().map(|path| Arc::new(unpainted(d, path, OpenFill::Kept))));
+        outlines = all.len();
         all.extend(wrapped.iter().cloned());
     }
     let wrap = wrap.filter(|w| !all.is_empty() && pieces_keep(*w, &all, source_units));
     if wrap.is_none() {
+        // Without options, `all` has pieces only when they are too much for the ones there were.
+        applied.wrap_dropped |= !all.is_empty();
         children.extend(wrapped);
         return Node::group(d.alloc_id(), children);
     }
+    applied.covered.extend(all.iter().take(outlines).map(|n| n.id));
     let mut around = Node::group(d.alloc_id(), all);
     around.extras_mut().wrap = wrap;
     if children.is_empty() {
@@ -4285,14 +4294,14 @@ fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: O
     Node::group(d.alloc_id(), children)
 }
 
-/// Put `plan` in `d`. `left` takes what the outline options leave as it is.
+/// Put `plan` in `d`. `applied` takes what is left to report ([`Applied`]).
 pub(super) fn apply_with_repeat_placement(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
-    left: &mut LeftArt,
+    applied: &mut Applied,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
@@ -4342,7 +4351,7 @@ pub(super) fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].push_region(line, n);
             vector += 1;
         }
-        let g = joined(d, pieces, f.covered, f.wrap, &f.roots);
+        let g = joined(d, pieces, f.covered, f.wrap, &f.roots, applied);
         ids.push(g.id);
         if one_pass {
             // The group replaces the topmost object, and the other objects are removed.
@@ -4367,19 +4376,20 @@ pub(super) fn apply_with_repeat_placement(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut files = Files::new();
-    *left = LeftArt::default();
+    applied.unread = 0;
+    applied.live.clear();
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
     for k in plan.work {
         let opened = files.opened();
         let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
-        left.unread = left.unread.saturating_add(k.unread);
-        left.live.append(&mut k.live);
+        applied.unread = applied.unread.saturating_add(k.unread);
+        applied.live.append(&mut k.live);
         if o.strokes_to_outlines && files.opened() > opened {
             // The files' brushes joined the document's.
             brushes = vectorcraft_brush::library(d);
         }
         let _fonts = lend_opened_fonts(d, &files);
-        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
+        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips, applied)?);
     }
     // One object of a live object in a clipping path can take the place of them all.
     ids.retain(|id| d.node(*id).is_some());
@@ -4589,6 +4599,7 @@ fn outline_kept(
     o: &FlattenOptions,
     regions: Option<&[Rect]>,
     live_clips: &mut LiveClipWork,
+    applied: &mut Applied,
 ) -> Result<NodeId> {
     let mut root = k.id;
     let mut replaced = HashSet::new();
@@ -4629,6 +4640,7 @@ fn outline_kept(
                 Err(TooManyLiveObjects) => None,
             };
             if let Some(out) = out {
+                applied.wrap_dropped |= out.wrap_dropped;
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -4661,7 +4673,7 @@ fn outline_kept(
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
                 match try_outline_strokes_with_retry(d, brushes, l) {
                     Ok((Some(mut new), _)) => {
-                        new.take_text_wrap(l);
+                        applied.wrap_dropped |= new.take_text_wrap(l);
                         put(d, l.id, new, &mut root)?;
                     }
                     Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
@@ -5472,7 +5484,7 @@ mod tests {
             doc = isolated_doc(&doc, vec![outer]);
             let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
             let p = plan(&doc, &[id], &o, true, None).unwrap();
-            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut Applied::default()).unwrap();
             let kept = doc.node(id).unwrap().clone();
             for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
                 assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -7277,7 +7289,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut Applied::default()).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");
