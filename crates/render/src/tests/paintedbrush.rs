@@ -2,6 +2,7 @@
 //! piece, at the piece's stroke width. Culling leaves room for that brush art past each piece, in a
 //! symbol instance and a live object too, and Object › Rasterize measures it.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{Affine, PathData, Point, SubPath};
@@ -118,6 +119,25 @@ fn a_painted_piece_s_brush_art_is_in_its_drawn_bounds() {
     let b = crate::drawn_bounds(&d, &n).unwrap();
     assert!(b.x0 > 65.0 && b.x0 < 75.0 && b.x1 > 185.0 && b.x1 < 195.0, "{b:?}");
     vectorcraft_plugins::registry::remove(ID);
+}
+
+/// The pieces a plug-in paints come out of the budget of a measure of made brush art, which gives no
+/// bounds when they do not fit.
+#[test]
+fn painted_brush_art_takes_objects_from_the_budget() {
+    const ID: &str = "test.render.paintedbrush.budget";
+    install(ID);
+    let mut d = document();
+    let n = source(&mut d, ID, false, true);
+    let symbols = d.symbol_boxes();
+    let left = Cell::new(16);
+    let within = crate::fx::made_brush_art_bounds(&symbols, &n, &left);
+    let past = crate::fx::made_brush_art_bounds(&symbols, &n, &Cell::new(1));
+    vectorcraft_plugins::registry::remove(ID);
+
+    assert!(within.is_some_and(|b| b.is_some()), "within the budget: {within:?}");
+    assert!(left.get() < 16, "the painted art takes objects: {}", left.get());
+    assert_eq!(past, None, "past the budget");
 }
 
 /// The bounds an export crops to hold the brush art of a piece, from 70 to 190, but not of a piece

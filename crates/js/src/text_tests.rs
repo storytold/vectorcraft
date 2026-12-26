@@ -2,8 +2,9 @@
 
 use proptest::prelude::*;
 
+use crate::date_builtins::OFFSET_FUEL;
 use crate::regexp_vm::{INST_BYTES, ITEM_BYTES};
-use crate::{JsValue, LimitKind, Limits, Options, Realm, RunError, RunErrorKind};
+use crate::{JsValue, LimitKind, Limits, Options, Progress, Realm, RunError, RunErrorKind};
 
 fn run_in(realm: &mut Realm, src: &str) -> JsValue {
     match realm.run(src) {
@@ -748,6 +749,156 @@ fn dates_read_the_host_clock_and_time_zone() {
     }
     let mut west = date_realm(now, -300.0);
     assert_eq!(run_in(&mut west, "new Date(2026, 0, 31).toDateString()"), JsValue::String("Sat Jan 31 2026".into()));
+    // The clock keeps the seconds of an offset of 7:52:58, and the zone's text leaves them out.
+    let mut seconds = Realm::new();
+    seconds.set_time_zone(|_| -28_378_000.0);
+    assert_eq!(run_in(&mut seconds, "String(new Date(0))"), JsValue::String("Wed Dec 31 1969 16:07:02 GMT-0752".into()));
+    assert_eq!(run_in(&mut seconds, "new Date(1969, 11, 31, 16, 7, 2).getTime()"), JsValue::Number(0.0));
+}
+
+/// The offset of a time zone ([`Realm::set_time_zone`]).
+type Offset = fn(f64) -> f64;
+
+/// Local time five hours behind UTC, and four from 2026-03-08T07:00Z to 2026-11-01T06:00Z.
+fn west_with_summer(utc: f64) -> f64 {
+    if (1_772_953_200_000.0..1_793_512_800_000.0).contains(&utc) { -4.0 * 3_600_000.0 } else { -5.0 * 3_600_000.0 }
+}
+
+/// Local time an hour ahead of UTC, and two from 2026-03-29T01:00Z to 2026-10-25T01:00Z.
+fn east_with_summer(utc: f64) -> f64 {
+    if (1_774_746_000_000.0..1_792_890_000_000.0).contains(&utc) { 2.0 * 3_600_000.0 } else { 3_600_000.0 }
+}
+
+#[test]
+fn local_times_around_a_clock_change_give_the_offset_before_it() {
+    let half_a_day: Offset = |utc| if (86_400_000.0..129_600_000.0).contains(&utc) { 3_600_000.0 } else { 0.0 };
+    let cases: [(Offset, &str, &str); _] = [
+        // The clocks stay an hour ahead of UTC for half a day.
+        (half_a_day, "1970, 0, 2, 2", "1970-01-02T01:00:00.000Z"),
+        // The clocks go from 02:00 to 03:00.
+        (west_with_summer, "2026, 2, 8, 1, 59, 59", "2026-03-08T06:59:59.000Z"),
+        (west_with_summer, "2026, 2, 8, 2, 30", "2026-03-08T07:30:00.000Z"),
+        (west_with_summer, "2026, 2, 8, 3", "2026-03-08T07:00:00.000Z"),
+        (east_with_summer, "2026, 2, 29, 1, 59, 59", "2026-03-29T00:59:59.000Z"),
+        (east_with_summer, "2026, 2, 29, 2, 30", "2026-03-29T01:30:00.000Z"),
+        (east_with_summer, "2026, 2, 29, 3", "2026-03-29T01:00:00.000Z"),
+        // The west goes from 02:00 back to 01:00, and the east from 03:00 back to 02:00.
+        (west_with_summer, "2026, 10, 1, 0, 59, 59", "2026-11-01T04:59:59.000Z"),
+        (west_with_summer, "2026, 10, 1, 1, 30", "2026-11-01T05:30:00.000Z"),
+        (west_with_summer, "2026, 10, 1, 2", "2026-11-01T07:00:00.000Z"),
+        (east_with_summer, "2026, 9, 25, 1, 59, 59", "2026-10-24T23:59:59.000Z"),
+        (east_with_summer, "2026, 9, 25, 2, 30", "2026-10-25T00:30:00.000Z"),
+        (east_with_summer, "2026, 9, 25, 3", "2026-10-25T02:00:00.000Z"),
+    ];
+    for (offset, parts, utc) in cases {
+        let mut realm = Realm::new();
+        realm.set_time_zone(offset);
+        assert_eq!(run_in(&mut realm, &format!("new Date({parts}).toISOString()")), JsValue::String(utc.into()), "{parts}");
+    }
+}
+
+#[test]
+fn asking_the_host_for_an_offset_takes_fuel() {
+    let left = |zone: bool| {
+        let mut realm = Realm::new();
+        if zone {
+            realm.set_time_zone(west_with_summer);
+        }
+        run_in(&mut realm, "new Date(0).getHours()");
+        realm.fuel_left()
+    };
+    let (utc, zoned) = (left(false), left(true));
+    assert!(zoned < utc, "Asking the host for an offset uses more fuel than using UTC (zoned: {zoned}, UTC: {utc})");
+}
+
+#[test]
+fn a_native_loop_pays_for_host_offsets_as_it_runs() {
+    let limits = Limits { fuel: 100_000, ..Limits::default() };
+    let max_calls = limits.fuel / OFFSET_FUEL + 4;
+    let mut realm = Realm::with_options(Options { es2015: true, ..Options::default() }, limits);
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+    let count = calls.clone();
+    realm.set_time_zone(move |_| {
+        count.set(count.get() + 1);
+        3_600_000.0
+    });
+    // Ten doublings build 5,120 entries with 10,230 element copies.
+    let src = "var date = '2026-07-15T12:00:00'; var list = [date, date, date, date, date]; \
+               for (var i = 0; i < 10; i++) list = list.concat(list); list.map(Date.parse);";
+    let e = fail_with(realm, src);
+    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "{e:?}");
+    let calls = calls.get();
+    assert!(calls > 0 && calls <= max_calls, "Host offset calls: {calls}");
+}
+
+/// The last promise job of each run is `Date.parse` itself, so no code runs after its questions
+/// for the offset.
+#[test]
+fn a_run_that_ends_in_a_native_promise_job_pays_for_its_host_offsets() {
+    let src = "Promise.resolve('2026-07-15T12:00:00').then(Date.parse); 7";
+    // Gives the run's result, the fuel it took and how often it asked for the offset.
+    let run = |fuel: u64, zone: bool, sliced: bool| {
+        let mut realm = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits { fuel, ..Limits::default() });
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+        let count = calls.clone();
+        if zone {
+            realm.set_time_zone(move |_| {
+                count.set(count.get() + 1);
+                3_600_000.0
+            });
+        }
+        let result = if sliced {
+            realm.start(src).and_then(|()| {
+                loop {
+                    if let Progress::Done(v) = realm.advance(1)? {
+                        return Ok(v);
+                    }
+                }
+            })
+        } else {
+            realm.run(src)
+        };
+        (result, fuel - realm.fuel_left(), calls.get())
+    };
+    for sliced in [false, true] {
+        let (utc, utc_fuel, _) = run(1_000_000, false, sliced);
+        let (zoned, zoned_fuel, calls) = run(1_000_000, true, sliced);
+        assert_eq!((utc, zoned), (Ok(JsValue::Number(7.0)), Ok(JsValue::Number(7.0))), "sliced: {sliced}");
+        assert!(calls > 0, "sliced: {sliced}");
+        assert_eq!(zoned_fuel - utc_fuel, calls * OFFSET_FUEL, "sliced: {sliced}");
+
+        assert_eq!(run(zoned_fuel, true, sliced).0, Ok(JsValue::Number(7.0)), "sliced: {sliced}");
+        let e = run(zoned_fuel - 1, true, sliced).0.expect_err("one unit too little for the last offsets");
+        assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Fuel), "sliced: {sliced}");
+    }
+}
+
+#[test]
+fn an_iso_date_time_without_an_offset_is_local_time_in_modern_scripts() {
+    let mut modern = Realm::with_options(Options { es2015: true, ..Options::default() }, Limits::default());
+    modern.set_time_zone(west_with_summer);
+    let mut legacy = Realm::with_options(Options::default(), Limits::default());
+    legacy.set_time_zone(west_with_summer);
+
+    let src = "new Date('2026-07-15T12:00:00').toISOString()";
+    assert_eq!(run_in(&mut modern, src), JsValue::String("2026-07-15T16:00:00.000Z".into()));
+    assert_eq!(run_in(&mut legacy, src), JsValue::String("2026-07-15T12:00:00.000Z".into()));
+    assert_eq!(run_in(&mut modern, "new Date('2026-07-15').toISOString()"), JsValue::String("2026-07-15T00:00:00.000Z".into()));
+    assert_eq!(run_in(&mut modern, "new Date('2026-07-15T12:00:00Z').toISOString()"), JsValue::String("2026-07-15T12:00:00.000Z".into()));
+}
+
+#[test]
+fn a_copied_date_keeps_its_instant_where_the_offset_has_seconds() {
+    // The first copy is of 1890-01-01T00:00:00.789Z, and the second of an invalid date.
+    let src = "new Date(new Date(-2524521599211)).getTime() + ',' + new Date(new Date(NaN)).getTime()";
+    for (es2015, copies) in [(true, "-2524521599211,NaN"), (false, "-2524521600000,NaN")] {
+        let mut realm = Realm::with_options(Options { es2015, ..Options::default() }, Limits::default());
+        realm.set_time_zone(|_| 561_000.0);
+        assert_eq!(run_in(&mut realm, src), JsValue::String(copies.into()), "es2015: {es2015}");
+        // ES5.1 asks the date for its text, and ES2015 doesn't.
+        let own_text = "var d = new Date(5000); d.toString = function () { return 42; }; new Date(d).getTime()";
+        assert_eq!(run_in(&mut realm, own_text), JsValue::Number(if es2015 { 5000.0 } else { 42.0 }), "es2015: {es2015}");
+    }
 }
 
 #[test]

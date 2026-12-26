@@ -10,56 +10,7 @@ use crate::VectorcraftApp;
 use crate::chrome;
 use crate::tests::panel_harness::Panel;
 
-/// The Cmd key on a Mac, Ctrl elsewhere.
-fn cmd() -> Modifiers {
-    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform())
-}
-
-/// Two documents, Alpha and Bravo, with nothing selected: Group is dimmed.
-fn two_docs() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200, "name": "Alpha"})).unwrap();
-    app.run("file.new", json!({"width": 200, "height": 200, "name": "Bravo"})).unwrap();
-    app.sync_views();
-    app
-}
-
-/// The id of the text field [`tabs_and_field`] draws.
-fn field_id() -> egui::Id {
-    egui::Id::unique("tab-focus-keys-field")
-}
-
-/// The document tabs with a text field under them.
-fn tabs_and_field(app: &mut VectorcraftApp, ui: &mut Ui) {
-    chrome::doc_tabs(app, ui);
-    let mut text = ui.data_mut(|d| d.get_temp::<String>(field_id()).unwrap_or_default());
-    ui.add(egui::TextEdit::singleline(&mut text).id(field_id()));
-    ui.data_mut(|d| d.insert_temp(field_id(), text));
-}
-
-/// The status Cmd+G (Group, dimmed with nothing selected) leaves.
-fn group_status(p: &mut Panel) -> String {
-    p.app().ui.status.clear();
-    p.key(Key::G, cmd());
-    p.app().ui.status.clone()
-}
-
-/// A dimmed command's shortcut says why it can't run while a document tab has the keyboard focus, as it does with
-/// nothing focused; while a text field has the keys it runs nothing.
-#[test]
-fn a_dimmed_shortcut_says_why_with_a_document_tab_focused() {
-    let mut p = Panel::new(two_docs(), tabs_and_field);
-    let unfocused = group_status(&mut p);
-    assert!(!unfocused.is_empty(), "with nothing focused the key says why Group can't run");
-
-    p.click_role("Alpha", Role::TAB);
-    assert!(p.ctx().memory(|m| m.focused()).is_some(), "the click focuses the tab");
-    assert_eq!(group_status(&mut p), unfocused, "a focused tab leaves the key to the window");
-
-    p.ctx().memory_mut(|m| m.request_focus(field_id()));
-    p.frame();
-    assert_eq!(group_status(&mut p), "", "a focused text field keeps the key");
-}
+include!("../tests/support/tests/tab_focus_keys.rs");
 
 /// The native menu's gate counts a focused text field as text editing and a focused document tab as not, so a key
 /// equivalent goes to the app's shortcuts with a tab focused as it does with nothing focused.

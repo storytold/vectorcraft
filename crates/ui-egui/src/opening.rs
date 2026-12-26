@@ -252,7 +252,7 @@ pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
 /// with `VECTORCRAFT_SYNC_OPEN` set.
 #[cfg(not(test))]
 pub fn available() -> bool {
-    !(cfg!(target_arch = "wasm32") || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
+    !(cfg!(target_arch = "wasm32") || crate::under_test() || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
 }
 
 #[cfg(test)]
@@ -562,6 +562,8 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         p.token.cancel();
     }
     clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
+    let read: Vec<&str> = cancelled.iter().map(|p| p.path.as_str()).collect();
+    crate::closed_docs::reads_canceled(app, &read);
     json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
 }
 
@@ -571,7 +573,10 @@ pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
     clear_status(app, opening.iter().map(|c| &c.label));
-    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+    let asking = app.import_opens.cancel_waiting();
+    let read: Vec<&str> = opening.iter().map(|c| c.path.as_deref()).chain(asking.iter().map(Option::as_deref)).flatten().collect();
+    crate::closed_docs::reads_canceled(app, &read);
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + asking.len()
 }
 
 /// The status bar no longer says that a file with one of the `labels` is opening or converting.

@@ -236,10 +236,11 @@ pub struct FrameStats {
     pub previewed: usize,
     /// What the frame drew in a way that depends on the frame's size: effect rasters and filter
     /// layers cropped to it or made at a lower resolution, blending groups drawn as layers past its
-    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, and every filter
-    /// layer drawn on a single-threaded context: on a single-threaded renderer, or offscreen in a
-    /// group or an effect's raster. A part of the frame rendered on its own can draw that art with
-    /// other pixels than the whole frame does.
+    /// offscreen budget, gradient meshes drawn quad by quad past the mesh buffer, patterns squeezed so
+    /// far that a large frame draws their tiles averaged down, and every filter layer drawn on a
+    /// single-threaded context: on a single-threaded renderer, or offscreen in a group or an
+    /// effect's raster. A part of the frame rendered on its own can draw that art with other pixels
+    /// than the whole frame does.
     pub view_sized: usize,
     bounded_view_sized: usize,
     view_sized_bounds: Option<Rect>,
