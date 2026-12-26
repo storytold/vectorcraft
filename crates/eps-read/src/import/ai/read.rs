@@ -1012,8 +1012,8 @@ struct Reader<'a> {
     envelope_blocks: Vec<usize>,
     /// Envelopes waiting for their drawn art, innermost last.
     envelopes: Vec<PendingEnvelope>,
-    /// How many more envelopes and warped text objects this import may draw to check
-    /// ([`super::envelope::drawn_alike`]).
+    /// How many more envelopes and images, paths and text objects with a Warp this import may draw to
+    /// check ([`super::envelope::drawn_alike`]).
     envelope_checks: usize,
     /// How far the live envelopes read so far draw from their drawn art ([`super::envelope::Spent`]).
     envelope_spent: super::envelope::Spent,

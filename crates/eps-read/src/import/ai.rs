@@ -59,10 +59,10 @@ pub use envelope::MAX_COPY_CHECKS;
 pub(crate) use envelope::MAX_DASH_CHECKS;
 pub use envelope::TYPE_DRAWN as ENVELOPE_TYPE_DRAWN;
 pub use envelope::{
-    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, copies as transform_copies, last_copy_shows,
-    outline as envelope_outline, upright as envelope_upright,
+    CopyChecks, GridPoint as EnvelopeGridPoint, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave, copies as transform_copies,
+    last_copy_shows, outline as envelope_outline, upright as envelope_upright, warps,
 };
-pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_DRAWN, WARPED_TYPE_KEPT, WarpedType};
+pub(crate) use envelope::{MASKED_LOOKS_DRAWN, TypedSettled, WARPED_TYPE_KEPT, WarpedType};
 pub(crate) use envelope::{MAX_ANY as ENVELOPE_MAX_ANY, MAX_SOLID as ENVELOPE_MAX_SOLID};
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
@@ -96,7 +96,7 @@ pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
+pub use style::{MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, pathfinder_command, warp_number};
 
 #[cfg(test)]
 pub(super) mod tests;

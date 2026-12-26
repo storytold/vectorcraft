@@ -183,7 +183,12 @@
 //!   follows with its pixels, or as a placed file with its link.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
-//!   lines. The styles are written in a non-printing block after the symbols
+//!   lines. Type under a Warp, outside threads, is written so where it draws as those outlines, by
+//!   the comparison the reader makes. The style holds its gradients, on fills and within strokes
+//!   (`1 Bb`), as linear and radial ones, which the reader places as the drawn look has them,
+//!   by their names. It holds the patterns of type (`p`, `P` for a stroke) by the names of their
+//!   definitions, each with its matrix, which places a pattern that the drawn look doesn't have.
+//!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
@@ -205,8 +210,8 @@
 //!   the art's bounds and the art, or the art alone when it has no width or height), when the
 //!   document has brushes of its own or an object is written with one.
 //!   A path or compound path with a brush the reader reads live is written with an art style whose
-//!   stroke is the brush's filter (`writer::brushes`). A brush is written only when the reader reads
-//!   it back with its settings.
+//!   stroke is the brush's filter (`writer::brushes`), and so is type on the layers with a
+//!   Calligraphic brush. A brush is written only when the reader reads it back with its settings.
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
@@ -532,6 +537,8 @@ fn export_held_inner(
     let applied_groups = writer::applied_groups(doc);
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
+    let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -550,6 +557,11 @@ fn export_held_inner(
         };
         (mask_images, baked(doc))
     });
+    if let Some(b) = &baked {
+        let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
+        unstyled_warps |= copied;
+        warped_patterns.extend(patterns);
+    }
     if !mask_images.is_empty() {
         baked.get_or_insert_with(|| doc.clone()).images.extend(mask_images);
     }
@@ -601,6 +613,7 @@ fn export_held_inner(
     let mut w = Writer::new(doc, to_art, origin);
     w.version = o.version;
     w.template_settings = eps_page.is_some();
+    w.eps_page = eps_page.map(|page| page.abs());
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
@@ -622,14 +635,20 @@ fn export_held_inner(
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
     }
     w.max_objects = max_objects;
+    w.warped_patterns = warped_patterns;
     w.image_effects = image_effects;
     w.reserve_swatch_gradients();
     if scale == 1.0 {
         w.applied_groups = applied_groups;
         w.styled = styled.clone();
+        w.warped_art = writer::WarpedArt::of(doc, &symbol_styled, &pattern_styled, &w.warped_patterns);
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
         w.panel_styles();
-    } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
+        w.weigh_warped_paths();
+        if unstyled_warps {
+            w.warnings.push(writer::WARPED_PATHS.to_string());
+        }
+    } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 || unstyled_warps {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     if keep_wraps {
@@ -685,6 +704,7 @@ fn export_held_inner(
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
+    w.warn_warped_patterns();
     // Once every definition is written: their opacity masks' art keeps links too.
     if scale == 1.0 {
         w.lost_links(links);

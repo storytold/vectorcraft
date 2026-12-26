@@ -2331,11 +2331,11 @@ impl TextDoc {
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
     /// it keeps ([`Self::keep_options`]).
-    pub(in crate::ai_editing) fn thread(
+    pub(in crate::ai_editing) fn thread<S>(
         &mut self,
         thread: &[NodeId],
         members: Option<Vec<&Node>>,
-        styled: &HashMap<NodeId, String>,
+        styled: &HashMap<NodeId, S>,
         canvas: Affine,
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
@@ -2758,7 +2758,7 @@ mod tests {
     /// Whether the thread `ids` of `doc`, whose frames have no appearance of their own, is written.
     fn add_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
         let members = ids.iter().map(|id| doc.node(*id)).collect();
-        w.thread(ids, members, &HashMap::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
+        w.thread(ids, members, &HashMap::<NodeId, ()>::new(), Affine::IDENTITY, &|_| true, &HashSet::new())
     }
 
     /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
@@ -2766,6 +2766,43 @@ mod tests {
         assert!(add_thread(w, doc, ids), "written as a story");
         assert_eq!(w.threaded(ids[0]), Some((0, 0)), "the first story, its first frame");
         w.take_lost()
+    }
+
+    /// Writes the thread `ids` of `doc`, its frames in `styled` with an art style; the story and frame
+    /// of its first frame, `None` when it isn't written as one story.
+    fn place_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId], styled: &HashMap<NodeId, String>) -> Option<(usize, usize)> {
+        let members = ids.iter().map(|id| doc.node(*id)).collect();
+        let written = w.thread(ids, members, styled, Affine::IDENTITY, &|_| true, &HashSet::new());
+        assert_eq!(w.threaded(ids[0]).is_some(), written);
+        w.threaded(ids[0])
+    }
+
+    /// A thread with a frame that has a stroke of its own is written only with all the attributes of
+    /// its story, which the frame's drawn look shows, and keeps them when a later story takes the
+    /// room; without room for them nothing of it is left behind.
+    #[test]
+    fn a_thread_with_a_styled_frame_keeps_its_options_or_isnt_written() {
+        let run = |text: &str| vec![TextRun::new(text, CharStyle { kerning: Some(-40.0), ..CharStyle::default() })];
+        let (mut doc, ids) = threaded(vec![area(0.0, run("One "), ParaStyle::default()), area(100.0, run("two"), ParaStyle::default())]);
+        let stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        doc.node_mut(ids[1]).unwrap().appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+        let styled = HashMap::from([(ids[1], "Style".to_owned())]);
+        assert_eq!(place_thread(&mut TextDoc::default(), &doc, &ids, &HashMap::new()), None, "no style holds the stroke");
+
+        let mut whole = TextDoc::default();
+        assert_eq!(place_thread(&mut whole, &doc, &ids, &styled), Some((0, 0)));
+        assert!(!whole.take_lost());
+        assert!(story_text(&whole, 0).contains(" /8 <<"));
+        // The room its options take isn't there for a story after it.
+        assert_eq!(whole.options, (0, 0));
+        assert!(whole.kept.contains(&0));
+
+        let room = crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - whole.doc_values;
+        let mut full = TextDoc { doc_values: room + 1, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut full, &doc, &ids, &styled), None, "no room for its kerning");
+        assert_eq!((full.doc_values, full.stories.len(), full.frames.len(), full.text_bytes, full.take_lost()), (room + 1, 0, 0, 0, false));
+        let mut exact = TextDoc { doc_values: room, ..TextDoc::default() };
+        assert_eq!(place_thread(&mut exact, &doc, &ids, &styled), Some((0, 0)));
     }
 
     /// Type with more runs of manual kerning than the reader reads of a story is written as a story

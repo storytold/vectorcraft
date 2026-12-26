@@ -245,13 +245,13 @@ private editing data. VectorCraft:
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
-  object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
+  object names the style, which holds solid, linear gradient, radial gradient and pattern fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
   link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
   Transform effects, copies included, alone or with those, or, without an opacity mask, with one Warp and those: its
   drawn look is the moved images or the bent pieces without them, and both saving and opening keep the effects only where
-  the image draws with them as that look, for at most 256 envelopes and images with a Warp or Transforms. A random Transform
+  the image draws with them as that look, for at most 256 envelopes, images with a Warp or Transforms and type objects with a Warp. A random Transform
   and a Warp with a Transform are applied to the drawn art. A Gaussian Blur together with a
   shadow or a glow, or listed before a Feather, a Warp or a Transform, is left out with the image's other effects, and so
   is a Gaussian Blur in linear light. So are the effects of an image in a graph that stays live, of one written in CMYK or an
@@ -276,13 +276,13 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
-  with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
-  on its stroke; other brushed strokes are
-  written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on
-  its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
-  brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
-  drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
+  out with a warning; no brush is written on a large canvas. Type on the layers and a path or compound path with a
+  Calligraphic brush, or a path or compound path with an Art brush whose art bends along the path and that doesn't
+  scale its art proportionately, keeps the brush on its stroke; other brushed strokes are written as their brush's
+  art. A document that uses a new document's brushes writes none until a path or type keeps one on its stroke; then
+  the brushes are written, and the file opens without the new document's Pattern and Bristle brushes. Blends
+  are written live: their key objects, their spine when they have one of their own, their steps drawn, and their
+  spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
   lays out the same steps. Key objects can be point type, area type and type on a path, alone, in groups or blended
   with paths, and open as type. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend
@@ -413,8 +413,17 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
-  brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
+  is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns
+  that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
+  Art, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic brushes the Brushes panel
+  is written without or that a stroke has other settings for, gradients, patterns, dashes, arrowheads, width profiles
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners,
+  Warps saved without the map version that new Warps have, Warps beside effects the drawn look is written without (shadows, glows, feathers and
+  blurs) or beside a Calligraphic brush that varies at random, Warps the reader would open as their drawn look (type drawn unlike it, past the 256 envelopes, images with a Warp or a Transform, paths and
+  type objects with a Warp it compares, or past 2,048 comparisons with artboards), gradients on strokes in version 14 and 15 data, and gradients that are freeform or
+  contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
+  a stroke and another fill or stroke or a stroke beside a Warp, lie at more than one place, are moved by an effect or are hidden and placed by hand
+  among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
   than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a
@@ -437,7 +446,9 @@ private editing data. VectorCraft:
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
-  4,000,000 objects for its drawn look, its outline and its opacity mask. Other
+  4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
+  compound path with Warps on its fills and strokes, on the object or both, 32 at most, keeps them in an art style too, with
+  solid colors and one gradient fill that no Warp moves, where it draws as its drawn look. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
   clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
   with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
@@ -524,8 +535,9 @@ private editing data. VectorCraft:
   the effect live, and type that draws differently, or that the file's limit of checks has no check left for, opens
   as that art, with one note that counts them. Type stays live without a comparison when the saved art paints
   nothing or draws type of its own, in frames of threaded type, when a text variable binds it, and when its text
-  object doesn't come in as one text object. Warped type in an opacity mask is compared the same way, within the
-  same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
+  object doesn't come in as one text object. A path or compound path with Warps on the object or on its fills and
+  strokes is compared the same way, within the same limit: it opens with them live, or as the saved art. Warped type
+  in an opacity mask is compared the same way, within the same limit. Type stays, with a note, where that art would nest past the depth limit in a mask, or where the type
   clips its group and that art would clip by more than the letters: it draws the type's painted frame, the shape
   an effect gives one fill or stroke, crop marks, or a stroke as filled shapes (Outline Stroke, Scribble, a brush, a
   width profile, an inside or outside alignment, dashes aligned to corners), or it holds more than painted paths,

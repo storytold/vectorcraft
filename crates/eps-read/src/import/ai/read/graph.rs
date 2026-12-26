@@ -1033,7 +1033,10 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         slot.stroke_overprint = series_overprint(members, false)?;
         let (mut fills, mut lines, mut marks, mut banded) = (vec![], vec![], vec![], false);
         for p in &paths {
-            as_drawn(p).then_some(())?;
+            // A series' paint holds no Warp, on a hidden fill or stroke either, and the graph would draw
+            // the mark again without it.
+            let mut effects = p.appearance.effects.iter().chain(p.appearance.items.iter().flat_map(AppearanceItem::effects));
+            (as_drawn(p) && !effects.any(|e| e.id.starts_with("warp."))).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
             if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
@@ -1472,6 +1475,35 @@ mod tests {
         let kept = series_paints(&art(one, |_| {}), &tags, false, false).expect("one fill");
         assert_eq!((kept[0].fill.as_ref(), kept[0].stroke.as_ref()), (Some(&red), Some(&Paint::None)));
         assert!(series_paints(&art(two, |_| {}), &tags, false, false).is_none());
+    }
+
+    /// A series whose mark has a Warp, on the object or on a fill, shown or hidden, isn't drawn again so.
+    #[test]
+    fn a_series_mark_with_a_warp_has_no_series_paint() {
+        let warp = || vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 40.0}), visible: true };
+        let plain = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let (mut object, mut fill) = (plain.clone(), plain.clone());
+        object.effects.push(warp());
+        for item in fill.items.iter_mut().filter(|i| i.is_fill()) {
+            item.effects_mut().push(warp());
+        }
+        // A hidden fill beside the mark's own.
+        let mut hidden = plain.clone();
+        let mut unseen = plain.items.iter().find(|i| i.is_fill()).cloned().expect("a fill");
+        if let AppearanceItem::Fill(f) = &mut unseen {
+            f.visible = false;
+        }
+        hidden.items.push(unseen.clone());
+        let unwarped = hidden.clone();
+        unseen.effects_mut().push(warp());
+        hidden.items.pop();
+        hidden.items.push(unseen);
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        assert!(series_paints(&art(plain, |_| {}), &tags, false, false).is_some());
+        assert!(series_paints(&art(unwarped, |_| {}), &tags, false, false).is_some(), "a hidden fill without a Warp");
+        assert!(series_paints(&art(object, |_| {}), &tags, false, false).is_none(), "on the object");
+        assert!(series_paints(&art(fill, |_| {}), &tags, false, false).is_none(), "on the fill");
+        assert!(series_paints(&art(hidden, |_| {}), &tags, false, false).is_none(), "on a hidden fill");
     }
 
     /// With filled lines, a band's thin black outline is not the series' stroke: its markers' stroke
