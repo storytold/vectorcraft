@@ -1085,8 +1085,8 @@ struct TracedPixels {
 /// The pixels of a picture of `w` × `h` pixels that `art` draws over `frame` at `scale` pixels a
 /// point. A pixel that the art leaves clear, or covers too faintly to have a color of its own, has
 /// the color of the nearest one it covers ([`nearest_covered`]): a corner of a mesh on the outline
-/// shows the paint inside it. `None` when the art draws no pixel, and when its contour gradient can't
-/// be drawn and falls back to one color.
+/// shows the paint inside it, and so does a picture beside the art ([`traced_beside`]). `None` when the
+/// art draws nothing, and when its contour gradient can't be drawn and falls back to one color.
 fn traced_pixels(
     doc: &Document,
     renderer: &mut vectorcraft_render::Renderer,
@@ -1113,7 +1113,9 @@ fn traced_pixels(
         _ => None,
     };
     let coverage: Vec<u8> = opaque.as_ref().unwrap_or(&shown).as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-    let source = nearest_covered(&coverage, cols as usize)?;
+    let Some(source) = nearest_covered(&coverage, cols as usize) else {
+        return traced_beside(doc, renderer, art, (frame, scale), (w, h));
+    };
     let spread = |pixels: &[u8]| {
         let pixels = pixels.as_chunks::<4>().0;
         let at = |k: u32| {
@@ -1123,6 +1125,35 @@ fn traced_pixels(
         vectorcraft_render::Rendered { width: cols, height: rows, pixels: source.iter().flat_map(|k| at(*k)).collect() }
     };
     Some(TracedPixels { shown: spread(&shown), opaque: opaque.as_deref().map(spread) })
+}
+
+/// [`traced_pixels`] of a picture that lies beside `art`, as that of a wall does which a bevel puts
+/// outside the outline: each pixel has the color of the nearest one in a picture of all the art, no
+/// larger than this one or than the smallest an export makes.
+fn traced_beside(
+    doc: &Document,
+    renderer: &mut vectorcraft_render::Renderer,
+    art: &Arc<Node>,
+    (frame, scale): (Rect, f64),
+    (w, h): (u32, u32),
+) -> Option<TracedPixels> {
+    let all = art.visual_bounds()?.union(frame);
+    let long = all.width().max(all.height());
+    if all == frame || !long.is_finite() {
+        return None;
+    }
+    let most = w.max(h).max(128);
+    let all_scale = scale.min(f64::from(most) / long);
+    let fit = |side: f64| ((side * all_scale).ceil() as u32).clamp(1, most);
+    let drawn = traced_pixels(doc, renderer, art, (all, all_scale), (fit(all.width()), fit(all.height())))?;
+    let (cols, rows, margin) = (w + 2 * MARGIN, h + 2 * MARGIN, f64::from(MARGIN));
+    let along = |k: u32, from: f64, all: f64| (from + (f64::from(k) + 0.5 - margin) / scale - all) * all_scale + margin;
+    let place = |from: &vectorcraft_render::Rendered| {
+        let at = |(y, x): (u32, u32)| unrolled::sample(from, craft_geom::Point::new(along(x, frame.x0, all.x0), along(y, frame.y0, all.y0)));
+        let pixels = (0..rows).flat_map(|y| (0..cols).map(move |x| (y, x))).flat_map(at).collect();
+        vectorcraft_render::Rendered { width: cols, height: rows, pixels }
+    };
+    Some(TracedPixels { shown: place(&drawn.shown), opaque: drawn.opaque.as_ref().map(place) })
 }
 
 /// For each pixel of an image `width` pixels wide, itself where `coverage` is at least `FAINTEST`

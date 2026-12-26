@@ -304,7 +304,7 @@ fn covered_line(coverage: &[u8], width: usize, (x, y): (usize, usize), (dx, dy):
 }
 
 /// The color of `from` at `at`, between the centers of the four pixels around it.
-fn sample(from: &Rendered, at: Point) -> [u8; 4] {
+pub(super) fn sample(from: &Rendered, at: Point) -> [u8; 4] {
     let (cols, rows) = (from.width as usize, from.height as usize);
     let pixels = from.pixels.as_chunks::<4>().0;
     let (x, y) = ((at.x - 0.5).clamp(0.0, (cols - 1) as f64), (at.y - 0.5).clamp(0.0, (rows - 1) as f64));

@@ -172,17 +172,18 @@ fn the_pattern_under_a_sides_graphics_keeps_its_bars_and_gaps() {
     fill_with_bars(&mut s, asset);
     let picture = side_picture(&s, asset);
     assert_eq!(size_of(&picture), (128, 13));
-    // The side is 400 pt around, from the middle of its bottom wall, so the top wall starts at 150 pt.
-    let at = |art: f64| pixel(&picture, ((art + 50.0) * 0.32) as u32, 1);
+    // The side is 400 pt around, cut at the corner of its bottom and right walls, so the top wall starts
+    // at 200 pt.
+    let at = |art: f64| pixel(&picture, ((art + 100.0) * 0.32) as u32, 1);
     for (art, bar) in [(110.0, false), (130.0, true), (150.0, false), (170.0, true), (190.0, false)] {
         let found = at(art);
         assert!(if bar { is_red(found) } else { found[3] == 0 }, "{art}: {found:?}");
     }
     // The left wall is made of the art at 100 pt, where a bar ends, and the right wall of the art at
     // 200 pt, where one starts: each shows the gap inside the art, and nothing of the bar past it.
-    let walls = [32, 96].map(|x| pixel(&picture, x, 1)[3]);
+    let walls = [48, 112].map(|x| pixel(&picture, x, 1)[3]);
     assert!(walls[0] < 40 && walls[1] < 40, "{walls:?}");
-    let graphic = pixel(&picture, 64, 6);
+    let graphic = pixel(&picture, 80, 6);
     assert!(is_red(graphic), "{graphic:?}");
     let reply = run(&mut s, "assets.export3D", json!({"textureSize": 128}));
     assert!(reply["warnings"].is_null(), "{}", reply["warnings"]);
@@ -224,7 +225,7 @@ fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
         let made = crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
         let picture = made[0].as_ref().unwrap().png.clone();
         // Near the start and the end of the top wall, then on the graphic.
-        ([50, 77, 64].map(|x| pixel(&picture, x, if x == 64 { 6 } else { 1 })), budget)
+        ([66, 93, 80].map(|x| pixel(&picture, x, if x == 80 { 6 } else { 1 })), budget)
     };
     let ([start, end, graphic], budget) = make(TextureBudget::default());
     assert!(is_red(start) && is_blue(end) && is_red(graphic), "{start:?} {end:?} {graphic:?}");
