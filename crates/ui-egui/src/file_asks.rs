@@ -260,7 +260,8 @@ fn start(
 }
 
 /// Ask whether to replace the file `path`, which the save dialog did not ask about (it answered
-/// `answered`, which the question names when it is another path); `then` runs when the user proceeds. Returns `{pending: "replaceFile"}`.
+/// `answered`, which the question names when it is another path); `then` runs when the user proceeds.
+/// Returns `{pending: "replaceFile"}`.
 pub(crate) fn ask_replace(
     app: &mut VectorcraftApp,
     path: &str,

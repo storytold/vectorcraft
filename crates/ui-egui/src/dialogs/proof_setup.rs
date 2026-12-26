@@ -33,6 +33,7 @@ use vectorcraft_render::proof;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask, ask_while};
+use crate::io::save::{replaces_unasked, write_asking};
 use crate::menus::Node;
 
 /// The dialog kind of Proof Setup › Customize.
@@ -332,14 +333,20 @@ fn save(app: &mut VectorcraftApp, fields: &DialogFields) {
     ask(app, request, Owner::Free, move |app, picked| {
         let Picked::Saved { path, .. } = picked else { return Ok(Value::Null) };
         let path = path.to_string_lossy().into_owned();
-        let mut p = p;
-        if let Some(o) = p.as_object_mut() {
-            o.insert("path".into(), json!(path));
-        }
-        app.run("view.proofSetup.save", p)?;
-        refresh_saved(app);
-        app.status(format!("Saved {path}"));
-        Ok(Value::Null)
+        replaces_unasked(app, &path, &path, move |app, path| {
+            let write = move |app: &mut VectorcraftApp, path: &str| {
+                let mut p = p.clone();
+                if let Some(o) = p.as_object_mut() {
+                    o.insert("path".into(), json!(path));
+                }
+                app.run("view.proofSetup.save", p)
+            };
+            write_asking(app, path, write, |app, path, _| {
+                refresh_saved(app);
+                app.status(format!("Saved {path}"));
+                Ok(Value::Null)
+            })
+        })
     });
 }
 
@@ -925,6 +932,42 @@ mod tests {
         assert_eq!(values(&app)["intent"], "saturation", "a reply to the current opening fills the dialog");
         assert_eq!(proof::view().setup.intent, Intent::Saturation, "the current opening previews the loaded setup");
         cancel_dialog(&mut app, &ctx);
+    }
+
+    /// A file that only the writer finds at the picked name is kept until the replace question's OK. The dialog stays
+    /// open below the question.
+    #[test]
+    fn a_save_asks_about_a_file_that_only_its_writer_finds() {
+        use crate::tests_picks::{answer_replace, replace_asked};
+
+        for proceed in [false, true] {
+            let _view = DefaultProofView::new();
+            let (mut app, ctx) = app();
+            let dir = vectorcraft_testkit::TempDir::new("proof-setup-writer");
+            let path = dir.join(format!("Late.{EXT}"));
+            std::fs::write(&path, b"another program's file").unwrap();
+            let files = scripted(&mut app, ScriptedFiles::held());
+            // The file is not there yet when the save panel's answer is checked.
+            app.services.exists = Some(Arc::new(|_: &str| false));
+            app.run("ui.proofSetupDialog", json!({})).unwrap();
+            for (k, v) in [("intent", json!("saturation")), ("preview", json!(false))] {
+                set(&mut app, &ctx, k, v);
+            }
+            press(&mut app, &ctx, SAVE);
+            files.answer(Picked::Saved { path: path.clone(), file_type: None });
+            crate::file_asks::poll(&mut app);
+            assert_eq!(replace_asked(&app), Some(format!("Late.{EXT}")), "{}", app.ui.status);
+            assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "kept while the question is open");
+            answer_replace(&mut app, proceed);
+            let bytes = std::fs::read(&path).unwrap();
+            if proceed {
+                assert_eq!(proof_file::parse(&bytes).unwrap().intent, Intent::Saturation);
+            } else {
+                assert_eq!(bytes, b"another program's file");
+            }
+            assert_eq!(values(&app)["intent"], "saturation", "the dialog stays open");
+            cancel_dialog(&mut app, &ctx);
+        }
     }
 
     /// Save… whose picker is canceled saves nothing and leaves no Proof Setups folder behind; the

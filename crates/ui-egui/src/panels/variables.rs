@@ -36,11 +36,13 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, NodeKind, VariableKind};
 use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::fileio::lossy_source;
 use vectorcraft_engine::cmd::{VariableSort, VariableSortKey, variable_order};
 
 use crate::VectorcraftApp;
 use crate::caches::CanvasCache;
 use crate::file_asks::{self, Owner};
+use crate::io::save;
 
 /// The panel id, as the dock, the Window menu and `window.panel` name it.
 pub const ID: &str = "variables";
@@ -716,14 +718,26 @@ fn ask_open(app: &mut VectorcraftApp, filters: &[(&str, &[&str])], command: &'st
     })
 }
 
-/// Desktop saves run the path command after the picker; browser saves serialize through the
+/// Desktop saves run the path command after the picker, and a question asks before a file that another
+/// program put at the picked name meanwhile is replaced ([`save::write_asking_for_source`]); browser saves serialize through the
 /// command and give the bytes to the file service for a save or download.
 fn ask_save(app: &mut VectorcraftApp, name: &str, filters: &[(&str, &[&str])], command: &'static str, field: &str) -> Value {
     let request = filters.iter().fold(PickRequest::save("variables").file_name(name), |r, (name, exts)| r.filter(*name, exts));
     if !app.files_host().files().browser_saves() {
-        return file_asks::ask(app, request, Owner::Document, move |app, picked| match picked.first_path() {
-            Some(path) => app.run(command, json!({"path": path.to_string_lossy()})),
-            None => Ok(Value::Null),
+        return file_asks::ask(app, request, Owner::Document, move |app, picked| {
+            let Some(path) = picked.first_path() else { return Ok(Value::Null) };
+            let path = path.to_string_lossy().into_owned();
+            save::replaces_unasked(app, &path, &path, move |app, path| {
+                let drawing = app.session.active().map(|st| (st.uid, st.reverts));
+                let source = app.session.active().and_then(|st| lossy_source(st, &Value::Null));
+                let write = move |app: &mut VectorcraftApp, path: &str| {
+                    if let Some(drawing) = drawing {
+                        file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+                    }
+                    app.run(command, json!({"path": path}))
+                };
+                save::write_asking_for_source(app, path, source, write, |_, _, saved| Ok(saved))
+            })
         });
     }
     let output = match app.run(command, json!({})) {
@@ -855,6 +869,45 @@ mod tests {
                 assert_eq!(app.run("dataset.list", json!({})).unwrap(), datasets);
                 if failed {
                     assert_eq!(app.ui.status, "save was refused");
+                }
+            }
+        }
+    }
+
+    /// A file that only the writer finds at the picked name is kept until the replace question's OK, which saves from
+    /// the drawing the command was chosen in and refuses once that drawing closed.
+    #[test]
+    fn a_variables_save_asks_about_a_file_that_only_its_writer_finds() {
+        use crate::tests::picks::{answer_replace, replace_asked, scripted};
+
+        for (command, name) in [(EXPORT_DATA_SETS, "datasets.csv"), (SAVE_LIBRARY, "variables.xml")] {
+            for (proceed, close) in [(false, false), (true, false), (true, true)] {
+                let dir = vectorcraft_testkit::TempDir::new("variables-save-writer");
+                let path = dir.join(name);
+                std::fs::write(&path, b"another program's file").unwrap();
+                let mut app = app_with_data();
+                let picker = scripted(&mut app);
+                // The file is not there yet when the save panel's answer is checked.
+                app.services.exists = Some(Arc::new(|_: &str| false));
+                run(&mut app, command, &json!({})).unwrap().unwrap();
+                picker.answer_saved(&path.to_string_lossy(), None);
+                file_asks::poll(&mut app);
+                assert_eq!(replace_asked(&app).as_deref(), Some(name), "{}", app.ui.status);
+                assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{name}: kept while the question is open");
+                if close {
+                    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+                }
+                // The drawing in front now has no variables, so the command would refuse it.
+                app.session.add_document(Document::new(80., 80.), None);
+                answer_replace(&mut app, proceed);
+                let text = String::from_utf8(std::fs::read(&path).unwrap()).unwrap();
+                if proceed && !close {
+                    assert!(text.contains("Alice"), "{name}: {}", app.ui.status);
+                } else {
+                    assert_eq!(text, "another program's file", "{name}");
+                }
+                if close {
+                    assert_eq!(app.ui.status, file_asks::closed(), "{name}");
                 }
             }
         }

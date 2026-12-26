@@ -1371,19 +1371,21 @@ impl Studio {
                 return Err(error);
             }
             let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
-            let result = if app.session.tool_editing() {
-                Err("Finish the current tool edit before working with the font.".into())
-            } else {
-                match (members(app), path.to_str()) {
-                    (None, _) => Err("The drawings changed. Export the family collection again.".into()),
-                    (Some(_), None) => Err("Choose a Unicode file name.".into()),
-                    (Some(documents), Some(path)) => app.run(command, serde_json::json!({"format":format,"documents":documents,"path":path})),
-                }
-            };
-            if let Err(error) = &result {
+            let Some(path) = path.to_str().map(str::to_owned) else {
+                let error = "Choose a Unicode file name.";
                 show_in_panel(app, command, export, error);
-            }
-            result
+                return Err(error.into());
+            };
+            crate::io::save::replaces_unasked(app, &path, &path, move |app, path| {
+                let write = move |app: &mut VectorcraftApp, path: &str| {
+                    if app.session.tool_editing() {
+                        return Err("Finish the current tool edit before working with the font.".into());
+                    }
+                    let documents = members(app).ok_or("The drawings changed. Export the family collection again.")?;
+                    app.run(command, serde_json::json!({"format":format,"documents":documents,"path":path}))
+                };
+                crate::io::save::write_asking(app, path, telling(write, None, command, export), |_, _, result| Ok(result))
+            })
         });
         Ok(())
     }
@@ -1414,7 +1416,7 @@ fn show_in_panel(app: &mut VectorcraftApp, command: &str, export: &'static str, 
     show_panel_error(app, command, Some(export), error);
 }
 
-/// Returns to the original drawing and runs `write`. The open Create Font panel shows failures with the name of the
+/// Returns to the original drawing, when `source` names one, and runs `write`. The open Create Font panel shows failures with the name of the
 /// `export`, unless a question asks about the file the writer finds ([`crate::io::save::write_asking`]).
 fn telling(
     mut write: impl FnMut(&mut VectorcraftApp, &str) -> Result<serde_json::Value, String>,
@@ -3578,6 +3580,52 @@ mod tests {
         picker.fail("Could not save Poster.ttc");
         file_asks::poll(&mut app);
         assert_eq!(app.ui.font_import_error.as_deref(), Some("Could not save Poster.ttc"));
+        Ok(())
+    }
+
+    /// A file that only the writer finds at the collection's name is kept until the replace question's OK. OK writes the
+    /// collection whichever drawing is active, and refuses when a member changed meanwhile.
+    #[test]
+    fn a_family_collection_asks_about_a_file_that_only_its_writer_finds() -> Result<(), String> {
+        use crate::tests::picks::{answer_replace, replace_asked, scripted};
+
+        for ext in ["ttc", "otc"] {
+            for (proceed, changed) in [(false, false), (true, false), (true, true)] {
+                let dir = vectorcraft_testkit::TempDir::new("font-collection-writer");
+                let name = format!("Poster.{ext}");
+                let path = dir.join(&name);
+                std::fs::write(&path, b"another program's file").unwrap();
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                family_drawing(&mut app, "bold")?;
+                let mut studio = family_drawing(&mut app, "regular")?;
+                let picker = scripted(&mut app);
+                // The file is not there yet when the save panel's answer is checked.
+                app.services.exists = Some(std::sync::Arc::new(|_: &str| false));
+                app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+                studio.perform_action(&mut app, ext);
+                assert!(studio.error.is_empty(), "{ext}: {}", studio.error);
+                picker.answer_saved(&path.to_string_lossy(), None);
+                file_asks::poll(&mut app);
+                assert_eq!(replace_asked(&app).as_deref(), Some(name.as_str()), "{}", app.ui.status);
+                assert!(app.ui.font_import_error.is_none(), "{ext}: the question is not an error");
+                assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{ext}: kept while the question is open");
+                if changed {
+                    app.session.active_mut().unwrap().revision += 1;
+                }
+                app.session.add_document(Document::new(100., 100.), None);
+                let active = app.session.active_index();
+                answer_replace(&mut app, proceed);
+                assert_eq!(app.session.active_index(), active, "{ext}: the collection does not activate a drawing");
+                let data = std::fs::read(&path).unwrap();
+                if proceed && !changed {
+                    assert_eq!(face_count(&data), Some(2), "{ext}: {}", app.ui.status);
+                } else {
+                    assert_eq!(data, b"another program's file", "{ext}");
+                }
+                let error = changed.then_some("The drawings changed. Export the family collection again.");
+                assert_eq!(app.ui.font_import_error.as_deref(), error, "{ext}");
+            }
+        }
         Ok(())
     }
 
