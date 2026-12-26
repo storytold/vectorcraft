@@ -3,25 +3,36 @@ use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
     add_look, bad, check_numbers, f64_or, json, number_or, object_param, ok, po, str_param, switch_or,
 };
+use crate::cmd::oncanvas::holding;
+use vectorcraft_doc::hit::drawn_transform;
 
 // ---------- Curvature ----------
 
 pub(super) fn curvature(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.curvature";
     let arr = p.get("points").and_then(Value::as_array).ok_or_else(|| bad(C, "missing points"))?;
-    let pts: Vec<(Point, bool)> = arr.iter().map(|v| Ok((point_entry(v, C)?, switch_or(v, "corner", false, C)?))).collect::<Result<_>>()?;
+    let mut pts: Vec<(Point, bool)> = arr.iter().map(|v| Ok((point_entry(v, C)?, switch_or(v, "corner", false, C)?))).collect::<Result<_>>()?;
     if pts.is_empty() {
         return Err(bad(C, "need at least one point"));
     }
-    let sp = vectorcraft_tools::draw2::curvature_spline(&pts, switch_or(p, "closed", false, C)?);
+    let closed = switch_or(p, "closed", false, C)?;
+    let on_canvas = switch_or(p, "drawn", false, C)?;
     if let Some(id) = crate::cmd::object_param(p, "id", C)? {
-        s.edit("Curvature", |d, sel| {
-            *path_mut(d, id)? = PathData::single(sp);
-            sel.set([id]);
-            Ok(())
+        if on_canvas {
+            let back = drawn_transform(&s.doc()?.doc, id).inverse();
+            pts.iter_mut().for_each(|(at, _)| *at = back * *at);
+        }
+        let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);
+        holding(s, on_canvas.then_some(id), |s| {
+            s.edit("Curvature", |d, sel| {
+                *path_mut(d, id)? = PathData::single(sp);
+                sel.set([id]);
+                Ok(())
+            })
         })?;
         return Ok(json!({ "id": id.0 }));
     }
+    let sp = vectorcraft_tools::draw2::curvature_spline(&pts, closed);
     let mut look = s.new_art_look(s.paint.fill.clone(), s.paint.stroke.clone(), s.paint.stroke_width);
     let ap = &mut look.appearance;
     if ap.stroke_paint().is_none() && ap.fill_paint().is_none() {

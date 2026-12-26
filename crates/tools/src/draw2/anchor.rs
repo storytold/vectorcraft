@@ -20,14 +20,15 @@
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
 //! they edit a path's (#10862); Delete leaves it two anchors at least, and Scissors does not cut it.
 
-use std::cell::RefCell;
+use std::cell::{LazyCell, RefCell};
 
-use craft_geom::{ParamCurve, Point, SubPath};
+use craft_geom::{CubicBez, ParamCurve, PathSeg, Point, SubPath};
 use serde_json::json;
 use vectorcraft_doc::NodeId;
+use vectorcraft_doc::hit::WHOLE_SEGMENT;
 
 use super::{FEEDBACK, anchor_owners, hit_owner_anchor, hit_owner_segment, insert_anchor, remove_anchor};
-use crate::direct::hit_handle_over;
+use crate::direct::{Masks, hit_handle_over, may_reach, nearest_shown};
 use crate::guides::{DrawSnap, HandleSnap};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 use craft_geom::constrain_angle_from;
@@ -224,44 +225,71 @@ fn pixel_points_near(p: Point) -> Vec<Point> {
     points
 }
 
+/// A piece of a candidate segment that no clipping mask hides, for [`scissors_nearest_point`].
+struct ScissorsPiece {
+    id: NodeId,
+    si: usize,
+    seg: usize,
+    /// Where the piece starts and ends on the segment.
+    from: f64,
+    to: f64,
+    /// The whole segment, and the piece itself.
+    whole: CubicBez,
+    c: CubicBez,
+    /// The point of the piece nearest to the pointer, and its squared distance from it.
+    t: f64,
+    dist_sq: f64,
+}
+
 /// The nearest point to `raw` that a Scissors click could cut, on any candidate path, however
 /// far the pointer is from it: with Highlight Nearest Scissors Cut Point on, the point the
 /// hover highlights while the pointer is not itself on a cut. A point only counts when a cut
 /// can be made there, so an open path's end, which a click cannot split, is passed over: the
-/// segment's nearest eligible point is just inside that end instead.
+/// segment's nearest eligible point is just inside that end instead. A segment that clipping masks
+/// cut counts by the pieces of it that show ([`Masks`]).
 fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
     use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
     // First, every segment's nearest distance, so candidate validation below runs from the
     // nearest segment outward and can stop as soon as no remaining segment can be nearer.
-    let mut segments: Vec<(f64, NodeId, usize, usize, f64)> = Vec::new();
+    let mut segments: Vec<ScissorsPiece> = Vec::new();
+    let masks = Masks::new(cx);
     for id in super::candidate_paths(cx) {
-        let Some(path) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
+        let Some(path) = drawn::path(cx.doc, id) else { continue };
+        let masks = masks.around(id);
         for (si, sp) in path.subpaths.iter().enumerate() {
             for seg in 0..sp.segment_count() {
-                let near = sp.segment(seg).nearest(raw, 1e-6);
-                segments.push((near.distance_sq, id, si, seg, near.t));
+                let whole = sp.segment(seg);
+                let piece = |(from, to): (f64, f64)| {
+                    let c = if (from, to) == WHOLE_SEGMENT { whole } else { whole.subsegment(from..to) };
+                    let near = c.nearest(raw, 1e-6);
+                    ScissorsPiece { dist_sq: near.distance_sq, id, si, seg, from, to, whole, c, t: near.t }
+                };
+                match &masks {
+                    Some(masks) => segments.extend(masks.shown_ranges(&PathSeg::Cubic(whole)).into_iter().map(piece)),
+                    None => segments.push(piece(WHOLE_SEGMENT)),
+                }
             }
         }
     }
-    segments.sort_by(|a, b| a.0.total_cmp(&b.0));
+    segments.sort_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
     // A validated candidate lies on its segment, or where snapping moved it by at most this.
     let allowance = cx.snapping_tolerance.max(cx.grid_step() * std::f64::consts::FRAC_1_SQRT_2);
     let mut best: Option<(f64, Point)> = None;
-    for (dist_sq, id, si, seg, t) in segments {
+    for ScissorsPiece { dist_sq, id, si, seg, from, to, whole, c, t } in segments {
         if let Some((best_sq, _)) = best
             && dist_sq.sqrt() - allowance >= best_sq.sqrt()
         {
             break;
         }
-        let Some(sp) = cx.doc.node(id).and_then(|n| n.path_data()).and_then(|pd| pd.subpaths.get(si)) else { continue };
-        let c = sp.segment(seg);
         // Where the nearest point is an end a click cannot split, the segment's nearest
         // point that can be split is just inside that end.
-        let eligible = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
+        let cut_at = |t: f64| ScissorsCut::Segment { id, si, seg, t }.point(cx);
+        let eligible = |t: f64| {
+            let t = from + t * (to - from);
+            cut_at(t).or_else(|| cut_at(t.clamp(2e-6, 1.0 - 2e-6)))
+        };
         let mut samples: Vec<Point> = Vec::new();
-        if let Some(p) = eligible(t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))) {
-            samples.push(p);
-        }
+        samples.extend(eligible(t));
         // When the nearest point cannot be clicked (an anchor takes the click, or snapping
         // moves it), search the segment's click-eligible interval: just past either end's
         // anchor hit region and the arclength middle; under grid snapping, also stepped
@@ -274,6 +302,17 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
             ts.push(c.inv_arclen(want, 1e-3));
             ts.push(c.inv_arclen(total - want, 1e-3));
         }
+        // Where a mask cuts the segment there is no anchor to take the click, so the piece's own ends
+        // count. An anchor at the segment's end can still take the clicks on the start of a piece
+        // that lies apart from it: look just past its hit region too, where the piece holds that.
+        if (from, to) != WHOLE_SEGMENT {
+            ts.extend([0.0, 1.0]);
+            let length = whole.arclen(1e-3);
+            if length > want {
+                let past = [want, length - want].map(|s| whole.inv_arclen(s, 1e-3));
+                ts.extend(past.into_iter().filter(|t| (from..=to).contains(t)).map(|t| (t - from) / (to - from)));
+            }
+        }
         if cx.snap_to_grid {
             let stride = cx.grid_step().max(total / 256.0);
             let mut s = want;
@@ -283,11 +322,7 @@ fn scissors_nearest_point(cx: &ToolContext, raw: Point) -> Option<Point> {
                 s += stride;
             }
         }
-        for t in ts {
-            if let Some(q) = eligible(t).or_else(|| eligible(t.clamp(2e-6, 1.0 - 2e-6))) {
-                samples.push(q);
-            }
-        }
+        samples.extend(ts.into_iter().filter_map(eligible));
         let adjusted: Vec<Point> = samples.iter().map(|q| snap_adjusted(cx, *q)).filter(|q| !samples.contains(q)).collect();
         samples.extend(adjusted);
         // With pixel snapping, also search the whole-pixel points around the projection:
@@ -339,6 +374,10 @@ struct NearestKey {
     snapping_tolerance: f64,
     snap_tolerance: f64,
     snap: [bool; 7],
+    /// Outline view shows what clipping masks hide.
+    outline: bool,
+    /// What a clipping path's live art reads outside the document, which changes what its mask shows.
+    live: u64,
 }
 
 impl NearestKey {
@@ -362,6 +401,8 @@ impl NearestKey {
                 cx.snap_tangent,
                 cx.snap_perpendicular,
             ],
+            outline: cx.outline,
+            live: vectorcraft_doc::hit::live_inputs(),
         }
     }
 }
@@ -462,8 +503,10 @@ impl AnchorTool {
     /// All ends rejected at the shared snap stay excluded from a cut at the raw pointer.
     fn scissors_fallback_exclusions(cx: &ToolContext, snapped: Point, snapped_cut: Option<ScissorsCut>) -> Vec<(NodeId, usize)> {
         let mut excluded: Vec<_> = snapped_cut.map(|cut| cut.subpath()).into_iter().collect();
+        let masks = Masks::new(cx);
         for id in super::candidate_paths(cx) {
             let Some(path) = drawn::path(cx.doc, id) else { continue };
+            let shows = masks.show(id);
             for (si, sp) in path.subpaths.iter().enumerate() {
                 if excluded.contains(&(id, si)) {
                     continue;
@@ -471,8 +514,9 @@ impl AnchorTool {
                 let mut anchors = sp.anchors.iter().enumerate();
                 let uncut_anchor = anchors.any(|(ai, a)| a.p == snapped && (ScissorsCut::Anchor { id, si, ai }).point_on(sp).is_none());
                 // A segment can represent an open end even when its stored anchor is not
-                // exactly at the snap. Exclude every such subpath, not just the chosen hit.
-                if uncut_anchor || Self::scissors_canonical_end(cx, (id, si), sp, snapped).is_some() {
+                // exactly at the snap. Exclude every such subpath, not just the chosen hit. An end
+                // that a clipping mask hides is none.
+                if (uncut_anchor || Self::scissors_canonical_end(cx, (id, si), sp, snapped).is_some()) && shows(snapped) {
                     excluded.push((id, si));
                 }
             }
@@ -511,16 +555,16 @@ impl AnchorTool {
     /// comes before a nearer hit that cannot. A subpath with an anchor at `p` that cannot be cut
     /// offers no cuttable segment, including when a segment hit canonicalizes to an open end.
     /// When nothing can be cut, the anchor at `p`, else the nearest segment hit, so `path.split`
-    /// reports why.
-    fn scissors_path_cut(cx: &ToolContext, id: NodeId, p: Point, segment_tol: Option<f64>, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
-        use craft_geom::kurbo::{ParamCurveNearest, Rect};
-
-        let path = drawn::path(cx.doc, id)?;
+    /// reports why. What `masks` hide of the path takes no cut.
+    fn scissors_path_cut(masks: &Masks, id: NodeId, p: Point, segment_tol: Option<f64>, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
+        let path = drawn::path(masks.cx.doc, id)?;
+        let clips = LazyCell::new(|| masks.around(id));
+        let shows = |a: Point| clips.as_deref().is_none_or(|clips| clips.contains_inclusive(a));
         let cuttable = |cut: &ScissorsCut| path.subpaths.get(cut.subpath().1).is_some_and(|sp| cut.point_on(sp).is_some());
         let mut excluded = excluded.to_vec();
         let mut anchor = None;
         for (si, ai, a) in path.anchors() {
-            if a.p != p || excluded.contains(&(id, si)) {
+            if a.p != p || excluded.contains(&(id, si)) || !shows(a.p) {
                 continue;
             }
             let cut = ScissorsCut::Anchor { id, si, ai };
@@ -530,7 +574,7 @@ impl AnchorTool {
             anchor = anchor.or(Some(cut));
         }
         // An end passes the click on to another subpath, never to a segment of its own.
-        excluded.extend(path.anchors().filter(|(_, _, a)| a.p == p).map(|(si, _, _)| (id, si)));
+        excluded.extend(path.anchors().filter(|(_, _, a)| a.p == p && shows(a.p)).map(|(si, _, _)| (id, si)));
 
         let mut segment: Option<(ScissorsCut, (bool, f64))> = None;
         if let Some(tol) = segment_tol {
@@ -538,26 +582,22 @@ impl AnchorTool {
                 let mut subpath_segment: Option<(ScissorsCut, (bool, f64))> = None;
                 for seg in 0..sp.segment_count() {
                     let c = sp.segment(seg);
-                    // A segment lies inside its control points' box: skip one too far away.
-                    let reach = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2).inflate(tol, tol);
-                    if p.x < reach.x0 || p.x > reach.x1 || p.y < reach.y0 || p.y > reach.y1 {
+                    // Before the masks are prepared, for a path with no segment in reach.
+                    if !may_reach(c, p, tol) {
                         continue;
                     }
-                    let near = c.nearest(p, 1e-6);
-                    let d = near.distance_sq.sqrt();
-                    let cut = ScissorsCut::Segment { id, si, seg, t: near.t };
+                    let Some((t, d)) = nearest_shown(clips.as_deref(), c, p, tol) else { continue };
+                    let cut = ScissorsCut::Segment { id, si, seg, t };
                     // A cut that can be made at `p` itself ranks before every other hit.
                     let rank = (d > SCISSORS_EXACT || !cuttable(&cut), d);
-                    if d <= tol {
-                        // Canonicalized open ends at `p` exclude their whole subpath, even when a
-                        // different segment was nearer or was visited before this one.
-                        if d <= SCISSORS_EXACT && !cuttable(&cut) {
-                            subpath_segment = Some((cut, rank));
-                            break;
-                        }
-                        if subpath_segment.as_ref().is_none_or(|(_, best)| rank < *best) {
-                            subpath_segment = Some((cut, rank));
-                        }
+                    // Canonicalized open ends at `p` exclude their whole subpath, even when a
+                    // different segment was nearer or was visited before this one.
+                    if d <= SCISSORS_EXACT && !cuttable(&cut) {
+                        subpath_segment = Some((cut, rank));
+                        break;
+                    }
+                    if subpath_segment.as_ref().is_none_or(|(_, best)| rank < *best) {
+                        subpath_segment = Some((cut, rank));
                     }
                 }
                 if let Some((cut, rank)) = subpath_segment
@@ -592,7 +632,8 @@ impl AnchorTool {
     /// The cut exactly at `p`. With `selected_first`, a selected path's anchor or segment comes
     /// first, then the other paths' anchors, then their segments; otherwise any path's anchor
     /// comes before any path's segment. A cut that can be made wins; otherwise the first hit.
-    fn scissors_exact_cut(cx: &ToolContext, paths: &[NodeId], p: Point, excluded: &[(NodeId, usize)], selected_first: bool) -> Option<ScissorsCut> {
+    fn scissors_exact_cut(masks: &Masks, paths: &[NodeId], p: Point, excluded: &[(NodeId, usize)], selected_first: bool) -> Option<ScissorsCut> {
+        let cx = masks.cx;
         let tol = cx.pick_tol();
         let selection: std::collections::HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let selected = if selected_first { paths.iter().take_while(|id| selection.contains(id)).count() } else { 0 };
@@ -601,7 +642,7 @@ impl AnchorTool {
         for (index, &id) in paths.iter().enumerate() {
             // After saving a deferred segment, only an exact anchor can win.
             let segment_tol = segment.is_none().then_some(tol.min(SCISSORS_EXACT));
-            let Some(cut) = Self::scissors_path_cut(cx, id, p, segment_tol, excluded) else { continue };
+            let Some(cut) = Self::scissors_path_cut(masks, id, p, segment_tol, excluded) else { continue };
             if cut.point(cx).is_some() {
                 if index < selected || matches!(cut, ScissorsCut::Anchor { .. }) {
                     return Some(cut);
@@ -624,33 +665,36 @@ impl AnchorTool {
     /// snapping, the first path with an anchor within the anchor radius offers its nearest one.
     /// Otherwise the first path with a segment within the pick radius offers its cut. A hit that
     /// cannot be cut passes the click on only to a cut exactly at `p` or exactly where the hit
-    /// points ([`Self::scissors_pass_on`]).
+    /// points ([`Self::scissors_pass_on`]). The parts of a path that a clipping mask hides count for
+    /// none of these ([`Masks`]).
     fn scissors_cut(cx: &ToolContext, p: Point, excluded: &[(NodeId, usize)]) -> Option<ScissorsCut> {
         let tol = cx.pick_tol();
         let snapping = cx.smart_guides || cx.snap_to_point || cx.snaps_to_pixel(PixelOp::Drawing) || cx.snap_to_grid;
         let paths = super::candidate_paths(cx);
-        if snapping && let Some(cut) = Self::scissors_exact_cut(cx, &paths, p, excluded, true) {
-            return Some(Self::scissors_pass_on(cx, &paths, p, cut, excluded));
+        let masks = &Masks::new(cx);
+        if snapping && let Some(cut) = Self::scissors_exact_cut(masks, &paths, p, excluded, true) {
+            return Some(Self::scissors_pass_on(masks, &paths, p, cut, excluded));
         }
         // Only a snap that gives way excludes subpaths, so `excluded` is empty without snapping.
         if !snapping && let Some((id, si, ai)) = super::anchor_in(cx, paths.iter().copied(), p, cx.point_tol()) {
-            return Some(Self::scissors_pass_on(cx, &paths, p, ScissorsCut::Anchor { id, si, ai }, excluded));
+            return Some(Self::scissors_pass_on(masks, &paths, p, ScissorsCut::Anchor { id, si, ai }, excluded));
         }
         // The first path within the pick radius decides, as for the anchors above.
-        let hit = paths.iter().find_map(|&id| Self::scissors_path_cut(cx, id, p, Some(tol), excluded));
-        hit.map(|cut| Self::scissors_pass_on(cx, &paths, p, cut, excluded))
+        let hit = paths.iter().find_map(|&id| Self::scissors_path_cut(masks, id, p, Some(tol), excluded));
+        hit.map(|cut| Self::scissors_pass_on(masks, &paths, p, cut, excluded))
     }
 
     /// `hit` when it can be cut. Otherwise a cut that can be made exactly at `p`, or exactly where
     /// `hit` points, on a subpath other than `hit`'s (anchors first); otherwise `hit`, so
     /// `path.split` reports why it cannot be cut.
-    fn scissors_pass_on(cx: &ToolContext, paths: &[NodeId], p: Point, hit: ScissorsCut, excluded: &[(NodeId, usize)]) -> ScissorsCut {
+    fn scissors_pass_on(masks: &Masks, paths: &[NodeId], p: Point, hit: ScissorsCut, excluded: &[(NodeId, usize)]) -> ScissorsCut {
+        let cx = masks.cx;
         if hit.point(cx).is_some() {
             return hit;
         }
         let mut excluded = excluded.to_vec();
         excluded.push(hit.subpath());
-        let passed_on = |q: Point| Self::scissors_exact_cut(cx, paths, q, &excluded, false).filter(|cut| cut.point(cx).is_some());
+        let passed_on = |q: Point| Self::scissors_exact_cut(masks, paths, q, &excluded, false).filter(|cut| cut.point(cx).is_some());
         passed_on(p).or_else(|| hit.location(cx).and_then(passed_on)).unwrap_or(hit)
     }
 

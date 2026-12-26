@@ -1,11 +1,16 @@
 //! Creating art: shapes, paths, text.
 
+use std::borrow::Cow;
+
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::{drawn_object, drawn_transform};
 use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::newart::NewArt;
+use super::oncanvas::{CanvasArt, drawing_into};
 use super::{
     CommandSpec, NodeId, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, f64_or, f64_req, finite_numbers, has_doc,
     index_opt, number_or, object_param, str_param, switch_or,
@@ -182,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature Circle",
             [],
             None,
-            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
+            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), drawn?: bool (false; true: the path is where the blends that hold it place it, which differs from where it is stored inside a blend key that the blend moves or turns along its spine; with either value the circle follows the path itself, not the outline that a live effect such as Offset Path gives it), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
             has_doc,
             curvature_circle
         ),
@@ -291,16 +296,22 @@ struct Placing {
     /// Put the new path on top of the contents of this compound path or group, with the paint and
     /// pixel alignment `node.move` gives a path there ([`super::layer::NodeMove`]).
     member_of: Option<NodeId>,
+    /// The coordinates are where the canvas shows the new object, which a blend can draw away from
+    /// where the container stores it ([`drawing_into`]); else they are the stored ones.
+    drawn: bool,
 }
 
 impl Placing {
-    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None };
+    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None, drawn: true };
     const UNALIGNED: Self = Self { align: false, ..Self::ALIGNED };
 
     /// The placing the `reversed` and `memberOf` of command `cmd` ask for ([`on_layer`] checks the
-    /// container).
+    /// container). In a container that `parent` or `memberOf` names, the coordinates are those of its
+    /// stored contents.
     fn given(p: &Value, align: bool, cmd: &str) -> Result<Self> {
-        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of: object_param(p, "memberOf", cmd)? })
+        let member_of = object_param(p, "memberOf", cmd)?;
+        let drawn = member_of.is_none() && object_param(p, "parent", cmd)?.is_none();
+        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of, drawn })
     }
 }
 
@@ -312,7 +323,7 @@ fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, p
     insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), placing)
 }
 
-/// [`add_art`] for an object whose geometry must stay where it was computed: it is not
+/// [`add_art_turned`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
     add_art_turned(s, label, kind, 0.0, Placing::UNALIGNED, true)
@@ -351,21 +362,55 @@ fn insert_look_turned(
     name: Option<String>,
     select: bool,
     bbox_angle: f64,
-    Placing { align, reversed, member_of }: Placing,
+    placing: Placing,
+) -> Result<Value> {
+    insert_finished(s, label, kind, look, name, select, bbox_angle, placing, |_| ())
+}
+
+/// [`insert_look`] of a path that takes the numbers of the shape `cs` in the same edit.
+pub(crate) fn insert_shape(s: &mut Session, label: &str, kind: NodeKind, look: NewArt, name: Option<String>, cs: &CustomShape) -> Result<Value> {
+    insert_finished(s, label, kind, look, name, true, 0.0, Placing::ALIGNED, |n| cs.write_to_node(n))
+}
+
+/// [`insert_look_turned`] with `finish` run on the new object where it is drawn, before it goes in.
+#[allow(clippy::too_many_arguments)]
+fn insert_finished(
+    s: &mut Session,
+    label: &str,
+    kind: NodeKind,
+    look: NewArt,
+    name: Option<String>,
+    select: bool,
+    bbox_angle: f64,
+    Placing { align, reversed, member_of, drawn }: Placing,
+    finish: impl FnOnce(&mut Node),
 ) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let mode = s.draw_mode;
     let inside = s.draw_inside;
     let behind_of = s.doc()?.selection.in_paint_order(&s.doc()?.doc).first().copied();
-    let insert = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection| {
+    // What holds the new object. Draw Inside's clip group is drawn as the object it is made for.
+    let container = {
+        let d = &s.doc()?.doc;
+        match (mode, inside) {
+            (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => Some(target),
+            (crate::DrawMode::Behind, _) => behind_of.and_then(|b| d.position(b)).map_or(parent, |(par, ..)| par),
+            _ => parent,
+        }
+    };
+    let insert = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, art: CanvasArt| {
         let id = d.alloc_id();
         let mut n = Node::new(id, kind);
         look.apply(d, &mut n);
         if align {
             super::object::align_new_object(d, &mut n);
         }
-        // A shape snaps to the pixel grid as the live shape it is drawn as: a reversed path and a
-        // compound path's member are plain paths, whose curves do not snap.
+        n.name = name;
+        n.bbox_angle = bbox_angle;
+        finish(&mut n);
+        art.store(&mut n);
+        // A shape snaps to the pixel grid where it is stored, as the live shape it is drawn as: a
+        // reversed path and a compound path's member are plain paths, whose curves do not snap.
         if reversed || member_of.is_some() {
             super::object::snap_if_aligned(&mut n);
         }
@@ -373,8 +418,6 @@ fn insert_look_turned(
             let flip = vec![true; n.path_data().map_or(0, |path| path.subpaths.len())];
             super::path::reverse_subpaths(&mut n, &flip);
         }
-        n.name = name;
-        n.bbox_angle = bbox_angle;
         let pre = wrap_snapshot(d, &n, &look);
         let mut into = None;
         match (mode, inside) {
@@ -404,7 +447,9 @@ fn insert_look_turned(
         }
         Ok((id, into))
     };
-    let (id, into) = s.edit_with_unselected_geometry(label, insert, |result| (!select).then_some(result.0))?;
+    let (id, into) = drawing_into(s, container.filter(|_| drawn), |s, art| {
+        s.edit_with_unselected_geometry(label, |d, sel| insert(d, sel, art), |result| (!select).then_some(result.0))
+    })?;
     if let Some((target, group)) = into {
         isolate_draw_inside_group(s, target, group)?;
     }
@@ -708,7 +753,7 @@ fn two_or_three_points(v: &Value) -> Option<Vec<Point>> {
     }
 }
 
-/// The positions of the selected anchor points, when there are two or three. They are counted as
+/// Where the canvas shows the selected anchor points, when there are two or three. They are counted as
 /// the other anchor commands count them ([`super::path::anchor_targets`]): a selected path with
 /// anchors picked by Direct Selection gives those, and a path selected whole gives all of its own.
 /// A selected segment's ends are not selected anchor points, so a selection with segments gives
@@ -720,7 +765,8 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
     }
     let mut points = Vec::with_capacity(4);
     for id in &st.selection.objects {
-        let Some(pd) = st.doc.node(*id).and_then(|n| n.path_data()) else { return Ok(None) };
+        let Some(n) = drawn_object(&st.doc, *id) else { return Ok(None) };
+        let Some(pd) = n.path_data() else { return Ok(None) };
         match st.selection.anchors.get(id) {
             Some(set) => {
                 for &(si, ai) in set.iter().take(4) {
@@ -739,7 +785,9 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
 
 /// A live ellipse that touches a path at a point with the path's curvature there
 /// ([`curvature::curvature_circle_on_with`]); with `anchors: "touch"`, a plain path with an anchor
-/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). One undo step, named as an Ellipse tool drag is.
+/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). With
+/// `drawn: true`, the path is where the blends that hold it place it ([`drawn_object`]); its live
+/// effects do not count. One undo step, named as an Ellipse tool drag is.
 fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.curvatureCircle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -751,15 +799,19 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let convex = switch_or(p, "convex", false, C)?;
     let arcs = switch_or(p, "constantRadius", true, C)?;
+    let on_canvas = switch_or(p, "drawn", false, C)?;
     let key = "anchors";
     let at_touch = match p.get(key).map(Value::as_str) {
         None | Some(Some("standard")) => false,
         Some(Some("touch")) => true,
         Some(_) => return Err(bad(C, format!("`{key}` must be one of {}", "standard, touch"))),
     };
+    // Whether the path measured is where the canvas shows it, so that its circle is too.
+    let shown = on_canvas || drawn_transform(&s.doc()?.doc, id) == Affine::IDENTITY;
     let found = {
-        let st = s.doc()?;
-        let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let doc = &s.doc()?.doc;
+        let node = if on_canvas { drawn_object(doc, id) } else { doc.node(id).map(Cow::Borrowed) };
+        let node = node.ok_or(EngineError::NoNode(id))?;
         if node.is_guide() {
             return Err(bad(C, "a guide has no curvature circle"));
         }
@@ -790,7 +842,8 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the circle that matches the path there would reach past the canvas"));
     }
     // Not pixel-aligned: the circle stays on the path.
-    let mut out = add_art_unaligned(s, "Ellipse", path_kind(path, live))?;
+    let placing = Placing { drawn: shown, ..Placing::UNALIGNED };
+    let mut out = add_art_turned(s, "Ellipse", path_kind(path, live), 0.0, placing, true)?;
     out["cx"] = json!(center.x);
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
@@ -1104,30 +1157,35 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     let parent = s.doc()?.target_parent()?;
     let fill = if fill { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(fill, s.paint.stroke.clone(), s.paint.stroke_width);
-    let id = s.edit(label, |d, sel| {
-        let children = paths
-            .into_iter()
-            .map(|pd| {
-                let mut n = if pd.subpaths.len() > 1 {
-                    let members =
-                        pd.subpaths.into_iter().map(|sp| std::sync::Arc::new(Node::path(d.alloc_id(), PathData::single(sp), Appearance::default())));
-                    let children = members.collect();
-                    Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero })
-                } else {
-                    Node::path(d.alloc_id(), pd, Appearance::default())
-                };
-                look.apply(d, &mut n);
-                super::object::align_new_object(d, &mut n);
-                n.bbox_angle = bbox_angle;
-                std::sync::Arc::new(n)
-            })
-            .collect();
-        let gid = d.alloc_id();
-        let mut g = Node::group(gid, children);
-        g.bbox_angle = bbox_angle;
-        d.insert(parent, usize::MAX, g)?;
-        sel.set([gid]);
-        Ok(gid)
+    let id = drawing_into(s, parent, |s, art| {
+        s.edit(label, |d, sel| {
+            let children = paths
+                .into_iter()
+                .map(|pd| {
+                    let mut n = if pd.subpaths.len() > 1 {
+                        let members = pd
+                            .subpaths
+                            .into_iter()
+                            .map(|sp| std::sync::Arc::new(Node::path(d.alloc_id(), PathData::single(sp), Appearance::default())));
+                        let children = members.collect();
+                        Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero })
+                    } else {
+                        Node::path(d.alloc_id(), pd, Appearance::default())
+                    };
+                    look.apply(d, &mut n);
+                    super::object::align_new_object(d, &mut n);
+                    n.bbox_angle = bbox_angle;
+                    std::sync::Arc::new(n)
+                })
+                .collect();
+            let gid = d.alloc_id();
+            let mut g = Node::group(gid, children);
+            g.bbox_angle = bbox_angle;
+            art.store(&mut g);
+            d.insert(parent, usize::MAX, g)?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
     Ok(json!({ "id": id.0 }))
 }
@@ -1314,7 +1372,8 @@ pub(crate) fn refuses_art(d: &Document, parent: NodeId, member_path: bool) -> Op
     None
 }
 
-/// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
+/// New type `kind` on top of the contents of `parent`, whatever the drawing mode, at coordinates of
+/// its stored contents; selected.
 fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, look: NewArt, bbox_angle: f64) -> Result<Value> {
     let id = s.edit("Type", |d, sel| {
         let id = d.alloc_id();
@@ -1339,7 +1398,8 @@ fn wrap_snapshot(d: &vectorcraft_doc::Document, n: &Node, look: &NewArt) -> Opti
 
 /// New type `id` just inserted into `d` (`pre`: `d` before, from [`wrap_snapshot`]): text wrap
 /// reflows it now, and when that changes its bounds (an Auto Size frame below a wrap object grows),
-/// `look`'s gradients are placed on the bounds it ends with.
+/// `look`'s gradients are placed on the bounds it ends with. Type inside a blend takes no text wrap,
+/// so type that changes is drawn where it is stored.
 fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_doc::Document>, id: NodeId, look: &NewArt) {
     let Some(pre) = pre else { return };
     let placed_on = d.node(id).and_then(Node::geometric_bounds);

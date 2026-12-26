@@ -967,6 +967,90 @@ fn tangent_to_start_path_constrains_only_a_path_start() {
     assert_eq!(centered, vec![Action::Exec("shape.circleThroughPoints".into(), json!({"center": [100.0, 100.0], "points": [[130.0, 180.0]]}))]);
 }
 
+/// The points of the circle that a drag from `from` to `to` draws with Tangent to Start Path on.
+fn tangent_drag(cx: &ToolContext, from: (f64, f64), to: (f64, f64)) -> Vec<Point> {
+    let mut t = CircleTool::default();
+    t.set_option("tangentToStartPath", &json!(true));
+    let acts = drag(&mut t, cx, from, &[to], Mods::default());
+    let [Action::Exec(command, params)] = acts.as_slice() else { panic!("{acts:?}") };
+    assert_eq!(command, "shape.circleThroughPoints");
+    params["points"].as_array().unwrap().iter().map(|p| Point::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect()
+}
+
+/// Asserts that `points` are `want`, within rounding.
+#[track_caller]
+fn assert_points(points: &[Point], want: &[(f64, f64)], why: &str) {
+    assert!(
+        points.len() == want.len() && points.iter().zip(want).all(|(p, w)| p.distance(Point::from(*w)) < 1e-6),
+        "{why}: {points:?}, not {want:?}"
+    );
+}
+
+/// The part of a path that a clipping mask hides starts no tangent circle, except in Outline view,
+/// which shows it; the part that shows does.
+#[test]
+fn tangent_to_start_path_passes_over_what_a_mask_hides() {
+    // The mask, (400, 400)–(500, 500), hides the line from x = 500 on.
+    let (mut d, _, _, art) = doc_with_masked_square();
+    *d.node_mut(art).unwrap().path_data_mut().unwrap() = craft_geom::shapes::line(Point::new(420.0, 450.0), Point::new(560.0, 450.0));
+    let (s, p) = (Selection::default(), paint());
+    let masked = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let outline = ToolContext { outline: true, ..masked };
+    let (hidden, to) = ((530.0, 450.0), (545.0, 480.0));
+    assert_points(&tangent_drag(&masked, hidden, to), &[hidden, to], "hidden");
+    assert_points(&tangent_drag(&outline, hidden, to), &[hidden, (530.0, 480.0)], "outline");
+    assert_points(&tangent_drag(&masked, (450.0, 450.0), (465.0, 480.0)), &[(450.0, 450.0), (450.0, 480.0)], "shown");
+}
+
+/// A path that a blend turns starts a tangent circle where the blend draws it.
+#[test]
+fn tangent_to_start_path_starts_where_a_blend_draws_the_path() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+    // The line (70, 100)–(130, 100) is drawn from (100, 70) to (100, 130).
+    let mut d = Document::new(500.0, 500.0);
+    let key = d.alloc_id();
+    let line = craft_geom::shapes::line(Point::new(70.0, 100.0), Point::new(130.0, 100.0));
+    add_turned_blend_key(&mut d, Node::path(key, line, Appearance::default_art()));
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    assert_points(&tangent_drag(&cx, (100.0, 115.0), (140.0, 125.0)), &[(100.0, 115.0), (140.0, 115.0)], "where it is drawn");
+    let (stored, to) = ((115.0, 100.0), (125.0, 140.0));
+    assert_points(&tangent_drag(&cx, stored, to), &[stored, to], "where it is stored");
+}
+
+/// A Shaper Group's original shape starts a tangent circle only while it is selected.
+#[test]
+fn tangent_to_start_path_takes_a_selected_shaper_source() {
+    // Only the second original square has a side at x = 150.
+    let (d, _, sources, _) = doc_with_shaper_group();
+    let (none, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(d.node(sources).and_then(|n| n.children()).unwrap()[1].id);
+    let plain = ToolContext { smart_guides: false, ..cx(&d, &none, &p) };
+    let selected = ToolContext { selection: &picked, ..plain };
+    let (from, to) = ((150.0, 340.0), (175.0, 360.0));
+    assert_points(&tangent_drag(&plain, from, to), &[from, to], "not selected");
+    assert_points(&tangent_drag(&selected, from, to), &[from, (175.0, 340.0)], "selected");
+}
+
+/// A path with no direction under the pointer leaves the press to the path below it.
+#[test]
+fn tangent_to_start_path_passes_over_a_path_without_a_direction() {
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::{Appearance, Document, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let at = Point::new(100.0, 150.0);
+    let dot = PathData::single(SubPath::polyline(&[at, at], false));
+    for path in [craft_geom::shapes::line(Point::new(100.0, 50.0), Point::new(100.0, 250.0)), dot] {
+        let id = d.alloc_id();
+        d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+    }
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    assert_points(&tangent_drag(&cx, (100.0, 150.0), (140.0, 160.0)), &[(100.0, 150.0), (140.0, 150.0)], "along the line's normal");
+}
+
 /// A curved path uses its local tangent, and a click followed by a second click uses the same
 /// constrained diameter as a drag.
 #[test]
