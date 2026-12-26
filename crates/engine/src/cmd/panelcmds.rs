@@ -394,6 +394,7 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let arts = artboards_art(s, &indices, art, locked_art, false)?;
     let all: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &all)?, ..Scaling::default() };
+    check_artboard_copy_masks(&s.doc()?.doc, &arts)?;
     let (index, ids) = s.edit("Duplicate Artboard", |d, _| {
         let dv = arts
             .iter()
@@ -433,6 +434,7 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     let clip = Clipboard { source_artboard: boards.first().map(|a| a.rect), artboards: boards, ..Clipboard::copy(st, &art, false) };
     let copied = clip.nodes.len();
     if cut {
+        clip.check_mask_copies(1)?;
         s.edit("Cut Artboard", |d, sel| {
             super::layer::remove_artboards(d, sel, &indices)?;
             d.remove_many(&art)?;
@@ -446,6 +448,14 @@ pub(crate) fn artboard_copy(s: &mut Session, p: &Value, cut: bool) -> Result<Val
     s.clipboard = clip;
     s.note_copy();
     Ok(json!({"copied": copied}))
+}
+
+/// An error when copying the art of all the artboards in `arts` would copy the opacity masks it shares
+/// into too many objects ([`super::object::check_shared_masks`]).
+pub(crate) fn check_artboard_copy_masks(d: &vectorcraft_doc::Document, arts: &[(usize, Vec<NodeId>)]) -> Result<()> {
+    let ids = arts.iter().flat_map(|(_, art)| art.iter());
+    let paths = d.index_paths(ids.clone().copied());
+    super::object::check_shared_masks(ids.filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))
 }
 
 /// Add a copy of artboard `i` moved by `dv`, with copies of its guides and of its `art` (each just

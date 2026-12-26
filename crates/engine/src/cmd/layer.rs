@@ -1072,9 +1072,32 @@ enum Place {
 
 /// An error when the rows `ids` include the sources group of a Live Paint group or a Shaper Group, which
 /// does not leave it, or, for a `copy` of them, when the opacity masks that copies of paths take from
-/// their compound paths would hold too many objects ([`super::object::check_mask_copies`]).
+/// their compound paths ([`super::object::taken_mask_objects`]) and the copies of the masks that the
+/// other rows share ([`super::object::shared_mask_objects`]) would hold too many objects in all.
 fn check_rows_leave(d: &Document, ids: &[NodeId], copy: bool) -> Result<()> {
-    if copy { super::object::check_mask_copies(d, ids.iter().filter_map(|id| d.parent_of(*id))) } else { super::shaper::keep_source_groups(d, ids) }
+    if !copy {
+        return super::shaper::keep_source_groups(d, ids);
+    }
+    let taken = super::object::taken_mask_objects(d, ids.iter().filter_map(|id| d.parent_of(*id)));
+    let own_mask = |id: &&NodeId| !takes_compound_mask(d, **id);
+    let shared = super::object::shared_mask_objects(ids.iter().filter(own_mask).filter_map(|id| d.node(*id)));
+    super::object::check_mask_objects(taken.saturating_add(shared))
+}
+
+/// Whether a copy of row `id` has the opacity mask of the compound path that holds the row, and not the
+/// mask of the row itself.
+fn takes_compound_mask(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).is_some_and(|from| super::object::is_masked_compound(d, from))
+}
+
+/// Row `id` as a copy of it starts: without its own opacity mask when the copy has the mask of the
+/// compound path that holds the row.
+fn row_to_copy(d: &Document, id: NodeId) -> Result<Node> {
+    let mut n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    if takes_compound_mask(d, id) {
+        n.extras_mut().mask = None;
+    }
+    Ok(n)
 }
 
 /// Drag rows in the Layers panel.
@@ -1152,7 +1175,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
             let nodes = if copy {
                 let mut nodes = vec![];
                 for id in &ids {
-                    let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
+                    let n = row_to_copy(d, *id)?;
                     // A copied layer's ruler guides are copied with it.
                     let mut n = d.reid(&n);
                     // A copy outside the live object or compound path the row is in has its text wrap.

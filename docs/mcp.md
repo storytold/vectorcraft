@@ -19294,6 +19294,15 @@ a light one), unless the legend labels have a fill of their own. The same applie
 pattern, brush or graph design that the paste brings in. Pasting back into the document the objects came from
 uses its resources as they are now and raises no conflict.
 
+Paths copied out of a compound path share its opacity mask, and each pasted path gets a copy of the mask. When the copies
+after the first would hold more than 250,000 objects in all, on every artboard the command pastes on, the paste is an
+error: the document and the clipboard stay as they were. `clipboard.conflicts` and `clipboard.profileMismatch` give the same error when
+one copy of the objects is over the limit. Cut also fails when one paste would exceed the limit. `edit.dropSelection`,
+`edit.duplicate`, `layer.duplicate`, and `artboard.duplicate` have the same limit for objects that share a mask, such as
+the pieces of a cut path. The limit also applies to `object.transform`, `layer.move`, and `artboard.move` with
+`copy: true`. Artboard copies count the artwork from all artboards in the command together. A mask that only one of
+the objects has does not count.
+
 Placement: `edit.paste {center}` centres the objects on a point (the app passes the view centre), else offsets them
 by `dx`/`dy` (the Paste Offset preference). With nothing selected, `edit.pasteInFront` / `edit.pasteInBack` put them
 on top / at the bottom of the current layer. `edit.pasteOnAllArtboards` keeps their offset to the artboard they were

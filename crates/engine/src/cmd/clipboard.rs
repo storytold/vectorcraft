@@ -66,7 +66,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Conflicts",
             [],
             None,
-            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours",
+            "{profileMismatch?: as edit.paste, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {swatches: [{name, document, clipboard, spot}]} the global or spot swatches the copied objects use whose name the active document gives another colour (`document`/`clipboard`: #rrggbb, the pasted colour as the paste brings it, converted when profileMismatch or the policy converts it): Paste asks Merge or Add for each (pass the answer as edit.paste* {swatchConflict}). Pasting back into the document the objects came from raises none, unless the paste converts its colours. An error when edit.paste refuses the objects for the opacity mask they share",
             has_doc,
             conflicts
         ),
@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Profile Mismatch",
             [],
             None,
-            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
+            "{sourceDocument?, ids?: as edit.dropSelection, allArtboards?: false (true: for edit.pasteOnAllArtboards, which leaves the background colors of copied artboards behind)} → {mismatches: [{model: \"rgb\"|\"cmyk\", clipboard, document, default: \"preserveNumbers\"|\"convert\", convertible}]} the color models whose colors the copied objects (with sourceDocument and ids: the objects edit.dropSelection drops) use and whose profile in the document they were copied from (its assigned profile, else the working space then; an assigned profile removed since: the working space) is not the active document's: Paste keeps their numbers or converts them into the document's profile as edit.paste* and edit.dropSelection {profileMismatch} say, else as the model's policy of edit.colorSettings does (convert: converts; the others: keeps the numbers). convertible: false when either profile is not available (removed with color.removeProfile): the colors then keep their numbers whatever the choice, and default is preserveNumbers. An error when edit.paste or edit.dropSelection refuses the objects for the opacity mask they share.With askMismatchPaste on, the desktop app asks first. Objects from outside an open document have none",
             has_doc,
             profile_mismatch
         ),
@@ -230,6 +230,11 @@ pub struct Clipboard {
     /// The canvas of the document the objects came from: its coordinate limit bounds the Auto Size
     /// frames measured again here.
     pub source_canvas: vectorcraft_doc::CanvasKind,
+    /// How many more objects one paste of a copy makes because its objects share opacity masks, as
+    /// paths copied out of a compound path do ([`super::object::shared_mask_objects`]). Counted at
+    /// Copy: converting the colors or measuring the type of [`Self::nodes`] gives each object a mask of
+    /// its own.
+    pub shared_mask_objects: usize,
     /// The `clipboard.import*` command that put the objects here; none for a copy.
     pub import: ImportStamp,
 }
@@ -581,19 +586,19 @@ impl Clipboard {
                 source_layers.push(source_layer);
             }
         }
+        let shared_mask_objects = super::object::shared_mask_objects(&nodes);
         // Art on no artboard has no source artboard: in-place pastes put it back where it was (#1924).
         let artboard = |nodes: &[Node], art: &Document| {
             let symbols = art.symbol_boxes();
             let bounds = nodes.iter().filter_map(|n| n.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
             bounds.and_then(|b| d.artboard_at(b.center())).and_then(|i| d.artboards.get(i)).map(|a| a.rect)
         };
-        let (clip, source_artboard) = if d.unresolved_fonts.is_empty() {
-            let board = artboard(&nodes, d);
-            (Self::gather(d, nodes), board)
+        let mut clip = Self { shared_mask_objects, ..Self::gather_resources(d, nodes) };
+        let source_artboard = if !d.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok() {
+            clip = Session::resolve_clipboard_fonts(d, clip);
+            artboard(&clip.nodes, &clip.measuring_document())
         } else {
-            let clip = Self::gather(d, nodes);
-            let board = artboard(&clip.nodes, &clip.measuring_document());
-            (clip, board)
+            artboard(&clip.nodes, d)
         };
         Self {
             source_artboard,
@@ -604,6 +609,12 @@ impl Clipboard {
             source_canvas: d.canvas,
             ..clip
         }
+    }
+
+    /// An error when pasting the objects `times` times would copy the opacity masks they share into too
+    /// many objects ([`Self::shared_mask_objects`]).
+    pub(crate) fn check_mask_copies(&self, times: usize) -> Result<()> {
+        super::object::check_mask_objects(self.shared_mask_objects.saturating_mul(times))
     }
 
     /// Every object of `src` (each top-level layer's contents) with its resources, for Place and
@@ -892,6 +903,7 @@ impl Clipboard {
             read_warnings: self.read_warnings.clone(),
             type_measured: self.type_measured.clone(),
             source_canvas: self.source_canvas,
+            shared_mask_objects: self.shared_mask_objects,
             import: self.import,
         }
     }
@@ -1030,6 +1042,8 @@ fn conflicts(s: &mut Session, p: &Value) -> Result<Value> {
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let st = s.doc()?;
     let same_doc = s.clipboard.source_doc == Some(st.uid);
+    // Converting the colors copies each object's mask, so what no paste takes is refused here too.
+    s.clipboard.check_mask_copies(1)?;
     let (converted, _) = super::colormgmt::paste_profiles(&s.clipboard, &st.doc, profile, !all_artboards, same_doc);
     let list: Vec<Value> = converted
         .as_ref()
@@ -1046,6 +1060,8 @@ fn profile_mismatch(s: &mut Session, p: &Value) -> Result<Value> {
     // With `sourceDocument` and `ids`, the objects a drop brings, else the clipboard's.
     let dropped = if p.get("sourceDocument").is_some() || p.get("ids").is_some() { Some(super::edit::drop_clip(s, p, CMD)?) } else { None };
     let clip = dropped.as_ref().unwrap_or(&s.clipboard);
+    // Finding the color models copies each object's mask, as converting the colors does.
+    clip.check_mask_copies(1)?;
     // Paste on All Artboards leaves the copied artboards, and so their backgrounds, behind.
     let all_artboards = super::switch_or(p, "allArtboards", false, CMD)?;
     let list: Vec<Value> = super::colormgmt::paste_mismatches(clip, &s.doc()?.doc, !all_artboards).iter().map(|m| m.to_json()).collect();

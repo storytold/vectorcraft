@@ -1608,9 +1608,14 @@ impl Clipboard {
     /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
     /// `src` keeps the name.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
+        Session::resolve_clipboard_fonts(src, Self::gather_resources(src, nodes))
+    }
+
+    /// `nodes` and the resources they use, with their font names as stored in `src`.
+    pub(super) fn gather_resources(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
+        Self::with_used(src, &used, &library, nodes)
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named

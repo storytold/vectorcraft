@@ -65,6 +65,10 @@ struct Side {
     /// Standard in a copy from a version that did not write it.
     #[serde(default)]
     source_canvas: CanvasKind,
+    /// The document gives each object a mask of its own. 0 in a copy from a version that did not write
+    /// it.
+    #[serde(default)]
+    shared_mask_objects: usize,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -131,6 +135,7 @@ impl Clipboard {
             type_range: self.type_range.as_deref().cloned(),
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
+            shared_mask_objects: self.shared_mask_objects,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -208,6 +213,7 @@ impl Clipboard {
             normal_type: side.normal_type,
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
+            shared_mask_objects: side.shared_mask_objects,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -296,6 +302,7 @@ mod tests {
             source_profiles: Some(["sRGB".into(), "FOGRA39".into()]),
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
+            shared_mask_objects: 5,
             ..Clipboard::default()
         }
     }
