@@ -1402,7 +1402,7 @@ impl Cache {
     fn get(&mut self, key: &str, preview: bool, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let kept = self.entries.get_mut(&(key.to_string(), preview))?;
-        let now = LazyCell::new(cms::active);
+        let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
         let x = kept.iter_mut().find(|x| Arc::ptr_eq(&x.e.bytes, bytes) && x.shows(&now))?;
         x.used = self.clock;
         Some(x.e.clone())
@@ -1412,7 +1412,7 @@ impl Cache {
     fn last(&mut self, key: &str, preview: bool) -> Option<KeptRead> {
         self.clock += 1;
         let kept = self.entries.get_mut(&(key.to_string(), preview))?;
-        let now = LazyCell::new(cms::active);
+        let now: LazyCell<Arc<Cms>> = LazyCell::new(cms::active);
         let x = kept.iter_mut().max_by_key(|x| (x.shows(&now), x.same_caller(), x.used))?;
         x.used = self.clock;
         Some(x.kept())
@@ -1731,7 +1731,10 @@ fn read_for_caller(
     blob: Option<&ImageBlob>,
     placement: Option<&PlacedDocument>,
 ) -> Option<Arc<ReadDocument>> {
-    if cached && kept.preview && let Some(bytes) = blob.and_then(saved_preview) {
+    if cached
+        && kept.preview
+        && let Some(bytes) = blob.and_then(saved_preview)
+    {
         let frame = placement.map_or(kept.frame, PlacedDocument::natural);
         return read_preview(&kept.key, frame, bytes);
     }

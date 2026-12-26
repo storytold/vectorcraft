@@ -2661,6 +2661,41 @@ fn an_effect_evaluated_without_the_cache_reads_its_placed_file_in_the_active_col
     assert_eq!(fills(&second), [Paint::solid(Color::rgb(0.0, 0.0, 1.0))], "a new read in the other settings");
 }
 
+/// Halftone dots of a live object that holds a white stroke and a placed file take the colors that
+/// the file has in the active color settings, though nothing drew it in them before.
+#[test]
+fn halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings() {
+    if !super::in_own_process("tests::placed_document::halftone_dots_of_a_live_object_read_its_placed_file_in_the_active_color_settings") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_effects::addons::halftone::Halftone;
+    let _serial = serial();
+    let (d, placed, [first, second]) = placed_with_earlier_color_read("halftone-uncached-inks");
+    let white = Appearance::basic(Paint::None, Paint::solid(Color::WHITE), 1.0);
+    let stroked = Arc::new(Node::path(NodeId(51), shapes::rectangle(Rect::new(14.0, 14.0, 20.0, 20.0)), white));
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![placed, stroked], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let repeat = Node::new(NodeId(60), NodeKind::Repeat(spec));
+    let ht = Halftone::from_params(&serde_json::json!({"frequency": 18, "angle": 0, "fromArt": true, "clip": false}));
+    let bounds = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let (region, scale) = ht.plan(bounds).unwrap();
+    // Whether there are black dots, and whether there are blue ones.
+    let dots = |settings: &Arc<cms::Cms>| {
+        cms::with_active(settings.clone(), || {
+            let read = crate::addons::halftone::read(&d, vec![repeat.clone()], &ht, region, scale, false).unwrap();
+            assert_eq!((read.below.len() + read.above.len(), read.uncut), (1, false), "the white stroke is taken out");
+            let colors: Vec<[f32; 3]> = read.layers(&ht, bounds).0.iter().map(|(_, color)| color.to_rgb()).collect();
+            let dark = |[r, g, _]: &[f32; 3]| r.max(*g) < 0.2;
+            (colors.iter().any(|c| dark(c) && c[2] < 0.2), colors.iter().any(|c| dark(c) && c[2] > 0.8))
+        })
+    };
+    assert_eq!(dots(&first), (true, false), "the earlier read in its own settings");
+    assert_eq!(dots(&second), (false, true), "a new read in the other settings");
+}
+
 /// Display placement preserves the source mode used by pixel effects, including its fourth channel.
 #[test]
 fn placed_bitmaps_keep_the_source_effect_color_mode() {

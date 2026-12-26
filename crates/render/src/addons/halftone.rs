@@ -152,10 +152,19 @@ pub fn read(doc: &Document, nodes: Vec<Node>, ht: &Halftone, region: Rect, scale
 
 /// The document whose resources `nodes` are read with, when they show a placed document. Taking the
 /// white strokes out of a live object replaces the placed documents in it with the art of their
-/// files, which draws with the files' images, patterns and symbols.
+/// files, which draws with the files' images, patterns and symbols. Those files are read again first
+/// where the active color settings need it ([`crate::live::refresh_placed_files`]).
 fn shown_resources(doc: &Document, nodes: &[Node]) -> Option<Arc<Document>> {
+    if doc.images.is_empty() {
+        return None;
+    }
     let symbols = doc.symbol_boxes();
-    nodes.iter().find_map(|n| crate::placed_document::shown_resources(&symbols, n))
+    let shown: Vec<&Node> = nodes.iter().filter(|n| crate::placed_document::shows_placed_document(&symbols, n)).collect();
+    if shown.is_empty() {
+        return None;
+    }
+    crate::live::refresh_placed_files(&symbols, shown);
+    symbols.placed_resources()
 }
 
 /// Where the inverted dots of a halftone lie ([`inverted_paper`]).
