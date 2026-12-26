@@ -1,9 +1,6 @@
 //! What's New (Help › What's New…, the bell in the application bar and the button on the Home screen): the main new
-//! features of this version, in the framework's list ([`WhatsNewDialog`]). [`FEATURES`] holds them, a handful for each
-//! version. Everything the list shows is built into the app; only its Release Notes link opens a web page.
-//!
-//! To announce a feature, add a [`Feature`] with an id no earlier version used and two pictures of the app, 432 × 288
-//! pixels, in `assets/whats-new/`. The features of an earlier version go when the next one's come.
+//! features of this version, in the framework's list ([`WhatsNewDialog`]). [`features`] holds them. Everything the list
+//! shows is built into the app; only its Release Notes link opens a web page.
 
 use std::sync::Arc;
 
@@ -14,96 +11,28 @@ use egui::{ColorImage, Ui};
 use serde_json::{Value, json};
 
 use crate::i18n::Lang;
-use crate::{VectorcraftApp, brand, panel_docking, panels, prefs_dialog};
+use crate::{VectorcraftApp, ai_enlarge, brand, font_studio, panel_docking, panels, prefs_dialog};
+
+mod features;
+
+use features::{Feature, SECTIONS, Section, Shows};
 
 /// The command that opens the list.
 pub(crate) const COMMAND: &str = "help.whatsNew";
-
-/// What an entry's Show Me opens.
-#[derive(Clone, Copy, Debug)]
-enum Shows {
-    /// Runs this command without params.
-    Command(&'static str),
-    /// Brings this panel into view.
-    Panel(&'static str),
-    /// Opens Preferences at this setting, which is off by default. The entry has a Turn On switch for it.
-    Setting(&'static str),
-}
-
-/// A new feature: its texts are the English ones, translated where the list is built.
-struct Feature {
-    /// Kept in the settings to know the entry was seen, so it never changes.
-    id: &'static str,
-    name: &'static str,
-    line: &'static str,
-    /// The app with the feature in use, in a light and in a dark theme, as PNG files.
-    light: &'static [u8],
-    dark: &'static [u8],
-    shows: Shows,
-}
-
-/// The entries of this version, in the order the list shows them.
-const FEATURES: &[Feature] = &[
-    Feature {
-        id: "0.28.infiniteCanvas",
-        name: tl_later!("Infinite Canvas"),
-        line: tl_later!("Draw as far out as you like. In New Document, set Canvas to Infinite under Advanced Options."),
-        light: include_bytes!("../../../assets/whats-new/infinite-canvas-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/infinite-canvas-dark.png"),
-        shows: Shows::Command("file.newDialog"),
-    },
-    Feature {
-        id: "0.28.materialLibrary",
-        name: tl_later!("3D Material Library"),
-        line: tl_later!("Cover 3D objects in wood, marble, stone and more from the 3D and Materials panel."),
-        light: include_bytes!("../../../assets/whats-new/material-library-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/material-library-dark.png"),
-        shows: Shows::Command("ui.threeDMaterials"),
-    },
-    // The web build has no Fonts panel.
-    #[cfg(not(target_arch = "wasm32"))]
-    Feature {
-        id: "0.28.fontsPanel",
-        name: tl_later!("Fonts Panel"),
-        line: tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app."),
-        light: include_bytes!("../../../assets/whats-new/fonts-panel-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/fonts-panel-dark.png"),
-        shows: Shows::Panel(panels::FONTS_ID),
-    },
-    Feature {
-        id: "0.28.pathLength",
-        name: tl_later!("Path Length Panel"),
-        line: tl_later!("See how long the selected paths are. Type another length to scale them to it."),
-        light: include_bytes!("../../../assets/whats-new/path-length-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/path-length-dark.png"),
-        shows: Shows::Panel(panels::path_length::ID),
-    },
-    Feature {
-        id: "0.28.quickActions",
-        name: tl_later!("Quick Actions Panel"),
-        line: tl_later!("Keep the buttons for what you have selected in a panel of their own."),
-        light: include_bytes!("../../../assets/whats-new/quick-actions-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/quick-actions-dark.png"),
-        shows: Shows::Panel(panels::properties::QUICK_ACTIONS_ID),
-    },
-    Feature {
-        id: "0.28.levelGuides",
-        name: tl_later!("Level Guides While Rotating"),
-        line: tl_later!("With Smart Guides on, a guide appears when an edge of the object is level or upright as you rotate it."),
-        light: include_bytes!("../../../assets/whats-new/level-guides-light.png"),
-        dark: include_bytes!("../../../assets/whats-new/level-guides-dark.png"),
-        shows: Shows::Setting("rotationLevelGuides"),
-    },
-];
 
 /// The window's What's New: whether its list is open, and the entries.
 #[derive(Default)]
 pub(crate) struct Runtime {
     open: bool,
-    /// The entries for the buttons and the command's state, in the language they were made in. They have no pictures.
-    listed: Option<(Lang, WhatsNew)>,
-    /// The entries with their pictures decoded, while the list is open.
-    shown: Option<(Lang, WhatsNew)>,
+    /// The entries, with what they were made for.
+    listed: Option<(MadeFor, WhatsNew)>,
+}
+
+/// The entries differ by the interface language and by whether the window offers AI Enlarge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MadeFor {
+    lang: Lang,
+    ai_enlarge: bool,
 }
 
 /// Opens the list; one that is open stays as it is.
@@ -112,13 +41,13 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(json!({"open": true}))
 }
 
-/// The entries for a [`craft::ui::patterns::whats_new::WhatsNewButton`], which shows none of their pictures.
+/// The entries, for the list and for a [`craft::ui::patterns::whats_new::WhatsNewButton`].
 pub(crate) fn listed(app: &mut VectorcraftApp) -> &WhatsNew {
-    let lang = app.ui_language();
-    if app.whats_new.listed.as_ref().is_none_or(|(made, _)| *made != lang) {
-        app.whats_new.listed = Some((lang, list(lang, |_| WhatsNewPicture::svg(b""))));
+    let now = MadeFor { lang: app.ui_language(), ai_enlarge: ai_enlarge::offered(app) };
+    if app.whats_new.listed.as_ref().is_none_or(|(made, _)| *made != now) {
+        app.whats_new.listed = Some((now, list(now)));
     }
-    &app.whats_new.listed.get_or_insert_with(|| (lang, WhatsNew::default())).1
+    &app.whats_new.listed.get_or_insert_with(|| (now, WhatsNew::default())).1
 }
 
 /// The state of [`COMMAND`], with the dot and the number of unread entries. `None` before the window's first frame.
@@ -147,18 +76,15 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         entries.mark_seen(ui.ctx());
     }
     if !app.whats_new.open {
-        app.whats_new.shown = None;
         return;
     }
-    let lang = app.ui_language();
-    let kept = app.whats_new.shown.take().filter(|(made, _)| *made == lang);
-    let (_, entries) = &*app.whats_new.shown.insert(kept.unwrap_or_else(|| (lang, list(lang, picture))));
+    let Some((_, entries)) = &app.whats_new.listed else { return };
     let prefs = app.session.prefs.to_json();
-    let is_on = |id: &str| prefs.get(setting(id)?)?.as_bool();
+    let is_on = |id: &str| prefs.get(feature(id)?.shows.setting()?)?.as_bool();
     let out = WhatsNewDialog::new(entries).opened(Bind::bound(&mut app.whats_new.open)).settings(is_on).show(ui);
     let done = match (out.set, out.show_me) {
-        (Some((id, on)), _) => setting(&id).map(|key| app.run("prefs.set", json!({"key": key, "value": on}))),
-        (None, Some(id)) => FEATURES.iter().find(|feature| *feature.id == *id).map(|feature| show_me(app, feature.shows)),
+        (Some((id, on)), _) => feature(&id).and_then(|feature| feature.shows.setting()).map(|key| prefs_dialog::set_by_command(app, key, on)),
+        (None, Some(id)) => feature(&id).map(|feature| show_me(app, feature.shows).map(|_| ())),
         (None, None) => None,
     };
     if let Some(Err(e)) = done {
@@ -175,33 +101,51 @@ fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
         Shows::Command(id) => app.run(id, json!({})),
         Shows::Panel(id) => panel_docking::reveal_tool_panel(app, id),
         Shows::Setting(key) => prefs_dialog::open_at(app, key).map(|()| Value::Null),
+        Shows::PanelWithSetting { panel, setting, row } => {
+            if app.session.prefs.to_json().get(setting).and_then(Value::as_bool) != Some(true) {
+                return show_me(app, Shows::Setting(setting));
+            }
+            app.run(row, json!({"on": true}))?;
+            show_me(app, Shows::Panel(panel))
+        }
+        Shows::Tool(id) => {
+            app.run("tool.select", json!({"tool": id}))?;
+            let located = app.run("learn.locateTool", json!({"tool": id}))?;
+            panels::learn::locate::show_status_reason(app, &located);
+            Ok(located)
+        }
+        Shows::ToolInPanel { tool, panel } => {
+            show_me(app, Shows::Panel(panel))?;
+            show_me(app, Shows::Tool(tool))
+        }
+        Shows::ToolOptions(id) => app.run("tool.options", json!({"tool": id})),
+        Shows::MenuRow(id) => panels::discover::show_command(app, id),
+        Shows::CreateFont(tab) => {
+            font_studio::open_at(app, tab);
+            Ok(Value::Null)
+        }
     }
 }
 
-/// The setting the entry `id` turns on, `None` for an entry without one.
-fn setting(id: &str) -> Option<&'static str> {
-    match FEATURES.iter().find(|feature| feature.id == id)?.shows {
-        Shows::Setting(key) => Some(key),
-        Shows::Command(_) | Shows::Panel(_) => None,
-    }
+/// The feature with the id `id`.
+fn feature(id: &str) -> Option<&'static Feature> {
+    SECTIONS.iter().flat_map(|section| section.features).find(|feature| feature.id == id)
 }
 
-/// The entries in `lang`, each with the picture `picture` gives for it.
-fn list(lang: Lang, picture: impl Fn(&Feature) -> WhatsNewPicture) -> WhatsNew {
-    let entry = |feature: &Feature| {
+/// The entries for `made`, under the headings of their sections.
+fn list(MadeFor { lang, ai_enlarge }: MadeFor) -> WhatsNew {
+    let entry = |section: &Section, feature: &'static Feature| {
         let (name, line) = (crate::i18n::tr(lang, feature.name), crate::i18n::tr(lang, feature.line));
-        WhatsNewEntry::new(feature.id, name, line, picture(feature))
+        let [light, dark] = feature.pictures.map(|png| WhatsNewPicture::decoded(move || pixels(png)));
+        WhatsNewEntry::new(feature.id, name, line, light.dark(dark)).section(crate::i18n::tr(lang, section.title))
     };
+    let shown = |feature: &&'static Feature| ai_enlarge || feature.id != features::AI_ENLARGE;
+    let entries = SECTIONS.iter().flat_map(|section| section.features.iter().filter(shown).map(move |feature| entry(section, feature)));
     let notes = format!("{}/releases", vectorcraft_engine::cmd::help::github_url());
-    WhatsNew::new(FEATURES.iter().map(entry)).and_then(|list| list.release_notes(notes)).unwrap_or_else(|e| {
+    WhatsNew::new(entries).and_then(|list| list.release_notes(notes)).unwrap_or_else(|e| {
         log::error!("What's New has no entries: {e}");
         WhatsNew::default()
     })
-}
-
-/// The feature's pictures.
-fn picture(feature: &Feature) -> WhatsNewPicture {
-    WhatsNewPicture::image(pixels(feature.light)).dark(WhatsNewPicture::image(pixels(feature.dark)))
 }
 
 /// The pixels of a picture's PNG file. A file that does not decode shows the app's icon in its place.

@@ -447,6 +447,19 @@ fn set_in_window(a: &mut VectorcraftApp, key: &str, value: craft::ui::patterns::
     a.prefs = Some(w);
 }
 
+/// What's New opens Preferences at a setting. A window that is open goes to its page and keeps the edits in it.
+#[test]
+fn opening_at_a_setting_keeps_the_edits_of_an_open_window() {
+    use craft::ui::patterns::preferences::PrefValue;
+    let mut a = app();
+    open(&mut a, Some("General"));
+    set_in_window(&mut a, "alignPushTogether", PrefValue::Bool(true));
+    assert!(open_at(&mut a, "rotationLevelGuides").is_ok());
+    assert_eq!(page(&a), Some("Smart Guides"));
+    assert_eq!(field(&a, "alignPushTogether"), json!(true), "the edit is still in the window");
+    assert!(!a.session.prefs.align_push_together, "and not applied");
+}
+
 /// Each number row shows the decimals its setting needs, with its own step and unit. A value saved with more decimals
 /// than its field shows is kept exactly when the field takes and loses the keyboard focus and Apply runs. A value out
 /// of range from `ui.dialog.set`, `prefs.set` or `prefs.import` changes nothing, with another edit pending too.

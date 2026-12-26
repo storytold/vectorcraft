@@ -451,10 +451,12 @@ pub fn open(app: &mut VectorcraftApp, category: Option<&str>) {
 }
 
 /// Opens the window on the page of the setting `key` and picks the setting there as a search result is picked.
-/// A key that no page shows opens nothing.
+/// A window that is open keeps the changes made in it. A key that no page shows opens nothing.
 pub(crate) fn open_at(app: &mut VectorcraftApp, key: &str) -> Result<(), String> {
     let (page, _) = placement::place(key).ok_or_else(|| format!("Preferences has no setting {key}"))?;
-    open(app, Some(page.id));
+    if app.prefs.is_none() {
+        open(app, Some(page.id));
+    }
     if let Some(w) = app.prefs.as_deref_mut() {
         w.state.pick_result(page.id, key);
     }

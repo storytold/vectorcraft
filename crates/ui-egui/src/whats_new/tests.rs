@@ -8,6 +8,7 @@ use egui::vec2;
 use serde_json::json;
 
 use super::*;
+use crate::i18n::LangExt as _;
 use crate::state::UiState;
 use crate::tests::panel_harness::Panel;
 
@@ -34,39 +35,130 @@ fn list_of(mut app: VectorcraftApp) -> Panel {
 /// The entry that shows the setting `rotationLevelGuides`.
 const GUIDES: &str = "Level Guides While Rotating";
 
+/// Every feature of the list.
+fn features() -> impl Iterator<Item = &'static Feature> {
+    SECTIONS.iter().flat_map(|section| section.features)
+}
+
+/// The entries name panels, commands, settings and tools by their ids, and one that no longer exists opens nothing.
 #[test]
 fn every_entry_opens_what_it_names() {
-    for feature in FEATURES {
-        let mut panel = list_of(app());
-        panel.click(&format!("Show Me: {}", feature.name));
-        let app = panel.app();
-        assert!(!app.whats_new.open, "{}: the list is out of the way", feature.id);
-        match feature.shows {
-            Shows::Panel(id) => assert!(panel_docking::visible(&app, id), "{}: the panel shows", feature.id),
-            Shows::Setting(_) => assert!(app.prefs.is_some(), "{}: Preferences is open", feature.id),
-            Shows::Command("ui.threeDMaterials") => {
-                assert!(panel_docking::visible(&app, panels::three_d::ID), "{}: the panel shows", feature.id);
+    crate::i18n::set_current(Lang::EN);
+    for Feature { id: entry, shows, .. } in features() {
+        let mut app = crate::testing::windowed(app());
+        let shown = show_me(&mut app, *shows);
+        assert!(shown.is_ok(), "{entry}: {shown:?}");
+        let dialog = app.dialogs().is_some_and(|host| host.with(|h| !h.open_dialogs().is_empty()));
+        match *shows {
+            Shows::Panel(id) => assert!(panel_docking::visible(&app, id), "{entry}: the panel shows"),
+            Shows::Setting(_) | Shows::PanelWithSetting { .. } => assert!(app.prefs.is_some(), "{entry}: Preferences is open"),
+            Shows::Command("ui.threeDMaterials") => assert!(panel_docking::visible(&app, panels::three_d::ID), "{entry}: the panel shows"),
+            Shows::Command(_) | Shows::ToolOptions(_) => assert!(dialog, "{entry}: its dialog is open"),
+            Shows::Tool(id) => assert_eq!(app.session.tool_id(), id, "{entry}: the tool is chosen"),
+            Shows::ToolInPanel { tool, panel } => {
+                assert_eq!(app.session.tool_id(), tool, "{entry}: the tool is chosen");
+                assert!(panel_docking::visible(&app, panel), "{entry}: the panel with its options shows");
             }
-            Shows::Command(_) => {
-                let open = app.dialogs().is_some_and(|host| host.with(|h| !h.open_dialogs().is_empty()));
-                assert!(open, "{}: its dialog is open", feature.id);
+            Shows::MenuRow(id) => {
+                assert!(panel_docking::visible(&app, panels::discover::ID), "{entry}: the Help panel shows");
+                let help = &app.ui.discover;
+                let picked = help.selected.and_then(|at| help.results.get(at));
+                assert!(picked.is_some_and(|hit| hit.id == id && !hit.path.is_empty()), "{entry}: Help tells where the row is: {picked:?}");
+            }
+            Shows::CreateFont(tab) => {
+                assert!(app.ui.font_studio.as_ref().is_some_and(|studio| studio.open), "{entry}: Create Font is open");
+                assert_eq!(app.ui.font_studio_view.tab, tab, "{entry}");
             }
         }
     }
 }
 
+#[test]
+fn show_me_closes_the_list_and_opens_the_feature() {
+    let mut panel = list_of(app());
+    panel.click("Show Me: Path Length Panel");
+    let app = panel.app();
+    assert!(!app.whats_new.open, "the list is out of the way");
+    assert!(panel_docking::visible(&app, panels::path_length::ID));
+}
+
+/// The buttons of the feature show in the panel only while its setting is on, so Show Me opens Preferences until then.
+#[test]
+fn show_me_opens_the_panel_once_the_setting_that_shows_its_buttons_is_on() {
+    let shows = features().find(|feature| feature.name == "Ruby Text").expect("the list has the entry").shows;
+    let mut app = app();
+    app.ui.character_hide_options = true;
+    assert!(!panel_docking::visible(&app, "character"));
+    assert!(show_me(&mut app, shows).is_ok());
+    assert!(app.prefs.take().is_some() && !panel_docking::visible(&app, "character"), "off: Preferences");
+    app.run("prefs.set", json!({"key": "showEastAsianOptions", "value": true})).expect("the setting is set");
+    assert!(show_me(&mut app, shows).is_ok());
+    assert!(app.prefs.is_none() && panel_docking::visible(&app, "character"), "on: the panel");
+    assert!(!app.ui.character_hide_options, "Hide Options ends");
+}
+
+/// Without the Control bar, only the Properties panel shows the Artboard tool's Include Locked and Hidden.
+#[test]
+fn show_me_opens_the_panel_with_the_artboard_tools_options() {
+    let shows = features().find(|feature| feature.name == "Artboard and Panel Options").expect("the list has the entry").shows;
+    let mut app = app();
+    app.ui.control_bar = false;
+    if panel_docking::visible(&app, "properties") {
+        app.run("window.panel", json!({"panel": "properties"})).expect("the panel closes");
+    }
+    assert!(!panel_docking::visible(&app, "properties"));
+    assert!(show_me(&mut app, shows).is_ok());
+    assert_eq!(app.session.tool_id(), "artboard");
+    assert!(panel_docking::visible(&app, "properties"));
+}
+
 /// A panel that is open but minimized to its title bar shows none of the feature.
 #[test]
 fn show_me_opens_a_minimized_panel() {
-    for (name, id) in [("Path Length Panel", panels::path_length::ID), ("3D Material Library", panels::three_d::ID)] {
+    for (shows, id) in [(Shows::Panel(panels::path_length::ID), panels::path_length::ID), (Shows::Command("ui.threeDMaterials"), panels::three_d::ID)]
+    {
         let mut app = app();
-        app.run("window.panel", json!({"panel": id, "show": true})).expect("the panel shows");
+        app.run("window.panel", json!({"panel": id})).expect("the panel shows");
         app.run("window.panel.minimize", json!({"panel": id, "minimized": true})).expect("the panel is minimized");
-        assert!(!panel_docking::panel_body_shown(&app, id), "{name}: only the title bar shows");
-        let mut panel = list_of(app);
-        panel.click(&format!("Show Me: {name}"));
-        assert!(panel_docking::panel_body_shown(&panel.app(), id), "{name}: the panel is open");
+        assert!(!panel_docking::panel_body_shown(&app, id), "{id}: only the title bar shows");
+        assert!(show_me(&mut app, shows).is_ok(), "{id}");
+        assert!(panel_docking::panel_body_shown(&app, id), "{id}: the panel is open");
     }
+}
+
+/// A floating panel does not show while a flyout of the icon column is open.
+#[test]
+fn show_me_closes_a_flyout_that_hides_the_floating_help_panel() {
+    let mut app = app();
+    app.run("window.panel.float", json!({"panel": panels::discover::ID})).expect("the Help panel floats");
+    app.ui.open_panel = Some("layers".into());
+    assert!(show_me(&mut app, Shows::MenuRow("file.open")).is_ok());
+    assert_eq!(app.ui.open_panel, None);
+}
+
+/// Image Trace has no AI Enlarge where the build has no model service or ArtCraft is turned off.
+#[test]
+fn ai_enlarge_is_listed_only_while_the_window_offers_it() {
+    let mut app = app();
+    let without = listed(&mut app).entries().len();
+    crate::artcraft_account::stand_in::person(&mut app, false);
+    let _service = ai_enlarge::tests::stand(&mut app, ai_enlarge::tests::Does::Enlarges);
+    assert!(ai_enlarge::offered(&app));
+    assert_eq!(listed(&mut app).entries().len(), without + 1);
+}
+
+#[test]
+fn a_command_no_menu_has_opens_nothing() {
+    let mut app = app();
+    assert!(show_me(&mut app, Shows::MenuRow("no.such.command")).is_err());
+    assert_eq!(app.ui.discover.query, "", "the search in the Help panel stays as it was");
+}
+
+#[test]
+fn the_command_takes_no_parameters() {
+    let mut app = app();
+    assert!(app.run(COMMAND, json!({"section": "Files"})).is_err());
+    assert!(!app.whats_new.open);
 }
 
 /// The material library lists a drawing's materials, so with no drawing open Show Me says to open one.
@@ -102,12 +194,17 @@ fn show_me_opens_preferences_at_the_settings_page() {
 
 #[test]
 fn turn_on_sets_the_setting_and_leaves_the_list_open() {
-    let mut panel = list_of(app());
-    let on = |panel: &Panel| panel.app().session.prefs.to_json()["rotationLevelGuides"].as_bool();
+    let mut app = app();
+    prefs_dialog::open_at(&mut app, "alignPushTogether").expect("Preferences has the setting");
+    let mut panel = list_of(app);
+    let on = |panel: &Panel| panel.app().session.prefs.to_json()["alignPushTogether"].as_bool();
+    let in_window = |panel: &Panel| prefs_dialog::fields(&panel.app()).and_then(|fields| fields["alignPushTogether"].as_bool());
     assert_eq!(on(&panel), Some(false), "it is off by default");
     for expected in [true, false] {
-        panel.click_role("Turn On", Role::SWITCH);
+        // Push Together is the first entry with a switch.
+        panel.click_role_nth("Turn On", Role::SWITCH, 0);
         assert_eq!(on(&panel), Some(expected));
+        assert_eq!(in_window(&panel), Some(expected), "the open Preferences window shows it");
         assert!(panel.app().whats_new.open);
     }
 }
@@ -122,7 +219,7 @@ fn a_first_start_has_nothing_unread_and_a_later_one_has_the_new_entries() {
         state_key(&app).map(|(unread, _)| unread)
     };
     assert_eq!(unread(true), Some(0), "every feature is new to a new user, so none is news");
-    assert_eq!(unread(false), Some(FEATURES.len()));
+    assert_eq!(unread(false), Some(listed(&mut app()).entries().len()));
 }
 
 /// The menus read the command's state again when its key changes. The state has no dot in the window's first pass, so the
@@ -194,15 +291,16 @@ fn the_entries_follow_the_language() {
     let mut app = app();
     let made = |app: &mut VectorcraftApp| {
         listed(app);
-        app.whats_new.listed.as_ref().map(|(lang, _)| *lang)
+        app.whats_new.listed.as_ref().map(|(made, _)| made.lang)
     };
     assert_eq!(made(&mut app), Some(Lang::EN));
     app.run("prefs.set", json!({"key": "interfaceLanguage", "value": "de"})).expect("the language is set");
-    assert_eq!(made(&mut app), Some(Lang::DE));
+    assert_eq!(made(&mut app), Some(Lang::from_pref("de")));
 }
 
 #[test]
 fn a_picture_that_does_not_decode_is_replaced() {
     assert!(Arc::ptr_eq(&pixels(b"not a picture"), &brand::image()));
-    assert!(!Arc::ptr_eq(&pixels(FEATURES[0].light), &brand::image()));
+    let [light, _] = features().next().expect("the list has entries").pictures;
+    assert!(!Arc::ptr_eq(&pixels(light), &brand::image()));
 }
