@@ -155,10 +155,15 @@ fn a_pdf_14_page_leaves_out_the_links_past_8191() {
         let x = f64::from(i % 190);
         add(&mut d, linked(Rect::new(x, 10.0, x + 5.0, 30.0), "https://example.com/"));
     }
-    for (compatibility, written) in [("1.4", 8191), ("1.7", 8192)] {
+    // The left edges of the first link and of the last one written.
+    for (compatibility, written, edges) in [("1.4", 8191, [0.0, 20.0]), ("1.7", 8192, [0.0, 21.0])] {
         let settings = serde_json::from_value(serde_json::json!({"compatibility": compatibility})).unwrap();
         let report = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
-        assert_eq!(links(&report.bytes)[0].len(), written, "{compatibility}");
+        let pages = links(&report.bytes);
+        assert_eq!(pages[0].len(), written, "{compatibility}");
+        let (first, last) = (pages[0][0].1, pages[0][written - 1].1);
+        assert!(near(first, [edges[0], 70.0, edges[0] + 5.0, 90.0]), "{compatibility}: {first:?}");
+        assert!(near(last, [edges[1], 70.0, edges[1] + 5.0, 90.0]), "{compatibility}: {last:?}");
         let warnings = report.warnings.iter().filter(|w| w.contains("more linked objects")).count();
         assert_eq!(warnings, usize::from(written < 8192), "{compatibility}");
     }
