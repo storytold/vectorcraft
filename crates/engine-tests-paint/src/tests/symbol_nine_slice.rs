@@ -4,7 +4,7 @@
 use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::{EditedNineSlice, NineSliceGuide, Node, NodeKind};
-use vectorcraft_tools::{PointerEvent, PointerKind};
+use vectorcraft_engine_test_support::symbol_nine_slice::guide_drag;
 
 use crate::*;
 
@@ -219,16 +219,6 @@ fn a_dynamic_instance_keeps_its_changes_through_the_guides() {
     });
     assert_eq!(fills.last().cloned().flatten().as_deref(), Some("#ff0000"), "{fills:?}");
     assert_ne!(fills[0].as_deref(), Some("#ff0000"), "only the changed object");
-}
-
-/// A press on the edited symbol's 9-slice guide at `from` dragged to `to`, run as the canvas's
-/// selection widgets run it; the caller ends it with `finish` or `cancel`.
-pub(super) fn guide_drag(s: &mut Session, v: ViewInfo, from: Point, to: Point) -> vectorcraft_tools::nineslice::GuideDrag {
-    let press = PointerEvent::new(PointerKind::Down, from.x, from.y);
-    let mut d = s.with_tool_context(v, |cx| vectorcraft_tools::nineslice::GuideDrag::hit(cx, &press)).expect("a guide at the press");
-    let acts = s.with_tool_context(v, |cx| d.drag(cx, to));
-    s.apply_actions(acts).unwrap();
-    d
 }
 
 /// The boxes of the paths a symbol instance `id` draws, placed through its symbol's guides.
