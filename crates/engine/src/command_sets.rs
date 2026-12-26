@@ -63,7 +63,7 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
 /// selected for Change Case or a library's Place Inline; the open drawings a font collection export lists by index; the
-/// neighbors' anchors the Shared Points tool moved with the selected ones; and the flag
+/// neighbors' anchors and curves the Shared Points tool moved and bent with the selected ones; and the flag
 /// that keeps a screen export from writing a second time), and the library New Swatch also added to,
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
 const REPLAY_ONLY: [(&str, &str); 53] = [

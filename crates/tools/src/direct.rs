@@ -1471,7 +1471,7 @@ impl Tool for DirectSelectionTool {
         }
     }
     fn nudged_along(&self, cx: &ToolContext) -> Vec<Value> {
-        if self.shared && matches!(self.state, State::Idle) { shared::items(&shared::nudged_along(cx)) } else { vec![] }
+        if self.shared && matches!(self.state, State::Idle) { shared::nudged_along(cx) } else { vec![] }
     }
     fn edits_on_release(&self) -> bool {
         !matches!(self.state, State::Marquee { .. })

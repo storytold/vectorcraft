@@ -14534,10 +14534,14 @@ handles keep their directions and only change length, as that preference describ
 a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
 the same as no `with`. A bend that would take a listed path past the canvas limit is refused too. `path.moveAnchors`
 takes `with: [{id, anchors: [[subpath, anchor], ...]}]`: anchors of other paths that move with the selection and are
-selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing. It is refused in the same way. A path locked or hidden during a
+selected with it afterwards, in the same undo step; a move by 0, 0 selects nothing, and neither does one that the pixel
+grid takes back (**Align to Pixel Grid**). It is refused in the same way. A path locked or hidden during a
 drag stays, and the drag goes on without it. `object.nudge` takes the same `with` while anchors or segments are
 direct-selected, and refuses it otherwise; a path in it that has a selected curved segment keeps its segments selected,
-and that segment bends, or moves when both its ends are listed. `path.insertAnchor` takes
+and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
+in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
+whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
+`path.insertAnchor` takes
 `with: [{id, subpath?, segment, reversed?}]`, segments that get an anchor at `t` too (at `1 - t` with `reversed: true`),
 each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
 the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected
@@ -14963,14 +14967,17 @@ and also picks what other shapes share. Its default shortcut is Shift+A, VectorC
 gives Shift+A to another command keeps it there, and the tool then has no shortcut unless the set gives it one.
 Choosing Keep Both in Keyboard Shortcuts leaves Shift+A with the tool too.
 A press on an anchor or a segment picks the anchors at the same place, or the segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
-object), and a drag moves or bends them together in one undo step. Points count as shared within 0.002 pt, VectorCraft's
+object), and a drag moves or bends them together in one undo step. Guides, connectors, the source shapes of a repeat and
+the content of an envelope that is not being edited do not take part. Points count as shared within 0.002 pt, VectorCraft's
 own value. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
 drag of the fill of a shape that isn't selected whole selects that shape and moves it alone; when it is selected whole,
 the drag moves the whole selection, the points picked on other shapes with the points that share their places included.
-The arrow keys also move the corners that a drag would take along, and with
-`doubleClickAddsAnchorPoints` on a double-click on a shared edge adds an anchor in every shape.
-`mods.alt` at a drag copies the selected shapes and leaves their neighbors where they are. A corner that touches the
+The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
+`doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor in every shape.
+`mods.alt` at a drag copies the selected shapes, each one whole, and leaves their neighbors where they are. A press with
+`mods.alt` on a shape that isn't selected whole, on one of its picked points too, first selects that shape alone, so the
+drag copies only it. A corner that touches the
 middle of another shape's edge has no point there to move with, and a drag of a direction handle moves that handle alone.
 A smooth point at the end of a bent curve turns its other handle as usual; a shape whose point there is a corner, or that
 shares only the next segment, does not follow that turn. Points picked at one place count as a single anchor for

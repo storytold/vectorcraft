@@ -307,10 +307,12 @@ fn left_behind(cx: &ToolContext, moving: &SharedAnchors) -> SharedAnchors {
     anchors_at(cx, at, |id, r| selected.contains(&id) && moving.get(&id).is_none_or(|set| set.contains(&r)))
 }
 
-/// The anchors that join the direct-selected ones when an arrow key moves them. A picked curved segment
-/// bends and its ends stay ([`held_ends`]), so nothing joins those. One that lies on a picked segment
-/// that moves whole moves with it, as in a drag: its ends are among the anchors listed.
-pub(crate) fn nudged_along(cx: &ToolContext) -> SharedAnchors {
+/// The `with` of `object.nudge` for an arrow key: the anchors that join the direct-selected ones it moves,
+/// and the segments that bend with the picked ones. A picked curved segment bends and its ends stay
+/// ([`held_ends`]), so no anchors join those. One that lies on a picked segment that moves whole moves with
+/// it, as in a drag: its ends are among the anchors listed. An unpicked segment on a picked curved one, whose
+/// path another tool picked alone, bends or moves as that one does.
+pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
     let mut moving = cx.selection.anchors.clone();
     for (id, segments) in &cx.selection.segments {
         if let (Some(set), Some(path)) = (moving.get_mut(id), cx.doc.node(*id).and_then(Node::path_data)) {
@@ -318,47 +320,142 @@ pub(crate) fn nudged_along(cx: &ToolContext) -> SharedAnchors {
             set.retain(|r| !held.contains(r));
         }
     }
-    let rigid = moved_whole(cx, &moving);
-    for (id, ends) in &rigid {
-        moving.entry(*id).or_default().extend(ends);
+    let picked = picked_segments(cx);
+    let (beside, on_straight) = unpicked_on(cx, &picked);
+    // A curve on a straight segment moves with it.
+    let mut rigid = SharedAnchors::new();
+    for own in on_straight.iter().filter_map(|at| picked.get(*at)) {
+        own.add_to(&mut rigid);
     }
+    join(&mut moving, &rigid);
+    join(&mut rigid, &moved_whole(&picked, &moving));
+    join(&mut moving, &rigid);
+    // This takes along the unpicked segments that lie on one that moves whole.
     let mut along = left_behind(cx, &moving);
-    for (id, ends) in rigid {
-        along.entry(id).or_default().extend(ends);
+    join(&mut moving, &along);
+    join(&mut along, &rigid);
+    // A curve also moves whole when each of its ends moves with another shape's point.
+    join(&mut along, &moved_whole(&picked, &moving));
+    let mut bends: BTreeMap<NodeId, BTreeSet<SegmentRef>> = BTreeMap::new();
+    for (own, other) in beside.iter().filter_map(|(at, other)| Some((picked.get(*at)?, other))) {
+        if own.is_in(&moving) || other.is_in(&moving) {
+            own.add_to(&mut along);
+            // Listing ends that move already would let the picked segments of that path go.
+            if !other.is_in(&moving) {
+                other.add_to(&mut along);
+            }
+        } else {
+            bends.entry(other.id).or_default().insert(other.ends[0]);
+        }
     }
-    along
+    let ids: BTreeSet<NodeId> = along.keys().chain(bends.keys()).copied().collect();
+    let item = |id: NodeId| {
+        let mut item = json!({"id": id.0});
+        if let Some(anchors) = along.get(&id) {
+            item["anchors"] = json!(anchors);
+        }
+        if let Some(segments) = bends.get(&id) {
+            item["segments"] = json!(segments);
+        }
+        item
+    };
+    ids.into_iter().map(item).collect()
 }
 
-/// The ends of the picked curved segments that lie on another picked segment, when both ends of either
-/// are among `moving`: those of a straight one, or of a curve between two picked straight ones.
-fn moved_whole(cx: &ToolContext, moving: &SharedAnchors) -> SharedAnchors {
-    /// A picked segment as drawn, with its path and its ends there.
-    struct Picked {
-        id: NodeId,
-        ends: [AnchorRef; 2],
-        curve: CubicBez,
-        straight: bool,
-        whole: bool,
+/// Adds `more` to `anchors`.
+fn join(anchors: &mut SharedAnchors, more: &SharedAnchors) {
+    for (id, set) in more {
+        anchors.entry(*id).or_default().extend(set);
     }
+}
+
+/// A segment as drawn, with its path and its ends there. The first of the ends is also its place in the path.
+struct DrawnSegment {
+    id: NodeId,
+    ends: [AnchorRef; 2],
+    curve: CubicBez,
+    straight: bool,
+}
+
+impl DrawnSegment {
+    fn of(id: NodeId, path: &PathData, (si, seg): SegmentRef) -> Option<Self> {
+        let sp = path.subpaths.get(si).filter(|sp| seg < sp.segment_count())?;
+        let ends = [(si, seg), (si, (seg + 1) % sp.anchors.len())];
+        Some(Self { id, ends, curve: sp.segment(seg), straight: sp.segment_is_line(seg) })
+    }
+
+    /// The x of the middle of its ends, which segments that lie on each other share.
+    fn middle(&self) -> f64 {
+        self.curve.p0.midpoint(self.curve.p3).x
+    }
+
+    /// Whether it and `other` lie on each other, running either way.
+    fn is_on(&self, other: &Self) -> bool {
+        lies_on(&self.curve, &other.curve) || lies_on(&self.curve, &backward(&other.curve))
+    }
+
+    /// Whether both its ends are among `anchors`.
+    fn is_in(&self, anchors: &SharedAnchors) -> bool {
+        anchors.get(&self.id).is_some_and(|set| self.ends.iter().all(|r| set.contains(r)))
+    }
+
+    /// Adds its ends to `anchors`.
+    fn add_to(&self, anchors: &mut SharedAnchors) {
+        anchors.entry(self.id).or_default().extend(self.ends);
+    }
+}
+
+/// The picked segments of paths whose points can be shared, by the middle of their ends.
+fn picked_segments(cx: &ToolContext) -> Vec<DrawnSegment> {
     let mut picked = vec![];
     for (&id, segments) in cx.selection.segments.iter().filter(|(id, _)| applies(cx, **id)) {
         let Some(path) = drawn::path(cx.doc, id) else { continue };
-        for &(si, seg) in segments {
-            let Some(sp) = path.subpaths.get(si).filter(|sp| seg < sp.segment_count()) else { continue };
-            let ends = [(si, seg), (si, (seg + 1) % sp.anchors.len())];
-            let whole = moving.get(&id).is_some_and(|set| ends.iter().all(|r| set.contains(r)));
-            picked.push(Picked { id, ends, curve: sp.segment(seg), straight: sp.segment_is_line(seg), whole });
-        }
+        picked.extend(segments.iter().filter_map(|r| DrawnSegment::of(id, &path, *r)));
     }
-    // The ones that lie on each other are next to each other by the middle of their ends.
-    let middle = |s: &Picked| s.curve.p0.midpoint(s.curve.p3).x;
-    picked.sort_by(|a, b| middle(a).total_cmp(&middle(b)));
+    picked.sort_by(|a, b| a.middle().total_cmp(&b.middle()));
+    picked
+}
+
+/// The segments that lie on a curved one of `picked` and are not picked themselves, each once with the place in
+/// `picked` of the first one it lies on, and the places there of every curved one that such a straight segment lies on.
+/// Those of a path selected whole, which moves as an object, are left out.
+fn unpicked_on(cx: &ToolContext, picked: &[DrawnSegment]) -> (Vec<(usize, DrawnSegment)>, BTreeSet<usize>) {
+    let (mut found, mut on_straight) = (vec![], BTreeSet::new());
+    if picked.iter().all(|s| s.straight) {
+        return (found, on_straight);
+    }
+    walk_sharing(cx, |id, path| {
+        let own = cx.selection.segments.get(&id);
+        for (si, sp) in path.subpaths.iter().enumerate() {
+            for r in (0..sp.segment_count()).map(|seg| (si, seg)).filter(|r| own.is_none_or(|own| !own.contains(r))) {
+                let Some(other) = DrawnSegment::of(id, path, r) else { continue };
+                let first = picked.partition_point(|s| s.middle() < other.middle() - COINCIDENCE);
+                let near = picked.iter().enumerate().skip(first).take_while(|(_, s)| s.middle() <= other.middle() + COINCIDENCE);
+                let mut on = near.filter(|(_, s)| !s.straight && s.is_on(&other)).map(|(at, _)| at);
+                let Some(at) = on.next() else { continue };
+                if is_source(cx, id) || whole(cx, id) {
+                    return;
+                }
+                if other.straight {
+                    on_straight.extend(on.chain([at]));
+                }
+                found.push((at, other));
+            }
+        }
+    });
+    (found, on_straight)
+}
+
+/// The ends of the curved ones of `picked` that lie on another one, when both ends of either are among
+/// `moving`: those of a straight one, or of a curve between two picked straight ones.
+fn moved_whole(picked: &[DrawnSegment], moving: &SharedAnchors) -> SharedAnchors {
     let mut found = SharedAnchors::new();
     for (i, a) in picked.iter().enumerate() {
-        for b in picked[i + 1..].iter().take_while(|b| middle(b) - middle(a) <= COINCIDENCE) {
-            if (a.whole || b.whole) && (lies_on(&a.curve, &b.curve) || lies_on(&a.curve, &backward(&b.curve))) {
+        // The ones that lie on each other are next to each other.
+        for b in picked[i + 1..].iter().take_while(|b| b.middle() - a.middle() <= COINCIDENCE) {
+            if (a.is_in(moving) || b.is_in(moving)) && a.is_on(b) {
                 for s in [a, b].into_iter().filter(|s| !s.straight) {
-                    found.entry(s.id).or_default().extend(s.ends);
+                    s.add_to(&mut found);
                 }
             }
         }

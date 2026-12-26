@@ -600,6 +600,23 @@ fn a_bend_of_a_listed_path_past_the_canvas_is_refused() {
     assert_eq!(document(&s), before);
 }
 
+/// An arrow key that would bend a listed curve past the canvas limit is refused, and nothing changes.
+#[test]
+fn a_nudge_that_bends_a_listed_curve_past_the_canvas_is_refused() {
+    let mut s = session();
+    let near_zero = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}]));
+    // The curve reaches 7.5 pt below its ends, and 20 pt more after the bend.
+    let y = 3_999_980;
+    let far = shape(&mut s, json!([{"x": 100, "y": y, "out": [100, y + 10]}, {"x": 200, "y": y, "in": [200, y + 10]}, {"x": 150, "y": y - 100}]));
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": near_zero, "anchors": [[0, 0]]}]}));
+    let (before, undo) = (document(&s), undo_len(&s));
+    let nudge = json!({"dx": 0, "dy": 20, "with": [{"id": far, "segments": [[0, 0]]}]});
+    let error = s.execute("object.nudge", &nudge).unwrap_err().to_string();
+    assert!(error.contains("exceed the canvas"), "{error}");
+    assert_eq!((document(&s), undo_len(&s)), (before, undo));
+}
+
 /// A double-click on a shared edge.
 fn double_click(s: &mut Session, at: (f64, f64)) {
     click(s, at, Mods::default());
@@ -724,6 +741,10 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
         ("path.insertAnchor", json!([{"id": ids[1], "segment": 3, "anchors": []}]), "unknown parameter `with[0].anchors`"),
         ("object.nudge", json!([{"id": ids[1], "anchors": [[0, 9]]}]), ""),
         ("object.nudge", json!([{"id": ids[1], "segment": 3}]), "unknown parameter `with[0].segment`"),
+        ("object.nudge", json!([{"id": ids[1], "segments": [[0, 3]]}]), "no such curved segment"),
+        ("object.nudge", json!([{"id": ids[1], "segments": 3}]), "`segments` must be an array"),
+        ("object.nudge", json!([{"id": ids[1], "segments": [[0, -1]]}]), "`segments` must be an array"),
+        ("object.nudge", json!([{"id": ids[1]}]), "`anchors` must be an array"),
     ] {
         let p = json!({"id": ids[0], "segment": 1, "with": with});
         // A nudge by 0 checks the list too.
@@ -790,6 +811,62 @@ fn an_arrow_key_bends_a_shared_curve_and_leaves_its_ends() {
     }
     near(anchor(&s, left, 3).p, (105.0, 200.0));
     near(anchor(&s, below, 4).p, (105.0, 200.0));
+}
+
+/// The shared curve of [`curved_edge`] has its ends and handles at the same places in both shapes.
+fn curve_is_shared(s: &Session, [left, right]: [NodeId; 2]) {
+    let (a, b) = ([anchor(s, left, 1), anchor(s, left, 2)], [anchor(s, right, 0), anchor(s, right, 3)]);
+    for (a, b) in [(a[0].p, b[0].p), (a[0].h_out, b[0].h_in), (a[1].h_in, b[1].h_out), (a[1].p, b[1].p)] {
+        near(a, b.into());
+    }
+}
+
+/// After Direct Selection picked a shared curve in one shape, the arrow keys of the Shared Points tool bend
+/// it in both, one undo step each, and leave the other shape out of the selection.
+#[test]
+fn an_arrow_key_bends_a_curve_picked_in_one_shape_in_both() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 1]]}));
+    for step in 1..=2 {
+        let (undo, handle) = (undo_len(&s), anchor(&s, ids[0], 1).h_out);
+        nudge(&mut s, 5.0);
+        assert!(anchor(&s, ids[0], 1).h_out.x > handle.x + 0.5, "the curve bends on step {step}");
+        near(anchor(&s, ids[0], 1).p, (200.0, 100.0));
+        curve_is_shared(&s, ids);
+        assert_eq!(undo_len(&s), undo + 1, "one undo step");
+        assert_eq!(s.doc().unwrap().selection.objects, [ids[0]]);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    curve_is_shared(&s, ids);
+}
+
+/// A curve picked in one shape between two straight edges picked there moves whole in both shapes.
+#[test]
+fn an_arrow_key_moves_a_curve_between_edges_picked_in_one_shape_in_both() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 0], [0, 1], [0, 2]]}));
+    nudge(&mut s, 5.0);
+    near(anchor(&s, ids[0], 1).p, (205.0, 100.0));
+    near(anchor(&s, ids[0], 1).h_out, (245.0, 130.0));
+    curve_is_shared(&s, ids);
+}
+
+/// A curve picked in one shape stays shared when one of its ends moves with a straight edge picked there.
+#[test]
+fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
+    let mut s = session();
+    let ids = curved_edge(&mut s);
+    ready(&mut s);
+    run(&mut s, "prefs.set", json!({"key": "interpolateControlPoints", "value": false}));
+    run(&mut s, "select.segments", json!({"id": ids[0], "segments": [[0, 0], [0, 1]]}));
+    nudge(&mut s, 5.0);
+    near(anchor(&s, ids[0], 1).p, (205.0, 100.0));
+    near(anchor(&s, ids[0], 2).p, (200.0, 200.0));
+    curve_is_shared(&s, ids);
 }
 
 /// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a

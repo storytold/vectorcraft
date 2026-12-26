@@ -438,7 +438,7 @@ pub trait Tool: Send {
         vec![]
     }
     /// The anchors of other paths that move with the direct-selected ones when an arrow key nudges
-    /// them, as the `with` of `object.nudge`.
+    /// them, and the curves that bend with a picked one, as the `with` of `object.nudge`.
     fn nudged_along(&self, _cx: &ToolContext) -> Vec<Value> {
         vec![]
     }

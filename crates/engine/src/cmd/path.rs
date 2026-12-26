@@ -463,22 +463,44 @@ pub(super) fn listed_with<T>(
     Ok(out)
 }
 
-/// The anchors `path.moveAnchors`'s `with` lists, each path with its own.
-fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<AnchorRef>)>> {
+/// What a path listed in a `with` of [`moved_with`] takes part with.
+struct Joining {
+    /// These move.
+    anchors: BTreeSet<AnchorRef>,
+    /// These curves bend.
+    segments: BTreeSet<SegmentRef>,
+}
+
+/// The anchors `path.moveAnchors`'s `with` lists, each path with its own, and the curved segments that of
+/// `object.nudge` lists to bend. A path listed with segments needs no anchors.
+fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Joining)>> {
     listed_with(s, p, cmd, |w, path, i| {
-        let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(w.get("anchors"), cmd)?.into_iter().collect();
+        let segments: BTreeSet<SegmentRef> = match super::given(w, "segments") {
+            None => BTreeSet::new(),
+            list => super::select::checked_refs(list, cmd)
+                .map_err(|_| bad(cmd, format!("with[{i}]: `segments` must be an array of [subpath, segment] pairs")))?
+                .into_iter()
+                .collect(),
+        };
+        if !segments.iter().all(|r| is_curved(path, r)) {
+            return Err(bad(cmd, format!("with[{i}]: no such curved segment")));
+        }
+        let anchors: BTreeSet<AnchorRef> = match super::given(w, "anchors") {
+            None if super::given(w, "segments").is_some() => BTreeSet::new(),
+            anchors => super::select::checked_refs(anchors, cmd)?.into_iter().collect(),
+        };
         if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
             return Err(bad(cmd, format!("with[{i}]: no such anchor")));
         }
-        Ok(anchors)
+        Ok(Joining { anchors, segments })
     })
 }
 
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
 /// selected whole, and its ruler guides (by `guides` when given). The anchors `with` lists join the
 /// selection first. With `bend`, each selected curved segment bends instead and its anchors stay,
-/// except an anchor that also ends a selected straight segment, which moves with it. The undo step is
-/// `label`, or Reshape when a segment bends.
+/// except an anchor that also ends a selected straight segment, which moves with it, and the curves
+/// `with` lists bend too, without joining the selection. The undo step is `label`, or Reshape when a segment bends.
 fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
@@ -500,9 +522,14 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         path.zip(selection.segments.get(&id)).is_some_and(|(path, refs)| refs.iter().any(|r| is_curved(path, r)))
     };
     let mut listed: BTreeMap<NodeId, BTreeSet<AnchorRef>> = BTreeMap::new();
-    // A path listed without anchors keeps its selection.
-    for (id, set) in with.into_iter().filter(|(_, set)| !set.is_empty()) {
-        listed.entry(id).or_default().extend(set);
+    // The curves `with` lists bend and stay out of the selection.
+    let mut bent_beside: BTreeSet<(NodeId, SegmentRef)> = BTreeSet::new();
+    for (id, joining) in with {
+        // A path listed without anchors keeps its selection.
+        if !joining.anchors.is_empty() {
+            listed.entry(id).or_default().extend(joining.anchors);
+        }
+        bent_beside.extend(joining.segments.into_iter().map(|r| (id, r)));
     }
     let (beside, mut with): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(id, _)| bend && bent(*id));
     // Adding an anchor to a path lets its picked segments go: their ends join as anchors.
@@ -526,12 +553,26 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         });
         sel.anchors.entry(id).or_default().extend(set);
     }
+    let whole = sel.whole();
+    let picked: BTreeSet<(NodeId, SegmentRef)> = bends.iter().map(|&(id, si, seg, _)| (id, (si, seg))).collect();
+    for (id, (si, seg)) in bent_beside {
+        let Some(sp) = st.doc.node(id).and_then(Node::path_data).and_then(|path| path.subpaths.get(si)) else { continue };
+        // A curve whose path or whose both ends move goes along with them, and a picked one bends already.
+        let ends = [(si, seg), (si, (seg + 1) % sp.anchors.len())];
+        let moves = sel.anchors.get(&id).is_some_and(|set| ends.iter().all(|r| set.contains(r)))
+            || st.doc.ancestry(id).is_some_and(|around| around.iter().any(|id| whole.contains(id)));
+        let by = offset(&st.doc, id);
+        if !moves && !picked.contains(&(id, (si, seg))) && sp.nudged_handles(seg, by).is_some() {
+            bends.push((id, si, seg, by));
+        }
+    }
+    // Curves that meet at a smooth point turn each other's handle there, so every path bends its own in order.
+    bends.sort_by_key(|&(id, si, seg, _)| (id, si, seg));
     // A path with a curved segment that bends or holds its anchors is edited anchor by anchor, so
     // the segment indices found above stay valid.
     let plain: BTreeSet<NodeId> =
         bends.iter().map(|b| b.0).chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id)).collect();
     // Segments that hold their anchors and don't bend, with nothing else to move, change nothing.
-    let whole = sel.whole();
     if held && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty) {
         return ok();
     }
@@ -552,6 +593,12 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
                 sp.nudge_segment(seg, by);
             }
         }
+        // The check after an edit measures the selected paths; those `with` lists segments of need not be selected.
+        let mut bent: Vec<NodeId> = bends.iter().filter(|b| !picked.contains(&(b.0, (b.1, b.2)))).map(|b| b.0).collect();
+        bent.dedup();
+        if !crate::sanity::objects_in_range(doc, &bent) {
+            return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
+        }
         for &guide in &guides {
             doc.edit_ruler_guide(guide, |g| *g = g.moved(by_guides));
         }
@@ -559,7 +606,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     };
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
-    if guides.is_empty() && snap_undoes(s, &selection, sel.anchors.keys().copied().chain(whole.iter().copied()), apply)? {
+    let bent_paths = || bends.iter().map(|b| b.0);
+    if guides.is_empty() && snap_undoes(s, &selection, sel.anchors.keys().copied().chain(whole.iter().copied()).chain(bent_paths()), apply)? {
         return ok();
     }
     let transform_mesh = |doc: &Document, id| {
@@ -571,14 +619,14 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     let label = if bends.is_empty() { label } else { "Reshape" };
     let edit = |s: &mut Session| s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), apply);
     if drawn {
-        holding(s, sel.objects.iter().copied(), edit)?;
+        holding(s, sel.objects.iter().copied().chain(bent_paths()), edit)?;
     } else {
         edit(s)?;
     }
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
-    // move that held segments' anchors is not one move of the selection.
+    // move that held segments' anchors or bent a curve is not one move of the selection.
     let st = s.doc_mut()?;
-    if !held && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);

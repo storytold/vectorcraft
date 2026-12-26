@@ -2394,8 +2394,8 @@ impl Session {
         (plain || self.tool_busy()) && self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 
-    /// The anchors of other paths that an arrow key moves with the direct-selected ones, as the `with`
-    /// of `object.nudge` (see `Tool::nudged_along`).
+    /// The anchors of other paths that an arrow key moves with the direct-selected ones, and the curves it
+    /// bends with a picked one, as the `with` of `object.nudge` (see `Tool::nudged_along`).
     pub fn tool_nudged_along(&mut self, view: ViewInfo) -> Vec<Value> {
         self.with_tool_cx(view, |t, cx| t.nudged_along(cx))
     }
