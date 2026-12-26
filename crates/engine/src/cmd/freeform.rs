@@ -340,7 +340,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
             if xf.determinant().abs() < 1e-12 {
                 return Err(bad(cmd, "the type object is flattened to nothing"));
             }
-            apply(paint, b, xf)
+            apply(paint, b, xf).map(|()| true)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
         super::gradient::remember_character_paint(s, stroke);

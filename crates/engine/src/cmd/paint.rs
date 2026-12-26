@@ -464,6 +464,15 @@ fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator
     })
 }
 
+/// The fill (or stroke, `stroke`) of each run of type object `n` with characters in a byte range.
+pub(super) fn character_paints(n: &Node, start: usize, end: usize, stroke: bool) -> impl Iterator<Item = &Paint> {
+    let runs = match &n.kind {
+        NodeKind::Text(text) => text.runs.as_slice(),
+        _ => &[],
+    };
+    character_styles(runs, start, end).map(move |style| if stroke { &style.stroke } else { &style.fill })
+}
+
 /// The styles of the characters `scope` ([`Session::proxy_text_selection`]) selects, in text order,
 /// each with its type object: every frame's text after Select All in threaded text.
 pub(super) fn selected_character_styles(
@@ -506,7 +515,7 @@ pub(super) fn active_paint_source<'a>(owner: &'a Node, first: &Appearance, index
 }
 
 /// Each paint that counts toward a mixed proxy without an active Appearance row.
-fn compared_paints(n: &Node, stroke: bool) -> impl Iterator<Item = Paint> + '_ {
+pub(super) fn compared_paints(n: &Node, stroke: bool) -> impl Iterator<Item = Paint> + '_ {
     let text = match &n.kind {
         NodeKind::Text(text) if stroke || n.extras().colorize.is_none() => Some(text),
         _ => None,

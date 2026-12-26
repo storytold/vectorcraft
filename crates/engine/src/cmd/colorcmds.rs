@@ -2190,29 +2190,37 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
-        // Characters selected with the Type tool are measured alone, in the paint the proxy shows for them.
+        // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
         let ranges = if targets_layer_row { vec![] } else { super::gradient::character_ranges(s) };
         let characters = !ranges.is_empty();
-        let subjects = if characters { ranges.into_iter().map(|(id, ..)| id).collect() } else { st.selection.subjects().to_vec() };
+        let subjects = if characters { ranges.iter().map(|(id, ..)| *id).collect() } else { st.selection.subjects().to_vec() };
         for n in subjects.iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
             let sources = if characters { vec![(n, None)] } else { shown_sources(st, n, active, stroke) };
             for (n, item) in sources.into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
-                let paint = super::paint::proxy_paint(n, stroke, item);
-                // Picked mesh points and selected characters have their own colors instead of an appearance row's paint.
-                let own = characters || points.iter().any(|(id, _)| *id == n.id);
-                let source = if own { proxy.clone() } else { linked_paint_color(s, &paint) };
+                // Picked mesh points and type's runs have their own colors instead of an appearance row's paint. Runs of
+                // one color can differ in their swatch links, which the live adjustments read.
+                let colors: Vec<_> = if points.iter().any(|(id, _)| *id == n.id) {
+                    vec![proxy.clone()]
+                } else if let Some((_, start, end)) = ranges.iter().find(|(id, ..)| *id == n.id) {
+                    super::paint::character_paints(n, *start, *end, stroke).map(|paint| linked_paint_color(s, paint)).collect()
+                } else if item.is_none() {
+                    super::paint::compared_paints(n, stroke).map(|paint| linked_paint_color(s, &paint)).collect()
+                } else {
+                    vec![linked_paint_color(s, &super::paint::proxy_paint(n, stroke, item))]
+                };
                 if measured.is_none() {
-                    measured = source.clone();
+                    measured = colors.iter().flatten().next().cloned();
                 }
-                let color = source.map(|((mut c, link), _)| {
-                    let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
-                    for map in &d.adjust {
-                        map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
-                    }
-                    c
-                });
-                adjusted.push(color);
+                adjusted.extend(colors.into_iter().map(|source| {
+                    source.map(|((mut c, link), _)| {
+                        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
+                        for map in &d.adjust {
+                            map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
+                        }
+                        c
+                    })
+                }));
                 let picked = picked_opacities(n, &points);
                 if picked.is_empty() {
                     drawn.push(d);

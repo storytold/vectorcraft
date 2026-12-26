@@ -13644,8 +13644,8 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
-Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
-and the edit changes the other targets as usual. The command still
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
+the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
 edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
 there does not recolor selected freeform points.

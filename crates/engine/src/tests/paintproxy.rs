@@ -730,6 +730,66 @@ fn freeform_points_are_edited_on_the_selected_characters() {
     assert_ne!(s.proxy_freeform(false).unwrap().0.points[0].color, green, "other characters show their own points");
 }
 
+/// `skipFreeform` leaves out the characters with a freeform gradient, in a selected range and in whole type.
+#[test]
+fn skip_freeform_leaves_out_characters_with_a_freeform_gradient() {
+    let stops = json!([{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#ffff00"}]);
+    for whole in [false, true] {
+        let mut s = session();
+        let t = gradient_text(&mut s);
+        select_characters(&mut s, t, 0, 2);
+        s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+        select_characters(&mut s, t, 0, 4);
+        let before = run_paints(&s, t, false);
+        let mut params = json!({"stops": stops.clone(), "skipFreeform": true});
+        if whole {
+            params["ids"] = json!([t.0]);
+        }
+        let steps = undo_steps(&s);
+        assert_eq!(s.execute("paint.editGradient", &params).unwrap()["ids"], json!([t.0]), "whole {whole}");
+        assert_eq!(undo_steps(&s), steps + 1, "whole {whole}");
+        let after = run_paints(&s, t, false);
+        assert_eq!(after[0], before[0], "whole {whole}: the freeform characters");
+        let Paint::Gradient(edited) = &after[1].1 else { panic!("the other characters keep a gradient") };
+        let hexes: Vec<String> = edited.gradient.stops.iter().map(|stop| stop.color.to_hex()).collect();
+        assert_eq!(hexes, ["#00ff00", "#ffff00"], "whole {whole}: the other characters");
+        assert_eq!(s.last_gradient.gradient, edited.gradient, "whole {whole}: the edited gradient is the last one used");
+
+        // With the freeform characters alone, nothing changes and the params are still checked.
+        if whole {
+            s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform"})).unwrap();
+        } else {
+            select_characters(&mut s, t, 0, 2);
+        }
+        let (doc, steps, last, default) = (s.doc().unwrap().doc.clone(), undo_steps(&s), s.last_gradient.clone(), s.paint.fill.clone());
+        params["stops"] = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);
+        assert_eq!(s.execute("paint.editGradient", &params).unwrap()["ids"], json!([]), "whole {whole}");
+        params["spread"] = json!("repeat");
+        assert!(s.execute("paint.editGradient", &params).is_err(), "whole {whole}: a freeform gradient has no ends");
+        assert_eq!(s.doc().unwrap().doc, doc, "whole {whole}");
+        assert_eq!((undo_steps(&s), &s.last_gradient, &s.paint.fill), (steps, &last, &default), "whole {whole}");
+    }
+}
+
+/// A freeform stroke left out by `skipFreeform` keeps its missing weight.
+#[test]
+fn skip_freeform_gives_the_strokes_it_leaves_out_no_weight() {
+    let mut s = session();
+    let t = gradient_text(&mut s);
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "freeform"})).unwrap();
+    s.edit("Strokes without a weight", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("not text") };
+        text.runs.iter_mut().for_each(|run| run.style.stroke_width = 0.0);
+        Ok(())
+    })
+    .unwrap();
+    let (doc, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+    let r = s.execute("paint.editGradient", &json!({"stroke": true, "reverse": true, "skipFreeform": true})).unwrap();
+    assert_eq!(r["ids"], json!([]));
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn a_named_row_keeps_its_own_selected_point_while_characters_are_selected() {
     let mut s = session();

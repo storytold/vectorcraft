@@ -88,6 +88,37 @@ fn characters_selected_by_the_type_tool_are_measured_alone() {
     assert!((solid - blue).abs() < 1e-3, "{solid}");
 }
 
+/// Characters of one color have no one answer when a Duotone recolors only those without a spot swatch, in a
+/// selected range and in whole type.
+#[test]
+fn each_character_run_uses_its_own_spot_link() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABB", "size": 24, "color": "#000080"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
+    let duotone = json!({"tones": [{"color": "#ffffff"}], "skipSpot": true});
+    s.execute("effect.apply", &json!({"effect": "addon.color.duotone", "params": duotone})).unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    let select = |s: &mut Session, start: usize, end: usize| {
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+    };
+    let against = json!({"against": "#ffffff"});
+    select(&mut s, 0, 2);
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    let spot = ratio(&s.execute("color.contrast", &against).unwrap());
+    select(&mut s, 2, 4);
+    let process = ratio(&s.execute("color.contrast", &against).unwrap());
+    assert!(spot > 10.0 && process < 1.1, "spot {spot}, process {process}");
+    select(&mut s, 0, 4);
+    let e = s.execute("color.contrast", &against).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let e = s.execute("color.contrast", &against).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "whole type: {e}");
+}
+
 #[test]
 fn select_all_in_threaded_text_measures_every_frame() {
     let mut s = session();

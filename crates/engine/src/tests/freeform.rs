@@ -104,6 +104,42 @@ fn skip_freeform_stops_leave_selected_freeform_points_unchanged() {
     assert_eq!(points(&s, freeform).points, before.points);
 }
 
+/// An aligned row left out by `skipFreeform` stays the row the other objects are matched with, and each of them is
+/// checked on its own row.
+#[test]
+fn skip_freeform_keeps_the_aligned_row_of_each_object() {
+    let (mut s, freeform) = freeform_rect();
+    let linear = shape(&mut s, "shape.rectangle", 300.0, 100.0, 100.0, 100.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "linear"}));
+    let row = node(&s, linear).appearance.items.iter().position(|item| item.is_fill()).unwrap();
+    assert!(node(&s, freeform).appearance.items[row].is_fill());
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    let edit = |ids: [NodeId; 2]| json!({"ids": ids.map(|id| id.0), "item": row, "aligned": true, "stops": stops.clone(), "skipFreeform": true});
+    let (before, default) = (s.doc().unwrap().doc.clone(), s.paint.fill.clone());
+    assert_eq!(run(&mut s, "paint.editGradient", edit([freeform, linear]))["ids"], json!([]));
+    assert_eq!(s.paint.fill, default, "an edit without a row to change leaves the default for new art");
+    assert_eq!(s.doc().unwrap().doc, before, "the linear fill is not the row of the first object");
+
+    // Type with freeform characters under the linear fill, at another index than the first object has it.
+    let text = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 300, "text": "AB"}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.editGradient", json!({"ids": [text.0], "stroke": false, "kind": "freeform"}));
+    s.edit("Add Fill", |d, _| {
+        let fill = d.node(linear).unwrap().appearance.items[row].clone();
+        let mut stroke = d.node(linear).unwrap().appearance.items.iter().find(|item| !item.is_fill()).unwrap().clone();
+        *stroke.paint_mut() = Paint::solid(Color::rgb8(0, 255, 0));
+        let mut items = vec![stroke; row + 1];
+        items.push(fill);
+        d.node_mut(text).unwrap().appearance.items = items;
+        Ok(())
+    })
+    .unwrap();
+    let characters = node(&s, text).kind.clone();
+    assert_eq!(run(&mut s, "paint.editGradient", edit([linear, text]))["ids"], json!([linear.0, text.0]));
+    assert_eq!(node(&s, text).kind, characters, "the characters keep their paint");
+    let Paint::Gradient(edited) = node(&s, text).appearance.items[row + 1].paint() else { panic!("the fill keeps a gradient") };
+    assert_eq!(edited.gradient.stops.iter().map(|st| st.color.to_hex()).collect::<Vec<_>>(), ["#ff0000", "#0000ff"]);
+}
+
 /// A CMYK color's inks.
 fn inks(c: Color) -> [f32; 4] {
     match c {
