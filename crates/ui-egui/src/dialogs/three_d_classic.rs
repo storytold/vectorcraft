@@ -709,7 +709,7 @@ pub(crate) fn show_outline(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canvas
     let Some(surfaces) = app.three_d_dialog.as_ref().and_then(|s| s.data.read().ok().and_then(|d| d.surfaces.clone())) else { return };
     let Some(current) = with_fields(app, |dialog| {
         let fields = dialog.fields();
-        (fields.text(PAGE) == Some(MAP_PAGE) && fields.bool("preview") == Some(true)).then(|| shown_surface(fields, surfaces.len()))
+        (fields.text(PAGE) == Some(MAP_PAGE) && dialog.is_previewing()).then(|| shown_surface(fields, surfaces.len()))
     })
     .flatten() else {
         return;

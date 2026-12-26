@@ -168,9 +168,10 @@ fn mapped_art_on_a_cut_face_counts_again_for_each_facet() {
     let within = symbol(1500);
     assert_eq!(check(&within), Ok(()));
     assert_eq!(count(&within), 26);
-    let past = symbol(3000);
+    let mut past = symbol(3000);
     assert!(check(&past).unwrap_err().contains("mapped art is too complex"));
     assert_eq!(count(&past), 0);
+    assert!(crate::try_whole_effects(|| crate::expand_leaf(&mut past, &n, &mut |_, _, _, _| None)).is_err());
 
     let mut stored = n.appearance.effects.pop().unwrap();
     stored.params["mapArt"] = json!([]);
@@ -275,7 +276,14 @@ fn a_profile_past_the_most_parts_keeps_one_surface() {
 }
 
 #[test]
-fn a_numbered_sweep_reports_its_hole_search_limit() {
+fn a_whole_side_sweep_reports_its_face_limit() {
+    // The full turn needs 2,561 straight segments times 64 steps, past 163,840 faces.
+    let n = outlined(&zigzag(2561), json!({"angle": 360, "cap": false, "mapArt": corners_on(&[1])}));
+    let why = map_surfaces_at_checked(Some(&document()), &n, None, 0).unwrap().unwrap_err();
+    assert_eq!(why, "Revolve surface is too complex; reduce Segments or simplify the profile");
+}
+
+fn dense_nested_profile() -> Node {
     use craft_geom::{Anchor, AnchorKind, SubPath};
 
     // Subdivide the top edges of two nested rectangles without adding corners.
@@ -290,11 +298,119 @@ fn a_numbered_sweep_reports_its_hole_search_limit() {
         anchors.extend([Anchor::corner(Point::new(far, near)), Anchor::corner(Point::new(far, far)), Anchor::corner(Point::new(near, far))]);
         contours.push(SubPath::new(anchors, true));
     }
-    let node = Node::path(NodeId(7), PathData::new(contours), Appearance::basic(Paint::solid(gray()), Paint::None, 1.0));
-    let n = revolved(node, json!({"angle": 1, "cap": false}));
+    Node::path(NodeId(7), PathData::new(contours), Appearance::basic(Paint::solid(gray()), Paint::None, 1.0))
+}
+
+#[test]
+fn a_numbered_sweep_reports_its_hole_search_limit() {
+    let n = revolved(dense_nested_profile(), json!({"angle": 1, "cap": false}));
     let doc = document();
     assert!(crate::revolve_art_in(Some(&doc), &n).is_some());
     let why = map_surfaces_at_checked(Some(&doc), &n, None, 0).unwrap().unwrap_err();
+    assert_eq!(why, "Revolve profile is too complex");
+}
+
+#[test]
+fn a_numbered_sweep_past_its_hole_search_limit_draws_without_maps() {
+    let profile = dense_nested_profile();
+    let group = Node::group(NodeId(9), vec![line(8, "M100 4100 L100 4200"), Arc::new(profile.clone())]);
+    let mut doc = document();
+    for node in [profile, group] {
+        let plain = revolved(node.clone(), json!({"angle": 1, "cap": false}));
+        let mapped = revolved(node, with(on_runs(corners_on(&[1])), json!({"angle": 1, "cap": false})));
+        let expected = filled(&drawn(&plain), gray());
+        assert!(!expected.is_empty());
+        let actual = drawn(&mapped);
+        assert_eq!(filled(&actual, gray()).len(), expected.len());
+        assert!([RED, BLUE, GREEN].into_iter().all(|color| filled(&actual, color).is_empty()));
+        assert!(crate::try_whole_effects(|| crate::revolve_art_in(Some(&doc), &mapped)).is_err());
+        let p = &mapped.appearance.effects[0].params;
+        assert_eq!(validate_three_d_in(Some(&doc), &mapped, CLASSIC_REVOLVE, p).unwrap_err(), "Revolve profile is too complex");
+        assert!(crate::three_d_meshes_to_export(&doc, [&mapped]).is_err());
+        assert!(crate::try_whole_effects(|| crate::expand_leaf(&mut doc, &mapped, &mut |_, _, _, _| None)).is_err());
+    }
+}
+
+fn crossing_bars(id: u64, count: u32) -> Arc<Node> {
+    use craft_geom::{Anchor, AnchorKind, SubPath};
+
+    let y = id as f64 * 100.0;
+    let bar = |x0, y0, x1, y1| {
+        let anchors =
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, dy)| Anchor { kind: AnchorKind::Smooth, ..Anchor::corner(Point::new(x, y + dy)) });
+        SubPath::new(anchors.to_vec(), true)
+    };
+    let contours = (0..count)
+        .flat_map(|i| {
+            let at = 2.0 + f64::from(i) * 2.0;
+            [bar(at, 0.0, at + 1.0, 40.0), bar(0.0, at, 40.0, at + 1.0)]
+        })
+        .collect();
+    Arc::new(Node::path(NodeId(id), PathData::new(contours), Appearance::basic(Paint::solid(gray()), Paint::None, 0.0)))
+}
+
+#[test]
+fn crossing_profiles_share_the_numbered_sweep_limits() {
+    let member = |id| crossing_bars(id, 18);
+    let group = Node::group(NodeId(1), (2..9).map(member).collect());
+    let p = json!({"angle": 1, "offset": 10, "cap": false, "rotationX": 23, "rotationY": 11});
+    assert_eq!(walls(&revolved((*member(2)).clone(), p.clone())), 36);
+    let plain = revolved(group.clone(), p.clone());
+    let mapped = revolved(group.clone(), with(on_runs(corners_on(&[1])), p.clone()));
+    let doc = document();
+    let params = &mapped.appearance.effects[0].params;
+    let why = "Revolve profile is too complex";
+    assert_eq!(map_surfaces_at_checked(Some(&doc), &mapped, None, 0).unwrap().unwrap_err(), why);
+    assert_eq!(validate_three_d_in(None, &mapped, CLASSIC_REVOLVE, params).unwrap_err(), why);
+    assert_eq!(crate::revolve::revolve_face_paths(None, &mapped).err().as_deref(), Some(why));
+    assert_eq!(crate::three_d_meshes_to_export(&doc, [&mapped]).err().as_deref(), Some(why));
+    let mut hidden = mapped.clone();
+    hidden.appearance.effects[0].params["mapInvisible"] = json!(true);
+    assert_eq!(crate::three_d_meshes_to_export(&doc, [&hidden]).err().as_deref(), Some(why));
+
+    let actual = drawn(&mapped);
+    let expected = filled(&drawn(&plain), gray());
+    assert!(!expected.is_empty());
+    assert_eq!(filled(&actual, gray()).len(), expected.len());
+    assert!([RED, BLUE, GREEN].into_iter().all(|color| filled(&actual, color).is_empty()));
+
+    let mut mixed = mapped;
+    for child in mixed.children_mut().unwrap().iter_mut().skip(1) {
+        Arc::make_mut(child).appearance.items.clear();
+    }
+    let params = &mixed.appearance.effects[0].params;
+    assert_eq!(validate_three_d_in(Some(&doc), &mixed, CLASSIC_REVOLVE, params), Ok(()));
+    assert_eq!(walls(&mixed), 36);
+
+    let longer = revolved(group, with(p, json!({"angle": 120, "segments": 48})));
+    let why = map_surfaces_at_checked(Some(&doc), &longer, None, 0).unwrap().unwrap_err();
+    assert_eq!(why, "Revolve surface is too complex; reduce Segments or simplify the profile");
+}
+
+fn with_axis_member(bars: u32, segments: u32) -> Node {
+    let points: Vec<_> = (0..=segments).map(|i| Point::new(0.0, f64::from(i))).collect();
+    let axis = PathData::new(vec![craft_geom::SubPath::polyline(&points, false)]);
+    let axis = Arc::new(Node::path(NodeId(3), axis, Appearance::basic(Paint::None, Paint::solid(gray()), 1.0)));
+    Node::group(NodeId(1), vec![crossing_bars(2, bars), axis])
+}
+
+#[test]
+fn a_numbered_shadow_past_the_shared_face_limit_draws_without_maps() {
+    // Crossings add kept faces. The axis member keeps faces without drawing any.
+    let group = with_axis_member(4, 2480);
+    let p = with(on_runs(corners_on(&[1])), json!({"angle": 360, "segments": 64, "cap": false, "shadow": true}));
+    let mapped = revolved(group, p);
+    let actual = drawn(&mapped);
+    assert!(!filled(&actual, gray()).is_empty());
+    assert!([RED, BLUE, GREEN].into_iter().all(|color| filled(&actual, color).is_empty()));
+}
+
+#[test]
+fn surface_listing_counts_a_painted_member_on_the_axis() {
+    // Crossings and axis points together exceed the sampled profile limit.
+    let group = with_axis_member(8, 16000);
+    let n = revolved(group, json!({"angle": 1, "cap": false}));
+    let why = map_surfaces_at_checked(None, &n, None, 0).unwrap().unwrap_err();
     assert_eq!(why, "Revolve profile is too complex");
 }
 
@@ -333,7 +449,7 @@ fn a_split_side_keeps_its_art_in_place() {
     let mut after = saved.clone();
     after.appearance.effects[0].params = p;
     let (before, after_art) = (corner_bounds(&drawn(&saved)), corner_bounds(&drawn(&after)));
-    let moved = before.origin().distance(after_art.origin()).max((before.size() - after_art.size()).hypot());
+    let moved = before.origin().distance(after_art.origin()).max((before.size() - after_art.size()).to_vec2().hypot());
     assert!(moved < 0.05, "{before:?} became {after_art:?}");
     assert!(split(&after).is_err(), "it is split already");
     assert!(split(&outlined(FOOT_AND_WALL, json!({}))).is_err(), "no art is mapped");
@@ -342,12 +458,14 @@ fn a_split_side_keeps_its_art_in_place() {
 #[test]
 fn a_split_side_refuses_an_offset_outside_the_map_range() {
     let map = json!({"surface": 1, "symbol": "Corner", "y": -500000});
-    let saved = outlined("M0 0 L4000000 0 L4000000 4000000", json!({"mapArt": [map]}));
-    let before = &saved.appearance.effects[0].params;
-    assert_eq!(surface_maps(before).len(), 1);
-    assert!(split(&saved).unwrap_err().contains("`mapArt` y must be a number from"));
-    assert_eq!(before[MAP_ART], json!([map]));
-    assert!(!crate::maps_runs(before));
+    for (angle, coordinate) in [(360, "x"), (180, "y")] {
+        let saved = outlined("M0 0 L4000000 0 L4000000 4000000", json!({"angle": angle, "cap": false, "mapArt": [map]}));
+        let before = &saved.appearance.effects[0].params;
+        assert_eq!(surface_maps(before).len(), 1);
+        assert_eq!(split(&saved), Err(format!("`mapArt` {coordinate} must be a number from -1000000 to 1000000")));
+        assert_eq!(before[MAP_ART], json!([map]));
+        assert!(!crate::maps_runs(before));
+    }
 }
 
 #[test]

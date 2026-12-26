@@ -260,9 +260,7 @@ pub fn inflate_meshed(
 /// The walls of holes under `rule`, such as the counter of an O, face into the hole, and the cut
 /// sides leave those holes open.
 pub fn revolve_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Mesh, String> {
-    let mut faces = vec![];
-    crate::revolve_faces(path, rule, bounds, options, Some(&mut faces))?;
-    mesh(&faces)
+    crate::RevolveBudget::default().mesh(path, rule, bounds, options)
 }
 
 /// [`revolve_mesh`], with where each corner of each triangle of the side lies on the side surface
@@ -272,7 +270,7 @@ pub fn revolve_mesh(path: &PathData, rule: FillRule, bounds: Rect, options: Revo
 /// [`Revolve::map_surface`] lays out its side; without it every entry is `None`.
 pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<SurfaceMesh, String> {
     let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
-    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface)?;
+    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface, &mut crate::RevolveBudget::default())?;
     mesh_on(&faces, Some(&surface.side))
 }
 
@@ -282,9 +280,32 @@ pub fn revolve_mesh_surface(path: &PathData, rule: FillRule, bounds: Rect, optio
 /// or of a cut face. Only a sweep with [`Revolve::map_runs`] numbers its side; without it every entry
 /// is `None`.
 pub fn revolve_mesh_numbered(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<NumberedMesh, String> {
-    let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
-    crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface)?;
-    numbered_mesh(&faces, Some(&surface.numbered), &surface.surfaces)
+    crate::RevolveBudget::default().mesh_numbered(path, rule, bounds, options)
+}
+
+impl crate::RevolveBudget {
+    /// Build a profile's mesh against the shared budget.
+    pub fn mesh(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Mesh, String> {
+        mesh(&self.mesh_faces(path, rule, bounds, options)?)
+    }
+
+    /// Charge a profile's mesh faces to the shared budget without triangulating them.
+    pub fn charge_mesh(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<(), String> {
+        self.mesh_faces(path, rule, bounds, options).map(drop)
+    }
+
+    fn mesh_faces(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<Vec<Face3>, String> {
+        let mut faces = vec![];
+        crate::revolve_sweep(path, rule, bounds, options, (false, self), Some(&mut faces), None)?;
+        Ok(faces)
+    }
+
+    /// Build a profile's numbered mesh against the shared budget.
+    pub fn mesh_numbered(&mut self, path: &PathData, rule: FillRule, bounds: Rect, options: Revolve) -> Result<NumberedMesh, String> {
+        let (mut faces, mut surface) = (vec![], crate::LaidOut::default());
+        crate::revolve_surface_faces(path, rule, bounds, options, &mut faces, &mut surface, self)?;
+        numbered_mesh(&faces, Some(&surface.numbered), &surface.surfaces)
+    }
 }
 
 /// `faces` as a mesh, with the surface of each triangle: `listed` as [`mesh_listed`] takes it, and

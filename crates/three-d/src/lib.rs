@@ -900,7 +900,28 @@ pub fn revolve(path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Fa
 /// [`revolve`]'s faces as facets, back to front, for the classic surfaces: each keeps its
 /// view-space normal, and its brightness and illumination are those of `options`.
 pub fn revolve_facets(path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Facet>, String> {
-    Ok(revolve(path, bounds, options)?.into_iter().map(Facet::of_face).collect())
+    RevolveBudget::default().facets(path, bounds, options)
+}
+
+/// Counts the points and faces of numbered Revolve profiles after splitting at contour crossings.
+#[derive(Default)]
+pub struct RevolveBudget {
+    points: usize,
+    faces: usize,
+    kept_points: usize,
+    kept_faces: usize,
+}
+
+impl RevolveBudget {
+    /// Sweep one profile, counting its drawn faces against the shared budget.
+    pub fn faces(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Face>, String> {
+        revolve_sweep(path, options.fill_rule, bounds, options, (true, self), None, None).map(|(faces, _)| faces)
+    }
+
+    /// Sweep one profile as facets against the shared budget.
+    pub fn facets(&mut self, path: &PathData, bounds: Rect, options: Revolve) -> Result<Vec<Facet>, String> {
+        Ok(self.faces(path, bounds, options)?.into_iter().map(Facet::of_face).collect())
+    }
 }
 
 const TOO_COMPLEX_PROFILE: &str = "Revolve profile is too complex";
@@ -1136,14 +1157,14 @@ fn revolve_projection(bounds: Rect, o: Revolve) -> shadow::Projection {
 /// closed contour may take one more edge where its side is cut ([`ring_cut`]): the surface may
 /// hold that edge's faces past [`MAX_REVOLVE_FACES`], which the profile was planned within.
 fn revolve_face_limit(o: Revolve) -> usize {
-    MAX_REVOLVE_FACES + if o.map_surface { o.steps().saturating_mul(2) } else { 0 }
+    MAX_REVOLVE_FACES + if o.map_surface && !o.map_runs { o.steps().saturating_mul(2) } else { 0 }
 }
 
 /// [`revolve`], or with `mesh` the surface's faces before projection, kept there instead of drawn,
 /// each turned out of the region `rule` fills.
 fn revolve_faces(path: &PathData, rule: FillRule, bounds: Rect, options: Revolve, mesh: Option<&mut Vec<solid::Face3>>) -> Result<Vec<Face>, String> {
     let draw = mesh.is_none();
-    revolve_sweep(path, rule, bounds, options, draw, mesh, None).map(|(faces, _)| faces)
+    revolve_sweep(path, rule, bounds, options, (draw, &mut RevolveBudget::default()), mesh, None).map(|(faces, _)| faces)
 }
 
 /// The faces of Revolve's surface before projection, kept in `faces` as [`revolve_faces`] keeps
@@ -1158,8 +1179,9 @@ pub(crate) fn revolve_surface_faces(
     options: Revolve,
     faces: &mut Vec<solid::Face3>,
     surface: &mut LaidOut,
+    budget: &mut RevolveBudget,
 ) -> Result<(), String> {
-    revolve_sweep(path, rule, bounds, options, false, Some(faces), Some(surface)).map(|_| ())
+    revolve_sweep(path, rule, bounds, options, (false, budget), Some(faces), Some(surface)).map(|_| ())
 }
 
 #[cfg(test)]
@@ -1586,7 +1608,7 @@ fn revolve_sweep(
     rule: FillRule,
     bounds: Rect,
     options: Revolve,
-    draw: bool,
+    (draw, budget): (bool, &mut RevolveBudget),
     mut mesh: Option<&mut Vec<solid::Face3>>,
     mut surface: Option<&mut LaidOut>,
 ) -> Result<(Vec<Face>, Option<String>), String> {
@@ -1607,11 +1629,16 @@ fn revolve_sweep(
             Err(e) => lose_mesh(draw, &mut mesh, &mut lost, e)?,
         }
     }
-    let face_limit = revolve_face_limit(o);
+    let mut local = RevolveBudget::default();
+    let budget = if o.map_runs { budget } else { &mut local };
+    let point_limit = MAX_PROFILE_POINTS - budget.points;
+    let kept_point_limit = MAX_PROFILE_POINTS - budget.kept_points;
+    let face_limit = revolve_face_limit(o) - budget.faces;
+    let kept_face_limit = revolve_face_limit(o) - budget.kept_faces;
     // A face kept for a mesh: its normal follows from its corners.
     let keep = |mesh: &mut Vec<solid::Face3>, face: Vec<V3>, normal: V3, part: MeshPart, attrs: solid::Attrs| {
         mesh.push(solid::Face3 { contours: vec![face], normal, part, attrs });
-        if mesh.len() > face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
+        if mesh.len() > kept_face_limit { Err(TOO_COMPLEX_SURFACE.to_string()) } else { Ok(()) }
     };
     if ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().all(|v| v.is_finite() && v.abs() <= 1e8) {
         return Err("Revolve requires finite profile coordinates within 100 million points".into());
@@ -1680,14 +1707,14 @@ fn revolve_sweep(
             if draw {
                 drawn.points.push(first.p);
                 count += 1;
-                if count > MAX_PROFILE_POINTS {
+                if count > point_limit {
                     return Err(TOO_COMPLEX_PROFILE.into());
                 }
             }
             if mesh.is_some() {
                 kept.points.push(first.p);
                 kept_count += 1;
-                if kept_count > MAX_PROFILE_POINTS {
+                if kept_count > kept_point_limit {
                     lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
                 }
             }
@@ -1739,7 +1766,7 @@ fn revolve_sweep(
                         drawn.segments.push(i);
                         drawn.points.push(end);
                         count += 1;
-                        if count > MAX_PROFILE_POINTS {
+                        if count > point_limit {
                             return Err(TOO_COMPLEX_PROFILE.into());
                         }
                         (from, ta) = (end, tb);
@@ -1762,7 +1789,7 @@ fn revolve_sweep(
                     kept.segments.push(i);
                     kept.points.push(end);
                     kept_count += 1;
-                    if kept_count > MAX_PROFILE_POINTS {
+                    if kept_count > kept_point_limit {
                         lose_mesh(draw, &mut mesh, &mut lost, TOO_COMPLEX_PROFILE.into())?;
                         break;
                     }
@@ -1906,7 +1933,13 @@ fn revolve_sweep(
             }
         }
     }
-    cuts.close(&at, (rule, axis), (draw, &mut mesh, &mut lost), face_limit, eye, light)?.into_iter().try_for_each(|face| emit(Some(face), 1))?;
+    cuts.close(&at, (rule, axis), (draw, &mut mesh, &mut lost), kept_face_limit, eye, light)?.into_iter().try_for_each(|face| emit(Some(face), 1))?;
+    budget.points += count;
+    budget.faces += mesh_cost;
+    if let Some(kept) = mesh {
+        budget.kept_points += kept_count;
+        budget.kept_faces += kept.len();
+    }
     faces.sort_by(|a, b| a.depth.total_cmp(&b.depth));
     Ok((faces, lost))
 }

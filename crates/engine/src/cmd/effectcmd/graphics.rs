@@ -355,7 +355,8 @@ fn map_art(s: &mut Session, p: &Value) -> Result<Value> {
             (effects::surface_maps(p), effects::maps_runs(p), [on(effects::MAP_SHADE), on(effects::MAP_INVISIBLE)])
         };
         let (before, after) = (state(&merged), state(&params));
-        let pure_removal = removes && !clear_all && after.0.len() < before.0.len() && after.2 == before.2;
+        let removes_only = (removes && !clear_all) || (clear_all && surface.is_none());
+        let pure_removal = removes_only && after.0.len() < before.0.len() && after.2 == before.2;
         let validate = |params: &Value| effects::validate_three_d_at_in(Some(d), n, &effect.id, params, (item, index));
         // A stored map can be removed even if the effect already fails validation.
         if !pure_removal || validate(&merged).is_ok() {

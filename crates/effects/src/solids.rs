@@ -3326,7 +3326,8 @@ pub fn map_surfaces_at(doc: Option<&Document>, n: &Node, item: Option<usize>, in
     map_surfaces_at_checked(doc, n, item, index)?.ok()
 }
 
-/// Like [`map_surfaces_at`], with errors from shared Revolve sampling or a numbered sweep.
+/// Like [`map_surfaces_at`], returning `Some(Err(why))` when shared Revolve sampling or a sweep
+/// for the surface list fails, including a sweep of the whole side.
 pub fn map_surfaces_at_checked(doc: Option<&Document>, n: &Node, item: Option<usize>, index: usize) -> Option<Result<Vec<MapSurface>, String>> {
     let n = &*resolve(doc, n, "").ok()?;
     let (fx, shapes) = picked(n, item, &|fx: &[Effect]| fx.get(index).filter(|e| takes_map_art(&e.id)).map(|e| (index, e)))?;
@@ -3400,13 +3401,16 @@ pub fn map_surfaces_at_checked(doc: Option<&Document>, n: &Node, item: Option<us
             Err(why) => return Some(Err(why)),
         };
         let Some(numbered) = crate::revolve::numbered(&p, &shapes, b, options) else { return Some(Ok(out)) };
-        for (s, layout) in shapes.iter().zip(&numbered.layouts).filter(|(_, layout)| !layout.surfaces.is_empty()) {
+        let mut sweep = vectorcraft_three_d::RevolveBudget::default();
+        for (s, layout) in shapes.iter().zip(&numbered.layouts).filter(|(s, _)| crate::revolve::surface_item(&s.items).is_some()) {
             let options = vectorcraft_three_d::Revolve { fill_rule: s.rule, ..numbered.options };
-            let facets = match vectorcraft_three_d::revolve_facets(&s.path, b, options) {
+            let facets = match sweep.facets(&s.path, b, options) {
                 Ok(facets) => facets,
-                Err(why) if numbered.whole.is_none() => return Some(Err(why)),
-                Err(_) => return None,
+                Err(why) => return Some(Err(why)),
             };
+            if layout.surfaces.is_empty() {
+                continue;
+            }
             if numbered.whole.is_some() {
                 listed(&layout.surfaces, &facets, &mut out);
                 continue;
@@ -3449,7 +3453,8 @@ pub fn map_surfaces_with(
     map_surfaces_with_checked(doc, n, (item, index), id, p)?.ok()
 }
 
-/// Like [`map_surfaces_with`], with the errors described by [`map_surfaces_at_checked`].
+/// Like [`map_surfaces_with`], returning Revolve sampling and sweep errors as
+/// [`map_surfaces_at_checked`] does, including for the whole side.
 pub fn map_surfaces_with_checked(
     doc: Option<&Document>,
     n: &Node,

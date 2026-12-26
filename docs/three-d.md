@@ -1002,7 +1002,9 @@ The order, the seam and the sizes below are VectorCraft's own:
   Unused counts a symbol a map uses as used.
 - A map's art follows the rules and limits of a graphic's art ([Graphics](#graphics)). An object takes up to 64 maps,
   and its maps share the 400,000 path elements of one 3D effect's graphics; past that limit the object draws without
-  its mapped art. The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
+  its mapped art. A Revolve (Classic) object or group also draws without its mapped art when an edited profile
+  exceeds the limits for sweeping numbered surfaces and still fits the limits for sweeping the solid.
+  The art of the maps on walls, bevels and Revolve's side, at each map's scale and with its curves cut
   into straight pieces, may also take at most 400,000 points together, and commands refuse art past it. Export 3D Object
   counts them apart: 400,000 path elements for the maps on the caps together, 400,000 points for the maps on walls,
   bevels and Revolve's side together, and 400,000 path elements for each map there. The limits and the shading of the

@@ -287,6 +287,19 @@ fn map_art_reports_surface_errors_for_placement_and_still_removes_stored_maps() 
     s.execute("threeD.mapArt", &json!({"surface": 2, "symbol": null})).unwrap();
     assert_eq!(params(&s, id)["mapArt"], json!([]));
     assert_eq!(undo_len(&s), history + 2);
+
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["mapArt"] = json!(maps);
+    node.appearance.effects[0].params["angle"] = json!(-1);
+    let err = s.execute("threeD.mapArt", &json!({"clearAll": true, "shade": true})).unwrap_err();
+    assert!(err.to_string().contains("angle"), "{err}");
+    assert_eq!(params(&s, id)["mapArt"], json!(maps));
+    assert_eq!(undo_len(&s), history + 2);
+
+    let result = s.execute("threeD.mapArt", &json!({"clearAll": true})).unwrap();
+    assert_eq!(result["maps"], json!([]));
+    assert_eq!(params(&s, id)["mapArt"], json!([]));
+    assert_eq!(undo_len(&s), history + 3);
 }
 
 #[test]
