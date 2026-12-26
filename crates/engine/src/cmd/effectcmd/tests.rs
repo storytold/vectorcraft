@@ -701,6 +701,8 @@ fn safe_mode_preflight_checks_hidden_sources_that_shape_a_live_mask() {
     assert!(!holds(repeat(&Node::new(NodeId(104), repeat(&hidden)))), "a hidden source of a repeat in a repeat");
     let keys = vec![Arc::new(hidden.clone()), Arc::new(shown.clone())];
     assert!(holds(NodeKind::Blend { children: keys.clone(), spec: Box::default() }), "a hidden key of a blend");
+    let only = vec![Arc::new(hidden.clone())];
+    assert!(!holds(NodeKind::Blend { children: only, spec: Box::default() }), "the hidden key of a blend without steps");
 
     // The effects of a repeat in an envelope apply to a group of its copies, whose box takes in hidden ones.
     let envelope = |content: Node| NodeKind::Envelope {

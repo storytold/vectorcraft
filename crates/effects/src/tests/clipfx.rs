@@ -653,6 +653,32 @@ fn a_placed_document_clips_by_its_frame_in_the_reserved_region() {
     }
 }
 
+/// The patches of a gradient mesh whose effect applies before an envelope bends it are charged too.
+#[test]
+fn a_mesh_baked_before_its_clipping_envelope_is_charged() {
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+
+    let square = shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0));
+    let mut mesh = GradientMesh::for_path(&square, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+    mesh.points[0].color = Color::rgb(1.0, 1.0, 1.0);
+    let mut mesh = Node::new(NodeId(3), NodeKind::Mesh(mesh));
+    mesh.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let mut envelope = arched_square(4, Appearance::default());
+    *envelope.children_mut().unwrap() = vec![Arc::new(mesh.clone())];
+    let charge = |clip: &Node| {
+        let charged = std::cell::Cell::new(0_usize);
+        let reserve = |nodes: usize| {
+            charged.set(charged.get() + nodes);
+            true
+        };
+        assert!(crate::clip::clip_outline_reserving(clip, Some(&reserve)).is_some());
+        charged.get()
+    };
+    let (alone, bent) = (charge(&mesh), charge(&envelope));
+    assert!(alone > 8, "the patches of the mesh: {alone}");
+    assert!(bent >= alone, "{bent} in the envelope and {alone} on its own");
+}
+
 /// A clipping path of members that do not overlap once the effect in its envelope has moved the bent
 /// shape hides the art in an export too.
 #[test]

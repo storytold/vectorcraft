@@ -83,7 +83,8 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
         return None;
     }
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
-    let hooks = ClipHooks { text: Some(&outline_text), live_effects: Some(&live_effects), bent_effects: Some(&crate::bake_clip_appearance), reserve };
+    let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
+    let hooks = ClipHooks { text: Some(&outline_text), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     Some(applied.as_ref().unwrap_or(clip).clip_outline_with(hooks, &unite, &intersect))
 }
 
@@ -216,7 +217,13 @@ pub(crate) fn with_clip_effects_applied(n: &Node) -> Option<Node> {
 /// that are not visited go into that geometry as they are, and their own effects are not applied. A
 /// Pathfinder operation is applied only when every member it takes is visited.
 pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> Option<Node> {
-    let mut m = clip_effects_applied(n, true, take, false, None)?;
+    with_clip_effects_applied_reserving(n, take, None)
+}
+
+/// [`with_clip_effects_applied_while`] with generated live artwork charged to `reserve`. `None` after a
+/// refusal.
+pub(crate) fn with_clip_effects_applied_reserving(n: &Node, take: fn() -> bool, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    let mut m = clip_effects_applied(n, true, take, false, reserve)?;
     if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && matches!(m.kind, NodeKind::Group { clip: false, .. }) {
         m.extras_mut().clip_pieces = true;
     }
@@ -780,7 +787,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: boo
         if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { outline_text(m) }
     };
     let live_effects = |n: &Node| live_effects_applied(n, reserve);
-    let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&crate::bake_clip_appearance), reserve };
+    let bent_effects = |n: &Node| crate::live::bake_clip_appearance_reserving(n, reserve);
+    let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects), bent_effects: Some(&bent_effects), reserve };
     let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());

@@ -81,11 +81,18 @@ pub(crate) fn outline_object_within(doc: Option<&Document>, n: &Node, fits: Opti
 /// becomes one path of its reshaped region; an image with a fill or stroke of its own that paints a
 /// shape ([`crate::has_item_geometry`]) stays an image, as that path would not paint it.
 pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
-    match n.kind {
-        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::PlacedDocument(_) => crate::clip::with_clip_effects_applied(n),
-        NodeKind::Image(_) | NodeKind::Mesh(_) if !crate::has_item_geometry(n) => crate::clip::with_clip_effects_applied(n),
-        _ => None,
-    }
+    bake_clip_appearance_reserving(n, None)
+}
+
+/// [`bake_clip_appearance`] with the art it generates, such as the patches of a gradient mesh, charged
+/// to `reserve`. `None` after a refusal.
+pub(crate) fn bake_clip_appearance_reserving(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
+    let bakes = match n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Image(_) | NodeKind::Mesh(_) => !crate::has_item_geometry(n),
+        _ => false,
+    };
+    if bakes { crate::clip::with_clip_effects_applied_reserving(n, || true, reserve) } else { None }
 }
 
 /// Clip group or clipping layer `n` with what its clipping type paints as art of its own, before an

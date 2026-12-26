@@ -2682,13 +2682,13 @@ fn clip_region_holds_plugin_effect(
 }
 
 /// Can a hidden object in the source of live object `n` change the region that `n` adds to? The steps
-/// of a blend can show a hidden key. The effects of a distorted Repeater measure its hidden copies.
+/// of a blend with two or more keys can show a hidden key. The effects of a distorted Repeater measure its hidden copies.
 /// With `grouped`, for an operand of a Pathfinder operation and an object in an envelope, the geometry
 /// effects of `n` apply to a group of its art and measure the hidden art in it. Any other live object
 /// takes only the members that [`adds_to_region`] finds. `false` for an object that is not live.
 fn takes_hidden_source(n: &Node, grouped: bool) -> bool {
     match &n.kind {
-        NodeKind::Blend { .. } => true,
+        NodeKind::Blend { .. } if vectorcraft_doc::live::shows_hidden_members(n, false) => true,
         NodeKind::Repeat(r) if r.distorted() => true,
         _ => grouped && vectorcraft_doc::live::is_live(n) && effects::has_geometry(&n.appearance.effects),
     }
