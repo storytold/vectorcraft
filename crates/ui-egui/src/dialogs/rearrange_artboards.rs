@@ -8,8 +8,7 @@
 //! menu's Rearrange…) is the same dialog for the selected artboards (field `indices`), with their
 //! count. Its OK waits for a click on the canvas, which places the grid's top-left there: the
 //! grid's outline follows the pointer until then, Enter places it at the pointer (or, off the
-//! canvas, at the first selected artboard's top-left, from which a column from bottom to top goes
-//! up), a Space-drag still pans, and Esc, another tool or another document cancels it. The click or
+//! canvas, leaves the first selected artboard where it is and lays the others out from it), a Space-drag still pans, and Esc, another tool or another document cancels it. The click or
 //! Enter runs `artboard.rearrange` with `indices` and `at` as one undo step
 //! (https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/rearrange-artboards.html).
 //!
@@ -500,9 +499,9 @@ pub(crate) fn arm(app: &mut VectorcraftApp) {
 }
 
 /// Runs the waiting placement's `artboard.rearrange` with the grid's top-left at `at` (the pressed
-/// point, or the pointer when Enter placed it); without `at` the grid starts at the first selected
-/// artboard's top-left, and a column from bottom to top goes up from it. When every selected artboard
-/// is locked, the status bar says so.
+/// point, or the pointer when Enter placed it); without `at` the first selected artboard stays
+/// where it is and the others are laid out from it. When every selected artboard is locked, the status
+/// bar says so.
 pub(crate) fn place(app: &mut VectorcraftApp, at: Option<Point>) {
     if !refresh_placement(app) {
         return;
@@ -733,11 +732,11 @@ mod tests {
         type Settings<'a> = &'a [(&'a str, Value)];
         type Positions<'a> = &'a [(f64, f64)];
         let cases: [(u32, Settings<'_>, Positions<'_>); 2] = [
-            (3, &[("layout", json!("row")), ("order", json!("rightToLeft")), ("spacing", json!(10))], &[(220.0, 0.0), (110.0, 0.0), (0.0, 0.0)]),
+            (3, &[("layout", json!("row")), ("order", json!("rightToLeft")), ("spacing", json!(10))], &[(0.0, 0.0), (-110.0, 0.0), (-220.0, 0.0)]),
             (
                 4,
                 &[("layout", json!("gridByColumn")), ("order", json!("rightToLeft")), ("columns", json!(2))],
-                &[(120.0, 0.0), (120.0, 70.0), (0.0, 0.0), (0.0, 70.0)],
+                &[(0.0, 0.0), (0.0, 70.0), (-120.0, 0.0), (-120.0, 70.0)],
             ),
         ];
         for (artboards, edits, want) in cases {
