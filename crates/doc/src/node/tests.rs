@@ -2445,3 +2445,33 @@ fn automatic_layer_names_read_the_previous_wire_key() {
     assert_eq!(saved["auto_layer_name"], 1);
     assert!(saved.get("eps_page_layer").is_none());
 }
+
+/// Frame effects remain background artwork while character pieces omit the frame.
+#[test]
+fn clipping_type_keeps_an_effect_only_frame_as_background() {
+    let mut text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+    text.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let appearance = Appearance {
+        effects: vec![crate::Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true }],
+        ..Default::default()
+    };
+    text.type_path_paint = Some(Box::new(appearance.clone()));
+    let mut node = Node::new(NodeId(9), NodeKind::Text(Box::new(text)));
+    node.set_clipping_path(true);
+    let paint = node.clip_paint();
+    let background = paint.background.unwrap();
+    assert_eq!(*background.appearance, appearance);
+    assert!(!background.is_clipping_path());
+    let fill = paint.fill.unwrap();
+    let NodeKind::Text(text) = &fill.kind else { panic!("expected text") };
+    assert!(text.type_path_paint.is_none(), "the character piece excludes the frame");
+    assert!(paint.stroke.is_none());
+    let NodeKind::Text(text) = &mut node.kind else { panic!("expected text") };
+    text.type_path_paint.as_mut().unwrap().effects[0] =
+        crate::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 5.0}), visible: true };
+    assert!(node.clip_paint().background.is_none(), "blur without painted input supplies no background");
+    let NodeKind::Text(text) = &mut node.kind else { panic!("expected text") };
+    text.type_path_paint.as_mut().unwrap().effects = appearance.effects;
+    node.visible = false;
+    assert!(node.clip_paint().background.is_none());
+}

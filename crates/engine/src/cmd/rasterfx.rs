@@ -29,7 +29,8 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
-use vectorcraft_render::effects::{self, RasterFx};
+pub(crate) use vectorcraft_render::effects::raster_fx_below;
+use vectorcraft_render::effects::{self, RasterFx, effect_mode};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -450,15 +451,6 @@ pub(crate) fn raster_fx(n: &Node) -> Vec<RasterFx> {
     raster_fx_below(n, n.appearance.items.len())
 }
 
-/// [`raster_fx`] without those of the fills and strokes of `n` from `row` up.
-pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
-    if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
-        return vec![];
-    }
-    let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
-    std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects_of(e, n.id.0)).collect()
-}
-
 /// Remove the raster effects that [`raster_fx_below`] lists. Its Transform effects keep their
 /// reference points ([`effects::pin_transforms`]).
 pub(crate) fn strip_raster_below(n: &mut Node, row: usize) {
@@ -498,11 +490,6 @@ fn retain_effects(n: &mut Node, members: bool, keep: &dyn Fn(&Effect) -> bool) {
             retain_effects(Arc::make_mut(c), true, keep);
         }
     }
-}
-
-/// The blend mode raster effect `e` paints with (`None`: not a raster effect, or one without).
-fn effect_mode(e: &Effect) -> Option<BlendMode> {
-    effects::raster_effects(std::slice::from_ref(e)).first().and_then(RasterFx::mode)
 }
 
 /// The images of the shadows and outer glows of `n`, one per blend mode they use (in the order
@@ -938,18 +925,20 @@ fn is_container(n: &Node) -> bool {
 /// Can the raster effects of `n` go in an image under its untouched vector art? They must all
 /// paint below it (shadows, outer glows) and belong to the object or to fills and strokes with
 /// nothing painted under them (a stroke's shadow falls on the fills below it, and type's
-/// characters or a group's members paint below its upper fills and strokes).
+/// characters or a group's members paint below its upper fills and strokes). The shadows-only
+/// pass must also be able to draw any of type's row effects.
 fn below_only(n: &Node) -> bool {
-    let over = n.appearance.items.iter().skip(over_art(n)).filter(|i| effects::draws_effects(n, i));
-    raster_fx(n).iter().all(RasterFx::is_below) && over.flat_map(|i| effects::raster_effects(i.effects())).next().is_none()
+    effects::below_only_from(n, over_art(n)) && (!effects::has_type_row_raster(n) || vectorcraft_render::casts_alone(n, n.appearance.items.len()))
 }
 
 /// The place of the lowest fill or stroke of `n` with art of `n` painted under it: another fill
-/// or stroke, type's characters or a group's or layer's members. Their number when there is none.
+/// or stroke, type's characters or painted frame, or a group's or layer's members. Their number when
+/// there is none.
 fn over_art(n: &Node) -> usize {
-    let items = &n.appearance.items;
-    let painted = items.iter().position(effects::paints).map_or(items.len(), |i| i + 1);
-    if is_container(n) || matches!(n.kind, NodeKind::Text(_)) { painted.min(n.appearance.contents_at()) } else { painted }
+    if effects::has_painted_type_frame(n) {
+        return 0;
+    }
+    effects::over_art_without_frame(n)
 }
 
 /// The place of the lowest fill or stroke of `n` whose shadows and outer glows Expand Appearance
@@ -958,6 +947,9 @@ fn over_art(n: &Node) -> usize {
 /// paint below what has them.
 pub(crate) fn split_at(n: &Node) -> usize {
     let items = &n.appearance.items;
+    if effects::type_rows_need_frame(n) {
+        return items.len();
+    }
     let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
     let three_d = effects::has_solid(n) || effects::has_revolve(n);
     if three_d || !raster_fx(n).iter().all(RasterFx::is_below) {
@@ -971,6 +963,14 @@ pub(crate) fn split_at(n: &Node) -> usize {
         // Each copy has its own fills and strokes: the shadows of one fall on the copies under it.
         NodeKind::Path { .. } | NodeKind::Compound { .. } if effects::has_transform_art(n) || effects::has_transform_copies(n) => {
             if items.iter().skip(over).any(has_fx) { 0 } else { items.len() }
+        }
+        // Split every row if the shadows-only pass cannot draw the lowest row's shadow.
+        NodeKind::Text(_) if effects::has_type_row_raster(n) => {
+            if vectorcraft_render::casts_alone(n, over) {
+                over
+            } else {
+                0
+            }
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => over,
         // Its fills and strokes become objects among its members.
@@ -1217,8 +1217,9 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(prepared);
     }
-    if n.type_path_shape().is_some_and(|shape| needs(&shape, which))
-        && let Some(group) = effects::separate_type_path(out, n)
+    let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
+    if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
+        && let Some(group) = effects::separate_type_path(out, n, imaged(n, which))
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
@@ -1274,12 +1275,15 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     Some(m)
 }
 
-/// Freeze a type clipping region before its painted frame can become an image rectangle.
+/// Keep the glyph clip separate from the type paint that becomes an image.
 fn separate_raster_type_clip(n: &Node, which: Which) -> Option<Node> {
-    let first = n.children()?.first()?;
-    (n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. }) && first.type_path_shape().is_some_and(|shape| needs(&shape, which)))
-        .then(|| effects::separate_type_clip(n))
-        .flatten()
+    let first = n.children().filter(|_| n.clips())?.first()?;
+    if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return None;
+    }
+    let frame = first.type_path_shape().is_some_and(|shape| needs(&shape, which));
+    let rows = first.visible && effects::has_type_row_raster(first) && imaged(first, which);
+    (frame || rows).then(|| effects::separate_type_clip(n)).flatten()
 }
 
 /// `nodes` with their raster effects as images, `None` when none has any.
@@ -1317,7 +1321,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
     }
     if n.visible
         && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
-        && let Some(group) = effects::separate_type_path(out, n)
+        && let Some(group) = effects::separate_type_path(out, n, imaged(n, report.which))
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
@@ -1556,7 +1560,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
-    let baked = effects::bake_document(doc);
+    let baked = effects::bake_document_before_raster(doc, move |n| imaged(n, which));
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     inks_for(&mut out, which);
