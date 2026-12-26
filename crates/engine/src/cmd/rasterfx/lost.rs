@@ -71,8 +71,10 @@ impl LostImages {
     /// writes draw: one as [`Self::missing_from`] describes, or one whose pixels `doc` doesn't
     /// hold. `hidden` names the hidden objects the file holds. With `omit_masks`, for a file without
     /// opacity masks, only those inside an object drawn as an image count. Raster effects are
-    /// prepared for the whole document, and the writer finds only the finished pixels. A canceled
-    /// check adds no note, so the caller has to check for cancellation afterwards.
+    /// prepared for the whole document, and the writer finds only the finished pixels. An effect
+    /// counts where it paints: the padding around its image holds only the background, with the lost
+    /// image or without it. A canceled check adds no note, so the caller has to check for
+    /// cancellation afterwards.
     pub fn note_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
         if !self.by_object.is_empty()
             && !warnings.iter().any(|w| w == UNDECODED)

@@ -17,7 +17,7 @@ fn i32_at(b: &[u8], at: usize) -> i32 {
 }
 
 /// The EMF's record types.
-fn emf_kinds(b: &[u8]) -> Vec<u32> {
+pub(super) fn emf_kinds(b: &[u8]) -> Vec<u32> {
     let mut out = vec![];
     let mut at = 0;
     while at + 8 <= b.len() {
