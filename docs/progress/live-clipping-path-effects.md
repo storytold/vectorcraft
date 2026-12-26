@@ -1,0 +1,1 @@
+A clipping path that is a blend, envelope, mesh, repeat or Intertwine with geometry effects, on it or in its contents, takes part in a Pathfinder operation or a compound shape as the outline that it clips to on the canvas, also in a symbol or in a group with an effect. It has the fills, strokes, opacity and blend mode of the topmost object that paints in it.

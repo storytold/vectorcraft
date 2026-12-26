@@ -5453,6 +5453,14 @@ impl Lerp {
         self.step(t, tc, false)
     }
 
+    /// Mark clip group `step` as the copy of a raised member ([`crate::NodeExtras::raised_copy`])
+    /// when both keys are such copies.
+    fn mark_raised(&self, step: &mut Node) {
+        if step.clips() && self.a.extras().raised_copy && self.b.extras().raised_copy {
+            step.extras_mut().raised_copy = true;
+        }
+    }
+
     /// The key whose isolation and knockout settings the step at `t` and `tc` has. A path or live
     /// rectangle isolates its own fills and strokes, so it has the settings of the only key that
     /// paints the steps, or else of the key nearer in color. Other steps have the settings of the
@@ -5479,7 +5487,9 @@ impl Lerp {
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
                 let children = children.iter().map(|c| Arc::new(c.step(t, tc, keep_ids))).collect();
-                Node::new(NodeId(0), NodeKind::Group { children, clip: *clip })
+                let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
+                self.mark_raised(&mut g);
+                g
             }
             Shape::Mesh => {
                 let mut n = base.clone();

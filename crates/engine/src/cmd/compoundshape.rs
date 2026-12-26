@@ -169,6 +169,13 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let style = order.into_iter().find_map(|n| top_style(d, n, &hook));
     let id = s.edit("Make Compound Shape", |d, sel| {
         super::intertwine::check_joining(d, &roots, C)?;
+        // A selected copy of a raised member is a shape like the others selected.
+        for id in &roots {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if n.extras().raised_copy {
+                n.extras_mut().raised_copy = false;
+            }
+        }
         let gid = d.alloc_id();
         let id = d.wrap(&roots, |children| {
             let children = children
@@ -232,11 +239,11 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// The paint and transparency of the frontmost shape `n` adds to a compound shape's area, from the
 /// same objects the area takes: a blend, an envelope or an object with a warp gives those of the
 /// art it draws, without its geometry effects; a symbol instance those of its symbol's art (with
-/// `hook`); type its first style; a compound shape its own; a group those of its frontmost member
-/// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
-/// a warped group, also takes that object's opacity and blend mode. `None` for a hidden object, and for a
-/// compound shape that its own effects leave nothing of, which add no area; a shape in that art that the
-/// effects leave no points of gives no paint.
+/// `hook`); type its first style; a compound shape its own; a group or an Intertwine those of its
+/// frontmost member that has a shape. A shape taken from inside a group or an Intertwine, or from the
+/// art of a blend, an envelope or a warped group, also takes that object's opacity and blend mode.
+/// `None` for a hidden object, and for a compound shape that its own effects leave nothing of, which
+/// add no area; a shape in that art that the effects leave no points of gives no paint.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
     if !n.visible || (n.is_compound_shape() && super::pathops::effect_leaves_nothing(d, n)) {
         return None;
@@ -249,7 +256,12 @@ fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style
     }
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
-            super::pathops::members(n).iter().rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+            super::pathops::shape_members(n).rev().find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
+        }
+        NodeKind::Intertwine { children } => {
+            // The copy of a raised member adds no shape.
+            let mut shapes = children.iter().rev().filter(|c| !c.extras().raised_copy);
+            shapes.find_map(|c| top_style(d, c, hook)).map(|s| s.within(n))
         }
         NodeKind::SymbolInstance { .. } => effects::member_leaves(Some(d), n, Some(hook)).last().map(style_of),
         _ => {

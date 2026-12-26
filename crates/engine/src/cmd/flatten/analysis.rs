@@ -489,6 +489,7 @@ impl Scratch {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
         self.faces = Faces::around(source, root);
+        let _marks = crate::cmd::intertwine::marks_around(source, root);
         let ancestry = source.ancestry(root).unwrap_or_default();
         let mut around = ancestry.iter().filter(|id| **id != root).filter_map(|id| source.node(*id));
         self.in_shapes = around.clone().fold(source.page_knockout, |knockout, a| a.knocks_out(knockout)) || around.any(draws_member_shapes);
@@ -596,6 +597,7 @@ impl Scratch {
             if generation_refusals() != before {
                 return None;
             }
+            effects::settle_raised_copies(&mut art);
             if sc.in_placed {
                 let place = |art: &mut Node| {
                     if moved {
@@ -631,6 +633,7 @@ impl Scratch {
                 clip_appearance: Some(&effects::bake_clip_appearance),
                 visible_appearance_only: true,
                 without_masks: true,
+                takes_shapes: Some(effects::holds_pathfinder),
                 ..Default::default()
             };
             let art = expanded_group_charged(n, hooks, &mut left);
@@ -1183,6 +1186,8 @@ impl Scratch {
             // clipping path itself or paints in the region.
             let region_used = !clips_nothing || ch.iter().any(|c| c.visible);
             let mut unused_refused = false;
+            // The art made for a member stays marked for the operation, which takes its shapes later.
+            let _marks = effects::holds_pathfinder(&m).then(vectorcraft_doc::intertwine::MarkRaised::enter);
             let mut children: Vec<Arc<Node>> = ch
                 .iter()
                 .enumerate()
@@ -1567,7 +1572,10 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
 pub(crate) fn instance_group(d: &Document, n: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let art = d.symbols.iter().find(|s| &s.name == symbol).map(|s| vectorcraft_render::instance_art(&s.art, n));
-    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|g| carry(d, n, g, false))
+    art.and_then(|a| effects::outline_art(Some(d), n, Some(&a))).map(|mut g| {
+        effects::settle_raised_copies(&mut g);
+        carry(d, n, g, false)
+    })
 }
 
 /// [`instance_group`], except that an instance on a perspective plane gives the art drawn for it
@@ -1660,6 +1668,7 @@ pub(super) fn draws_faces(n: &Node) -> bool {
 /// [`with_three_d_art`].
 fn drawn_in_perspective(d: &Document, n: &Node, symbol_art: Option<&Node>, faces: bool) -> Option<Node> {
     with_three_d_art(faces, || effects::reshape(Some(d), n, symbol_art)).map(|mut g| {
+        effects::settle_raised_copies(&mut g);
         g.set_clipping_path(n.is_clipping_path());
         g.take_text_wrap(n);
         g
@@ -2122,6 +2131,7 @@ fn outline_text_as(
     finish: &dyn Fn(&mut Node),
 ) -> Option<OutlinedInPlace> {
     let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    let _marks = crate::cmd::intertwine::marks_around(d, id);
     let faces = (text.projection().is_some() || holds_graphics(&text)) && shows_faces(d, &text);
     let piece = |d: &mut Document, n: &Node| if matches!(n.kind, NodeKind::Text(_)) { outlined_text_within(d, n, graphics, faces) } else { None };
     if let Clips::Holder(holder) = clips

@@ -8861,6 +8861,11 @@ values that are drawn. The exception is a blend whose keys have such an effect a
 limit on generated objects: the part of it drawn over others can then take other values than the blend, and
 `object.expand` fails with "Expand: the blends would make too many objects" and changes nothing.
 
+In a compound shape, or in a group or layer with a Pathfinder effect, an Intertwine group takes part as its members in
+their stacking order, and the parts drawn over others add no shape. `object.expand` keeps that: each such part becomes a
+clip group that adds no shape there. It is drawn only where the operation leaves the members as they are, as Trap does.
+Once an edit leaves no compound shape and no Pathfinder effect around the clip group, it is a clip group like any other.
+
 `layer.move` and `node.move` add objects to an Intertwine group: an object placed inside the group or beside one of its
 members becomes a member, drawn in its row's order, with no arranged areas; the other members keep theirs. An object
 placed in a group that is a member becomes part of that member and is drawn with it. An object that is or holds an Intertwine group, a Repeat, a graph or a Live Paint group is refused, as
@@ -13773,7 +13778,9 @@ A Pathfinder effect combines its members as they draw. A group or layer inside i
 its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
 Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
-part with their own shapes, unclipped. A Shaper group, with the effect itself or inside a group that has it, takes part
+part with their own shapes, unclipped. A clipping path that is a blend, envelope, mesh, repeat or Intertwine with
+geometry effects, on it or in its contents, takes part as the one region it clips to, with the fills, strokes, opacity
+and blend mode of the topmost object that paints in it. A Shaper group, with the effect itself or inside a group that has it, takes part
 as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects
 reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
 and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower

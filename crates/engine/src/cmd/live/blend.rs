@@ -7,6 +7,7 @@ use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::flatten::in_clipping_path;
+use super::super::intertwine::marks_around;
 use super::common::{
     DEFAULT_DISTANCE, DEFAULT_STEPS, ease_param, fix_ids, ids_json, is_blend, orientation_param, percent_param, roots_param, selected_of,
     spacing_param, starts_param, wrap,
@@ -820,6 +821,7 @@ pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
 /// visible 3D effect builds a solid ([`blend_group`]).
 fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     let Some(n) = d.node(id).filter(|n| is_blend(n)) else { return Ok(()) };
+    let _marks = marks_around(d, id);
     let mut g = blend_group(n);
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
@@ -867,6 +869,7 @@ pub(crate) fn expand_blends(d: &mut Document, roots: &[NodeId], left: &mut usize
     live::with_generation_budget(*left, || {
         for &id in &blends {
             let mut n = d.node(id).ok_or(EngineError::NoNode(id))?.clone();
+            let _marks = marks_around(d, id);
             expand_blend_tree(&mut n, left)?;
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
@@ -885,6 +888,7 @@ fn expand_blend_tree(n: &mut Node, left: &mut usize) -> Result<()> {
         }
         *left = left.saturating_sub(made);
     }
+    let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);
     for child in n.children_mut().into_iter().flatten() {
         expand_blend_tree(Arc::make_mut(child), left)?;
     }

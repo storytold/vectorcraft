@@ -331,6 +331,11 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The clip group is the copy of a raised member of an Intertwine, which is drawn but adds no
+    /// shapes to a compound shape or a live Pathfinder effect around it. Art expanded under
+    /// [`crate::intertwine::MarkRaised`] has the mark. Documents save it, for the copies that Expand
+    /// leaves in a compound shape or in a group with a Pathfinder effect.
+    pub raised_copy: bool,
     /// The group holds the flat pieces of one object with a visible 3D effect: type as its outlines, a
     /// path with a pattern fill as its tiles, a blend as its keys and steps, an envelope as its bent
     /// art, a repeat as its copies. The object's Pathfinder effects combine the faces built from the
@@ -452,6 +457,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    raised_copy: false,
     object_pieces: false,
     bent_type: None,
     pattern_tiles: false,

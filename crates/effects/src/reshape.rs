@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
+use vectorcraft_doc::intertwine::MarkRaised;
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
 use vectorcraft_doc::pattern::MaskScope;
@@ -117,7 +118,7 @@ fn item_transform_options(item: &AppearanceItem) -> bool {
 }
 
 /// Is `e` a visible Transform effect whose Transform Patterns or Scale Strokes & Effects is on?
-fn reaches_appearance(e: &Effect) -> bool {
+pub(crate) fn reaches_appearance(e: &Effect) -> bool {
     e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance()
 }
 
@@ -864,9 +865,13 @@ impl PathShapes {
     }
 
     /// [`Self::enter`] when `n` is a group or layer that takes the shapes of its members: one with a
-    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own.
-    fn for_members_of(n: &Node) -> Option<Self> {
-        (crate::group::has_pathfinder(n) || crate::group::has_own_paint(n)).then(Self::enter)
+    /// Pathfinder effect, a compound shape, or one with a fill or stroke of its own. In a compound shape
+    /// or a group with a Pathfinder effect, the copies of the raised members of an Intertwine are
+    /// marked: they add no shapes to the operation, and are still drawn with the members where the
+    /// operation leaves them as they are.
+    fn for_members_of(n: &Node) -> Option<(Self, Option<MarkRaised>)> {
+        let pathfinder = crate::group::has_pathfinder(n);
+        (pathfinder || crate::group::has_own_paint(n)).then(|| (Self::enter(), pathfinder.then(MarkRaised::enter)))
     }
 
     pub(crate) fn on() -> bool {
@@ -2522,8 +2527,8 @@ pub fn outline_art_with_complete_inlines(doc: Option<&Document>, n: &Node, symbo
 /// `n` with each visible Intertwine group in it, at any depth of its groups and layers, as the plain
 /// group of the art it draws with its own effects ([`art_with_own_effects`]). One in a clipping path
 /// stays, and so does one in a compound shape or a group with a Pathfinder effect, whose operation
-/// it is no operand of, and one whose art does not fit in `left` objects, from which the art of the
-/// others is taken. `None` when none is replaced.
+/// takes its members as shapes, and one whose art does not fit in `left` objects, from which the art
+/// of the others is taken. `None` when none is replaced.
 fn intertwines_as_groups(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<Node> {
     if matches!(n.kind, NodeKind::Intertwine { .. }) {
         let Some(art) = crate::live::expand_live_charged(doc, n, left) else {
@@ -3190,9 +3195,7 @@ fn copied_count(n: &Node) -> u64 {
 pub(crate) fn in_place_of(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.opacity, art.blend, art.isolate) = (n.visible, n.opacity, n.blend, n.isolate);
-    if art.extras().shape_mode != n.extras().shape_mode {
-        art.extras_mut().shape_mode = n.extras().shape_mode;
-    }
+    art.take_shape_mode(n);
     art
 }
 
@@ -3679,7 +3682,8 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
 /// Replace type anywhere inside `n` by its outlines, with its inline graphics when `doc` is
 /// given ([`as_art`]). Type in a clip group's clipping path (all of `n` when `clipping` is set) becomes
 /// its outlines with its visibility and effects ([`clipping_text_outline`]), and its fills and
-/// strokes become art of their own ([`paint_type_clip`]). The swatches and patterns that
+/// strokes become art of their own ([`paint_type_clip`]). The outlines of type in a compound shape
+/// keep its shape mode. The swatches and patterns that
 /// live-effect plug-ins painting their pieces name are looked up in `doc`.
 pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping: bool) {
     if !clipping {
@@ -3695,7 +3699,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
             _ => None,
         };
         let (raised, tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
-        if let Some(o) = art {
+        if let Some(mut o) = art {
+            o.take_shape_mode(c);
             *c = Arc::new(o);
         } else if c.children().is_some() {
             let _later = later_effects_of(c);
