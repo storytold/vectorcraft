@@ -20070,6 +20070,7 @@ fn a_styled_group_keeps_its_style_without_room_for_a_pattern() {
     let out = export_within(&doc, &opts(), 20).unwrap();
     let (text, styled) = with_a_style(&out.program);
     assert!(styled, "{text}");
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{:?}", out.warnings);
     for w in [writer::OBJECT_LIMIT, writer::PATTERNS] {
         assert!(out.warnings.iter().any(|x| x == w), "{w}: {:?}", out.warnings);
     }
@@ -26293,6 +26294,103 @@ fn a_graph_with_a_pattern_on_a_series_opens_live_with_it() {
         assert!(is_dots(slots[0].fill.as_ref()), "{kind:?}: {:?}", slots[0]);
         assert!(!matches!(slots[1].fill, Some(Paint::Pattern { .. })), "{kind:?}: {:?}", slots[1]);
         assert!(read.patterns.iter().any(|p| p.name == "Dots"), "{kind:?}");
+    }
+}
+
+#[test]
+fn a_graph_with_a_series_tile_that_rounds_flat_is_written_as_art() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    for tile in [Rect::new(0.0, 0.0, 0.00001, 10.0), Rect::new(0.0, 0.0, 10.0, 0.00001)] {
+        let mut doc = sample::inked(GraphKind::Column, &dots(), false);
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let text = String::from_utf8_lossy(&out.program);
+        assert!(!text.contains("%AI3_BeginPattern: (Dots)"));
+        assert!(!text.contains("%_Gs"), "{tile:?}");
+        assert_eq!(out.warnings.len(), 2, "{tile:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{tile:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{tile:?}: {:?}", out.warnings);
+        let read = crate::ai_alone(&out.program).unwrap().0;
+        assert!(sample::graphs(&read).is_empty(), "{tile:?}");
+        assert!(!read.layers[0].children().unwrap().is_empty());
+        let mut before = vec![];
+        let mut after = vec![];
+        paths(&doc.layers, &mut before);
+        paths(&read.layers, &mut after);
+        let marks: Vec<_> = before.iter().filter(|n| n.appearance.fill().is_some_and(|f| is_dots(Some(&f.paint)))).collect();
+        assert!(!marks.is_empty());
+        for mark in marks {
+            let bounds = mark.visual_bounds().unwrap();
+            let drawn = after
+                .iter()
+                .find(|n| {
+                    n.visual_bounds().is_some_and(|b| {
+                        (b.x0 - bounds.x0).abs() + (b.y0 - bounds.y0).abs() + (b.x1 - bounds.x1).abs() + (b.y1 - bounds.y1).abs() < 0.01
+                    })
+                })
+                .expect("the series mark is written");
+            assert_eq!(paint(&drawn.appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+        }
+    }
+}
+
+#[test]
+fn a_valid_pattern_without_room_for_its_definition_keeps_the_pattern_warning() {
+    let mut doc = dotted(Document::new(100.0, 100.0));
+    filled_with(&mut doc, "Dots", Rect::new(10.0, 10.0, 90.0, 90.0));
+    let out = export_within(&doc, &opts(), 2).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED), "{:?}", out.warnings);
+    assert!(!String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Dots)"));
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    let mut all = vec![];
+    paths(&read.layers, &mut all);
+    assert_eq!(all.len(), 1);
+    assert_eq!(paint(&all[0].appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+}
+
+#[test]
+fn a_path_with_a_tile_that_rounds_flat_uses_solid_paint() {
+    for tile in [Rect::new(0.0, 0.0, 0.00001, 10.0), Rect::new(0.0, 0.0, 10.0, 0.00001)] {
+        let mut doc = Document::new(100.0, 100.0);
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        let layer = doc.layers[0].id;
+        let path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::basic(dots(), dots(), 2.0));
+        doc.insert(Some(layer), 0, path).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::PATTERN_UNDEFINED]);
+        assert!(!String::from_utf8_lossy(&out.program).contains("%AI3_BeginPattern: (Dots)"));
+        let read = crate::ai_alone(&out.program).unwrap().0;
+        assert!(read.patterns.is_empty());
+        let mut all = vec![];
+        paths(&read.layers, &mut all);
+        assert_eq!(all.len(), 1);
+        assert_eq!(paint(&all[0].appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
+        assert_eq!(paint(&all[0].appearance.stroke().unwrap().paint), paint(&solid(Color::gray(0.5))));
+    }
+}
+
+#[test]
+fn patterns_with_flat_written_tiles_warn_once_per_file() {
+    let mut doc = Document::new(100.0, 100.0);
+    for (name, tile) in [("Narrow", Rect::new(0.0, 0.0, 0.00001, 10.0)), ("Short", Rect::new(0.0, 0.0, 10.0, 0.00001))] {
+        let dot = square(&mut doc, tile, Color::BLACK);
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]) });
+        filled_with(&mut doc, name, Rect::new(10.0, 10.0, 90.0, 90.0));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::PATTERN_UNDEFINED]);
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    let mut all = vec![];
+    paths(&read.layers, &mut all);
+    assert_eq!(all.len(), 2);
+    for path in all {
+        assert_eq!(paint(&path.appearance.fill().unwrap().paint), paint(&solid(Color::gray(0.5))));
     }
 }
 

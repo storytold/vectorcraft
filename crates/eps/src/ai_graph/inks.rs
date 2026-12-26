@@ -276,10 +276,13 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
         drawn.iter().all(|(_, own, b)| {
             let placed = place(b);
             // Reusing the reference placement scales its rounding error with the box sides.
-            let scale = if box_relative { (b.width() / on.width()).max(b.height() / on.height()).max(1.0) } else { 1.0 };
-            let floor = MIN_SAME_PLACE * file_unit * scale;
-            let within = EDGE.max(long(b) * SAME_PLACE).min(own.length().min(placed.length()) * SAME_RAMP_PLACE).max(floor);
-            near(kind, own, &placed, within)
+            let allowance = |scale: f64| {
+                let floor = MIN_SAME_PLACE * file_unit * scale.max(1.0);
+                EDGE.max(long(b) * SAME_PLACE).min(own.length().min(placed.length()) * SAME_RAMP_PLACE).max(floor)
+            };
+            let x = allowance(if box_relative { b.width() / on.width() } else { 1.0 });
+            let y = allowance(if box_relative { b.height() / on.height() } else { 1.0 });
+            near_axes(kind, own, &placed, x, y)
         })
     };
     let shared = |geom: Option<GradientGeom>, angle: f64, unit_box: bool| {
@@ -315,13 +318,17 @@ fn series_gradient<'a>(marks: impl Iterator<Item = &'a Node>, fill: bool, file_u
 /// Whether `a` and `b` place a gradient of `kind` alike, with a point tolerance of `within`. Linear ramps must point in
 /// the same direction. Radial ellipses can point either way along their axis, and circles compare by radius.
 fn near(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, within: f64) -> bool {
-    let at = |p: kurbo::Point, q: kurbo::Point| p.distance(q) <= within;
+    near_axes(kind, a, b, within, within)
+}
+
+fn near_axes(kind: GradientKind, a: &GradientGeom, b: &GradientGeom, x: f64, y: f64) -> bool {
+    let at = |p: kurbo::Point, q: kurbo::Point| ((p.x - q.x) / x).hypot((p.y - q.y) / y) <= 1.0;
     if kind == GradientKind::Linear {
         return at(a.start, b.start) && at(a.end, b.end) && (a.end - a.start).dot(b.end - b.start) > 0.0;
     }
     let circle = |g: &GradientGeom| (g.aspect - 1.0).abs() <= SAME_ASPECT;
     let ends = if kind == GradientKind::Radial && circle(a) && circle(b) {
-        (a.length() - b.length()).abs() <= within
+        (a.length() - b.length()).abs() <= x.min(y)
     } else {
         let same_end = at(a.end, b.end) || (kind == GradientKind::Radial && at(a.end, b.start - (b.end - b.start)));
         same_end && (a.aspect - b.aspect).abs() <= SAME_ASPECT
@@ -480,6 +487,20 @@ mod tests {
         };
         let marks = [mark(1, 10.0, 50.0, 0.0), mark(2, 200.0, 5.0, 20.0)];
         assert!(SeriesInks::of(marks.iter(), 1.0).fill_unit_box());
+    }
+
+    #[test]
+    fn box_relative_ramps_keep_separate_rounding_allowances_for_each_axis() {
+        for horizontal in [false, true] {
+            let mark = |id, width, height, length| {
+                let bounds = if horizontal { Rect::new(0.0, 0.0, height, width) } else { Rect::new(0.0, 0.0, width, height) };
+                let geom = Some(if horizontal { at((0.0, 0.0), (length, 0.0)) } else { at((0.0, 0.0), (0.0, length)) });
+                let fill = Paint::Gradient(Box::new(GradientPaint { geom, ..gradient(GradientKind::Linear) }));
+                Node::path(NodeId(id), shapes::rectangle(bounds), Appearance::basic(fill, Paint::None, 0.0))
+            };
+            let marks = [mark(1, 10.0, 100.0, 50.0), mark(2, 10_000.0, 9.0, 4.8)];
+            assert!(shared(&marks, true).is_none(), "horizontal: {horizontal}");
+        }
     }
 
     #[test]
