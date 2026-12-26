@@ -587,6 +587,8 @@ pub(super) struct ShownNames {
     shortened: HashSet<(Global, String)>,
     /// Names of unread patterns, up to the pattern limit.
     unread: HashSet<String>,
+    /// An unread pattern's name was left out of `unread` at the limit.
+    unread_left_out: bool,
     /// Shortened references resolved to patterns from the page, by file and display name.
     others: Vec<(String, String)>,
     /// The number to try first for each shown name already taken, by the part of it before a number
@@ -622,12 +624,14 @@ impl ShownNames {
     pub fn pattern_unread(&mut self, name: String) {
         if self.unread.len() < MAX_PATTERNS {
             self.unread.insert(name);
+        } else if !self.unread.contains(&name) {
+            self.unread_left_out = true;
         }
     }
 
-    /// Block page fallback for unread patterns, or for any name once the set is full.
+    /// Block page fallback for unread patterns, or for any name once one didn't fit in the set.
     pub fn pattern_is_unread(&self, name: &str) -> bool {
-        self.unread.len() >= MAX_PATTERNS || self.unread.contains(name)
+        self.unread_left_out || self.unread.contains(name)
     }
 
     /// Record a pattern reference resolved to `shown` in the page's patterns.
@@ -1049,7 +1053,13 @@ mod tests {
         assert!(shown.pattern_is_unread("0"));
         assert!(!shown.pattern_is_unread("Page pattern"));
 
+        // A full set still has every name, also when one of them comes again.
         shown.pattern_unread("Last unread pattern".into());
+        shown.pattern_unread("0".into());
+        assert_eq!(shown.unread.len(), MAX_PATTERNS);
+        assert!(shown.pattern_is_unread("Last unread pattern"));
+        assert!(!shown.pattern_is_unread("Page pattern"));
+
         shown.pattern_unread("Another unread pattern".into());
         assert_eq!(shown.unread.len(), MAX_PATTERNS);
         assert!(shown.pattern_is_unread("Another unread pattern"));
