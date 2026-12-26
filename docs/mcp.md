@@ -19154,6 +19154,11 @@ images beyond that limit, and native samples beyond the allocation allowance use
 its allocation limit; their inks convert through the CMYK profile the file embeds or, without a usable one, the
 active color settings. With `layers: true`, the layers of an 8-bit or 16-bit CMYK file keep their inks as described
 for `document.open` below.
+In Last Document State, a merged image with supported printing spot channels keeps its named plates as one
+image even with `layers: true`. If the file contains layers, Open and Place warn that they used the merged image.
+Selecting a layer comp uses its editable layers and warns if printing spot channels are left out.
+When Embed rereads a linked image from its saved preview, its reply can include `warnings` about content left out
+of the file, such as damaged spot channels.
 Editable art that `file.place` places (with `link: false` or from `dataBase64`) and that `links.embed` embeds brings
 the composite fonts its type and graph labels name, including those of the symbols, patterns and brushes it uses.
 Placement first reuses an equal composite font with the same name (in any case) in the document, keeping its name.
@@ -22745,6 +22750,12 @@ and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
 A document with transparency keeps it. `file.place {path}` links the file like any image (`links.update` reads it
 again when it changes).
 
+An opaque 8-bit RGB, CMYK or grayscale PSD or PSB with supported printing spot channels keeps the named plates.
+The process base of an RGB file converts through its embedded RGB profile when usable. White pixels stay clear.
+For a CMYK file, the plates keep their ink amounts and source profile together. Place and Embed warn when the
+CMYK policy would otherwise discard or convert that profile. Separations with Preserve Numbers off use the
+document's CMYK space when no CMYK printer profile is selected.
+
 A Multichannel file, at 8 or 16 bits per channel, opens and places as an opaque RGB image: its spot channels printed
 over white in channel order, each in its color, over the ones before it as its
 [solidity](https://helpx.adobe.com/photoshop/desktop/adjust-color/color-effects-techniques/work-with-spot-color-channels.html)
@@ -22810,7 +22821,7 @@ and each layer's settings for them from the `cmls` item of its `shmd` block, as 
 
 - `document.open` takes `layerComp` with its layers (`layers`, default true); `file.place` takes it with
   `layers: true`, and `file.place.info` takes it too. Without `layerComp`, the layers come in as the file stores
-  them.
+  them, unless Open or Place keeps a merged image to preserve its printing spot channels.
 - A comp can record visibility, position and appearance for each layer. Visibility shows or hides the layer.
   A layer's offset moves its pixels and mask from their stored positions. A group's offset moves only its mask.
   Each child uses its own offset, if recorded. Appearance sets opacity, fill opacity, blend mode and knockout.
@@ -22904,6 +22915,9 @@ imports one image, and Import Hidden Layers brings hidden layers in. `document.o
 adjustment layers, layers with a knockout option, and layers that hold transparent pixels in some blend modes with
 the layers below them. `document.open` applies only Invert, Threshold and Posterize adjustments, applies only
 shallow knockouts inside groups, and otherwise merges a layer by its blend mode alone, as the rules below say.
+
+When Last Document State carries supported printing spot channels, Open keeps the merged image and its plates.
+Selecting a layer comp uses editable layers and warns if printing spot channels are left out.
 
 The rest are VectorCraft's own rules:
 

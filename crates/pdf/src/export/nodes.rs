@@ -817,8 +817,13 @@ impl Exporter<'_> {
         };
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
         let masked = match (&n.kind, mask) {
-            // The mask's image shares the pixel grid only when it has the same corners (or none).
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => Some(self.image_with_mask(n, im, m)),
+            // Only images with the same corners share a pixel grid. A separated PSD needs
+            // the mask around its entire group of process and spot images.
+            (NodeKind::Image(im), Some(m))
+                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
+            {
+                Some(self.image_with_mask(n, im, m))
+            }
             _ => None,
         };
         if let Some(m) = mask
@@ -944,7 +949,9 @@ impl Exporter<'_> {
                     .and_then(|i| i.image)
                     .map(|(image, _)| image)
                     .or_else(|| self.piece_image.as_ref().filter(|p| p.key == im.key).map(|p| p.image.clone()));
-                self.image(s, &im, alpha, n.extras())
+                if alpha.is_some() || !self.psd_plates(s, &im, n.extras()) {
+                    self.image(s, &im, alpha, n.extras());
+                }
             }
         }
     }

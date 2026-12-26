@@ -382,6 +382,10 @@ impl IccProfile {
         Ok(Self { source: Some(source), ..Self::from_profile(name, p)? })
     }
 
+    pub(super) fn has_bytes(&self, bytes: &[u8]) -> bool {
+        self.source.as_ref().is_some_and(|source| source.as_slice() == bytes)
+    }
+
     pub(super) fn with_document_lifetime(mut self) -> Self {
         self.catalog_lifetime.0 = true;
         self

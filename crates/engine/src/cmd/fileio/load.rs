@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use psdread::{PSD_SPOTS_LEFT_OUT, SpotError};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::source_icc::{InkSource, watch_inks, watch_inks_and_previews};
@@ -9,11 +10,14 @@ use vectorcraft_doc::text::MAX_FILE_FONTS;
 use vectorcraft_doc::{CharStyle, Document, FileFont, FileFonts, NodeId, NodeKind, TextObject};
 pub(crate) use vectorcraft_import::load::{
     CLIP_KEYWORD, MAX_PNG_CLIP, MAX_RASTER_ALLOC, as_png, err, file_clipped, has_dcs_identity, image_clip, is_raster_image, pixels_png,
-    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata, raster_doc,
+    png_with_clip, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps, preview_with_clip, preview_with_dcs_key, preview_with_metadata,
     samples_png, size_note, stored,
 };
+use vectorcraft_import::load::{PSD_CLIP_LEFT_OUT, image_doc};
 pub use vectorcraft_import::load::{RasterImage, raster_image, texture_image};
-use vectorcraft_import::load::{image_doc, noted_raster_doc};
+pub(crate) use vectorcraft_import::load::{psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) const PSD_KEEP_SPOTS: &str = "PSD layers were merged to keep the spot channels";
+pub(crate) const PSD_MERGED_AFTER_SPOT_DAMAGE: &str = "the PSD was read as its merged image because its spot data is damaged";
 #[cfg(test)]
 pub(crate) use vectorcraft_import::test_access::load::too_large_note;
 use vectorcraft_text::{FontDb, FontFace, FontWait, cased_chars, shaped_texts};
@@ -2891,24 +2895,72 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// ([`Loaded::layers_unread`]). A `layerComp` the file doesn't list is an error.
 fn layered_doc(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<(Document, Vec<String>, bool)> {
     let comp = super::psdcomps::chosen(bytes, opts.layer_comp.as_ref()).map_err(|e| bad("document.open", e))?;
+    let ppi = super::ppi::resolution(bytes);
+    let mut notes = Vec::new();
+    let mut merged_error = None;
+    if comp.is_none() {
+        let has_layers = || super::psd_info(bytes).is_ok_and(|info| info.layers > 0);
+        match psd_spot_image(bytes, ppi, &vectorcraft_color::cms::active()) {
+            Ok(Some(mut img)) => {
+                if has_layers() {
+                    notes.push(PSD_KEEP_SPOTS.into());
+                }
+                notes.extend(img.note.take());
+                return Ok((image_doc(name, img)?, notes, false));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                notes.push(error.note());
+                if matches!(error, SpotError::Damaged(_)) {
+                    let layered = has_layers();
+                    let merged = if layered { psd_composite_before_layers(bytes, ppi) } else { psd_composite(bytes, ppi) };
+                    match merged {
+                        Ok(mut img) => {
+                            if layered {
+                                notes.push(PSD_MERGED_AFTER_SPOT_DAMAGE.into());
+                            }
+                            notes.extend(img.note.take());
+                            return Ok((image_doc(name, img)?, notes, false));
+                        }
+                        Err(e) => merged_error = Some(e),
+                    }
+                }
+            }
+        }
+    }
     let layers = super::psdlayers::import_active(bytes, opts.hidden_layers, comp.as_ref());
     // A canceled read isn't layers that can't be read.
     vectorcraft_doc::cancel::check()?;
+    let unread = layers.is_err();
     match layers {
-        Ok(Some((doc, warnings))) => Ok((doc, warnings, false)),
-        Ok(None) => {
-            let (doc, note) = noted_raster_doc(name, bytes)?;
-            Ok((doc, note.into_iter().collect(), false))
+        Ok(Some((doc, warnings))) => {
+            if comp.is_some() {
+                notes.extend(psd_comp_spot_note(bytes));
+            }
+            if let Some(e) = merged_error {
+                notes.push(format!("the merged image can't be read ({e}): the file opened as its layers"));
+            }
+            notes.extend(warnings);
+            return Ok((doc, notes, false));
         }
-        // The merged image shows the layers as the file stores them, not as the comp does.
-        Err(e) if comp.is_some() => Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-        Err(e) => Ok((raster_doc(name, bytes)?, vec![format!("the layers can't be read ({e}): the file opened as its merged image")], true)),
+        Ok(None) if comp.is_some() => return Err(bad("document.open", "no layers for the layer comp")),
+        Ok(None) => {}
+        Err(e) if comp.is_some() => return Err(bad("document.open", format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
+        Err(e) => notes.push(format!("the layers can't be read ({e}): the file opened as its merged image")),
     }
+    let mut img = psd_composite(bytes, ppi)?;
+    notes.extend(img.note.take());
+    Ok((image_doc(name, img)?, notes, unread))
 }
 
-/// Does this import note say that the file has something the document doesn't?
 fn is_loss(note: &str) -> bool {
-    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || note == psdread::MULTICHANNEL_NOTE || vectorcraft_eps::is_loss(note)
+    note == vectorcraft_pdf::OFF_ARTBOARD_NOTE
+        || note == PSD_KEEP_SPOTS
+        || note.starts_with(PSD_SPOTS_LEFT_OUT)
+        || note.starts_with(PSD_CLIP_LEFT_OUT)
+        || note == psdread::PSD_UNKNOWN_CHANNELS
+        || note == psdread::MULTICHANNEL_NOTE
+        || vectorcraft_eps::is_loss(note)
 }
 
 /// [`is_loss`] for a note of a file of format `format`. EPS now has an ordinary Save path: its

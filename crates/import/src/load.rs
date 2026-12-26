@@ -1,8 +1,10 @@
 //! An image file's bytes as an image a document keeps: which files are images, the pixels and ICC
 //! profile each is stored with, and the clipping path and plate timestamps its PNG or TIFF carries.
 
+use super::psdread::SpotError;
 use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
+use vectorcraft_color::{Color, Paint, Swatch, cms};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
 
@@ -31,8 +33,8 @@ pub struct RasterImage {
     /// [`psdread::clipping_path`]).
     pub clip: Option<(craft_geom::PathData, craft_geom::FillRule)>,
     /// What the image leaves out of its file, for Open, Place and the Links commands to warn of: a
-    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), or the ink plates of
-    /// a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
+    /// `.pcraft` document read as its reduced preview ([`super::pcraftread`]), an unusable profile,
+    /// unsupported spot channels or the ink plates of a Multichannel PSD or PSB file ([`psdread::MULTICHANNEL_NOTE`]).
     pub note: Option<String>,
     /// An image of RGB or CMYK samples whose file embeds an ICC profile that `blob`, written again
     /// from those samples, doesn't carry: it is damaged, or a profile of other colors
@@ -170,23 +172,14 @@ fn read_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>) -> Result
         return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
     }
     if psdread::is_psd(bytes) {
-        if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
-            native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
-            let clip = psdread::clipping_path(bytes).and_then(|path| {
-                let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
-                native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
-                Some((path, craft_geom::FillRule::EvenOdd))
-            });
-            let data =
-                craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
-            let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
-            img.clip = clip;
-            return Ok(img);
-        }
-        let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
-        let mut img = samples_png(img, icc, ppi)?;
-        img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
-        return Ok(png_with_clip(img, psdread::clipping_path(bytes)));
+        return match psd_spot_image(bytes, ppi, &cms::active()) {
+            Ok(Some(img)) => Ok(img),
+            Ok(None) => psd_composite(bytes, ppi),
+            Err(error) => psd_composite(bytes, ppi).map(|mut img| {
+                img.note = Some(error.note());
+                img
+            }),
+        };
     }
     if jxlread::is_jxl(bytes) {
         let (img, icc, orientation) = jxlread::decode(bytes, MAX_RASTER_ALLOC).map_err(err)?;
@@ -516,6 +509,9 @@ pub fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     if blob.mime == "image/png" {
         return png_clip(&blob.bytes);
     }
+    if blob.is_psd_separated() {
+        return blob.separated_clip();
+    }
     if blob.mime != "image/tiff" {
         return None;
     }
@@ -536,6 +532,70 @@ pub fn image_clip(blob: &ImageBlob) -> Option<craft_geom::PathData> {
     craft_geom::path::with_anchor_budget(craft_geom::path::MAX_READ_ANCHORS, || serde_json::from_slice(json).ok())
 }
 
+const PSD_COMP_LEFT_OUT_SPOTS: &str = "PSD spot channels were left out: the selected layer comp was imported as editable layers";
+pub const PSD_CLIP_LEFT_OUT: &str = "the PSD clipping path was left out because it is too large to store";
+
+/// Report the printing channels that a layer comp's editable layers leave out.
+pub fn psd_comp_spot_note(bytes: &[u8]) -> Option<String> {
+    match psdread::has_spots(bytes) {
+        Ok(true) => Some(PSD_COMP_LEFT_OUT_SPOTS.into()),
+        Ok(false) => None,
+        Err(e) => Some(SpotError::Unavailable(e).note()),
+    }
+}
+
+/// A PSD's merged image with its named printing channels.
+pub fn psd_spot_image(bytes: &[u8], ppi: Option<(f64, f64)>, cms: &cms::Cms) -> std::result::Result<Option<RasterImage>, SpotError> {
+    let Some(psdread::SpotImage { plates, icc, profile_note }) = psdread::decode_spots(bytes, MAX_RASTER_ALLOC, cms)? else {
+        return Ok(None);
+    };
+    let path = psdread::clipping_path(bytes);
+    let blob = ImageBlob::psd_separated_tiff(&plates, ppi, path.as_ref(), icc)
+        .ok_or_else(|| SpotError::Unavailable("the plates couldn't be stored".into()))?;
+    let had_clip = path.is_some();
+    let clip = path.filter(|_| blob.separated_clip().is_some());
+    let notes = [(had_clip && clip.is_none()).then_some(PSD_CLIP_LEFT_OUT), profile_note];
+    let note = notes.into_iter().flatten().collect::<Vec<_>>().join(". ");
+    Ok(Some(RasterImage {
+        key: blob.content_key(),
+        blob,
+        width: plates.width,
+        height: plates.height,
+        ppi,
+        clip: clip.map(|p| (p, craft_geom::FillRule::EvenOdd)),
+        note: (!note.is_empty()).then_some(note),
+        icc_left_out: false,
+        embedded_profile: None,
+    }))
+}
+
+/// A PSD's merged process or RGB image without extra channels.
+pub fn psd_composite(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    if let Some(mut native) = psdread::decode_cmyk(bytes, MAX_RASTER_ALLOC).map_err(err)? {
+        native.meta.dpi = ppi.map(|(x, y)| (x as f32, y as f32));
+        let clip = psdread::clipping_path(bytes).and_then(|path| {
+            let json = serde_json::to_string(&path).ok().filter(|j| j.len() <= MAX_PNG_CLIP)?;
+            native.meta.text.push(("Description".into(), format!("{CLIP_KEYWORD}\n{json}")));
+            Some((path, craft_geom::FillRule::EvenOdd))
+        });
+        let data =
+            craft_image_codecs::encode(&native, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default()).map_err(err)?;
+        let mut img = stored(data, "image/tiff", native.dimensions(), ppi)?;
+        img.clip = clip;
+        return Ok(img);
+    }
+    let (img, icc) = psdread::decode_tagged(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+    let mut img = samples_png(img, icc, ppi)?;
+    img.note = psdread::is_multichannel(bytes).then(|| psdread::MULTICHANNEL_NOTE.into());
+    Ok(png_with_clip(img, psdread::clipping_path(bytes)))
+}
+
+/// A fallback after damaged spots must be intact when it would replace the file's layers.
+pub fn psd_composite_before_layers(bytes: &[u8], ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+    psdread::check_merged_packbits(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+    psd_composite(bytes, ppi)
+}
+
 /// Record the file clipping path and plate timestamps when creating a preview.
 pub fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
     preview_with_metadata(blob, false)
@@ -547,7 +607,7 @@ pub fn preview_with_clip(blob: ImageBlob) -> ImageBlob {
 pub fn preview_with_metadata(mut blob: ImageBlob, kept_preview: bool) -> ImageBlob {
     let Some(proxy) = blob.proxy.as_ref().filter(|p| !std::sync::Arc::ptr_eq(p, &blob.bytes)) else { return blob };
     let mut entries = vec![];
-    if let Some((keyword, clip)) = blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)).or_else(|| image_clip(&blob).map(|c| (CLIP_KEYWORD, c)))
+    if let Some((keyword, clip)) = image_clip(&blob).map(|c| (CLIP_KEYWORD, c)).or_else(|| blob.separated_clip().map(|c| (DCS_CLIP_KEYWORD, c)))
         && png_text_clip(proxy, keyword).is_none()
         && let Some(json) = serde_json::to_string(&clip).ok().filter(|j| j.len() <= MAX_PNG_CLIP)
     {
@@ -580,6 +640,16 @@ pub fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, .. } = img;
     let (sx, sy) = pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
+    if blob.is_psd_separated() {
+        for (name, [c, m, y, k]) in blob.spot_plates() {
+            let swatch = Swatch { name: name.clone(), paint: Paint::solid(Color::cmyk(c, m, y, k)), global: true, spot: true };
+            if let Some(existing) = d.swatch_mut(&name) {
+                *existing = swatch;
+            } else {
+                d.swatches.push(swatch);
+            }
+        }
+    }
     let layer = d.layers[0].id;
     let id = d.alloc_id();
     let xf = Affine::scale_non_uniform(sx, sy);

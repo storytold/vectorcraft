@@ -9,7 +9,7 @@
 //! * Preserve Embedded Profiles keeps the image as its file has it. A CMYK image, a linked one too,
 //!   shows its inks through its own profile in an RGB document.
 //!
-//! An image without a profile, one of gray samples and a DCS file's plates are kept as they are. A
+//! An image without a profile, one of gray samples and the plates of a DCS or spot PSD file stay as they are. A
 //! linked image shows its file, so it keeps the file's pixels until it is embedded; that is
 //! VectorCraft's own rule.
 //!
@@ -433,7 +433,7 @@ impl ImagePolicies {
             |space: &str, why: &str| format!("the {space} profile the image embeds can't be used ({why}), so its colors were not converted");
         let (space, made) = match self.plan(&img.blob) {
             Plan::Keep => {
-                let note = self.left_out_note(img.icc_left_out, img.blob.is_cmyk());
+                let note = self.spot_profile_note(&img.blob).or_else(|| self.left_out_note(img.icc_left_out, img.blob.is_cmyk()));
                 return Ok((img, note));
             }
             Plan::Unusable(space, why) => return Ok((img, Some(unusable(space, &why)))),
@@ -592,10 +592,24 @@ impl ImagePolicies {
         Some(colors)
     }
 
+    /// Rewriting a separated image as an ordinary CMYK TIFF would discard its named plates.
+    /// Keep their source profile and say when the policy would have changed it.
+    fn spot_profile_note(&self, blob: &ImageBlob) -> Option<String> {
+        if self.cmyk == Policy::PreserveEmbedded || !blob.is_psd_separated() {
+            return None;
+        }
+        let icc = blob.cmyk_icc_profile()?;
+        if is_cmyk_space(&self.cms, &icc) {
+            return None;
+        }
+        Some(format!("the PSD keeps its embedded CMYK profile with its spot plates despite the CMYK policy ({})", self.cmyk.label()))
+    }
+
     /// The note for an image that stays linked although the policies would change it embedded.
     pub(crate) fn linked_note(&self, blob: &ImageBlob) -> Option<String> {
         let (space, policy) = match self.plan(blob) {
-            Plan::Keep | Plan::Unusable(..) => return None,
+            Plan::Keep => return self.spot_profile_note(blob),
+            Plan::Unusable(..) => return None,
             Plan::RgbNumbers | Plan::AssignRgb(_) | Plan::ConvertRgb(_) => ("RGB", self.rgb),
             Plan::CmykNumbers | Plan::ConvertCmyk(..) => ("CMYK", self.cmyk),
         };

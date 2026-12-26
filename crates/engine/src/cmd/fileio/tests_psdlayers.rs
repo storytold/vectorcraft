@@ -19,6 +19,78 @@ fn open(f: &[u8], p: Value) -> (Session, Value) {
     (s, r)
 }
 
+#[test]
+fn damaged_spot_data_opens_the_merged_psd_even_when_layers_are_requested() {
+    let mut f = file(1, 1, &[layer("Red layer", [0, 0, 1, 1], [255, 0, 0, 255])], 8, false, false);
+    // The layer's own alpha is fine. The merged RGB planes are opaque and the declared spot is missing.
+    f[12..14].copy_from_slice(&4u16.to_be_bytes());
+    f[42..44].copy_from_slice(&1i16.to_be_bytes());
+    f.pop();
+    let mut display = 1u32.to_be_bytes().to_vec();
+    display.extend([0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 100, 2]);
+    let mut resources = Vec::new();
+    for (id, data) in [(1077u16, display.as_slice()), (1006, b"\x04Blue".as_slice())] {
+        resources.extend(b"8BIM");
+        resources.extend(id.to_be_bytes());
+        resources.extend([0; 2]);
+        resources.extend((data.len() as u32).to_be_bytes());
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    f.splice(30..34, (resources.len() as u32).to_be_bytes().into_iter().chain(resources));
+    assert!(super::psdlayers::import_active(&f, false, None).unwrap().is_some());
+    for (command, layers) in [("document.open", false), ("document.open", true), ("file.place", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": layers});
+        let report = s.execute(command, &p).unwrap();
+        assert!(report["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("spot channels were left out")));
+        assert_eq!(report["warnings"].as_array().unwrap().iter().any(|w| w == super::PSD_MERGED_AFTER_SPOT_DAMAGE), layers);
+        let top = &s.doc().unwrap().doc.layers[0];
+        let (_, pixels) = pixels_of(&s, &top.children().unwrap()[0]);
+        assert_eq!(pixels.get_pixel(0, 0).0, [128, 128, 128, 255], "{command}, layers: {layers}");
+    }
+
+    let mut transparent = f.clone();
+    let count = 42 + u32::from_be_bytes(f[30..34].try_into().unwrap()) as usize;
+    transparent[count..count + 2].copy_from_slice(&(-1i16).to_be_bytes());
+    transparent.push(255);
+    check_readable_layers_without_spots(&transparent, "require an opaque");
+
+    let mut unsupported = f.clone();
+    // The full spot plane is present, with a display color space this reader doesn't use.
+    unsupported.push(255);
+    unsupported[50..52].copy_from_slice(&10u16.to_be_bytes());
+    check_readable_layers_without_spots(&unsupported, "unsupported display color space");
+
+    let mut broken_row = f.clone();
+    broken_row[18..22].copy_from_slice(&2u32.to_be_bytes());
+    broken_row.truncate(broken_row.len() - 5);
+    // Red's first packet asks for a second sample that isn't there. The spot row is intact.
+    broken_row.extend([0, 1, 0, 2, 0, 2, 0, 2, 0, 2, 1, 128, 255, 128, 255, 128, 255, 255]);
+    check_readable_layers_without_spots(&broken_row, "merged image can't be read");
+
+    // When the merged RGB is also cut short, the intact layer is still readable.
+    f.pop();
+    check_readable_layers_without_spots(&f, "merged image can't be read");
+}
+
+fn check_readable_layers_without_spots(f: &[u8], note: &str) {
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(f), "layers": true});
+        let report = s.execute(command, &p).unwrap();
+        let warnings = report["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("spot channels were left out")));
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains(note)));
+        let d = &s.doc().unwrap().doc;
+        let mut rgba = vec![];
+        d.visit_images(|_, im| rgba.extend(d.image_blob(im).unwrap().rgba().unwrap().2));
+        assert_eq!(rgba, [255, 0, 0, 255], "{command}");
+    }
+}
+
 /// The layer's one image, named as the layer: its place (points) and its pixels.
 fn image_of(s: &Session, l: &Node) -> ((f64, f64), image::RgbaImage) {
     let Some([c]) = l.children().map(Vec::as_slice) else { panic!("{} holds {:?}", name(l), l.children().map(Vec::len)) };
@@ -2716,6 +2788,44 @@ fn comp_state(s: &Session) -> (Vec<(String, bool)>, (f64, f64)) {
     let d = &s.doc().unwrap().doc;
     let layers = d.layers.iter().map(|l| (name(l).to_string(), l.visible)).collect();
     (layers, image_of(s, &d.layers[0]).0)
+}
+
+#[test]
+fn a_layer_comp_in_a_spot_psd_uses_its_editable_layers_and_warns() {
+    let solo = with_comps(layer("Editable", [0, 0, 2, 2], [9, 9, 9, 255]), vec![comp_setting(&[1], vec![("enab", D::Bool(true))])]);
+    let mut resources = comps_resource(&[(1, "Proof", "", 1)]);
+    let mut display = 1u32.to_be_bytes().to_vec();
+    display.extend([0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 100, 2]);
+    for (id, data) in [(1077u16, display.as_slice()), (1006, b"\x09PressBlue".as_slice())] {
+        resources.extend(b"8BIM");
+        resources.extend(id.to_be_bytes());
+        resources.extend([0; 2]);
+        resources.extend((data.len() as u32).to_be_bytes());
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(2), 0);
+    }
+    let mut f = file_in(2, 2, &[solo], 8, (false, false), 3, &resources);
+    let count = 42 + resources.len();
+    f[count..count + 2].copy_from_slice(&1i16.to_be_bytes());
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let data = vectorcraft_format::base64_encode(&f);
+        let merged = s.execute(command, &json!({"name":"spot.psd", "dataBase64":data, "layers":true})).unwrap();
+        assert!(merged["warnings"].as_array().unwrap().iter().any(|w| w == super::PSD_KEEP_SPOTS), "{command}: {merged}");
+        assert!(s.doc().unwrap().doc.swatch("PressBlue").unwrap().spot, "{command}");
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        let editable = s.execute(command, &json!({"name":"spot.psd", "dataBase64":data, "layers":true, "layerComp":"Proof"})).unwrap();
+        assert!(
+            editable["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("selected layer comp")),
+            "{command}: {editable}"
+        );
+        let d = &s.doc().unwrap().doc;
+        assert!(d.swatch("PressBlue").is_none(), "{command}");
+        let mut found = false;
+        d.walk(|node| found |= name(node) == "Editable");
+        assert!(found, "{command}: the editable comp layer is present");
+    }
 }
 
 #[test]

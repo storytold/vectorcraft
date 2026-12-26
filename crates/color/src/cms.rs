@@ -1353,6 +1353,23 @@ impl Cms {
         }
     }
 
+    /// Whether the context's CMYK space has these ICC profile bytes.
+    pub fn has_cmyk_icc(&self, bytes: &[u8]) -> bool {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.has_bytes(bytes),
+            _ => icc_bytes(&self.settings.cmyk).is_ok_and(|own| &*own == bytes),
+        }
+    }
+
+    /// Express a colour from this context in another CMYK space.
+    pub fn inks_in(&self, dest: &Cms, color: &Color, intent: Intent) -> [f32; 4] {
+        match color {
+            Color::Cmyk { .. } => dest.to_cmyk(&self.convert_into(dest, color, intent), intent),
+            Color::Rgb { .. } => dest.srgb_to_cmyk(self.display_rgb(color), intent),
+            _ => dest.to_cmyk(color, intent),
+        }
+    }
+
     /// Build a CMYK-to-CMYK table for two loaded ICC profiles using the requested intent and
     /// this context's black-point compensation. Returns `None` if the ICC conversion fails.
     pub fn cmyk_icc_lut(&self, dest: &Cms, intent: Intent) -> Option<CmykLut> {
