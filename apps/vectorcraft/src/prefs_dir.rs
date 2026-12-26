@@ -152,6 +152,12 @@ pub fn attach_bevels(session: &mut vectorcraft_engine::Session) {
     }
 }
 
+/// Have Create Font and `document.installFont` install fonts into the font store the Craft apps share. The store opens
+/// on first use.
+pub fn attach_own_fonts(session: &mut vectorcraft_engine::Session) {
+    session.own_fonts = Some(std::sync::Arc::new(vectorcraft_engine::font_install::OwnFonts::shared()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

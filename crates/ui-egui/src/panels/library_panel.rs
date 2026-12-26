@@ -454,6 +454,21 @@ pub(crate) fn open_command<K: LibraryKind>(app: &mut VectorcraftApp, p: &Value) 
     Ok(json!({"open": id, "panel": panel, "name": name, "count": count}))
 }
 
+/// Load the library `params` give with `K`'s load command, then open it in its panel and show the
+/// notes of reading its file ([`show_load_notes`]). → what [`open_command`] answers
+pub(crate) fn load_and_open<K: LibraryKind>(app: &mut VectorcraftApp, params: Value) -> Result<Value, String> {
+    let r = app.run(K::LOAD, params)?;
+    let opened = open_command::<K>(app, &json!({ "library": r["library"] }))?;
+    show_load_notes(app, &r);
+    Ok(opened)
+}
+
+/// The status bar shows the import notes of the document that a load command (its reply `r`) read
+/// as a library, as it does when File › Open opens one. Without notes it keeps its message.
+pub(crate) fn show_load_notes(app: &mut VectorcraftApp, r: &Value) {
+    crate::io::show_opened(app, None, crate::io::notes_of(r));
+}
+
 /// Float library panel `panel`, as tall as its body in the kind's view, beside the window floated last.
 pub(crate) fn float(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let large = parse(panel).is_some_and(|(k, _)| k.view == View::LargeThumb);
@@ -549,8 +564,15 @@ pub(crate) fn locate(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Strin
 fn located(app: &mut VectorcraftApp, given: &str, params: Value) -> Result<Value, String> {
     let (k, id) = parse(given).ok_or_else(|| format!("`{given}` isn't a library panel (see window.swatchLibrary)"))?;
     let r = app.run(k.load, params)?;
-    let next = r["library"].as_str().unwrap_or_default().to_string();
-    let to = panel_id(k.kind, &next);
+    let shown = show_located(app, given, k, id, r["library"].as_str().unwrap_or_default())?;
+    show_load_notes(app, &r);
+    Ok(shown)
+}
+
+/// Show library `next` of kind `k`, just loaded, for missing library panel `given` (its library
+/// `id`): in that panel, or in the panel `next` has open already, which then stands in for it.
+fn show_located(app: &mut VectorcraftApp, given: &str, k: Kind, id: &str, next: &str) -> Result<Value, String> {
+    let to = panel_id(k.kind, next);
     if to != given && is_open(&app.ui, &to) {
         let persistent = settings(&app.ui, k.kind, id).is_some_and(|s| s.persistent);
         app.run("window.panel.close", json!({ "panel": given }))?;

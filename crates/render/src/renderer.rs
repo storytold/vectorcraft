@@ -62,6 +62,25 @@ pub(crate) fn frame_draws() -> u64 {
     FRAME_DRAWS.get()
 }
 
+/// Pixels of a picture, counted from its top left one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// [`Document::with_open_fills_hidden`], or `None` when that is `doc` itself. On the heap: drawing a
+/// document can read the files placed in it, which are drawn in turn.
+#[inline(never)]
+fn open_fills_hidden(doc: &Document) -> Option<Box<Document>> {
+    match doc.with_open_fills_hidden() {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(drawn) => Some(Box::new(drawn)),
+    }
+}
+
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
 /// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
 /// ([`Renderer::render_region_black_coverage`]). A sample collects the applicable ink buffers
@@ -120,6 +139,11 @@ impl Renderer {
             wide_layers_dropped: 0,
             kept: PtrMap::default(),
             symbols: vec![],
+            symbol_scales: [None, None],
+            reaches: vec![],
+            reaches_of: vec![],
+            #[cfg(test)]
+            reaches_measured: 0,
             plugin_revision: 0,
             trim_key: 0,
             brush_library: None,
@@ -138,6 +162,10 @@ impl Renderer {
             fx_geom: PtrMap::default(),
             fx_stages: PtrMap::default(),
             fx_placement: None,
+            fx_placed: None,
+            fx_places: None,
+            fx_reach: PtrMap::default(),
+            fx_place: 0,
             stamp: 0,
             alpha: 1.0,
             band: None,
@@ -155,6 +183,7 @@ impl Renderer {
             live: live::LiveCache::default(),
             knockout: false,
             shape_of: 0,
+            apart_of: 0,
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
             three_d_draft: false,
             measured: PtrMap::default(),
@@ -166,9 +195,17 @@ impl Renderer {
             pass_pieces: PtrMap::default(),
             pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
+            drawn_effects: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]
             three_d_sweeps: 0,
+            rasterize_bounds: PtrMap::default(),
+            shown_bounds: PtrMap::default(),
+            shown_kept: 0,
+            #[cfg(test)]
+            shown_sweeps: 0,
+            #[cfg(test)]
+            shown_measured: 0,
             placed_arts: FrameCache::new(lru::PLACED_ART_BUDGET, 256),
             placed_frame: None,
             nested: 0,
@@ -179,6 +216,7 @@ impl Renderer {
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
+            tile_side: None,
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
@@ -203,6 +241,7 @@ impl Renderer {
             host_outline_images: None,
             in_warp_piece: false,
             inline_depth: 0,
+            open_symbols: Vec::new(),
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
             isolation_settled: false,
@@ -210,6 +249,7 @@ impl Renderer {
             outline_type: false,
             proof_art: None,
             proof_source_art: None,
+            placed_inks: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             mounted_proof_art: None,
@@ -306,8 +346,12 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
+        // The supersampled render below makes these for itself, from the same document and options.
+        let (own, asked) = (doc, opts);
+        let inks = proof::with_placed_inks(doc, opts, &mut self.placed_inks);
+        let doc = inks.as_ref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -316,9 +360,9 @@ impl Renderer {
             if let Some(k) = Self::supersample_for(doc, view, w, h, opts) {
                 #[cfg(test)]
                 SUPERSAMPLED_BY.with(|v| v.borrow_mut().push(k));
-                let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
+                let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..asked.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
+                let big: Rendered = self.render_as(own, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
                 self.hairline = hairline;
                 if let FrameOutput::Sample(extra) = output {
                     let mut extra = extra.borrow_mut();
@@ -354,6 +398,7 @@ impl Renderer {
         let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
+        self.measure_reaches_in(&[doc]);
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
         let h = height.clamp(1, MAX_CONTEXT_SIDE) as u16;
         // Raster filters (drop shadow, glows, blur) are rendered offscreen on this thread when the
@@ -627,10 +672,12 @@ impl Renderer {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.open_symbols.clear();
         self.ink_retry = false;
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;
@@ -646,38 +693,43 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        // No knockout element is drawn yet: another object can be at the same address by now.
+        (self.shape_of, self.apart_of) = (0, 0);
         self.shared_masks = Default::default();
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
-        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        // Swept here because a frame can be started and never ended.
         self.sweep_blends();
     }
 
-    /// Drop stale bounds and paths, including old versions of edited nodes.
-    fn sweep_node_geometry(&mut self) {
-        let g = self.stamp;
+    /// Drop stale bounds and paths, including old versions of edited nodes: those last used more
+    /// than three frames before frame `g`.
+    fn sweep_node_geometry(&mut self, g: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        // The document measured can be dropped before the next frame, and its address used again.
+        self.measure_reaches_in(&[]);
         // Swept however few the entries: each keeps its node alive, and an object dragged or
         // edited makes a new node (with its layer) in every frame. Kept until there were 1,024 of
         // them, a drag left up to that many old copies of the object alive, each with all its
         // members (and, for a compound path, its assembled path).
-        self.geom.retain(|_, e| g - e.stamp <= 3);
+        self.geom.retain(|_, e| recent(e.stamp));
         // A wide layer's member boxes stay while its own bounds stay in `geom`: a frame that culls
         // the whole layer does not look at them.
         let geom = &self.geom;
         self.wide_layers.retain(|&(_, mode), versions| {
             versions.retain(|e| {
                 let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
-                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+                recent(e.stamp) || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
             });
             !versions.is_empty()
         });
-        self.outline_plain.retain(|_, e| g - e.2 <= 3);
-        self.outline_sources.retain(|_, e| g - e.2 <= 3);
+        self.outline_plain.retain(|_, e| recent(e.2));
+        self.outline_sources.retain(|_, e| recent(e.2));
         // A kept path stays while its object is in `geom`, which keeps the objects still drawn.
         let geom = &self.geom;
-        self.kept.retain(|_, e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
+        self.kept.retain(|_, e| recent(e.stamp) || geom.get(&(Arc::as_ptr(&e.node) as usize)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.node)));
     }
 
     /// Finish measuring an edit whose frame is drawn elsewhere or needs no pixel update.
@@ -689,7 +741,7 @@ impl Renderer {
             return;
         }
         self.stamp += 1;
-        self.sweep_node_geometry();
+        self.sweep_node_geometry(self.stamp);
         self.sweep_blends();
         self.let_go_of_measured();
     }
@@ -697,33 +749,48 @@ impl Renderer {
     /// End a frame: drop cache entries not used for a few frames (every render, thumbnails too,
     /// so the nodes they hold go with them).
     fn end_frame(&mut self) {
-        self.placed_proof_art.retain(|_, entry| entry.stamp == self.stamp);
-        let g = self.stamp;
-        self.sweep_node_geometry();
+        self.sweep_frames(self.stamp, self.stamp);
+    }
+
+    /// End frames that were drawn as parts of whole renders, such as the tiles of a page, which each
+    /// start one: drop the cache entries last used before stamp `oldest`.
+    pub(crate) fn end_frames_since(&mut self, oldest: u64) {
+        self.sweep_frames(oldest + 3, oldest);
+    }
+
+    /// Drop cache entries last used more than three frames before frame `g`, and filtered rasters and
+    /// proofed placed art last used before frame `first`.
+    fn sweep_frames(&mut self, g: u64, first: u64) {
+        let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
+        self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
+        self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
-            self.strokes.retain(|_, e| g - e.stamp <= 3);
+            self.strokes.retain(|_, e| recent(e.stamp));
             let strokes = &self.strokes;
             self.moved_strokes.retain(|_, k| strokes.contains_key(k));
         }
         if self.stroke_slices.len() > 256 {
-            self.stroke_slices.retain(|_, e| g - e.stamp <= 3);
+            self.stroke_slices.retain(|_, e| recent(e.stamp));
             let slices = &self.stroke_slices;
             self.moved_slices.retain(|_, k| slices.contains_key(k));
         }
         if self.shadows.len() > 256 {
-            self.shadows.retain(|_, e| g - e.stamp <= 3);
+            self.shadows.retain(|_, e| recent(e.stamp));
         }
         if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| g - e.stamp <= 3);
+            self.fx_geom.retain(|_, e| recent(e.stamp));
         }
         if self.fx_stages.len() > 256 {
-            self.fx_stages.retain(|_, e| g - e.3 <= 3);
+            self.fx_stages.retain(|_, e| recent(e.3));
+        }
+        if self.fx_reach.len() > 256 {
+            self.fx_reach.retain(|_, e| recent(e.stamp));
         }
         if self.bilevel.len() > 1024 {
-            self.bilevel.retain(|_, e| g - e.1 <= 3);
+            self.bilevel.retain(|_, e| recent(e.1));
         }
-        // Filtered rasters are large: only those of the last frame stay.
-        self.pixel_fx.retain(|_, e| e.stamp == g);
+        // Filtered rasters are large: after a frame, only those of that frame stay.
+        self.pixel_fx.retain(|_, e| e.stamp >= first);
         self.type_edges.sweep(g);
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
@@ -735,7 +802,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
-        self.brushes.entries.sweep(g);
+        self.brushes.sweep(g);
         self.live.sweep(g);
     }
 
@@ -779,7 +846,7 @@ impl Renderer {
             for ab in &f.doc.artboards {
                 clip.extend(ab.rect.path_elements(0.1));
             }
-            let blends = self.children_blend(&f.doc.layers);
+            let blends = self.children_blend(f.symbols, &f.doc.layers);
             let trim = Composite { clip: Some((&clip, FillRule::NonZero)), blends, ..Default::default() };
             self.group(&mut ctx, f, trim, &mut |r, c, fr| r.draw_page(c, fr));
         } else {
@@ -829,7 +896,7 @@ impl Renderer {
             r.knockout = false;
         };
         if page_group {
-            let blends = self.children_blend(&layers);
+            let blends = self.children_blend(f.symbols, &layers);
             self.group(ctx, f, Composite { isolated: doc.page_isolate, blends, ..Default::default() }, &mut draw);
         } else {
             draw(self, ctx, f);
@@ -909,11 +976,42 @@ impl Renderer {
     }
 
     fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput<'_>) -> Rendered<P> {
-        let (w, h) = region_pixels(region, scale);
+        let (width, height) = region_pixels(region, scale);
+        self.region_part(doc, region, scale, opts, output, PixelRect { x: 0, y: 0, width, height })
+    }
+
+    /// The pixels `part` of what [`Self::render_region_with`] draws of `region`, for a picture too
+    /// large to draw in one piece. The parts of one picture share its pixel grid, and are at most
+    /// `side` pixels a side.
+    pub(crate) fn render_region_part(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        part: PixelRect,
+        side: u32,
+    ) -> Rendered {
+        self.tile_side = Some(side);
+        let drawn = self.region_part(doc, region, scale, opts, FrameOutput::Display, part);
+        self.tile_side = None;
+        drawn
+    }
+
+    fn region_part<P: FramePixels>(
+        &mut self,
+        doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        output: FrameOutput<'_>,
+        part: PixelRect,
+    ) -> Rendered<P> {
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
+        let view = Affine::translate((-f64::from(part.x), -f64::from(part.y))) * view;
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         let _frame = vectorcraft_text::KeptLayoutsFrame::begin();
-        self.render_as(doc, w, h, view, opts, output, true, 1, None)
+        self.render_as(doc, part.width, part.height, view, opts, output, true, 1, None)
     }
 
     /// `region` of `doc` as ink amounts in the working CMYK space, 4 bytes a pixel (0 = no ink):
@@ -983,8 +1081,8 @@ impl Renderer {
         opts: &RenderOptions,
         display: bool,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n = &doc.held_with_open_fills_hidden(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);
@@ -1210,8 +1308,8 @@ impl Renderer {
         background: Option<[u8; 4]>,
         opts: &RenderOptions,
     ) -> Option<Rendered<P>> {
-        let drawn = doc.with_open_fills_hidden();
-        let doc: &Document = &drawn;
+        let drawn = open_fills_hidden(doc);
+        let doc = drawn.as_deref().unwrap_or(doc);
         let n: &Node = &doc.with_open_fills_hidden_in(n);
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
         self.check_plugins(doc);

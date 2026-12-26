@@ -4,6 +4,7 @@ use super::{Node, Sep, c, cp, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
+use crate::closed_docs;
 use crate::i18n::LangExt as _;
 
 /// `label` running `id`, and with Shift+Alt held as it is chosen, `id` within the selected object's group.
@@ -30,6 +31,8 @@ pub struct Listed {
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
+    /// Whether Window lists Application Frame and Application Bar: the desktop app on macOS.
+    pub application_frame: bool,
     /// Window › Workspace: the saved workspaces.
     pub workspaces: Vec<String>,
     /// Window › Toolbars: the toolbars made with New Toolbar.
@@ -46,6 +49,7 @@ impl Listed {
         Listed {
             show_centerline_command: app.session.prefs.show_centerline_command,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
+            application_frame: crate::application_frame::listed(app),
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
@@ -88,6 +92,11 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Close", "file.close"),
                 c("Close All", "file.closeAll"),
+                sub("Reopen Closed Document", {
+                    let mut v = vec![c("Last Closed", closed_docs::LAST), Sep];
+                    v.extend(closed_docs::SLOTS.iter().map(|id| c("Closed Document", id)));
+                    v
+                }),
                 c("Save", "file.save"),
                 c("Save As…", "file.saveAs"),
                 c("Save a Copy…", "file.saveCopy"),
@@ -110,6 +119,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 c("Export Selection…", "file.exportSelection"),
+                c("Export Selection as Multiple Assets…", "file.exportSelectionMultiple"),
                 Sep,
                 c("Package…", "ui.packageDialog"),
                 sub("Scripts", crate::scripts_menu::items()),
@@ -557,6 +567,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Fit Headline", "text.fitHeadline"),
                 Sep,
                 c("Create Font…", "type.createFont"),
+                c("Add Selection as Characters…", crate::font_studio::add_art::CMD),
                 c("Find Font…", "type.findFont"),
                 c("Compare Fonts…", crate::dialogs::compare_fonts::CMD),
                 c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
@@ -564,12 +575,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(
                     "Change Case",
-                    vec![
-                        cp("UPPERCASE", "type.changeCase", json!({"case": "upper"})),
-                        cp("lowercase", "type.changeCase", json!({"case": "lower"})),
-                        cp("Title Case", "type.changeCase", json!({"case": "title"})),
-                        cp("Sentence case", "type.changeCase", json!({"case": "sentence"})),
-                    ],
+                    crate::keymap::CHANGE_CASES.iter().map(|&(label, case)| cp(label, "type.changeCase", json!({ "case": case }))).collect(),
                 ),
                 c("Smart Punctuation…", "type.smartPunctuation"),
                 sub(
@@ -802,14 +808,20 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 }),
                 sub("Workspace", crate::workspaces::menu_items(&listed.workspaces)),
                 Sep,
+            ];
+            if listed.application_frame {
+                window_items.extend([c("Application Frame", crate::application_frame::FRAME), c("Application Bar", crate::application_frame::BAR)]);
+            }
+            window_items.extend([
                 c("Control", "window.control"),
+                c("Document Bar", "window.documentBar"),
                 c("Help Bar", "window.helpBar"),
                 c("Contextual Task Bar", "window.taskBar"),
                 c("Quick Pen Toolbar", "window.quickPenToolbar"),
                 c("Tools", "window.toolbar"),
                 sub("Toolbars", crate::custom_toolbars::menu_items(&listed.toolbars)),
                 Sep,
-            ];
+            ]);
             let lang = crate::i18n::current();
             let mut panels = vec![
                 panel("3D and Materials", crate::panels::three_d::ID),
@@ -873,6 +885,9 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 }),
                 panel("Variables", crate::panels::variables::ID),
             ];
+            // The web build has no font store to install into.
+            #[cfg(not(target_arch = "wasm32"))]
+            panels.push(panel("Fonts", crate::panels::FONTS_ID));
             sort_by_localized_label(&mut panels, lang);
             window_items.extend(panels);
             window_items.push(Sep);

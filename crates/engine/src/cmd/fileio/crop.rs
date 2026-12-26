@@ -27,7 +27,7 @@ pub(super) fn crop_of(n: &Node, keep: &HashSet<NodeId>, measure: &dyn Fn(&Node) 
 }
 
 /// [`crop_of`] for a file that applies no clipping paths: a member of a clip group or clipping layer
-/// counts by all of its bounds.
+/// counts by all of its bounds, also when the group or layer, or one around it, is in `keep`.
 pub(super) fn unclipped_crop_of(n: &Node, keep: &HashSet<NodeId>, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
     let mut crop = Crop { keep, measure, clips: false, bounds: None };
     crop.add(n, None);
@@ -84,7 +84,7 @@ impl Crop<'_> {
     /// Is `n` a layer or group that is measured by its members ([`crop_of`])?
     fn looks_into(&self, n: &Node) -> bool {
         matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
-            && !self.keep.contains(&n.id)
+            && !(self.clips && self.keep.contains(&n.id))
             && n.visible
             && n.opacity > 0.0
             && n.extras().shaper.is_none()

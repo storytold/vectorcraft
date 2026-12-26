@@ -195,6 +195,7 @@ fn backgrounds_are_opaque_or_transparent() {
     assert_eq!(transparent.get_pixel(0, 0)[3], 0);
     for (bg, want) in [([255, 255, 255], [255, 255, 255, 255]), ([0, 0, 0], [0, 0, 0, 255]), ([30, 120, 200], [30, 120, 200, 255])] {
         let img = export(&d, RasterFormat::Png, &RasterExportOptions { background: Some(bg), ..Default::default() });
+        assert_eq!(img.pixels().len(), 40 * 30);
         assert!(img.pixels().all(|p| p[3] == 255), "no alpha below 255 on {bg:?}");
         assert_eq!(img.get_pixel(0, 0).0, want);
     }
@@ -263,6 +264,40 @@ fn webp_embeds_the_srgb_profile_unless_told_not_to() {
         let off = RasterExportOptions { webp_embed_icc: false, ..o };
         let file = Renderer::new().export_region(&d, d.artboards[0].rect, RasterFormat::WebP, &off).unwrap();
         assert!(!webp_chunks(&file).contains(b"ICCP"), "lossless {lossless}");
+    }
+}
+
+/// JPEG, TIFF and WebP exports store the XMP packet in every color model and coding, the ones drawn
+/// as ink amounts included, and a WebP flags it in its `VP8X` header. Without one they hold none.
+#[test]
+fn raster_exports_store_the_xmp_packet() {
+    let d = circle_doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    let cmyk = RasterExportOptions {
+        jpeg: jpeg::JpegOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        tiff: tiff::TiffOptions { color_model: jpeg::ColorModel::Cmyk, ..Default::default() },
+        ..Default::default()
+    };
+    let rgb = RasterExportOptions::default();
+    let bare = RasterExportOptions { webp_embed_icc: false, ..Default::default() };
+    let lossy = RasterExportOptions { webp_lossless: false, ..Default::default() };
+    for (format, o) in [
+        (RasterFormat::Jpeg, &rgb),
+        (RasterFormat::Jpeg, &cmyk),
+        (RasterFormat::Tiff, &rgb),
+        (RasterFormat::Tiff, &cmyk),
+        (RasterFormat::WebP, &rgb),
+        (RasterFormat::WebP, &bare),
+        (RasterFormat::WebP, &lossy),
+    ] {
+        for xmp in [None, Some(packet.to_string())] {
+            let o = RasterExportOptions { xmp: xmp.clone(), ..o.clone() };
+            let file = Renderer::new().export_region(&d, d.artboards[0].rect, format, &o).unwrap();
+            assert_eq!(craft_image_codecs::decode(&file).unwrap().meta.xmp, xmp, "{format:?}");
+            if format == RasterFormat::WebP && xmp.is_some() {
+                assert_ne!(webp_chunk(&file, b"VP8X")[0] & 0x04, 0, "the VP8X XMP flag");
+            }
+        }
     }
 }
 
@@ -362,6 +397,7 @@ fn translucent_edges_over_opaque_art_stay_opaque() {
     }
     // The inside is half white over black.
     let img = export(&only_over, RasterFormat::Png, &RasterExportOptions { background: Some([0, 0, 0]), ..Default::default() });
+    // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(img.get_pixel(50, 50).0[..3].iter().all(|c| (127..=128).contains(c)), "{:?}", img.get_pixel(50, 50));
 }
 
@@ -421,6 +457,7 @@ fn anti_alias_none_is_the_same_on_every_thread_count() {
     };
     let (st, mt) = (render(0), render(3));
     for img in [&st, &mt] {
+        assert_eq!(img.to_straight().as_chunks::<4>().0.len(), 80 * 80);
         assert!(img.to_straight().as_chunks::<4>().0.iter().all(|p| p[3] == 0 || p[3] == 255), "hard edges");
     }
     let worst = st.pixels.iter().zip(&mt.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
@@ -487,12 +524,15 @@ fn art_bounds_take_in_the_effects_of_groups_type_and_images() {
     let cut_off: Vec<_> = [("group", group), ("type", text), ("image", image)]
         .into_iter()
         .filter_map(|(what, mut n)| {
-            let mut d = d.clone();
-            let plain = n.visual_bounds().unwrap();
+            let bounds = |n: Node| {
+                let mut d = d.clone();
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, n).unwrap();
+                art_bounds(&d).unwrap()
+            };
+            let plain = bounds(n.clone());
             n.appearance.effects.push(shadow_right());
-            let l = d.layers[0].id;
-            d.insert(Some(l), 0, n).unwrap();
-            let b = art_bounds(&d).unwrap();
+            let b = bounds(n);
             (b.x0 > plain.x0 || b.x1 < plain.x1 + 8.0).then(|| format!("{what}: {b:?}, the shadow 8 pt right of {plain:?}"))
         })
         .collect();
@@ -520,6 +560,28 @@ fn art_bounds_leave_out_the_hidden_members_of_a_group_with_effects() {
     d.insert(Some(l), 0, group).unwrap();
     let b = art_bounds(&d).unwrap();
     assert!(b.x0 >= 0.0 && (28.0..50.0).contains(&b.x1), "the square and its shadow, not the hidden square or the guide: {b:?}");
+}
+
+/// The fill of a group that holds an open path carries the effect that leaves the open subpaths out
+/// while Document Setup's Don't Fill Open Paths is on. It draws nothing for a hidden member.
+#[test]
+fn art_bounds_leave_out_the_hidden_members_of_a_group_that_fills_only_closed_paths() {
+    let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut d = Document::new(100.0, 100.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), black());
+    let open = craft_geom::SubPath::polyline(&[Point::new(10.0, 30.0), Point::new(20.0, 30.0), Point::new(20.0, 40.0)], false);
+    let open = Node::path(d.alloc_id(), craft_geom::PathData::new(vec![open]), black());
+    let mut hidden = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(200.0, 10.0, 220.0, 20.0)), black());
+    hidden.visible = false;
+    let mut group = Node::group(d.alloc_id(), [square, open, hidden].map(std::sync::Arc::new).to_vec());
+    group.appearance = black().into();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    for on in [false, true] {
+        d.setup.dont_fill_open_paths = on;
+        let b = art_bounds(&d.with_open_fills_hidden()).unwrap();
+        assert!(b.x1 < 200.0 && b.y1 >= 40.0, "setting: {on}, {b:?}");
+    }
 }
 
 #[test]
@@ -627,6 +689,45 @@ fn output_bounds_hold_brush_art() {
     }
 }
 
+/// The bounds Rasterize makes its image over hold the brush art along the path a Transform effect
+/// of the object or of its stroke makes, and leave out where the path was before the effect.
+#[test]
+fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
+    let params = serde_json::json!({"moveH": 30});
+    let moves = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    for (what, on_stroke) in [("the object's effect", false), ("the stroke's effect", true)] {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let effects = if on_stroke { &mut line.appearance.stroke_mut().unwrap().effects } else { &mut line.appearance.effects };
+        effects.push(moves.clone());
+        for (measure, b) in [("drawn", crate::drawn_bounds(&d, &line)), ("with brush art", crate::drawn_bounds_with_brush_art(&d, &line))] {
+            let b = b.unwrap();
+            let off = [b.x0 - 70.0, b.y0 - 30.0, b.x1 - 90.0, b.y1 - 70.0];
+            assert!(off.iter().fold(0.0, |a: f64, o| a.max(o.abs())) < 0.5, "{what}, {measure}: {b:?}");
+        }
+    }
+}
+
+/// The bounds with brush art of a filled open path leave out the shadow of its fill while Don't Fill
+/// Open Paths is on, and hold it while it is off. A shadow takes as much room on every side as on its
+/// farthest.
+#[test]
+fn bounds_with_brush_art_leave_out_the_fill_an_open_path_does_not_draw() {
+    // The fill has the line's box, (50, 40) to (50, 60), and the nib reaches 10 pt past the line.
+    for (on, expected) in [(false, Rect::new(-50.0, -60.0, 150.0, 160.0)), (true, Rect::new(40.0, 30.0, 60.0, 70.0))] {
+        let mut d = nib_doc();
+        d.setup.dont_fill_open_paths = on;
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let fill = line.appearance.fill_mut().unwrap();
+        fill.paint = Paint::solid(Color::BLACK);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        fill.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let b = crate::drawn_bounds_with_brush_art(&d, &line).unwrap();
+        let off = [b.x0 - expected.x0, b.y0 - expected.y0, b.x1 - expected.x1, b.y1 - expected.y1];
+        assert!(off.iter().all(|o| o.abs() < 0.5), "setting on: {on}, {b:?} instead of {expected:?}");
+    }
+}
+
 /// A clipping path with a brush and no paint in symbol art draws its brush art only in the dynamic
 /// instance whose override paints its stroke.
 #[test]
@@ -697,6 +798,220 @@ fn output_bounds_hold_brush_art_of_a_repeat() {
     let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
     let b = output_bounds(&holding(d, repeat)).unwrap();
     assert!(b.x0 <= 0.5, "the first copy's brush art: {b:?}");
+}
+
+/// [`nib_line`]s at x 50 and 60 of [`nib_doc`], whose brush art fills (40, 30) to (70, 70).
+fn nib_lines(d: &mut Document) -> Vec<Arc<Node>> {
+    let line = nib_line(d, Paint::solid(Color::BLACK));
+    let mut second = nib_line(d, Paint::solid(Color::BLACK));
+    second.transform(craft_geom::Affine::translate((10.0, 0.0)), false);
+    vec![Arc::new(line), Arc::new(second)]
+}
+
+/// A blend of [`nib_lines`].
+fn nib_blend(d: &mut Document) -> Node {
+    let children = nib_lines(d);
+    Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+}
+
+/// A grid repeat of `source` with `side` rows and columns, 10 pt apart.
+fn nib_grid(d: &mut Document, source: Vec<Arc<Node>>, side: u32) -> Node {
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(source, 10.0, 10.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (side, side);
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// The brushed line in a repeat is only in an inline graphic of its type. The bounds end with the
+/// letters and that brush art.
+#[test]
+fn drawn_bounds_of_a_repeat_end_with_the_letters_and_inline_brush_art() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(100.0, 60.0), "A", style.clone());
+    t.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Nib"), style));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let repeat = nib_grid(&mut d, vec![Arc::new(text)], 2);
+    let (drawn, brush) = {
+        let symbols = d.symbol_boxes();
+        (drawn_bounds(&symbols, &repeat).unwrap(), fx::brush_art_bounds(&symbols, &repeat).unwrap())
+    };
+    Arc::make_mut(&mut d.symbols[0].art).appearance.stroke_mut().unwrap().brush = None;
+    let plain = drawn_bounds(&d.symbol_boxes(), &repeat).unwrap();
+    let want = brush.union(plain);
+    assert!(drawn.inflate(1e-6, 1e-6).contains_rect(want), "{drawn:?} holds the letters and brush art: {want:?}");
+    assert!(want.inflate(0.999, 0.999).contains_rect(drawn), "{drawn:?} ends with the letters and brush art: {want:?}");
+}
+
+/// Is `b` the box `want`, to within half a point?
+fn is_box(b: Rect, want: Rect) -> bool {
+    [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].into_iter().fold(0.0, |most: f64, off| most.max(off.abs())) < 0.5
+}
+
+/// The bounds of Fit to Artwork Bounds and of an export end where the brush art in a blend, repeat or
+/// envelope does, nested, under effects and in a symbol too. The bounds that decide what is drawn, and
+/// the frame of a placed file, keep 24 pt past the 1 pt strokes.
+#[test]
+fn drawn_bounds_of_live_objects_end_with_their_brush_art() {
+    type Make = fn(&mut Document) -> Node;
+    let repeat: Make = |d| {
+        let lines = nib_lines(d);
+        nib_grid(d, lines, 1)
+    };
+    let envelope: Make = |d| {
+        let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: nib_lines(d),
+            kind: Box::new(kind),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+        };
+        Node::new(d.alloc_id(), envelope)
+    };
+    let nested: Make = |d| {
+        let blend = nib_blend(d);
+        nib_grid(d, vec![Arc::new(blend)], 1)
+    };
+    let shadowed: Make = |d| {
+        let mut n = nib_blend(d);
+        let params = serde_json::json!({"x": 20, "y": 0, "blur": 0});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        n
+    };
+    let moved: Make = |d| {
+        let blend = nib_blend(d);
+        let mut n = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+        let params = serde_json::json!({"moveH": 30});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        n
+    };
+    let placed: Make = |d| {
+        let blend = nib_blend(d);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blend".into(), art: Arc::new(blend) });
+        let xf = craft_geom::Affine::translate((30.0, 0.0));
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf })
+    };
+    let (drawn, right) = (Rect::new(40.0, 30.0, 70.0, 70.0), Rect::new(70.0, 30.0, 100.0, 70.0));
+    let cases: [(&str, Make, Rect); 7] = [
+        ("a blend", nib_blend, drawn),
+        ("a repeat", repeat, drawn),
+        ("an envelope", envelope, drawn),
+        ("a blend in a repeat", nested, drawn),
+        // The reach of a shadow counts on every side.
+        ("a blend with a shadow", shadowed, Rect::new(20.0, 10.0, 90.0, 90.0)),
+        ("a blend in a moved group", moved, right),
+        ("a symbol of a blend", placed, right),
+    ];
+    for (what, make, want) in cases {
+        let mut d = nib_doc();
+        let n = make(&mut d);
+        let d = holding(d, n.clone());
+        let page = Rect::new(0.0, 0.0, 200.0, 100.0);
+        for (measure, b) in [("the art", art_bounds(&d)), ("the page", output_bounds(&d)), ("the artboard's art", art_bounds_on(&d, page))] {
+            let b = b.unwrap();
+            assert!(is_box(b, want), "{what}, {measure}: {b:?}");
+        }
+        if ["a blend", "a repeat", "an envelope"].contains(&what) {
+            let symbols = d.symbol_boxes();
+            let bounds = [("culling", fx::cull_bounds(&symbols, &n)), ("a placed file", drawn_layout_bounds(&symbols, &n))];
+            for (measure, b) in bounds {
+                let b = b.unwrap();
+                assert!(b.x0 < 27.0 && b.y0 < 17.0 && b.x1 > 83.0 && b.y1 > 83.0, "{what}, {measure}: {b:?}");
+            }
+        }
+    }
+}
+
+/// The drawn bounds of a live object keep the 24 pt culling leaves past its brushed 1 pt strokes when
+/// its brush art is not made, here in repeats of more objects than one measurement makes, and when
+/// Rasterize paints a background over a box that has that room.
+#[test]
+fn drawn_bounds_of_live_objects_keep_the_room_of_brush_art_they_do_not_measure() {
+    // A copy counts twice, as a group and its line. One grid of 40 × 40 copies is below the limit of
+    // 4,096 objects, and two of them or one of 46 × 46 copies are past it. The brush art starts at x 40,
+    // and at 70 in the grid moved by 30 pt. Past the limit the room is on top of the 5 pt a 1 pt stroke
+    // may reach with a miter limit of 10: 29 pt from the line at x 50.
+    for (what, side, grids, moved, left) in [
+        ("below the limit", 40, 1, false, 39.5..40.5),
+        ("two grids past the limit", 40, 2, false, 20.5..21.5),
+        ("a grid past the limit", 46, 1, false, 20.5..21.5),
+        ("a moved grid past the limit", 65, 1, true, 20.0..60.0),
+    ] {
+        let mut d = nib_doc();
+        for _ in 0..grids {
+            let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+            let mut grid = nib_grid(&mut d, vec![Arc::new(line)], side);
+            if moved {
+                let params = serde_json::json!({"moveH": 30});
+                grid.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            }
+            d = holding(d, grid);
+        }
+        let b = art_bounds(&d).unwrap();
+        assert!(left.contains(&b.x0), "{what}: {b:?}");
+    }
+
+    let mut d = nib_doc();
+    let mut blend = nib_blend(&mut d);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    let params = serde_json::json!({"background": "white"});
+    let rasterize = vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true };
+    Arc::make_mut(&mut children[0]).appearance.effects.push(rasterize);
+    let b = art_bounds(&holding(d, blend)).unwrap();
+    assert!(b.x0 < 27.0 && b.x1 > 83.0, "a rasterized key: {b:?}");
+}
+
+/// Two grids of 40 × 40 copies, each below the limit of 4,096 objects and together past it, measure the
+/// same with a new renderer and with one that keeps the bounds of either grid: the first one measured
+/// ends with its brush art, at x 40, and the second one keeps the room, whichever comes first: 24 pt
+/// and the 5 pt of the stroke's miter limit from the line at x 50.
+#[test]
+fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
+    let mut d = nib_doc();
+    let grids = [0, 1].map(|_| {
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        Arc::new(nib_grid(&mut d, vec![Arc::new(line)], 40))
+    });
+    let symbols = d.symbol_boxes();
+    let measure = |order: &[usize], r: &mut crate::Renderer| -> Vec<f64> {
+        let left = |i: &usize| drawn_bounds_with(&symbols, &grids[*i], Some(&grids[*i]), Some(&mut *r)).unwrap().x0;
+        fx::sharing_live_brushes(|| order.iter().map(left).collect())
+    };
+    for order in [[0, 1], [1, 0]] {
+        for kept in [None, Some(0), Some(1)] {
+            let mut r = crate::Renderer::new();
+            if let Some(i) = kept {
+                let alone = measure(&[i], &mut r);
+                assert!((alone[0] - 40.0).abs() < 0.5, "grid {i} alone: {alone:?}");
+            }
+            let left = measure(&order, &mut r);
+            assert!((left[0] - 40.0).abs() < 0.5, "the first of {order:?} with {kept:?} kept: {left:?}");
+            assert!((left[1] - 21.0).abs() < 0.5, "the second of {order:?} with {kept:?} kept: {left:?}");
+        }
+    }
+}
+
+/// Two 40 × 40 grids share the plain group's budget of 4,096 objects. The left edge ends at
+/// the first grid's brush art, and the right edge keeps room past the second grid's brush art.
+#[test]
+fn drawn_bounds_of_a_plain_group_share_the_live_brush_budget() {
+    let mut d = nib_doc();
+    let first_line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let mut second_line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    second_line.transform(craft_geom::Affine::translate((100.0, 0.0)), false);
+    let first = Arc::new(nib_grid(&mut d, vec![Arc::new(first_line)], 40));
+    let second = Arc::new(nib_grid(&mut d, vec![Arc::new(second_line)], 40));
+    let group = Node::group(d.alloc_id(), vec![first, Arc::clone(&second)]);
+
+    let symbols = d.symbol_boxes();
+    let alone = drawn_bounds(&symbols, &second).unwrap();
+    let b = drawn_bounds(&symbols, &group).unwrap();
+    assert!((b.x0 - 40.0).abs() < 0.5, "the left edge ends at the first grid's brush art: {b:?}");
+    assert!(b.x1 > alone.x1 + 10.0, "the right edge keeps room past the second grid's brush art: {b:?}, second grid alone: {alone:?}");
 }
 
 fn wide_nib_doc() -> Document {
@@ -989,6 +1304,56 @@ fn output_bounds_hold_the_brush_art_of_transparent_blend_keys_after_the_placemen
         let group = Node::group(d.alloc_id(), children);
         let b = output_bounds(&holding(d, group)).unwrap();
         assert!(b.y0 <= -9.5, "{what}: the step's 100 pt nib paints 50 pt above y 40: {b:?}");
+    }
+}
+
+/// Past the first 4,096 placements, a blend between painted keys counts the brush art of the step
+/// that draws one key's brush at a weight between the keys': a 34 pt step of a 1 pt brushed key and a
+/// plain 100 pt key paints a nib 34 times as wide as its key's. The brushed path can be a key or a
+/// member of a group key, and the blend can be inside a symbol or a hidden key of another blend.
+#[test]
+fn output_bounds_hold_the_brush_art_of_the_steps_of_painted_blend_keys_after_the_placement_budget() {
+    for what in ["path keys", "group keys", "a blend in a symbol", "a blend in a hidden key"] {
+        let (grouped, in_symbol, nested) = (what == "group keys", what == "a blend in a symbol", what == "a blend in a hidden key");
+        let mut d = wide_nib_doc();
+        let art = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(art) });
+        let mut brushed = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 100.0);
+        let mut plain = Node::path(d.alloc_id(), shapes::line(Point::new(150.0, 40.0), Point::new(150.0, 60.0)), look);
+        if grouped {
+            brushed = Node::group(d.alloc_id(), vec![Arc::new(brushed)]);
+            plain = Node::group(d.alloc_id(), vec![Arc::new(plain)]);
+        }
+        let spec = vectorcraft_doc::live::BlendSpec { spacing: vectorcraft_doc::live::BlendSpacing::Steps(2), ..Default::default() };
+        let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(brushed), Arc::new(plain)], spec: Box::new(spec.clone()) });
+        if in_symbol {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Blend".into(), art: Arc::new(blend) });
+            let xf = craft_geom::Affine::IDENTITY;
+            blend = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Blend".into(), xf });
+        }
+        if nested {
+            // A group and a clipping group don't pair, so the outer blend's first step copies the
+            // hidden group, which shows its blend.
+            let mut hidden = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+            hidden.visible = false;
+            let look = Appearance::basic(Paint::None, Paint::None, 0.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(140.0, 40.0, 160.0, 60.0)), look);
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+            let keys = vec![Arc::new(hidden), Arc::new(clipped)];
+            blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        }
+        // The instances take the placement budget, and their brush art starts 9990 points down.
+        let xf = craft_geom::Affine::translate((0.0, 10000.0));
+        let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }));
+        let mut children = vec![instance; 4096];
+        children.push(Arc::new(blend));
+        let group = Node::group(d.alloc_id(), children);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.y0 <= -1650.0, "{what}: the step's 3400 pt nib paints 1700 pt above y 40: {b:?}");
     }
 }
 

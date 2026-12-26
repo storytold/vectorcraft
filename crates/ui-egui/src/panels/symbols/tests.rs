@@ -73,6 +73,22 @@ fn thumbnails_show_the_symbols_a_symbol_nests() {
     }
 }
 
+/// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
+/// the preview of a 3D object's surface that draws it.
+#[test]
+fn a_variant_has_a_picture_key() {
+    use vectorcraft_doc::{Appearance, Symbol, SymbolVariant};
+    let mut d = Document::new(100.0, 100.0);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    for name in ["Card", "Card [0: Star]"] {
+        let art = Node::path(d.alloc_id(), shape.clone(), Appearance::default_art());
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+    }
+    d.set_symbol_variant("Card [0: Star]", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+    assert_eq!(d.listed_symbols().count(), 1);
+    assert!(Thumbs::of(&d).key("Card [0: Star]").is_some());
+}
+
 /// A document put in CMYK draws its symbols' previews through ink planes: an unchanged symbol (a
 /// Gray fill keeps its color) gets a new thumbnail key, and its thumbnail shows the Gray fill as
 /// the CMYK page does.
@@ -1705,6 +1721,48 @@ fn reset_transformation_is_enabled_for_a_transformed_instance_and_resets_it() {
     assert!(p.enabled("Reset"));
     p.click("Reset");
     assert!(close(xf(&p.app()), master), "the Control bar's Reset resets the instance: {:?} vs {master:?}", xf(&p.app()));
+}
+
+/// While a symbol nested in a dynamic instance's art is selected, the Control bar's Replace shows
+/// it and replaces it for that instance alone, as the panel menu's Replace Symbol does. The changed
+/// instance counts as one of its own symbol: the panel and the Replace menu list no other symbol,
+/// and Reset Symbol Instance is enabled.
+#[test]
+fn replace_acts_on_a_nested_symbol_selected_in_a_dynamic_instance() {
+    use craft::ui::contract::Role;
+    let mut app = leaf_and_dot();
+    let leaf = instance_of(&app, "Leaf").expect("a Leaf instance");
+    let rect = app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let card = app.run("symbol.new", json!({"name": "Card", "ids": [leaf.0, rect], "type": "dynamic"})).unwrap()["id"].clone();
+    let instance = NodeId(card.as_u64().unwrap());
+    app.run("symbol.instance.selectPart", json!({"id": card, "path": [0]})).unwrap();
+    assert!(!menu_row(&app, "symbol.instance.reset", None).1, "nothing to reset yet");
+    let mut p = harness(app, symbol_bar);
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Leaf"), "the nested symbol");
+    p.click("Replace:");
+    p.click("Dot");
+    assert_eq!(p.value_role("Replace:", Role::COMBO_BOX).as_deref(), Some("Dot"), "the replacement");
+    let nested = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        let Some(NodeKind::SymbolInstance { symbol, .. }) = doc.node(instance).map(|n| &n.kind) else { panic!("the Card instance") };
+        let art = &doc.symbols.iter().find(|s| s.name == *symbol).unwrap().art;
+        let nested = match &art.children().unwrap()[0].kind {
+            NodeKind::SymbolInstance { symbol, .. } => symbol.clone(),
+            _ => panic!("a nested instance"),
+        };
+        (doc.base_symbol(symbol).to_string(), nested)
+    };
+    assert_eq!(nested(&p.app()), ("Card".to_string(), "Dot".to_string()));
+    let mut app = p.app();
+    assert_eq!(symbols(&mut app), ["Leaf", "Dot", "Card"]);
+    assert_eq!(linked_symbols(&mut app), ["Card"]);
+    app.run("symbol.setCurrent", json!({"name": "Leaf"})).unwrap();
+    fire_menu_row(&mut app, "symbol.replace", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "the menu's Replace Symbol");
+    app.run("symbol.replace", json!({"name": "Dot"})).unwrap();
+    app.run("select.set", json!({"ids": [card]})).unwrap();
+    fire_menu_row(&mut app, "symbol.instance.reset", None, Mods::NONE);
+    assert_eq!(nested(&app), ("Card".to_string(), "Leaf".to_string()), "Reset brings the nested symbol back");
 }
 
 /// The current symbol as `symbol.list` answers it, read by running the command.

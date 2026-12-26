@@ -36,7 +36,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 /// Where the `let _ =` or the `drop(` that the code ends with starts.
-fn thrown_away(before: &[u8]) -> Option<usize> {
+pub(super) fn thrown_away(before: &[u8]) -> Option<usize> {
     let word = |text: &[u8], word: &[u8]| text.strip_suffix(word).filter(|head| !head.last().is_some_and(|&c| is_ident(c))).map(<[u8]>::len);
     let before = before.trim_ascii_end();
     if let Some(head) = before.strip_suffix(b"(") {

@@ -167,6 +167,7 @@ fn cap_centers_follow_the_projected_axis_at_wide_perspective_angles() {
         for center in o.projected_axis(bounds) {
             assert!(centers.iter().any(|p| p.distance(center) < 1e-10), "cap and axis share the perspective projection");
         }
+        // test-lint: allow all-unguarded the 2 caps above are faces with points
         assert!(faces.iter().flat_map(|face| &face.points).all(|p| p.x.is_finite() && p.y.is_finite()));
     }
 }

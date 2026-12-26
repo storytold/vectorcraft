@@ -1,0 +1,626 @@
+//! Exports of objects alone (Export Selection, Export for Screens by selection or by layer, Asset
+//! Export, a CSS rule's picture and `selectedOnly`) draw the objects as the canvas draws them: with
+//! the clipping paths, opacity masks, effects, opacity and blend modes of the layers and groups that
+//! hold them.
+
+use craft_geom::Rect;
+use serde_json::{Value, json};
+
+use super::*;
+
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_selexport.rs");
+
+/// A red 300 pt square at (100, 100) clipped by a 200 pt circle at (150, 150): (square, clip group).
+fn clipped(s: &mut Session) -> (u64, u64) {
+    let square = id(&run(s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 300, "height": 300})));
+    run(s, "paint.setFill", json!({"color": "#ff0000"}));
+    let circle = id(&run(s, "shape.ellipse", json!({"x": 150, "y": 150, "width": 200, "height": 200})));
+    let group = id(&run(s, "object.clippingMask.make", json!({"ids": [circle, square]})));
+    (square, group)
+}
+
+/// Export Selection of what is selected, as a PNG, matches the canvas over its crop: fewer than 200
+/// pixels differ (anti-aliased edges), or 200 times `edges` with [`selection_png_matches_canvas_with`].
+fn selection_png_matches_canvas(s: &mut Session, want: Rect, what: &str) {
+    selection_png_matches_canvas_with(s, want, what, 1);
+}
+
+fn selection_png_matches_canvas_with(s: &mut Session, want: Rect, what: &str, edges: usize) {
+    let r = run(s, "document.exportSelection", json!({"format": "png", "scale": 1}));
+    let got = rect_of(&r["bounds"]);
+    assert!((got.x0 - want.x0).abs() < 1.5 && (got.y0 - want.y0).abs() < 1.5, "{what}: crop {got:?}, want {want:?}");
+    assert!((got.width() - want.width()).abs() < 3.0 && (got.height() - want.height()).abs() < 3.0, "{what}: crop {got:?}, want {want:?}");
+    let off = differing(&b64(&r), &canvas(s, got));
+    assert!(off < 200 * edges, "{what}: {off} pixels differ from the canvas");
+}
+
+#[test]
+fn export_selection_of_a_clipped_object_keeps_its_clip() {
+    let mut s = session();
+    let (square, _) = clipped(&mut s);
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 350.0, 350.0), "the square alone");
+    let svg = b64(&run(&mut s, "document.exportSelection", json!({"format": "svg"})));
+    let text = String::from_utf8_lossy(&svg);
+    assert!(text.contains("<clipPath") && text.contains("clip-path"), "the SVG clips the square: {text}");
+    // Opened again, the SVG draws what the canvas draws.
+    let mut t = Session::new();
+    run(&mut t, "document.open", json!({"name": "sel.svg", "dataBase64": vectorcraft_format::base64_encode(&svg)}));
+    let board = t.doc().unwrap().doc.artboards[0].rect;
+    let reopened = canvas(&t, board);
+    let mut png = vec![];
+    {
+        let __dyn: image::DynamicImage = reopened.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
+    let off = differing(&png, &canvas(&s, Rect::new(150.0, 150.0, 350.0, 350.0)));
+    assert!(off < 200, "the reopened SVG: {off} pixels differ from the canvas");
+}
+
+#[test]
+fn export_selection_of_a_clipping_layer_keeps_the_layer_clip() {
+    let mut s = session();
+    let layer = id(&run(&mut s, "layer.new", json!({"name": "L"})));
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 300, "height": 300}));
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut s, "shape.ellipse", json!({"x": 150, "y": 150, "width": 200, "height": 200}));
+    run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
+    run(&mut s, "select.all", json!({}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 350.0, 350.0), "a clipping layer's objects");
+}
+
+#[test]
+fn export_selection_keeps_the_opacity_effects_and_mask_of_the_groups_around_it() {
+    let mut s = session();
+    let (square, group) = clipped(&mut s);
+    let other = id(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})));
+    let outer = id(&run(&mut s, "object.group", json!({"ids": [group, other]})));
+    run(&mut s, "transparency.set", json!({"ids": [outer], "opacity": 50}));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 350.0, 350.0), "inside a group at 50%");
+    // A drop shadow on the clip group reaches past its clip.
+    run(&mut s, "effect.apply", json!({"ids": [group], "effect": "stylize.dropShadow"}));
+    let r = run(&mut s, "document.exportSelection", json!({"format": "png", "scale": 1}));
+    let got = rect_of(&r["bounds"]);
+    assert!(got.x1 > 352.0 && got.y1 > 352.0, "the crop takes in the clip group's shadow: {got:?}");
+    assert!(differing(&b64(&r), &canvas(&s, got)) < 200, "with the shadow");
+    run(&mut s, "edit.undo", json!({}));
+    // An opacity mask on the clip group.
+    let mask = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 300, "height": 300})));
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
+    );
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [mask, group]}));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    let r = run(&mut s, "document.exportSelection", json!({"format": "png", "scale": 1}));
+    let got = rect_of(&r["bounds"]);
+    assert!(differing(&b64(&r), &canvas(&s, got)) < 200, "with an opacity mask on the clip group");
+}
+
+#[test]
+fn export_selection_across_clip_groups_and_of_whole_ones() {
+    let mut s = session();
+    let (a, ga) = clipped(&mut s);
+    let b = id(&run(&mut s, "shape.rectangle", json!({"x": 400, "y": 400, "width": 90, "height": 90})));
+    let c = id(&run(&mut s, "shape.rectangle", json!({"x": 420, "y": 420, "width": 50, "height": 50})));
+    let gb = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [c, b]})));
+    // A member of each clip group: each keeps its own clip.
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 470.0, 470.0), "a member of each of two clip groups");
+    // The clip groups themselves.
+    run(&mut s, "select.set", json!({"ids": [ga, gb]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 470.0, 470.0), "two clip groups");
+    // Nested clip groups: the inner group's member is clipped by both, and cropped to where the
+    // outer clip shows the inner clip's art.
+    let strip = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 200, "width": 500, "height": 100})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [strip, ga]}));
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 200.0, 350.0, 300.0), "a member of nested clip groups");
+}
+
+#[test]
+fn members_of_nested_clip_groups_are_cropped_by_every_outline() {
+    // A square clip inside a circle.
+    let mut s = session();
+    let shown = dot(&mut s, (60.0, 60.0));
+    let hidden = dot(&mut s, (2.0, 2.0));
+    let square = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})));
+    let inner = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [square, hidden, shown]})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, inner]}));
+    assert_crop(crop(&mut s, &[hidden, shown]), Rect::new(60.0, 60.0, 70.0, 70.0));
+
+    // Two circles 100 pt apart overlap in a lens 173.2 pt high.
+    let mut s = session();
+    let art = id(&run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 400, "height": 400})));
+    let mut group = art;
+    for x in [0, 100] {
+        let circle = id(&run(&mut s, "shape.ellipse", json!({"x": x, "y": 0, "width": 200, "height": 200})));
+        group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [circle, group]})));
+    }
+    assert_crop(crop(&mut s, &[art]), Rect::new(100.0, 13.4, 200.0, 186.6));
+}
+
+/// `useArtboards` does not change a selection's page, and is refused when it is not true or false.
+#[test]
+fn export_selection_refuses_a_use_artboards_that_is_not_a_switch() {
+    let mut s = session();
+    let square = dot(&mut s, (90.0, 90.0));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    for p in [json!({"format": "png", "useArtboards": "yes"}), json!({"format": "svg", "svg": {"useArtboards": "yes"}})] {
+        let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+        assert!(e.contains("useArtboards must be true or false"), "{p}: {e}");
+    }
+}
+
+/// Every format's page is the crop, also when the options ask for artboards or the art's bounds.
+#[test]
+fn the_page_of_a_clipped_member_is_its_crop_in_every_format() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for asked in [Value::Null, json!(false), json!(true)] {
+        let mut export = |format: &str| {
+            let p = json!({"format": format, "scale": 1, "useArtboards": asked, "svg": {"useArtboards": asked}});
+            b64(&run(&mut s, "document.exportSelection", p))
+        };
+        let eps = export("eps");
+        let ps = String::from_utf8(vectorcraft_eps::sections(&eps).unwrap().0.to_vec()).unwrap();
+        assert!(ps.contains("%%BoundingBox: 0 0 10 10"), "eps, useArtboards {asked}");
+        let svg = String::from_utf8(export("svg")).unwrap();
+        assert!(svg.contains(r#"viewBox="0 0 10 10""#), "svg, useArtboards {asked}: {svg}");
+        let png = craft_image_codecs::decode(&export("png")).unwrap();
+        assert_eq!(png.dimensions(), (10, 10), "png, useArtboards {asked}");
+    }
+}
+
+/// `useArtboards: false` keeps the page of a selection's PDF or `.ai` file on its crop and leaves out
+/// the editing data, so an `.ai` file without PDF content is refused.
+#[test]
+fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
+    let mut s = session();
+    let member = dot(&mut s, (90.0, 90.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, member]}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    for format in ["pdf", "ai"] {
+        for (asked, carried) in [(Value::Null, true), (json!(true), true), (json!(false), false)] {
+            let mut p = json!({"format": format, "useArtboards": asked});
+            if format == "pdf" {
+                p["preserveEditing"] = json!(true);
+            }
+            let r = run(&mut s, "document.exportSelection", p);
+            let bytes = b64(&r);
+            assert_eq!(vectorcraft_pdf::editing(&bytes).is_some(), carried, "{format}, useArtboards {asked}: {}", r["warnings"]);
+            let page = vectorcraft_pdf::import(&bytes).unwrap().artboards[0].rect;
+            assert_eq!((page.width().round(), page.height().round()), (10.0, 10.0), "{format}, useArtboards {asked}");
+        }
+    }
+    let p = json!({"format": "ai", "useArtboards": false, "pdfCompatible": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("pdfCompatible: false needs the artboards"), "{e}");
+    // A version 7 file has no editing data to leave out, so it is written on its artboard as any other format.
+    let ai = writable_format(Some("ai"), None).unwrap();
+    for (version, kept) in [("7", false), ("14", true)] {
+        let p = selection_page_params("document.exportSelection", ai, &json!({"useArtboards": false, "aiVersion": version})).unwrap();
+        assert_eq!(p.get("useArtboards").is_some(), kept, "{version}: {p}");
+    }
+    // A selected layer that the PDF leaves out has nothing to show.
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    run(&mut s, "layer.setProps", json!({"id": layer, "printable": false}));
+    run(&mut s, "select.set", json!({"ids": [layer]}));
+    let p = json!({"format": "pdf", "useArtboards": false, "createLayers": false, "includeNonPrinting": false});
+    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
+    assert!(e.contains("nothing to export"), "{e}");
+}
+
+/// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also
+/// when the clip group itself is selected; HP-GL cuts it.
+#[test]
+fn drawing_exports_measure_clipped_members_whole() {
+    let mut s = session();
+    let (across, hidden) = (dot(&mut s, (195.0, 95.0)), dot(&mut s, (300.0, 300.0)));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    let group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [circle, across, hidden]})));
+    let page = |s: &mut Session, ids: Value, format: &str| {
+        run(s, "select.set", json!({"ids": ids}));
+        selection_doc(s.doc().unwrap(), "document.exportSelection", format).map(|(_, r)| r)
+    };
+    for format in ["dxf", "dwg", "wmf", "pict", "cmx"] {
+        for picked in [json!([across, hidden]), json!([group])] {
+            assert_crop(page(&mut s, picked, format).unwrap(), Rect::new(195.0, 95.0, 310.0, 310.0));
+        }
+        assert_crop(page(&mut s, json!([hidden]), format).unwrap(), Rect::new(300.0, 300.0, 310.0, 310.0));
+    }
+    let plot = page(&mut s, json!([across, hidden]), "hpgl").unwrap();
+    assert!(plot.x1 < 201.0, "the clip cuts the plot: {plot:?}");
+    assert!(page(&mut s, json!([hidden]), "hpgl").is_err());
+}
+
+/// A rasterized CSS rule of an object that its clip hides is its box without a picture, and the
+/// other objects keep their pictures.
+#[test]
+fn css_rules_of_objects_their_clip_hides_have_no_picture() {
+    let mut s = session();
+    let mut star = |x: f64| id(&run(&mut s, "shape.star", json!({"cx": x, "cy": 100, "radius1": 10, "radius2": 5, "points": 5})));
+    let (shown, hidden) = (star(100.0), star(400.0));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, shown, hidden]}));
+    let r = run(&mut s, "css.export", json!({"ids": [shown, hidden], "rasterize": true, "unnamed": true}));
+    assert_eq!(r["rules"], json!(2), "{r}");
+    assert_eq!(r["images"].as_array().map(Vec::len), Some(1), "{r}");
+    let css = r["data"].as_str().unwrap();
+    assert_eq!(css.matches("background-image").count(), 1, "{css}");
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("without a picture"))), "{r}");
+}
+
+/// A text export writes selected type that its clip hides. A picture of it fails, and so does one of
+/// blank type whose layout box the clip hides.
+#[test]
+fn a_text_export_writes_selected_type_that_its_clip_hides() {
+    let mut s = session();
+    let hidden = id(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "text": "Hidden"})));
+    let blank = id(&run(&mut s, "text.create", json!({"x": 300, "y": 300, "text": " ", "area": {"width": 80, "height": 60}})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, blank, hidden]}));
+    run(&mut s, "select.set", json!({"ids": [hidden]}));
+    for (cmd, params) in
+        [("document.exportSelection", json!({"format": "txt"})), ("document.export", json!({"format": "txt", "selectionOnly": true}))]
+    {
+        let txt = b64(&run(&mut s, cmd, params));
+        assert_eq!(String::from_utf8(txt).unwrap(), "Hidden\n", "{cmd}");
+    }
+    for picked in [hidden, blank] {
+        run(&mut s, "select.set", json!({"ids": [picked]}));
+        let e = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap_err().to_string();
+        assert!(e.contains("select something to export"), "{e}");
+    }
+}
+
+#[test]
+fn a_selected_clipping_path_and_a_blend_object_export_on_their_own() {
+    let mut s = session();
+    let (square, group) = clipped(&mut s);
+    let circle = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id.0;
+    assert_ne!(circle, square);
+    // The clipping path alone: the clip group's other art stays out.
+    run(&mut s, "select.set", json!({"ids": [circle]}));
+    let r = run(&mut s, "document.exportSelection", json!({"format": "png", "scale": 1}));
+    let img = craft_image_codecs::decode(&b64(&r))
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (200, 200), "cropped to the clipping path");
+    assert!(!img.pixels().any(|p| p[0] > 200 && p[1] < 80 && p[3] > 0), "the clipped square is left out");
+    // An object of a blend goes in on its own, without the blend's steps.
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let a = id(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 60})));
+    let b = id(&run(&mut s, "shape.rectangle", json!({"x": 400, "y": 400, "width": 60, "height": 60})));
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    run(&mut s, "object.blend.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    let r = run(&mut s, "document.exportSelection", json!({"format": "png", "scale": 1}));
+    let got = rect_of(&r["bounds"]);
+    assert!(got.x1 < 90.0 && got.y1 < 90.0, "the blend object's own bounds: {got:?}");
+    let img = craft_image_codecs::decode(&b64(&r))
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
+    let centre = img.get_pixel(img.width() / 2, img.height() / 2);
+    assert!(centre[0] > 200 && centre[3] > 200, "the object is drawn: {centre:?}");
+}
+
+#[test]
+fn an_asset_on_a_hidden_layer_is_drawn_clipped() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let (square, _) = clipped(&mut s);
+    let asset = run(&mut s, "assets.add", json!({"ids": [square]}))["assets"][0].as_u64().unwrap();
+    run(&mut s, "layer.setProps", json!({"id": layer, "visible": false}));
+    let r = run(&mut s, "assets.export", json!({"assets": [asset], "formats": [{"format": "png", "scale": 1}]}));
+    let img = craft_image_codecs::decode(&b64(&r["files"][0]))
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(img.dimensions(), (200, 200), "cropped to the clip");
+    let (centre, corner) = (img.get_pixel(100, 100), img.get_pixel(3, 3));
+    assert!(centre[0] > 200 && centre[3] > 200, "the square is drawn: {centre:?}");
+    assert_eq!(corner[3], 0, "outside the circle stays clear: {corner:?}");
+}
+
+#[test]
+fn export_for_screens_and_assets_by_selection_keep_the_clip() {
+    let mut s = session();
+    let (square, _) = clipped(&mut s);
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    let r = run(&mut s, "document.exportForScreens", json!({"selection": "one", "formats": [{"format": "png", "scale": 1}, {"format": "svg"}]}));
+    let want = canvas(&s, Rect::new(150.0, 150.0, 350.0, 350.0));
+    let png = r["files"].as_array().unwrap().iter().find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(".png"))).unwrap();
+    assert!(differing(&b64(png), &want) < 200, "Export for Screens by selection: {}", png["name"]);
+    let svg = r["files"].as_array().unwrap().iter().find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(".svg"))).unwrap();
+    let text = String::from_utf8(b64(svg)).unwrap();
+    assert!(text.contains("<clipPath"), "the SVG clips the square: {text}");
+    let asset = run(&mut s, "assets.add", json!({"ids": [square]}))["assets"][0].as_u64().unwrap();
+    let list = run(&mut s, "assets.list", json!({}));
+    let bounds = rect_of(&list["assets"][0]["bounds"]);
+    assert!((bounds.width() - 200.0).abs() < 3.0, "the asset's crop is its clip: {bounds:?}");
+    let r = run(&mut s, "assets.export", json!({"assets": [asset], "formats": [{"format": "png", "scale": 1}]}));
+    assert!(differing(&b64(&r["files"][0]), &want) < 200, "Asset Export: {}", r["files"][0]["name"]);
+}
+
+/// The red pixels of `png`.
+fn red(png: &[u8]) -> usize {
+    craft_image_codecs::decode(png)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
+        .pixels()
+        .filter(|p| p[0] > 200 && p[1] < 80 && p[3] > 200)
+        .count()
+}
+
+#[test]
+fn a_selection_on_a_non_printing_layer_exports_to_pdf() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let (square, _) = clipped(&mut s);
+    run(&mut s, "layer.setProps", json!({"id": layer, "printable": false}));
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    let pdf = b64(&run(&mut s, "document.exportSelection", json!({"format": "pdf", "createLayers": false, "preserveEditing": false})));
+    let mut t = Session::new();
+    run(&mut t, "document.open", json!({"name": "sel.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)}));
+    let page = t.doc().unwrap().doc.artboards[0].rect;
+    let mut png = vec![];
+    {
+        let __dyn: image::DynamicImage = (canvas(&t, page)).into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
+    assert!(red(&png) > 20_000, "the PDF draws the square: {} red pixels", red(&png));
+    assert!(differing(&png, &canvas(&s, Rect::new(150.0, 150.0, 350.0, 350.0))) < 300, "the PDF draws what the canvas draws");
+}
+
+#[test]
+fn export_for_screens_of_layers_draws_them_as_the_canvas_does() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    clipped(&mut s);
+    // A layer at 50% opacity: its art is drawn at 50%.
+    run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+    let r = run(&mut s, "document.exportForScreens", json!({"layers": [layer], "formats": [{"format": "png", "scale": 1}]}));
+    let png = b64(&r["files"][0]);
+    assert!(differing(&png, &canvas(&s, Rect::new(150.0, 150.0, 350.0, 350.0))) < 200, "the layer's opacity applies");
+    // A template layer's art is still drawn.
+    run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 100}));
+    run(&mut s, "layer.setProps", json!({"id": layer, "template": true}));
+    let r = run(&mut s, "document.exportForScreens", json!({"layers": [layer], "formats": [{"format": "png", "scale": 1}, {"format": "svg"}]}));
+    let files = r["files"].as_array().unwrap();
+    let file = |ext: &str| b64(files.iter().find(|f| f["name"].as_str().is_some_and(|n| n.ends_with(ext))).unwrap());
+    assert!(red(&file(".png")) > 20_000, "the template layer's art is drawn: {} red pixels", red(&file(".png")));
+    assert!(String::from_utf8(file(".svg")).unwrap().contains("<clipPath"), "the SVG holds the clipped art");
+}
+
+#[test]
+fn a_text_export_of_the_selection_leaves_out_a_type_clipping_path() {
+    let mut s = session();
+    // The front object, the type "Clip", becomes the clipping path.
+    let inner = id(&run(&mut s, "text.create", json!({"x": 100, "y": 110, "text": "Inner"})));
+    let clip = id(&run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "Clip"})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [clip, inner]}));
+    let mut first = None;
+    s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+        if matches!(n.kind, vectorcraft_doc::NodeKind::Group { clip: true, .. }) {
+            first = n.children().and_then(|c| c.first()).map(|c| c.id.0);
+        }
+    });
+    assert_eq!(first, Some(clip), "the type is the clipping path");
+    run(&mut s, "select.set", json!({"ids": [inner]}));
+    let txt = b64(&run(&mut s, "document.export", json!({"format": "txt", "selectionOnly": true})));
+    assert_eq!(String::from_utf8(txt).unwrap(), "Inner\n");
+    let txt = b64(&run(&mut s, "document.exportSelection", json!({"format": "txt"})));
+    assert_eq!(String::from_utf8(txt).unwrap(), "Inner\n");
+}
+
+#[test]
+fn deep_clip_groups_symbols_and_large_selections_keep_their_clips() {
+    // Five clip groups inside each other, each clip a little smaller.
+    let mut s = session();
+    let (square, mut group) = clipped(&mut s);
+    for i in 1..5 {
+        let inset = 10.0 * f64::from(i);
+        let clip = id(&run(&mut s, "shape.rectangle", json!({"x": 150.0 + inset, "y": 150.0 + inset, "width": 200.0 - 2.0 * inset, "height": 400})));
+        group = id(&run(&mut s, "object.clippingMask.make", json!({"ids": [clip, group]})));
+    }
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    // The rectangles are taller than the circle in them, so the circle ends the crop at the bottom.
+    selection_png_matches_canvas(&mut s, Rect::new(190.0, 190.0, 310.0, 350.0), "a member of five nested clip groups");
+
+    // A symbol instance in a clip group.
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let art = id(&run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 300, "height": 300})));
+    run(&mut s, "select.set", json!({"ids": [art]}));
+    let instance = id(&run(&mut s, "symbol.new", json!({"name": "Red"})));
+    let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 150, "y": 150, "width": 200, "height": 200})));
+    run(&mut s, "object.clippingMask.make", json!({"ids": [circle, instance]}));
+    run(&mut s, "select.set", json!({"ids": [instance]}));
+    selection_png_matches_canvas(&mut s, Rect::new(150.0, 150.0, 350.0, 350.0), "a symbol instance in a clip group");
+
+    // 200 clip groups, a member of each selected.
+    let mut s = session();
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+    let mut members = vec![];
+    for i in 0..200 {
+        let (x, y) = (f64::from(i % 20) * 25.0, f64::from(i / 20) * 25.0);
+        let m = id(&run(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": 20, "height": 20})));
+        let c = id(&run(&mut s, "shape.ellipse", json!({"x": x, "y": y, "width": 20, "height": 20})));
+        run(&mut s, "object.clippingMask.make", json!({"ids": [c, m]}));
+        members.push(m);
+    }
+    run(&mut s, "select.set", json!({"ids": members}));
+    // The circles' anti-aliased edges differ by up to about 30 pixels each; without their clips the
+    // squares' corners differ by 86 pixels each.
+    selection_png_matches_canvas_with(&mut s, Rect::new(0.0, 0.0, 495.0, 245.0), "members of 200 clip groups", 40);
+}
+
+#[test]
+fn an_asset_in_a_hidden_or_locked_clip_group_is_drawn_clipped() {
+    for change in ["object.hide", "object.lock"] {
+        let mut s = session();
+        let (square, group) = clipped(&mut s);
+        let asset = run(&mut s, "assets.add", json!({"ids": [square]}))["assets"][0].as_u64().unwrap();
+        let want = canvas(&s, Rect::new(150.0, 150.0, 350.0, 350.0));
+        run(&mut s, "select.set", json!({"ids": [group]}));
+        run(&mut s, change, json!({}));
+        let r = run(&mut s, "assets.export", json!({"assets": [asset], "formats": [{"format": "png", "scale": 1}]}));
+        assert!(differing(&b64(&r["files"][0]), &want) < 200, "{change}: the asset draws as the canvas did");
+    }
+}
+
+#[test]
+fn selected_only_keeps_holders_and_takes_a_blend_object_alone() {
+    let mut s = session();
+    let (square, _) = clipped(&mut s);
+    run(&mut s, "select.set", json!({"ids": [square]}));
+    let r = run(&mut s, "document.export", json!({"format": "png", "scale": 1, "selectedOnly": true}));
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    assert!(differing(&b64(&r), &canvas(&s, board)) < 200, "selectedOnly keeps the clip");
+    // An object of a blend is written on its own.
+    let mut s = session();
+    let a = id(&run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 60})));
+    let b = id(&run(&mut s, "shape.rectangle", json!({"x": 400, "y": 400, "width": 60, "height": 60})));
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    run(&mut s, "object.blend.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    let svg = run(&mut s, "document.serialize", json!({"format": "svg", "selectedOnly": true}))["text"].as_str().unwrap().to_string();
+    let mut t = Session::new();
+    run(&mut t, "document.open", json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())}));
+    let mut paths = 0;
+    for l in &t.doc().unwrap().doc.layers {
+        l.walk(&mut |n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
+    }
+    assert_eq!(paths, 1, "the blend object alone, without the steps: {svg}");
+}
