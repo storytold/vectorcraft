@@ -700,15 +700,16 @@ pub(crate) fn write_export_file(
 /// ([`vectorcraft_format::write_atomic_checked`]): a folder on the path that is replaced after the
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
-/// created: a file there by now is kept, and the write after that refusal replaces it.
+/// created: a file there by now is kept, and the write after that refusal replaces it, unless the
+/// caller asks about the file first ([`super::asking_if_taken`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
     if super::expects_new(path) {
         return create_checked(path, fill).map_err(|e| {
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
+            if !vectorcraft_format::name_taken(&e) {
                 return e;
             }
-            super::settle_new(path);
+            super::new_names::refuse_taken(path);
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
         });
     }

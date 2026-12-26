@@ -586,18 +586,26 @@ fn ask_unembed(app: &mut VectorcraftApp, id: u64, request: PickRequest) -> Resul
         // other art back.
         let document = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.reverts, st.history_restores));
         let asked_in = document(app);
+        let source = app.session.active().and_then(|st| vectorcraft_engine::cmd::fileio::lossy_source(st, &Value::Null));
         // The command gets the name as typed and adds the extension of the stored format itself.
         let r = crate::io::save::replaces_unasked(app, &path.clone(), &written, move |app, confirmed| {
-            if document(app) != asked_in {
-                return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
-            }
-            // An image replaced by one of another format meanwhile would write another file.
-            if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {
-                return Err("The image changed: choose Unembed again".into());
-            }
-            let r = app.run("links.unembed", json!({ "id": id, "path": path }));
-            report(app, r, |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
-            Ok(Value::Null)
+            let write = move |app: &mut VectorcraftApp, confirmed: &str| {
+                if let Some((uid, reverts, _)) = asked_in {
+                    file_asks::return_to(app, (uid, reverts)).map_err(|why| tl!(&why).to_owned())?;
+                }
+                if document(app) != asked_in {
+                    return Err(tl!("Choose the command again after Undo, Redo or a canceled edit.").to_owned());
+                }
+                // An image replaced by one of another format meanwhile would write another file.
+                if vectorcraft_engine::cmd::links::unembed_path(&app.session, id, &path).is_some_and(|now| now != confirmed) {
+                    return Err("The image changed: choose Unembed again".into());
+                }
+                app.run("links.unembed", json!({ "id": id, "path": path }))
+            };
+            crate::io::save::write_asking_for_source(app, confirmed, source, write, |app, _, v| {
+                report(app, Ok(v), |v| format!("Unembedded to {}", v["path"].as_str().unwrap_or_default()));
+                Ok(Value::Null)
+            })
         });
         say_failure(app, r);
     })

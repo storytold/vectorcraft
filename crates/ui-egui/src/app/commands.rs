@@ -866,6 +866,9 @@ impl VectorcraftApp {
     }
 
     fn set_command_error(&mut self, id: &str, error: &str) {
+        if fileio::asks_about_taken() {
+            return;
+        }
         if id == "file.newProfiles.applyDefaults" {
             self.set_profile_defaults_status(error);
         } else {
