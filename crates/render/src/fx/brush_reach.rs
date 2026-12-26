@@ -60,9 +60,10 @@ pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     measured(symbols, |m| m.strokes(n, &bare, &path))
 }
 
-/// The objects, anchors and bytes of type that [`each_brushed_stroke`] makes for a row of a scatter or
-/// art brush before it leaves out further copies of its art. The pieces along a path that no effect
-/// changes are made whole. The tiles of a pattern brush depend on the path, so none is left out.
+/// The limit on objects, anchors and bytes of type for a row of a scatter or art brush in
+/// [`each_brushed_stroke`], and the starting limit shared by all brushes in [`each_brushed_stroke_in_art`].
+/// The pieces along a path that no effect changes are made whole. A pattern brush is made whole
+/// while any shared room is left or when there is no shared limit.
 const COPIED_PIECES: usize = 200_000;
 
 /// Calls `f` with each stroke that `n` of `doc` paints with a brush that has art of its own, and the
@@ -101,7 +102,9 @@ impl Default for BrushRoom {
 
 /// [`each_brushed_stroke`] for object `n` in the art that geometry or Pathfinder effects around it make.
 /// The boolean passed to `f` is also true for a brush that places its copies at random. The objects in
-/// that art share `room`. When none is left, `f` gets the first copy of a brush.
+/// that art share `room`, and the pieces of every brush count toward it. When none is left, `f` gets
+/// the first copy of a scatter or art brush. For a pattern brush, `f` gets the art of each tile once,
+/// with the boolean set to true. The tile art is transparent when the stroke does not paint.
 pub fn each_brushed_stroke_in_art(
     brushes: &vectorcraft_brush::BrushLookup,
     doc: &Document,
@@ -360,6 +363,11 @@ impl BrushedStrokes<'_> {
             let Some(brush) = self.brushes.stroke(self.doc, stroke).filter(|b| b.has_art()) else { continue };
             let same_art = !matches!(brush.kind, BrushKind::Pattern(_));
             let row = self.row(n, (index, item), source, piece_paints && stroke.opacity > 0.0);
+            if !same_art && self.room.is_some_and(|room| room.0.get() == 0) {
+                let Some(art) = self.brushes.art_along(self.doc, None, stroke, &mut 0) else { continue };
+                self.give_art(stroke, true, art, row.paints);
+                continue;
+            }
             let changed = row.has_effects || source.is_some_and(|source| !source.appearance.items.contains(item));
             let place = if changed {
                 // A piece of `source` need not carry the effects that draw it.
@@ -389,7 +397,7 @@ impl BrushedStrokes<'_> {
             let mut room = most;
             if let Some(pieces) = self.brushes.pieces_along(self.doc, &along, stroke, &mut room) {
                 copies.left = copies.left.saturating_sub(most - room);
-                if let Some(shared) = self.room.filter(|_| same_art) {
+                if let Some(shared) = self.room {
                     shared.0.set(shared.0.get().saturating_sub(most - room));
                 }
                 let anywhere = match place {
@@ -399,9 +407,13 @@ impl BrushedStrokes<'_> {
                     Place::Anywhere => true,
                 };
                 copies.anywhere |= anywhere && !pieces.is_empty();
-                (self.f)(stroke, anywhere, if piece_paints { pieces } else { vec![transparent(pieces)] });
+                self.give_art(stroke, anywhere, pieces, piece_paints);
             }
         }
+    }
+
+    fn give_art(&mut self, stroke: &vectorcraft_doc::StrokeLayer, anywhere: bool, pieces: Vec<Node>, paints: bool) {
+        (self.f)(stroke, anywhere, if paints { pieces } else { vec![transparent(pieces)] });
     }
 
     /// The row of `item`, the fill or stroke at `index` of `n`, a piece made of `source`.
