@@ -2047,6 +2047,50 @@ fn sampled_paint_checks_the_effects_in_symbol_art() {
     }
 }
 
+#[test]
+fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
+    inner.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
+    inner.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+    let badge = Node::group(NodeId(20), vec![inner.into()]);
+    let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+    let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
+    let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+
+    let (back, _) = round_trip(&clip);
+    assert_eq!(back.nodes.len(), 1);
+    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+}
+
+#[test]
+fn a_painted_repeat_source_with_a_hidden_effect_copies_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+
+    let mut inner = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
+    inner.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({ "offset": 5.0 }), visible: true });
+    for hide_repeat in [true, false] {
+        inner.visible = !hide_repeat;
+        let mut branch = Node::group(NodeId(3), vec![inner.clone().into()]);
+        branch.visible = hide_repeat;
+        let copies = RepeatSpec::radial(vec![small_square(4, 40.0).into(), branch.into()], 3, Some(90.0));
+        let repeat = Node::new(NodeId(5), NodeKind::Repeat(copies));
+        let group = painted_group(7, fill(Paint::solid(Color::BLACK)), vec![small_square(6, 0.0), repeat]);
+        let root = Node::new(NodeId(8), NodeKind::Repeat(RepeatSpec::radial(vec![group.into()], 3, Some(200.0))));
+        let clip = Clipboard { nodes: vec![root], ..Clipboard::default() };
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths > 0, "hide Repeat: {hide_repeat}, {images} images, {paths} paths");
+    }
+}
+
 /// The paths that a group in a symbol's art paints count against the room of the copy: with its fill,
 /// the art needs more room to paste as paths than without it.
 #[test]

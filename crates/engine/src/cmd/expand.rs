@@ -570,6 +570,9 @@ fn in_group_paint(n: &Node, painted: bool, pick: &impl Fn(&Node) -> bool) -> boo
 pub(super) fn paints_around_effects(n: &Node, painted: bool) -> bool {
     use vectorcraft_doc::live::is_live;
     fn holds_effect(n: &Node) -> bool {
+        if !n.visible {
+            return false;
+        }
         let shapes = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_render::effects::is_raster(&e.id);
         (is_live(n) && n.appearance.effects.iter().any(shapes)) || n.children().into_iter().flatten().any(|c| holds_effect(c))
     }
@@ -866,10 +869,11 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // Repeats too: their instances are copies of art that expands below.
     let mut linked = if object && e.repeats {
         let roots = selected_roots(s)?;
-        refuse_painted(paint.is_some() && paints_around_samples(&s.doc()?.doc, &roots))?;
-        refuse_painted(paint.is_some() && paints_effects_under(&s.doc()?.doc, &roots))?;
+        let painting = paint.is_some();
+        refuse_painted(painting && paints_around_samples(&s.doc()?.doc, &roots))?;
+        refuse_painted(painting && paints_effects_under(&s.doc()?.doc, &roots))?;
         arrivals.push(Arrivals::instances_in_repeats(&s.doc()?.doc, &roots));
-        s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed))?
+        s.edit_with_placed_backdrops("Expand", |d, _, placed| super::patterncmds::expand_repeats(d, &roots, placed, painting))?
     } else {
         Vec::new()
     };
