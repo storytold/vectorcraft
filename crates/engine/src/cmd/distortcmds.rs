@@ -10,7 +10,7 @@ use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, EmptyInstances, Node, NodeId, NodeKind, PuppetPin, SymbolBoxes, WidthProfile, normalize_profile_start};
 use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
-use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
+use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
     PinSet, arap, bounds_in_perspective, closed_stroke, collect_points_with, has_closed_subpath, mesh_for, project_node_with, runs_round,
     smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
@@ -167,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw in Perspective",
             [],
             None,
-            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane, keeping the top-left and bottom-right corners of its box in place, or the two ends of a shape.line or shape.arc (snapping them to gridlines within a quarter cell); a line that is level or upright on the page keeps its first end and lies along the plane's axis",
+            "{command: shape.* id, params, plane?, snap?: bool (default: Snap to Grid), at?: [x, y] (a point of the plane the shape lies on, as the tool gives it)} run a shape command and attach the result to the plane: with `at`, at its size in plane units from there; without it, keeping the top-left and bottom-right corners of its box in place, or the two ends of a shape.line or shape.arc (snapping them to gridlines within a quarter cell; corners that would snap to the same gridline keep their distance, and so do the ends of a line on its longer axis); a level or upright line starts where it was drawn (or on the gridlines it snaps to) and lies along the plane's axis, unless that would shrink it to a point or put it beyond the horizon; an arc with a rotation that snapping would flatten moves onto the gridlines whole",
             has_doc,
             persp_draw
         ),

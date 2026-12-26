@@ -929,6 +929,38 @@ fn level_and_upright_lines_drawn_in_perspective_lie_along_the_plane_from_the_pre
     }
 }
 
+/// A Line Segment drag with Shift held, a little off level, starts at the press and lies along the
+/// plane's horizontal axis.
+#[test]
+fn a_shift_dragged_line_in_perspective_lies_along_the_plane() {
+    for (plane, from) in [PLANE_PRESSES[0], PLANE_PRESSES[1]] {
+        let mut s = on_unsnapped_plane(plane);
+        let shift = Mods { shift: true, ..Mods::default() };
+        gesture(&mut s, "lineSegment", &[(from.x, from.y), (from.x - 25.0, from.y + 2.0), (from.x - 50.0, from.y + 3.0)], shift);
+        let p = path(&s, *s.doc().unwrap().selection.objects.last().unwrap());
+        let g = grid(&s);
+        let run = g.to_plane(plane, p.subpaths[0].anchors[1].p).unwrap() - g.to_plane(plane, from).unwrap();
+        assert!(close(p.subpaths[0].anchors[0].p, from, 1e-6), "{plane:?}: {p:?}");
+        assert!(run.y.abs() < 1e-6 && run.x.abs() > 1.0, "{plane:?}: {run:?}");
+    }
+}
+
+/// An arc dragged exactly level or upright on the page is a straight line, and unlike such a line it
+/// still ends at the pointer.
+#[test]
+fn a_level_or_upright_arc_drawn_in_perspective_ends_at_the_pointer() {
+    for (plane, from) in PLANE_PRESSES {
+        for d in [Vec2::new(50.0, 0.0), Vec2::new(-50.0, 0.0), Vec2::new(0.0, -40.0)] {
+            let mut s = on_unsnapped_plane(plane);
+            let to = from + d;
+            let arc = json!({"command": "shape.arc", "params": {"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y}});
+            let r = s.execute("perspective.draw", &arc).unwrap();
+            let p = path(&s, NodeId(r["id"].as_u64().unwrap()));
+            assert!(runs_between(&p, from, to), "{plane:?} by {d:?}: {p:?}, not to {to:?}");
+        }
+    }
+}
+
 /// With a Constrain Angle an arc in perspective still runs from the press to the pointer, and
 /// leaves the press along the plane's horizontal turned by that angle, for a small angle too.
 #[test]
@@ -979,6 +1011,62 @@ fn a_line_drawn_in_perspective_snaps_each_end_to_the_grid() {
     // The press is by the seventh gridline across; the pointer by the third across and seventh up.
     assert!((a - Vec2::new(7.0, cells(from).y)).hypot() < 1e-6, "{a:?}");
     assert!((b - Vec2::new(3.0, 7.0)).hypot() < 1e-6, "{b:?}");
+}
+
+/// Draw the shape command `command` with `params` on the left plane with Snap to Grid; its anchors
+/// in cells of the plane.
+fn snapped_cells(command: &str, params: Value) -> Vec<Vec2> {
+    let mut s = on_unsnapped_plane(Plane::Left);
+    s.execute("perspective.grid.snap", &json!({"on": true})).unwrap();
+    let r = s.execute("perspective.draw", &json!({"command": command, "params": params})).unwrap();
+    let g = grid(&s);
+    let p = path(&s, NodeId(r["id"].as_u64().unwrap()));
+    p.subpaths[0].anchors.iter().map(|a| g.to_plane(Plane::Left, a.p).unwrap().to_vec2() / g.cell).collect()
+}
+
+/// The page point `u` cells across and `v` cells up the left plane.
+fn left_cell(u: f64, v: f64) -> Point {
+    let g = grid(&on_unsnapped_plane(Plane::Left));
+    g.to_page(Plane::Left, Point::new(u * g.cell, v * g.cell)).unwrap()
+}
+
+/// With Snap to Grid, a line drawn with both ends by one intersection of the gridlines keeps its
+/// extent along its longer axis instead of shrinking to a point, a level one and an upright one
+/// too, and the closer end lands on the gridline.
+#[test]
+fn a_short_line_drawn_in_perspective_by_one_intersection_keeps_its_length() {
+    let line = |a: Point, b: Point| {
+        let c = snapped_cells("shape.line", json!({"x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y}));
+        (c[0], c[1])
+    };
+    let near = |a: Vec2, u: f64, v: f64| (a - Vec2::new(u, v)).hypot() < 1e-6;
+    let from = left_cell(7.1, 5.1);
+    let (a, b) = line(from, left_cell(6.95, 5.05));
+    assert!(near(a, 7.15, 5.0) && near(b, 7.0, 5.0), "slanted: {a:?} {b:?}");
+    let (a, b) = line(from, Point::new(left_cell(6.95, 5.1).x, from.y));
+    assert!(near(a, 7.15, 5.0) && near(b, 7.0, 5.0), "level: {a:?} {b:?}");
+    let (a, b) = line(from, Point::new(from.x, left_cell(7.1, 4.95).y));
+    assert!(near(a, 7.0, 5.15) && near(b, 7.0, 5.0), "upright: {a:?} {b:?}");
+}
+
+/// With Snap to Grid, a rectangle and an arc drawn with both corners by one intersection of the
+/// gridlines keep their size on the plane on both axes instead of being flattened.
+#[test]
+fn a_small_shape_drawn_in_perspective_by_one_intersection_keeps_its_size() {
+    let (from, to) = (left_cell(7.1, 5.1), left_cell(6.95, 4.95));
+    let (w, h) = (to.x - from.x, to.y - from.y);
+    assert!(w > 0.0 && h > 0.0, "from the top left to the bottom right of the page: {w} by {h}");
+    let rect = snapped_cells("shape.rectangle", json!({"x": from.x, "y": from.y, "width": w, "height": h}));
+    let arc = snapped_cells("shape.arc", json!({"x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y}));
+    for (name, anchors) in [("rectangle", rect), ("arc", arc)] {
+        let span = |of: fn(&Vec2) -> f64| {
+            let v = anchors.iter().map(of);
+            (v.clone().fold(f64::INFINITY, f64::min), v.fold(f64::NEG_INFINITY, f64::max))
+        };
+        let ((u0, u1), (v0, v1)) = (span(|a| a.x), span(|a| a.y));
+        assert!((u0 - 7.0).abs() < 1e-6 && (u1 - 7.15).abs() < 1e-6, "{name}: {u0} to {u1} across");
+        assert!((v0 - 5.0).abs() < 1e-6 && (v1 - 5.15).abs() < 1e-6, "{name}: {v0} to {v1} up");
+    }
 }
 
 /// A line with one end beyond the plane's horizon is refused, and nothing is drawn.

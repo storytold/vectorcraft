@@ -1,9 +1,9 @@
 use crate::history::Holds;
 
 use super::{
-    Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes, Value, bad,
-    bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids,
-    number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    Affine, Arc, Document, DrawnRun, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes,
+    Value, bad, bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param,
+    named_id, named_ids, number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -176,9 +176,9 @@ fn bounds_of(d: &Document, symbols: &SymbolBoxes, id: NodeId) -> Result<Rect> {
     bounds_in_perspective(n, symbols).ok_or_else(|| EngineError::Other("the object has no geometry".into()))
 }
 
-/// The ends of the line or arc `id` that `command` drew: its first two anchors, which a drag puts on
-/// the press and the pointer whichever way it goes. `None` for the other shapes, and for a line or
-/// an arc with both ends on one point, as near as [`PerspectiveGrid::attach_ends_homography`] tells.
+/// The ends of the line or arc `id` that `command` drew: its first two anchors, which are where the
+/// command's params put them whichever way it runs. `None` for the other shapes, and for a line or
+/// an arc whose ends are too close for [`PerspectiveGrid::attach_ends_homography`] to tell a direction.
 fn drawn_ends(d: &Document, id: NodeId, command: &str) -> Option<[Point; 2]> {
     if !matches!(command, "shape.line" | "shape.arc") {
         return None;
@@ -774,9 +774,13 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
     // of its box, as a drag up or to the left shows.
     let map = match (map, drawn_ends(&s.doc()?.doc, id, &command)) {
         (None, Some(ends)) => {
-            // The turn of the axes an arc was drawn along (Constrain Angle); a line has none.
-            let rotation = params.get("rotation").and_then(Value::as_f64).unwrap_or(0.0);
-            Some(g.attach_ends_homography(plane, ends, rotation, snap).ok_or_else(object_beyond_horizon)?)
+            let run = if command == "shape.line" {
+                DrawnRun::Line
+            } else {
+                // The turn of the axes the arc was drawn along (Constrain Angle).
+                DrawnRun::Arc { rotation: params.get("rotation").and_then(Value::as_f64).unwrap_or(0.0) }
+            };
+            Some(g.attach_ends_homography(plane, ends, run, snap).ok_or_else(object_beyond_horizon)?)
         }
         (map, _) => map,
     };
@@ -789,7 +793,8 @@ fn draw_on_plane(s: &mut Session, req: DrawRequest) -> Result<Value> {
         "Draw in Perspective",
         |d, _| {
             // A dragged shape keeps the two corners it was dragged between; with `snap`, a corner
-            // within a quarter cell of a gridline moves onto it.
+            // within a quarter cell of a gridline moves onto it, unless the other corner is as near
+            // the same one: then the shape keeps its size.
             let map = match map {
                 Some(m) => m,
                 None => g.attach_homography(plane, bounds_of(d, &symbols, id)?, snap).ok_or_else(object_beyond_horizon)?,
