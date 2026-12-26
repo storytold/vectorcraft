@@ -347,7 +347,9 @@ fn a_canceled_wait_for_import_options_leaves_the_closed_version_listed() {
     run(&mut app, "file.cancelOpen", json!({}));
     assert!(app.import_opens.is_empty());
 
-    io::open_path_with(&mut app, &path, &json!({"page": 1})).unwrap();
+    // With one page there is nothing to ask about it.
+    std::fs::write(&path, vectorcraft_testkit::pdf::pdf(&[page()], None)).unwrap();
+    io::open_path_with(&mut app, &path, &json!({})).unwrap();
     assert_eq!(titles(&app).len(), 1);
     assert_eq!(listed(&app), ["a.ai"]);
 }
