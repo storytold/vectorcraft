@@ -24,7 +24,8 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::links::hash_bytes;
-use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for};
+use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, key_for, unread_links};
+use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
 use vectorcraft_pdf::CropTo;
 
@@ -443,43 +444,70 @@ fn read_source(
     // Resolving its links depends on where the file is and on what the caller may read, so a hit
     // needs the same path, and nothing is shared with or from a confined (automation) caller.
     let confined = crate::file_access::current().is_some();
-    if !confined && let Some((_, mut s)) = lock_memo().iter().find(|(at, s)| s.key == key && at.as_deref() == path).cloned() {
-        // The same bytes: the copy given is kept instead, so the pages that share it go on sharing.
+    let kept = if confined { None } else { lock_memo().iter().find(|m| m.is_of(&key, path)).cloned() };
+    // The same bytes, which the documents that place the file go on sharing.
+    let kept_bytes = kept.as_ref().map(|m| m.source.blob.bytes.clone());
+    let kept_unread = kept.as_ref().map(|m| m.unread);
+    // Inks read under other color settings show other colors: the file is read again.
+    if let Some(Remembered { mut source, inks, .. }) = kept
+        && inks.as_ref().is_none_or(|inks| !inks.changed(&vectorcraft_color::cms::active()))
+    {
+        // The copy given is kept instead, so the pages that share it go on sharing.
         if let Some(b) = shared {
-            s.blob.bytes = b.clone();
+            source.blob.bytes = b.clone();
         }
         vectorcraft_doc::cancel::check()?;
-        return Ok(s);
+        // The caller depends on the color settings of the read, as when it is made now.
+        if let Some(inks) = &inks {
+            note_inks(inks);
+        }
+        return Ok(source);
     }
-    let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
-    // Primed reads are the same as reads through the loader.
-    let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
-    let (doc, art) = doc.read_with_open_fills_hidden(art);
-    let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
-    let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
-    let shown = PlacedDocument {
-        link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
-        key: key.clone(),
-        bounding,
-        page_box,
-        width: a.frame.width(),
-        height: a.frame.height(),
-        xf: Affine::IDENTITY,
-        placement: PlacementOptions::default(),
-    };
-    blob.proxy = preview(&doc, &art, a.frame).map(Arc::new);
-    let (color_mode, editing_data) = (doc.color_mode, a.editing_data);
-    // Drawing it needn't read it again.
-    vectorcraft_doc::cancel::check()?;
-    vectorcraft_doc::placed_document::prime(&shown, blob.bytes.clone(), (doc, art, a.frame));
-    let s = Source { blob, key, page_box, frame: a.frame, warnings: a.warnings, color_mode, editing_data };
-    if !confined {
+    // What the preview shows can depend on more settings than the art: it draws the files placed in
+    // this one too.
+    let (read, inks) = watch_inks(|| -> Result<(Source, usize)> {
+        // Primed reads are the same as reads through the loader.
+        let (art, inks) = watch_inks(|| -> Result<_> {
+            let a = opened_document_art(name, (bytes, opened, shared.is_some()), Some(LinkBase::file(path)), page, bounding, page_box, cmd)?;
+            let (doc, art) = for_drawing(a.doc, group(a.nodes, a.clip));
+            let (doc, art) = doc.read_with_open_fills_hidden(art);
+            Ok((doc, art, a.frame, a.warnings, a.editing_data))
+        });
+        let (doc, art, frame, warnings, editing_data) = art?;
+        let bytes = shared.cloned().or(kept_bytes).unwrap_or_else(|| Arc::new(bytes.to_vec()));
+        let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
+        let shown = PlacedDocument {
+            link: LinkInfo { page: Some(page), ..LinkInfo::new(path.unwrap_or(name)) },
+            key: key.clone(),
+            bounding,
+            page_box,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: PlacementOptions::default(),
+        };
+        let (color_mode, unread) = (doc.color_mode, unread_links(&doc));
+        // Drawing it needn't read it again. The preview shows what drawing it does.
+        vectorcraft_doc::cancel::check()?;
+        let read = vectorcraft_doc::placed_document::prime_with_inks(&shown, blob.bytes.clone(), inks, (doc, art, frame));
+        blob.proxy = preview(&read.doc, &read.art, frame).map(Arc::new);
+        vectorcraft_doc::cancel::check()?;
+        Ok((Source { blob, key, page_box, frame, warnings, color_mode, editing_data }, unread))
+    });
+    if let Some(inks) = &inks {
+        note_inks(inks);
+    }
+    let (s, unread) = read?;
+    // When a file that this one links to can't be read any more, the read that shows it stays
+    // remembered.
+    if !confined && kept_unread.is_none_or(|kept| unread <= kept) {
         let mut m = lock_memo();
         vectorcraft_doc::cancel::check()?;
+        m.retain(|m| !m.is_of(&s.key, path));
         if m.len() >= MEMO_SIZE {
             m.remove(0);
         }
-        m.push((path.map(str::to_string), s.clone()));
+        m.push(Remembered { path: path.map(str::to_string), inks, unread, source: s.clone() });
     }
     Ok(s)
 }
@@ -487,10 +515,28 @@ fn read_source(
 /// The most files remembered.
 const MEMO_SIZE: usize = 32;
 
-/// Files read lately for placing, by key.
-static MEMO: std::sync::Mutex<Vec<(Option<String>, Source)>> = std::sync::Mutex::new(Vec::new());
+/// A file read for placing.
+#[derive(Clone)]
+struct Remembered {
+    /// Where the file is: its links are found from there.
+    path: Option<String>,
+    /// The color settings that inks became RGB through, in its art or its preview ([`watch_inks`]).
+    inks: Option<InkSource>,
+    /// How many of its linked files show their stored previews ([`unread_links`]).
+    unread: usize,
+    source: Source,
+}
 
-fn lock_memo() -> std::sync::MutexGuard<'static, Vec<(Option<String>, Source)>> {
+impl Remembered {
+    fn is_of(&self, key: &str, path: Option<&str>) -> bool {
+        self.source.key == key && self.path.as_deref() == path
+    }
+}
+
+/// Files read lately for placing, at most one read of each key and path.
+static MEMO: std::sync::Mutex<Vec<Remembered>> = std::sync::Mutex::new(Vec::new());
+
+fn lock_memo() -> std::sync::MutexGuard<'static, Vec<Remembered>> {
     // Entries are only pushed and removed: a panic while held leaves it whole.
     MEMO.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

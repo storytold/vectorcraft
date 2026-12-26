@@ -197,7 +197,9 @@ struct Shown {
 /// and each shared symbol art once ([`first_seen`]). Placement metadata is hashed for each symbol
 /// reference. `shown` records the type, placed files, reads,
 /// such images and plug-in effects found, counting a placed file as one that can hold plug-in
-/// effects. Symbols are found by name in `symbols`.
+/// effects. Symbols are found by name in `symbols`. A placed file whose read shows inks in the colors
+/// of other color settings is read again first
+/// ([`vectorcraft_doc::placed_document::read_in_active_colors`]).
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
     let doc = symbols.document();
     let mut todo = vec![];
@@ -235,6 +237,10 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
             }
             match &c.kind {
                 NodeKind::PlacedDocument(p) => {
+                    // A prepared document draws the reads it holds.
+                    if !doc.prepared_placement(&p.key) {
+                        vectorcraft_doc::placed_document::read_in_active_colors(p);
+                    }
                     let (read, scoped_brushes) = p.art_read(Some(doc));
                     read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
                     // The art is the crossed box instead in some Outline frames.

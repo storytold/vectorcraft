@@ -59,18 +59,28 @@ fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> 
 pub fn cmyk_source(icc: Option<&[u8]>) -> Arc<Cms> {
     let active = vectorcraft_color::cms::active();
     let own = icc.filter(|icc| crate::cmyk::valid_icc(icc, *b"CMYK")).and_then(|icc| active.with_cmyk_icc(icc).ok());
+    note_inks(&match &own {
+        Some(_) => InkSource { settings: None, own_bpc: Some(active.settings().bpc) },
+        None => InkSource { settings: Some(Arc::clone(&active)), own_bpc: None },
+    });
+    own.map_or(active, Arc::new)
+}
+
+/// Adds `inks` to what [`watch_inks`] notes on this thread: art read earlier, used now in place of a
+/// new read, whose inks became RGB through them. Nothing outside a watch.
+pub fn note_inks(inks: &InkSource) {
     WATCHED.with(|watched| {
         // One read can turn the inks of several files into RGB, each through a space of its own.
         if let Some(noted) = watched.borrow_mut().as_mut() {
             let noted = noted.get_or_insert_default();
-            if own.is_some() {
-                noted.own_bpc.get_or_insert(active.settings().bpc);
-            } else {
-                noted.settings.get_or_insert_with(|| Arc::clone(&active));
+            if let Some(settings) = &inks.settings {
+                noted.settings.get_or_insert_with(|| Arc::clone(settings));
+            }
+            if let Some(bpc) = inks.own_bpc {
+                noted.own_bpc.get_or_insert(bpc);
             }
         }
     });
-    own.map_or(active, Arc::new)
 }
 
 /// The color settings a read turned ink amounts into RGB with ([`watch_inks`]).
@@ -84,6 +94,11 @@ pub struct InkSource {
 }
 
 impl InkSource {
+    /// Inks that went through `cms`, both through its CMYK space and through a profile of their file.
+    pub(crate) fn through(cms: Arc<Cms>) -> Self {
+        Self { own_bpc: Some(cms.settings().bpc), settings: Some(cms) }
+    }
+
     /// Would some of the inks become other colors in the color settings `now`? For those that went
     /// through their file's own profile, only black-point compensation counts.
     pub fn changed(&self, now: &Cms) -> bool {
@@ -96,9 +111,9 @@ std::thread_local! {
     static WATCHED: RefCell<Option<Option<InkSource>>> = const { RefCell::new(None) };
 }
 
-/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread: `None`
-/// when it turned no inks into RGB. When it used both the CMYK space of the settings and a profile
-/// of a file, both are noted.
+/// Runs `read` → its result, and the color settings [`cmyk_source`] gave it on this thread, or
+/// [`note_inks`] added: `None` when it turned no inks into RGB. When it used both the CMYK space of
+/// the settings and a profile of a file, both are noted. A watch around this one is not told.
 pub fn watch_inks<R>(read: impl FnOnce() -> R) -> (R, Option<InkSource>) {
     /// Puts back what was noted around this call, when it returns or unwinds.
     struct Restore(Option<Option<InkSource>>);
@@ -335,6 +350,24 @@ mod tests {
             assert!(!noted.changed(&settings(cms::DEVICE_CMYK, true)), "{tags:?}: the same settings");
             let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| noted.changed(&settings(cmyk, bpc)));
             assert_eq!(changed, changes, "{tags:?}");
+        }
+    }
+
+    /// Art read earlier depends on the same settings where it is used again: a watch told of its inks
+    /// notes the CMYK space and the compensation they went through, and only its own watch does.
+    #[test]
+    fn a_watch_told_of_inks_read_earlier_notes_their_settings() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let own = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        for (icc, changes) in [(None, [false, true]), (Some(&own[..]), [true, false])] {
+            let read = || watch_inks(|| drop(cmyk_source(icc))).1;
+            let (kept, around) = cms::with_active(settings(cms::DEVICE_CMYK, true), || watch_inks(read));
+            let kept = kept.unwrap();
+            assert!(around.is_none(), "a watch around another is not told");
+            let ((), told) = cms::with_active(settings(cms::GENERIC_CMYK, true), || watch_inks(|| note_inks(&kept)));
+            let told = told.unwrap();
+            let changed = [(cms::DEVICE_CMYK, false), (cms::FOGRA51_CMYK, true)].map(|(cmyk, bpc)| told.changed(&settings(cmyk, bpc)));
+            assert_eq!(changed, changes, "its own profile: {}", icc.is_some());
         }
     }
 

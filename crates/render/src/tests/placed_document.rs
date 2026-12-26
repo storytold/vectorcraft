@@ -2548,6 +2548,53 @@ fn placed_bitmaps_follow_profile_generation() {
     assert!(cms::unregister_icc(&profile.name));
 }
 
+/// While an image that a placed file links to is gone, the bitmap for new color settings shows the art
+/// of the earlier read. Once a read has found the image, the bitmap is drawn again.
+#[test]
+fn a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back() {
+    if !super::in_own_process("tests::placed_document::a_bitmap_of_earlier_art_is_drawn_again_once_the_linked_file_is_back") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::{cmyk_source, watch_inks};
+    let _serial = serial();
+    let key = "placed-link-back";
+    let d = doc_with(key, b"link back");
+    let bytes = d.images.get(key).unwrap().bytes.clone();
+    let node = placed_node(50, key, 40.0, 20.0, Affine::IDENTITY);
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("a placed document") };
+    let [first, second, third] = [cms::GENERIC_CMYK, cms::DEVICE_CMYK, cms::FOGRA51_CMYK]
+        .map(|cmyk| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap()));
+    // Reads the file in `settings` as a page of `color`, showing the stored preview of an image that is `gone`.
+    let read_in = |settings: &Arc<cms::Cms>, color: Color, gone: bool| {
+        cms::with_active(settings.clone(), || {
+            let ((), inks) = watch_inks(|| drop(cmyk_source(None)));
+            let mut file = Document::new(40.0, 20.0);
+            if gone {
+                let mut blob = ImageBlob::new("image/png", vec![1]);
+                blob.proxy = Some(blob.bytes.clone());
+                file.images.insert("gone".into(), blob);
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let page = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+            vectorcraft_doc::placed_document::prime_with_inks(p, bytes.clone(), inks, (file, page, frame));
+        });
+    };
+    let shown = || {
+        cms::with_active(second.clone(), || {
+            render(&d, true);
+            settle();
+            render(&d, true).pixel(50, 30)
+        })
+    };
+    read_in(&first, Color::BLACK, false);
+    read_in(&second, Color::WHITE, true);
+    assert_eq!(shown(), [0, 0, 0, 255], "the art of the earlier read");
+    read_in(&third, Color::WHITE, false);
+    read_in(&second, Color::WHITE, false);
+    assert_eq!(shown(), [255; 4], "the art of the new read");
+}
+
 /// Display placement preserves the source mode used by pixel effects, including its fourth channel.
 #[test]
 fn placed_bitmaps_keep_the_source_effect_color_mode() {

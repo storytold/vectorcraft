@@ -352,6 +352,81 @@ fn placed_eps_files_included_open_work_is_bounded() {
     assert!(drawings > 0 && checks > 0, "both read paths were exercised");
 }
 
+/// Saves a document linking to an image at `card`: one that has see-through inks, which became RGB as
+/// it was read, when `inks`, and else an RGB one.
+fn card_with_image(dir: &Folder, card: &str, inks: bool) {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write as tiff};
+    let photo = dir.file(if inks { "inks.tif" } else { "rgb.png" });
+    if inks {
+        let data = [0u8, 255, 0, 0, 128].repeat(300 * 20);
+        let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+        let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None };
+        write(&photo, &tiff(&image, &layout).unwrap());
+    } else {
+        write(&photo, &crate::tests_links::png(300, 20, RED));
+    }
+    let mut s = session();
+    crate::tests_links::place(&mut s, &photo);
+    save(&mut s, card);
+}
+
+/// A file is read for placing and for drawing once in each color settings that show its inks in other
+/// colors, and once for all settings when it shows no such inks. Each read, kept ones too, tells the
+/// settings that its inks went through, and all of them share one copy of the file's bytes.
+#[test]
+fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
+    use std::sync::Arc;
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::placed_document::read;
+    use vectorcraft_doc::source_icc::watch_inks;
+    use vectorcraft_doc::{LinkInfo, PageBox};
+
+    let dir = Folder::new("placed-ink-settings");
+    let all = [cms::DEVICE_CMYK, cms::GENERIC_CMYK, cms::FOGRA51_CMYK].map(|cmyk| cms::for_document(None, Some(cmyk)));
+    let drawn = || crate::cmd::place::document::DOCUMENT_READS.with(std::cell::Cell::get);
+    for inks in [true, false] {
+        let card = dir.file(if inks { "inks.vectorcraft" } else { "rgb.vectorcraft" });
+        card_with_image(&dir, &card, inks);
+        let bytes = std::fs::read(&card).unwrap();
+        let place = || cmd::place::document::source(&card, &bytes, Some(&card), 1, false, PageBox::Crop, "file.place").unwrap();
+        // The last settings twice: the second time from what is remembered.
+        let sources = [0, 1, 2, 2].map(|i| cms::with_active(all[i].clone(), || watch_inks(place)));
+        for ((_, noted), i) in sources.iter().zip([0, 1, 2, 2]) {
+            let changed = noted.as_ref().map(|noted| all.each_ref().map(|now| noted.changed(now)));
+            assert_eq!(changed, inks.then(|| [i != 0, i != 1, i != 2]), "inks {inks}: placed in settings {i}");
+        }
+        let [first, second, third, again] = sources.map(|(source, _)| source);
+        assert_eq!(first.blob.proxy != second.blob.proxy, inks, "the preview shows the inks of its settings");
+        assert_eq!(third.blob.proxy, again.blob.proxy);
+        let shared = [&second, &third, &again].map(|s| Arc::ptr_eq(&s.blob.bytes, &first.blob.bytes));
+        assert_eq!(shared, [true; 3], "one copy of the bytes");
+
+        let p = PlacedDocument {
+            link: LinkInfo { page: Some(1), ..LinkInfo::new(&card) },
+            key: first.key.clone(),
+            bounding: false,
+            page_box: first.page_box,
+            width: first.frame.width(),
+            height: first.frame.height(),
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let before = drawn();
+        let show = |cms: &Arc<cms::Cms>| cms::with_active(cms.clone(), || watch_inks(|| read(&p, &first.blob.bytes).unwrap()));
+        let shown = [0, 1, 2, 0, 1, 2].map(|i| show(&all[i]));
+        assert_eq!(drawn() - before, 0, "inks {inks}: placing it kept a read for each settings");
+        assert_eq!(Arc::ptr_eq(&shown[0].0, &shown[1].0), !inks, "inks {inks}: art of its own for other colors");
+        for (i, (_, noted)) in shown.iter().enumerate() {
+            let changed = noted.as_ref().map(|noted| all.each_ref().map(|now| noted.changed(now)));
+            assert_eq!(changed, inks.then(|| [i % 3 != 0, i % 3 != 1, i % 3 != 2]), "inks {inks}: shown in settings {}", i % 3);
+        }
+        let other = cms::for_document(None, Some(cms::FOGRA52_CMYK));
+        let [new, kept] = [show(&other), show(&other)];
+        assert_eq!(drawn() - before, usize::from(inks), "inks {inks}: read again for other colors alone");
+        assert!(Arc::ptr_eq(&new.0, &kept.0));
+    }
+}
+
 #[test]
 fn a_canceled_placement_does_not_cache_art_with_an_unresolved_pdf() {
     use vectorcraft_doc::cancel::{self, CancelToken};

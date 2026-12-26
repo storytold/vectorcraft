@@ -19,7 +19,7 @@
 //! other stop there, showing their previews).
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -27,9 +27,11 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
 
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, Paint, Swatch};
 
+use crate::source_icc::{InkSource, note_inks, watch_inks};
 use crate::symbol_nine_slice::{keeps_slices, shown_symbols};
 use crate::{
     Appearance, AppearanceItem, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PatternDef, PlacementOptions, Symbol, SymbolNineSlice,
@@ -767,6 +769,9 @@ const CACHE_SIZE: usize = 64;
 /// Past [`CACHE_SIZE`], the most bytes of files kept read (their own sizes, standing for what
 /// reading them holds).
 const CACHE_BYTES: usize = 256 << 20;
+/// The most reads kept of one file whose inks become RGB, each under other color settings: open
+/// documents with different CMYK profiles can show it side by side.
+const COLOR_READS: usize = 4;
 
 /// A placed document's file read: the art it shows, ready to draw with its own resources.
 #[derive(Clone, Debug, PartialEq)]
@@ -787,6 +792,48 @@ pub struct ReadDocument {
     /// ([`PlacedSwatchLinks`]). `art` is drawn with the swatches of `doc`.
     linked: Option<Arc<Node>>,
     named: NamedResources,
+    inks: ReadInks,
+}
+
+/// The color settings that inks became RGB through as a file was read ([`watch_inks`]), with the
+/// placed document it was read for, so that other settings can read it again
+/// ([`read_in_active_colors`]). `None` when the art shows no such inks, and for a preview. The art
+/// tells two reads apart: they are equal whatever is noted here.
+#[derive(Clone, Default)]
+struct ReadInks {
+    through: Option<Arc<(PlacedDocument, InkSource)>>,
+    /// The art of an earlier read, for settings that a file it links to was gone for ([`Cache::insert`]).
+    stand_in: bool,
+}
+
+impl ReadInks {
+    fn new(p: &PlacedDocument, inks: Option<InkSource>) -> Self {
+        Self { through: inks.map(|inks| Arc::new((p.clone(), inks))), stand_in: false }
+    }
+
+    /// Would some of the inks become other colors in the color settings `now`?
+    fn changed(&self, now: &Cms) -> bool {
+        self.through.as_ref().is_some_and(|read| read.1.changed(now))
+    }
+
+    /// Tells the watch on this thread ([`watch_inks`]) of the inks.
+    fn note(&self) {
+        if let Some(read) = &self.through {
+            note_inks(&read.1);
+        }
+    }
+}
+
+impl PartialEq for ReadInks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for ReadInks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadInks").field("any", &self.through.is_some()).field("stand_in", &self.stand_in).finish()
+    }
 }
 
 /// The resources of a read file under the names its placed art asks for ([`RESOURCE_PREFIX`]), made
@@ -887,6 +934,7 @@ impl Document {
             doc: Arc::new(doc),
             linked: None,
             named: Default::default(),
+            inks: Default::default(),
         };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
     }
@@ -1172,9 +1220,17 @@ struct Entry {
     used: u64,
 }
 
+/// How many of the linked files in the document `d` of a placed file show their stored previews: they
+/// could not be read when it was.
+pub fn unread_links(d: &Document) -> usize {
+    d.images.values().filter(|b| b.is_proxy()).count()
+}
+
+/// Reads by key and whether they are the preview's. None of the lists is empty. The reads in a list
+/// of more than one had inks become RGB, each to other colors ([`ReadInks`]).
 #[derive(Default)]
 struct Cache {
-    entries: std::collections::HashMap<(String, bool), Entry>,
+    entries: std::collections::HashMap<(String, bool), Vec<Entry>>,
     clock: u64,
 }
 
@@ -1190,39 +1246,104 @@ pub fn reads_revision() -> u64 {
     READS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many times a read found the files again that earlier art stood in for ([`stand_ins_revision`]).
+static STAND_INS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A number that changes whenever a read takes the place of art kept from an earlier read while a linked
+/// file was gone, so that what was drawn from that art is drawn again.
+pub fn stand_ins_revision() -> u64 {
+    STAND_INS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn cache() -> MutexGuard<'static, Cache> {
     // A panic while the cache was held leaves it whole (entries are only inserted and removed).
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Cache {
-    /// The read of `key` (its preview's when `preview`; made from `bytes` when given), marked used.
+    /// The read of `key` (its preview's when `preview`) that shows its inks in the active color
+    /// settings, marked used. With `bytes`, only one made from them. Without, the read used last
+    /// when none shows its inks so.
     fn get(&mut self, key: &str, preview: bool, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
         self.clock += 1;
         let clock = self.clock;
-        let e = self.entries.get_mut(&(key.to_string(), preview))?;
-        if bytes.is_some_and(|b| !Arc::ptr_eq(&e.e.bytes, b)) {
-            return None;
-        }
-        e.used = clock;
-        Some(e.e.clone())
+        let kept = self.entries.get_mut(&(key.to_string(), preview))?;
+        let now = LazyCell::new(cms::active);
+        let shows = |x: &Entry| x.e.inks.through.is_none() || !x.e.inks.changed(&now);
+        let x = match (kept.iter().position(|x| bytes.is_none_or(|b| Arc::ptr_eq(&x.e.bytes, b)) && shows(x)), bytes) {
+            (Some(i), _) => kept.get_mut(i),
+            (None, None) => kept.iter_mut().max_by_key(|x| x.used),
+            (None, Some(_)) => None,
+        }?;
+        x.used = clock;
+        Some(x.e.clone())
     }
 
-    fn insert(&mut self, e: Arc<ReadDocument>) {
+    /// Keep `e`, made in the active color settings, in place of the reads of its key that show the
+    /// same colors → the read to use. When a file that it links to can't be read any more, so that it
+    /// shows a small preview which the read used last of the same bytes doesn't, that is the art of the
+    /// read used last, for these settings until a read finds the files again.
+    fn insert(&mut self, mut e: Arc<ReadDocument>) -> Arc<ReadDocument> {
         READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
-        self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
+        let kept = self.entries.entry((e.key.clone(), e.preview)).or_default();
+        // The same bytes alone: a caller that may not read a linked file has a copy of its own.
+        let last = kept.iter().max_by_key(|x| x.used).map(|x| &x.e);
+        let last = last.filter(|last| Arc::ptr_eq(&last.bytes, &e.bytes) && unread_links(&last.doc) < unread_links(&e.doc));
+        let earlier = last.map(|last| match &last.inks.through {
+            Some(shown) => {
+                let through = Arc::new((shown.0.clone(), InkSource::through(cms::active())));
+                Arc::new(ReadDocument { inks: ReadInks { through: Some(through), stand_in: true }, ..(**last).clone() })
+            }
+            // It shows no inks of its own, so it is right for all settings.
+            None => last.clone(),
+        });
+        let found = earlier.is_none();
+        e = earlier.unwrap_or(e);
+        if found && kept.iter().any(|x| x.e.inks.stand_in) {
+            STAND_INS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let now = e.inks.through.is_some().then(cms::active);
+        kept.retain(|x| !(found && x.e.inks.stand_in) && now.as_ref().is_some_and(|now| x.e.inks.changed(now)));
+        while kept.len() >= COLOR_READS
+            && let Some(oldest) = kept.iter().enumerate().min_by_key(|(_, x)| x.used).map(|(i, _)| i)
+        {
+            kept.remove(oldest);
+        }
+        kept.push(Entry { e: e.clone(), used: self.clock });
         // The least recently used go while over both limits.
-        let mut total: usize = self.entries.values().map(|x| x.e.bytes.len()).sum();
-        while self.entries.len() > CACHE_SIZE && total > CACHE_BYTES {
-            let Some(k) = self.entries.iter().min_by_key(|(_, x)| x.used).map(|(k, _)| k.clone()) else { break };
-            if let Some(x) = self.entries.remove(&k) {
-                total = total.saturating_sub(x.e.bytes.len());
+        let mut count: usize = self.entries.values().map(Vec::len).sum();
+        let mut total: usize = self.entries.values().flatten().map(|x| x.e.bytes.len()).sum();
+        while count > CACHE_SIZE && total > CACHE_BYTES {
+            let all = self.entries.iter().flat_map(|(k, kept)| kept.iter().map(move |x| (k, x.used)));
+            let Some((k, used)) = all.min_by_key(|(_, used)| *used).map(|(k, used)| (k.clone(), used)) else { break };
+            let Some(kept) = self.entries.get_mut(&k) else { break };
+            kept.retain(|x| {
+                let goes = x.used == used;
+                if goes {
+                    count -= 1;
+                    total = total.saturating_sub(x.e.bytes.len());
+                }
+                !goes
+            });
+            if kept.is_empty() {
+                self.entries.remove(&k);
             }
         }
+        e
     }
 
-    /// Let go of the read of `key` (its preview's when `preview`).
+    /// The reads used last of the file of `key` and of those placed in it, for each that no read
+    /// kept shows in the color settings `now`.
+    fn outdated(&self, key: &str, now: &Cms) -> Vec<Arc<ReadDocument>> {
+        let nested = prefix(key);
+        let kept = self.entries.iter().filter(|(_, kept)| kept.iter().all(|x| x.e.inks.changed(now)));
+        kept.filter(|((k, _), _)| k == key || k.contains(&nested))
+            .filter_map(|(_, kept)| kept.iter().max_by_key(|x| x.used).map(|x| x.e.clone()))
+            .collect()
+    }
+
+    /// Let go of the reads of `key` (its preview's when `preview`).
     fn remove(&mut self, key: &str, preview: bool) {
         if self.entries.remove(&(key.to_string(), preview)).is_some() {
             READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1233,15 +1354,21 @@ impl Cache {
 /// `p`'s file (`bytes`) read, from the cache when it was read already: what the renderer draws a
 /// placed document from. `None` when it can't be read, no loader is registered, or an open check
 /// uses [`with_previews`].
+///
+/// Inks that can't be kept become RGB through the active color settings as the file is read. Such a
+/// file is read again in settings that show those inks in other colors, and the reads for several
+/// settings are kept. A watch on this thread ([`watch_inks`]) is told of them, for a kept read too.
 pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
     if PREVIEWS_ONLY.with(std::cell::Cell::get) {
         return None;
     }
     if let Some(e) = prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
+        e.inks.note();
         return Some(e);
     }
     let loader = LOADER.get()?;
-    let (doc, art, frame) = loader(p, bytes)?;
+    let (loaded, inks) = watch_inks(|| loader(p, bytes));
+    let (doc, art, frame) = loaded?;
     let e = Arc::new(ReadDocument {
         key: p.key.clone(),
         preview: false,
@@ -1251,11 +1378,32 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
         doc: Arc::new(doc),
         linked: None,
         named: Default::default(),
+        inks: ReadInks::new(p, inks),
     });
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
+    let e = cache.insert(e);
+    e.inks.note();
     Some(e)
+}
+
+/// Reads the file of `p` again, and the files placed in it, when each read kept of it has inks that
+/// the active color settings show in other colors. [`read_cached`] gives the read used last until
+/// then. For a renderer about to make the art of an effect or a live object from it. The bytes of
+/// the read kept are used, and a file not read yet is left so.
+pub fn read_in_active_colors(p: &PlacedDocument) {
+    if crossed() {
+        return;
+    }
+    let now = cms::active();
+    let outdated = cache().outdated(&p.key, &now);
+    for old in outdated {
+        if let Some(shown) = &old.inks.through {
+            // The links of `p` are found from where `p` says its file is. The old read stays in use when
+            // the file can't be read now.
+            let _ = read(if old.key == p.key { p } else { &shown.0 }, &old.bytes);
+        }
+    }
 }
 
 /// Read the saved preview, whether its bytes are stored directly or beside the full file.
@@ -1294,11 +1442,11 @@ fn read_preview(key: &str, frame: Rect, bytes: &Arc<Vec<u8>>) -> Option<Arc<Read
         doc: Arc::new(doc),
         linked: None,
         named: Default::default(),
+        inks: Default::default(),
     });
     let mut cache = cache();
     crate::cancel::check().ok()?;
-    cache.insert(e.clone());
-    Some(e)
+    Some(cache.insert(e))
 }
 
 thread_local! {
@@ -1365,7 +1513,9 @@ impl Drop for BrushOwners {
     }
 }
 
-/// `p`'s file as read already (else its preview's), without reading it.
+/// `p`'s file as read already (else its preview's), without reading it. When the inks of every read
+/// kept show other colors in the active color settings, the read used last
+/// ([`read_in_active_colors`]).
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
     read_cached_key(&p.key)
 }
@@ -1385,7 +1535,8 @@ fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     })
 }
 
-/// `p`'s full file as read already from these exact `bytes`, without reading or parsing it.
+/// `p`'s full file as read already from these exact `bytes`, without reading or parsing it. A read
+/// whose inks show other colors in the active color settings does not count.
 /// A preview has different bytes and is deliberately excluded. Callers must sample the preview
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
@@ -1393,9 +1544,21 @@ pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
-/// drawing it doesn't read it again.
-pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {
-    cache().insert(Arc::new(ReadDocument {
+/// drawing it doesn't read it again. None of its inks became RGB as it was read.
+pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, read: (Document, Node, Rect)) {
+    prime_with_inks(p, bytes, None, read);
+}
+
+/// [`prime`] a read whose inks became RGB through the color settings `inks` ([`watch_inks`]): it is
+/// read again in settings that show them in other colors. A watch on this thread is told of them, as
+/// by [`read`]. → The read kept, which is an earlier one when a file that this one links to is gone.
+pub fn prime_with_inks(
+    p: &PlacedDocument,
+    bytes: Arc<Vec<u8>>,
+    inks: Option<InkSource>,
+    (doc, art, frame): (Document, Node, Rect),
+) -> Arc<ReadDocument> {
+    let kept = cache().insert(Arc::new(ReadDocument {
         key: p.key.clone(),
         preview: false,
         bytes,
@@ -1404,7 +1567,10 @@ pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Docume
         doc: Arc::new(doc),
         linked: None,
         named: Default::default(),
+        inks: ReadInks::new(p, inks),
     }));
+    kept.inks.note();
+    kept
 }
 
 /// The id the read art's own nodes take (their object's, once expanded).
@@ -2694,6 +2860,7 @@ mod tests {
             doc: Arc::new(source),
             linked: None,
             named: Default::default(),
+            inks: Default::default(),
         });
         let mut doc = Document::new(100.0, 100.0);
         Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
@@ -2773,6 +2940,7 @@ mod tests {
                 doc: Arc::new(source),
                 linked: None,
                 named: Default::default(),
+                inks: Default::default(),
             });
             let mut doc = Document::new(100.0, 100.0);
             Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
@@ -2961,6 +3129,7 @@ mod tests {
             doc: Arc::new(file),
             linked: None,
             named: Default::default(),
+            inks: Default::default(),
         };
         let mut d = Document::new(200.0, 200.0);
         for (key, bytes) in [("kept", "kept"), ("clash", "other"), ("clash 2", "clash"), ("unused", "other"), ("photo", "photo")] {
@@ -3067,6 +3236,71 @@ mod tests {
             let key = format!("{}pixel", prefix(&child.key));
             assert!(bitmap.images.contains_key(&key), "bitmap output reads {key}");
         }
+    }
+
+    /// A file whose inks became RGB is kept read for the four color settings used last, and one
+    /// without such inks once for all of them. Settings it isn't kept for get the read used last
+    /// where nothing can be read, and so do those it is read for while an image it links to is gone.
+    #[test]
+    fn a_file_is_kept_read_for_the_color_settings_used_last() {
+        let settings = |cmyk: &str, bpc| Arc::new(Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), bpc, ..Default::default() }).unwrap());
+        let all = [
+            settings(cms::DEVICE_CMYK, true),
+            settings(cms::GENERIC_CMYK, true),
+            settings(cms::FOGRA51_CMYK, true),
+            settings(cms::FOGRA51_CMYK, false),
+            settings(cms::FOGRA52_CMYK, true),
+        ];
+        let p = placed("ink-settings");
+        let bytes = Arc::new(b"ink settings".to_vec());
+        let read = || (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        let kept = || all.each_ref().map(|cms| cms::with_active(cms.clone(), || read_cached_file(&p, &bytes)));
+        for cms in &all {
+            cms::with_active(cms.clone(), || {
+                let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+                prime_with_inks(&p, bytes.clone(), inks, read());
+            });
+        }
+
+        let by_settings = kept();
+        assert_eq!(by_settings.each_ref().map(Option::is_some), [false, true, true, true, true]);
+        let other = cms::with_active(all[0].clone(), || read_cached(&p)).unwrap();
+        assert!(Arc::ptr_eq(&other, by_settings[4].as_ref().unwrap()), "the read used last");
+        assert!(!Arc::ptr_eq(&other, by_settings[1].as_ref().unwrap()), "each settings has its own");
+
+        // An image the file links to can't be read any more: its read shows the preview of the image.
+        let without_image = || {
+            let mut blob = ImageBlob::new("image/png", vec![1]);
+            blob.proxy = Some(blob.bytes.clone());
+            let (mut d, art, frame) = read();
+            d.images.insert("gone".into(), blob);
+            (d, art, frame)
+        };
+        cms::with_active(all[0].clone(), || prime(&p, bytes.clone(), without_image()));
+        let shown = kept();
+        assert_eq!(shown.each_ref().map(Option::is_some), [true, false, true, true, true]);
+        let art = |i: usize| shown[i].as_ref().map(|e| Arc::as_ptr(&e.art));
+        assert_eq!(art(0), Some(Arc::as_ptr(&other.art)), "the art of the read used last");
+        assert_eq!(art(2), by_settings[2].as_ref().map(|e| Arc::as_ptr(&e.art)), "the settings read before keep theirs");
+        // The image is back, so the settings it was gone for read the file again.
+        cms::with_active(all[1].clone(), || {
+            let ((), inks) = watch_inks(|| drop(crate::source_icc::cmyk_source(None)));
+            prime_with_inks(&p, bytes.clone(), inks, read());
+        });
+        assert_eq!(kept().map(|e| e.is_some()), [false, true, true, true, true]);
+        // A copy of the bytes, as a caller that may not read the image has, gets none of that art.
+        let copy = Arc::new(bytes.to_vec());
+        prime(&p, copy.clone(), without_image());
+        assert_eq!(unread_links(&read_cached_file(&p, &copy).unwrap().doc), 1);
+
+        let p = placed("no-ink-settings");
+        prime(&p, bytes.clone(), read());
+        let first = read_cached(&p).unwrap();
+        let same = all.each_ref().map(|cms| cms::with_active(cms.clone(), || read_cached_file(&p, &bytes).is_some_and(|e| Arc::ptr_eq(&e, &first))));
+        assert_eq!(same, [true; 5], "one read without inks");
+        // It stays in use when an image that it links to can't be read any more.
+        prime(&p, bytes.clone(), without_image());
+        assert!(Arc::ptr_eq(&read_cached_file(&p, &bytes).unwrap(), &first), "the read that shows the image");
     }
 
     #[test]
