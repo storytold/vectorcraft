@@ -1540,15 +1540,7 @@ pub(crate) struct RasterBudget {
 
 impl RasterBudget {
     pub(crate) fn new() -> Self {
-        Self {
-            images: MAX_RASTER_IMAGES,
-            pixels: MAX_RASTER_PIXELS,
-            left: 0,
-            strokes_left: 0,
-            patterns_left: 0,
-            effects_left: 0,
-            blends_lost: false,
-        }
+        Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0, strokes_left: 0, patterns_left: 0, effects_left: 0, blends_lost: false }
     }
 
     fn left_counts(&self) -> (usize, usize, usize, usize) {

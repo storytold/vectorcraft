@@ -647,11 +647,8 @@ fn pdf_warns_of_inner_glow_blends_on_translucent_fills_and_strokes() {
             let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
             let (fill, stroke) = if on_fill { (paint, Paint::None) } else { (Paint::None, paint) };
             n.appearance = Appearance::basic(fill, stroke, 6.0).into();
-            let inner = Effect {
-                id: "stylize.innerGlow".into(),
-                params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}),
-                visible: true,
-            };
+            let inner =
+                Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
             if on_fill {
                 n.appearance.fill_mut().unwrap().opacity = opacity;
             } else {
@@ -695,11 +692,8 @@ fn pdf_warns_of_inner_glow_blends_over_soft_edges_and_translucent_characters() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
     use vectorcraft_color::{Gradient, GradientPaint};
 
-    let inner = Effect {
-        id: "stylize.innerGlow".into(),
-        params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}),
-        visible: true,
-    };
+    let inner =
+        Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
     let warns = |d: &Document| export_pdf_with_report(d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST);
     for effect in ["stylize.feather", "blur.gaussian"] {
         for radius in [0, 4] {

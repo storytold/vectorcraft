@@ -26,8 +26,7 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, RasterColorModel,
-    StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 pub(crate) use vectorcraft_render::effects::raster_fx_below;
@@ -1050,9 +1049,8 @@ fn inner_glow_blends(n: &Node) -> bool {
     let see_through = |paint: &Paint| matches!(paint, Paint::Pattern { .. }) || effects::opaque_paint(paint).1.is_some();
     let translucent = |i: &AppearanceItem| i.opacity() < 1.0 || see_through(i.paint());
     // A positive blur or Feather radius leaves the fill or stroke translucent along its edges.
-    let soft_edges = |fx: &[RasterFx]| {
-        fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0))
-    };
+    let soft_edges =
+        |fx: &[RasterFx]| fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius } if *radius > 0.0));
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
         && effects::raster_effects(&n.appearance.effects).iter().any(blends)
     {
@@ -1110,9 +1108,8 @@ fn own_below(n: &Node) -> bool {
 pub(crate) fn splits_for_blends(n: &Node) -> bool {
     let raster = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
     let items = || n.appearance.items.iter().filter(|i| effects::paints(i));
-    let apart = || {
-        items().count() > 1 || items().any(|i| i.blend() != BlendMode::Normal) || !effects::raster_effects(&n.appearance.effects).is_empty()
-    };
+    let apart =
+        || items().count() > 1 || items().any(|i| i.blend() != BlendMode::Normal) || !effects::raster_effects(&n.appearance.effects).is_empty();
     let unpainted = || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && !effects::paints(i) && raster(i));
     loses_row_or_shadow_blend(n)
         && own_below(n)
@@ -1144,8 +1141,7 @@ fn mixes_blends(n: &Node) -> bool {
 /// object change its shadows too, and the group has none.
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
-    effects::raster_effects(own).is_empty()
-        || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
+    effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
 }
 
 /// `n`, a path, a compound path or type, in a group that has the raster effects of `n` itself. The
