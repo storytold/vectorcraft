@@ -130,7 +130,7 @@ impl Objects<'_> {
     /// Whether a tile leaf counts toward the warning. Count art whose contents cannot be determined.
     fn tile_changes(&self, n: &Node) -> bool {
         match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => false,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Mesh(_) => false,
             NodeKind::Image(im) => {
                 let shown = self.doc.shown_image(n, im);
                 if n.extras().colorize.is_some() && self.doc.image_blob(&shown).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize) {
@@ -233,7 +233,7 @@ impl Objects<'_> {
 mod tests {
     use craft_geom::{Affine, BezPath, Point};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, ImageObject, LayerColor};
+    use vectorcraft_doc::{Appearance, CharStyle, GradientMesh, ImageObject, LayerColor, TextObject};
 
     use super::super::compose::Builder;
     use super::*;
@@ -318,8 +318,11 @@ mod tests {
         let skewed = Affine::new([1.0, 0.0, 0.5, 1.0, 150.0, 0.0]);
         let mut distorted = upright(&mut doc, 310.0, "tile");
         distorted.set_image_corners([(320.0, 0.0), (365.0, 0.0), (380.0, 100.0), (350.0, 100.0)].map(Point::from)).unwrap();
+        let mesh = GradientMesh::from_surface(1, 1, &|u, v| Point::new(385.0 + u * 10.0, v * 50.0), &|_, _| Color::BLACK);
+        let mesh = Node::new(doc.alloc_id(), NodeKind::Mesh(mesh));
         let art = vec![
             square,
+            mesh,
             upright(&mut doc, 0.0, "tile"),
             upright(&mut doc, 60.0, "tile"),
             upright(&mut doc, 90.0, "opaque"),
@@ -344,6 +347,10 @@ mod tests {
         assert_eq!(unchanged.map(shown), [false; 7]);
         assert!(shown((345.0, 20.0)), "sheet on the warped frame");
         assert!(!shown((321.0, 40.0)), "sheet on the affine frame outside the quad");
+        assert!(!shown((388.0, 20.0)), "sheet on the mesh");
+        let objects = Objects { doc: &doc, symbols: doc.symbol_boxes(), ids: &ids, options: &options };
+        let text = TextObject::point(Point::ZERO, "Text", CharStyle::default());
+        assert!(!objects.tile_changes(&Node::new(NodeId(1000), NodeKind::Text(Box::new(text)))));
     }
 
     /// Two squares 100 pt apart in a group with `effect`, the second one changed: `(where it was,

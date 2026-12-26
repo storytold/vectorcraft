@@ -511,17 +511,29 @@ fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
 /// Whether a PostScript job, an EPS and a PDF 1.3 of an artboard at `sheet` warn that transparency in
 /// `doc` is flattened.
 fn flattening_warnings(doc: &vectorcraft_doc::Document, sheet: craft_geom::Rect) -> [bool; 3] {
+    flattening_warnings_with(doc, sheet, None)
+}
+
+/// [`flattening_warnings`] with a raster/vector `balance` other than the preset's.
+fn flattening_warnings_with(doc: &vectorcraft_doc::Document, sheet: craft_geom::Rect, balance: Option<f64>) -> [bool; 3] {
+    use crate::cmd::flatten::{FlattenOptions, FlattenerPreset};
     use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
 
     let mut doc = doc.clone();
     doc.artboards[0].rect = sheet;
-    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut saved = vec![];
+    let (mut preset, mut flattener) = ("medium", json!({}));
+    if let Some(balance) = balance {
+        (preset, flattener) = ("Balanced", json!({"balance": balance}));
+        saved.push(FlattenerPreset { name: preset.into(), options: FlattenOptions { balance, ..FlattenOptions::default() } });
+    }
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": preset}})).unwrap();
     let mut notes = PreparedNotes::default();
-    prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+    prepare_noting("file.print", &doc, &set, &saved, false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
     let mut s = session(100.0, 100.0, 1);
     s.doc_mut().unwrap().doc = std::sync::Arc::new(doc);
-    let (_, _, eps) = flat_eps(&mut s, "medium");
-    let options = json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+    let (_, _, eps) = flat_eps_with(&mut s, "medium", json!({"flattener": flattener}));
+    let options = json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false, "flattener": flattener});
     let pdf = warnings(&s.execute("document.exportPdf", &options).unwrap());
     [notes.transparency_flattened, image_notes(&eps).0, image_notes(&pdf).0]
 }
@@ -561,8 +573,35 @@ fn a_sheet_on_the_hole_of_a_knockout_group_gives_the_flattening_warning() {
     let group = s.execute("object.group", &json!({"ids": [below, clear]})).unwrap()["id"].as_u64().unwrap();
     s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
     let doc = (*s.doc().unwrap().doc).clone();
-    assert_eq!(flattening_warnings(&doc, Rect::new(210.0, 40.0, 290.0, 160.0)), [true; 3], "on the hole");
+    let (hole, whole) = (Rect::new(210.0, 40.0, 290.0, 160.0), Rect::new(10.0, 10.0, 390.0, 190.0));
+    assert_eq!(flattening_warnings(&doc, hole), [true; 3], "on the hole");
     assert_eq!(flattening_warnings(&doc, Rect::new(30.0, 40.0, 130.0, 160.0)), [false; 3], "beside it");
+    // At a balance of 0 the art becomes an image, which has no pixels in the hole.
+    assert_eq!(flattening_warnings_with(&doc, hole, Some(0.0)), [true; 3], "on the hole of an image");
+    assert_eq!(flattening_warnings_with(&doc, whole, Some(0.0)), [true; 3], "over the whole image");
+}
+
+/// The hole that a clear image makes in a knockout group gives the warning too, in a file whose image
+/// has no pixels there as well.
+#[test]
+fn a_sheet_on_the_hole_of_a_clear_image_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let under = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [under], "color": "#ffdd00"})).unwrap();
+    let image = place_red(&mut s, &red_png(120, 60, |_| 255), [40.0, 40.0, 120.0, 60.0]);
+    s.execute("transparency.set", &json!({"ids": [image], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [under, image]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    let (hole, whole) = (Rect::new(60.0, 50.0, 140.0, 90.0), Rect::new(10.0, 10.0, 330.0, 150.0));
+    for balance in [None, Some(0.0)] {
+        assert_eq!(flattening_warnings_with(&doc, hole, balance), [true; 3], "on the hole, balance {balance:?}");
+        assert_eq!(flattening_warnings_with(&doc, whole, balance), [true; 3], "over the whole group, balance {balance:?}");
+    }
+    assert_eq!(flattening_warnings(&doc, Rect::new(200.0, 30.0, 300.0, 130.0)), [false; 3], "beside the hole");
 }
 
 /// A sheet between the copies of a Repeat whose pattern fill is expanded shows none of them.

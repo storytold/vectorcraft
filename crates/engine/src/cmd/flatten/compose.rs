@@ -232,6 +232,9 @@ pub(super) struct Builder<'a> {
     /// Per shape, whether its art can leave parts of it open: it stands for the bounds of the art, a
     /// pattern fill, a gradient that fades out ([`fades_out`]) or an image with see-through pixels.
     pub(super) gapped: Vec<bool>,
+    /// Per shape that stands for the bounds of art with a clear object in it, whether a knockout group
+    /// is in that art as well ([`clear_inside`]). `None` for every other shape.
+    pub(super) clear_inside: Vec<Option<bool>>,
     /// Per shape, false for a separate non-solid fill row without positive opacity.
     pub(super) paints: Vec<bool>,
     /// Per shape, the gradient fill of a [`Kind::Ramp`] shape, placed in the document.
@@ -276,6 +279,7 @@ impl Builder<'_> {
         self.kinds.push(kind);
         self.paints.push(true);
         self.gapped.push(false);
+        self.clear_inside.push(None);
         self.ramps.push(ramp);
         self.gradient_art.push(kind.is_gradient());
         self.gradient_paths.push(None);
@@ -296,6 +300,7 @@ impl Builder<'_> {
     fn bounds_shape(&mut self, n: &Node, kind: Kind) -> Option<usize> {
         let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, kind)?;
         self.gapped[shape] = true;
+        self.clear_inside[shape] = clear_inside(n);
         self.wraps[shape] |= self.counts_wraps && shows_wrap_object(n);
         Some(shape)
     }
@@ -454,6 +459,70 @@ impl Builder<'_> {
         let mut paints = self.paints.clone();
         unpainted(elems, &mut paints);
         paints
+    }
+
+    /// Per shape of `elems` (what [`Self::elem`] made of the art), whether it can erase art in a
+    /// knockout group and paint nothing there: a shape of an element at 0% opacity, or one that stands
+    /// for art that holds such an element.
+    pub(super) fn erasing(&self, elems: &[Elem]) -> Vec<bool> {
+        let mut erasing = vec![false; self.shapes.len()];
+        self.mark_erasing(elems, false, &mut erasing);
+        erasing
+    }
+
+    /// [`Self::erasing`] for the members of a group, a knockout group or not.
+    fn mark_erasing(&self, elems: &[Elem], knockout: bool, erasing: &mut [bool]) {
+        let elems = if knockout { knockout_elements(elems) } else { elems.iter().collect() };
+        for e in elems {
+            if e.opacity <= 0.0 {
+                if knockout && !e.knockout_shape {
+                    self.mark_drawn(e, erasing);
+                }
+                continue;
+            }
+            let knocks_out = e.knockout.resolve(knockout);
+            match &e.body {
+                Body::Group { children, .. } => self.mark_erasing(children, knocks_out, erasing),
+                Body::Complex => {
+                    for i in e.shapes.clone() {
+                        erasing[i] = self.clear_inside[i].is_some_and(|inside| inside || knocks_out);
+                    }
+                }
+                Body::Fills { .. } => {}
+            }
+        }
+    }
+
+    /// Marks the shapes that `e` draws at full opacity.
+    fn mark_drawn(&self, e: &Elem, drawn: &mut [bool]) {
+        match &e.body {
+            Body::Group { children, .. } => children.iter().filter(|c| c.opacity > 0.0).for_each(|c| self.mark_drawn(c, drawn)),
+            Body::Fills { .. } | Body::Complex => {
+                drawn[e.shapes.clone()].copy_from_slice(&self.paints[e.shapes.clone()]);
+                if let Body::Fills { shape, fills } = &e.body {
+                    drawn[*shape] = fills.iter().any(|f| f.opacity > 0.0);
+                }
+            }
+        }
+    }
+
+    /// The region `path`, covered by `sources` (ascending), where one of the `erasing` shapes
+    /// ([`Self::erasing`]) lies over art that paints ([`Self::painting`]) or holds it.
+    pub(super) fn erased_region(&self, erasing: &[bool], paints: &[bool], sources: &[usize], path: &PathData) -> Option<ReplacedArt> {
+        let shown = |i: usize| !self.hidden(i, sources);
+        let painted = sources.iter().position(|&i| paints[i] && shown(i))?;
+        let erased = sources[painted..].iter().any(|&i| erasing[i] && shown(i));
+        erased.then(|| ReplacedArt::filling(path.clone(), FillRule::NonZero)).flatten()
+    }
+
+    /// Where the `erasing` shapes ([`Self::erasing`]) of art without regions lie on its `silhouette`
+    /// ([`Self::silhouette`] of `elems`, worked out here when `None`).
+    pub(super) fn erased_areas(&self, elems: &[Elem], erasing: &[bool], silhouette: Option<&PathData>) -> Vec<ReplacedArt> {
+        if !erasing.contains(&true) {
+            return vec![];
+        }
+        let silhouette = Arc::new(silhouette.cloned().unwrap_or_else(|| self.silhouette(elems).0));
+        self.replaced(erasing).into_iter().filter_map(|art| art.inside(&silhouette, FillRule::NonZero)).collect()
     }
 
     /// Whether each shape can leave parts of its area open, including when knockout art erases it.
@@ -925,6 +994,17 @@ pub(super) fn grown_clip(clip: PathData, by: f64, join: po::Join) -> PathData {
         out.subpaths.extend(grown.subpaths);
     }
     if out.is_empty() { clip } else { out }
+}
+
+/// Whether `n` holds a visible object at 0% opacity that a knockout group would erase art with: `Some`
+/// then says whether `n` is or holds a knockout group.
+fn clear_inside(n: &Node) -> Option<bool> {
+    let (mut clear, mut knockout) = (false, false);
+    n.walk(&mut |c| {
+        clear |= !std::ptr::eq(c, n) && c.visible && c.opacity <= 0.0 && !c.knockout_shape;
+        knockout |= c.knockout == Knockout::On;
+    });
+    clear.then_some(knockout)
 }
 
 /// Whether `g` can paint nothing in places: it has a stop or a freeform point at 0% opacity, or none
@@ -1399,9 +1479,10 @@ mod ramp_tests {
 #[cfg(test)]
 mod tests {
     use super::super::analysis::effects_grid;
+    use super::super::replaced::FlattenedArt;
     use super::*;
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientStop};
-    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_doc::{Appearance, ImageObject, NodeId};
 
     include!("../../tests/support/cmd/flatten/compose/tests.rs");
 
@@ -1517,6 +1598,73 @@ mod tests {
             let sources: Vec<_> = (0..builder.shapes.len()).collect();
             assert_eq!(Composer::new(&sources).eval(&elems, CLEAR)[3] < 1.0, erased);
             assert_eq!(builder.shown_fills(&elems, &sources).unwrap().erased, erased);
+        }
+    }
+
+    /// The areas where clear objects erase art of a knockout group, in a region that is rasterized and
+    /// in art without regions: under a clear image as under a clear path, and in a group that is drawn
+    /// as pixels. Each case: the art, whether its group is a knockout group, and whether it erases.
+    #[test]
+    fn clear_images_and_paths_erase_the_art_under_them() {
+        let square = |id| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let image = || {
+            let (key, xf) = ("image".into(), craft_geom::Affine::IDENTITY);
+            let image = ImageObject { key, width: 5, height: 10, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(NodeId(2), NodeKind::Image(Box::new(image)))
+        };
+        let clear = |mut n: Node| {
+            n.opacity = 0.0;
+            n
+        };
+        let shape = |mut n: Node| {
+            n.knockout_shape = true;
+            n
+        };
+        let group = |id, art: Vec<Node>| Node::group(NodeId(id), art.into_iter().map(Arc::new).collect());
+        let feathered = |art| {
+            let mut n = group(6, art);
+            let params = serde_json::json!({"radius": 1.0});
+            n.appearance.effects.push(super::super::Effect { id: "stylize.feather".into(), params, visible: true });
+            n
+        };
+        let cases = [
+            ("a clear path", vec![square(1), clear(square(2))], true, true),
+            ("a clear image", vec![square(1), clear(image())], true, true),
+            ("a clear image, no knockout", vec![square(1), clear(image())], false, false),
+            ("a clear image whose opacity shapes the knockout", vec![square(1), shape(clear(image()))], true, false),
+            ("an image in a clear group", vec![square(1), clear(group(7, vec![image()]))], true, true),
+            ("a clear image in a clear group", vec![square(1), clear(group(7, vec![clear(image())]))], true, false),
+            ("a clear image in a neutral group", vec![square(1), group(7, vec![clear(image())])], true, true),
+            ("an image", vec![square(1), image()], true, false),
+            ("a clear path in a feathered group", vec![feathered(vec![square(1), clear(square(2))])], true, true),
+            ("a feathered group, no knockout", vec![feathered(vec![square(1), clear(square(2))])], false, false),
+        ];
+        for (what, art, knockout, erases) in cases {
+            let mut group = group(5, art);
+            group.knockout = if knockout { Knockout::On } else { Knockout::Neutral };
+            let mut builder = Builder::default();
+            let elems = [builder.elem(&group).unwrap()];
+            let (erasing, paints) = (builder.erasing(&elems), builder.painting(&elems));
+            let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+            let region = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0));
+            assert_eq!(builder.erased_region(&erasing, &paints, &sources, &region).is_some(), erases, "{what}, in a region");
+            let mut areas = FlattenedArt::default();
+            areas.extend(builder.erased_areas(&elems, &erasing, None));
+            let shown = [Rect::new(1.0, 1.0, 4.0, 9.0), Rect::new(20.0, 1.0, 24.0, 9.0)].map(|sheet| areas.shows_on(Some(&[sheet])));
+            assert_eq!(shown, [erases, false], "{what}, without regions");
+        }
+        // A clear object under the art, or over bare paper, erases nothing.
+        let mut group = group(5, vec![clear(image()), square(1)]);
+        group.knockout = Knockout::On;
+        let mut builder = Builder::default();
+        let elems = [builder.elem(&group).unwrap()];
+        let (erasing, paints) = (builder.erasing(&elems), builder.painting(&elems));
+        let region = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0));
+        for sources in [&[0, 1][..], &[0]] {
+            assert!(builder.erased_region(&erasing, &paints, sources, &region).is_none(), "{sources:?}");
         }
     }
 

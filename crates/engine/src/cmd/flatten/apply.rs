@@ -1625,8 +1625,8 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
 /// is clipped to the art with Clip Complex Regions off too; `spots`: the names of the swatches that
 /// print a spot ink); `None` when it paints nothing. What the wrap objects among
 /// `plain[wraps_from..]` become is marked as theirs, nothing with `None`. Then come the outlines of
-/// the parts of those that opaque art covers ([`Builder::leave_out_hidden`]), and last the areas that
-/// a knockout leaves empty.
+/// the parts of those that opaque art covers ([`Builder::leave_out_hidden`]), and last the areas where
+/// a knockout erases art.
 fn flatten_group(
     plain: &[&Node],
     wraps_from: Option<usize>,
@@ -1648,7 +1648,8 @@ fn flatten_group(
     let covered = b.leave_out_hidden(&elems);
     // Art without opacity paints nothing, but knocks out art that does where the two overlap. In the
     // document type still runs around its image.
-    let leaves: Vec<bool> = b.painting(&elems).iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
+    let paints = b.painting(&elems);
+    let leaves: Vec<bool> = paints.iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
     if !leaves.contains(&true) {
         return Some((vec![], None, covered, vec![]));
     }
@@ -1671,7 +1672,9 @@ fn flatten_group(
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
-    let mut erased: Vec<ReplacedArt> = vec![];
+    // An image has no pixels where a knockout erases its art, so these areas count apart from it.
+    let erasing = b.erasing(&elems);
+    let mut erased = if regions.is_empty() { b.erased_areas(&elems, &erasing, silhouette.as_ref()) } else { vec![] };
     let mut gradients_only = !all;
     for (k, r) in regions.iter().enumerate() {
         let fill = if !r.sources.iter().any(|&i| leaves[i]) {
@@ -1686,11 +1689,9 @@ fn flatten_group(
                 let changes = changes_look(&b, &elems, &r.sources, &f.paint);
                 vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), changes, ..f }));
             }
-            Filled::Nothing => {
-                let knocked_out = b.shown_fills(&elems, &r.sources).is_some_and(|fills| fills.erased);
-                erased.extend(knocked_out.then(|| ReplacedArt::filling(r.path.clone(), FillRule::NonZero)).flatten());
-            }
+            Filled::Nothing => erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path)),
             Filled::Complex => {
+                erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path));
                 gradients_only &= r.sources.iter().filter(|&&i| shown_in(&b, i, &r.sources)).all(|&i| b.kinds[i].is_gradient());
                 complex.push(k);
             }
@@ -1748,7 +1749,6 @@ fn flatten_group(
     } else if silhouette.is_some() {
         b.gapped_bounds(&elems)
     } else {
-        let paints = b.painting(&elems);
         let leaves_open = b.leaves_open(&elems);
         let covers = |i: usize, sources: &[usize]| paints[i] && !leaves_open[i] && !(clips_count() && b.hidden(i, sources));
         let open = complex.iter().map(|&k| &regions[k]).filter(|r| !r.sources.iter().any(|&i| covers(i, &r.sources)));
