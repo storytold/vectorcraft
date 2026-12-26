@@ -2788,7 +2788,10 @@ undo step; with Global Edit on, the other members keep their colors), `swatch.un
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
 its ink or a linked image shows its preview because its file has not been read, and a swatch while a stroke uses a
 brush whose art is painted with it, a hidden piece of a Shaper group has it, an effect's settings or a stored fold
-line role name it, or a used tint or gradient swatch links to it), `swatch.merge {names}` (the first is kept;
+line role name it, or a used tint or gradient swatch links to it), `swatch.makeGradient {names, name?}` (creates a
+linear gradient swatch with evenly spaced stops from two or more distinct, non-reserved solid-colour swatches in order
+— duplicates are dropped keeping first occurrence and `[None]`/`[Registration]` are rejected — preserving global/spot
+links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept;
 gradient stops linked to the others drop their process plates), `swatch.ungroup {name}`,
 `swatch.renameGroup {group, name}` (Color Group Options: renames the group alone in one undo step; the name is
 trimmed, and a name that is empty or that another color group or a swatch has is an error; the group's own
