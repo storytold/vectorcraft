@@ -1,4 +1,5 @@
-use crate::import_scan::{ImageScope, Walked};
+use crate::import_scan::{ImageScope, Mark, Walked};
+use craft::pdf::syntax::object::Dict;
 use craft_image_codecs::ChannelLayout;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 
@@ -10,8 +11,8 @@ use super::state::{
 use super::stretched::DrawnLine;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
-    ImageData, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle, mesh_shading,
-    tag_key,
+    ImageData, MaskSpec, Node, NodeKind, PathData, PathDrawMode, Pattern, Shape, SoftMask, StrokeLayer, clipped, extend_clip, is_rectangle,
+    mesh_shading, tag_key,
 };
 
 /// How far a side of a clip to a page box can be from the box, in points: a file can round the two
@@ -89,6 +90,36 @@ impl Builder<'_> {
             return self.scan.shadings.binary_search(&i).is_ok();
         }
         !self.scan.shadings.is_empty() && [self.view, self.clipped_view()].iter().any(|fill| same_rect(area, *fill, 0.1))
+    }
+
+    /// The interpreter reaches `mark`, which the page's walk noted with the group its art belongs to.
+    /// The walk also notes the forms and images that the interpreter can't read, so those are passed
+    /// over.
+    fn begin_marked(&mut self, mark: Mark) {
+        let unread = |(noted, _): &&(Mark, Option<usize>)| matches!(noted, Mark::XObject(_)) && *noted != mark;
+        self.tag_at += self.scan.tags.get(self.tag_at..).map_or(0, |rest| rest.iter().take_while(unread).count());
+        let at = self.tag_at;
+        self.tag_at += 1;
+        let group = match self.scan.tags.get(at) {
+            Some((noted, g)) if self.aligned && *noted == mark => *g,
+            _ => {
+                if self.route && self.aligned {
+                    self.aligned = false;
+                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
+                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
+                }
+                self.unsure.then_some(UNSORTED)
+            }
+        }
+        .filter(|_| self.route);
+        // Only a layer's marked content ends the runs gathered so far: other tags (a span with its
+        // actual text, an artifact) leave a line of type whole.
+        if group.is_some() {
+            self.flush();
+        }
+        self.claim_frame(group);
+        let current = group.or_else(|| self.current_group());
+        self.marked.push((group, current));
     }
 
     /// The object just filled with the path `bp` itself, unstroked, in the same optional content group and
@@ -429,7 +460,15 @@ impl<'a> Device<'a> for Builder<'_> {
         let mask = mask.map(|m| self.soft_mask(&m));
         let opacity = opacity_in_range(opacity);
         self.open_groups.push();
-        self.stack.push(Frame::new(FrameKind::Group { opacity, blend: blend(blend_mode), mask, isolate: false, knockout: false }));
+        let blend = blend(blend_mode);
+        let (constant, masked) = match mask.as_deref() {
+            Some(MaskSpec::Opacity(a)) => (*a, false),
+            mask => (1.0, mask.is_some()),
+        };
+        if masked || blend != BlendMode::Normal || opacity * constant < 0.999 {
+            self.open_groups.set_whole();
+        }
+        self.stack.push(Frame::new(FrameKind::Group { opacity, blend, mask, isolate: false, knockout: false }));
         // Blend mode applies to the group as a whole, not to its children.
         self.blend = BlendMode::Normal;
     }
@@ -757,28 +796,7 @@ impl<'a> Device<'a> for Builder<'_> {
             return;
         }
         self.actual.begin();
-        let at = self.tag_at;
-        self.tag_at += 1;
-        let group = match self.scan.tags.get(at) {
-            Some((t, g)) if self.aligned && *t == tag_key(tag) => *g,
-            _ => {
-                if self.route && self.aligned {
-                    self.aligned = false;
-                    let went = if self.unsure { "a hidden, non-printing layer of its page" } else { "its page's layer" };
-                    self.warn(&format!("some art couldn't be told apart by layer and went to {went}"));
-                }
-                self.unsure.then_some(UNSORTED)
-            }
-        }
-        .filter(|_| self.route);
-        // Only a layer's marked content ends the runs gathered so far: other tags (a span with its
-        // actual text, an artifact) leave a line of type whole.
-        if group.is_some() {
-            self.flush();
-        }
-        self.claim_frame(group);
-        let current = group.or_else(|| self.current_group());
-        self.marked.push((group, current));
+        self.begin_marked(Mark::Tag(tag_key(tag)));
     }
 
     fn end_marked_content(&mut self) {
@@ -805,6 +823,30 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.actual.end() {
             self.end_fills();
         }
+    }
+
+    fn begin_xobject_optional_content(&mut self, xobject: &Dict<'_>) {
+        if self.nested > 0 {
+            return;
+        }
+        self.marked_round.push(self.marked.len());
+        self.begin_marked(Mark::xobject(xobject));
+    }
+
+    fn end_xobject_optional_content(&mut self) {
+        if self.nested > 0 {
+            return;
+        }
+        let Some(round) = self.marked_round.pop() else { return };
+        // Its art is finished here, also that of a sequence its content leaves open.
+        if self.marked.iter().skip(round).any(|(group, _)| group.is_some()) {
+            self.flush();
+        }
+        // One level ends with it. The sequences still open past that one end with their `EMC`, and the
+        // art after it is on the layer of the art round it.
+        self.marked.truncate(self.marked.len().saturating_sub(1).max(round));
+        let current = round.checked_sub(1).and_then(|i| self.marked.get(i)).and_then(|(_, current)| *current);
+        self.marked.iter_mut().skip(round).for_each(|open| *open = (None, current));
     }
 
     fn actual_text(&mut self, text: &[u8]) {

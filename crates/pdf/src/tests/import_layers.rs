@@ -187,8 +187,90 @@ fn art_outside_the_groups_in_a_form_with_a_hidden_layer_stays_visible() {
             let shown: Vec<Color> = art.iter().filter(|(_, visible)| *visible).map(|(c, _)| *c).collect();
             let expected: Vec<Color> = painted.iter().copied().filter(|c| !off || *c != blue).collect();
             assert_eq!(shown, expected, "{content} | {form} | {inner}, off: {off}");
-            // The clip that cuts its art is read with the layer off, which leaves its art out.
-            assert_eq!(art.contains(&(blue, false)), off && content != straddling, "{content} | {form} | {inner}, off: {off}");
+            assert_eq!(art.contains(&(blue, false)), off, "{content} | {form} | {inner}, off: {off}");
+        }
+    }
+}
+
+/// A triangle that cuts the art drawn after it, down to the `Q` that ends it.
+const TRIANGLE: &str = "q 0 0 m 100 0 l 50 100 l h W n";
+
+/// The art of several layers in one clip opens on its own layers, each in a clip group of its own, in the
+/// order it was drawn. A layer that is off, by the default configuration or by its view state, stays hidden.
+#[test]
+fn art_of_several_layers_in_one_clip_stays_on_its_layers() {
+    let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let content = format!(
+        "{TRIANGLE} /OC /MC0 BDC 1 0 0 rg 10 0 10 10 re f 30 0 10 10 re f EMC /OC /MC1 BDC 0 0 1 rg 50 0 10 10 re f EMC \
+         /OC /MC0 BDC 0 1 0 rg 70 0 10 10 re f EMC Q"
+    );
+    let view_off = "/Usage << /View << /ViewState /OFF >> >>";
+    for (config, usage, shown) in [("", "", true), ("/OFF [{B}]", "", false), ("", view_off, false)] {
+        let (_, catalog, ids) = groups(1, config);
+        let page = PdfPage { resources: page(ids).resources, ..PdfPage::new(100.0, 100.0, &content) };
+        let bytes = pdf_with_catalog(&[page], &[&ocg("Under", ""), &ocg("Over", usage)], &catalog, None);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let d = &r.document;
+        assert_eq!(names(d), ["Under", "Over"], "{config}{usage}");
+        assert_eq!(visibility(&d.layers), [true, shown], "{config}{usage}");
+        assert_eq!(clip_groups(&d.layers[0]), [((100.0, 100.0), 2), ((100.0, 100.0), 1)], "{config}{usage}");
+        assert_eq!(clip_groups(&d.layers[1]), [((100.0, 100.0), 1)], "{config}{usage}");
+        let mut art = vec![];
+        colors_by_visibility(&d.layers, true, &mut art);
+        assert_eq!(art, [(red, true), (red, true), (green, true), (blue, shown)], "{config}{usage}");
+        assert!(!r.warnings.iter().any(|w| w.contains("hidden layers")), "{config}{usage}: {:?}", r.warnings);
+    }
+}
+
+/// A clip round the art of one layer is one clip group on that layer, also when an empty tag of
+/// another layer comes first. A gradient that is all the art of its layer in a clip is one path there.
+#[test]
+fn a_clip_goes_to_the_layer_of_its_art_not_of_an_empty_tag() {
+    let (objs, catalog, ids) = groups(1, "");
+    let shading = "/Shading << /Sh << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
+                   /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
+    let blue = "/OC /MC1 BDC 0 0 1 rg 50 0 10 10 re f 70 0 10 10 re f EMC";
+    // How many objects "Shapes" holds, and its clip groups.
+    let mut found = vec![];
+    for first in ["/OC /MC0 BDC EMC", "/OC /MC0 BDC /Sh sh EMC"] {
+        let page = PdfPage {
+            resources: format!("{} {shading}", page(ids).resources),
+            ..PdfPage::new(100.0, 100.0, &format!("{TRIANGLE} {first} {blue} Q"))
+        };
+        let d = import(&pdf_with_catalog(&[page], &[&objs[0], &objs[1]], &catalog, None)).unwrap();
+        assert_eq!(names(&d), ["Shapes", "Hidden"]);
+        assert_eq!(clip_groups(&d.layers[1]), [((100.0, 100.0), 2)], "{first}");
+        found.push((d.layers[0].children().map_or(0, |c| c.len()), clip_groups(&d.layers[0]).len()));
+    }
+    assert_eq!(found, [(0, 0), (1, 0)]);
+}
+
+/// A see-through transparency group composites its art together, so a clip in it stays one clip group,
+/// on one layer. Then the art of a layer that is off is left out, with a warning. A form that is no
+/// transparency group keeps the art on its layers.
+#[test]
+fn a_clip_in_a_transparency_group_stays_one_group() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let form_no = first_extra(1) + 2;
+    let content = format!("{TRIANGLE} /OC /MC0 BDC 1 0 0 rg 10 0 10 10 re f EMC /OC /MC1 BDC 0 0 1 rg 50 0 10 10 re f EMC Q");
+    for (group, sizes) in [("/Group << /S /Transparency >>", vec![2]), ("", vec![1, 1])] {
+        for off in [false, true] {
+            let (objs, catalog, ids) = groups(1, if off { "/OFF [{B}]" } else { "" });
+            let form =
+                stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {group} /Resources << {} >>", page(ids).resources), &content);
+            let page = PdfPage {
+                resources: format!("/XObject << /X0 {form_no} 0 R >> /ExtGState << /GS << /ca 0.5 >> >>"),
+                ..PdfPage::new(100.0, 100.0, "/GS gs /X0 Do")
+            };
+            let r = import_with_report(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &form], &catalog, None), &Default::default()).unwrap();
+            let left_out = off && !group.is_empty();
+            let counts: Vec<usize> = document_clips(&r.document).into_iter().map(|(_, n)| n).collect();
+            assert_eq!(counts, if left_out { vec![1] } else { sizes.clone() }, "{group}, off: {off}");
+            let mut art = vec![];
+            colors_by_visibility(&r.document.layers, true, &mut art);
+            let expected = if left_out { vec![(red, true)] } else { vec![(red, true), (blue, !off)] };
+            assert_eq!(art, expected, "{group}, off: {off}");
+            assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{:?}", r.warnings);
         }
     }
 }
@@ -311,8 +393,8 @@ fn layer_reopen_keeps_nested_plain_group_art_hidden() {
 }
 
 /// Hidden art blocks reopening when it routes to a visible layer directly, including through a
-/// form, or through a clip that is first claimed for a visible layer and does not cover the page.
-/// Visible art in such a clip first claimed for a hidden layer blocks reopening too.
+/// form. A clip round hidden and visible art does not: each keeps its layer, whichever layer the
+/// clip is first claimed for.
 #[test]
 fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
     let a = first_extra(1);
@@ -343,29 +425,29 @@ fn layer_reopen_checks_hidden_art_where_it_is_drawn() {
         ("/Form Do".into(), unrouted_form.as_str(), false),
         // A clip that cuts through hidden art, claimed first by an empty visible tag, by a
         // membership that hides it in an all-on copy too, or by the hidden art itself.
-        (format!("q {clip} /OC /A BDC EMC {blue} Q"), "", true),
-        (format!("q {clip} /OC /M BDC EMC {blue} Q"), "", true),
+        (format!("q {clip} /OC /A BDC EMC {blue} Q"), "", false),
+        (format!("q {clip} /OC /M BDC EMC {blue} Q"), "", false),
         (format!("q {clip} {blue} /OC /A BDC EMC Q"), "", false),
-        // A page-covering clip first claimed in visible content keeps each child's layer.
+        // A clip that covers the page.
         (visible_clip.clone(), "", false),
-        // A clip that cuts through hidden art and is first claimed in visible content goes to
-        // that visible layer, with or without an empty visible tag before the hidden art.
-        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC /OC /A BDC EMC {blue} EMC Q /OC /B BDC"), "", true),
-        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC {blue} EMC Q /OC /B BDC"), "", true),
-        // A clip first claimed by hidden art goes to that hidden layer with the visible art drawn
-        // in it later, with or without an empty visible tag in the hidden content.
-        (format!("EMC q {clip} /OC /B BDC {blue} /OC /A BDC EMC EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", true),
-        (format!("EMC q {clip} /OC /B BDC {blue} EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", true),
+        // A clip that cuts through hidden art and is first claimed in visible content, with and
+        // without an empty visible tag before the hidden art.
+        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC /OC /A BDC EMC {blue} EMC Q /OC /B BDC"), "", false),
+        (format!("EMC q {clip} /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC /OC /B BDC {blue} EMC Q /OC /B BDC"), "", false),
+        // A clip first claimed by hidden art, with visible art drawn in it later, with and without
+        // an empty visible tag in the hidden content.
+        (format!("EMC q {clip} /OC /B BDC {blue} /OC /A BDC EMC EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", false),
+        (format!("EMC q {clip} /OC /B BDC {blue} EMC /OC /A BDC 0 1 0 rg 0 10 2 2 re f EMC Q /OC /B BDC"), "", false),
         // The glyph clips the blue rectangle, and the empty visible tag claims the clip.
-        (format!("q BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET /OC /A BDC EMC {blue} Q"), "", true),
+        (format!("q BT /F1 12 Tf 7 Tr 9 8 Td (H) Tj ET /OC /A BDC EMC {blue} Q"), "", false),
         // These operators can leave the enclosing clip open and unclaimed.
-        (format!("q {clip} q 0 0 20 20 re W n /OC /A BDC EMC Q {blue} Q"), "", true),
-        (format!("q {clip} q BT 7 Tr ET /OC /A BDC EMC Q {blue} Q"), "", true),
-        (format!("q {clip} S /OC /A BDC EMC {blue} Q"), "", true),
+        (format!("q {clip} q 0 0 20 20 re W n /OC /A BDC EMC Q {blue} Q"), "", false),
+        (format!("q {clip} q BT 7 Tr ET /OC /A BDC EMC Q {blue} Q"), "", false),
+        (format!("q {clip} S /OC /A BDC EMC {blue} Q"), "", false),
         // A clip ended by a paint operator: the paint is outside the clip, so it does not claim it.
-        (format!("q 0 0 12 12 re W f /OC /A BDC EMC {blue} Q"), "", true),
-        (format!("q 0 0 12 12 re W S /OC /A BDC EMC {blue} Q"), "", true),
-        ("/Form Do".into(), "q 0 0 12 12 re W f /OC /A BDC EMC 0 0 1 rg 10 10 4 4 re f Q", true),
+        (format!("q 1 1 0 rg 0 0 12 12 re W f /OC /A BDC EMC {blue} Q"), "", false),
+        (format!("q 0 0 12 12 re W S /OC /A BDC EMC {blue} Q"), "", false),
+        ("/Form Do".into(), "q 1 1 0 rg 0 0 12 12 re W f /OC /A BDC EMC 0 0 1 rg 10 10 4 4 re f Q", false),
     ] {
         let wrapper = stream("/Subtype /Form /BBox [0 0 20 20]", form_content);
         let page = PdfPage { resources: resources.clone(), ..PdfPage::new(20.0, 20.0, &format!("0 1 0 rg 0 0 4 4 re f /OC /B BDC {draw} EMC")) };
@@ -1378,8 +1460,8 @@ fn a_layer_tagged_first_in_a_larger_clip_of_an_ai_file_takes_the_group_round_it(
     assert_eq!(clip_groups(layer("Shapes")), [((60.0, 100.0), 1)]);
 }
 
-/// Art outside the layers in a clip that a hidden layer is tagged in first stays visible, when the
-/// file is read with that layer off: directly in the clip, and in a larger clip inside it.
+/// Art outside the layers in a clip that a hidden layer is tagged in first stays visible: directly
+/// in the clip, and in a larger clip inside it.
 #[test]
 fn art_clipped_after_a_layer_left_off_in_an_ai_file_stays_visible() {
     let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
