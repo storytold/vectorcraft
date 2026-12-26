@@ -715,9 +715,9 @@ pub fn full_bytes(p: &PlacedDocument, blob: &ImageBlob) -> Option<Arc<Vec<u8>>> 
     Some(b)
 }
 
-/// The size in pixels of image bytes `bytes` (a preview), read from its header.
+/// The size in pixels of the preview in `bytes`. For TIFF, reads the image the file displays.
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+    image::ImageReader::new(crate::cmyk::shown_image(bytes)?).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
 // ---------- reading files ----------

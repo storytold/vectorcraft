@@ -18,7 +18,6 @@
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
 use craft_geom::FillRule;
@@ -655,7 +654,7 @@ fn is_cmyk_space(cms: &Cms, icc: &[u8]) -> bool {
 /// can't be read. Reads only the file's headers.
 pub(crate) fn rgb_icc(bytes: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder as _;
-    let mut decoder = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let mut decoder = image::ImageReader::new(vectorcraft_doc::cmyk::shown_image(bytes)?).with_guessed_format().ok()?.into_decoder().ok()?;
     if !decoder.color_type().has_color() {
         return None;
     }

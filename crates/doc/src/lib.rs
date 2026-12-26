@@ -112,6 +112,7 @@ pub use symbols::{ArtChange, EmptyInstances, SymbolBoxes, without_hidden_members
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
+mod tiff_page;
 pub mod trace;
 pub mod twist;
 pub mod variables;
