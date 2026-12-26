@@ -326,7 +326,7 @@ pub struct Structure {
     /// How many objects the library binds that aren't in `bindings` ([`VariableRead::bindings_skipped`]).
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
-    /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
+    /// ink with another ink (the colors between them are process colors), non-native art whose PDF import notes
     /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
@@ -891,10 +891,12 @@ struct Reader<'a> {
     instance: Option<Instance>,
     pending_fill: Option<Paint>,
     pending_stroke: Option<Paint>,
-    /// The named colours the colour operators define (`x`, `Xx`, `Xk`…).
+    /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
-    /// The named colours gradient stops name. A stop doesn't say whether its colour is an ink or
-    /// a global process colour, so these make swatches only for names no colour operator defines.
+    /// The named colors used by mesh corners, after color operators and image inks.
+    mesh_spots: Vec<Named>,
+    /// The colors gradient stops name. A stop doesn't say whether its color is a spot or global
+    /// process color, so these follow color operators, image inks, and mesh corner colors.
     stop_spots: Vec<Named>,
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
@@ -1443,6 +1445,7 @@ impl<'a> Reader<'a> {
             pending_fill: None,
             pending_stroke: None,
             spots: Vec::new(),
+            mesh_spots: Vec::new(),
             stop_spots: Vec::new(),
             raster: None,
             images_incomplete: false,

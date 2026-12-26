@@ -1034,6 +1034,7 @@ impl Reader<'_> {
         let colors = self
             .spots
             .iter()
+            .chain(&self.mesh_spots)
             .chain(&self.stop_spots)
             .map(|n| (n, n.spot))
             .chain(self.custom_colors.iter().map(|n| (n, true)))
@@ -1750,13 +1751,13 @@ impl<'a> Reader<'a> {
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of
     /// each color that took a numbered one.
     ///
-    /// The colour operators' definitions come first: a gradient, defined before the art, names a
-    /// global process colour as a stop and would otherwise make it an ink (#1771). The header's
-    /// custom colors follow, then definitions found only in styles. The first definition makes its swatch and takes the place
-    /// of a default swatch of that name when the file has no palette of its own (`own_palette`; a
-    /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
-    /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
-    /// whose name another swatch has, take the first free "Name 2", "Name 3"…
+    /// Color operators and image inks come first, followed by mesh corner colors, gradient stop
+    /// colors, type colors, header custom colors, and style colors. Mesh corner colors are skipped
+    /// for names defined by type colors. The first definition makes its swatch and replaces a default
+    /// of that name when the file has no palette of its own (`own_palette`). A reserved name in
+    /// brackets, such as `[None]`, keeps its swatch. Then each pattern gets a swatch. A color whose
+    /// name a gradient or pattern swatch of the palette has, and a pattern whose name another
+    /// swatch has, take the first free "Name 2", "Name 3"…
     /// ([`Document::free_swatch_name`]) once the other colors and the patterns have their swatches;
     /// a pattern a swatch already paints with gets no other.
     fn file_swatches(&self, doc: &mut Document, own_palette: bool, type_colors: &[super::Named]) -> HashMap<String, String> {
@@ -1769,9 +1770,14 @@ impl<'a> Reader<'a> {
         // The names a swatch of another kind than a gradient or pattern has.
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
+        let mut type_names = std::collections::HashSet::new();
+        if !self.mesh_spots.is_empty() {
+            type_names.extend(type_colors.iter().map(|n| n.name.as_str()));
+        }
         let colors = self
             .spots
             .iter()
+            .chain(self.mesh_spots.iter().filter(|n| !type_names.contains(n.name.as_str())))
             .chain(&self.stop_spots)
             .chain(type_colors)
             .map(|n| (n, n.spot))
@@ -1863,17 +1869,16 @@ impl<'a> Reader<'a> {
     }
 
     /// Count the colors of the brush art that the brushes `lib` use after the colors read so far,
-    /// in the order the art was read: its spot colors make swatches, and its colors count toward
+    /// in the order the art was read: its named colors make swatches, and its colors count toward
     /// the color mode. Art that no brush of `lib` uses brings none of its colors. The art brings
-    /// at most [`brush::MAX_BRUSH_ART_COLORS`] different color names in all, each name's color
-    /// operators before its gradient stops, as [`Self::file_swatches`] takes them; its colors past
-    /// them still count toward the color mode.
+    /// at most [`brush::MAX_BRUSH_ART_COLORS`] different color names in all, in the same order of
+    /// precedence as [`Self::file_swatches`]. Colors past the limit still count toward the color mode.
     fn count_brush_art_colors(&mut self, lib: &[vectorcraft_brush::Brush]) {
         let used: std::collections::HashSet<NodeId> = lib.iter().flat_map(|b| b.art()).map(|a| a.id).collect();
         let mut names: Vec<(NodeId, String)> = self.brush_art.iter().filter(|(_, a)| used.contains(&a.id)).map(|(n, a)| (a.id, n.clone())).collect();
         names.sort();
-        // The names brought so far: every section's color operators', then every section's stops'.
         let mut brought = std::collections::HashSet::new();
+        let mut meshes = vec![];
         let mut stops = vec![];
         for (_, name) in names {
             let Some(colors) = self.brush_art_colors.remove(&name) else { continue };
@@ -1884,17 +1889,20 @@ impl<'a> Reader<'a> {
                 brought.insert(n.name.clone());
                 self.spots.push(n);
             }
+            meshes.push(colors.mesh_spots);
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
             self.mixed_inks |= colors.mixed_inks;
         }
-        for n in stops.into_iter().flatten() {
-            if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
-                continue;
+        for (colors, swatches) in [(meshes, &mut self.mesh_spots), (stops, &mut self.stop_spots)] {
+            for n in colors.into_iter().flatten() {
+                if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
+                    continue;
+                }
+                brought.insert(n.name.clone());
+                swatches.push(n);
             }
-            brought.insert(n.name.clone());
-            self.stop_spots.push(n);
         }
     }
 

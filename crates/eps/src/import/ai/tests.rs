@@ -878,14 +878,19 @@ fn a_named_color_without_cmyk_values_or_in_lab_is_kept_in_a_cmyk_document() {
     assert_eq!(fill(&a[1]).color(), Some(Color::lab(40.0, 60.0, 40.0)));
 }
 
+/// A single-paint style that gives type the named color `ink`.
+fn type_ink_style(ink: &str) -> String {
+    format!(
+        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{ink} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
+         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
+    )
+}
+
 /// An art style of one paint in an ink defined in RGB, which type takes its color from, has the
 /// ink's CMYK values in a CMYK document.
 #[test]
 fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
-    let styles = format!(
-        "%AI9_BeginArtStyles\n/KnownStyle :\n(Inked) /Name ,\n/SimpleStyle :\n0 O\n{RGB_INK} 0 1 Xx\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n\
-         0 XR\n0 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n"
-    );
+    let styles = type_ink_style(RGB_INK);
     for (model, ink) in [(CMYK_MODEL, INK_CMYK), ("", INK_RGB)] {
         let r = read_ok(&format!("{model}{styles}{}", layer("")));
         assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(ink), "{model}");
@@ -957,6 +962,52 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
     let art_ = brush_art("Dot art", 4.0).replace("0 g\n", &format!("{RGB_INK} 0 1 Xx\n"));
     let r = read_image_in(RGB_FORM, "", &format!("{art_}{}{CMYK_MODEL}", plugin_object(SCATTER, "Spray", SPRAY)), "");
     assert_eq!(image_ink(&r), Some(INK_CMYK), "a brush's art");
+}
+
+/// A gradient stop that names the same color as a mesh corner leaves the mesh's process swatch in place.
+#[test]
+fn a_gradient_stop_naming_a_mesh_process_color_leaves_its_swatch_process() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Harbor) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let doc = read_ok(&format!("{defs}{}", layer(&mesh))).doc;
+    let swatch = doc.swatch("Harbor").unwrap();
+    assert!(swatch.global && !swatch.spot, "{swatch:?}");
+    let nodes = art(&doc);
+    let NodeKind::Mesh(mesh) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
+    assert_eq!(mesh.points.len(), 4);
+    for point in &mesh.points {
+        assert_eq!(point.swatch.as_deref(), Some("Harbor"), "{point:?}");
+    }
+}
+
+/// In an RGB document, a path's RGB color defines the swatch of the same name as an earlier CMYK mesh corner.
+#[test]
+fn an_rgb_path_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Harbor) /Process]", "0.5");
+    let path = format!("0.25 0.5 0.75 (Harbor) 0 1 Xx\n{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let data = stream(&layer(&(mesh + &path))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let doc = read(data.as_bytes()).unwrap().doc;
+    assert_eq!(doc.color_mode, ColorMode::Rgb);
+    let nodes = art(&doc);
+    assert_eq!(nodes.len(), 2);
+    assert!(matches!(nodes[0].kind, NodeKind::Mesh(_)));
+    let rgb = Some(Color::rgb(0.25, 0.5, 0.75));
+    assert_eq!(fill(&nodes[1]).color(), rgb);
+    assert_eq!(doc.swatch("Harbor").unwrap().paint.color(), rgb);
+}
+
+/// A type color defines the swatch of the name it shares with a mesh corner's color.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
 }
 
 /// Images and gradient meshes in an ink given in RGB take its CMYK color in a CMYK document,

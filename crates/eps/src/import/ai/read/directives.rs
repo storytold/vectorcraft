@@ -633,6 +633,7 @@ impl<'a> Reader<'a> {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.spots.extend(sub.spots);
+        self.mesh_spots.extend(sub.mesh_spots);
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
@@ -815,6 +816,7 @@ impl<'a> Reader<'a> {
             self.doc.images.entry(key).or_insert(blob);
         }
         self.spots.extend(sub.spots);
+        self.mesh_spots.extend(sub.mesh_spots);
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
@@ -1042,8 +1044,14 @@ impl<'a> Reader<'a> {
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
         self.brushes_kept.art.remove(&name);
-        let mut colors =
-            BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
+        let mut colors = BrushArtColors {
+            spots: sub.spots,
+            mesh_spots: sub.mesh_spots,
+            stop_spots: sub.stop_spots,
+            cmyk: sub.cmyk_colors,
+            rgb: sub.rgb_colors,
+            mixed_inks: sub.mixed_inks,
+        };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }

@@ -630,9 +630,11 @@ pub(super) struct SymbolHead {
 /// The colors a brush's art uses, counted as the page's are once a brush that is kept uses the art.
 #[derive(Debug, Default)]
 pub(super) struct BrushArtColors {
-    /// The named colors its color operators define.
+    /// The named colors defined by its color operators and image separation inks.
     pub(super) spots: Vec<Named>,
-    /// The named colors its gradient stops name.
+    /// The named colors used by its mesh corners.
+    pub(super) mesh_spots: Vec<Named>,
+    /// The colors its gradient stops name.
     pub(super) stop_spots: Vec<Named>,
     /// Its colors set in each model.
     pub(super) cmyk: usize,
@@ -642,12 +644,13 @@ pub(super) struct BrushArtColors {
 }
 
 impl BrushArtColors {
-    /// Keep each name's first definition only, its color operators' before its gradient stops',
-    /// and at most `limit` names in all. The process-color counts stay as they are.
+    /// Keep at most `limit` names, using the first definition in color operator and image ink,
+    /// mesh corner, then gradient stop order.
     pub(super) fn keep_first(&mut self, limit: usize) {
         let mut seen = std::collections::HashSet::new();
         let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
         self.spots.retain(|n| keep(n));
+        self.mesh_spots.retain(|n| keep(n));
         self.stop_spots.retain(|n| keep(n));
     }
 }

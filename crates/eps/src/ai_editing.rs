@@ -279,8 +279,9 @@
 //! in all left out), instances of symbols the document doesn't have as empty groups, the 9-slice
 //! guides of symbols whose art has no width, no height, brushed strokes or live effects that change
 //! its shape left out, gradient meshes the reader wouldn't read back as
-//! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
-//! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
+//! they are, folded meshes mostly turned over, meshes that mix two spot colors, meshes with a point in
+//! Registration, in a Lab spot color or in a Lab swatch's color that RGB can't show, and meshes in
+//! pattern tiles as their drawn look,
 //! blends the reader wouldn't read back live as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a

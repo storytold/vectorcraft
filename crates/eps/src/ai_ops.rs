@@ -4,6 +4,7 @@
 //! the paint they can't hold.
 
 use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
+use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Gradient, Paint};
 use vectorcraft_doc::{ColorMode, Document, LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
 
@@ -140,7 +141,14 @@ pub(crate) fn in_mode(color: Color, mode: ColorMode) -> Color {
 /// The full color of the spot or global swatch `name`, which a color linked to it is written by, and
 /// whether it is a spot color; `None` for another swatch, whose colors are written as plain colors.
 pub(crate) fn full_color(doc: &Document, name: &str) -> Option<(Color, bool)> {
-    let sw = doc.swatch(name).filter(|s| s.global || s.spot)?;
+    swatch_full_color(doc.swatch(name)?)
+}
+
+/// The full color and spot flag of a global or spot swatch with a solid color of its own.
+pub(crate) fn swatch_full_color(sw: &Swatch) -> Option<(Color, bool)> {
+    if !(sw.global || sw.spot) {
+        return None;
+    }
     let Paint::Solid { color, swatch: None, .. } = sw.paint else { return None };
     Some((color, sw.spot))
 }

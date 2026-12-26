@@ -52,7 +52,7 @@ pub(super) use folds::FOLD_LIMIT;
 pub(super) use gradient_art::GRADIENT_ART;
 pub(super) use meshes::own_meshes;
 #[cfg(test)]
-pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
+pub(super) use meshes::{MESH_LINKS, MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
@@ -288,6 +288,8 @@ pub(super) struct Writer<'a> {
     /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
     pub(super) template_settings: bool,
     doc: &'a Document,
+    /// Swatches by name for each document whose linked mesh points need them.
+    mesh_palettes: RefCell<HashMap<*const Document, HashMap<&'a str, &'a Swatch>>>,
     /// The document → art space.
     to_art: Affine,
     /// Which `.ai` files' form the data takes.
@@ -736,6 +738,7 @@ impl<'a> Writer<'a> {
         Self {
             template_settings: false,
             doc,
+            mesh_palettes: RefCell::new(HashMap::new()),
             to_art,
             version: super::AiVersion::Current,
             mask_canvas_scale: 1.0,

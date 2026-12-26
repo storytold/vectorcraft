@@ -320,10 +320,15 @@ private editing data. VectorCraft:
   warning.
   Gradient meshes are written as meshes: each mesh point's place, color, opacity and handles, patch by
   patch; a reflected mesh is written with its columns in reverse order, and opens with each row's points in reverse
-  order. Mesh points are written without their links to swatches, and a point in a Lab color in RGB, as a Lab fill is.
-  Where the colors between the points of a mesh with a Lab point would then show more than three 8-bit steps off, the
+  order. A mesh point linked to a global or spot swatch is written in that color at its tint, and opens linked to the
+  swatch when the editing data supports the link. A point in a global Lab swatch, a global gray swatch
+  that black ink cannot match, or a global swatch whose name cannot be linked keeps its color without
+  the link if the mesh stays editable. This produces a warning because editing the swatch in another
+  app no longer changes those points.
+  Where the colors between the points of a mesh would then show more than three 8-bit steps off, the
   mesh is written as its drawn look. A folded mesh (patches whose corners turn different ways) keeps its rows and
-  columns in order, so the same part of it lies on top. Meshes with a point in a Lab spot color or in a Lab
+  columns in order, so the same part of it lies on top. Meshes that mix two spot colors, with a point in Registration,
+  in a Lab spot color or in a Lab
   swatch's color that RGB can't show, with more than 256 rows or columns, folded meshes that are mostly turned over,
   meshes VectorCraft's reader wouldn't open as they are drawn, and meshes in pattern tiles are written as their
   drawn look with a warning. A mesh of the document counts as one of the 4,000,000 objects the data holds. In each

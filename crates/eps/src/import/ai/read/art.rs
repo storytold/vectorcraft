@@ -629,7 +629,7 @@ impl<'a> Reader<'a> {
         let to_doc = if self.pattern.is_some() { Some(self.space()) } else { self.image_space() };
         if let Some((m, _)) = self.mesh.as_mut() {
             match to_doc {
-                Some(to_doc) => m.entry_in(vals, to_doc, &self.names),
+                Some(to_doc) => m.entry_in(vals, to_doc, &mut self.names),
                 None => m.unread = true,
             }
         }
@@ -649,7 +649,13 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
-        self.mixed_inks |= m.mixes_inks();
+        let stitched_without_links = !m.named.is_empty() && one.as_ref().is_ok_and(|mesh| mesh.points.iter().all(|p| p.swatch.is_none()));
+        self.mixed_inks |= m.mixes_inks() || (stitched_without_links && m.named.iter().any(|n| n.spot));
+        if m.links_dropped || stitched_without_links {
+            self.warn("a gradient mesh with too many points on long-named swatches keeps their colors, but not all of their links to the swatches");
+        }
+        // The mesh's color spaces define whether its named swatches are spot or global process.
+        self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();
         match one {
             Ok(one) => {
