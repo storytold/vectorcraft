@@ -86,6 +86,15 @@ pub(crate) struct Ocg {
     pub parent: Option<usize>,
 }
 
+/// How a viewer treats marked content: by the states of the groups that mark it and the content round
+/// it, wherever the layer order lists those groups.
+#[derive(Clone, Copy)]
+struct Seen {
+    shows: bool,
+    /// It shows and prints.
+    prints: bool,
+}
+
 /// The file's optional content groups.
 #[derive(Default)]
 pub(crate) struct Ocgs {
@@ -98,6 +107,19 @@ pub(crate) struct Ocgs {
     view_overrides: HashMap<ObjectIdentifier, bool>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
+    /// A group doesn't print, or is listed under one that is off: the layer of a group can show or
+    /// print its art where the file doesn't, or the other way round.
+    withholds: bool,
+    /// The layers added at the end of [`Self::list`] for art that its group's own layer would show or
+    /// print wrongly ([`Self::layer_for`]), by the group, the layer they are nested in, and whether
+    /// they print.
+    copies: HashMap<(usize, Option<usize>, bool), usize>,
+    /// The group of each of [`Self::copies`].
+    copied: HashMap<usize, usize>,
+    /// What [`Self::layer_for`] found for each group, with whether its art prints.
+    layers: HashMap<(usize, bool), usize>,
+    /// The ancestors [`Self::layer_for`] skips for each returned layer, outermost first.
+    left_out: HashMap<usize, Vec<usize>>,
 }
 
 impl Ocgs {
@@ -141,7 +163,80 @@ impl Ocgs {
         if let Some(order) = config.get::<Array<'_>>(b"Order") {
             o.nest(&order, None, 0, xref, &mut 0);
         }
+        o.withholds |= o.list.iter().any(|g| g.parent.and_then(|p| o.list.get(p)).is_some_and(|p| !p.on));
         o
+    }
+
+    /// The layer for art marked with group `g` that is `seen` so (an index into [`Self::list`]). In a
+    /// document, a layer that is hidden or doesn't print is so with its sublayers. The layer order
+    /// alone has no such effect: it only says how a viewer lists the groups (ISO 32000-1, 8.11.4.3).
+    /// So art that shows leaves out the layers above it that are hidden, and art that prints those
+    /// that don't print: a copy of its layer is nested in the layers left, in the same order. Art
+    /// that is hidden by the content it is in stays in the group's own layer, and art that content
+    /// keeps from printing goes to a copy that doesn't print, unless a layer round it doesn't.
+    fn layer_for(&mut self, g: usize, seen: Seen) -> usize {
+        let Some(group) = self.list.get(g).filter(|group| seen.shows && group.on) else { return g };
+        let prints = seen.prints;
+        if let Some(&layer) = self.layers.get(&(g, prints)) {
+            return layer;
+        }
+        let mut chain = vec![g];
+        let mut above = group.parent;
+        for _ in 0..=MAX_NESTING {
+            let Some((i, layer)) = above.and_then(|i| Some((i, self.list.get(i)?))) else { break };
+            chain.push(i);
+            above = layer.parent;
+        }
+        let mut parent = None;
+        let mut printing = true;
+        let mut left_out = Vec::new();
+        for &i in chain.iter().rev() {
+            let Some(layer) = self.list.get(i) else { continue };
+            if !layer.on || (i != g && prints && !layer.print) {
+                left_out.push(i);
+                continue;
+            }
+            // Art marked with a membership dictionary can print where its first group doesn't.
+            let print = if i == g && printing { prints } else { layer.print };
+            printing &= layer.print;
+            parent = Some(if layer.parent == parent && layer.print == print { i } else { self.copy_under(i, parent, print) });
+        }
+        // The group itself is on, so the chain ends in its layer.
+        let layer = parent.unwrap_or(g);
+        if !left_out.is_empty() {
+            self.left_out.entry(layer).or_insert(left_out);
+        }
+        self.layers.insert((g, prints), layer);
+        layer
+    }
+
+    /// The ancestors left out of this layer's nesting, outermost first.
+    pub fn left_out(&self, layer: usize) -> &[usize] {
+        self.left_out.get(&layer).map_or(&[], Vec::as_slice)
+    }
+
+    /// The copy of layer `i` nested in layer `parent`, that prints when `print`. A group has at most
+    /// three: in the layers that print, and in all that show, printing or not.
+    fn copy_under(&mut self, i: usize, parent: Option<usize>, print: bool) -> usize {
+        if let Some(&copy) = self.copies.get(&(i, parent, print)) {
+            return copy;
+        }
+        let Some(layer) = self.list.get(i).cloned() else { return i };
+        self.list.push(Ocg { parent, print, ..layer });
+        let copy = self.list.len() - 1;
+        self.copies.insert((i, parent, print), copy);
+        self.copied.insert(copy, i);
+        copy
+    }
+
+    /// The group that layer `layer` stands for: itself, or the one it is a copy of.
+    pub fn group_of_layer(&self, layer: usize) -> usize {
+        self.copied.get(&layer).copied().unwrap_or(layer)
+    }
+
+    /// As many groups as are read ([`MAX_GROUPS`]), the copies of their layers left out.
+    fn full(&self) -> bool {
+        self.list.len().saturating_sub(self.copies.len()) >= MAX_GROUPS
     }
 
     /// Read the layer order `order` (listed under group `parent`): a group followed by an array
@@ -192,6 +287,7 @@ impl Ocgs {
         }
         let name = d.get::<craft::pdf::syntax::object::String<'_>>(b"Name").map(|s| text_string(s.as_bytes())).unwrap_or_default();
         let print = usage(d, b"Print", b"PrintState") != Some(false);
+        self.withholds |= !print;
         // A view state applies when the configuration says so on opening; an off one hides the
         // group all the same (it says how the group is meant to be seen).
         let on = usage(d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id);
@@ -245,7 +341,7 @@ impl Ocgs {
         Some(match self.index.get(&id) {
             Some(i) => self.layer_visible(Some(*i)),
             // A new group would be noted as a top-level layer, on as `add` decides.
-            None => self.list.len() >= MAX_GROUPS || (usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id)),
+            None => self.full() || (usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id)),
         })
     }
 
@@ -253,7 +349,7 @@ impl Ocgs {
     fn note(&mut self, id: ObjectIdentifier, d: &Dict<'_>) -> Option<usize> {
         match self.index.get(&id) {
             Some(i) => Some(*i),
-            None => (self.list.len() < MAX_GROUPS).then(|| self.add(id, d, false)),
+            None => (!self.full()).then(|| self.add(id, d, false)),
         }
     }
 
@@ -1064,7 +1160,7 @@ impl Claim {
     }
 }
 
-/// A clip or form that the builder can gather into one group.
+/// A clip or form open in the walk, whose art the builder gathers.
 #[derive(Default)]
 struct ReopenFrame {
     /// The first tag or art can settle the group layer's visibility.
@@ -1077,71 +1173,9 @@ struct ReopenFrame {
     hidden_art: bool,
     /// Some of that art is visible in the file and is drawn on a visible layer.
     shown_art: bool,
-    /// The clip covers the page, so the builder keeps no group for it ([`Walker::frame_clips`]).
-    covers_page: bool,
-}
-
-/// The path being built, in the builder's page space, as far as the reopen check follows it: a
-/// path that might cover the page in at most 6 elements (the builder's limit for a clip that
-/// clips nothing).
-#[derive(Default)]
-struct PathShape {
-    path: BezPath,
-    /// The check does not follow this path's geometry or transform.
-    other: bool,
-    /// `W` or `W*` made the path a clip once it is painted.
-    clip: bool,
-}
-
-impl PathShape {
-    /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`), mapped by `to_page`, as the interpreter
-    /// builds one: a move, three lines and a close.
-    fn rect(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, to_page: Affine) {
-        let point = |x: f64, y: f64| to_page * kurbo::Point::new(x, y);
-        self.path.move_to(point(x0, y0));
-        self.path.line_to(point(x1, y0));
-        self.path.line_to(point(x1, y1));
-        self.path.line_to(point(x0, y1));
-        self.path.close_path();
-    }
-
-    /// Follow a path construction operator, its points mapped by `to_page`.
-    fn follow(&mut self, op: &TypedInstruction<'_, '_>, to_page: Affine) {
-        if self.other {
-            return;
-        }
-        let point = |x: f64, y: f64| to_page * kurbo::Point::new(x, y);
-        let closed = matches!(self.path.elements().last(), Some(kurbo::PathEl::ClosePath));
-        match op {
-            TypedInstruction::RectPath(r) if self.path.elements().is_empty() => {
-                let (x, y) = (r.0.as_f64(), r.1.as_f64());
-                self.rect(x, y, x + r.2.as_f64(), y + r.3.as_f64(), to_page);
-            }
-            TypedInstruction::MoveTo(m) if self.path.elements().is_empty() => self.path.move_to(point(m.0.as_f64(), m.1.as_f64())),
-            TypedInstruction::LineTo(l) if !self.path.elements().is_empty() && !closed => self.path.line_to(point(l.0.as_f64(), l.1.as_f64())),
-            TypedInstruction::ClosePath(_) if !self.path.elements().is_empty() && !closed => self.path.close_path(),
-            // The interpreter maps the path by the transform in effect when the path is painted.
-            TypedInstruction::Transform(_) | TypedInstruction::RestoreState(_) if !self.path.elements().is_empty() => self.other = true,
-            TypedInstruction::RectPath(_)
-            | TypedInstruction::MoveTo(_)
-            | TypedInstruction::LineTo(_)
-            | TypedInstruction::CubicTo(_)
-            | TypedInstruction::CubicStartTo(_)
-            | TypedInstruction::CubicEndTo(_)
-            | TypedInstruction::ClosePath(_) => self.other = true,
-            _ => {}
-        }
-        self.other |= self.path.elements().len() > 6;
-    }
-
-    /// The path is painted and ended. For a clip, whether it covers `page`, as the builder decides
-    /// whether to keep a group for it; `None` when it is no clip, or (an empty path) the
-    /// interpreter sets none.
-    fn end(&mut self, page: Option<Rect>) -> Option<bool> {
-        let shape = std::mem::take(self);
-        (shape.clip && !shape.path.elements().is_empty())
-            .then(|| !shape.other && page.is_some_and(|page| page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&shape.path, page, 0.01)))
-    }
+    /// The form is a transparency group, which the builder can keep as one group on one layer. The
+    /// art of a clip, and of any other form, goes to its own layers.
+    one_group: bool,
 }
 
 /// The path being built, as far as it tells what the interpreter draws of it.
@@ -1444,6 +1478,9 @@ pub(crate) struct Walker<'w, 'p> {
     /// For each level of [`Self::visible`]: whether an all-on copy draws its content, and whether
     /// the layer the builder routes that content to is visible (`None`: content no tag routes).
     reopen: Vec<(bool, Option<bool>)>,
+    /// How a viewer treats the content of each level of [`Self::visible`]. Told only where that
+    /// can differ from how the groups' layers do ([`Ocgs::withholds`]).
+    seen: Vec<Seen>,
     /// The operators and form bytes read in forms drawn inside hidden content, which only the
     /// reopen check reads ([`Self::reopen_hidden_form`]).
     hidden_ops: usize,
@@ -1453,9 +1490,6 @@ pub(crate) struct Walker<'w, 'p> {
     check_reopen: bool,
     /// The clips and forms open, innermost last ([`Self::open_frame`]).
     frames: Vec<ReopenFrame>,
-    /// The page's transform into the builder's page space and the page there, for the reopen
-    /// check ([`Self::frame_clips`]).
-    page_frame: Option<(Affine, Rect)>,
     ops: usize,
     max_ops: usize,
     max_form_bytes: usize,
@@ -1482,9 +1516,6 @@ pub(crate) struct Walker<'w, 'p> {
     unkept: usize,
     /// A matrix was concatenated after the interpreter may have skipped a save.
     ctm_lost: bool,
-    /// The saves open in the hidden forms whose walk draws the current one, each form's own
-    /// included ([`Self::walk_hidden_form`]).
-    hidden_saves: usize,
     transfer_seen: bool,
     transfer_restore_uncertain: bool,
     /// The text shown since the last painted path.
@@ -1558,11 +1589,31 @@ impl<'p> Walker<'_, 'p> {
         let v = self.is_visible() && on;
         self.visible.push(v);
         self.reopen.push(self.reopen_level());
+        self.seen.push(self.seen.last().copied().unwrap_or(Seen { shows: true, prints: true }));
     }
 
     fn end(&mut self) {
         self.visible.pop();
         self.reopen.pop();
+        self.seen.pop();
+    }
+
+    /// The current level is content marked with `dict` (`id`) → how a viewer treats it. A group whose
+    /// layer comes in hidden counts as off, also where only its view state says so.
+    fn see(&mut self, dict: &Dict<'_>, id: Option<ObjectIdentifier>) -> Option<Seen> {
+        if !self.ocgs.withholds {
+            return None;
+        }
+        let ocgs = &*self.ocgs;
+        let state = |id: &ObjectIdentifier| ocgs.index.get(id).and_then(|&i| ocgs.list.get(i));
+        let drawn = |id: &ObjectIdentifier| !ocgs.off.contains(id);
+        let shown = |id: &ObjectIdentifier| drawn(id) && state(id).is_none_or(|g| g.on);
+        let printed = |id: &ObjectIdentifier| shown(id) && state(id).is_none_or(|g| g.print);
+        let shows = self.marked_on(dict, id, &drawn, true) && self.marked_on(dict, id, &shown, true);
+        let prints = shows && self.marked_on(dict, id, &printed, true);
+        let top = self.seen.last_mut()?;
+        *top = Seen { shows: top.shows && shows, prints: top.prints && prints };
+        Some(*top)
     }
 
     /// Whether an all-on copy draws the current content, and whether the layer a tag routes it to
@@ -1614,9 +1665,9 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// A clip or a form begins. The builder gathers the art drawn in it into one group on one
-    /// layer, unless the clip clips nothing: one that `covers_page` never does.
-    fn open_frame(&mut self, covers_page: bool) {
+    /// A clip or a form begins. `one_group`: the builder can keep the art drawn in it as one group
+    /// on one layer.
+    fn open_frame(&mut self, one_group: bool) {
         if !self.check_reopen {
             return;
         }
@@ -1624,37 +1675,7 @@ impl<'p> Walker<'_, 'p> {
             self.reopen_unsafe = true;
             return;
         }
-        self.frames.push(ReopenFrame { covers_page, ..ReopenFrame::default() });
-    }
-
-    /// End the path `shape` (followed since it began) as it is painted: for a clip, whether it
-    /// covers the page, which the builder keeps no group for ([`PathShape::end`]). A clip set
-    /// after the transform was lost, or while saves past [`MAX_STATES`] are open, counts as not
-    /// covering.
-    fn frame_clips(&self, shape: &mut PathShape) -> Option<bool> {
-        let page = self.page_frame.filter(|_| !self.ctm_lost && self.unkept == 0).map(|(_, page)| page);
-        shape.end(page)
-    }
-
-    /// Map current user space to the builder's page space, or to a point if the transform is uncertain.
-    fn to_page(&self, ctm: Affine) -> Affine {
-        if self.ctm_lost {
-            return Affine::scale(0.0);
-        }
-        self.page_frame.map_or(Affine::IDENTITY, |(init, _)| init) * ctm
-    }
-
-    /// Whether a form's box (`dict`) drawn with `ctm` covers the page. A form that is a
-    /// transparency group can be gathered into a group of its own, so it counts as not covering.
-    fn form_covers_page(&self, dict: &Dict<'_>, ctm: Affine) -> bool {
-        let Some(bbox) = dict.get::<[f32; 4]>(b"BBox") else { return false };
-        if dict.contains_key(b"Group") {
-            return false;
-        }
-        let [x0, y0, x1, y1] = bbox.map(f64::from);
-        let mut shape = PathShape { clip: true, ..PathShape::default() };
-        shape.rect(x0, y0, x1, y1, self.to_page(ctm * form_matrix(dict)));
-        self.frame_clips(&mut shape).unwrap_or_default()
+        self.frames.push(ReopenFrame { one_group, ..ReopenFrame::default() });
     }
 
     /// Close the clips and forms past the first `keep`. A kept group blocks reopening if its
@@ -1671,7 +1692,7 @@ impl<'p> Walker<'_, 'p> {
             }
             let on = frame.claim.on || frame.first_art.on;
             let off = frame.claim.off || frame.first_art.off;
-            self.reopen_unsafe |= !frame.covers_page && ((frame.hidden_art && on) || (frame.shown_art && off));
+            self.reopen_unsafe |= frame.one_group && ((frame.hidden_art && on) || (frame.shown_art && off));
             if let Some(outer) = self.frames.last_mut() {
                 // Art no tag routes settles nothing.
                 let claim = Claim { on, off, settled: frame.art && (on || off) };
@@ -1692,18 +1713,23 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn content_visible(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, all_on: bool) -> bool {
+        self.marked_on(d, id, &|i| all_on || !self.off.contains(i), !all_on)
+    }
+
+    /// Whether content marked with the group or membership dictionary `d` (`id`) is on where `on`
+    /// tells the groups that are. `expressions`: a membership's visibility expression decides first.
+    fn marked_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, on: &dyn Fn(&ObjectIdentifier) -> bool, expressions: bool) -> bool {
         let membership = id.is_none() || d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD");
         match id {
-            Some(id) if !membership => all_on || !self.off.contains(&id),
+            Some(id) if !membership => on(&id),
             _ => {
-                if !all_on && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, 0)) {
+                if expressions && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, on, 0)) {
                     return on;
                 }
                 let ids: Vec<ObjectIdentifier> = match d.get::<Array<'_>>(b"OCGs") {
                     Some(a) => a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
                     None => d.get_ref(b"OCGs").map(ObjectIdentifier::from).into_iter().collect(),
                 };
-                let on = |i: &ObjectIdentifier| all_on || !self.off.contains(i);
                 ids.is_empty()
                     || match d.get::<Name<'_>>(b"P").as_deref() {
                         Some(b"AllOn") => ids.iter().all(on),
@@ -1719,6 +1745,8 @@ impl<'p> Walker<'_, 'p> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
         let group = self.ocgs.group_of(dict, id, self.xref);
+        let seen = self.see(dict, Some(id));
+        let group = group.map(|g| seen.map_or(g, |seen| self.ocgs.layer_for(g, seen)));
         // An all-on copy routes every tag to its first group, which claims an open clip or form
         // even when the tag draws nothing.
         if group.is_some() {
@@ -1753,7 +1781,7 @@ impl<'p> Walker<'_, 'p> {
     /// Walk a form drawn inside hidden content, which the interpreter leaves out, for art an
     /// all-on copy would draw onto a visible layer. The scan's records of the page stay as
     /// they are; content past the walk's limits cannot certify the copy.
-    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64, ctm: Affine) {
+    fn reopen_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
         let dict = form.dict();
         let levels = self.visible.len();
         let frames = self.frames.len();
@@ -1763,18 +1791,18 @@ impl<'p> Walker<'_, 'p> {
             top.0 &= drawn;
         }
         if self.reopen_level().0 {
-            self.open_frame(self.form_covers_page(dict, ctm));
-            let complete = self.walk_hidden_form(form, res, depth, text_mode, ctm * form_matrix(dict));
+            self.open_frame(dict.contains_key(b"Group"));
+            let complete = self.walk_hidden_form(form, res, depth, text_mode);
             self.reopen_unsafe |= !complete;
         }
         self.close_frames(frames);
         self.visible.truncate(levels);
         self.reopen.truncate(levels);
+        self.seen.truncate(levels);
     }
 
-    /// [`Self::reopen_hidden_form`]'s walk (`ctm`: the form's matrix concatenated): `false` when
-    /// the form could not be read whole.
-    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, mut text_mode: i64, mut ctm: Affine) -> bool {
+    /// [`Self::reopen_hidden_form`]'s walk: `false` when the form could not be read whole.
+    fn walk_hidden_form(&mut self, form: &Stream<'p>, res: &Resources<'p>, depth: u32, mut text_mode: i64) -> bool {
         if depth >= MAX_DEPTH {
             return false;
         }
@@ -1790,11 +1818,12 @@ impl<'p> Walker<'_, 'p> {
         let inner = Resources::from_scope(own, res.clone());
         // An `EMC` in the form never ends content tagged outside it.
         let levels = self.visible.len();
-        // Each `q` saves the open frame count, the text rendering mode, and the transform.
+        // Each `q` saves the open frame count and the text rendering mode.
         let mut saved = Vec::new();
         let mut skipped_saves = 0usize;
         let mut has_path = false;
-        let mut shape = PathShape::default();
+        // `W` or `W*` makes the path being built a clip once it is painted.
+        let mut clip = false;
         let mut text_clip = TextClip::default();
         let mut iter = TypedIter::new(&data);
         while let Some(op) = iter.next() {
@@ -1805,13 +1834,14 @@ impl<'p> Walker<'_, 'p> {
             if self.hidden_ops > self.max_ops {
                 return false;
             }
-            shape.follow(&op, self.to_page(ctm));
+            let begun = has_path;
             if let Some(sides) = path_paint(&op, &mut has_path) {
                 if sides != [false; 2] {
                     self.reopen_drawn();
                 }
-                if let Some(covers_page) = self.frame_clips(&mut shape) {
-                    self.open_frame(covers_page);
+                // The interpreter sets no clip for an empty path.
+                if std::mem::take(&mut clip) && begun {
+                    self.open_frame(false);
                 }
             }
             match op {
@@ -1828,22 +1858,16 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::BeginMarkedContent(_) => self.begin(true),
                 TypedInstruction::EndMarkedContent(_) if self.visible.len() > levels => self.end(),
-                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), text_mode, ctm)),
+                TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => saved.push((self.frames.len(), text_mode)),
                 TypedInstruction::SaveState(_) => skipped_saves += 1,
                 TypedInstruction::RestoreState(_) if skipped_saves > 0 => skipped_saves -= 1,
                 TypedInstruction::RestoreState(_) => {
-                    if let Some((frames, mode, matrix)) = saved.pop() {
+                    if let Some((frames, mode)) = saved.pop() {
                         self.close_frames(frames);
                         text_mode = mode;
-                        ctm = matrix;
                     }
                 }
-                TypedInstruction::Transform(t) => {
-                    let open = self.states.len().saturating_add(self.hidden_saves).saturating_add(saved.len());
-                    self.ctm_lost |= skipped_saves > 0 || open >= MAX_INTERPRETER_SAVED_STATES;
-                    ctm *= cm_matrix(&t);
-                }
-                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => shape.clip = true,
+                TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => clip = true,
                 TypedInstruction::BeginText(_) => text_clip.begin(),
                 TypedInstruction::EndText(_) if text_clip.end() => self.open_frame(false),
                 TypedInstruction::TextRenderingMode(mode) => text_mode = mode.0.as_i64(),
@@ -1859,11 +1883,7 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::InlineImage(i) => self.reopen_drawn_xobject(i.0.dict()),
                 TypedInstruction::XObject(x) => {
                     if let Some(s) = inner.get_x_object(x.0) {
-                        // The interpreter also saves a state for each form it draws.
-                        let open = saved.len().saturating_add(skipped_saves).saturating_add(1);
-                        self.hidden_saves = self.hidden_saves.saturating_add(open);
-                        self.hidden_xobject(&s, &inner, depth, text_mode, ctm);
-                        self.hidden_saves = self.hidden_saves.saturating_sub(open);
+                        self.hidden_xobject(&s, &inner, depth, text_mode);
                     }
                 }
                 _ => {}
@@ -1882,16 +1902,16 @@ impl<'p> Walker<'_, 'p> {
         }
     }
 
-    /// An XObject drawn in hidden content (`ctm`: the current transformation matrix), which the
-    /// interpreter leaves out and an all-on copy draws.
-    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64, ctm: Affine) {
+    /// An XObject drawn in hidden content, which the interpreter leaves out and an all-on copy
+    /// draws.
+    fn hidden_xobject(&mut self, xobject: &Stream<'p>, res: &Resources<'p>, depth: u32, text_mode: i64) {
         if !self.check_reopen || self.reopen_unsafe {
             return;
         }
         let d = xobject.dict();
         match d.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") => self.reopen_drawn_xobject(d),
-            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, text_mode, ctm),
+            Some(b"Form") if d.get::<[f32; 4]>(b"BBox").is_some() => self.reopen_hidden_form(xobject, res, depth + 1, text_mode),
             _ => {}
         }
     }
@@ -1924,7 +1944,7 @@ impl<'p> Walker<'_, 'p> {
 
     /// A membership dictionary uses its visibility expression before its policy.
     /// Return no decision for an invalid expression so the ordinary policy still applies.
-    fn visibility_expression(&self, expr: &Array<'_>, depth: usize) -> Option<bool> {
+    fn visibility_expression(&self, expr: &Array<'_>, on: &dyn Fn(&ObjectIdentifier) -> bool, depth: usize) -> Option<bool> {
         const MAX_VISIBILITY_DEPTH: usize = 32;
         if depth > MAX_VISIBILITY_DEPTH {
             return None;
@@ -1934,9 +1954,9 @@ impl<'p> Walker<'_, 'p> {
         let mut values = entries.map(|entry| match entry {
             MaybeRef::Ref(reference) => {
                 let id = reference.into();
-                self.ocgs.catalog_ids.contains(&id).then(|| !self.off.contains(&id))
+                self.ocgs.catalog_ids.contains(&id).then(|| on(&id))
             }
-            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, depth + 1),
+            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, on, depth + 1),
             _ => None,
         });
         let first = values.next()??;
@@ -1994,8 +2014,8 @@ impl<'p> Walker<'_, 'p> {
     }
 
     /// A clip is set in the current state, or a form's box clips its content ([`Self::open_frame`]).
-    fn open_state_frame(&mut self, covers_page: bool) {
-        self.open_frame(covers_page);
+    fn open_state_frame(&mut self, one_group: bool) {
+        self.open_frame(one_group);
         let frames = self.frames.len();
         if let Some(state) = self.states.last_mut() {
             state.frames = frames;
@@ -2707,11 +2727,10 @@ impl<'p> Walker<'_, 'p> {
         // The interpreter has one path for a page and its forms: a form starts without one, and
         // what it leaves goes on after it.
         self.path = BuiltPath::default();
-        let mut shape = PathShape::default();
-        let mut text_clip = TextClip::default();
+        let (mut clip, mut text_clip) = (false, TextClip::default());
         let own = self.saves();
         let floor = std::mem::replace(&mut self.stream_floor, own);
-        self.walk_ops(&mut iter, res, depth, &mut shape, &mut text_clip);
+        self.walk_ops(&mut iter, res, depth, &mut clip, &mut text_clip);
         self.stream_floor = floor;
         self.out.cut |= !blank_tail(data.get(iter.committed()..).unwrap_or_default());
         self.end_stream(saves);
@@ -2729,12 +2748,11 @@ impl<'p> Walker<'_, 'p> {
         let mut window = Vec::new();
         let limit = max_window();
         let mut exhausted = false;
-        let mut shape = PathShape::default();
-        let mut text_clip = TextClip::default();
+        let (mut clip, mut text_clip) = (false, TextClip::default());
         loop {
             let (committed, needs_more) = {
                 let mut ops = TypedIter::new_window(&window, exhausted);
-                self.walk_ops(&mut ops, resources, 0, &mut shape, &mut text_clip);
+                self.walk_ops(&mut ops, resources, 0, &mut clip, &mut text_clip);
                 (ops.committed(), ops.needs_more())
             };
             if committed > window.len() {
@@ -2780,11 +2798,6 @@ impl<'p> Walker<'_, 'p> {
             self.paint_mask(images.mask);
             self.paint_patterns(&images, sides, res);
         }
-    }
-
-    /// The current transformation matrix tracked by the walk.
-    fn ctm(&self) -> Affine {
-        self.states.last().map_or(Affine::IDENTITY, |s| s.ctm)
     }
 
     /// Concatenate `matrix` to the current transformation matrix (`cm`, or a form's `/Matrix`).
@@ -2849,7 +2862,7 @@ impl<'p> Walker<'_, 'p> {
 
     fn walk_xobject(&mut self, s: &Stream<'p>, res: &Resources<'p>, depth: u32) {
         if !self.is_visible() {
-            self.hidden_xobject(s, res, depth, self.state().images.text_mode, self.ctm());
+            self.hidden_xobject(s, res, depth, self.state().images.text_mode);
             return;
         }
         let d = s.dict();
@@ -2889,41 +2902,42 @@ impl<'p> Walker<'_, 'p> {
         // A form with no resources uses the resources of the enclosing scope.
         let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
-        let mark = d.get::<Dict<'_>>(b"OC").is_some();
-        if mark {
+        let mark = d.get::<Dict<'_>>(b"OC");
+        if let Some(oc) = &mark {
             self.begin(true);
+            self.see(oc, d.get_ref(b"OC").map(ObjectIdentifier::from));
         }
         let doubted = usize::from(!self.draws_forms());
         self.forms += 1;
         self.save();
-        let covers_page = self.form_covers_page(d, self.ctm());
         self.concat(form_matrix(d));
-        self.open_state_frame(covers_page);
+        self.open_state_frame(d.contains_key(b"Group"));
         self.doubted_forms += doubted;
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
         self.doubted_forms -= doubted;
         self.restore();
-        if mark {
+        if mark.is_some() {
             self.end();
         }
     }
 
-    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, shape: &mut PathShape, text_clip: &mut TextClip) {
+    /// Walk the operators of `iter`. `clip`: `W` or `W*` makes the path being built a clip once it is
+    /// painted.
+    fn walk_ops(&mut self, iter: &mut TypedIter<'_>, res: &Resources<'p>, depth: u32, clip: &mut bool, text_clip: &mut TextClip) {
         while let Some(op) = iter.next() {
             self.ops += 1;
             if self.ops > self.max_ops || self.out.tags.len() >= MAX_TAGS {
                 self.out.cut = true;
                 return;
             }
-            if self.check_reopen {
-                shape.follow(&op, self.to_page(self.ctm()));
-            }
             let strokes = self.path.follow(&op, self.states.last().is_some_and(|s| s.round_caps));
             if let Some(sides) = path_paint(&op, &mut self.path.begun) {
                 self.follow_path_paint(sides, res);
-                self.clip_to_path(shape.clip);
-                if let Some(covers_page) = self.frame_clips(shape) {
-                    self.open_state_frame(covers_page);
+                let clips = std::mem::take(clip);
+                self.clip_to_path(clips);
+                // The interpreter sets no clip for an empty path.
+                if clips && self.path.ended.bounds.is_some() {
+                    self.open_state_frame(false);
                 }
             }
             if let Some((stroke, selection)) = Self::pattern_selection(&op, res)
@@ -2954,7 +2968,7 @@ impl<'p> Walker<'_, 'p> {
                         state.variable_storage = true;
                     }
                     if !matches!(op, TypedInstruction::DashPattern(_)) {
-                        shape.clip = true;
+                        *clip = true;
                     }
                 }
                 TypedInstruction::TextRenderingMode(mode) => {
@@ -3396,7 +3410,7 @@ pub(crate) fn scan_page<'p>(
     fonts: &mut FontNames,
     max_form_bytes: usize,
 ) -> Result<Scan<'p>, PdfError> {
-    let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
+    let walked = walk_page(page, ocgs, all_on, false, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
     let scan = walked.out;
@@ -3416,13 +3430,12 @@ pub fn form_content_limit() -> usize {
 }
 
 /// Walk `page` as the interpreter will (`all_on` as for [`scan_page`]). `check_reopen`: also follow
-/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]), on
-/// the page as the import crops it to this box.
+/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]).
 pub(crate) fn walk_page<'w, 'p>(
     page: &Page<'p>,
     ocgs: &'w mut Ocgs,
     all_on: bool,
-    check_reopen: Option<crate::CropTo>,
+    check_reopen: bool,
     fonts: &'w mut FontNames,
     max_form_bytes: usize,
 ) -> Walker<'w, 'p> {
@@ -3436,11 +3449,11 @@ pub(crate) fn walk_page<'w, 'p>(
         font_dicts: HashSet::new(),
         visible: vec![],
         reopen: vec![],
+        seen: vec![],
         hidden_ops: 0,
         hidden_content: 0,
-        check_reopen: check_reopen.is_some(),
+        check_reopen,
         frames: Vec::new(),
-        page_frame: check_reopen.map(|crop| crate::pages::frame(page, crop)),
         ops: 0,
         max_ops: max_ops(),
         max_form_bytes,
@@ -3462,7 +3475,6 @@ pub(crate) fn walk_page<'w, 'p>(
         states: vec![State::default()],
         unkept: 0,
         ctm_lost: false,
-        hidden_saves: 0,
         transfer_seen: false,
         transfer_restore_uncertain: false,
         text: TextOverprint::None,
@@ -3500,9 +3512,9 @@ pub(crate) fn walk_page<'w, 'p>(
 }
 
 /// Would reopening change visibility that the builder cannot retain through layer routing?
-pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, crop: crate::CropTo, max_form_bytes: usize) -> Result<bool, PdfError> {
+pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, max_form_bytes: usize) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
-    let walk = walk_page(page, ocgs, false, Some(crop), &mut fonts, max_form_bytes);
+    let walk = walk_page(page, ocgs, false, true, &mut fonts, max_form_bytes);
     if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.reopen_unsafe) }
 }
 

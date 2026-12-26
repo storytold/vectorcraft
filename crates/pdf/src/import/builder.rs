@@ -1,9 +1,9 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
-    OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, LAYERS_CLIPPED_TOGETHER, MASK_SHARED, MAX_NESTED,
+    OUTLINED_TEXT_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -55,8 +55,8 @@ const MAX_REPLAY_WORK: usize = 1 << 20;
 const MAX_MASKS_IN_MASK: usize = 4096;
 
 /// The most anchors that the copies of clipping paths made in one import hold together
-/// ([`Builder::clip_elements`]): a clip of a million anchors is copied once, and one of a hundred some
-/// ten thousand times.
+/// ([`Builder::clip_elements`], [`Builder::pop_clip`]): a clip of a million anchors is copied once, and
+/// one of a hundred some ten thousand times.
 const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
 
 /// The most points ([`points_of`]) that the copies of soft masks made in one import hold together
@@ -406,7 +406,12 @@ impl<'p> Builder<'p> {
     /// ends: that of `group`, the frame's own, or the current one, so that it keeps its place among
     /// the art there. Not a hidden one, which would hide it: then it stays outside the groups.
     fn shown_group(&self, group: Option<usize>) -> Option<usize> {
-        group.or_else(|| self.current_group()).filter(|g| *g != UNSORTED && !self.scan.hidden.contains(g))
+        group.or_else(|| self.current_group()).filter(|g| !self.hides(*g))
+    }
+
+    /// Does the layer of `group` hide its art? Art whose group can't be told goes to a hidden layer.
+    fn hides(&self, group: usize) -> bool {
+        group == UNSORTED || self.scan.hidden.contains(&group)
     }
 
     /// Add `n` to the open frame; `group`: the optional content group it was drawn in, if it
@@ -739,7 +744,7 @@ impl<'p> Builder<'p> {
                     let around = self.frame_len();
                     self.clip_pair.ends_empty(&clip.0, clip.1, around);
                 }
-                grouped(f.children, f.child_groups, group).for_each(|(c, g)| self.emit(c, g));
+                grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
                 None
             }
             FrameKind::Covering(clip) => {
@@ -749,21 +754,16 @@ impl<'p> Builder<'p> {
                 None
             }
             FrameKind::Clip(clip) => {
-                let noop = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
-                if f.children.is_empty() {
-                    None
-                } else if noop.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b))) {
+                let area = clip.path_data().map(|p| p.to_bezpath()).filter(is_rectangle).map(|p| p.bounding_box().inflate(0.01, 0.01));
+                let noop = area.is_some_and(|r| bounds(&f.children).is_some_and(|b| contains(r, b)));
+                let art = grouped(f.children, f.child_groups, rest);
+                if noop {
                     // A rectangle around all of its art (a form's box) clips nothing.
-                    grouped(f.children, f.child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
-                    None
-                } else if let Some(shape) = gradient_shape(&clip, &f.children) {
-                    // One path, so tools such as the Shape Builder see the shape, not its box (#1304).
-                    Some(shape)
+                    art.for_each(|(c, g)| self.emit_in(c, g));
                 } else {
-                    let mut ch = vec![Arc::new(*clip)];
-                    ch.extend(f.children);
-                    Some(Node::new(self.id(), NodeKind::Group { children: ch, clip: true }))
+                    self.pop_clip(*clip, art.collect(), group.or(rest));
                 }
+                None
             }
             FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
                 self.open_groups.pop();
@@ -890,6 +890,64 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// The art `art` of a clip to `clip`, each object with the optional content group it was drawn in,
+    /// in a clip group for each run of objects of one group: a clip can go round several layers, and
+    /// each keeps its art (ISO 32000-1, 8.5.4 and 8.11.3.2). Every one but the last takes a copy of the
+    /// clip path.
+    ///
+    /// A transparency group that composites its art together is one object, on one layer, so the art of
+    /// a clip in it stays in one clip group, on the layer of `whole`. So does the art that shows when
+    /// there is no room for the copies. Art on hidden layers then goes on without its clip.
+    fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>) {
+        if art.is_empty() {
+            return;
+        }
+        let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
+        if copies > 0 && self.open_groups.is_whole() {
+            let node = self.clipped_art(clip, art.into_iter().map(|(n, _)| n).collect());
+            self.emit_in(node, whole);
+            return;
+        }
+        // The file doesn't draw the copies, so each counts as two objects, the clip group and its path.
+        let objects = copies.saturating_mul(2);
+        let anchors = copies.saturating_mul(clip.path_data().map_or(0, PathData::anchor_count));
+        if objects > self.objects_left || anchors > self.clip_anchors_left {
+            self.warn(LAYERS_CLIPPED_TOGETHER);
+            let (hidden, shown): (Vec<_>, Vec<_>) = art.into_iter().partition(|(_, g)| g.is_some_and(|g| self.hides(g)));
+            hidden.into_iter().for_each(|(n, g)| self.emit_in(n, g));
+            if let Some(&(_, group)) = shown.first() {
+                let node = self.clipped_art(clip, shown.into_iter().map(|(n, _)| n).collect());
+                self.emit_in(node, group);
+            }
+            return;
+        }
+        self.objects_left -= objects;
+        self.clip_anchors_left -= anchors;
+        let mut art = art.into_iter().peekable();
+        for (i, mut clip) in std::iter::repeat_n(clip, copies + 1).enumerate() {
+            let Some((first, group)) = art.next() else { break };
+            let mut run = vec![first];
+            while let Some((n, _)) = art.next_if(|(_, g)| *g == group) {
+                run.push(n);
+            }
+            if i > 0 {
+                clip.id = self.id();
+            }
+            let node = self.clipped_art(clip, run);
+            self.emit_in(node, group);
+        }
+    }
+
+    /// `art` in a clip group of the clip path `clip`, or, for one gradient that fills it, one path, so
+    /// tools such as the Shape Builder see the shape, not its box (#1304).
+    fn clipped_art(&mut self, clip: Node, art: Vec<Arc<Node>>) -> Arc<Node> {
+        Arc::new(gradient_shape(&clip, &art).unwrap_or_else(|| {
+            let mut children = vec![Arc::new(clip)];
+            children.extend(art);
+            Node::new(self.id(), NodeKind::Group { children, clip: true })
+        }))
+    }
+
     /// The art `children` of a clip `path` of a `.ai` page that covers the artboard, each drawn in
     /// its group of `groups`. Art the clip doesn't cut goes on as it is. Art it cuts goes into a
     /// clip group, objects drawn one after another in one group together: such a clip can go round
@@ -959,12 +1017,8 @@ impl<'p> Builder<'p> {
             };
             self.objects_left = left;
             let clip = self.clip_node(&outline, rule);
-            let node = gradient_shape(&clip, &run).unwrap_or_else(|| {
-                let mut ch = vec![Arc::new(clip)];
-                ch.extend(run);
-                Node::new(self.id(), NodeKind::Group { children: ch, clip: true })
-            });
-            self.emit_in(Arc::new(node), group.or(rest));
+            let node = self.clipped_art(clip, run);
+            self.emit_in(node, group.or(rest));
         }
     }
 
@@ -4276,6 +4330,69 @@ mod tests {
             assert_eq!(shows(1000, objects, 7), (true, 7), "one object, and none of the second");
         }
         assert_eq!(shows(1000, 2, 8), (false, 8));
+    }
+
+    /// The art of several optional content groups in one clip goes in a clip group for each run of
+    /// objects of one group, as long as there is room for the copies of the clip: two objects and the
+    /// anchors of the clip each. Without the room, or in a group that composites its art together, the
+    /// art that shows shares one clip group. Without the room, art of a hidden group stays in its group.
+    #[test]
+    fn a_clip_is_copied_for_the_art_of_each_layer_within_the_limits() {
+        // For each object made: its optional content group, and how many objects its clip cuts.
+        let cut = |objects: usize, anchors: usize, whole: bool| {
+            with_builder(objects, usize::MAX, |b| {
+                b.scan.hidden.insert(1);
+                b.clip_anchors_left = anchors;
+                b.open_groups.push();
+                if whole {
+                    b.open_groups.set_whole();
+                }
+                let mut triangle = BezPath::new();
+                triangle.move_to((0.0, 0.0));
+                triangle.line_to((100.0, 0.0));
+                triangle.line_to((50.0, 100.0));
+                triangle.close_path();
+                let clip = b.clip_node(&triangle, FillRule::NonZero);
+                let art = [Some(0), Some(0), Some(1), Some(0), None].map(|group| {
+                    let square = PathData::from_bezpath(&Rect::new(20.0, 0.0, 90.0, 40.0).to_path(0.1));
+                    (Arc::new(Node::path(b.id(), square, Appearance::default())), group)
+                });
+                b.pop_clip(clip, Vec::from(art), Some(0));
+                let mut ids = HashSet::new();
+                for n in &b.stack[0].children {
+                    n.walk(&mut |n| assert!(ids.insert(n.id), "{:?} twice", n.id));
+                }
+                let made: Vec<_> = b.root_groups.iter().copied().zip(b.stack[0].children.iter().map(|n| n.children().map(|c| c.len() - 1))).collect();
+                (made, b.objects_left, b.clip_anchors_left, b.warnings.iter().any(|w| w == LAYERS_CLIPPED_TOGETHER))
+            })
+        };
+        let apart = vec![(Some(0), Some(2)), (Some(1), Some(1)), (Some(0), Some(1)), (None, Some(1))];
+        assert_eq!(cut(6, 9, false), (apart, 0, 0, false), "three copies of the clip");
+        let together = vec![(Some(1), None), (Some(0), Some(4))];
+        assert_eq!(cut(5, 9, false), (together.clone(), 5, 9, true), "no room for the objects");
+        assert_eq!(cut(6, 8, false), (together, 6, 8, true), "no room for the anchors");
+        assert_eq!(cut(6, 9, true), (vec![(Some(0), Some(5))], 6, 9, false), "one object in a group kept whole");
+    }
+
+    /// Whether a group open now composites its art together, which holds until the outermost such group
+    /// ends.
+    #[test]
+    fn a_group_that_composites_together_holds_the_groups_in_it() {
+        let mut groups = super::super::state::OpenGroups::default();
+        groups.push();
+        assert!(!groups.is_whole());
+        groups.push();
+        groups.set_whole();
+        groups.push();
+        groups.set_knockout();
+        groups.pop();
+        assert!(groups.is_whole(), "in the outer one");
+        groups.pop();
+        assert!(!groups.is_whole());
+        groups.set_knockout();
+        assert!(groups.is_whole(), "a knockout group");
+        groups.pop();
+        assert!(!groups.is_whole());
     }
 
     /// The open frames looked through for the art below the groups of an import are limited: past the

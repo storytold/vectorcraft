@@ -213,6 +213,43 @@ fn sublayers_are_nested_pdf_layers_and_import_back() {
     assert_eq!(got, ["0 Main true".to_string(), fill(1, RED), "1 Sub false".into(), fill(2, BLUE), "2 Deep true".into(), fill(3, GREEN)]);
 }
 
+/// The clip path of a clipping layer goes round all its sublayers in the PDF. The art of each one
+/// imports back on its own sublayer, in a clip group, a hidden one's too.
+#[test]
+fn the_sublayers_of_a_clipping_layer_import_back_with_their_art() {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let mut layer = |name: &str, visible: bool, clips: bool, children: Vec<Node>| {
+        let mut l = Node::layer(d.alloc_id(), name, LayerColor::Preset(0));
+        l.visible = visible;
+        if let NodeKind::Layer { children: c, clip, .. } = &mut l.kind {
+            *clip = clips;
+            c.extend(children.into_iter().map(std::sync::Arc::new));
+        }
+        l
+    };
+    let fill = |id: u64, x: f64, c: Color| {
+        let r = shapes::rectangle(Rect::new(x, 10.0, x + 30.0, 40.0));
+        Node::path(vectorcraft_doc::NodeId(id), r, Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+    };
+    let below = layer("Below", true, false, vec![fill(1001, 20.0, RED)]);
+    let above = layer("Above", false, false, vec![fill(1002, 60.0, BLUE)]);
+    let oval = shapes::ellipse(Rect::new(10.0, 0.0, 100.0, 45.0));
+    let oval = NodeKind::Path { path: oval, rule: craft_geom::FillRule::NonZero, live: None, clipping: true, guide: false };
+    let oval = Node::new(vectorcraft_doc::NodeId(1003), oval);
+    let main = layer("Main", true, true, vec![oval, below, above]);
+    d.layers.push(main.into());
+    let r = export(&d, json!({"createLayers": true}));
+    let mut got = vec![];
+    tree(&import(&r.bytes).unwrap().layers, 0, &mut got);
+    // A clip group has no fill of its own.
+    assert_eq!(got, ["0 Main true", "1 Below true", "2 None", "1 Above false", "2 None"]);
+    let back = import(&r.bytes).unwrap();
+    let art: Vec<_> = back.layers[0].children().unwrap().iter().map(|l| l.children().unwrap()[0].children().unwrap()[1].clone()).collect();
+    let fills: Vec<_> = art.iter().map(|n| n.appearance.fill().and_then(|f| f.paint.color())).collect();
+    assert_eq!(fills, [Some(RED), Some(BLUE)]);
+}
+
 #[test]
 fn identical_layers_stay_apart() {
     let mut d = Document::new(200.0, 100.0);
