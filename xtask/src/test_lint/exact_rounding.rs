@@ -104,7 +104,9 @@ impl Art<'_> {
             });
             let compared = matching(m, skip_ws(m, at + "contains_rect".len())).map(|close| skip_ws(m, close + 1));
             let compared = compared.is_some_and(|next| m[next..].starts_with(b"==") || m[next..].starts_with(b"!="));
-            if compared || around.into_iter().any(|at| m[from..at].trim_ascii_end().ends_with(b"!")) {
+            // `wide == a.contains_rect(b)`, and with `!=`.
+            let denied = |at: usize| [&b"!"[..], b"==", b"!="].iter().any(|sign| m[from..at].trim_ascii_end().ends_with(sign));
+            if compared || around.into_iter().any(denied) {
                 return None;
             }
             self.both(outer, *arguments(m, at).first()?)
@@ -118,14 +120,14 @@ impl Art<'_> {
     }
 
     /// A side of an `assert_eq!` that is a mix, with one that the test reads; or `a.union(b)` with `a`,
-    /// which is equal when `a` contains `b`.
+    /// which is equal when `a` contains `b`, or with `b`.
     fn equal(&self, left: Span, right: Span) -> Found {
         let m = &self.file.m;
         let text = |(from, to): Span| norm(&m[from..to]);
         [(left, right), (right, left)].into_iter().find_map(|(side, other)| {
             if let Some((at, _)) = self.last_call(side).1.filter(|(at, name)| name == "union" && m[..*at].trim_ascii_end().ends_with(b".")) {
-                let outer = receiver(m, at);
-                return self.both(outer, *arguments(m, at).first()?).filter(|_| text(outer) == text(other));
+                let (one, two) = (receiver(m, at), *arguments(m, at).first()?);
+                return self.both(one, two).filter(|_| [one, two].into_iter().any(|own| text(own) == text(other)));
             }
             let mut gates = self.mixed(side, 0)?;
             gates.extend(self.read(other, 0)?);
@@ -148,19 +150,20 @@ impl Art<'_> {
         }
         let (from, to) = unborrowed(m, span);
         let alone = m[from..to].iter().all(|&c| is_ident(c) || c == b'*');
-        (!alone && locals(m, span).iter().any(|(at, name)| self.is_made(*at, name))).then(Vec::new)
+        (!alone && locals(m, span).iter().any(|(at, name)| self.is_made(*at, name, 0))).then(Vec::new)
     }
 
     /// Whether the local can hold something that the test made: not a name that a loop binds, and not one
-    /// whose value is numbers or a constant.
-    fn is_made(&self, at: usize, name: &str) -> bool {
+    /// whose value is numbers, a constant or other such locals.
+    fn is_made(&self, at: usize, name: &str, steps: usize) -> bool {
         let m = &self.file.m;
-        if binding(m, &self.all, name, at).is_some_and(|(from, _)| m[from..].starts_with(b"for")) {
+        if steps > STEPS || binding(m, &self.all, name, at).is_some_and(|(from, _)| m[from..].starts_with(b"for")) {
             return false;
         }
         self.bound((at, at + name.len())).and_then(|bound| self.entry(&bound)).is_none_or(|(from, to)| {
             let calls = calls_at(m, from, to).into_iter();
-            !locals(m, (from, to)).is_empty() || calls.into_iter().any(|(at, _, method)| method || path_start(m, at) == at)
+            locals(m, (from, to)).iter().any(|(at, name)| self.is_made(*at, name, steps + 1))
+                || calls.into_iter().any(|(at, _, method)| method || path_start(m, at) == at)
         })
     }
 
@@ -199,7 +202,10 @@ impl Art<'_> {
             norm(&m[from..to])
         };
         let [first, second, .., share] = parts[..] else { return None };
-        let between = text(share).parse::<f64>().map_or(true, |t| t > 0.0 && t < 1.0);
+        // `0.0`, and `0.0_f32`.
+        let share = text(share).replace('_', "");
+        let number = share.strip_suffix("f32").or_else(|| share.strip_suffix("f64")).unwrap_or(&share);
+        let between = number.parse::<f64>().map_or(true, |t| t > 0.0 && t < 1.0);
         (between && text(first) != text(second)).then(Vec::new)
     }
 
@@ -387,6 +393,7 @@ mod tests {
                  assert!(culled.contains_rect(drawn));"
             ),
             format!("{both}assert_eq!(culled.union(drawn), culled, \"it holds the art\");"),
+            format!("{both}assert_eq!(drawn.union(culled), culled);"),
             "let culled = cull_bounds(&symbols, &n);\nlet drawn = n.visual_bounds();\nassert!(culled.unwrap().contains_rect(drawn.unwrap()));"
                 .to_owned(),
             "let (whole, cull) = with_fonts_unchanged(|| {\n    let r = Renderer::new();\n    (art_bounds(&d), r.effect_bounds(&symbols, &n))\n});\n\
@@ -416,6 +423,8 @@ mod tests {
             format!("{both}assert!(!(culled.contains_rect(drawn) && drawn.contains_rect(culled)));"),
             format!("{CULLED}assert!(!nodes.iter().any(|n| culled.contains_rect(n.visual_bounds().unwrap())));"),
             format!("{both}assert!(culled.contains_rect(drawn) == wide);"),
+            format!("{both}assert!(wide == culled.contains_rect(drawn));"),
+            format!("{both}assert!(wide != (culled.contains_rect(drawn)));"),
             format!("{both}assert_eq!(culled.contains_rect(drawn), wide);"),
             format!("{both}let inside = culled.contains_rect(drawn);"),
             format!("{both}assert_eq!(culled.union(drawn), page);"),
@@ -447,6 +456,9 @@ mod tests {
             // An end of the mix, a mix of a value with itself, and a distance.
             ("assert_eq!(stop.color, Color::lerp(&black, &cyan, 0.0));", 0),
             ("assert_eq!(stop.color, Color::lerp(&black, &cyan, 1.0));", 0),
+            ("assert_eq!(anchors[1].p, a.lerp(b, 0.0_f32));", 0),
+            ("assert_eq!(anchors[1].p, a.lerp(b, 1f64));", 0),
+            ("assert_eq!(anchors[1].p, a.lerp(b, 0.5_f64));", 1),
             ("assert_eq!(stop.color, green.lerp(&green, 0.3));", 0),
             ("assert!(apart(stop.color, Color::lerp(&black, &cyan, 0.5)) < 1e-6);", 0),
             ("assert_ne!(stop.color, Color::lerp(&black, &cyan, 0.5));", 0),
@@ -455,6 +467,8 @@ mod tests {
             ("let want = Color::gray(0.5);\nassert_eq!(Color::lerp(&black, &white, 0.5), want);", 0),
             ("for (t, want) in [(0.25, a), (0.5, b)] {\n    assert_eq!(p.lerp(q, t), want);\n}", 0),
             ("let w = 10.0;\nassert_eq!(a.lerp(b, 0.5), Point::new(w / 2.0, 0.0));", 0),
+            ("let w = 10.0;\nlet x = w / 2.0;\nassert_eq!(a.lerp(b, 0.5), Point::new(x, 0.0));", 0),
+            ("let w = made.width();\nlet x = w / 2.0;\nassert_eq!(a.lerp(b, 0.5), Point::new(x, 0.0));", 1),
             ("for case in cases {\n    assert_eq!(p.lerp(q, case.t), case.want);\n}", 0),
             ("let (half, _) = (Color::gray(0.5), stop.color);\nassert_eq!(Color::lerp(&black, &white, 0.5), half);", 0),
             ("assert_eq!(a.lerp(&b, 0.25), b.lerp(&a, 0.75));", 0),
