@@ -10,11 +10,11 @@ use serde_json::Value;
 use vectorcraft_brush::{Brush, BrushKind, DOC_KEY};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeKind, PatternDef, symbol_overrides};
+use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeKind, PatternDef, RepeatKind, TextKind, symbol_overrides};
 use vectorcraft_render::effects;
 
-use crate::cmd::expand::has_seeded;
-use crate::cmd::flatten::{LiveClipWork, in_clipping_path, outline_text_in_place};
+use crate::cmd::effectcmd::has_seeded_frame;
+use crate::cmd::flatten::{Clips, LiveClipWork, clips_by, holds_graphics, in_clipping_path, outline_text_in_place};
 use crate::cmd::graph::holds_total;
 
 /// The paths, in a symbol's art, of the objects that an instance changes, each with whether one
@@ -28,14 +28,19 @@ pub(super) struct TypeOutliner {
     work: LiveClipWork,
     /// Type stays in a live object of a clipping path that makes too many objects.
     too_many: bool,
-    /// Type stays in a mask or a definition that would draw another way with its outlines.
+    /// Type stays that would draw another way with its outlines.
     held: bool,
+    /// The symbols whose art has random effects, which are seeded by the ids of its objects.
+    random: HashSet<String>,
 }
 
-/// How the art of a mask or a definition is used, which tells the type in it that would draw another
-/// way as outlines.
+/// How the art of a layer, a mask or a definition is used, which tells the type in it that would draw
+/// another way as outlines.
 #[derive(Clone, Copy, Default)]
 struct Use<'a> {
+    /// The art is on the page: in a layer, or in an opacity mask there. The inline graphics of type
+    /// in definitions stay with the type.
+    on_page: bool,
     /// The objects of a symbol's art that an instance changes.
     parts: Option<&'a Paths>,
     /// The art is drawn away from where it is stored: the pattern tiles of characters go with the
@@ -51,13 +56,27 @@ struct Use<'a> {
 /// What an object is in.
 #[derive(Clone, Copy, Default)]
 struct Around {
-    /// The outermost live Repeat or Blend, which places its copies or steps by the box of the type.
+    /// The outermost Blend or live Repeat with no fixed axis, which places its copies or steps by the
+    /// box of the type.
     copies: Option<NodeId>,
+    /// A Mirror Repeat, whose copy takes the pattern tiles of type along and not those of outlines, and
+    /// mirrors the art of inline graphics before their effects in type and after them in outlines.
+    mirrored: bool,
     /// An envelope, which bends the strokes and pattern tiles of outlines and not those of type.
     bent: bool,
-    /// An object whose gradient or effects fit the box of its members, or whose fill or stroke has
-    /// an effect.
-    fitted: bool,
+    /// The outermost envelope or Mirror Repeat.
+    reshaped: Option<NodeId>,
+    /// The outermost object whose gradient or effects fit the box of its members, or whose fill or
+    /// stroke has an effect.
+    fitted: Option<NodeId>,
+    /// An object with a fill or stroke, which paints the letters of type, and of outlines all the art.
+    painted: bool,
+    /// A compound shape or an object with a Pathfinder effect, which takes the letters of type, and of
+    /// outlines all the art.
+    combined: bool,
+    /// An object with a 3D effect, which paints all the characters of type like the first ones and
+    /// each piece of its outlines by itself.
+    solid: bool,
 }
 
 /// An object of type in some art.
@@ -65,23 +84,99 @@ struct Type {
     id: NodeId,
     /// [`Around::copies`].
     copies: Option<NodeId>,
-    /// It would draw another way as outlines.
+    /// [`Around::fitted`].
+    fitted: Option<NodeId>,
+    /// [`Around::reshaped`].
+    reshaped: Option<NodeId>,
+    /// It has shape effects or is on a perspective plane, which its region in a clipping path holds.
+    shaped: bool,
+    /// It would draw another way as outlines, wherever it stands.
     differs: bool,
+    /// It holds the total of a column design.
+    total: bool,
 }
 
 impl TypeOutliner {
     /// Make outlines of the type of `doc`: in the layers, in the opacity masks there, and once in
-    /// each definition, however many objects use it.
+    /// each definition, however many objects use it. Type that would draw another way as outlines stays
+    /// type.
     pub(super) fn document(&mut self, doc: &mut Document) {
-        let mut texts = vec![];
-        doc.walk(|n| texts.extend(is_type(n).then_some(n.id)));
+        self.random = random_symbols(doc);
+        let page = Use { on_page: true, ..Use::default() };
+        // Settled for all the type first: outlining some of it can replace the objects around it.
+        let mut texts: Vec<NodeId> = doc.layers.iter().flat_map(|layer| self.convertible(doc, layer, page)).collect();
+        self.keep_regions(doc, &mut texts);
+        self.keep_layouts(doc, &mut texts);
         self.outline(doc, texts);
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
-            self.masks(doc, layer, Use::default());
+            self.masks(doc, layer, page);
         }
         doc.layers = layers;
         self.definitions(doc);
+    }
+
+    /// Take out of `texts`, the type of the layers of `doc` that becomes outlines, the type in a live
+    /// object that clips when other type there stays type: that object becomes one region with all the
+    /// type in it.
+    fn keep_regions(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
+        let outlined: HashSet<NodeId> = texts.iter().copied().collect();
+        // Each live object that clips, with whether all the type in it is in `texts`.
+        let mut whole: HashMap<NodeId, bool> = HashMap::new();
+        let before = texts.len();
+        texts.retain(|id| {
+            let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) else { return true };
+            *whole.entry(live).or_insert_with(|| {
+                let mut all = true;
+                if let Some(n) = doc.node(live) {
+                    n.walk(&mut |c| all &= !is_type(c) || outlined.contains(&c.id));
+                }
+                all
+            })
+        });
+        self.held |= texts.len() < before;
+    }
+
+    /// Take out of `texts`, the type that becomes outlines, the type that other type which stays type
+    /// lays its text out by.
+    ///
+    /// - The other frames of its story. A live object that clips becomes one region with all the type
+    ///   in it, and can be past a limit, so the stories with a frame in one stay type, along with the
+    ///   rest of the type there.
+    /// - The type in an object with a text wrap, when area type that can go around it stays type: that
+    ///   text goes around the box of type and around the letters of its outlines.
+    fn keep_layouts(&mut self, doc: &Document, texts: &mut Vec<NodeId>) {
+        let (mut wrapped, mut flows) = (HashSet::new(), vec![]);
+        for layer in &doc.layers {
+            wrapping(layer, &mut wrapped, &mut flows);
+        }
+        if doc.text_threads.is_empty() && wrapped.is_empty() {
+            return;
+        }
+        // The live object that clips and holds each type, looked up once for all the passes below.
+        let mut lives: HashMap<NodeId, NodeId> = HashMap::new();
+        for id in texts.iter().chain(doc.text_threads.iter().flatten()) {
+            if let Clips::Part { live: Some(live), .. } = clips_by(doc, *id) {
+                lives.insert(*id, live);
+            }
+        }
+        let region = |id: NodeId| lives.get(&id).copied();
+        let mut regions: HashSet<NodeId> = HashSet::new();
+        loop {
+            let before = texts.len();
+            let outlined: HashSet<NodeId> = texts.iter().copied().collect();
+            let stays = |id: &NodeId| doc.node(*id).is_some_and(is_type) && (!outlined.contains(id) || region(*id).is_some());
+            let kept: HashSet<NodeId> = doc.text_threads.iter().filter(|thread| thread.iter().any(stays)).flatten().copied().collect();
+            regions.extend(kept.iter().filter_map(|id| region(*id)));
+            texts.retain(|id| !kept.contains(id) && !region(*id).is_some_and(|live| regions.contains(&live)));
+            if !wrapped.is_empty() && flows.iter().any(|id| !outlined.contains(id) || kept.contains(id)) {
+                texts.retain(|id| !wrapped.contains(id));
+            }
+            if texts.len() == before {
+                break;
+            }
+            self.held = true;
+        }
     }
 
     /// One note for each reason type stays type.
@@ -90,7 +185,7 @@ impl TypeOutliner {
             (self.too_many, "type in a clipping path that makes too many objects was not converted to outlines"),
             (
                 self.held,
-                "type in an opacity mask, symbol, graph design, pattern or brush that would look different as outlines was not converted to outlines",
+                "type that would look different as outlines, such as type in a repeat, blend, symbol or opacity mask, was not converted to outlines",
             ),
         ]
         .into_iter()
@@ -100,20 +195,23 @@ impl TypeOutliner {
 
     fn outline(&mut self, doc: &mut Document, texts: Vec<NodeId>) {
         for text in texts {
-            self.too_many |= outline_text_in_place(doc, text, &mut self.work, &|_| {}).is_err();
+            match outline_text_in_place(doc, text, &mut self.work, &|_| {}) {
+                // Type with inline graphics past the limit on their art, which draws another way with
+                // instances of them: what clipping type paints, or the type itself.
+                Ok(Some(out)) => self.held |= out.painted.iter().any(holds_graphics),
+                Ok(None) => self.held |= doc.node(text).is_some_and(holds_graphics),
+                Err(_) => self.too_many = true,
+            }
         }
     }
 
-    /// `art` with the type of its objects as outlines, its opacity masks left as they are. Type
-    /// that its use tells apart stays type. In the art of a symbol with a part that an instance
-    /// changes, clipping type stays type too: its outlines can add an object, which moves what the
-    /// paths of the parts name.
-    fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
+    /// The type of the objects of `art`, a layer of `doc`, that becomes outlines: all but the type
+    /// that its use tells apart. In the art of a symbol with a part that an instance changes,
+    /// clipping type stays type too: its outlines can add an object, which moves what the paths of
+    /// the parts name.
+    fn convertible(&mut self, doc: &Document, art: &Node, used: Use) -> Vec<NodeId> {
         let mut texts = vec![];
-        types(art, Around::default(), used, &mut texts);
-        if texts.is_empty() {
-            return Arc::clone(art);
-        }
+        types(art, Around::default(), used, &self.random, &mut texts);
         let paths = used.parts.filter(|paths| !paths.is_empty());
         let paints = paths.into_iter().flatten().filter(|(_, paints)| **paints);
         // A gradient that an instance gives a group fits the box of the type in it.
@@ -121,17 +219,42 @@ impl TypeOutliner {
         for part in paints.filter_map(|(path, _)| symbol_overrides::part(art, path)) {
             part.walk(&mut |n| painted.extend(is_type(n).then_some(n.id)));
         }
-        // The objects of a document are found by id in its layers.
-        let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
         let all = texts.len();
         texts.retain(|t| {
             let moves_parts = paths.is_some() && in_clipping_path(doc, t.id);
             // A live object in a clipping path becomes the region it clips to, its copies in place.
             let spaces_copies = t.copies.is_some_and(|live| !in_clipping_path(doc, live));
-            !(t.differs || painted.contains(&t.id) || moves_parts || spaces_copies)
+            let clips = clips_by(doc, t.id);
+            // Whether `around`, an object that `t` is in, is outside the live object that becomes a region.
+            let outside = |around: Option<NodeId>| {
+                let live = if let Clips::Part { live, .. } = clips { live } else { None };
+                around.is_some_and(|around| !live.is_some_and(|live| holds(doc, live, around)))
+            };
+            // The region of clipping type holds what its shape effects made. Art that is moved, scaled,
+            // bent or mirrored takes the letters of type before those effects, and the region after them.
+            let clips_reshaped = !matches!(clips, Clips::Nothing) && t.shaped && (used.moved || used.scaled || outside(t.reshaped));
+            let differs = clips_reshaped
+                || match clips {
+                    // Type in a clipping path, other than the path itself, becomes the region that it or
+                    // the live object there clips to, which paints nothing. What fits the box of the type
+                    // inside that object is in the region.
+                    Clips::Part { .. } => outside(t.fitted),
+                    _ => t.differs || t.fitted.is_some(),
+                };
+            !(differs || t.total || painted.contains(&t.id) || moves_parts || spaces_copies)
         });
         self.held |= texts.len() < all;
-        self.outline(doc, texts.into_iter().map(|t| t.id).collect());
+        texts.into_iter().map(|t| t.id).collect()
+    }
+
+    /// `art` with the type of its objects that can as outlines ([`Self::convertible`]), its opacity
+    /// masks left as they are.
+    fn objects(&mut self, doc: &mut Document, art: &Arc<Node>, used: Use) -> Arc<Node> {
+        // The objects of a document are found by id in its layers.
+        let layers = std::mem::replace(&mut doc.layers, vec![Arc::clone(art)]);
+        let mut texts = self.convertible(doc, art, used);
+        self.keep_regions(doc, &mut texts);
+        self.outline(doc, texts);
         let outlined = std::mem::replace(&mut doc.layers, layers);
         outlined.into_iter().next().unwrap_or_else(|| Arc::clone(art))
     }
@@ -198,7 +321,7 @@ impl TypeOutliner {
         let arts: Vec<(String, Arc<Node>)> = doc.symbols.iter().map(|s| (s.name.clone(), Arc::clone(&s.art))).collect();
         for (i, (name, art)) in arts.iter().enumerate() {
             let measured = uses.measured.contains(name);
-            let used = Use { parts: uses.parts.get(name), moved: true, scaled: uses.scaled.contains(name), totals: false };
+            let used = Use { parts: uses.parts.get(name), moved: true, scaled: uses.scaled.contains(name), ..Use::default() };
             let out = self.definition(doc, art, used, |a, b| !measured || same_box(a.geometric_bounds(), b.geometric_bounds()));
             if let Some(symbol) = doc.symbols.get_mut(i) {
                 symbol.art = out;
@@ -206,7 +329,7 @@ impl TypeOutliner {
         }
         let designs: Vec<Arc<Node>> = doc.graph_designs.iter().map(|d| Arc::clone(&d.art)).collect();
         for (i, art) in designs.iter().enumerate() {
-            let mut out = self.definition(doc, art, Use { parts: None, moved: true, scaled: true, totals: true }, same_design);
+            let mut out = self.definition(doc, art, Use { moved: true, scaled: true, totals: true, ..Use::default() }, same_design);
             if !Arc::ptr_eq(&out, art) && out.count_with_masks() > GraphDesign::MAX_NODES {
                 self.held = true;
                 out = Arc::clone(art);
@@ -250,7 +373,7 @@ impl TypeOutliner {
             return;
         }
         let scatter = match &mut brush.kind {
-            BrushKind::Scatter(scatter) if !has_seeded(&scatter.art) => scatter,
+            BrushKind::Scatter(scatter) if !has_seeded_frame(&scatter.art) => scatter,
             _ => {
                 self.held = true;
                 return;
@@ -277,6 +400,22 @@ fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
 }
 
+/// Add the type in the objects of `n` that have a text wrap to `wrapped`, and the area type that can
+/// go around them to `flows`: that of layers and groups.
+fn wrapping(n: &Node, wrapped: &mut HashSet<NodeId>, flows: &mut Vec<NodeId>) {
+    if n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }) {
+        n.walk(&mut |c| wrapped.extend(is_type(c).then_some(c.id)));
+        return;
+    }
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => flows.push(n.id),
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            children.iter().for_each(|c| wrapping(c, wrapped, flows));
+        }
+        _ => {}
+    }
+}
+
 /// Does `n` hold type, opacity masks included?
 fn holds_type(n: &Node) -> bool {
     let mut found = false;
@@ -284,22 +423,46 @@ fn holds_type(n: &Node) -> bool {
     found
 }
 
+/// Is object `id` of `doc` object `holder`, or in it?
+fn holds(doc: &Document, holder: NodeId, id: NodeId) -> bool {
+    doc.ancestry(id).is_some_and(|around| around.contains(&holder))
+}
+
 /// Add the type of `n` and the objects in it to `out`, opacity masks left out. `around` tells what
-/// `n` is in.
-fn types(n: &Node, around: Around, used: Use, out: &mut Vec<Type>) {
+/// `n` is in, and `random` names the symbols with random effects ([`random_symbols`]).
+fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mut Vec<Type>) {
+    let solid = around.solid || effects::has_solid(n) || effects::has_revolve(n);
     if let NodeKind::Text(t) = &n.kind {
         let tiled = |paint: &Paint| matches!(paint, Paint::Pattern { .. });
-        let runs = t.runs.iter().any(|run| {
+        // Whether its outlines can hold the art of inline graphics. The geometry effects of flat type
+        // measure its letters alone, and those of its outlines all the art they hold. The fill, the
+        // stroke and the Pathfinder operation of an object around it likewise take only its letters. A
+        // mirrored copy of type works out the effects in the art of the graphics where it stands, and
+        // one of outlines mirrors what they made.
+        let graphics = used.on_page
+            && !(used.moved || used.scaled || around.bent || around.mirrored || around.painted || around.combined)
+            && (n.projection().is_some() || !effects::has_geometry(&n.appearance.effects));
+        let repaints = t.runs.iter().any(|run| {
             let style = &run.style;
-            // Outlines hold no inline graphics.
-            run.inline.is_some()
+            run.inline.as_ref().is_some_and(|art| !graphics || random.contains(&art.symbol))
                 || ((used.scaled || around.bent) && style.has_stroke())
-                || ((used.moved || around.bent) && (tiled(&style.fill) || tiled(&style.stroke)))
+                || ((used.moved || around.bent || around.mirrored) && (tiled(&style.fill) || tiled(&style.stroke)))
         });
         // Random effects are seeded by the id of the object, and the outlines have another one.
         // Crop marks stand around the box of the type.
-        let differs = runs || around.fitted || has_seeded(n) || effects::has_crop_marks(n) || (used.totals && holds_total(n));
-        out.push(Type { id: n.id, copies: around.copies, differs });
+        let frame = around.painted && t.type_path_appearance().is_some();
+        // The outlines of type on a perspective plane hold what its shape effects made, on the plane.
+        let (on_plane, reshapes) = (n.projection().is_some(), effects::has_geometry(&n.appearance.effects));
+        let baked = on_plane && (around.bent || (reshapes && (used.moved || around.mirrored)));
+        out.push(Type {
+            id: n.id,
+            copies: around.copies,
+            fitted: around.fitted,
+            reshaped: around.reshaped,
+            shaped: on_plane || reshapes,
+            differs: repaints || frame || baked || solid || has_seeded_frame(n) || effects::has_crop_marks(n),
+            total: used.totals && holds_total(n),
+        });
     }
     // The effects of a fill or stroke work on type as one shape, and on each piece of its outlines
     // (such as those of a run of another color) by itself.
@@ -308,14 +471,52 @@ fn types(n: &Node, around: Around, used: Use, out: &mut Vec<Type>) {
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_crop_marks(n)
         || n.appearance.items.iter().any(painted_with_effects);
+    // A Mirror Repeat has a fixed axis.
+    let mirrors = matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Mirror { .. }));
+    let bends = matches!(n.kind, NodeKind::Envelope { .. });
     let inside = Around {
-        copies: around.copies.or(places_by_box(n).then_some(n.id)),
-        bent: around.bent || matches!(n.kind, NodeKind::Envelope { .. }),
-        fitted: around.fitted || fits,
+        copies: around.copies.or((places_by_box(n) && !mirrors).then_some(n.id)),
+        mirrored: around.mirrored || mirrors,
+        bent: around.bent || bends,
+        reshaped: around.reshaped.or((bends || mirrors).then_some(n.id)),
+        fitted: around.fitted.or(fits.then_some(n.id)),
+        painted: around.painted || n.appearance.paints_members(),
+        combined: around.combined || effects::has_pathfinder(n),
+        solid,
     };
     for child in n.children().into_iter().flatten() {
-        types(child, inside, used, out);
+        types(child, inside, used, random, out);
     }
+}
+
+/// The symbols of `doc` whose art has random effects ([`has_seeded_frame`]), its own or that of a symbol
+/// that an instance or an inline graphic in it shows, however deep.
+fn random_symbols(doc: &Document) -> HashSet<String> {
+    let mut names: HashSet<String> = doc.symbols.iter().filter(|s| has_seeded_frame(&s.art)).map(|s| s.name.clone()).collect();
+    if names.is_empty() {
+        return names;
+    }
+    let mut shown_in: HashMap<&str, Vec<&str>> = HashMap::new();
+    for symbol in &doc.symbols {
+        walk_with_masks(&symbol.art, &mut |n| match &n.kind {
+            NodeKind::SymbolInstance { symbol: shown, .. } => shown_in.entry(shown).or_default().push(&symbol.name),
+            NodeKind::Text(t) => {
+                for art in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                    shown_in.entry(&art.symbol).or_default().push(&symbol.name);
+                }
+            }
+            _ => {}
+        });
+    }
+    let mut left: Vec<String> = names.iter().cloned().collect();
+    while let Some(name) = left.pop() {
+        for holder in shown_in.remove(name.as_str()).into_iter().flatten() {
+            if names.insert(holder.to_string()) {
+                left.push(holder.to_string());
+            }
+        }
+    }
+    names
 }
 
 /// Does `n` place copies or steps by the boxes of the objects in it?
