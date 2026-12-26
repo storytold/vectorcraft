@@ -990,7 +990,8 @@ impl Exporter<'_> {
         };
         let mut raster = sampled(ContourRaster::MAX_SIDE);
         // A PDF 1.3 file clips the image to its covered cells. An image of many parts gets coarser
-        // cells until that outline fits, as long as they show each part.
+        // cells until that outline fits, as long as they show each part and no translucent stop that
+        // the finest image missed.
         let fits = |image: &ContourRaster| image.has_stop_transparency || image.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS).is_some();
         if self.pdf13
             && let Ok(Some(finest)) = &raster
@@ -999,6 +1000,7 @@ impl Exporter<'_> {
             let mut side = finest.coarser_side();
             while let Some(max_side) = side
                 && let Ok(Some(image)) = sampled(max_side)
+                && !image.has_stop_transparency
                 && image.keeps_parts_of(finest, PDF13_COVERAGE)
             {
                 if fits(&image) {

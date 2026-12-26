@@ -114,7 +114,11 @@ impl Grid {
             return None;
         }
         // In single precision, so views that differ in zoom only keep the same turn and stretch.
-        let turn = [a, b, c, d].map(|v| f64::from((v / zoom) as f32));
+        // A nearly flat view keeps its precision, as rounding could leave it no width.
+        let exact = [a, b, c, d].map(|v| v / zoom);
+        let rounded = exact.map(|v| f64::from(v as f32));
+        let [p, q, r, s] = rounded;
+        let turn = if p * s == q * r { exact } else { rounded };
         let finest = (4.0 * zoom.log2()).ceil();
         let mut step = finest;
         loop {
@@ -596,6 +600,8 @@ mod tests {
         assert!(count(grid.cells) <= MAX_CELLS && grid.scale < side / 4000.0, "{:?}", grid.cells);
         assert!(Grid::new(Affine::translate((9000.0, 0.0)), bounds, target, MAX_CELLS).is_none(), "off the target");
         assert!(Grid::new(Affine::scale_non_uniform(1.0, 0.0), bounds, target, MAX_CELLS).is_none(), "a flat view");
+        let nearly_flat = Affine::new([1.0, 1.0, 1.0, 1.0 + 1e-8, 0.0, 0.0]);
+        assert!(Grid::new(nearly_flat, bounds, target, MAX_CELLS).is_some(), "a nearly flat view still shows a strip");
     }
 
     /// A picture that is extended stays within the limit of its grid, so drafts stay small however
