@@ -793,9 +793,11 @@ warning: its surfaces show the material's own maps.
   In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
   PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
   has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
-  count a picture again when another color or factor gives an equal one. When an asset passes these limits, which are
-  VectorCraft's own, an export that drew gradients or patterns is made again with them in one color and
-  a warning. It is refused when it still passes a limit, and so is any other export past these limits.
+  count a picture again when another color or factor gives an equal one. These limits are VectorCraft's own. When an
+  asset passes one, an export that drew gradients or patterns without graphics, or laid them out under the graphics or
+  the mapped art of a side, is made again with those in one color and a warning. A gradient or pattern under the
+  graphics of a flat face is part of that face's picture, and the second export does not force it to one color. The export
+  is refused when it still passes a limit, and so is any other export past these limits.
 
 Wireframe retains the editable effect and shows its edges.
 
