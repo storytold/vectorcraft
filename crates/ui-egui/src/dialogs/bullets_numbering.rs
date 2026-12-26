@@ -617,6 +617,8 @@ impl StackDialog for BulletsDialog {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(tab, fields);
+
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         if field == "tab" {
             self.tab = value.as_str().and_then(ListTab::of).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
@@ -777,6 +779,17 @@ mod tests {
             .unwrap();
         app.run("select.set", json!({"ids": [id]})).unwrap();
         id
+    }
+
+    /// A refused batch leaves out a list field that the paragraphs do not have.
+    #[test]
+    fn a_refused_batch_adds_no_list_field() {
+        let (mut app, _) = app();
+        app.run("ui.bulletsAndNumbering", json!({})).unwrap();
+        let before = fields(&app);
+        assert!(before.get("bullet").is_none(), "{before}");
+        crate::dialogs::batch::refused_in::<BulletsDialog>(&app, &[("bullet", json!("square")), ("tab", json!("nowhere"))]);
+        assert_eq!(fields(&app), before);
     }
 
     /// In a strip too narrow for both tabs, the More tabs menu opens the tab that does not fit.

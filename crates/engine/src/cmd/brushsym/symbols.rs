@@ -640,7 +640,8 @@ pub(super) fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
 /// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
-/// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle.
+/// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle, and
+/// the text wrap options that the art has in the symbol.
 fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
@@ -656,7 +657,9 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
     {
+        let wrap = art.extras_mut().wrap.take();
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        group.extras_mut().wrap = wrap;
         group.bbox_angle = inst.bbox_angle;
         group.appearance.effects = effects;
         group.opacity = inst.opacity;
@@ -671,6 +674,16 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         art.extras_mut().mask = Some(mask.clone());
     }
     Some(art)
+}
+
+/// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
+/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has.
+fn take_instance_wrap(art: &mut Node, inst: &Node) {
+    let own = art.extras().wrap;
+    art.take_text_wrap(inst);
+    if own.is_some() && art.extras().wrap.is_none() {
+        art.extras_mut().wrap = own;
+    }
 }
 
 /// The placement estimate for instance `inst` in `d`: its
@@ -700,10 +713,10 @@ fn expansion_fits(mut costs: impl Iterator<Item = u64>) -> bool {
 }
 
 /// Replace instances `ids` with their art ([`expanded_instance`]). A hidden or
-/// locked instance's art stays hidden or locked. Returns each replaced instance's id with its art's
-/// id. Fails before any edit when the instances together would make more than
-/// [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine group can't be
-/// intertwined, naming command `cmd`.
+/// locked instance's art stays hidden or locked, and the art keeps the instance's text wrap. Returns
+/// each replaced instance's id with its art's id. Fails before any edit when the instances together
+/// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
+/// group can't be intertwined, naming command `cmd`.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     if !expansion_fits(ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n))) {
         return Err(EngineError::Other("Too many pieces to make at once".into()));
@@ -713,6 +726,7 @@ fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeI
         let Some(inst) = d.node(*id).cloned() else { continue };
         let Some(mut art) = expanded_instance(d, &inst) else { continue };
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+        take_instance_wrap(&mut art, &inst);
         art.visible &= inst.visible;
         art.locked |= inst.locked;
         let aid = art.id;
@@ -751,6 +765,7 @@ pub(crate) fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &m
         let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
         *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
         let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        take_instance_wrap(&mut placed, art);
         placed.visible &= art.visible;
         placed.locked |= art.locked;
         *art = placed;
@@ -778,12 +793,14 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
 }
 
 /// Symbol instance `id` of `d` replaced by its art ([`expanded_instance`]), which keeps the
-/// instance's id and place and stays hidden or locked as it was. → whether it was replaced.
+/// instance's id, place and text wrap and stays hidden or locked as it was. → whether it was
+/// replaced.
 fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
     let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     art.id = id;
+    take_instance_wrap(&mut art, &inst);
     art.visible &= inst.visible;
     art.locked |= inst.locked;
     d.remove(id)?;
@@ -811,7 +828,8 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
     if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };
+    let faces = crate::cmd::flatten::shows_faces(d, &inst);
+    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
