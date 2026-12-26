@@ -21,7 +21,7 @@ fn corners(w: f64, h: f64) -> Vec<Point> {
 
 /// `paint` on `triangles`, whose corners lie at `on`.
 fn layout<'a>(on: &'a [Point], paint: &'a MeshPaint, triangles: &'a [[u32; 3]]) -> Layout<'a> {
-    Layout { paint, whole: paint.art_bounds().unwrap(), on: on.into(), art: (&paint.art).into(), triangles: triangles.into() }
+    Layout { paint, edges: (false, false), on: on.into(), art: (&paint.art).into(), triangles: triangles.into() }
 }
 
 /// The pixels of `layout` on a side of `side` points, in a picture 128 pixels long.
@@ -29,7 +29,10 @@ fn pixels(layout: &Layout, side: (f64, f64), budget: &mut TextureBudget) -> Opti
     let scale = 128.0 / side.0.max(side.1);
     let size = (((side.0 * scale).ceil() as u32).max(1), ((side.1 * scale).ceil() as u32).max(1));
     let frame = Rect::new(0.0, 0.0, side.0, side.1);
-    layout.pixels(&Document::new(612.0, 792.0), &mut Renderer::new(), budget, (frame, scale), size)
+    if !layout.take(budget, (frame, scale), size) {
+        return None;
+    }
+    layout.pixels(&Document::new(612.0, 792.0), &mut Renderer::new(), (frame, scale), size)
 }
 
 /// Each triangle over the whole side counts the pixels it covers. More of them than one export may
@@ -43,13 +46,13 @@ fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     let laid = pixels(&layout(&on, &paint, &both), (100.0, 100.0), &mut budget);
     assert!(laid.is_some());
     // The picture and the flat paint, each of 128 × 128 pixels, and a step for each pixel at least.
-    assert_eq!((budget.pixels, budget.plain, budget.averaged), (2 * 128 * 128, false, false));
+    assert_eq!((budget.painted.0, budget.plain, budget.averaged), (2 * 128 * 128, false, false));
     assert!((128 * 128..2 * 128 * 128).contains(&budget.steps), "{}", budget.steps);
     let many = both.repeat(1 << 13);
     let mut budget = TextureBudget::default();
     let laid = pixels(&layout(&on, &paint, &many), (100.0, 100.0), &mut budget);
     assert!(laid.is_none());
-    assert_eq!((budget.pixels, budget.steps, budget.plain, budget.averaged), (0, 0, true, false));
+    assert_eq!((budget.painted.0, budget.steps, budget.plain, budget.averaged), (0, 0, true, false));
 }
 
 /// A side thinner than a pixel of its picture shows its gradient from end to end.
@@ -82,19 +85,23 @@ fn a_wall_at_the_edge_of_the_art_takes_no_paint_past_it() {
     assert_eq!(found, [[255, 0, 0, 255]; 4]);
 }
 
-/// The pixel that a wall thinner than one shows lies inside the art, on whichever edge the wall is.
+/// The pixel that a wall made of one edge of the art shows lies inside the art, on whichever edge the
+/// wall is, and beside other art in the same paint too. The walls are those of a 100 × 80 pt solid.
 #[test]
 fn a_thin_wall_takes_the_pixel_on_the_inner_side_of_its_edge() {
-    let (on, paint) = (corners(1.0, 1.0), ramp(true, 1.0, corners(100.0, 80.0)));
-    let layout = layout(&on, &paint, &[]);
-    for (wall, start) in [
-        (Rect::new(0.0, 0.0, 0.0, 80.0), (0.0, 0.0)),
-        (Rect::new(100.0, 0.0, 100.0, 80.0), (99.5, 0.0)),
-        (Rect::new(0.0, 0.0, 100.0, 0.0), (0.0, 0.0)),
-        (Rect::new(0.0, 80.0, 100.0, 80.0), (0.0, 79.5)),
+    let on = corners(1.0, 1.0);
+    let cap = ramp(true, 1.0, corners(100.0, 80.0));
+    let away = ramp(true, 1.0, corners(100.0, 80.0).into_iter().map(|p| p + Vec2::new(150.0, 0.0)).collect());
+    for (from, to, start) in [
+        ((0.0, 0.0), (0.0, 80.0), (0.0, 0.0)),
+        ((100.0, 0.0), (100.0, 80.0), (99.0, 0.0)),
+        ((0.0, 0.0), (100.0, 0.0), (0.0, 0.0)),
+        ((0.0, 80.0), (100.0, 80.0), (0.0, 79.0)),
     ] {
-        let moved = layout.inward(wall, 0.5);
-        assert_eq!((moved.x0, moved.y0), start, "{wall:?}");
+        let wall = ramp(true, 1.0, vec![Point::new(from.0, from.1), Point::new(to.0, to.1)]);
+        let layout = Layout { edges: far_edges(&wall, &[&cap, &wall, &away]), ..layout(&on, &wall, &[]) };
+        let flat = layout.flat(0.5, 1000).unwrap();
+        assert_eq!((flat.frame.x0, flat.frame.y0, flat.scale), (start.0, start.1, 1.0), "{from:?} {to:?}");
     }
 }
 

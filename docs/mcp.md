@@ -21719,7 +21719,7 @@ its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. A gradient or pattern under the graphics or the mapped art of a side is first drawn flat and then laid out on the
-side's triangles. The pixels of both count toward the same half, beside those of the side's texture, and laying out takes
+side's triangles. The pixels of both count toward the same half and not toward what the graphics may take, and laying out takes
 at most 67,108,864 steps in one export, about one for each pixel that a triangle covers (VectorCraft's own value). Past
 either limit the graphics lie over the side's one color, and `warnings` says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the

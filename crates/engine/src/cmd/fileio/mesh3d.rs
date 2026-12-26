@@ -42,7 +42,7 @@ use vectorcraft_render::effects::{MappedGraphic, MeshGraphics, MeshPaint, SolidM
 mod library_materials;
 mod unrolled;
 pub(crate) use library_materials::LibrarySurfaces;
-use unrolled::{FLAT_SCALE, Layout, MAX_STEPS};
+use unrolled::{Layout, MAX_STEPS};
 
 /// The formats a 3D asset exports to, as `assets.set3DFormat` names them: USDA first, the default.
 pub const FORMATS_3D: [&str; 4] = ["usda", "usdz", "gltf", "obj"];
@@ -631,15 +631,10 @@ pub(crate) fn textures<'a>(
                 g = None;
             }
         }
-        // In one color, equal sides share a picture.
-        if budget.colors_only && paint.is_some() && g.is_some_and(|g| g.unrolled) {
-            paint = None;
-            budget.plain = true;
-        }
         let mut left = spare;
         let on_map = g.filter(|g| mapped(g).is_some());
         let facets = on_map.and_then(|g| vectorcraft_render::effects::mapped_facets(part, paint.map_or(&g.art, |p| &p.art), &mut left));
-        let layout = g.zip(paint).filter(|(g, _)| g.unrolled).map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets, parts));
+        let mut layout = g.zip(paint).filter(|(g, _)| g.unrolled).map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets, parts));
         budget.averaged |= part.averaged;
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),
@@ -653,6 +648,10 @@ pub(crate) fn textures<'a>(
         let scale = f64::from(size) / frame.width().max(frame.height());
         let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, size);
         let (w, h) = (fit(frame.width()), fit(frame.height()));
+        // Past the limits a side has one color under its graphics, and equal sides share a picture.
+        if layout.as_ref().is_some_and(|l| !l.take(budget, (frame, scale), (w, h))) {
+            (layout, paint) = (None, None);
+        }
         // Every face reads its symbols through its effect's reader, a face whose picture was drawn
         // already included, so the effect's faces stay within one work limit.
         let read = g.map_or_else(Vec::new, |g| vectorcraft_render::effects::mesh_graphics_read(reads.reader(doc, g), g));
@@ -707,8 +706,8 @@ pub(crate) fn textures<'a>(
 /// its color without one ([`picture`]). `None` when it has neither art nor paint, when the picture of
 /// a paint alone passes the limits, and when no outline places its gradient: the face takes its one
 /// color. An error when the graphics pass the limits. On a side unrolled `layout` places the paint
-/// ([`Layout::pixels`]); past the limits, the graphics lie over the side's one color. The first
-/// picture makes `renderer`.
+/// ([`Layout::pixels`]), for which the caller made room in `budget`. The first picture makes
+/// `renderer`.
 fn face_picture(
     doc: &Document,
     renderer: &mut Option<vectorcraft_render::Renderer>,
@@ -719,8 +718,7 @@ fn face_picture(
     (w, h): (u32, u32),
 ) -> Result<Option<Picture>, String> {
     let (graphics, size) = (art.is_some(), w.max(h));
-    let traced_at = if layout.is_some() { scale * FLAT_SCALE } else { scale };
-    let paint = paint.filter(|(.., traced)| traced.is_none_or(|art| budget.trace(art, traced_at)));
+    let paint = paint.filter(|(.., traced)| layout.is_some() || traced.is_none_or(|art| budget.trace(art, scale)));
     if !graphics && paint.is_none() {
         return Ok(None);
     }
@@ -733,8 +731,9 @@ fn face_picture(
     let renderer = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
     let ground = match (paint, layout) {
         (Some(_), Some(layout)) => {
-            let pixels = layout.pixels(doc, renderer, budget, (frame, scale), (w, h));
+            let pixels = layout.pixels(doc, renderer, (frame, scale), (w, h));
             cancel::check().map_err(|e| e.to_string())?;
+            budget.averaged |= pixels.is_none();
             if pixels.is_some() {
                 // With Map Art, the side's opacity holds the average of its gradient's stops, which the
                 // pixels have themselves.
@@ -851,17 +850,16 @@ impl TextureBudget {
     }
 
     /// Take the `pixels` and the `steps` of laying a gradient or pattern out on a side
-    /// ([`Layout::pixels`]); false, taking none, past either limit.
+    /// ([`Layout::take`]); false, taking none, past either limit. No file holds these pixels, so they
+    /// count toward the share of gradients and patterns and not toward what the graphics may take.
     fn lay(&mut self, steps: u64, pixels: u64) -> bool {
         let steps = self.steps.saturating_add(steps);
-        if steps > MAX_STEPS {
+        let painted = self.painted.0.saturating_add(pixels);
+        if self.colors_only || steps > MAX_STEPS || painted > MAX_TEXTURE_PIXELS / 2 {
             self.plain = true;
             return false;
         }
-        if !self.draw(pixels, false) {
-            return false;
-        }
-        self.steps = steps;
+        (self.steps, self.painted.0) = (steps, painted);
         true
     }
 

@@ -30,7 +30,7 @@ use super::{MARGIN, TextureBudget, TracedPixels, ground_paint, nearest_covered, 
 
 /// The pixels of the flat paint for each pixel of the side's picture, along a side of both. The flat
 /// paint is never larger than the picture may be.
-pub(super) const FLAT_SCALE: f64 = 2.0;
+const FLAT_SCALE: f64 = 2.0;
 
 /// The most steps that laying gradients and patterns out on the sides of one export takes: one for
 /// each pixel a triangle covers, and some for each triangle and each row it crosses
@@ -42,21 +42,29 @@ pub(super) const MAX_STEPS: u64 = 1 << 26;
 /// export writes them ([`MappedFacets`]).
 pub(super) struct Layout<'a> {
     paint: &'a MeshPaint,
-    /// The part of the art's plane that the paint covers on the whole solid.
-    whole: Rect,
+    /// Is the side made of the right edge of the art, and is it made of the bottom one ([`far_edges`])?
+    edges: (bool, bool),
     on: Cow<'a, [Point]>,
     art: Cow<'a, [Point]>,
     triangles: Cow<'a, [[u32; 3]]>,
+}
+
+/// The picture of a paint as it lies on the flat art: the part of the art's plane it covers, its
+/// pixels a point and its size in pixels.
+struct Flat {
+    frame: Rect,
+    scale: f64,
+    size: (u32, u32),
 }
 
 impl<'a> Layout<'a> {
     /// The layout of `paint` on the side that `g` unrolls: on `facets`, its facets divided under Map Art,
     /// or on its `triangles`. The side is one of `parts`, the meshes of one 3D asset.
     pub fn of((g, paint): (&'a MeshGraphics, &'a MeshPaint), triangles: &'a [[u32; 3]], facets: Option<MappedFacets>, parts: &[SolidMesh]) -> Self {
-        let whole = whole_art(paint, parts);
+        let edges = far_edges(paint, &parts.iter().filter_map(|p| p.paint.as_ref()).collect::<Vec<_>>());
         match facets {
-            Some((triangles, on, art)) => Self { paint, whole, on: on.into(), art: art.into(), triangles: triangles.into() },
-            None => Self { paint, whole, on: (&g.art).into(), art: (&paint.art).into(), triangles: triangles.into() },
+            Some((triangles, on, art)) => Self { paint, edges, on: on.into(), art: art.into(), triangles: triangles.into() },
+            None => Self { paint, edges, on: (&g.art).into(), art: (&paint.art).into(), triangles: triangles.into() },
         }
     }
 
@@ -66,45 +74,37 @@ impl<'a> Layout<'a> {
         self.paint.opacity * self.paint.object
     }
 
-    /// The paint in the pixels of the side's picture, `w` × `h` pixels over `frame` at `scale` pixels a
-    /// point. The pixels of the flat paint and of the side, and the steps between them, are taken from
-    /// `budget` before anything is drawn. `None` past its limits, and when the paint has no picture;
-    /// `budget` holds which of the two it was.
-    pub fn pixels(
-        &self,
-        doc: &Document,
-        renderer: &mut Renderer,
-        budget: &mut TextureBudget,
-        (frame, scale): (Rect, f64),
-        (w, h): (u32, u32),
-    ) -> Option<TracedPixels> {
-        let Some(flat) = paint_frame(self.paint) else {
+    /// Take from `budget` what [`Self::pixels`] takes for a picture of `w` × `h` pixels over `frame` at
+    /// `scale` pixels a point: the lines of the outline a gradient follows, the pixels of the flat paint
+    /// and of the side, and the steps between them. False past its limits, and when the paint has no
+    /// picture; `budget` holds which of the two it was.
+    pub fn take(&self, budget: &mut TextureBudget, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> bool {
+        let Some(flat) = self.flat(scale, w.max(h)) else {
             budget.averaged = true;
-            return None;
+            return false;
         };
-        let most = w.max(h);
-        let flat_scale = (FLAT_SCALE * scale).min(f64::from(most) / flat.width().max(flat.height()));
-        let fit = |side: f64| ((side * flat_scale).ceil() as u32).clamp(1, most);
-        let size = (fit(flat.width()), fit(flat.height()));
-        let pixels = u64::from(w) * u64::from(h) + u64::from(size.0) * u64::from(size.1);
-        if !budget.lay(self.steps((frame, scale)), pixels) {
-            return None;
-        }
-        let flat = self.inward(flat, 1.0 / flat_scale);
-        let drawn = flat_pixels(doc, renderer, self.paint, (flat, flat_scale), size);
-        let laid = drawn.and_then(|drawn| self.lay(&drawn, (flat, flat_scale), (frame, scale), (w, h)));
-        budget.averaged |= laid.is_none();
-        laid
+        let pixels = u64::from(w) * u64::from(h) + u64::from(flat.size.0) * u64::from(flat.size.1);
+        self.paint.traced.as_ref().is_none_or(|art| budget.trace(art, flat.scale)) && budget.lay(self.steps((frame, scale)), pixels)
     }
 
-    /// `flat`, moved so that a wall made of the right or the bottom edge of the art, which is thinner
-    /// than `pixel`, takes a pixel inside the art.
-    fn inward(&self, flat: Rect, pixel: f64) -> Rect {
-        let past = |(from, to): (f64, f64), (first, last): (f64, f64)| {
-            if to - from < pixel && from > first && to >= last { to - pixel - from } else { 0.0 }
-        };
-        let (x, y) = (past((flat.x0, flat.x1), (self.whole.x0, self.whole.x1)), past((flat.y0, flat.y1), (self.whole.y0, self.whole.y1)));
-        flat + Vec2::new(x, y)
+    /// The paint in the pixels of the side's picture, `w` × `h` pixels over `frame` at `scale` pixels a
+    /// point, for which [`Self::take`] made room. `None` when the paint has no picture.
+    pub fn pixels(&self, doc: &Document, renderer: &mut Renderer, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> Option<TracedPixels> {
+        let flat = self.flat(scale, w.max(h))?;
+        let drawn = flat_pixels(doc, renderer, self.paint, (flat.frame, flat.scale), flat.size)?;
+        self.lay(&drawn, (flat.frame, flat.scale), (frame, scale), (w, h))
+    }
+
+    /// The flat paint under a side whose picture has `scale` pixels a point and is at most `most` long.
+    /// `None` when the paint has no picture.
+    fn flat(&self, scale: f64, most: u32) -> Option<Flat> {
+        let frame = paint_frame(self.paint)?;
+        let scale = (FLAT_SCALE * scale).min(f64::from(most) / frame.width().max(frame.height()));
+        let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, most);
+        // A wall made of the right or the bottom edge of the art takes a pixel inside the art.
+        let past = |edge: bool| if edge { -1.0 / scale } else { 0.0 };
+        let inward = Vec2::new(past(self.edges.0), past(self.edges.1));
+        Some(Flat { frame: frame + inward, scale, size: (fit(frame.width()), fit(frame.height())) })
     }
 
     /// The steps of [`Self::lay`]. Counting stops past [`MAX_STEPS`].
@@ -168,16 +168,26 @@ impl<'a> Layout<'a> {
     }
 }
 
-/// The part of the art's plane that `paint` covers on `parts`, one of which it is on. Only a wall made
-/// of one line of the art reads the other parts.
-fn whole_art(paint: &MeshPaint, parts: &[SolidMesh]) -> Rect {
+/// Is `paint` on a wall made of the right edge of some art, and is it on one made of a bottom edge?
+/// Such a wall shows one line of the art, where the art of one of `paints`, the paints of the meshes of
+/// an asset, ends and that of none begins.
+fn far_edges(paint: &MeshPaint, paints: &[&MeshPaint]) -> (bool, bool) {
+    /// How far apart two points of one edge may lie, in points.
+    const NEAR: f64 = 1e-6;
     let own = paint.art_bounds().unwrap_or_default();
-    if own.width() > 1e-9 && own.height() > 1e-9 {
-        return own;
+    let (right, bottom) = (own.width() < NEAR, own.height() < NEAR);
+    if !right && !bottom {
+        return (false, false);
     }
-    let same = |p: &&MeshPaint| p.paint == paint.paint && p.fit == paint.fit && p.traced == paint.traced;
-    let others = parts.iter().filter_map(|p| p.paint.as_ref()).filter(same).filter_map(MeshPaint::art_bounds);
-    others.fold(own, |all, b| all.union(b))
+    let same = |p: &&&MeshPaint| p.paint == paint.paint && p.fit == paint.fit && p.traced == paint.traced;
+    let art: Vec<Rect> = paints.iter().filter(same).filter_map(|p| p.art_bounds()).collect();
+    let holds = |(from, to): (f64, f64), (low, high): (f64, f64)| from <= low + NEAR && to >= high - NEAR;
+    let beside_x = |b: &&Rect| b.width() > NEAR && holds((b.y0, b.y1), (own.y0, own.y1));
+    let beside_y = |b: &&Rect| b.height() > NEAR && holds((b.x0, b.x1), (own.x0, own.x1));
+    let meets = |a: f64, b: f64| (a - b).abs() < NEAR;
+    let x = right && art.iter().filter(beside_x).any(|b| meets(b.x1, own.x1)) && !art.iter().filter(beside_x).any(|b| meets(b.x0, own.x0));
+    let y = bottom && art.iter().filter(beside_y).any(|b| meets(b.y1, own.y1)) && !art.iter().filter(beside_y).any(|b| meets(b.y0, own.y0));
+    (x, y)
 }
 
 /// `paint` as it lies on the flat art, over `flat` at `scale` pixels a point, with the margins of

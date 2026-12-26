@@ -646,7 +646,7 @@ fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
     assert!(!budget.plain && !budget.averaged && budget.steps > 0);
     let side = 128 * 13;
     assert!(budget.painted.0 > side, "the side laid out and the flat paint: {:?}", budget.painted);
-    assert_eq!(budget.pixels, budget.painted.0 + side);
+    assert_eq!(budget.pixels, side, "only the side's own picture is in a file");
     let half = crate::cmd::fileio::MAX_TEXTURE_PIXELS / 2;
     let fits = make(TextureBudget { painted: (half - budget.painted.0, 0), ..Default::default() }).1;
     assert_eq!((fits.plain, fits.painted.0), (false, half));
@@ -663,7 +663,7 @@ fn a_sides_gradient_past_the_limits_is_one_color_under_its_graphics() {
 }
 
 /// Walls of one size with the same map show different parts of a gradient, so each has a picture of
-/// its own. In an export made again without gradients they share one.
+/// its own. In one color, past the limits or in an export made again without gradients, they share one.
 #[test]
 fn equal_mapped_walls_in_a_gradient_have_their_own_pictures() {
     let walls = json!([{"surface": 3, "symbol": "Mark"}, {"surface": 5, "symbol": "Mark"}]);
@@ -672,8 +672,8 @@ fn equal_mapped_walls_in_a_gradient_have_their_own_pictures() {
     gradient["angle"] = json!(45);
     fill_with_gradient(&mut s, asset, gradient);
     let parts = meshes_of(&s, asset);
-    let make = |colors_only: bool| {
-        let budget = &mut TextureBudget { colors_only, ..Default::default() };
+    let make = |mut budget: TextureBudget| {
+        let budget = &mut budget;
         let reads = &mut crate::cmd::fileio::TextureReads::default();
         let made = crate::cmd::fileio::textures(&s.doc().unwrap().doc, &parts, 128, budget, reads).unwrap();
         let walls: Vec<_> = made.iter().flatten().filter(|t| t.map_art).map(|t| t.png.clone()).collect();
@@ -681,10 +681,13 @@ fn equal_mapped_walls_in_a_gradient_have_their_own_pictures() {
         let size = size_of(&walls[0]);
         (walls[0] == walls[1], budget.plain, budget.pixels, u64::from(size.0) * u64::from(size.1))
     };
-    let (equal, plain, ..) = make(false);
+    let (equal, plain, ..) = make(TextureBudget::default());
     assert_eq!((equal, plain), (false, false));
-    let (equal, plain, pixels, one) = make(true);
+    let (equal, plain, pixels, one) = make(TextureBudget { colors_only: true, ..Default::default() });
     assert_eq!((equal, plain, pixels), (true, true, one));
+    // The caps' gradient has its picture; the walls' passes the limit.
+    let (equal, plain, pixels, one) = make(TextureBudget { steps: u64::MAX, ..Default::default() });
+    assert_eq!((equal, plain, pixels), (true, true, 128 * 128 + one));
 }
 
 /// The canvas draws a side's graphics within its surface, which takes the opacity of the fill as
