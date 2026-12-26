@@ -709,7 +709,7 @@ mod tests {
         let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::WHITE));
         fill.plate_source = Some(Box::new(red()));
         fill.effects.push(turn());
-        line.appearance.items.insert(0, AppearanceItem::Fill(fill));
+        *line.appearance.fill_mut().unwrap() = fill;
         let out = adjusted(&line);
         let fill = out.appearance.fill().unwrap();
         assert_eq!(fill.plate_source.as_deref().unwrap().color().unwrap().to_hex(), "#00ff00");

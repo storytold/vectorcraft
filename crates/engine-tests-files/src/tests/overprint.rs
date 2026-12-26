@@ -566,8 +566,10 @@ fn separations_preview_separates_3d_art_in_the_pattern_tiles_an_envelope_bends()
         d.patterns.push(def);
         let mut content = square(&mut d, pattern_paint("Blocks"), None);
         if in_envelope {
+            // An envelope bends an instance from the 20 pt square around the symbol's origin.
+            content.transform(Affine::translate((-45.0, -50.0)), vectorcraft_doc::Scaling::default());
             d.symbols.push(Symbol { dynamic: true, name: "Tiled".into(), art: Arc::new(content) });
-            content = instance(&mut d, "Tiled");
+            content = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::translate((45.0, 50.0)) });
         }
         let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
         let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
@@ -940,7 +942,7 @@ fn separations_preview_separates_the_3d_frame_of_clipping_type_once() {
     let mut frame = square(&mut d, magenta, None);
     frame.appearance.fill_mut().unwrap().effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
     let NodeKind::Path { path, .. } = &frame.kind else { panic!("square makes a path") };
-    let mut t = TextObject::point(craft_geom::Point::new(30.0, 65.0), "", CharStyle::default());
+    let mut t = TextObject::point(craft_geom::Point::ORIGIN, "", CharStyle::default());
     t.kind = TextKind::Area { frame: path.clone() };
     t.type_path_paint = Some(Box::new(Appearance::clone(&frame.appearance)));
     let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
