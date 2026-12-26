@@ -375,7 +375,7 @@ mod tests {
 
     /// A glyph of outline `path`, filled or stroked, that is an element of its own.
     fn glyph(path: BezPath, stroke: Option<StrokeProps>) -> GlyphRun {
-        let text = GlyphText { apart: true, ..GlyphText::default() };
+        let text = GlyphText { apart: true, see_through: true, ..GlyphText::default() };
         GlyphRun { path, paint: Paint::None, opacity: 0.5, stroke, ctm: Affine::IDENTITY, overprint: false, text }
     }
 
@@ -424,7 +424,7 @@ mod tests {
         for (x, over) in [(30.0, false), (12.0, true)] {
             let mut glyphs = [0.0, 5.0, x].map(|x| glyph(square(x, 0.0, 10.0), None));
             for glyph in &mut glyphs[..2] {
-                glyph.text.apart = false;
+                glyph.text = GlyphText { object: Some(1), apart: false, ..glyph.text };
             }
             assert_eq!(overlaps(&glyphs), over, "{x}");
         }

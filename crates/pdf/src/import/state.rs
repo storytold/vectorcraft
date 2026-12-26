@@ -290,8 +290,8 @@ pub(super) struct GlyphText {
     /// The number of its text object, whose glyphs are one element of the page. `None`: text
     /// knockout is off.
     pub(super) object: Option<usize>,
-    /// Each of its glyphs is an element of its own, its fill and stroke together: text knockout is
-    /// off, and what is below its fill or its stroke shows.
+    /// Each outlined glyph is its own element, with its fill and stroke together. Text knockout is
+    /// off and its fill or stroke is see-through, blended, or under any soft mask.
     pub(super) apart: bool,
     /// Its fill or stroke composites with what is below it through opacity, blend mode, or a
     /// partially transparent soft mask, regardless of text knockout. A constant zero mask draws nothing.
@@ -301,10 +301,11 @@ pub(super) struct GlyphText {
 }
 
 impl GlyphText {
-    /// Does a glyph of this operator composite with one of `other` where they overlap? With text
-    /// knockout off each glyph does, and with it on those of two text objects do (ISO 32000-1, 9.3.8).
+    /// Do glyphs of these operators composite where they overlap? At least one must be
+    /// see-through, and glyphs in the same text object with text knockout on form one element
+    /// (ISO 32000-1, 9.3.8).
     pub(super) fn composites_with(self, other: Self) -> bool {
-        self.apart || other.apart || (self.object != other.object && (self.see_through || other.see_through))
+        (self.see_through || other.see_through) && (self.object.is_none() || self.object != other.object)
     }
 
     /// Is a stroke of this operator over a `fill` of the same outline one element with it? It is when

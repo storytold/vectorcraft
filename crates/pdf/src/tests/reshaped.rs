@@ -1188,6 +1188,28 @@ fn outlined_glyphs_under_a_varying_soft_mask_are_masked_as_one() {
     }
 }
 
+/// Opaque overlapping glyphs stay type when the mask fully shows or hides the art at each point.
+#[test]
+fn overlapping_opaque_glyphs_under_a_black_and_white_soft_mask_stay_type() {
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceGray >>",
+        "1 g 0 0 150 200 re f 0 g 150 0 150 200 re f",
+    );
+    for (tk, paths) in [("", 1), ("/TK false", 2)] {
+        let mask = format!("/ExtGState << /M << {tk} /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1) + 4);
+        let ops = |id: &dyn Fn(char) -> String| format!("ET /M gs {BEGIN} [{} 300 {}] TJ", id(KA), id(KA));
+        let bytes = page_with(ops, &mask, std::slice::from_ref(&group), None);
+        let report = open(&bytes);
+        let d = &report.document;
+        assert_eq!(texts(d), [format!("{KA}{KA}")], "{tk}");
+        assert_eq!(outlines(d), 0, "{tk}");
+        assert!(!report.warnings.iter().any(|w| w == OVERLAPPING_GLYPHS_NOTE), "{tk}: {:?}", report.warnings);
+
+        let [_, outlined] = both_ways(&bytes);
+        assert_eq!(outlines(&outlined), paths, "{tk}");
+    }
+}
+
 /// A vertical line (upright glyphs) with one glyph filled and stroked stays type: it doesn't come
 /// in as the outlines of that glyph alone, losing the glyph filled only. Every glyph comes in
 /// filled (#8015).

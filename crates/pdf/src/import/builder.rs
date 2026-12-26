@@ -1330,12 +1330,13 @@ impl<'p> Builder<'p> {
         Some(n)
     }
 
-    /// Does art drawn now at `opacity` show what is below it: see-through, blended or masked?
+    /// Is art drawn now at `opacity` see-through, blended, or under any soft mask?
     fn composites(&self, opacity: f32) -> bool {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
-    /// Does the soft mask of the graphics state show art at part of its strength?
+    /// Can the soft mask show art at part of its strength? This includes partial constant opacity and
+    /// spatial masks identified by [`Self::gray_mask`].
     fn mask_shows_below(&self) -> bool {
         match self.mask.as_deref() {
             Some(MaskSpec::Opacity(a)) => *a > 0.0 && *a < 0.999,
@@ -1344,18 +1345,19 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// The text-showing operator of a glyph drawn now. With text knockout off, its glyphs are elements of
-    /// their own when what is below them shows, through the fill or the stroke: an opaque fill is part of
-    /// the element that a see-through stroke is in.
+    /// The text-showing operator of a glyph drawn now. With text knockout off, a glyph kept as an
+    /// outline gets its own element when its fill or stroke is see-through, blended, or under any soft
+    /// mask. The glyph's fill and stroke share that element.
     pub(super) fn glyph_text(&self) -> GlyphText {
         let Some(&(show, operator, object)) = self.shown.open.last() else { return GlyphText::default() };
         let least = [show.fill, show.stroke].into_iter().flatten().reduce(f32::min);
+        let see_through = !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0)
+            && least.is_some_and(|opacity| opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below());
         GlyphText {
             operator,
             object: show.knockout.then_some(object),
             apart: !show.knockout && least.is_some_and(|opacity| self.composites(opacity)),
-            see_through: !matches!(self.mask.as_deref(), Some(MaskSpec::Opacity(a)) if *a <= 0.0)
-                && least.is_some_and(|opacity| opacity < 0.999 || self.blend != BlendMode::Normal || self.mask_shows_below()),
+            see_through,
             fill_stroke: show.fill.is_some() && show.stroke.is_some(),
         }
     }
@@ -1727,7 +1729,7 @@ impl<'p> Builder<'p> {
     /// alone would show each glyph's own fill through its stroke. The overlap check for fills
     /// runs when their line ends.
     fn overlaps_note(&mut self, glyphs: &[GlyphRun], over_fill: bool) -> Option<&'static str> {
-        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.apart || g.text.see_through) {
+        if self.open_groups.draws_elements() || !glyphs.iter().any(|g| g.text.see_through) {
             return None;
         }
         let kept = &self.glyphs;
@@ -1737,7 +1739,7 @@ impl<'p> Builder<'p> {
         }
         // The glyphs of one text object are one element with text knockout on.
         let object = glyphs.first()?.text.object;
-        if !glyphs.iter().any(|g| g.text.apart || g.text.object != object) {
+        if object.is_some() && glyphs.iter().all(|g| g.text.object == object) {
             return None;
         }
         let with_fills = over_fill && glyphs.iter().any(|g| g.text.apart && g.text.fill_stroke);
