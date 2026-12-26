@@ -20,7 +20,7 @@ mod guard;
 mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory, undecodable_images_noted};
 mod ink;
-pub use ink::display_inks;
+pub use ink::{CmykProfiles, cmyk_rgba, display_inks, keep_cmyk_profiles};
 pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
@@ -83,6 +83,34 @@ type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);
 /// raster effects resolution (its bits) with a brush library (its key).
 type ThreeDArt = (std::sync::Weak<Node>, Option<((u64, u64), Option<Rect>)>);
 
+/// A layer whose evaluated art was measured ([`Renderer::pass_pieces`]), the bounds of the painted
+/// objects in that art, and the brush art the measure made.
+type PassPieces = (Arc<Node>, Arc<[Rect]>, fx::LiveBrushes);
+
+/// An object with a Rasterize effect ([`Renderer::rasterize_bounds`]), held weakly, what the bounds
+/// of its image were measured with, and those bounds.
+type RasterizeBounds = (std::sync::Weak<Node>, RasterizeKey, Option<Rect>);
+
+/// What the bounds that [`Renderer::rasterize_bounds`] keeps depend on.
+struct RasterizeKey {
+    /// The view items left out when the bounds are of the brush art alone.
+    items: Option<view_items::ViewItems>,
+    mode: Option<placed_document::LayerMode>,
+    /// The inputs of the object's raster.
+    inputs: fx::Inputs,
+    /// The stroke trimming key with the placed documents' reads revision.
+    at: (u64, u64),
+    /// What the object's art reads from outside it, with the file reads that key is made from.
+    found: Option<live::Found>,
+}
+
+impl PartialEq for RasterizeKey {
+    fn eq(&self, other: &Self) -> bool {
+        let outside = |k: &Self| k.found.as_ref().map(|f| f.0);
+        (self.items, self.mode, self.at) == (other.items, other.mode, other.at) && self.inputs == other.inputs && outside(self) == outside(other)
+    }
+}
+
 /// An object that holds view items its frame leaves out ([`Renderer::shown_bounds`]), held weakly,
 /// what its box was measured with, and the box.
 type ShownBounds = (std::sync::Weak<Node>, ShownKey, Option<Rect>);
@@ -100,12 +128,17 @@ struct ShownKey {
 
 /// A node whose Rasterize image the Transform effects after it place ([`fx::rasterize_stage`]):
 /// the node, the node it draws its image from, the maps that place the image, and the frame it
-/// was last drawn in, with any stroke lobe fallback.
+/// was last drawn in, with any stroke lobe fallback. Or one with raster effects after those
+/// Transform effects: the node, its [`effects::placed_image_group`] and no maps.
 type FxStage = (Arc<Node>, Arc<Node>, Arc<[Affine]>, u64, bool);
 
 /// A live object, the copy of it Outline view evaluates (`None`: the object itself), and the frame
 /// it was last used in ([`Renderer::sources_plain_in`]).
 type OutlineSources = (Arc<Node>, Option<Arc<Node>>, u64);
+
+/// A container, its [`Node::blends_through_in`], the frame that last asked
+/// ([`Renderer::sweep_blends`]) and, for one that shows symbols, what the answer was found from.
+type KeptBlend = (Arc<Node>, bool, u64, Option<Arc<fx::DocInputs>>);
 
 /// Sampling decisions for one cached content in [`Renderer::ink_pan_reuse`]: whether the CMY
 /// (index 0) and K (index 1) passes drew its kept raster resampled after a pan by part of a pixel
@@ -275,9 +308,21 @@ pub struct Renderer {
     /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
     /// identity like `fx_geom` ([`FxStage`]).
     fx_stages: PtrMap<usize, FxStage>,
-    /// While one of several placements of a path's Rasterize image is drawn: the first cache slot
-    /// of that placement's rasters and where the image is kept for all of them ([`fx::Kept`]).
-    fx_placement: Option<(usize, std::rc::Rc<fx::Kept>)>,
+    /// While one of several placements of a path's Rasterize image is drawn: where the image is
+    /// kept for all of them ([`fx::Kept`]).
+    fx_placement: Option<std::rc::Rc<fx::Kept>>,
+    /// While one of several placements is drawn: the images placed in that image, which all the
+    /// placements share.
+    fx_placed: Option<fx::PlacedImages>,
+    /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
+    /// all of them.
+    fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
+    /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
+    /// raster effects on it paint around.
+    fx_reach: PtrMap<usize, fx::PlacedReach>,
+    /// While a placement of a path's Rasterize image is drawn: which one it is, counted through
+    /// the placements it is inside of, so that each keeps its rasters in its own cache slots.
+    fx_place: usize,
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
@@ -323,6 +368,9 @@ pub struct Renderer {
     /// Address of the knockout-group element being drawn as its knockout shape: at full object
     /// opacity and without its opacity mask (see [`Self::draw_knockout`]); 0 = none.
     shape_of: usize,
+    /// Address of the knockout-group element being drawn over transparency, where its own blend
+    /// mode has nothing to blend with (see [`Self::knockout_apart`]); 0 = none.
+    apart_of: usize,
     /// The art drawn for objects with effects that apply through it (see `fx::has_object_fx`).
     fx_arts: FrameCache<usize, FxArtEntry>,
     /// Whether the art in `fx_arts` and `measured` was made with [`RenderOptions::three_d_draft`]:
@@ -345,11 +393,12 @@ pub struct Renderer {
     measuring: bool,
     /// The export bounds of the objects measured without their hidden members
     /// (`encode::drawn_bounds`), by the object they were made from: kept for a pass over artboards,
-    /// let go when a frame ends.
-    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>)>,
+    /// let go when a frame ends. Each is kept with the brush art its measure made.
+    pub(crate) pass_bounds: PtrMap<usize, (Arc<Node>, Option<Rect>, fx::LiveBrushes)>,
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
-    /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
-    pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// layer held in its document: kept for a pass over artboards, let go when a frame ends. Each is
+    /// kept with the brush art its measure made.
+    pub(crate) pass_pieces: PtrMap<usize, PassPieces>,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
@@ -362,8 +411,10 @@ pub struct Renderer {
     /// allocation (not its contents) alive.
     three_d_bounds: PtrMap<usize, ThreeDArt>,
     /// By the art's address, the art made with one of its object's Transform effects left out past
-    /// the effect budget, held weakly, and the object's raster effects as they are drawn around it
-    /// ([`effects::drawn_outer_effects`]). Entries whose art is gone go when another is added.
+    /// the effect budget, or of a 3D effect whose copies carry the object's raster effects, held
+    /// weakly, and the object's raster effects as they are drawn around it
+    /// ([`effects::drawn_outer_effects`], [`effects::finish_solids`]). Entries whose art is gone go
+    /// when another is added.
     drawn_effects: PtrMap<usize, (std::sync::Weak<Node>, Vec<vectorcraft_doc::Effect>)>,
     /// How many entries `three_d_bounds` kept when it last let go of the art no longer held: it
     /// does so again when it holds twice as many.
@@ -371,6 +422,10 @@ pub struct Renderer {
     /// How many times `three_d_bounds` was swept for art no longer held between frames.
     #[cfg(test)]
     three_d_sweeps: usize,
+    /// The bounds of the Rasterize images of objects drawn through their art, by the object's
+    /// address, or of the brush art in them for an object in `shown_bounds`. Entries whose object is
+    /// gone are swept when a frame ends (`let_go_of_measured`).
+    rasterize_bounds: PtrMap<usize, RasterizeBounds>,
     /// The boxes of the Rasterize images of objects that hold guides or template layers their frame
     /// leaves out, by the object's address ([`Self::shown_bounds`]). Entries whose object is gone are
     /// swept when a frame ends and when the map reaches twice the size it kept at the last sweep (at
@@ -396,9 +451,8 @@ pub struct Renderer {
     /// Copy of the backdrop of the non-isolated group being drawn offscreen, in its context's
     /// pixels: the elements of a non-isolated knockout group composite against it.
     backdrop: Option<Arc<Pixmap>>,
-    /// [`Node::blends_through`] per container, keyed by its address, with the stamp of the frame
-    /// that last asked ([`Self::sweep_blends`]).
-    blends: PtrMap<usize, (Arc<Node>, bool, u64)>,
+    /// [`Node::blends_through_in`] per container, keyed by its address.
+    blends: PtrMap<usize, KeptBlend>,
     /// How many entries of `blends` its sweeps have looked at.
     #[cfg(test)]
     blends_swept: usize,
@@ -410,6 +464,9 @@ pub struct Renderer {
     picture: Option<Arc<Pixmap>>,
     /// Whether an image failed to draw while opacity-mask art is being drawn.
     image_left_out: Option<bool>,
+    /// Pixels of a tile's longer side while a picture is drawn in tiles
+    /// ([`Self::render_region_part`]): effects draw at one scale in all of them.
+    tile_side: Option<u32>,
     /// Pixels of the groups being drawn offscreen (contexts and backdrop copies), and the most
     /// they may hold (set from the frame when the first opens, see [`Self::group`]); both reset
     /// at the start of every frame.
@@ -476,6 +533,9 @@ pub struct Renderer {
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,
+    /// The addresses of the symbol art being drawn for an instance, the outermost first. An instance
+    /// of a symbol in that symbol's own art draws nothing ([`Self::in_symbol_art`]).
+    open_symbols: Vec<usize>,
     /// How the frame being drawn is rasterized ([`RenderOptions::precise`]): its offscreen groups,
     /// masks and patterns too.
     raster: vello_cpu::RasterizerSettings,
@@ -497,6 +557,9 @@ pub struct Renderer {
     proof_art: Option<proof::Prepared>,
     /// The same art prepared for overprints only, without mapping the source paints to plates.
     proof_source_art: Option<proof::Prepared>,
+    /// The swatches of the document last drawn with Separations Preview joined with those of its
+    /// placed files ([`proof::with_placed_inks`]).
+    placed_inks: Option<proof::PlacedInks>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
@@ -570,8 +633,9 @@ mod threads;
 mod view_items;
 
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_outline, drawn_outlines, effect_bounds, effect_source_bounds, painted_bounds, painted_bounds_with,
-    rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
+    effect_source_bounds, export_bounds, output_bounds, painted_bounds, painted_bounds_with, rasterize_bounds, rasterize_bounds_with,
+    rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{

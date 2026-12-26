@@ -363,7 +363,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
-    (crate::panels::swatch_strip::ID, "Swatch Strip", "swatch-book"),
+    (crate::panels::swatch_strip::ID, "Swatch Strip", crate::panels::swatch_strip::ICON),
     ("brushes", "Brushes", "paintbrush"),
     ("symbols", "Symbols", crate::panels::symbols::ICON),
     ("patternOptions", "Pattern Options", "grid-3x3"),
@@ -728,6 +728,12 @@ pub struct UiState {
     pub learn_practice: crate::panels::learn::Practice,
     /// The Learn panel's tutorials finished and steps marked done, saved with the preferences.
     pub learn_progress: crate::panels::learn::progress::Progress,
+    /// Preferences › ArtCraft Account: whether this app uses ArtCraft, on in a file that doesn't say.
+    pub artcraft: crate::artcraft_account::Settings,
+    /// macOS: the bars, panels and documents are in one window ([`crate::application_frame`]).
+    pub application_frame: bool,
+    /// macOS: the app bar shows while the Application Frame is off.
+    pub application_bar: bool,
     pub control_bar: bool,
     /// The Control bar is docked to the bottom of the window instead of the top
     /// (`window.control.dock`).
@@ -832,6 +838,10 @@ pub struct UiState {
     #[serde(default, deserialize_with = "crate::chrome::deserialize_status_bar_show")]
     pub status_bar_show: crate::chrome::StatusBarShow,
     pub help_bar: bool,
+    /// Whether the Document Bar shows, once Window › Document Bar set it in the current workspace (none: on in Touch
+    /// and off elsewhere, [`crate::workspaces::document_bar_on`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_bar: Option<bool>,
     pub view: ViewFlags,
     #[serde(skip)]
     pub brush_key_color_pick: Option<BrushKeyColorPick>,
@@ -880,6 +890,10 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub profile_defaults_warning: Option<(String, u64)>,
+    /// The message the last paste's warnings left and its [`Self::status_sets`] value. The next paste clears the
+    /// message if the status bar still shows it. Not saved.
+    #[serde(skip)]
+    pub paste_warning: Option<(String, u64)>,
     /// The status text a save left when it omitted an SVG Source draft, and [`Self::status_sets`] after it was shown.
     /// Not saved.
     #[serde(skip)]
@@ -1203,10 +1217,6 @@ pub struct UiState {
     /// The Text Import Options confirmed last (`file.place`'s `text` options; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub text_import: Value,
-    /// The text files File › Open opened while Text Import Options was already open, each asked
-    /// about once it closes, the next one first.
-    #[serde(skip)]
-    pub(crate) text_opens: Vec<crate::dialogs::text_import::TextOpen>,
     /// The documents (uids) whose Missing Fonts dialog waits until no dialog is open, the next one to
     /// show first.
     #[serde(skip)]
@@ -1322,6 +1332,9 @@ pub struct UiState {
     /// Trace object again at once. Off, the changes wait in the panel until Trace applies them.
     #[serde(default = "yes")]
     pub image_trace_preview: bool,
+    /// AI Enlarge for an image that is not traced yet, as it was last set. An Image Trace object keeps its own setting.
+    #[serde(default = "yes")]
+    pub image_trace_enlarge: bool,
     /// The Glyphs panel's category, zoom and recent glyphs.
     #[serde(default)]
     pub glyphs_panel: craft::font_manager::glyphs::GlyphsPanelSettings,
@@ -1364,6 +1377,9 @@ pub struct UiState {
     /// The Transform panel's reference point and popover. Not saved.
     #[serde(skip)]
     pub transform_panel: crate::panels::transform::TransformUi,
+    /// The Parametric Shape panel's W or H gesture in progress. Not saved.
+    #[serde(skip)]
+    pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
     /// The length being typed in the Path Length panel. Not saved.
     #[serde(skip)]
     pub path_length_panel: crate::panels::path_length::PathLengthUi,
@@ -1373,6 +1389,9 @@ pub struct UiState {
     /// The panels' settings in pop-ups, apart from the docked and floating panels'. Not saved.
     #[serde(skip)]
     pub(crate) popup_views: crate::panels::popup_view::PopupViews,
+    /// The popovers open in the Control bar. Not saved.
+    #[serde(skip)]
+    pub(crate) bar_popovers: crate::chrome::BarPopovers,
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
@@ -1837,6 +1856,9 @@ impl Default for UiState {
             learn_locate: None,
             learn_practice: Default::default(),
             learn_progress: Default::default(),
+            artcraft: Default::default(),
+            application_frame: true,
+            application_bar: true,
             control_bar: false,
             control_bar_bottom: false,
             control_bar_floating: false,
@@ -1865,6 +1887,7 @@ impl Default for UiState {
             status_bar: true,
             status_bar_show: crate::chrome::StatusBarShow::CurrentTool,
             help_bar: true,
+            document_bar: None,
             view: ViewFlags::default(),
             brush_key_color_pick: None,
             rearrange_placement: None,
@@ -1879,6 +1902,7 @@ impl Default for UiState {
             script_print_receipt: None,
             replace_font_warning: None,
             profile_defaults_warning: None,
+            paste_warning: None,
             svg_source_save_warning: None,
             live_warning: None,
             last_find: None,
@@ -1967,7 +1991,6 @@ impl Default for UiState {
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,
-            text_opens: vec![],
             pending_fonts: vec![],
             pending_font_answer: None,
             stopped_plugin: None,
@@ -2001,6 +2024,7 @@ impl Default for UiState {
             symbols_view: Default::default(),
             image_trace_advanced: true,
             image_trace_preview: true,
+            image_trace_enlarge: true,
             glyphs_panel: Default::default(),
             fonts_panel: Default::default(),
             glyphs_font: None,
@@ -2015,9 +2039,11 @@ impl Default for UiState {
             text_styles: Default::default(),
             properties_panel: Default::default(),
             transform_panel: Default::default(),
+            parametric_shape_resize: None,
             path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
+            bar_popovers: Default::default(),
             paint_popover: None,
             paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),

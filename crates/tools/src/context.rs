@@ -344,7 +344,9 @@ pub struct ToolContext<'a> {
     pub paste_plain_text: bool,
     /// The text given to [`crate::Tool::text_input`] was typed on the keyboard (a key or an IME
     /// commit), not inserted from the Glyphs panel or a paste: a lone typed `”` may then take the
-    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]).
+    /// document's opening quote ([`vectorcraft_doc::Quotes::typed_as_straight`]), a letter may make
+    /// the closing quote before it an apostrophe, and text the Type tool copied is typed without its
+    /// formatting.
     pub typed_from_keyboard: bool,
     /// Units ▸ Numbers Without Units Are Points: a bare number typed for a length in picas counts
     /// points ([`Self::bare_unit`]).
@@ -547,6 +549,11 @@ impl ToolContext<'_> {
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The geometric edges of the box [`Self::bounds_measure`] measures, which Smart Guides line up
+    /// in a resize and on whole pixels: the same measure without Use Preview Bounds.
+    pub(crate) fn edges_measure(&self) -> vectorcraft_effects::preview::Measure {
+        vectorcraft_effects::preview::Measure { preview: false, ..self.bounds_measure() }
     }
     /// The side (screen points) of the bounding box's handles as the canvas draws them:
     /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].

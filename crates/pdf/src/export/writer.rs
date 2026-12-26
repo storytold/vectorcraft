@@ -216,8 +216,14 @@ impl Writer {
         // live, so a page with some may hold masks too.
         ex.flattened = flattened && !shows_transparency;
         ex.masked = false;
+        // The tiles of pattern fills are shared out in the same way, and each page has as much for them,
+        // so that the sheets of a tiled artboard match.
+        let (tile_work, mask_tile_work) = (ex.tile_work.left(), ex.mask_tile_work.left());
+        let (tile_share, mask_tile_share) = (tile_work / moves.len(), mask_tile_work / moves.len());
         for m in moves {
             ex.symbol_limit = ex.symbol_nodes.saturating_add(share);
+            ex.tile_work.give_back(tile_share);
+            ex.mask_tile_work.give_back(mask_tile_share);
             let place = place_at(*m);
             let placed = place != Affine::IDENTITY;
             if placed {
@@ -248,6 +254,8 @@ impl Writer {
                 s.pop();
             }
         }
+        ex.tile_work.give_back(tile_work);
+        ex.mask_tile_work.give_back(mask_tile_work);
         ex.symbol_limit = limit;
         ex.flattened = flattened;
         if groups_cmyk && !cmyk_page_group && ex.masked {
@@ -320,9 +328,8 @@ impl Writer {
                 self.rgb_spots.push(spot);
             }
         }
-        // The exporter caches images by their key, followed by their size and mask after a NUL.
         for (cache, image) in ex.images {
-            if let (Some(key), Some(image)) = (cache.split('\0').next(), image) {
+            if let (Some(key), Some(image)) = (cache.document_key(), image) {
                 self.images.push((key.to_string(), image));
             }
         }

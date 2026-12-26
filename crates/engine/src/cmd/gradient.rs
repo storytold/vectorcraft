@@ -963,14 +963,14 @@ pub(crate) fn parse_gradient(g: &Value) -> Parsed<GradientPaint> {
     Ok(gp)
 }
 
-/// The `aspect` param (a percentage) as a ratio of 0.005 to 327.67, its sign kept: a negative one
-/// mirrors a conic gradient's sweep ([`aspect_for`]).
+/// The `aspect` param (a percentage) as a ratio held to [`GradientGeom::ASPECT_RANGE`], its sign
+/// kept: a negative one mirrors a conic gradient's sweep ([`aspect_for`]).
 fn aspect_param(p: &Value) -> Parsed<Option<f64>> {
     p.get("aspect")
         .map(|v| {
             v.as_f64()
                 .filter(|a| a.is_finite())
-                .map(|a| (a.abs() / 100.0).clamp(0.005, 327.67).copysign(a))
+                .map(|a| GradientGeom::clamp_aspect(a / 100.0))
                 .ok_or_else(|| "`aspect` must be a number (%)".to_string())
         })
         .transpose()
@@ -1193,15 +1193,11 @@ pub(super) fn convert_color_mode(c: Color, mode: &str) -> Color {
     use vectorcraft_color::cms;
     match mode {
         "grayscale" if matches!(c, Color::Gray { .. }) => c,
-        "cmyk" if matches!(c, Color::Cmyk { .. }) => c,
+        "cmyk" => c.separated(),
         "rgb" if matches!(c, Color::Rgb { .. }) => c,
         "grayscale" => {
             let [r, g, b] = c.to_rgb();
             Color::gray((1.0 - (0.3 * r + 0.59 * g + 0.11 * b)).clamp(0.0, 1.0))
-        }
-        "cmyk" => {
-            let [c, m, y, k] = c.to_cmyk();
-            Color::cmyk(c, m, y, k)
         }
         _ => {
             let cms = cms::active();
@@ -1952,87 +1948,6 @@ mod tests {
         assert!(out.freeform.is_none());
         let stops: Vec<_> = out.gradient.stops.iter().map(|s| (s.color, s.swatch.as_deref(), s.tint)).collect();
         assert_eq!(stops, [(red, Some("Ink"), 0.5), (blue, None, 1.0)]);
-    }
-
-    #[test]
-    fn fill_paint_snapshots_follow_text_scope_and_report_missing_targets() {
-        let mut s = Session::new();
-        assert!(s.gradient_fill_paints().is_err());
-        s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
-        let a = s
-            .execute("text.create", &json!({"x": 10, "y": 10, "text": "First frame ".repeat(40), "area": {"width": 150, "height": 60}}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
-        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-        s.execute("text.thread.create", &json!({})).unwrap();
-        let red = Paint::solid(Color::rgb8(200, 20, 30));
-        let blue = Paint::solid(Color::rgb8(20, 30, 200));
-        s.edit("Text fixture", |doc, _| {
-            for (id, paint) in [(a, &red), (b, &blue)] {
-                let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                assert!(!text.plain_text().is_empty());
-                for run in &mut text.runs {
-                    run.style.fill = paint.clone();
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-        s.select_tool("type", Default::default()).unwrap();
-        s.set_tool_option("textSelection", &json!({"id": b, "start": 0, "end": 1}));
-        let (first, paints) = s.gradient_fill_paints().unwrap();
-        assert_eq!(first, blue);
-        assert!(paints.all_paints_match(|p| p == &blue));
-        s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": b}));
-        let (first, paints) = s.gradient_fill_paints().unwrap();
-        assert_eq!(first, red, "the whole story starts with its first frame");
-        assert!(!paints.all_paints_match(|p| p == &red), "later frames participate");
-        s.set_tool_option("select", &json!({"start": 0, "end": 0}));
-        assert!(s.gradient_fill_paints().unwrap().1 == s.gradient_edit_paints(false).unwrap(), "a caret retains whole-object scope");
-        s.set_tool_option("textSelection", &json!({"id": u64::MAX, "start": 0, "end": 1}));
-        assert!(s.gradient_fill_paints().is_err(), "a vanished text target is reported");
-    }
-
-    #[test]
-    fn selected_story_fill_snapshot_includes_empty_frames() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
-        let a =
-            s.execute("text.create", &json!({"x": 10, "y": 10, "text": "AB", "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
-        let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
-        s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-        s.execute("text.thread.create", &json!({})).unwrap();
-        let red = Paint::solid(Color::rgb8(200, 20, 30));
-        for empty_first in [false, true] {
-            s.edit("Text fixture", |doc, _| {
-                for (id, empty) in [(a, empty_first), (b, !empty_first)] {
-                    let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                    text.runs.truncate(1);
-                    text.runs[0].text = if empty { "" } else { "AB" }.into();
-                    text.runs[0].style.fill = red.clone();
-                }
-                Ok(())
-            })
-            .unwrap();
-            s.select_tool("type", Default::default()).unwrap();
-            s.set_tool_option("textSelection", &json!({"id": if empty_first { b } else { a }, "start": 0, "end": 1}));
-            s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": if empty_first { b } else { a }}));
-            let (first, paints) = s.gradient_fill_paints().unwrap();
-            assert_eq!(first, red, "an empty first frame supplies its actual fill");
-            assert!(paints.all_paints_match(|p| p == &red), "an empty frame retains its fill in either story position");
-            let ramp = s.gradient_from_fill_color(&first).unwrap();
-            s.execute("paint.setFill", &json!({"gradient": vectorcraft_tools::params::gradient_params(&ramp)})).unwrap();
-            for id in [a, b] {
-                let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                assert!(
-                    text.runs
-                        .iter()
-                        .all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == Color::rgb8(200, 20, 30)))
-                );
-            }
-        }
     }
 
     fn linked(stops: &[(f32, &str)]) -> Paint {

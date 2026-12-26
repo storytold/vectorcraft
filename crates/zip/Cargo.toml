@@ -1,0 +1,21 @@
+[package]
+name = "vectorcraft-zip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "VectorCraft's ZIP archives: files written stored or deflated, and read with limits on their size"
+
+[lints]
+workspace = true
+
+[features]
+# `entries`, which the tests of other crates check an archive with.
+test-access = []
+
+[dependencies]
+flate2 = { workspace = true }
+
+[dev-dependencies]
+# So that this crate's test build is the workspace's (`cargo xtask shards`).
+vectorcraft-zip = { path = ".", features = ["test-access"] }

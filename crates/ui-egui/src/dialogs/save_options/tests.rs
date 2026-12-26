@@ -184,6 +184,21 @@ fn save_as_ai_version_7_writes_a_file_per_artboard() {
     assert_eq!((st.save_options["hiddenObjects"].clone(), st.save_options["outlineText"].clone()), (json!("visible"), json!(true)));
 }
 
+/// An older PDF-compatible version keeps the PDF-compatible options and is saved as one file.
+#[test]
+fn save_as_ai_version_16_keeps_the_pdf_compatible_options() {
+    let (mut app, written, _) = desktop("art.ai");
+    app.run("artboard.new", json!({"x": 200, "y": 0, "width": 100, "height": 80, "name": "Back"})).unwrap();
+    save_as(&mut app, "file.saveAs");
+    frame(&mut app);
+    set(&mut app, "aiVersion", json!("16"));
+    frame(&mut app);
+    assert_eq!(dialog(&mut app).bool("editingData"), Some(true));
+    assert!(ok(&mut app));
+    assert_eq!(written.borrow().iter().map(|(p, b)| (p.as_str(), b.starts_with(b"%PDF"))).collect::<Vec<_>>(), [("art.ai", true)]);
+    assert_eq!(app.session.active().unwrap().save_options["aiVersion"], json!("16"));
+}
+
 /// Save Options sends a `.ai` save only the options its version reads, so a person's save gets no
 /// note about an option the file doesn't read, and the other version's choices stay as the last
 /// save left them.

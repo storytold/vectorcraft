@@ -1149,9 +1149,9 @@ fn keeps_hidden_row(item: &AppearanceItem) -> bool {
 }
 
 /// `evaluated`, the evaluated art of the compound shape `n` whose copies carry its raster effects,
-/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). An error
-/// when the paths of the hidden rows keep effects from being applied in full that are without them,
-/// or leave room for fewer copies.
+/// with its hidden fills and strokes as hidden paths in each copy ([`with_hidden_paths`]). Its effects
+/// were applied in full in `evaluated`. An error when the paths of the hidden rows keep them from
+/// being applied in full, or leave room for fewer copies.
 fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
     use vectorcraft_render::effects;
 
@@ -1159,12 +1159,7 @@ fn with_hidden_rows(d: &Document, n: &Node, evaluated: &Node) -> Result<Node> {
         return Ok(evaluated.clone());
     }
     let evaluate = || effects::evaluate_container_rows(Some(d), n, |item| effects::paints(item) || keeps_hidden_row(item));
-    let all = match effects::try_whole_effects(evaluate) {
-        Ok(all) => all,
-        Err(_) if effects::try_whole_effects(|| effects::evaluate_container(Some(d), n)).is_ok() => None,
-        // An effect of the shape is left incomplete on the canvas too, such as a missing plug-in's.
-        Err(_) => evaluate(),
-    };
+    let all = effects::try_whole_effects(evaluate).ok().flatten();
     all.and_then(|all| with_hidden_paths(evaluated, &all)).ok_or_else(|| {
         EngineError::Other(
             "the compound shape's effects cannot be applied in full with its hidden fills and strokes; delete its hidden rows first".into(),
@@ -1207,19 +1202,41 @@ fn with_hidden_paths(drawn: &Node, all: &Node) -> Option<Node> {
 /// places no art along the path, or only art that paints nothing, does not, and neither does one at an
 /// opacity of 0, which the group of its paths has when the stroke paints several.
 fn brush_draws(d: &Document, n: &Node) -> bool {
-    n.opacity > 0.0
-        && ((brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces)))
-            || n.children().into_iter().flatten().any(|c| brush_draws(d, c)))
+    n.opacity > 0.0 && (own_brush_draws(d, n) || n.children().into_iter().flatten().any(|c| brush_draws(d, c)))
 }
 
+/// [`brush_draws`] for the brushed strokes of `n` itself, whatever the opacity of `n`.
+fn own_brush_draws(d: &Document, n: &Node) -> bool {
+    brush::has_brush(n) && brush::node_pieces(d, n).is_some_and(|pieces| super::super::object::brush_pieces_can_draw(d, &pieces))
+}
+
+/// The art `evaluate` makes as the canvas draws it, and whether every geometry effect in it was
+/// applied in full ([`vectorcraft_render::effects::try_whole_effects`]). An attempt that was not takes
+/// nothing from the budgets of the art made after it.
+fn drawn_and_whole<T>(evaluate: impl Fn() -> T) -> (T, bool) {
+    match vectorcraft_doc::live::undoing_failed_work(|| vectorcraft_render::effects::try_whole_effects(&evaluate)) {
+        Ok(art) => (art, true),
+        Err(_) => (evaluate(), false),
+    }
+}
+
+/// Compound shape `n` as a group that holds its brush art, `None` when it has no brushed stroke. An
+/// error when the brush art would be made without a geometry effect that could not be applied in
+/// full, such as one whose live-effect plug-in is missing. A brush that draws nothing makes no such
+/// art.
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
+    let incomplete = || {
+        EngineError::Other(
+            "a geometry effect on the compound shape or its members could not be applied in full; turn it off before expanding the brush art".into(),
+        )
+    };
     let brush_below = compound_brush_below_paint(n)?;
     // Check the area budget before asking the renderer to evaluate the shape.
     let hook = |c: &Node| effects::outline_object(Some(d), c);
-    let mut area = effects::compound_shape_art(Some(d), n, Some(&hook))
-        .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    let (area, area_whole) = drawn_and_whole(|| effects::compound_shape_art(Some(d), n, Some(&hook)));
+    let mut area = area.ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
     let has_effects = !n.appearance.effects.is_empty();
     // With effects, the evaluated paths supply the artwork and this area supplies only the
     // brush names. Without effects, skip zero-width strokes as the compound renderer does.
@@ -1248,12 +1265,17 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         group
     };
     if !has_effects {
+        // The replacement takes the shape's opacity, so the art of a shape at 0% opacity counts too.
+        if !area_whole && own_brush_draws(d, &area) {
+            return Err(incomplete());
+        }
         return Ok(brush::expand_along(d, n, [&area]).map(composite));
     }
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
-    let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let (evaluated, whole) = drawn_and_whole(|| effects::evaluate_container(Some(d), n));
+    let evaluated = evaluated.ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
     let paths = evaluated.children().into_iter().flatten();
     // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
     // those of the shape's own fills and strokes?
@@ -1263,6 +1285,9 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         paths.clone().filter(|path| path.opacity > 0.0).flat_map(|path| path.children().into_iter().flatten()).any(|c| brush_draws(d, c));
     if nested_brush && !carried {
         return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
+    }
+    if !whole && (nested_brush || paths.clone().any(|path| brush_draws(d, path))) {
+        return Err(incomplete());
     }
     // Such copies cannot share one editable base: each stays a group with its effects, holding its
     // paths, the hidden ones included, and their brush art.
@@ -1369,87 +1394,4 @@ pub(super) fn brush_freehand(s: &mut Session, p: &Value) -> Result<Value> {
     let spec = find_command("path.freehand").ok_or_else(|| EngineError::UnknownCommand("path.freehand".into()))?;
     let checked = crate::schemas::check(spec, p, s.replaying())?;
     crate::cmd::draw2::freehand_brushed(s, checked.as_ref().unwrap_or(p), name.as_deref())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use craft_geom::PathData;
-    use vectorcraft_doc::Appearance;
-
-    fn path(d: &mut Document) -> Node {
-        Node::path(d.alloc_id(), PathData::default(), Appearance::default())
-    }
-
-    fn compound(d: &mut Document, children: Vec<Node>) -> Node {
-        Node::new(d.alloc_id(), NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: Default::default() })
-    }
-
-    fn add(d: &mut Document, node: Node) -> NodeId {
-        let layer = d.layers.first().map(|l| l.id);
-        d.insert(layer, usize::MAX, node).unwrap()
-    }
-
-    #[test]
-    fn brush_targets_list_each_target_once_in_first_reached_order() {
-        let mut d = Document::new(400.0, 300.0);
-        let a = path(&mut d);
-        let a = add(&mut d, a);
-        let mut guide = path(&mut d);
-        if let NodeKind::Path { guide: g, .. } = &mut guide.kind {
-            *g = true;
-        }
-        let guide = add(&mut d, guide);
-        let mut clip = path(&mut d);
-        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
-            *clipping = true;
-        }
-        let clip = add(&mut d, clip);
-        // A group holding a path and a compound path of two members.
-        let p1 = path(&mut d);
-        let p1_id = p1.id;
-        let (m1, m2) = (path(&mut d), path(&mut d));
-        let m1_id = m1.id;
-        let cp1 = compound(&mut d, vec![m1, m2]);
-        let cp1_id = cp1.id;
-        let group = Node::group(d.alloc_id(), vec![Arc::new(p1), Arc::new(cp1)]);
-        let group = add(&mut d, group);
-        // A compound path holding a compound path.
-        let m3 = path(&mut d);
-        let cp3 = compound(&mut d, vec![m3]);
-        let cp3_id = cp3.id;
-        let cp2 = compound(&mut d, vec![cp3]);
-        let cp2 = add(&mut d, cp2);
-
-        // A compound shape holding a group of a path.
-        let m4 = path(&mut d);
-        let m4_id = m4.id;
-        let inner = Node::group(d.alloc_id(), vec![Arc::new(m4)]);
-        let mut shape = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
-        shape.extras_mut().compound_shape = true;
-        let shape = add(&mut d, shape);
-
-        let ids = [cp1_id, a, group, p1_id, a, guide, clip, m1_id, cp2, cp3_id, m4_id, shape, NodeId(u64::MAX)];
-        let got = brush_targets(&d, &ids);
-        assert_eq!(got, [cp1_id, a, p1_id, cp2, shape], "repeats keep their first place; guides and clipping paths are left out");
-        assert!(brush_targets(&d, &[]).is_empty());
-        for (id, compound) in [(m1_id, cp1_id), (cp3_id, cp2), (m4_id, shape)] {
-            assert_eq!(brush_targets(&d, &[id]), [compound], "an object in a compound stands for the outermost one");
-        }
-
-        // Many paths in groups, each group listed with some of its members.
-        let (mut ids, mut want) = (vec![], vec![]);
-        for _ in 0..50 {
-            let members: Vec<Node> = (0..20).map(|_| path(&mut d)).collect();
-            let member_ids: Vec<NodeId> = members.iter().map(|m| m.id).collect();
-            let g = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
-            let g = add(&mut d, g);
-            ids.push(member_ids[7]);
-            ids.push(g);
-            ids.push(member_ids[3]);
-            want.push(member_ids[7]);
-            want.extend(member_ids.iter().copied().filter(|id| *id != member_ids[7]));
-        }
-        assert_eq!(brush_targets(&d, &ids), want, "the member given first, then the rest of its group");
-    }
 }

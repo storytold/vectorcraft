@@ -19,6 +19,87 @@ fn scoped_trimming_overrides_the_process_setting() {
     assert_eq!(trims_inner_lobes(), process);
 }
 
+/// Turns, mirrors and even scales keep a pen round; a stretch or a slant doesn't.
+#[test]
+fn a_placement_scales_a_stroke_evenly_or_not_at_all() {
+    use kurbo::Affine;
+    let turned = Affine::translate((7.0, -2.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(-3.0, 3.0);
+    assert!(placed_width_scale(turned).is_some_and(|k| (k - 3.0).abs() < 1e-9));
+    for uneven in [Affine::scale_non_uniform(4.0, 1.0), Affine::skew(0.5, 0.0), Affine::scale(0.0), Affine::scale(f64::NAN)] {
+        assert_eq!(placed_width_scale(uneven), None, "{uneven:?}");
+    }
+}
+
+/// The inner lobe of a tight turn counts where it shows on the page, however small it is in the art
+/// that a placement enlarges.
+#[test]
+fn a_lobe_is_looked_for_at_the_size_a_placement_draws() {
+    let path = kurbo::Affine::scale(1e-4) * tight_hit_arc();
+    let st = stroke(150.0 * 1e-4, |_| {});
+    with_trim_inner_lobes(true, || {
+        assert!(!is_plain_along_placed(&path, &st, kurbo::Affine::scale(1e4)));
+        assert!(is_plain_along_placed(&line(0.0, 60.0), &st, kurbo::Affine::scale(1e4)));
+    });
+}
+
+/// A stroke so small that its outlines at the usual tolerance are only roughly round is round on
+/// the page that a placement draws it on 500 times as large.
+#[test]
+fn the_outline_of_an_enlarged_stroke_is_as_close_as_any_on_the_page() {
+    let placed = kurbo::Affine::scale(500.0);
+    let circle = kurbo::Circle::new((0.0, 0.0), 0.02).to_path(1e-6);
+    let st = stroke(0.01, |st| st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] }));
+    let region = outline_region_placed(&craft_geom::PathData::from_bezpath(&circle), FillRule::NonZero, &st, placed).to_bezpath();
+    let WrittenShape::Fill(written) = for_writer_placed(&circle, FillRule::NonZero, &st, placed).shape else { panic!("an outline") };
+    let contour = contour_region_placed(&craft_geom::PathData::from_bezpath(&circle), FillRule::NonZero, &st, placed).unwrap().to_bezpath();
+    for (name, outline) in [("region", &region), ("writer", &written[0]), ("contour", &contour)] {
+        let (mut inner, mut outer) = (0, 0);
+        for seg in outline.segments() {
+            for i in 0..8 {
+                let r = (placed * seg.eval(f64::from(i) / 8.0)).to_vec2().hypot();
+                let (edge, count) = if r < 10.0 { (7.5, &mut inner) } else { (12.5, &mut outer) };
+                assert!((r - edge).abs() < 0.1, "{name}: {r} pt from the middle");
+                *count += 1;
+            }
+        }
+        assert!(inner > 0 && outer > 0, "{name}: {inner} and {outer} points");
+    }
+}
+
+/// Dashes too short to draw leave a line solid, also where a placement enlarges them to 1 pt.
+#[test]
+fn dashes_too_short_to_draw_stay_solid_when_enlarged() {
+    let outlined = |entry: Option<f64>| {
+        let st = stroke(1e-5, |st| {
+            st.dash = entry.map(|v| Dash { pattern: vec![v, v], offset: 0.0, align_corners: false });
+            st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+        });
+        let WrittenShape::Fill(fills) = for_writer_placed(&line(0.0, 9.5e-5), FillRule::NonZero, &st, kurbo::Affine::scale(1e6)).shape else {
+            panic!("an outline")
+        };
+        fills
+    };
+    let solid = outlined(None);
+    assert_eq!(outlined(Some(1e-6)), solid);
+    assert_ne!(outlined(Some(1e-5)), solid);
+}
+
+/// An arrowhead on a hairline has the least weight a head is drawn at, which a placement enlarges
+/// with the rest of the stroke.
+#[test]
+fn an_arrowhead_at_the_least_weight_is_enlarged_with_its_stroke() {
+    let st =
+        stroke(0.05, |st| (st.start_arrow, st.end_arrow, st.arrow_scale) = (Some(Arrowhead::Triangle), Some(Arrowhead::Triangle), (100.0, 1000.0)));
+    let bounds = |shape: WrittenShape| {
+        let WrittenShape::Fill(fills) = shape else { panic!("an outline") };
+        fills.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)).unwrap()
+    };
+    let plain = bounds(for_writer(&line(0.0, 60.0), FillRule::NonZero, &st).shape);
+    let placed = bounds(for_writer_placed(&line(0.0, 60.0), FillRule::NonZero, &st, kurbo::Affine::scale(100.0)).shape);
+    let off = [plain.x0 - placed.x0, plain.y0 - placed.y0, plain.x1 - placed.x1, plain.y1 - placed.y1];
+    assert!(plain.height() > 0.5 && off.iter().all(|d| d.abs() < 0.01), "{plain:?}, {placed:?}");
+}
+
 /// Nested scopes start with a clean report and pass their fallbacks to their parent.
 #[test]
 fn scoped_lobe_fallback_passes_on_nested_reports() {
@@ -151,6 +232,135 @@ fn tight_hit_arc() -> BezPath {
     let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
     arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
     path
+}
+
+/// A line that starts in a removed lobe of an inside stroke leaves the fill at (16, -14), where the line
+/// that closes the arc's fill crosses it. Far away it runs just below a square, along the square's edge.
+/// The stroke paints beside that edge, so the untrimmed tester decides. Below a square 1 pt higher the line
+/// is outside the fill, and only the lobe is on the stroke's side.
+#[test]
+fn a_long_probe_from_a_lobe_finds_the_stroke_beside_a_far_edge() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let probe = Line::new((14.0, -14.0), (3000.0, -14.0));
+    with_trim_inner_lobes(true, || {
+        for (gap, expected) in [(0.5 * PROBE_TOL, None), (1.0, Some(false))] {
+            let mut path = tight_hit_arc();
+            let bottom = -14.0 - gap;
+            path.extend(Rect::new(500.0, bottom - 400.0, 900.0, bottom).to_path(0.1));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "{gap} pt below the square");
+        }
+    });
+}
+
+/// A perpendicular probe from the removed lobe counts only within endpoint tolerance of the far edge.
+#[test]
+fn a_probe_from_a_lobe_that_ends_on_a_far_edge_touches_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.extend(Rect::new(200.0, -214.0, 600.0, 186.0).to_path(0.1));
+    with_trim_inner_lobes(true, || {
+        for (end, expected) in [(200.0 - 0.5 * PROBE_TOL, None), (199.0, Some(false))] {
+            let probe = Line::new((14.0, -14.0), (end, -14.0));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "to x = {end}");
+        }
+    });
+}
+
+/// A probe inside the removed lobe misses the stroke however short it is, even shorter than the distance within
+/// which places along a probe count as one.
+#[test]
+fn a_very_short_probe_in_a_lobe_misses_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+    with_trim_inner_lobes(true, || {
+        for length in [1.0, 1e-8, 1e-10] {
+            let probe = Line::new((14.0, -14.0), (14.0 + length, -14.0));
+            assert_eq!(probe_on_side(probe, &path, FillRule::NonZero, true), (vec![probe], vec![]), "{length} pt long");
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false), "{length} pt long");
+        }
+    });
+}
+
+/// A probe can touch the stroke at a single point between its ends.
+#[test]
+fn a_probe_from_a_lobe_touches_a_far_corner_between_its_ends() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let probe = Line::new((14.0, -14.0), (3000.0, -14.0));
+    with_trim_inner_lobes(true, || {
+        for (shift, expected) in [(0.0, None), (-1.0, Some(false))] {
+            let mut path = tight_hit_arc();
+            path.move_to((500.0, -14.0 + shift));
+            path.line_to((700.0, -214.0 + shift));
+            path.line_to((500.0, -414.0 + shift));
+            path.line_to((300.0, -214.0 + shift));
+            path.close_path();
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "diamond y offset {shift}");
+        }
+    });
+}
+
+/// An open line's two fill edges enclose nothing.
+#[test]
+fn a_probe_from_a_lobe_that_ends_near_an_open_line_misses_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.move_to((200.0, -214.0));
+    path.line_to((200.0, 186.0));
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+    let probe = Line::new((14.0, -14.0), (200.0 - 0.5 * PROBE_TOL, -14.0));
+    with_trim_inner_lobes(true, || {
+        assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false));
+    });
+}
+
+/// A separate open stroke paints where the probe ends on an implicit fill edge.
+#[test]
+fn a_probe_endpoint_on_an_implicit_fill_edge_touches_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.move_to((500.0, -214.0));
+    path.line_to((900.0, -214.0));
+    path.line_to((900.0, 186.0));
+    path.line_to((500.0, 186.0));
+    path.move_to((510.0, -114.0));
+    path.line_to((510.0, 86.0));
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+
+    with_trim_inner_lobes(true, || {
+        for (end, expected) in [(500.0, None), (499.0, Some(false))] {
+            let probe = Line::new((14.0, -14.0), (end, -14.0));
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), expected, "to x = {end}");
+        }
+    });
+}
+
+/// An implicit fill edge splits the part of a profiled miter that an outside stroke paints.
+#[test]
+fn an_implicit_fill_edge_splits_a_profiled_corner_probe() {
+    let st = stroke(10.0, |st| {
+        st.align = crate::StrokeAlign::Outside;
+        st.join = LineJoin::Miter;
+        st.miter_limit = 4.0;
+        st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    });
+    let mut path = BezPath::new();
+    path.move_to((-3.0, -20.0));
+    path.line_to((20.0, -20.0));
+    path.line_to((20.0, 20.0));
+    path.line_to((-3.0, 20.0));
+    path.extend(square(100.0));
+
+    let corner = Corner::Joint {
+        segs: [PathSeg::Line(Line::new((0.0, 100.0), (0.0, 0.0))), PathSeg::Line(Line::new((0.0, 0.0), (100.0, 0.0)))],
+        at: [(1.0, 400.0); 2],
+        closed: true,
+    };
+    let probe = Line::new((-4.0, -5.0), (-1.0, -5.0));
+    let side = Some((&path, FillRule::NonZero, false));
+    with_trim_inner_lobes(true, || {
+        assert!(corner_outline_hit_segment(&st, &corner, probe, side, |_| true));
+    });
 }
 
 /// A width profile needs a lobe outline only where the stroke turns tightly enough.

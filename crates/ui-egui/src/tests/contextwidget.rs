@@ -242,14 +242,16 @@ fn a_hold_opens_nothing_in_presentation_mode_or_under_a_dialog() {
 }
 
 /// Presentation Mode that begins between the pass that drops a held press and the one that reports its end drops the
-/// hold: nothing opens and nothing is selected after the mode ends.
+/// hold: nothing opens and nothing is selected after the mode ends. The Rectangle tool has the press: unlike the
+/// Selection tool, it selects no object as the finger lands.
 #[test]
 fn a_hold_interrupted_by_presentation_mode_opens_nothing_after_it() {
     let (mut app, _) = app(TOUCH);
-    app.select_tool("selection");
+    app.select_tool("rectangle");
     on_canvas(&mut app, |rig| {
         let at = screen(rig, ON);
         land(rig, at);
+        assert_eq!(selected(rig), [], "the press alone selects nothing");
         rig.fx.advance(LONG);
         for _ in 0..4 {
             if !rig.app().canvas.touch_hold.waits() {

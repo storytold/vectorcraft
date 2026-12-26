@@ -1050,7 +1050,7 @@ pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorc
 /// the display's `ppp`, lowered when a side of the frame would be more than `max_side` pixels, the
 /// largest texture side the display supports (egui's `max_texture_side`). The frame is then drawn
 /// scaled up over the canvas, at a lower resolution.
-pub(super) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
+pub(crate) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
     let longest = size.x.max(size.y) * ppp;
     let max = max_side.clamp(1, usize::from(u16::MAX)) as f32;
     if longest.round() <= max { ppp } else { ppp * (max / longest) }
@@ -1865,6 +1865,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 view,
                 opts: opts.clone(),
                 scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
+                fonts: vectorcraft_text::FontWait::current(),
                 effects: effects.clone(),
                 may_copy,
                 may_keep: true,

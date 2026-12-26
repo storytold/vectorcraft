@@ -765,6 +765,7 @@ impl ObjectStyle {
             cached_bounds: None,
             cached_baselines: Vec::new(),
             cached_ink: None,
+            cached_fit: None,
         }
     }
 }
@@ -1357,6 +1358,44 @@ pub(crate) mod tests {
         panel.app().run("swatch.new", ink).unwrap();
         assert!(runs_in(&mut panel, 2) > 0, "a new spot color runs the Separations Preview panel again");
         assert!(panel.texts().iter().any(|(text, _)| text == "Memo Ink (spot)"), "and it lists the spot plate: {:?}", panel.texts());
+    }
+
+    /// With the preview off, a placed file read in the background, without an edit of the document, runs the
+    /// Separations Preview panel again and lists the file's spot ink.
+    #[test]
+    fn a_placed_file_read_later_lists_its_ink_in_the_separations_panel() {
+        use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
+
+        let _view = crate::testing::DefaultProofView::new();
+        let mut panel = panel("separations");
+        let mut doc = Document::new(100.0, 100.0);
+        let placed = PlacedDocument {
+            link: LinkInfo::new("later-ink.vectorcraft"),
+            key: "separations-later-ink".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", b"later ink".to_vec());
+        let bytes = blob.bytes.clone();
+        doc.images.insert(placed.key.clone(), blob);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, Node::new(NodeId(50), NodeKind::PlacedDocument(Box::new(placed.clone())))).unwrap();
+        assert!(panel.app().session.replace_document(0, doc));
+        runs_in(&mut panel, 10);
+        let lists_ink = |panel: &Panel| panel.texts().iter().any(|(text, _)| text == "Later Ink (spot)");
+        assert!(!lists_ink(&panel), "the file is not read yet");
+
+        let mut file = Document::new(20.0, 20.0);
+        let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 1.0, 1.0, 0.0));
+        file.swatches.push(vectorcraft_color::Swatch { name: "Later Ink".into(), paint, global: true, spot: true });
+        let read = (file, Node::group(NodeId(1), vec![]), craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        vectorcraft_doc::placed_document::prime(&placed, bytes, read);
+        assert!(runs_in(&mut panel, 2) > 0, "the read runs the Separations Preview panel again");
+        assert!(lists_ink(&panel), "and it lists the ink: {:?}", panel.texts());
     }
 
     /// The Selection tool dragging the selected rectangle previews a move on every pointer move without changing its
@@ -2217,7 +2256,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 33] = [
+        let changes: [(&str, Change); _] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2283,6 +2322,9 @@ pub(crate) mod tests {
                 app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
             }),
             ("Convert to Artboards Offset", |app| app.session.prefs.convert_to_artboards_offset += 1.0),
+            ("Include Locked and Hidden", |app| {
+                app.session.prefs.move_locked_with_artboard = !app.session.prefs.move_locked_with_artboard;
+            }),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();

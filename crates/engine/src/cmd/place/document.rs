@@ -330,6 +330,8 @@ fn for_drawing(mut doc: Document, art: Node) -> (Document, Node) {
 /// draw the placed documents in it, whose files can place others.
 pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     let _drawing = Drawing::enter()?;
+    // The document model keeps what is read, its type as measured here: in the installed fonts.
+    let _fonts = vectorcraft_text::FontWait::current().waiting().enter();
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
     let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
@@ -637,7 +639,7 @@ fn recover_placed(
     let mut recoverable = BTreeSet::new();
     with_brush_art(out).visit_stored_where(
         |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-        |n| {
+        |n, _| {
             if let NodeKind::PlacedDocument(p) = &n.kind
                 && let Some(blob) = out.images.get(&p.key)
             {
@@ -679,7 +681,7 @@ fn recover_placed(
             }
             with_brush_art(source).visit_stored_where(
                 |n, mask, symbol_root| outside || art.includes(n, mask, symbol_root),
-                |n| {
+                |n, _| {
                     let NodeKind::PlacedDocument(p) = &n.kind else { return };
                     if !recoverable.contains(&p.key)
                         || !tried.insert((p.key.clone(), p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone()))
@@ -821,7 +823,7 @@ fn load_placed_file(
         let mut nested = false;
         super::super::links::with_brush_art(&opened.doc).visit_stored_where(
             |n, mask, symbol_root| art.includes(n, mask, symbol_root),
-            |n| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
+            |n, _| nested |= matches!(n.kind, NodeKind::PlacedDocument(_)),
         );
         if !nested {
             return None;
@@ -1017,7 +1019,8 @@ pub(in crate::cmd) fn box_nodes(p: &PlacedDocument, read: &ReadDocument) -> u64 
 
 /// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
 /// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
-/// placed document draws only its file's art, and a group would paint them. With `boxed`, art whose
+/// placed document draws only its file's art, and a group would paint them. So are its visible
+/// Pathfinder effects ([`Node::effects_as_group`]). With `boxed`, art whose
 /// clipping path isn't the box around the placed document ([`box_nodes`]) gets an unpainted path of
 /// that box, so that an envelope around it and type wrapped around it measure what they measured
 /// before. → whether the art has a size to be placed by.
@@ -1045,15 +1048,17 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     out.appearance.items.clear();
     out.appearance.contents_index = None;
     out.kind = art.kind;
+    out.appearance.effects = n.effects_as_group();
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)
 }
 
 /// Placed document `id` of `d` replaced by an editable copy of its art, as placing its file
 /// without Link gives (its resources joining `d`, renamed where `d` uses a name for something
-/// else), keeping the object's id, place, name and transparency: Break Link and Object › Expand.
-/// In a clipping path, the copy of a document placed at the bounds of its art is clipped to its
-/// frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
+/// else), keeping the object's id, place, name, transparency and effects, but for the visible
+/// Pathfinder effects, which would combine the art ([`Node::effects_as_group`]): Break Link and
+/// Object › Expand. In a clipping path, the copy of a document placed at the bounds of its art is
+/// clipped to its frame, so the path clips to the same region ([`Document::stored_in_clipping_path`]).
 /// A placed document in opacity-mask art or in the art of a symbol, graph design or pattern is
 /// replaced where it is stored.
 pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
@@ -1153,6 +1158,7 @@ fn expand_copies(
         }
         let art = super::placed(Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() }), placements[at]);
         let mut out = d.stored_node(id).map(|(n, _)| Node::clone(n)).ok_or(EngineError::NoNode(id))?;
+        out.appearance.effects = out.effects_as_group();
         out.kind = art.kind;
         replace_placed(d, out, dimensions)?;
         // Threads join frames of the layers only, not of art stored elsewhere.
@@ -1177,7 +1183,7 @@ fn replace_placed(d: &mut Document, out: Node, dimensions: bool) -> Result<()> {
         return Ok(());
     }
     let dimension = dimensions || out.extras().dimension.is_some();
-    // Document::reid clears connectors in ordinary descendants. The root keeps its extras.
+    // Document::reid_connector_parts notes the connectors in the copied art. The root keeps its extras.
     let connector = out.extras().connector.is_some();
     *d.stored_node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     d.dimensions |= dimension;

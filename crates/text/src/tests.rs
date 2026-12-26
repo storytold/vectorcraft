@@ -30,6 +30,7 @@ mod ligature_carets;
 mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
+mod restyle;
 mod ruby;
 mod scale_attributes;
 mod scripts;

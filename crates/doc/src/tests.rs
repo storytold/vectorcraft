@@ -745,6 +745,28 @@ fn art_on_artboard_measures_a_symbol_instance_by_its_art() {
     assert_eq!(d.art_on_artboard(Rect::new(0.0, 0.0, 15.0, 15.0), false), vec![id]);
 }
 
+/// Rounded geometry keeps the precision in a symbol's art at the symbol's natural size: a symbol
+/// 400 pt wide holds its art 20 times smaller, so the art gets two more places. The art of a symbol
+/// without a recorded size, or smaller than the square, is rounded as the layers are.
+#[test]
+fn rounded_geometry_keeps_the_precision_at_a_symbols_natural_size() {
+    let mut d = Document::new(612.0, 792.0);
+    d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Large": [400.0, 40.0], "Small": [5.0, 5.0], "Damaged": [-400.0, "wide"] }));
+    let art = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(1.23456789, 0.0, 9.0, 9.0)), Appearance::default_art());
+    for name in ["Large", "Small", "Damaged", "Plain"] {
+        let art = Arc::new(art(&mut d));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+    }
+    let (layer, art) = (d.layers[0].id, art(&mut d));
+    let id = art.id;
+    d.insert(Some(layer), 0, art).unwrap();
+    d.round_geometry(2);
+    let left = |n: &Node| n.geometric_bounds().unwrap().x0;
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), left(&s.art))).collect();
+    assert_eq!(symbols, [("Large", 1.2346), ("Small", 1.23), ("Damaged", 1.23), ("Plain", 1.23)]);
+    assert_eq!(left(d.node(id).unwrap()), 1.23);
+}
+
 #[test]
 fn artboard_at_counts_the_right_and_bottom_edges() {
     // Artboard 0 is (0, 0) to (100, 100), artboard 1 is to its right and artboard 2 below it.
@@ -866,6 +888,20 @@ fn exhausted_ids_in_a_file_dont_run_out() {
     assert_eq!(free_id([u32::MAX].into_iter()), 1);
     d.artboards[0].id = u32::MAX;
     assert_eq!(d.next_artboard_id(), 1);
+}
+
+/// The ids of art that is dropped are given out again, and no id is skipped to take them back.
+#[test]
+fn ids_taken_back_are_given_out_again() {
+    let (mut d, _, _) = doc_with_rects();
+    let start = d.peek_next_id();
+    let first = d.alloc_id();
+    d.alloc_id();
+    d.take_back_ids(start);
+    assert_eq!(d.alloc_id(), first);
+    let next = d.peek_next_id();
+    d.take_back_ids(next + 10);
+    assert_eq!(d.peek_next_id(), next);
 }
 
 #[test]
@@ -1091,6 +1127,28 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // A hidden template layer without art still loses its appearance and its opacity mask.
+    for masked in [false, true] {
+        let mut hidden = out.clone();
+        let shape = Node::path(hidden.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        let layer = hidden.node_mut(notes).unwrap();
+        if masked {
+            layer.extras_mut().mask = Some(Box::new(OpacityMask::new(shape, true)));
+        } else {
+            layer.appearance.effects = out.node(art).unwrap().appearance.effects.clone();
+        }
+        let out = hidden.without_template_sublayers();
+        let bare = out.node(notes).unwrap();
+        assert!(bare.appearance.effects.is_empty() && bare.extras().mask.is_none(), "masked: {masked}");
+    }
+    // The layer with the effect is a template itself.
+    let mut nested = d.clone();
+    if let NodeKind::Layer { template, .. } = &mut nested.node_mut(art).unwrap().kind {
+        *template = true;
+    }
+    let out = nested.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, art), held(&out, plain), held(&out, notes)), (held(&d, art), 2, 0));
+    assert!(out.node(art).unwrap().visible && !out.node(notes).unwrap().visible);
     // Every template layer, with or without an appearance around it.
     let effects = std::mem::take(&mut d.node_mut(art).unwrap().appearance.effects);
     let out = d.without_template_layers().into_owned();
@@ -1454,6 +1512,59 @@ fn art_bounds_without_template_layers_keep_placing_art_out_of_other_instances() 
         d.insert(Some(layer), 0, Node::clone(&alone)).unwrap();
         let expected = craft_geom::union_opt(repeated, Some(Rect::new(5000.0, 0.0, 5010.0, 10.0)));
         assert_eq!(d.art_bounds_without_template_layers(), expected, "the repeat is {shown}");
+    }
+}
+
+/// The measuring document places the copies of a repeat by the box with the template art, and
+/// measures an instance alone by the other art, where the symbol's 9-slice guides, which cut the box
+/// with the template art, place it.
+#[test]
+fn measuring_without_template_layers_places_art_as_the_page_does() {
+    for sliced in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |at: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+            Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+        };
+        let (near, far) = (square(0.0), square(500.0));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+            *template = true;
+            children.push(far);
+        }
+        let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+        art.children_mut().unwrap().extend([near, Arc::new(notes)]);
+        d.symbols.push(Symbol { name: "Square".into(), art: Arc::new(art), dynamic: false });
+        d.set_symbol_nine_slice("Square", sliced.then(SymbolNineSlice::default));
+        let mut instance = || {
+            let xf = Affine::scale_non_uniform(2.0, 1.0);
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf })
+        };
+        let (alone, source) = (instance(), instance());
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }));
+        let layer = d.layers[0].id;
+        for n in [repeat, alone] {
+            d.insert(Some(layer), 0, n).unwrap();
+        }
+        let boxes = |d: &Document| {
+            let symbols = d.symbol_boxes();
+            d.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds_with(&symbols).unwrap()).collect::<Vec<_>>()
+        };
+        let (measured, page) = (boxes(&d.measuring_without_template_layers()), boxes(&d));
+        let (alone, width) = (measured[0], if sliced { 10.0 } else { 20.0 });
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(alone.x0, 0.0) && near(alone.y0, 0.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert!(near(alone.x1, width) && near(alone.y1, 10.0), "an instance alone, with guides: {sliced}: {alone:?}");
+        assert_eq!(page[0], Rect::new(0.0, 0.0, 1020.0, 510.0), "all of the art, with guides: {sliced}");
+        assert_eq!(measured[1], page[1], "a repeat, with guides: {sliced}");
     }
 }
 
@@ -1832,11 +1943,11 @@ fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
 
 /// The template art of a symbol is emptied for the instances that an appearance reads alone. Another
 /// instance that a repeat or blend places by its box is drawn where it was, and those bounds measure
-/// it there.
+/// it there. A Template Repeater finds a changed instance by the symbol its variant is derived from.
 #[test]
 fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
     use vectorcraft_color::{Color, Paint};
-    for holder in ["repeat", "template repeater", "blend"] {
+    for holder in ["repeat", "template repeater", "template repeater of a changed instance", "blend"] {
         for in_symbol in [false, true] {
             let mut d = Document::new(100.0, 100.0);
             let square = |d: &mut Document, r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default()));
@@ -1849,6 +1960,7 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
             let art = Arc::new(Node::group(d.alloc_id(), art));
             d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
             let source = Arc::new(instance(&mut d, "Art", 0.0));
+            let changed = holder.ends_with("a changed instance");
             let kind = match holder {
                 "repeat" => NodeKind::Repeat(RepeatSpec::radial(vec![source], 3, Some(40.0))),
                 "blend" => {
@@ -1862,7 +1974,8 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                     grid.geometry = repeater::RepeaterGeometry::Template;
                     grid.clipped = false;
                     // The area is named for the symbol, since the source has no name of its own.
-                    let area = repeater_template::TemplateArea { name: "Art".into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
+                    let name = if changed { "Card" } else { "Art" };
+                    let area = repeater_template::TemplateArea { name: name.into(), bounds: Rect::new(0.0, 0.0, 20.0, 20.0) };
                     grid.template = repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
                     NodeKind::Repeat(repeat)
                 }
@@ -1874,6 +1987,12 @@ fn a_symbol_read_by_one_instance_keeps_its_box_for_the_others() {
                 d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
                 placing = instance(&mut d, "Holder", 0.0);
                 first = "Holder";
+            }
+            if changed {
+                let card = square(&mut d, Rect::new(20.0, 20.0, 30.0, 30.0));
+                d.symbols.push(Symbol { name: "Card".into(), art: card, dynamic: true });
+                d.set_symbol_variant("Art", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+                assert_eq!(d.variant_base("Art"), Some("Card"));
             }
             let mut reading = instance(&mut d, first, 5000.0);
             reading.appearance.set_fill(Paint::solid(Color::BLACK));
