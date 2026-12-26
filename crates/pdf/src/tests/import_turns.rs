@@ -132,8 +132,10 @@ fn a_hidden_layer_keeps_its_order_where_the_shown_ones_allow() {
     for (over, limit, order) in [
         (&shown, 1000, vec!["B b", "A r", "A g", "C b"]),
         (&over_hidden, 1000, vec!["C b", "B b", "A r", "A g", "A r"]),
-        // Enough for the one pair of boxes that overlap in the shown layers, not for the two in all.
-        (&shown, 20, vec!["C b", "B b", "A r", "A g"]),
+        // The shown layers take 37 with their one pair of boxes that overlap, and all layers 72 more.
+        (&shown, 37, vec!["C b", "B b", "A r", "A g"]),
+        (&shown, 108, vec!["C b", "B b", "A r", "A g"]),
+        (&shown, 109, vec!["B b", "A r", "A g", "C b"]),
     ] {
         let content = format!("{below}{over}");
         let bytes = file(&[&content], "/OFF [{2}]", "");
@@ -144,6 +146,26 @@ fn a_hidden_layer_keeps_its_order_where_the_shown_ones_allow() {
         let (art, notes) = drawn(&r);
         assert_eq!(art, order, "{limit}: {content}");
         assert_eq!(notes.len(), 0, "{limit}: {notes:?}");
+    }
+}
+
+/// A page without a hidden layer is compared once: the limit left for the hidden layers goes to the pages
+/// that have one.
+#[test]
+fn a_page_without_a_hidden_layer_is_compared_once() {
+    let (red, blue, green) = (square("MC0", 'r', 20), square("MC1", 'b', 70), square("MC0", 'g', 90));
+    let without = [red.as_str(), &blue, &green].concat();
+    let with = [red.as_str(), &square("MC2", 'b', 0), &blue, &green].concat();
+    let bytes = file(&[&with, &without], "/OFF [{2}]", "");
+    // The shown layers take 37 on each page, and all layers of the first page 72 more.
+    let shown_alone = ["C b", "B b", "B b", "A r", "A g", "A r", "A g"];
+    let with_hidden = ["B b", "B b", "A r", "A g", "A r", "A g", "C b"];
+    for (limit, order) in [(145, shown_alone), (146, with_hidden)] {
+        let old = crate::import::TEST_MAX_COMPARISONS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_COMPARISONS.set(old);
+        let r = r.unwrap();
+        assert_eq!(drawn(&r), (order.map(String::from).to_vec(), vec![]), "{limit}");
     }
 }
 

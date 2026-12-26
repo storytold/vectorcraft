@@ -161,10 +161,12 @@ impl Turns {
         // The layers in the warning, by their rank.
         let mut told = self.painted_out_of_order(&places);
         let shown = |turn: usize| self.leaf(turn).and_then(|leaf| places.get(&leaf)).is_some_and(|p| p.shown);
-        // The hidden layers too, unless that takes too many comparisons.
+        let mut left = max_comparisons();
         if !told.is_empty()
-            && let Some(pairs) = self.overlapping(b, slots, &art, &|_| true).or_else(|| self.overlapping(b, slots, &art, &shown))
+            && let Some(mut pairs) = self.overlapping(b, slots, &art, &shown, false, &mut left)
         {
+            // The hidden layers too, unless that takes more comparisons than are left.
+            pairs.extend(self.overlapping(b, slots, &art, &shown, true, &mut left).unwrap_or_default());
             told.clear();
             let own = self.of_groups();
             for (layer, ends) in self.parted(&pairs, &places) {
@@ -222,14 +224,18 @@ impl Turns {
         out
     }
 
-    /// The turns of different layers that `counts` whose art may overlap, each pair in painting order.
-    /// `None` when finding them takes more than [`MAX_COMPARISONS`]. Art that paints nothing overlaps none.
+    /// The turns of different layers whose art may overlap, each pair in painting order: the `shown` ones of
+    /// every page, or all those of the pages with a hidden one (`hidden_too`).
+    /// `left`: how many comparisons the import may still make ([`MAX_COMPARISONS`]). `None` when they don't
+    /// suffice. Art that paints nothing overlaps none.
     fn overlapping(
         &self,
         b: &Builder<'_>,
         slots: &[Slot],
         art: &HashMap<usize, Vec<Arc<Node>>>,
-        counts: &dyn Fn(usize) -> bool,
+        shown: &dyn Fn(usize) -> bool,
+        hidden_too: bool,
+        left: &mut usize,
     ) -> Option<HashSet<(usize, usize)>> {
         let mut nodes: HashMap<Leaf, &[Arc<Node>]> = art.iter().map(|(g, art)| (Leaf::Group(*g), art.as_slice())).collect();
         for slot in slots {
@@ -237,16 +243,16 @@ impl Turns {
                 nodes.insert(Leaf::Page(l.id), l.children().map_or(&[], |c| c.as_slice()));
             }
         }
-        let mut pairs = HashSet::new();
-        let (mut left, mut first) = (max_comparisons(), 0);
+        let (mut pairs, mut first) = (HashSet::new(), 0);
         for page in self.0.chunk_by(|a, b| a.page == b.page) {
             let mut pieces = vec![];
+            let all = hidden_too && (first..).zip(page).any(|(turn, _)| !shown(turn));
             for (turn, t) in (first..).zip(page) {
                 let rest = nodes.get(&t.leaf).copied().unwrap_or_default();
                 let (painted, rest) = rest.split_at(t.len.min(rest.len()));
                 nodes.insert(t.leaf, rest);
                 // A page with one turn paints one layer.
-                if page.len() > 1 && counts(turn) {
+                if page.len() > 1 && (all || (!hidden_too && shown(turn))) {
                     b.painted_objects(painted, None, 0, &mut |n, rect| {
                         if rect.width() > 0.0 && rect.height() > 0.0 && paints(n) {
                             pieces.push(Piece { rect, leaf: t.leaf, turn });
@@ -255,7 +261,7 @@ impl Turns {
                 }
             }
             first += page.len();
-            if !sweep(pieces, &mut left, &mut pairs) {
+            if !sweep(pieces, left, &mut pairs) {
                 return None;
             }
         }
@@ -388,7 +394,8 @@ fn sweep(mut pieces: Vec<Piece>, left: &mut usize, pairs: &mut HashSet<(usize, u
             }
             ahead
         });
-        *left = rest.saturating_sub(cost);
+        let Some(rest) = rest.checked_sub(cost) else { return false };
+        *left = rest;
         open.push(p);
     }
     true
@@ -545,6 +552,16 @@ mod tests {
         let mut left = 2000;
         assert!(!sweep(pile, &mut left, &mut pairs), "a pile");
         assert!(pairs.len() < 1000, "{}", pairs.len());
+    }
+
+    /// The pairs of the last object count too: three comparisons and the cost of the pair.
+    #[test]
+    fn a_last_pair_past_the_limit_stops_the_sweep() {
+        for (limit, suffices) in [(3, false), (2 + PAIR_COST, false), (3 + PAIR_COST, true)] {
+            let (mut left, mut pairs) = (limit, HashSet::new());
+            let pieces = vec![piece(0.0, 10.0, 0, 0), piece(5.0, 10.0, 1, 1)];
+            assert_eq!(sweep(pieces, &mut left, &mut pairs), suffices, "{limit}");
+        }
     }
 
     /// Many overlaps of the same two turns take less of the limit than as many turns do.
