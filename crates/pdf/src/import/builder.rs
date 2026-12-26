@@ -2183,7 +2183,7 @@ impl<'p> Builder<'p> {
         if (0.005..=0.995).contains(&outside) {
             let fill =
                 Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::gray(1.0 - outside))))], ..Default::default() };
-            let area = PathData::from_bezpath(&self.view.union(self.page).to_path(0.1));
+            let area = PathData::from_bezpath(&self.seen.to_path(0.1));
             let children = vec![Arc::new(Node::path(self.id(), area, fill)), m.art];
             m.art = Arc::new(Node::group(self.id(), children));
         }
@@ -2218,7 +2218,10 @@ impl<'p> Builder<'p> {
     /// of the object it paints. When the object can take a blend mode (`lifts`), it gets the one that all
     /// of the cell has ([`shared_cell_blend`]), and the swatch's art has none. Else that is Normal.
     fn tiling(&mut self, t: &TilingPattern<'_>, stroke: bool, lifts: bool) -> Option<(Paint, BlendMode)> {
-        let key = (t.cache_key(), stroke);
+        // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
+        // outside the mask keep the colours.
+        let white = self.white_images;
+        let key = (t.cache_key(), stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let enlarged = self.enlarged;
@@ -2240,9 +2243,9 @@ impl<'p> Builder<'p> {
             self.sized |= made.size.is_some();
             return Some((Paint::Pattern { pattern: made.name.clone(), xf }, made.object_blend()));
         }
-        // A swatch is shared with uses outside an alpha mask, and pattern paints keep their
-        // colours there: its images are read as they are.
-        let outer = (std::mem::take(&mut self.white_images), std::mem::take(&mut self.keeps_cells));
+        // Outside an alpha mask the swatch's art keeps its colours, also in a mask whose art is
+        // recoloured: patterns in it can give their blend modes to the objects they paint.
+        let keeps_cells = std::mem::replace(&mut self.keeps_cells, white && self.keeps_cells);
         let mut sized_around = false;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
@@ -2255,11 +2258,14 @@ impl<'p> Builder<'p> {
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
         self.seen = seen;
-        (self.white_images, self.keeps_cells) = outer;
+        self.keeps_cells = keeps_cells;
         self.enlarged = enlarged;
         let size = self.sized.then_some(shown);
         self.sized |= sized_around;
         let mut art = art?;
+        if white {
+            art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
+        }
         let sig = paints(&art);
         let blend = shared_cell_blend(&art, t.bbox, tile);
         let lifted = lifts && blend != BlendMode::Normal;

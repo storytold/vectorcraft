@@ -1283,7 +1283,7 @@ fn a_document_read_another_way_takes_the_cmyk_profile_an_import_of_the_pages_wou
         ),
         ("stencil in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_stencil, group.clone()], "", false),
         ("path in an alpha mask", mask_art.clone(), alpha_mask.clone(), vec![alpha_path, group.clone()], "", true),
-        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", true),
+        ("stencil in a cell in an alpha mask", mask_art.clone(), alpha_mask, vec![alpha_cell, stencil_cell], "", false),
         ("stencil in a luminosity mask", mask_art, luminosity_mask, vec![luminosity_stencil, group], "", true),
         (
             "uncoloured cell in another colour first",

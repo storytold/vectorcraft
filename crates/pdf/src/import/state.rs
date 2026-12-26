@@ -739,9 +739,9 @@ pub(super) struct Builder<'p> {
     pub(super) mask_copies: HashMap<NodeId, MaskCopy>,
     /// (Each with the [`enlarged`](Self::enlarged) its art was drawn for when that shaped it.)
     pub(super) masks: HashMap<u128, (Arc<MaskSpec>, Option<f64>)>,
-    /// Pattern swatches made, and per (pattern, stroke) the readings that made them.
+    /// Pattern swatches made, and per (pattern, stroke, white) the readings that made them.
     pub(super) patterns: Vec<PatternDef>,
-    pub(super) pattern_keys: HashMap<(u128, bool), Vec<PatternReading>>,
+    pub(super) pattern_keys: HashMap<(u128, bool, bool), Vec<PatternReading>>,
     /// The swatches of `patterns` whose cells blend with what is below the pattern.
     pub(super) cell_blends: CellBlends,
     /// The swatches of `patterns` whose art hides what is below each of its objects.
@@ -794,13 +794,13 @@ pub(super) struct Builder<'p> {
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,
-    /// Reading an alpha soft mask's art: images are read white with their own alpha, so the
-    /// mask's luminance is their alpha, as whitened vector art's is (cairo, and so Inkscape,
-    /// rasterizes masks into such images).
+    /// Reading an alpha soft mask's art: images are read white with their own alpha and patterns
+    /// as white swatches of their own, so the mask's luminance is their alpha, as whitened vector
+    /// art's is (cairo, and so Inkscape, rasterizes masks into such images).
     pub(super) white_images: bool,
     /// Reading the art of a soft mask whose colors are then changed object by object: an alpha mask turns
-    /// white, and a transfer function maps each color. The cells of patterns, which stay as they are,
-    /// keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
+    /// white, the cells of its patterns too, and a transfer function maps each color outside the cells. The
+    /// cells keep their blend modes there: a blend of changed and unchanged colors is not what the file draws.
     pub(super) keeps_cells: bool,
     /// The last filled path: its node and its outline (a stroke of the same outline joins it). None for
     /// one with the blend mode of a pattern's cell, which a stroke of its own blends with.
