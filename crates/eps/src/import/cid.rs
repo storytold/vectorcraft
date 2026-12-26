@@ -296,6 +296,11 @@ fn cmap_name(d: &Dict, key: &str) -> Option<Rc<str>> {
     }
 }
 
+/// Whether CMap dictionary `d` extends a predefined Unicode CMap the file doesn't define.
+pub(super) fn extends_unicode(d: &Dict) -> bool {
+    cmap_name(d, PARENT).is_some_and(|name| super::predefined_cmap::unicode_cmap(&name).is_some())
+}
+
 /// The predefined CMap whose mappings a CMap takes with those of CMap dictionary `d`: `d` itself
 /// when it stands for one the file doesn't define ([`Interp::find_cmap`]), else the one it extends.
 fn predefined_parent(d: &Dict) -> Option<Rc<str>> {
@@ -565,26 +570,32 @@ impl Interp<'_> {
         Ok(DictRef::new(d))
     }
 
-    /// The CID → Unicode CMap for the CIDs of descendant `number`, `font`, of a CID-keyed font over
-    /// CMap `cmap`, when `font` is a CIDFont the file names without its glyphs: that of the
-    /// character collection its own `CIDSystemInfo` gives, else the CMap's (a dictionary, or an
-    /// array of one a descendant: PLRM 3rd ed., §5.11) unless that is Adobe-Identity, else for
-    /// descendant 0 that of the predefined CMap the CMap extends, else the one CIDFonts of its name
-    /// have. `None` when the file carries the glyphs, nothing tells the character collection, or the
-    /// one given has no such CMap.
-    pub(super) fn missing_cid_unicode(&mut self, font: &DictRef, cmap: &DictRef, number: usize) -> Res<Option<Rc<CidUnicode>>> {
-        let (own, name) = {
+    /// Whether `font` is a CIDFont the file names without its glyphs.
+    pub(super) fn missing_cid_font(&self, font: &DictRef) -> bool {
+        let named = {
             let f = font.borrow();
             let has = |k: &str| f.contains_key(&Key::name(k));
-            if !has("CIDFontType") || GLYPHS.iter().any(|k| has(k)) {
-                return Ok(None);
-            }
+            has("CIDFontType") && !GLYPHS.iter().any(|k| has(k))
+        };
+        named && self.cff_of(font).is_none()
+    }
+
+    /// The CID → Unicode CMap for the CIDs of descendant `number`, `font`, of a CID-keyed font over
+    /// CMap `cmap`, when `font` is a [missing CIDFont](Self::missing_cid_font): that of the character
+    /// collection its own `CIDSystemInfo` gives, else the CMap's (a dictionary, or an array of one a
+    /// descendant: PLRM 3rd ed., §5.11) unless that is Adobe-Identity, else for descendant 0 that of
+    /// the predefined CMap the CMap extends, else the one CIDFonts of its name have. Over a CMap that
+    /// gives Adobe-Identity, the name goes before the predefined CMap. `None` when the file carries
+    /// the glyphs, nothing tells the character collection, or the one given has no such CMap.
+    pub(super) fn missing_cid_unicode(&mut self, font: &DictRef, cmap: &DictRef, number: usize) -> Res<Option<Rc<CidUnicode>>> {
+        if !self.missing_cid_font(font) {
+            return Ok(None);
+        }
+        let (own, name) = {
+            let f = font.borrow();
             let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(super::text::font_name);
             (f.get(&Key::name("CIDSystemInfo")).and_then(collection), name)
         };
-        if self.cff_of(font).is_some() {
-            return Ok(None);
-        }
         let table = match own {
             Some(family) => family.ucs2_cmap(),
             None => {
@@ -592,15 +603,19 @@ impl Interp<'_> {
                     Some(Obj::Array { items, .. }) => items.borrow().get(number).and_then(collection),
                     info => info.and_then(collection),
                 };
-                // Adobe-Identity in a CMap says nothing of the characters.
-                let family = info.filter(|family| *family != CidFamily::AdobeIdentity).or_else(|| {
-                    let parent = cmap_name(&cmap.borrow(), PARENT).filter(|_| number == 0)?;
-                    self.parent_cmap(&parent)?.family()
-                });
-                match (family, name) {
-                    (Some(family), _) => family.ucs2_cmap(),
-                    (None, Some(name)) => self.named_collection(super::text::without_subset_tag(&name))?,
-                    (None, None) => None,
+                let identity = info == Some(CidFamily::AdobeIdentity);
+                match info {
+                    Some(family) if !identity => family.ucs2_cmap(),
+                    // Adobe-Identity in a CMap says nothing of the characters.
+                    _ => {
+                        let parent = cmap_name(&cmap.borrow(), PARENT).filter(|_| number == 0);
+                        let parent = parent.and_then(|parent| self.parent_cmap(&parent)?.family());
+                        let named = match name {
+                            Some(name) if identity || parent.is_none() => self.named_collection(super::text::without_subset_tag(&name))?,
+                            _ => None,
+                        };
+                        named.or(parent.and_then(|family| family.ucs2_cmap()))
+                    }
                 }
             }
         };
