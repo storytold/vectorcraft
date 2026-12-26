@@ -521,6 +521,9 @@ fn art_whose_conditions_fail_reads_no_files() {
     let missing: String = (0..MAX_NESTED_SVG_READS).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
     let rejected = format!(r##"<g id="g" requiredExtensions="unsupported">{missing}</g><use href="#g"/>"##);
     let rect = svg(r#"<rect id="a" width="9" height="9"/>"#);
+    // The pattern that such type and its spans are painted with isn't read either.
+    let painted = r##"<text requiredExtensions="unsupported" fill="url(#p)">a<tspan stroke="url(#p)">b</tspan></text>"##;
+    let rejected = format!(r##"<pattern id="p" width="9" height="9">{missing}</pattern>{painted}{rejected}"##);
     let sheet = svg(&format!(r##"<g id="art">{rejected}<use href="more.svg#a"/></g>"##));
     let files = [("more.svg", rect), ("sheet.svg", sheet)];
     for (text, asked) in [

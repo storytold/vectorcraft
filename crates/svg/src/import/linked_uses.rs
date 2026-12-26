@@ -254,6 +254,12 @@ fn is_rejected(n: XNode) -> bool {
     checked && !foreign_object::usvg_reads(n) && !is_span(n)
 }
 
+/// Is `n` a `<text>` that usvg doesn't show because its conditions don't hold? A `<tref>` may still read its
+/// characters, but nothing draws what it and its spans link to.
+fn is_unshown_text(n: XNode) -> bool {
+    svg_name(n) == Some("text") && !foreign_object::usvg_reads(n)
+}
+
 /// The elements that element `n` links to in its own SVG by `url(#id)`, each once, and the one it links to by
 /// `href`.
 fn local_links<'a, 'i: 'a>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>) -> Vec<XNode<'a, 'i>> {
@@ -283,7 +289,7 @@ fn reach_links<'a, 'i: 'a>(
     let mut todo = vec![start];
     while let Some(n) = todo.pop() {
         let Some(name) = svg_name(n) else { continue };
-        if !reached.insert(n.id()) || is_rejected(n) {
+        if !reached.insert(n.id()) || is_rejected(n) || is_unshown_text(n) {
             continue;
         }
         if name == "use"
@@ -384,6 +390,8 @@ struct Element {
     unshown_branch: bool,
     /// Does usvg leave it out ([`is_rejected`])? It is copied without what it holds and links to.
     rejected: bool,
+    /// Is it a `<text>` usvg doesn't show ([`is_unshown_text`]), or a span of one? It is copied without what it links to.
+    unshown_text: bool,
     /// Is it copied with what it holds, though usvg doesn't show it there, for the warning about HTML content? It
     /// is an unchosen branch of a `<switch>` with that content, or it has some and is `rejected`.
     for_html: bool,
@@ -421,6 +429,7 @@ impl Element {
             parent,
             unshown_branch: false,
             rejected: false,
+            unshown_text: false,
             for_html: false,
         }
     }
@@ -572,6 +581,8 @@ impl File {
             let mut element = Element::of(n, at);
             element.unshown_branch = unchosen == Some(false);
             element.rejected = is_rejected(n);
+            let in_unshown_text = at.and_then(|at| file.elements.get(at)).is_some_and(|parent| parent.unshown_text);
+            element.unshown_text = is_unshown_text(n) || in_unshown_text && is_span(n);
             // The HTML content warning compares the browser and import choices using all branches.
             element.for_html = if element.rejected { has_html } else { unchosen == Some(true) };
             bytes += element.bytes();
@@ -767,7 +778,8 @@ impl<'o> Art<'o> {
             let child = file.elements.get(*n)?;
             (!child.unshown_branch && !child.for_html && child.is_reached_child()).then_some(*n)
         });
-        held.chain(file.linked(element).into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
+        let linked = if element.unshown_text { vec![] } else { file.linked(element) };
+        held.chain(linked.into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
     }
 
     /// The element at `place`, or what it holds, that is copied only for the warning about HTML content.
@@ -933,10 +945,14 @@ impl<'o> Art<'o> {
     fn take_around(&mut self, (at, start): Place, around: &mut HashSet<Place>, todo: &mut Vec<Place>) {
         let Some(file) = self.files.get_mut(at) else { return };
         let mut up = file.elements.get(start).and_then(|element| element.parent);
+        let in_unshown_text = file.elements.get(start).is_some_and(|element| element.unshown_text);
         while let Some(n) = up.filter(|n| around.insert((at, *n))) {
             let Some(element) = file.elements.get(n) else { break };
             file.around.insert(n);
-            todo.extend(file.resources(&element.passed_on()).into_iter().map(|to| (at, to)));
+            // The spans of a `<text>` usvg doesn't show take no paint from it.
+            if !(in_unshown_text && element.unshown_text) {
+                todo.extend(file.resources(&element.passed_on()).into_iter().map(|to| (at, to)));
+            }
             up = element.parent;
         }
     }
