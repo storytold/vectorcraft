@@ -827,6 +827,8 @@ impl<'a> Reader<'a> {
             if let Some(painted) = self.type_looks.get_mut(&id) {
                 *painted = look;
             }
+            // It isn't carried over from before a text around it that was never updated.
+            self.carried_looks.remove(&id);
             self.container_undo = in_layer.then_some((id, before));
             self.layer_state = None;
         } else {
@@ -844,8 +846,10 @@ impl<'a> Reader<'a> {
 
     /// Inside a dictionary in the art (a text's frame, a mask's art), the transparency just set
     /// stays after the dictionary: the writer goes on from it, so the objects after an area text
-    /// whose frame sets one have no `Xy` of their own.
+    /// whose frame sets one have no `Xy` of their own. What it is set in is noted everywhere, also in a symbol's art
+    /// ([`GState::set_in`](super::types::GState::set_in)).
     fn note_state(&mut self) {
+        self.gs.set_in = self.legacy_texts();
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         if self.frames.iter().any(|f| matches!(f.kind, Kind::Layer(_)))

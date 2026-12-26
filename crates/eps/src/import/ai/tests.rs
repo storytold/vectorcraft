@@ -7046,6 +7046,37 @@ fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
         let clip = &a[0].children().unwrap()[0];
         assert_eq!((clip.opacity, clip.knockout_shape), look, "{before}{block}");
     }
+    // Only one set before it is painted is its own, also when it is the same as the one current before the text: one set
+    // after it is for what follows.
+    let half_after = "1 0.6 0 0 0 Xy\n";
+    let nested = |inner: &str, rest: &str| never_updated(&format!("{}{rest}", never_updated(inner)));
+    for clipping in [&clipper, &text] {
+        for (block, opacity) in [
+            (never_updated(&format!("{clipping}{half_after}")), 0.5),
+            (never_updated(&format!("{see_through}{clipping}")), 0.25),
+            (never_updated(&format!("{see_through}{clipping}{half_after}")), 0.25),
+            // In such text in such text, one written between them is its own for the outer one.
+            (nested(clipping, ""), 0.5),
+            (nested(clipping, "0 0.75 0 0 0 Xy\n"), 0.75),
+            (never_updated(&format!("{see_through}{}", never_updated(clipping))), 0.25),
+        ] {
+            let a = art(&read_ok(&layer(&format!("q\n{see_through}{block}{after}{square}Q\n"))).doc);
+            let (clip, rest) = clip_and_art(&a[0]);
+            assert_eq!((clip.opacity, rest[0].opacity), (opacity, 1.0), "{block}");
+        }
+    }
+    // The same holds in a symbol's art, which is in no layer.
+    for (block, opacity) in [(clipper.clone(), 0.5), (format!("{see_through}{clipper}"), 0.25)] {
+        let defs = symbols(&symbol("Clipped", &format!("q\n{see_through}{}{after}{square}Q\n", never_updated(&block)), 5));
+        let doc = read_ok(&format!("{defs}{}", layer(&dot()))).doc;
+        let mut found = vec![];
+        doc.symbols[0].art.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { clipping: true, .. }) {
+                found.push(n.opacity);
+            }
+        });
+        assert_eq!(found, [opacity], "{block}");
+    }
 }
 
 /// Such text in the opacity mask between that path and its transparency isn't what the
@@ -10251,6 +10282,8 @@ fn legacy_type_whose_transparency_changes_takes_that_of_its_first_painted_charac
         (format!("{zero}(A) Tx\n{full}(-) Tx\nT-\n{half}(B) Tx\n"), 0.5, vec![LEFT_OUT]),
         (format!("{zero}(A) Tx\n{full}(-) Tx\nT-\n"), 0.0, vec![]),
         (format!("{zero}(A) Tx\n{full}( ) Tx\n"), 0.0, vec![]),
+        // Another blending mode or knockout shape setting at 0% makes no difference.
+        (format!("{zero}(A) Tx\n1 0 0 0 1 Xy\n(B) Tx\n"), 0.0, vec![]),
     ] {
         let text = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Helvetica 12 Tf\n{body}TO\n");
         let r = legacy_read(&text);
@@ -10303,6 +10336,16 @@ fn legacy_area_type_keeps_the_transparency_its_frame_is_painted_with() {
     // Where no characters show, the text object has its frame's.
     let r = legacy_read(&area(half, "f", full).replace("0 Tr", "3 Tr"));
     assert_eq!((transparencies(&r.doc), r.warnings), (vec![(true, 0.5, BlendMode::Normal, false)], vec![]));
+    // Characters at 0% don't show either: beside a frame that does they lose their paint, so that they still don't.
+    let zero = "0 0";
+    for (frame, paint, opacity, unpainted) in [(half, "f", 0.5, true), (zero, "f", 0.0, false), (half, "n", 0.0, false)] {
+        let r = legacy_read(&area(frame, paint, zero));
+        assert_eq!(transparencies(&r.doc), [(true, opacity, BlendMode::Normal, false)], "{frame} {paint}");
+        let t = art_texts(&r.doc).remove(0);
+        assert!(t.runs.iter().all(|r| r.style.fill.is_none() == unpainted && r.style.stroke.is_none()), "{frame} {paint}: {:?}", t.runs);
+        assert!(t.type_path_paint.iter().flat_map(|a| &a.items).all(|i| (i.opacity(), i.blend()) == plain), "{frame} {paint}");
+        assert_eq!(r.warnings, Vec::<String>::new(), "{frame} {paint}");
+    }
     // The fill can't have a knockout shape setting of its own.
     let knocks = area(half, "f", half).replacen("0 0.5 0 0 0 Xy", "0 0.5 0 0 1 Xy", 1);
     for (mode, shape, noted) in [("0 Tr", false, true), ("3 Tr", true, false)] {

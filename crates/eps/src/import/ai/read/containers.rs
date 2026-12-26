@@ -769,7 +769,7 @@ impl<'a> Reader<'a> {
         self.gs.used_by_art();
         let now = &mut self.gs;
         (now.width, now.cap, now.join, now.miter, now.dash) = (kept.width, kept.cap, kept.join, kept.miter, kept.dash);
-        (now.opacity, now.blend, now.isolate) = (kept.opacity, kept.blend, kept.isolate);
+        (now.opacity, now.blend, now.isolate, now.set_in) = (kept.opacity, kept.blend, kept.isolate, kept.set_in);
         (now.knockout, now.knockout_shape, now.rule) = (kept.knockout, kept.knockout_shape, kept.rule);
         if kept.fill_for == SetFor::ClippingPath {
             (now.fill, now.fill_for) = (kept.fill, kept.fill_for);
@@ -2245,7 +2245,7 @@ impl<'a> Reader<'a> {
             LEGACY_TEXT => {
                 // Linked type used as a mask is one object, which what is written after the dictionary is for.
                 let (children, clips) = self.group_linked_type(children, &clips, self.nesting());
-                self.legacy_text(children, clips, state.is_none())?;
+                self.legacy_text(children, clips)?;
             }
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {

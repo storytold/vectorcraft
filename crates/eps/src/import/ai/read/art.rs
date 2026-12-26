@@ -208,7 +208,7 @@ impl<'a> Reader<'a> {
         let gs = &mut self.gs;
         gs.take_paint(&before);
         (gs.opacity, gs.blend, gs.isolate) = (before.opacity, before.blend, before.isolate);
-        (gs.knockout, gs.knockout_shape) = (before.knockout, before.knockout_shape);
+        (gs.knockout, gs.knockout_shape, gs.set_in) = (before.knockout, before.knockout_shape, before.set_in);
         (self.pending_unread_fill, self.pending_unread_stroke) = unread;
     }
 
@@ -592,6 +592,7 @@ impl<'a> Reader<'a> {
         node.knockout_shape = gs.knockout_shape;
         if clip && let Some(f) = self.frames.last_mut() {
             f.clips.push(f.children.len());
+            self.note_carried_look(node.id, gs.set_in);
         }
         node.edit_attrs(|a| {
             a.note = gs.note.clone().unwrap_or_default();

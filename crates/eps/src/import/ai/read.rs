@@ -1179,6 +1179,9 @@ struct Reader<'a> {
     masked_types: HashSet<NodeId>,
     /// The legacy text objects that are a whole compound clipping path each ([`Self::type_compound`]).
     type_compounds: HashSet<NodeId>,
+    /// The clipping paths and clipping text objects in text that was never updated that were painted with a transparency
+    /// carried over from before it, and how many such texts it was set in ([`Self::note_carried_look`]).
+    carried_looks: HashMap<NodeId, usize>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
@@ -1563,6 +1566,7 @@ impl<'a> Reader<'a> {
             type_looks: HashMap::new(),
             masked_types: HashSet::new(),
             type_compounds: HashSet::new(),
+            carried_looks: HashMap::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,

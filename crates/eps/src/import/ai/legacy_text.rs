@@ -131,6 +131,8 @@ struct TextPath {
     transparency: (f32, BlendMode),
     /// The knockout shape setting it was painted with.
     knockout_shape: bool,
+    /// The [`GState::set_in`] of those.
+    set_in: usize,
     /// A requested fill or stroke has an unresolved pattern and no gradient replacing it.
     unread_paint: bool,
     /// The operator that painted the frame or path asked for a stroke, read or not.
@@ -203,10 +205,10 @@ pub(super) struct LegacyText {
     painted: bool,
     /// Others after them have another opacity, blending mode or knockout shape.
     transparency_changes: bool,
-    /// `painted`, `transparency_changes` and the opacity, blending mode and knockout shape as they were before the
-    /// last character, where that is a printed hyphen: a `T-` after it makes it a soft hyphen, which doesn't show
-    /// ([`Reader::discretionary_hyphen`]).
-    before_hyphen: (bool, bool, (f32, BlendMode, bool)),
+    /// `painted`, `transparency_changes`, and the opacity, blending mode and knockout shape with their
+    /// [`GState::set_in`], as they were before the last character, where that is a printed hyphen: a `T-` after it makes
+    /// it a soft hyphen, which doesn't show ([`Reader::discretionary_hyphen`]).
+    before_hyphen: (bool, bool, (f32, BlendMode, bool), usize),
     /// The state when it began (lock, visibility), with the transparency at its first painted
     /// characters ([`Self::take_transparency`]), and whether it began on a `%_` line.
     gs: GState,
@@ -244,17 +246,18 @@ impl LegacyText {
     /// text object takes the opacity, blending mode and knockout shape of its first painted ones, as a
     /// path takes those it is painted with. A text object with none has those of its last characters,
     /// or of its frame ([`Self::keep_frame_transparency`]). Painted ones at 0% don't show, so those of the first
-    /// one after them that isn't at 0% take the place of theirs.
+    /// one after them that isn't at 0% take the place of theirs. That is a change too: the ones at 0% then show.
     /// The format's description doesn't say which count: this is VectorCraft's own rule.
     fn take_transparency(&mut self, gs: &GState, painted: bool) {
         let now = (gs.opacity, gs.blend, gs.knockout_shape);
         if !self.painted {
-            self.set_look(now);
+            self.set_look(now, gs.set_in);
             self.painted = painted;
         } else if painted && now != self.look() {
-            self.transparency_changes = true;
-            if self.gs.opacity <= 0.0 && now.0 > 0.0 {
-                self.set_look(now);
+            let unseen = self.gs.opacity <= 0.0;
+            self.transparency_changes |= !unseen || now.0 > 0.0;
+            if unseen && now.0 > 0.0 {
+                self.set_look(now, gs.set_in);
             }
         }
     }
@@ -264,25 +267,37 @@ impl LegacyText {
         (self.gs.opacity, self.gs.blend, self.gs.knockout_shape)
     }
 
-    /// Give it the opacity, blending mode and knockout shape `look`.
-    fn set_look(&mut self, look: (f32, BlendMode, bool)) {
+    /// Give it the opacity, blending mode and knockout shape `look`, with their [`GState::set_in`].
+    fn set_look(&mut self, look: (f32, BlendMode, bool), set_in: usize) {
         (self.gs.opacity, self.gs.blend, self.gs.knockout_shape) = look;
+        self.gs.set_in = set_in;
     }
 
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
     /// path to paint, and type on a path has the first one. A fill or stroke can't have a knockout shape setting of its
     /// own, so a frame with another one shows differently. Where no characters show, the text object has the opacity,
-    /// blending mode and knockout shape of its first painted frame.
+    /// blending mode and knockout shape of its first painted frame that isn't at 0%, else of its first painted one.
+    /// Characters painted at 0% then lose their fill and stroke, as they would show with the frame's transparency; with
+    /// no such frame they keep them, and the text object is at 0%.
     fn keep_frame_transparency(&mut self) -> bool {
         let most = match self.kind {
             0 => 0,
             1 => usize::MAX,
             _ => 1,
         };
-        let first = self.paths.iter().filter(|p| p.path.is_some()).take(most).find(|p| p.paint.is_some());
-        if let Some(p) = first.filter(|_| !self.painted) {
-            ((self.gs.opacity, self.gs.blend), self.gs.knockout_shape) = (p.transparency, p.knockout_shape);
+        let painted = || self.paths.iter().filter(|p| p.path.is_some()).take(most).filter(|p| p.paint.is_some());
+        let shown = painted().find(|p| p.transparency.0 > 0.0);
+        let unseen = self.painted && self.gs.opacity <= 0.0;
+        let frame = if self.painted { shown.filter(|_| unseen) } else { shown.or_else(|| painted().next()) };
+        if let Some(((opacity, blend), knockout_shape, set_in)) = frame.map(|p| (p.transparency, p.knockout_shape, p.set_in)) {
+            self.set_look((opacity, blend, knockout_shape), set_in);
+            if unseen {
+                for run in &mut self.runs {
+                    (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
+                }
+                self.unread_paint = false;
+            }
         }
         let look = (self.gs.opacity, self.gs.blend, false, self.gs.knockout_shape);
         let mut differs = false;
@@ -1191,7 +1206,7 @@ impl Reader<'_> {
         {
             p.path = Some((path, kinds));
             p.paint = (!items.is_empty()).then(|| vectorcraft_doc::Appearance { items, ..Default::default() });
-            (p.transparency, p.knockout_shape) = ((gs.opacity, gs.blend), gs.knockout_shape);
+            (p.transparency, p.knockout_shape, p.set_in) = ((gs.opacity, gs.blend), gs.knockout_shape, gs.set_in);
             p.unread_paint = unread;
             p.stroked = stroke;
         }
@@ -1507,10 +1522,10 @@ impl Reader<'_> {
             last.text.pop();
             last.text.push(SOFT_HYPHEN);
             // The character no longer shows, so the type doesn't take its transparency.
-            let (painted, changes, look) = t.before_hyphen;
+            let (painted, changes, look, set_in) = t.before_hyphen;
             (t.painted, t.transparency_changes) = (painted, changes);
             if painted {
-                t.set_look(look);
+                t.set_look(look, set_in);
             }
             return;
         }
@@ -1566,7 +1581,7 @@ impl Reader<'_> {
             if !before.is_empty() {
                 t.take_transparency(gs, painted(before));
             }
-            t.before_hyphen = (t.painted, t.transparency_changes, t.look());
+            t.before_hyphen = (t.painted, t.transparency_changes, t.look(), t.gs.set_in);
         }
         t.take_transparency(gs, painted(&decoded));
         // A pattern that isn't read leaves its fill or stroke black: the state still has the paint
@@ -1764,6 +1779,9 @@ impl Reader<'_> {
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+        }
+        if clips && let [only] = frames.as_slice() {
+            self.note_carried_look(*only, t.gs.set_in);
         }
         // Type alone in a clipping group in a compound path is one of its parts too ([`Reader::is_type_part`]), and type that
         // doesn't clip goes beside the paths ([`Reader::beside_type`]).

@@ -184,6 +184,9 @@ pub(crate) struct GState {
     pub(super) isolate: bool,
     pub(super) knockout: Knockout,
     pub(super) knockout_shape: bool,
+    /// How many texts that were never updated the art was in where the transparency (`Xy`) was set last: in the art of
+    /// more of them, it is carried over from before the innermost one ([`Reader::note_carried_look`]).
+    pub(super) set_in: usize,
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
@@ -232,6 +235,7 @@ impl Default for GState {
             isolate: false,
             knockout: Knockout::Off,
             knockout_shape: false,
+            set_in: 0,
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
