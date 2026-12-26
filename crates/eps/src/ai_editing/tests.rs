@@ -13876,7 +13876,8 @@ fn warped_type_keeps_a_calligraphic_brush() {
 }
 
 /// Type takes one of the reader's checks however many of its fills and strokes have a Warp: beside
-/// envelopes that leave two checks, two such objects stay type.
+/// envelopes that leave two checks, two such objects stay type. One with a Warp on its fills and
+/// strokes alone takes a check too: past them it is written as its outlines.
 #[test]
 fn type_with_a_warp_on_each_row_takes_one_check() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
@@ -13889,18 +13890,28 @@ fn type_with_a_warp_on_each_row_takes_one_check() {
         let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
         put(&mut doc, envelope);
     }
-    for text in ["First", "Second"] {
-        let mut n = label(&mut doc, 60.0, 60.0, text);
+    let warped = |doc: &mut Document, text: &str, effects: Vec<vectorcraft_doc::Effect>| {
+        let mut n = label(doc, 60.0, 60.0, text);
         let items = sky_over_type().items.into_iter().map(|i| with_effect(i, arc())).collect();
-        n.appearance = Appearance { items, effects: vec![arc()], ..Appearance::default() }.into();
-        put(&mut doc, n);
+        n.appearance = Appearance { items, effects, ..Appearance::default() }.into();
+        put(doc, n);
+    };
+    for text in ["First", "Second"] {
+        warped(&mut doc, text, vec![arc()]);
     }
-    let (p, warnings) = private_data(&doc, &opts()).unwrap();
-    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
-    let (back, notes) = crate::ai_alone(&p.data).unwrap();
-    let a = back.layers[0].children().unwrap();
-    let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.as_deref()).collect();
-    assert_eq!(typed, [Some("First"), Some("Second")], "{notes:?}");
+    let reopened = |doc: &Document| {
+        let (p, warnings) = private_data(doc, &opts()).unwrap();
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        let a = back.layers[0].children().unwrap();
+        let live = a.iter().filter(|n| matches!(n.kind, NodeKind::Envelope { .. })).count();
+        let typed: Vec<_> = a.iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).map(|n| n.name.clone()).collect();
+        assert_eq!(live, limit - 2, "{notes:?}");
+        assert_eq!(typed, [Some("First".to_string()), Some("Second".to_string())], "{notes:?}");
+        warnings.iter().any(|w| w == writer::TYPE)
+    };
+    assert!(!reopened(&doc));
+    warped(&mut doc, "Third", vec![]);
+    assert!(reopened(&doc), "the third is written as its outlines");
 }
 
 /// Type with a Warp, on the object or on a fill, and an opacity mask keeps both.
