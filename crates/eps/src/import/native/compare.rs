@@ -15,7 +15,7 @@ fn as_printed(doc: &Document) -> Option<Box<Document>> {
 /// Does the page draw `n` as far as its layer settings go? It draws no template layer, and the other
 /// layers that don't print only where `non_printing` ([`Frame::non_printing`]), or in a group or a
 /// symbol's art ([`non_printing_in`]).
-pub(super) fn on_page(n: &Node, non_printing: bool) -> bool {
+pub(in crate::import) fn on_page(n: &Node, non_printing: bool) -> bool {
     match n.kind {
         NodeKind::Layer { template, printable, .. } => !template && (printable || non_printing),
         _ => true,
@@ -24,7 +24,7 @@ pub(super) fn on_page(n: &Node, non_printing: bool) -> bool {
 
 /// `non_printing` as [`on_page`] takes it for the children of `n`: the page can hold a layer in a
 /// group that only has its Print option off.
-pub(super) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
+pub(in crate::import) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
     non_printing || !n.is_layer()
 }
 

@@ -307,6 +307,9 @@ fn copying_a_gradient_is_charged() {
         "gstate 100 { dup setgstate } repeat pop",
         "100 { 0 0 moveto 9 9 lineto strokepath newpath } repeat",
         "100 { (A) stringwidth pop pop } repeat",
+        // The state an open `save` saved stays saved: each of these copies it.
+        "save 200 { grestore } repeat pop",
+        "save 200 { grestoreall } repeat pop",
     ] {
         let copying = count(copies) - without;
         assert!(copying > 60_000, "{copies}: {copying} operations");
@@ -341,6 +344,99 @@ fn dropped_names_stop_counting() {
         it.release();
         drop(it);
         assert_eq!(live_bytes(), before, "{src}");
+    }
+}
+
+/// The table of an Indexed color space, from a string or a procedure, and the names of a DeviceN
+/// space's inks count for as long as a graphics state holds the space, and not against the limit after
+/// that.
+#[test]
+fn the_color_spaces_a_program_holds_are_counted() {
+    let table = ("/s 98304 string def", "[/Indexed /DeviceRGB 4095 s]", 60);
+    let made = ("/p { pop 0 0 0 } def", "[/Indexed /DeviceRGB 4095 /p load]", 60);
+    let inks = ("/n 1000 string def", "[/DeviceN [32 { n } repeat] /DeviceGray { 31 { pop } repeat }]", 200);
+    for (operands, space, times) in [table, made, inks] {
+        // About 98 KB, 98 KB and 33 KB each time.
+        let program = |then: &str| format!("{operands} {times} {{ {space} setcolorspace gstate {then} }} repeat");
+        let held = program("");
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&held));
+        assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{held}");
+        it.release();
+        let dropped = program("pop");
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&dropped));
+        assert_eq!(end, Ok(()), "{dropped}");
+        it.release();
+    }
+}
+
+/// The lists of the spot inks used keep the name of each new ink, which counts for the program's
+/// memory once, however often the ink is used. A pattern that paints in an ink is listed with it.
+#[test]
+fn the_names_of_the_spot_inks_used_are_counted() {
+    let memory = |src: &str| {
+        let (mut it, end) = ran(src);
+        assert_eq!(end, Ok(()), "{src}");
+        let used = it.used().0;
+        it.release();
+        used
+    };
+    // Twenty names of 1,000 characters, which aren't shortened, each different when `ink` puts the
+    // loop's number in it.
+    let inks =
+        |ink: &str, op: &str| memory(&format!("0 1 19 {{ /n 1000 string def n 0 3 -1 roll {ink} [/Separation n cvn /DeviceGray {{ }}] {op} }} for"));
+    let each = inks("put", "setcolorspace") - inks("put", "pop");
+    assert!(each >= 20 * 2_000, "{each} bytes");
+    let same = inks("pop pop pop", "setcolorspace") - inks("pop pop pop", "pop");
+    assert!((2_000..4_000).contains(&same), "{same} bytes");
+    // Twenty tints of one ink, whose name has `name` characters, each with a cell that `paint` draws.
+    let tints = |name: usize, paint: &str| {
+        memory(&format!(
+            "/n {name} string cvn def /P << /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+             /PaintProc {{ pop {paint} }} >> matrix makepattern def \
+             [/Pattern [/Separation n /DeviceGray {{ }}]] setcolorspace 0 1 19 {{ 20 div P setcolor }} for"
+        ))
+    };
+    // The rectangle and the list have a copy of the name. The string, the name made of it and the two
+    // lists of inks take six more.
+    let longer = |paint: &str| tints(1000, paint) - tints(1, paint);
+    let drawn = longer("0 0 4 4 rectfill");
+    assert!(drawn >= (2 * 20 + 6) * 999, "{drawn} bytes");
+    // A pattern with an empty cell isn't listed.
+    let empty = longer("");
+    assert!(empty < 20 * 999, "{empty} bytes");
+}
+
+/// The text of an ink's name, one the scanner made or one made of a string, counts once, however many
+/// color spaces hold it.
+#[test]
+fn an_ink_name_counts_once() {
+    for name in [format!("/{}", "A".repeat(1000)), "1000 string cvn".into()] {
+        let program =
+            format!("/n {name} def 200 {{ [/DeviceN [32 {{ n }} repeat] /DeviceGray {{ 31 {{ pop }} repeat }}] setcolorspace gstate }} repeat");
+        // Counted for each ink of each space, the name would take 6.4 MB.
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
+        assert_eq!(end, Ok(()), "{name}");
+        it.release();
+    }
+}
+
+/// Finding a font by a name longer than a font's name can be is charged for each time the name is
+/// read. The type set in it has no copy of that name, so each `show` counts as much as in any font.
+#[test]
+fn finding_a_font_by_a_long_name_is_charged_for_reading_it() {
+    // The memory and the operations a program that sets type in `font` takes.
+    let used = |font: &str, drawing: &str| {
+        let src = format!("/n 60000 string def 0 1 59999 {{ n exch 65 put }} for {font} findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        let used = it.used();
+        it.release();
+        used
+    };
+    let (long, normal) = (used("n", ""), used("/Helvetica", ""));
+    assert!(long.1 - normal.1 >= 2 * 60_000, "{} operations", long.1 - normal.1);
+    for font in ["n", "/Helvetica"] {
+        assert_eq!(used(font, "20 { (A) show } repeat").0, used(font, "10 { (A) show } repeat").0, "{font}");
     }
 }
 

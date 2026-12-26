@@ -17,16 +17,17 @@ use craft_geom::{Anchor, PathData, Point, SubPath};
 
 use crate::{Method, Mode, TraceParams, TracedPath};
 
-/// How wide each seam fill's stroke is, in pixels: it covers every pixel the shared edge passes
+/// How wide each seam fill's stroke is, in pixels, in an image at its own size: it covers every pixel the shared edge passes
 /// through, at any angle (a pixel's corner is up to 0.71 px from a line through it).
 const SEAM_WIDTH: f64 = 1.5;
 
 /// The seam fills of an Abutting trace ([`seam_fills`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeamFills {
-    /// For each color, one path stroked 1.5 pixels wide along the edges where a filled path of
-    /// that color meets a filled path drawn after it, with `color` and `gradient` that path's; the
-    /// paths with a gradient get one each. Bottom-most first, as the paths they lie under.
+    /// For each color, one path stroked 1.5 pixels wide (0.75 pixels of the original in an enlarged
+    /// image) along the edges where a filled path of that color meets a filled path drawn after it,
+    /// with `color` and `gradient` that path's; the paths with a gradient get one each. Bottom-most
+    /// first, as the paths they lie under.
     pub strokes: Vec<TracedPath>,
     /// The area to clip `strokes` to, in the same pixel coordinates: the image's box.
     pub clip: PathData,
@@ -66,7 +67,14 @@ pub fn seam_fills(paths: &[TracedPath], params: &TraceParams, size: (u32, u32)) 
     if params.method != Method::Abutting || !params.fills || params.mode == Mode::Logo {
         return None;
     }
-    fills(paths, size)
+    let mut seams = fills(paths, size)?;
+    // Half as wide as at the image's own size: an enlarged image has bands thinner than a pixel of the original, and a
+    // wider stroke of the color on one side of a band shows on its other side.
+    let wider = (f64::from(params.enlarged_by) / 2.0).max(1.0);
+    for width in seams.strokes.iter_mut().filter_map(|p| p.stroke.as_mut()) {
+        *width *= wider;
+    }
+    Some(seams)
 }
 
 /// Whether `p` takes part in the seam fills: filled, and drawn with its traced outline.
@@ -322,6 +330,16 @@ mod tests {
         // The clip is the image's box.
         let corners: Vec<(f64, f64)> = fills.clip.subpaths.iter().flat_map(points).collect();
         assert_eq!(corners, [(0.0, 0.0), (24.0, 0.0), (24.0, 16.0), (0.0, 16.0)]);
+    }
+
+    /// In the document the strokes are half as wide as those of the image at its own size.
+    #[test]
+    fn the_strokes_of_an_enlarged_image_grow_with_it() {
+        let small = two_colors();
+        let large = Raster::from_fn(small.width * 4, small.height * 4, |x, y| small.pixel(x / 4, y / 4));
+        let params = color(Method::Abutting).enlarged(4);
+        let fills = seam_fills(&trace(&large, &params).paths, &params, (large.width, large.height)).unwrap();
+        assert_eq!(fills.strokes.iter().map(|p| p.stroke).collect::<Vec<_>>(), [Some(2.0 * SEAM_WIDTH)]);
     }
 
     #[test]
