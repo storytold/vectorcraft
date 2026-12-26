@@ -400,7 +400,7 @@ pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 fn with_placed_resources<R>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes) -> R) -> R {
     let _brushes = BrushOwners::name();
     // Asked first, as `symbols` keep the answer: without a file read, `n` is not walked.
-    let placed = symbols.placed_resources().filter(|_| crate::placed_document::shows_placed_document(symbols, n));
+    let placed = symbols.placed_resources().filter(|_| crate::effects::shows_placed_document(symbols, n));
     let placed = placed.as_deref().map(Document::symbol_boxes);
     measure(placed.as_ref().unwrap_or(symbols))
 }

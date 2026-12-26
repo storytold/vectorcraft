@@ -1665,6 +1665,56 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     assert_eq!((budget.images, budget.pixels), (0, u64::MAX), "the budget is as it was");
 }
 
+/// A group with Crop Marks stays as it is when the stroke of one member can't be outlined. The pattern
+/// and the brush that the solids of a placed document in it use don't stay behind in the document.
+#[test]
+fn crop_marks_left_as_they_are_bring_in_nothing_of_a_placed_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node, PatternDef, pattern::pattern_paint};
+
+    let dir = crate::tests_links::Folder::new("expand-crop-marks-placed-3d");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    let round = Calligraphic { size: 5.0, ..Default::default() };
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Ribbon".into(), kind: BrushKind::Calligraphic(round) }]);
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = Some("Ribbon".into());
+    let line = Node::path(NodeId(900), craft_geom::shapes::line((0.0, 5.0).into(), (10.0, 5.0).into()), stroked);
+    let back = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let back = Node::path(NodeId(901), back, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(back), Arc::new(line)]));
+    let card = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0));
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, card, Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0))).unwrap();
+    crate::tests_links::write(&src, &vectorcraft_format::save_file(&d));
+
+    let (mut s, path) = path_with_a_missing_brush();
+    let card = NodeId(s.execute("file.place", &json!({"path": src})).unwrap()["ids"][0].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [card.0], "effect": effects::EXTRUDE, "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [path.0, card.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [group.0], "effect": "cropMarks", "params": {}})).unwrap();
+
+    let before = s.doc().unwrap().doc.as_ref().clone();
+    let expand = |id: NodeId| {
+        let mut d = before.clone();
+        let brushes = vectorcraft_brush::library(&d);
+        let (mut out, mut raster) = (vec![], super::RasterBudget::new());
+        super::expand_node(&mut d, id, &brushes, &mut out, &mut raster);
+        (d, out, raster.strokes_left)
+    };
+    let (d, _, left) = expand(card);
+    assert_eq!(left, 0);
+    assert!(d.pattern("Tile").is_some() && vectorcraft_brush::find(&d, "Ribbon").is_some(), "both join when it expands");
+    let (d, out, left) = expand(group);
+    assert!(left > 0 && out.is_empty(), "the stroke is left: {out:?}");
+    assert_eq!(d.node(group), before.node(group), "the group stays as it is");
+    assert_eq!(d.patterns, before.patterns);
+    assert_eq!(d.unknown, before.unknown, "the brush library");
+}
+
 /// Both expansion and rasterizing a container must detect plug-in effects on drawable frames.
 #[test]
 fn type_path_review_safe_mode_preflight_checks_frame_effects() {

@@ -7403,6 +7403,324 @@ fn flattening_regression_eligible_placed_gradients_stay_vector() {
     }
 }
 
+/// Every 3D effect applies to a placed document in one undo step and draws the solids of its file's
+/// art, and Expand Appearance keeps those solids: their faces use the pattern of the file, which joins
+/// the document beside its own pattern of the same name.
+#[test]
+fn three_d_effects_build_the_solids_of_a_placed_document() {
+    use vectorcraft_doc::PatternDef;
+    use vectorcraft_render::effects;
+
+    let dir = Folder::new("placed-3d-solids");
+    let src = dir.file("card.vectorcraft");
+    let tile = |side: f64, c: [u8; 3]| {
+        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(c));
+        PatternDef::new("Tile", vec![std::sync::Arc::new(art)])
+    };
+    let swatch = |name: &str, c: [u8; 3]| vectorcraft_color::Swatch {
+        name: name.into(),
+        paint: Paint::solid(Color::rgb8(c[0], c[1], c[2])),
+        global: true,
+        spot: false,
+    };
+    // The tile of the file also shows its symbol and two of its swatches.
+    let mut file = Document::new(100.0, 50.0);
+    let mut own = tile(10.0, BLUE);
+    for (i, name) in ["Ink", "Own"].into_iter().enumerate() {
+        file.swatches.push(swatch(name, BLUE));
+        let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some(name.into()), tint: 1.0 };
+        let square = shapes::rectangle(Rect::new(2.0, 2.0, 4.0, 4.0));
+        own.art.push(std::sync::Arc::new(Node::path(NodeId(901 + i as u64), square, Appearance::basic(linked, Paint::None, 0.0))));
+    }
+    let star = |c: [u8; 3]| vectorcraft_doc::Symbol {
+        dynamic: false,
+        name: "Star".into(),
+        art: std::sync::Arc::new(Node::path(NodeId(905), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), look(c))),
+    };
+    file.symbols.push(star(BLUE));
+    let instance = NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY };
+    own.art.push(std::sync::Arc::new(Node::new(NodeId(906), instance)));
+    file.patterns.push(own);
+    let id = file.alloc_id();
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tile"), Paint::None, 0.0);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+    write(&src, &vectorcraft_format::save_file(&file));
+
+    for effect in ["threeD.extrude", "threeD.classicExtrude", "threeD.inflate", "threeD.rotate", "threeD.classicRotate", "threeD.revolve"] {
+        let mut s = session();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.patterns.push(tile(20.0, RED));
+        d.swatches.push(swatch("Ink", RED));
+        d.symbols.push(star(RED));
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.apply", &json!({"effect": effect, "item": null})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{effect}");
+        let solid = {
+            let d = &s.doc().unwrap().doc;
+            let n = d.node(id).unwrap();
+            effects::revolve_art_in(Some(d), n).or_else(|| effects::solid_art_in(Some(d), n)).unwrap_or_else(|| panic!("{effect} draws a solid"))
+        };
+        s.execute("effect.expandAppearance", &json!({})).unwrap_or_else(|e| panic!("{effect}: {e}"));
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{effect}: {:?}", n.kind);
+        let (a, b) = (n.geometric_bounds().unwrap(), solid.geometric_bounds().unwrap());
+        for off in [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1] {
+            assert!(off.abs() < 1.0, "{effect}: {a:?}, drawn {b:?}");
+        }
+        let mut tiles = std::collections::BTreeSet::new();
+        n.walk(&mut |c| {
+            tiles.extend(c.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert_eq!(tiles.iter().map(String::as_str).collect::<Vec<_>>(), ["Tile 2"], "{effect}");
+        let named: Vec<&str> = d.patterns.iter().map(|p| p.name.as_str()).filter(|name| name.contains("Tile")).collect();
+        assert_eq!(named, ["Tile", "Tile 2"], "{effect}");
+        let used = d.pattern("Tile 2").unwrap();
+        assert_eq!(used.tile.width(), 10.0, "{effect}: the pattern of the file");
+        // The tile's symbol and swatches join the document too. The document defines Ink differently,
+        // so the color of the file keeps its look without that link.
+        let paints: Vec<Paint> = used.art.iter().filter_map(|n| n.appearance.items.first()).map(|item| item.paint().clone()).collect();
+        let blue = Color::rgb8(BLUE[0], BLUE[1], BLUE[2]);
+        let own = Paint::Solid { color: blue, swatch: Some("Own".into()), tint: 1.0 };
+        for paint in [&Paint::solid(blue), &own] {
+            assert!(paints.contains(paint), "{effect}: {paint:?} in {paints:?}");
+        }
+        assert!(!paints.iter().any(|p| matches!(p, Paint::Solid { swatch: Some(name), .. } if name != "Own")), "{effect}: {paints:?}");
+        let shown: Vec<&str> = used
+            .art
+            .iter()
+            .filter_map(|n| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { Some(symbol.as_str()) } else { None })
+            .collect();
+        assert_eq!(shown, ["Star 2"], "{effect}");
+        let star = &d.symbols.iter().find(|s| s.name == "Star 2").unwrap().art;
+        assert_eq!(star.appearance.items[0].paint(), &Paint::solid(blue), "{effect}: the symbol of the file");
+        assert_eq!(d.swatch("Own").unwrap().paint, Paint::solid(blue), "{effect}");
+        let names = d.patterns.iter().map(|p| &p.name).chain(d.symbols.iter().map(|s| &s.name)).chain(d.swatches_iter().map(|w| &w.name));
+        let mounted: Vec<_> = names.filter(|name| name.starts_with("placed:")).collect();
+        assert!(mounted.is_empty(), "{effect}: {mounted:?}");
+    }
+}
+
+/// `d` gets pattern `name`, a square tile of `side` crossed by a line with brush `brush`.
+fn brushed_tile(d: &mut Document, name: &str, side: f64, brush: Option<&str>) {
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    stroked.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+    let square = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look(BLUE));
+    let line = Node::path(NodeId(911), shapes::line((1.0, side / 2.0).into(), (side - 1.0, side / 2.0).into()), stroked);
+    let mut tile = vectorcraft_doc::PatternDef::new(name, vec![std::sync::Arc::new(square)]);
+    tile.art.push(std::sync::Arc::new(line));
+    d.patterns.push(tile);
+}
+
+/// `d` gets a 100×50 rectangle painted with pattern `name`.
+fn tiled_card(d: &mut Document, name: &str) {
+    let tiled = Appearance::basic(vectorcraft_doc::pattern::pattern_paint(name), Paint::None, 0.0);
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), tiled)).unwrap();
+}
+
+/// Expand Appearance of a 3D effect on a placed document brings in the brushes that the tiles of its
+/// file, and of a file placed in that one, are stroked with, in the same undo step. Each of the three
+/// documents has a different brush `Ribbon`: every tile keeps its own, whose art keeps the pattern and
+/// the swatch of its file.
+#[test]
+fn expanding_a_placed_documents_solids_keeps_the_brushes_of_its_file() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Scatter};
+
+    let ribbon = |kind: BrushKind| Brush { name: "Ribbon".into(), kind };
+    let round = |size: f64| ribbon(BrushKind::Calligraphic(Calligraphic { size, ..Default::default() }));
+    let dir = Folder::new("placed-3d-brushes");
+    let (inner, outer) = (dir.file("inner.vectorcraft"), dir.file("outer.vectorcraft"));
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[round(5.0)]);
+    brushed_tile(&mut d, "Tile", 12.0, Some("Ribbon"));
+    tiled_card(&mut d, "Tile");
+    write(&inner, &vectorcraft_format::save_file(&d));
+
+    let blue = Paint::solid(Color::rgb8(BLUE[0], BLUE[1], BLUE[2]));
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Own".into(), paint: blue.clone(), global: true, spot: false });
+    brushed_tile(d, "Dots", 4.0, None);
+    let linked = Paint::Solid { color: Color::rgb8(BLUE[0], BLUE[1], BLUE[2]), swatch: Some("Own".into()), tint: 1.0 };
+    let square = |id: u64, x: f64, paint: Paint| {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 2.0, 2.0)), Appearance::basic(paint, Paint::None, 0.0)))
+    };
+    let art = Node::group(NodeId(920), vec![square(921, 0.0, linked.clone()), square(922, 2.0, vectorcraft_doc::pattern::pattern_paint("Dots"))]);
+    vectorcraft_brush::store(d, &[ribbon(BrushKind::Scatter(Scatter { art, ..Default::default() }))]);
+    brushed_tile(d, "Tile", 10.0, Some("Ribbon"));
+    tiled_card(d, "Tile");
+    place(&mut s, &inner);
+    save(&mut s, &outer);
+
+    let mut s = session();
+    let id = place(&mut s, &outer);
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[round(48.0)]);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let d = &s.doc().unwrap().doc;
+    let mut tiles = std::collections::BTreeSet::new();
+    d.node(id).unwrap().walk(&mut |n| {
+        tiles.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    // The brush of the line in the tile that is `side` wide.
+    let brush_of = |side: f64| {
+        let tile = tiles.iter().filter_map(|name| d.pattern(name)).find(|p| p.tile.width() == side).unwrap_or_else(|| panic!("{side}: {tiles:?}"));
+        let line = tile.art.iter().find_map(|n| n.appearance.stroke()?.brush.clone()).unwrap();
+        vectorcraft_brush::find(d, &line).unwrap_or_else(|| panic!("{line} is in the document"))
+    };
+    assert_eq!(brush_of(12.0).kind, round(5.0).kind, "the tile of the inner file");
+    let BrushKind::Scatter(scatter) = brush_of(10.0).kind else { panic!("the tile of the outer file") };
+    let mut paints = vec![];
+    scatter.art.walk(&mut |n| paints.extend(n.appearance.items.iter().map(|item| item.paint().clone())));
+    assert!(paints.contains(&linked), "{paints:?}");
+    assert_eq!(d.swatch("Own").unwrap().paint, blue);
+    let dots = paints.iter().find_map(|p| if let Paint::Pattern { pattern, .. } = p { d.pattern(pattern) } else { None });
+    assert_eq!(dots.unwrap().tile.width(), 4.0, "the pattern that the brush draws with");
+    let library = vectorcraft_brush::library(d);
+    assert_eq!(library.len(), 3, "{library:?}");
+    assert_eq!(library[0], round(48.0), "the document keeps its own brush");
+    assert!(library.iter().all(|b| b.name.starts_with("Ribbon")), "{library:?}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(vectorcraft_brush::library(&s.doc().unwrap().doc), [round(48.0)]);
+}
+
+/// Expand Appearance of a 3D effect on a placed document leaves the brush library alone when what the
+/// faces use has no brush, also when a pattern of the file that they don't use has one.
+#[test]
+fn expanding_a_placed_documents_solids_brings_in_no_unused_brush() {
+    let dir = Folder::new("placed-3d-unused-brush");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Spare", 12.0, Some("Nib"));
+    brushed_tile(&mut d, "Tile", 10.0, None);
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let library = |s: &Session| s.doc().unwrap().doc.unknown.get(vectorcraft_brush::DOC_KEY).cloned();
+    let before = library(&s);
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "item": null})).unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.pattern("Tile").is_some(), "the tile of the faces joined the document");
+    assert_eq!(library(&s), before);
+}
+
+/// Each copy that a Transform effect makes of a placed document's solids carries the shadow listed
+/// before it, and Expand Appearance brings the pattern and the brush that the faces of the copies use
+/// into the document under the names they have in the file, in one undo step.
+#[test]
+fn expanding_copied_solids_of_a_placed_document_keeps_the_patterns_of_its_file() {
+    let dir = Folder::new("placed-3d-copied-solids");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Tile", 10.0, Some("Nib"));
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    for (effect, params) in [
+        ("threeD.extrude", json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0})),
+        ("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"})),
+        ("distort.transform", json!({"moveH": 150, "copies": 1})),
+    ] {
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": effect, "params": params, "item": null})).unwrap();
+    }
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    let d = &s.doc().unwrap().doc;
+    let mut tiled = vec![];
+    let mut effects = 0;
+    d.node(id).unwrap().walk(&mut |n| {
+        effects += n.appearance.effects.len();
+        tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile: {tiled:?}");
+    assert_eq!(effects, 0, "no effects are left");
+    assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file");
+    assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document");
+}
+
+/// The Transform effect of a group reshapes the solids of a placed document in it, and Expand
+/// Appearance of the group brings the pattern and the brush that their faces use into the document
+/// under the names they have in the file, in one undo step. A shadow of the group before the
+/// Transform, which each copy carries, does not change that. Another object in the group stays on its
+/// perspective plane.
+#[test]
+fn expanding_a_group_keeps_the_patterns_of_a_placed_documents_solids_in_it() {
+    let dir = Folder::new("placed-3d-in-a-group");
+    let src = dir.file("card.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    brushed_tile(&mut d, "Tile", 10.0, Some("Nib"));
+    tiled_card(&mut d, "Tile");
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    for shadow in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let solid = json!({"depth": 10, "rotationX": 0, "rotationY": 0, "rotationZ": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "threeD.extrude", "params": solid, "item": null})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let (flat, layer) = (doc.alloc_id(), doc.layers[0].id);
+        let mut beside = Node::path(flat, shapes::rectangle(Rect::new(0.0, 100.0, 40.0, 140.0)), look(BLUE));
+        let plane = vectorcraft_doc::PerspectiveAttachment { plane: "right".into(), ..Default::default() };
+        beside.extras_mut().perspective = Some(Box::new(plane.clone()));
+        doc.insert(Some(layer), 0, beside).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [id.0, flat.0]})).unwrap()["id"].as_u64().unwrap();
+        if shadow {
+            let params = json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+            s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow", "params": params, "item": null})).unwrap();
+        }
+        let copies = json!({"moveH": 150, "copies": 1});
+        s.execute("effect.apply", &json!({"ids": [group], "effect": "distort.transform", "params": copies, "item": null})).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "shadow: {shadow}");
+
+        let d = &s.doc().unwrap().doc;
+        let mut tiled = vec![];
+        let mut effects = 0;
+        let mut on_plane = 0;
+        d.node(NodeId(group)).unwrap().walk(&mut |n| {
+            effects += n.appearance.effects.len();
+            on_plane += usize::from(n.extras().perspective.as_deref() == Some(&plane));
+            tiled.extend(n.appearance.items.iter().filter_map(|item| match item.paint() {
+                Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+                _ => None,
+            }));
+        });
+        assert!(tiled.len() >= 2 && tiled.iter().all(|name| name == "Tile"), "a face of each copy has the tile, shadow {shadow}: {tiled:?}");
+        assert!(on_plane > 0, "the other object stays on its plane, shadow {shadow}");
+        assert_eq!(effects, 0, "no effects are left, shadow {shadow}");
+        assert_eq!(d.pattern("Tile").unwrap().tile.width(), 10.0, "the pattern of the file, shadow {shadow}");
+        assert!(vectorcraft_brush::find(d, "Nib").is_some(), "the brush of the tile joined the document, shadow {shadow}");
+    }
+}
+
 #[test]
 fn print_preflight_leaves_saved_placed_preview_resolution_unchecked() {
     let dir = Folder::new("print-preflight-placed-preview-resolution");

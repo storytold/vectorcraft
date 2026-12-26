@@ -1278,7 +1278,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     fn build_projected_art(&self, n: &Node) -> Option<Projected> {
         #[cfg(test)]
         SOLIDS_BUILT.set(SOLIDS_BUILT.get() + 1);
-        let doc = Some(self.symbols.document());
+        // The resources of placed files are added once for all the objects measured.
+        let shown = crate::shows_placed_document(self.symbols, n);
+        let placed = shown.then(|| self.symbols.placed_resources()).flatten();
+        let doc = placed.as_deref().or(Some(self.symbols.document()));
         let art = revolve_art_in(doc, n).or_else(|| solid_art_in(doc, n))?;
         if copies_carry_raster(&art) {
             let (art, around) = finish_solids(doc, art);

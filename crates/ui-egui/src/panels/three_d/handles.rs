@@ -23,8 +23,9 @@ use crate::VectorcraftApp;
 use crate::panels::Live;
 
 /// What the cached frame was built for: the document's uid and revision, the object's id, and the
-/// fill or stroke and index of its 3D effect, and the stroke trimming key.
-pub(crate) type FrameKey = (u64, u64, u64, Option<usize>, usize, u64);
+/// fill or stroke and index of its 3D effect, the stroke trimming key, and which files of placed
+/// documents are read ([`vectorcraft_doc::placed_document::reads_revision`]).
+pub(crate) type FrameKey = (u64, u64, u64, Option<usize>, usize, u64, u64);
 
 /// How near a press must be to a graphic's handle to grab it, in screen points.
 const HANDLE_REACH: f32 = 8.0;
@@ -78,7 +79,8 @@ pub(super) fn graphic_handles(app: &mut VectorcraftApp) -> Option<Handles> {
     if st.selection.objects.iter().skip(1).filter_map(|id| find(st.doc.node(*id)?)).any(|o| graphics_of(&o) != list) {
         return None;
     }
-    let key: FrameKey = (st.uid, st.revision, n.id.0, t.item, t.index, vectorcraft_render::effects::stroke::trim_key());
+    let reads = vectorcraft_doc::placed_document::reads_revision();
+    let key: FrameKey = (st.uid, st.revision, n.id.0, t.item, t.index, vectorcraft_render::effects::stroke::trim_key(), reads);
     let frame = match &app.three_d.frames {
         Some((k, frame)) if *k == key => frame.clone(),
         _ => {

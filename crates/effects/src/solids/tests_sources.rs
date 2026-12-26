@@ -4,8 +4,8 @@ use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientGeom, Gra
 use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
-    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeGradientMode, StrokeLayer,
-    Symbol,
+    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, PatternDef, PlacedDocument, RepeatKind, RepeatSpec,
+    StrokeGradientMode, StrokeLayer, Symbol,
 };
 
 use super::*;
@@ -1124,27 +1124,53 @@ fn intertwine(id: u64) -> Node {
     Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
 }
 
-/// A placed document that shows a rectangle.
-fn placed_document(id: u64) -> Node {
-    let placed = vectorcraft_doc::PlacedDocument {
-        link: vectorcraft_doc::LinkInfo::new("/art/solid-source.vectorcraft"),
-        key: "solid-source".into(),
+/// An envelope that bends `content` into an arc.
+fn arc(id: u64, content: Vec<Node>) -> Node {
+    let kind = NodeKind::Envelope {
+        content: content.into_iter().map(Arc::new).collect(),
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    Node::new(NodeId(id), kind)
+}
+
+/// The object that shows the file `key`, 40 by 30 pt, with its top left corner at (100, 100).
+fn placement(key: &str) -> PlacedDocument {
+    PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.vectorcraft")),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 40.0,
         height: 30.0,
-        xf: Affine::IDENTITY,
+        xf: Affine::translate((100.0, 100.0)),
         placement: Default::default(),
-    };
-    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]), Rect::new(0.0, 0.0, 40.0, 30.0));
-    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
-    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+    }
+}
+
+/// Placed document `p` as an object of `d`, with its file read already: `file` with the resources
+/// and `art` in the coordinates of its 40 by 30 pt artboard.
+fn place(d: &mut Document, p: &PlacedDocument, id: u64, (file, art): (Document, Node)) -> Node {
+    let blob = vectorcraft_doc::ImageBlob::new("application/json", p.key.as_bytes().to_vec());
+    vectorcraft_doc::placed_document::prime(p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 30.0)));
+    d.images.insert(p.key.clone(), blob);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p.clone())))
+}
+
+/// A placed document that shows a rectangle, read already.
+fn placed_document(id: u64, key: &str) -> Node {
+    let art = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
+    place(&mut document(), &placement(key), id, (Document::new(0.0, 0.0), art))
 }
 
 /// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
 /// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
-/// one of them graded, and an Intertwine with a raised part.
-fn live_sources() -> Vec<(&'static str, Node)> {
+/// one of them graded, an Intertwine with a raised part and a placed document that shows a rectangle,
+/// read already under `key`.
+fn live_sources(key: &str) -> Vec<(&'static str, Node)> {
     let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
     let repeater = |clipped: bool, effects: Vec<Effect>| {
         let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
@@ -1173,6 +1199,7 @@ fn live_sources() -> Vec<(&'static str, Node)> {
         ("envelope", Node::new(NodeId(20), envelope)),
         ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
         ("Intertwine", intertwine(20)),
+        ("placed document", placed_document(20, key)),
     ]
 }
 
@@ -1190,13 +1217,13 @@ fn faces(n: &Node) -> Vec<Rect> {
     out
 }
 
-/// Every 3D effect draws an envelope, a Repeat, a gradient mesh or an Intertwine as it draws the group
-/// Expand makes of it (a clipping group for a clipped Repeater), the faces and their order included,
-/// alone and in a group.
+/// Every 3D effect draws an envelope, a Repeat, a gradient mesh, an Intertwine or a placed document as
+/// it draws the group Expand makes of it (a clipping group for a clipped Repeater), the faces and their
+/// order included, alone and in a group.
 #[test]
 fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
     let d = document();
-    for (what, live) in live_sources() {
+    for (what, live) in live_sources("solid-live-source") {
         let expanded = crate::expanded_live_group(Some(&d), &live);
         assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
         assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
@@ -1320,25 +1347,243 @@ fn an_intertwine_past_the_work_limit_is_refused_before_its_members_are_copied() 
     assert!(solid_art_in(Some(&d), &n).is_none());
 }
 
-/// A placed document draws flat with a 3D effect: the refusal names it, alone, in a group and in an
-/// Intertwine.
+/// The names of the patterns that paint the shapes in `n`.
+fn patterns(n: &Node) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    n.walk(&mut |c| {
+        out.extend(c.appearance.items.iter().filter_map(|item| match item.paint() {
+            Paint::Pattern { pattern, .. } => Some(pattern.clone()),
+            _ => None,
+        }));
+    });
+    out
+}
+
+/// The faces of `n`, an object of `d` with no 3D effect, turned to the viewer.
+fn front_faces(d: &Document, n: &Node) -> Vec<Rect> {
+    let n = with(n.clone(), ROTATE, front());
+    assert_eq!(validate_three_d_in(Some(d), &n, ROTATE, &json!({})), Ok(()));
+    faces(&solid_art_in(Some(d), &n).unwrap())
+}
+
+/// `drawn` holds the boxes `expected` and no others, in any order.
+fn assert_faces(drawn: &[Rect], expected: &[Rect], what: &str) {
+    assert_eq!(drawn.len(), expected.len(), "{what}: {drawn:?}");
+    let mut left = drawn.to_vec();
+    for b in expected {
+        let at = left.iter().position(|a| close(*a, *b, 0.1));
+        left.remove(at.unwrap_or_else(|| panic!("{what}: no face at {b:?}: {drawn:?}")));
+    }
+}
+
+/// The solids of a placed document use the symbols and patterns of its file, also where the document
+/// it is placed in has others of the same names, and the art after it uses the document's again. The
+/// document commands build from holds the pattern its faces name.
 #[test]
-fn a_placed_document_is_refused_by_name() {
-    let d = document();
-    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed_document(42))]);
-    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed_document(42))] });
-    for id in TYPES {
-        for (n, message) in [
-            (placed_document(42), "a placed document: expand it first"),
-            (group.clone(), "release or expand its placed documents first"),
-            (woven.clone(), "release or expand its placed documents first"),
-        ] {
-            let n = with(n, id, json!({}));
+fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
+    let tile = |side: f64| PatternDef { tile: Rect::new(0.0, 0.0, side, side), ..PatternDef::new("Tile", vec![]) };
+    let tiled = |id: u64, r: Rect| {
+        let fill = vectorcraft_doc::pattern::pattern_paint("Tile");
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut d = document();
+    d.patterns.push(tile(50.0));
+    let mut file = Document::new(40.0, 30.0);
+    file.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(rect(0, 0.0, 0.0, 10.0, 20.0, 0.0)) });
+    file.patterns.push(tile(5.0));
+    let shown = Node::group(NodeId(0), vec![Arc::new(instance(0, "Box", Affine::IDENTITY)), tiled(0, Rect::new(20.0, 0.0, 40.0, 30.0))]);
+    let p = placement("solid-same-names");
+    let placed = place(&mut d, &p, 20, (file, shown));
+
+    let (own, other) = (Rect::new(100.0, 100.0, 110.0, 120.0), Rect::new(120.0, 100.0, 140.0, 130.0));
+    assert_faces(&front_faces(&d, &placed), &[own, other], "alone");
+    let after = instance(30, "Box", Affine::translate((500.0, 0.0)));
+    let group = Node::group(NodeId(40), vec![Arc::new(placed.clone()), Arc::new(after.clone())]);
+    let expected = [vec![own, other], front_faces(&d, &after)].concat();
+    assert_faces(&front_faces(&d, &group), &expected, "before an instance of the document's symbol");
+
+    let n = with(placed, EXTRUDE, json!({}));
+    let within = three_d_document(&d, [&n]);
+    let named = patterns(&solid_art_in(Some(&within), &n).unwrap());
+    assert_eq!(named.iter().map(String::as_str).collect::<Vec<_>>(), ["placed:solid-same-names/Tile"]);
+    assert_eq!(within.pattern("placed:solid-same-names/Tile").map(|p| p.tile.width()), Some(5.0), "the pattern of the file");
+    assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
+}
+
+/// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
+/// of their art.
+#[test]
+fn the_files_placed_in_a_placed_file_build_solids() {
+    for (key, in_symbol) in [("solid-outer", false), ("solid-outer-symbol", true)] {
+        let mut d = document();
+        let mut inner = placement("solid-inner");
+        inner.xf = Affine::scale(0.5);
+        let mut file = Document::new(40.0, 30.0);
+        // Read under the name it has in the document that shows the outer file.
+        let held = inner.within(&placement(key));
+        let small = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]);
+        place(&mut Document::new(0.0, 0.0), &held, 0, (Document::new(40.0, 30.0), small));
+        file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", held.key.as_bytes().to_vec()));
+        let inner = Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)));
+        let shown = if in_symbol {
+            file.symbols.push(Symbol { dynamic: false, name: "Box".into(), art: Arc::new(inner) });
+            instance(0, "Box", Affine::IDENTITY)
+        } else {
+            inner
+        };
+        let art = Node::group(NodeId(0), vec![Arc::new(shown), Arc::new(rect(0, 30.0, 0.0, 40.0, 30.0, 0.0))]);
+        let placed = place(&mut d, &placement(key), 20, (file, art));
+        let expected = [Rect::new(100.0, 100.0, 120.0, 115.0), Rect::new(130.0, 100.0, 140.0, 130.0)];
+        assert_faces(&front_faces(&d, &placed), &expected, key);
+    }
+}
+
+/// Art that the crop of a placed document cuts builds the solid of the part inside it, at the size
+/// and place of the placement.
+#[test]
+fn a_cropped_placed_documents_solids_stay_inside_the_crop() {
+    let mut d = document();
+    let clip = clip_group(0, Rect::new(0.0, 0.0, 40.0, 30.0), rect(0, 20.0, -50.0, 90.0, 10.0, 0.0));
+    let mut p = placement("solid-cropped");
+    p.xf = Affine::translate((100.0, 100.0)) * Affine::scale(2.0);
+    let placed = place(&mut d, &p, 20, (Document::new(40.0, 30.0), clip));
+    assert_faces(&front_faces(&d, &placed), &[Rect::new(140.0, 100.0, 180.0, 120.0)], "cropped");
+}
+
+/// A placed document whose art holds more objects than the work limit is refused before any of the art
+/// is copied, and so is one placed in another file.
+#[test]
+fn a_placed_document_past_the_work_limit_is_refused_before_its_art_is_copied() {
+    let mut d = document();
+    let row = Arc::new(Node::group(NodeId(0), (0..512).map(|_| Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0))).collect()));
+    let full = Node::group(NodeId(0), vec![row; source::MAX_WORK / 512]);
+    assert!(full.count_with_masks() > source::MAX_WORK);
+    let outer = placement("solid-past-limit-outer");
+    let inner = placement("solid-past-limit-inner");
+    place(&mut Document::new(0.0, 0.0), &inner.within(&outer), 0, (Document::new(40.0, 30.0), full.clone()));
+    let mut file = Document::new(40.0, 30.0);
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    let holds = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner))))]);
+    let nested = place(&mut d, &outer, 21, (file, holds));
+    let alone = place(&mut d, &placement("solid-past-limit"), 20, (Document::new(40.0, 30.0), full));
+    // The nested file is reached through the outer placed document, the two objects of its art
+    // evaluated and listed, and the inner placed document.
+    for (what, placed, most) in [("alone", alone, 1), ("in another file", nested, 8)] {
+        for id in TYPES {
+            let n = with(placed.clone(), id, json!({}));
             let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
-            assert!(err.contains(message), "{id}: {err}");
-            assert!(art(&d, &n, id).is_none(), "{id}");
+            assert!(err.contains("hold too many objects"), "{id}, {what}: {err}");
+            let work = source::WORK.with(std::cell::Cell::get);
+            assert!(work <= most, "{id}, {what}: {work}");
+            assert!(art(&d, &n, id).is_none(), "{id}, {what}");
         }
     }
+}
+
+/// A placed document whose art holds an image is refused with that file and Image Trace named, also
+/// when another placed file shows it, and one whose file isn't read with the file named, alone, in a
+/// group and in an Intertwine. Each draws as without the effect.
+#[test]
+fn a_placed_document_with_an_image_or_no_file_is_refused_by_name() {
+    let mut d = document();
+    let pictured = Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(image(0))]);
+    let (outer, inner) = (placement("solid-image-outer"), placement("solid-image-inner"));
+    place(&mut document(), &inner.within(&outer), 0, (Document::new(40.0, 30.0), pictured.clone()));
+    let mut file = Document::new(40.0, 30.0);
+    file.images.insert(inner.key.clone(), vectorcraft_doc::ImageBlob::new("application/json", inner.within(&outer).key.into_bytes()));
+    let holds = plain_group(0, vec![Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(inner)))]);
+    let nested = place(&mut d, &outer, 42, (file, holds));
+    let pictured = place(&mut d, &placement("solid-image"), 42, (Document::new(40.0, 30.0), pictured));
+    let missing = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(placement("solid-missing"))));
+    let traced =
+        |file: &str| format!("an image in the placed document \"{file}.vectorcraft\": trace it first with Object › Image Trace › Make in that file.");
+    let cases = [
+        (pictured, traced("solid-image")),
+        (nested, traced("solid-image-inner")),
+        (missing, "the placed document \"solid-missing.vectorcraft\": its file isn't read".to_string()),
+    ];
+    for (placed, message) in &cases {
+        let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed.clone())]);
+        let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed.clone())] });
+        for id in TYPES {
+            for n in [placed, &group, &woven] {
+                let n = with(n.clone(), id, json!({}));
+                let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+                assert!(err.contains(message.as_str()), "{id}: {err}");
+                assert!(art(&d, &n, id).is_none(), "{id}");
+            }
+        }
+    }
+}
+
+/// An envelope around a placed document whose file isn't read, or is shown by its saved preview, is
+/// refused with the file named, also when a symbol, another placed file or a pattern whose tiles it
+/// bends shows the placed document. One that doesn't show in the bent art refuses nothing.
+#[test]
+fn a_placed_document_without_its_file_in_an_envelope_is_refused_by_name() {
+    let mut d = document();
+    let missing = |id: u64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placement("bent-missing"))));
+    let square = || rect(41, 100.0, 100.0, 140.0, 130.0, 0.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Missing".into(), art: Arc::new(missing(0)) });
+    let previewed = PlacedDocument { key: "bent-previewed".into(), ..placement("bent-missing") };
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("application/json", b"no file".to_vec());
+    blob.proxy = Some(Arc::new(png.into_inner()));
+    assert!(vectorcraft_doc::placed_document::read_saved_preview(&previewed, &blob).is_some_and(|read| read.is_preview()));
+    d.images.insert(previewed.key.clone(), blob);
+    let previewed = Node::new(NodeId(42), NodeKind::PlacedDocument(Box::new(previewed)));
+    let tiled = |name: &str| {
+        let fill = vectorcraft_doc::pattern::pattern_paint(name);
+        Node::path(NodeId(42), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 130.0)), Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let hidden = || Node { visible: false, ..missing(42) };
+    d.patterns.push(PatternDef::new("Shown", vec![Arc::new(square()), Arc::new(missing(0))]));
+    d.patterns.push(PatternDef::new("Hidden", vec![Arc::new(square()), Arc::new(hidden())]));
+    let outer = plain_group(0, vec![square(), missing(0)]);
+    let outer = place(&mut d, &placement("bent-outer"), 42, (Document::new(40.0, 30.0), outer));
+    let empty = place(&mut d, &placement("bent-empty"), 42, (Document::new(40.0, 30.0), plain_group(0, vec![])));
+    let clipped_by = |clip: Node| Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(square())], clip: true });
+    let clip = rect(44, 200.0, 200.0, 220.0, 220.0, 0.0);
+    let outside = Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(missing(42))], clip: true });
+    let cases = [
+        ("a placed document", missing(42), true),
+        ("one in a group", plain_group(43, vec![missing(42)]), true),
+        ("one in an envelope", arc(43, vec![missing(42)]), true),
+        ("one in a symbol", instance(43, "Missing", Affine::IDENTITY), true),
+        ("one in a placed file", outer, true),
+        ("one shown by its preview", previewed, true),
+        ("one in the tiles of a pattern fill", tiled("Shown"), true),
+        ("one in the tiles of a clipping path", clipped_by(tiled("Shown")), true),
+        ("a hidden one", hidden(), false),
+        ("a hidden one in the tiles of a pattern fill", tiled("Hidden"), false),
+        ("one that clips", clipped_by(missing(42)), false),
+        ("one outside the clipping path around it", outside, true),
+        ("a file without art", empty, false),
+    ];
+    for (what, member, refused) in cases {
+        for id in [EXTRUDE, crate::REVOLVE] {
+            let mut n = with(arc(40, vec![square(), member.clone()]), id, json!({}));
+            if let NodeKind::Envelope { options, .. } = &mut n.kind {
+                (options.distort_appearance, options.distort_pattern_fills) = (true, true);
+            }
+            let result = validate_three_d_in(Some(&d), &n, id, &json!({}));
+            let named = result.as_ref().is_err_and(|e| e.contains("the placed document \"bent-missing.vectorcraft\": its file isn't read"));
+            assert_eq!((result.is_err(), named), (refused, refused), "{id}: {what}: {result:?}");
+            assert_eq!(art(&d, &n, id).is_none(), refused, "{id}: {what}");
+        }
+    }
+}
+
+/// Outline mode shows a placed document as its box crossed from corner to corner, which builds no
+/// solid.
+#[test]
+fn the_crossed_box_of_a_placed_document_builds_no_solid() {
+    let d = document();
+    let n = with(placed_document(20, "solid-crossed"), EXTRUDE, json!({}));
+    assert!(solid_art_in(Some(&d), &n).is_some());
+    let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
+    assert!(solid_art_in(Some(&d), &n).is_none());
 }
 
 /// An envelope around a Repeat of more copies, a blend of more steps, or a gradient mesh of more
@@ -1353,17 +1598,6 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         (*r, *c) = (rows, cols);
         Node::new(NodeId(id), NodeKind::Repeat(spec))
     };
-    let envelope = |id: u64, content: Vec<Node>| {
-        let kind = NodeKind::Envelope {
-            content: content.into_iter().map(Arc::new).collect(),
-            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
-            frame: Box::new(Affine::IDENTITY),
-            options: Default::default(),
-            fidelity: 50.0,
-            editing: false,
-        };
-        Node::new(NodeId(id), kind)
-    };
     let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
     let many = || grid(22, square(), 70, 70);
     let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
@@ -1372,7 +1606,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let cases = [
         ("a Repeat", many()),
         ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
-        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in an envelope", arc(24, vec![many()])),
         ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
         ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
         ("a blend", steps),
@@ -1380,7 +1614,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
         ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
     ];
     for (what, content) in cases {
-        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![content]), EXTRUDE, json!({}));
         let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
         assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
         assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
@@ -1390,7 +1624,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
     let mut source = square();
     source.visible = false;
     for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
-        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        let n = with(arc(20, vec![square(), content]), EXTRUDE, json!({}));
         assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
     }
 }
@@ -1452,7 +1686,7 @@ fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
         n.knockout = Knockout::On;
         crate::bake_appearance(Some(&d), &n).unwrap().knockout
     };
-    let mut sources = live_sources();
+    let mut sources = live_sources("solid-baked-source");
     sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
     let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
     for id in TYPES {

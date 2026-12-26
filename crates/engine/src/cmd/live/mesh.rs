@@ -8,7 +8,7 @@ use vectorcraft_color::cms::{IccProfile, ProfileKind};
 use vectorcraft_doc::hit::exact_segment_winding;
 use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, is_closed, stroke_pieces};
-use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art};
+use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
 use super::super::effectcmd::draws_solids;
@@ -1647,8 +1647,12 @@ impl MeshExpansion {
 
     /// Does `n` of `d` draw solids built from its art? The solids are built to find out, since art that
     /// the effect takes ([`takes_three_d_art`]) still draws flat when a solid of it is past the limits.
+    /// The files placed in it are read first.
     fn draws_solids(&self, d: &Document, n: &Node) -> bool {
-        let draws = || takes_three_d_art(Some(d), n) && draws_solids(d, n);
+        let draws = || {
+            let within = three_d_document(d, [n]);
+            takes_three_d_art(Some(&within), n) && draws_solids(&within, n)
+        };
         exports_three_d(n) && *self.solids.borrow_mut().entry(n.id).or_insert_with(draws)
     }
 }

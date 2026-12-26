@@ -216,7 +216,7 @@ pub(super) fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affi
 /// Name the unnamed sources of Template Repeaters that draw a variant after its base symbol
 /// ([`name_template_sources`]), in `nodes` and in the symbols, patterns and brushes of their document
 /// `src`: the document the art goes to gets the variants as ordinary symbols.
-fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
+pub(super) fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
     let bases = src.variant_bases();
     if bases.is_empty() {
         return;

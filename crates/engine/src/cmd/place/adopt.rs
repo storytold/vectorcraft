@@ -5,12 +5,14 @@
 //! defines differently keeps its colour, unlinked. Text styles are left as they are: the art carries
 //! its own formatting.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
-use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, Symbol, name_template_sources};
+use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
+use vectorcraft_doc::{AppearanceItem, CompositeFont, Document, ImageBlob, Node, NodeKind, PatternDef, StrokeLayer, Symbol, name_template_sources};
 use vectorcraft_tools::distort::perspective::{attachment, release};
 
 use super::super::Result;
@@ -21,7 +23,7 @@ use super::super::links::{SpotPlates, document_plate_usage, mapped_plate_names, 
 use super::unique_name;
 
 /// Visit `n` and every descendant (children and opacity-mask art) mutably.
-pub(super) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
+pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
     f(n);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         each_mut(Arc::make_mut(&mut m.art), f);
@@ -1362,6 +1364,257 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
 }
 
+/// A brush of a placed file: the key of the file ([`StrokeLayer::brush_placement`]) and the name the
+/// brush has there.
+type PlacedBrush = (Arc<str>, String);
+
+/// The brush of a placed file that `st` names, unless `dst` has that file mounted as well: its strokes
+/// find the brush there.
+fn placed_brush(dst: &Document, st: &StrokeLayer) -> Option<PlacedBrush> {
+    let key = st.brush_placement.as_ref().filter(|key| !dst.prepared_placement(key))?;
+    Some((key.clone(), st.brush.clone()?))
+}
+
+/// The strokes of `n` itself and of the path its type is on.
+fn own_strokes(n: &mut Node) -> impl Iterator<Item = &mut StrokeLayer> {
+    let type_path = match &mut n.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
+        _ => None,
+    };
+    let items = n.appearance.items.iter_mut().chain(type_path.into_iter().flat_map(|a| &mut a.items));
+    items.filter_map(|item| if let AppearanceItem::Stroke(st) = item { Some(st) } else { None })
+}
+
+/// Point the strokes of `root` that name a brush of a placed file ([`placed_brush`]) at that brush under
+/// a name of its own, as the file's other resources have ([`RESOURCE_PREFIX`]). `found` gets each one.
+fn point_at_placed_brushes(dst: &Document, root: &mut Node, found: &mut BTreeMap<String, PlacedBrush>) {
+    each_mut(root, &mut |n| {
+        for st in own_strokes(n) {
+            if let Some((key, name)) = placed_brush(dst, st) {
+                let mounted = format!("{RESOURCE_PREFIX}{key}/{name}");
+                (st.brush, st.brush_placement) = (Some(mounted.clone()), None);
+                found.entry(mounted).or_insert((key, name));
+            }
+        }
+    });
+}
+
+/// Does a stroke in `root` name a brush of a placed file ([`placed_brush`])?
+fn uses_placed_brush(dst: &Document, root: &Node) -> bool {
+    let mut uses = false;
+    vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+        let type_path = if let NodeKind::Text(text) = &n.kind { text.type_path_paint.as_deref() } else { None };
+        uses |= n
+            .appearance
+            .items
+            .iter()
+            .chain(type_path.into_iter().flat_map(|a| &a.items))
+            .any(|item| matches!(item, AppearanceItem::Stroke(st) if placed_brush(dst, st).is_some()));
+    });
+    uses
+}
+
+/// Bring the brushes of placed files that `nodes` use, also through symbols, patterns and other
+/// brushes, into the library of `src` under names of their own, and point their strokes at them. →
+/// those names, each with the name the brush has in its file.
+fn mount_placed_brushes(dst: &Document, src: &mut Document, nodes: &mut [Node]) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    for n in nodes.iter_mut().filter(|n| uses_placed_brush(dst, n)) {
+        point_at_placed_brushes(dst, n, &mut found);
+    }
+    let patterns = src.patterns.iter_mut().flat_map(|p| p.art.iter_mut());
+    for art in src.symbols.iter_mut().map(|s| &mut s.art).chain(patterns) {
+        if uses_placed_brush(dst, art) {
+            point_at_placed_brushes(dst, Arc::make_mut(art), &mut found);
+        }
+    }
+    let mut mounted = BTreeSet::new();
+    // Each pass finds the brushes that the art of those the pass before it added uses.
+    while found.len() > mounted.len() {
+        let mut added = vec![];
+        for name in collect_resources(src, nodes, false).0.brushes {
+            let Some((key, own)) = found.get(&name).cloned() else { continue };
+            if !mounted.insert(name.clone()) {
+                continue;
+            }
+            // The stroke keeps the name of a brush that its file does not have, as Object › Expand
+            // leaves it.
+            let Some(mut brush) = vectorcraft_brush::mounted_brush(src, &key, &own) else { continue };
+            brush.name = name;
+            brush_art(&mut brush).into_iter().for_each(|n| point_at_placed_brushes(dst, n, &mut found));
+            added.push(brush);
+        }
+        if added.is_empty() {
+            break;
+        }
+        vectorcraft_brush::append(src, &added);
+    }
+    found.into_iter().map(|(mounted, (_, own))| (mounted, own)).collect()
+}
+
+/// `nodes`, and the resources they use, use symbols, patterns, images, brushes and swatches that `src`,
+/// a copy of `dst`, has from its placed files under names of their own ([`RESOURCE_PREFIX`]), the
+/// brushes in the libraries of those files. Point them at copies in `src` that have the names they have
+/// in their files, for [`adopt`] to bring in as Object › Expand does. Where `nodes` also use another
+/// resource of that name, a copy takes a free variant, and a color keeps its look without the link to
+/// its swatch. A copy replaces a definition of `src` that `nodes` do not use, so `src` serves only to
+/// adopt `nodes` from then on. The sources of Template Repeaters get the names that [`adopt`] compares
+/// the resources of `dst` with ([`super::symbols::name_changed_sources`]).
+pub(crate) fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
+    let placed_brushes = mount_placed_brushes(dst, src, nodes);
+    super::symbols::name_changed_sources(src, nodes);
+    let (used, mut library, ..) = collect_resources(src, nodes, false);
+    let of_file = |name: &str, held: bool| if held { None } else { name_in_file(name).map(str::to_owned) };
+    let images = file_names(&used.images, |k| of_file(k, dst.images.contains_key(k)), |a, b| src.images.get(a) == src.images.get(b));
+    let symbol = |name: &str| src.symbols.iter().find(|s| s.name == name);
+    let symbols = file_names(
+        &used.symbols,
+        |k| of_file(k, dst.symbols.iter().any(|s| s.name == k)),
+        |a, b| {
+            symbol(a).zip(symbol(b)).is_some_and(|(x, y)| {
+                let named = Symbol { name: y.name.clone(), ..x.clone() };
+                same_symbol(dst, &named, y) && SymbolOptions::of(src, a) == SymbolOptions::of(src, b)
+            })
+        },
+    );
+    let patterns = file_names(
+        &used.patterns,
+        |k| of_file(k, dst.pattern(k).is_some()),
+        |a, b| src.pattern(a).zip(src.pattern(b)).is_some_and(|(x, y)| same_pattern(dst, &PatternDef { name: y.name.clone(), ..x.clone() }, y)),
+    );
+    let brush = |name: &str| library.iter().find(|b| b.name == name);
+    let brushes = file_names(
+        &used.brushes,
+        |k| placed_brushes.get(k).cloned(),
+        |a, b| brush(a).zip(brush(b)).is_some_and(|(x, y)| same_brush(dst, &Brush { name: y.name.clone(), ..x.clone() }, y)),
+    );
+    let private = src.private_placed_swatches();
+    let mut swatches = file_names(
+        &used.swatches,
+        |k| private.get(k).map(|w| w.name.clone()),
+        |a, b| src.swatch(a).zip(src.swatch(b)).is_some_and(|(x, y)| Swatch { name: y.name.clone(), ..x.clone() } == *y),
+    );
+    for (mounted, name) in &mut swatches {
+        if name.0.as_deref() != private.get(mounted).map(|w| w.name.as_str()) {
+            *name = (None, false);
+        }
+    }
+
+    let none = Renames::new();
+    let mut rename = |r: Ref| rename_ref(r, [&images, &symbols, &patterns, &brushes, &swatches, &none]);
+    for n in nodes {
+        refs(n, &mut rename);
+    }
+    let (mut new_symbols, mut new_options) = (vec![], vec![]);
+    for (old, new) in copies(&symbols) {
+        let Some(mut def) = symbol(old).cloned() else { continue };
+        def.name = new.to_owned();
+        refs(Arc::make_mut(&mut def.art), &mut rename);
+        new_symbols.push(def);
+        new_options.push((new, SymbolOptions::of(src, old)));
+    }
+    let mut new_patterns = vec![];
+    for (old, new) in copies(&patterns) {
+        let Some(mut def) = src.pattern(old).cloned() else { continue };
+        def.name = new.to_owned();
+        for art in &mut def.art {
+            refs(Arc::make_mut(art), &mut rename);
+        }
+        new_patterns.push(def);
+    }
+    let mut new_brushes = vec![];
+    for (old, new) in copies(&brushes) {
+        let Some(mut def) = brush(old).cloned() else { continue };
+        def.name = new.to_owned();
+        brush_art(&mut def).into_iter().for_each(|art| refs(art, &mut rename));
+        new_brushes.push(def);
+    }
+    let mut new_swatches = vec![];
+    for (old, new) in copies(&swatches) {
+        let Some(mut def) = src.swatch(old).cloned() else { continue };
+        def.name = new.to_owned();
+        paint_refs(&mut def.paint, &mut rename);
+        new_swatches.push(def);
+    }
+    let new_images: Vec<_> = copies(&images).into_iter().filter_map(|(old, new)| Some((new.to_owned(), src.images.get(old)?.clone()))).collect();
+
+    src.images.extend(new_images);
+    let added = replace_named(src.symbols.iter_mut(), new_symbols, |s| &s.name);
+    src.symbols.extend(added);
+    for (name, options) in new_options {
+        options.give(src, name);
+    }
+    let added = replace_named(src.patterns.iter_mut(), new_patterns, |p| &p.name);
+    src.patterns.extend(added);
+    if !new_brushes.is_empty() {
+        let added = replace_named(library.iter_mut(), new_brushes, |b| &b.name);
+        library.extend(added);
+        vectorcraft_brush::store(src, &library);
+    }
+    if !new_swatches.is_empty() {
+        let added = replace_named(src.swatches_iter_mut(), new_swatches, |w| &w.name);
+        src.swatches.extend(added);
+    }
+}
+
+/// Put each of the `new` definitions in the place of the first one of `held` that has its name. →
+/// those whose name `held` does not have, in order, for the caller to add. Of several `new` ones with
+/// one name, the last counts, in the place of the first.
+fn replace_named<'a, T: 'a>(held: impl Iterator<Item = &'a mut T>, new: Vec<T>, name: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut places: HashMap<String, usize> = HashMap::new();
+    let mut defs: Vec<Option<T>> = vec![];
+    for def in new {
+        match places.entry(name(&def).to_owned()) {
+            Entry::Occupied(at) => defs[*at.get()] = Some(def),
+            Entry::Vacant(at) => {
+                at.insert(defs.len());
+                defs.push(Some(def));
+            }
+        }
+    }
+    if places.is_empty() {
+        return vec![];
+    }
+    for old in held {
+        if let Some(def) = places.remove(name(old)).and_then(|at| defs[at].take()) {
+            *old = def;
+            if places.is_empty() {
+                break;
+            }
+        }
+    }
+    defs.into_iter().flatten().collect()
+}
+
+/// What each of the `used` resources from a placed file is called once it has the name it has in its
+/// file (`in_file`; `None` for the document's own): that name, or a free variant where another used
+/// resource that is not the `same` has it. Each is copied under its new name.
+fn file_names(used: &[String], in_file: impl Fn(&str) -> Option<String>, same: impl Fn(&str, &str) -> bool) -> Renames {
+    let mut out = Renames::new();
+    // The names in use, each with the resource that has it.
+    let mut taken: BTreeMap<String, &str> = used.iter().filter(|name| in_file(name).is_none()).map(|name| (name.clone(), name.as_str())).collect();
+    for name in used {
+        let Some(base) = in_file(name) else { continue };
+        let new = unique_name(&base, |c| taken.get(c).is_some_and(|held| !same(held, name)));
+        taken.entry(new.clone()).or_insert(name);
+        out.insert(name.clone(), (Some(new), true));
+    }
+    out
+}
+
+/// The name in its file of the resource `mounted` of a placed document ([`RESOURCE_PREFIX`]), the
+/// file placed in others as well.
+fn name_in_file(mounted: &str) -> Option<&str> {
+    let (mut rest, mut files) = (mounted, 0);
+    while let Some(inner) = rest.strip_prefix(RESOURCE_PREFIX) {
+        (rest, files) = (inner, files + 1);
+    }
+    for _ in 0..files {
+        rest = rest.split_once('/')?.1;
+    }
+    (files > 0 && !rest.is_empty()).then_some(rest)
+}
+
 /// Take `nodes`, and all they hold, off the perspective planes of the document they come from, as
 /// Release with Perspective does.
 pub(crate) fn leave_planes(nodes: &mut [Node]) {
@@ -2238,6 +2491,64 @@ mod naming_tests {
                 }
             }
         }
+    }
+
+    /// Art that uses the document's own symbol and pattern still uses them after it takes the names of
+    /// placed files, also when they hold a Template Repeater whose unnamed source draws a variant.
+    #[test]
+    fn art_with_file_names_shares_the_documents_own_resources_that_hold_a_variant() {
+        use vectorcraft_doc::repeater::RepeaterGeometry;
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, SymbolVariant};
+
+        let square = |id: u64, fill: Paint| {
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+        };
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(instance("Card variant"))], Arc::new(square(2, red())));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let repeater = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        let mut d = Document::new(10.0, 10.0);
+        for (name, art) in [("Card", square(1, red())), ("Card variant", square(1, red())), ("Holder", repeater.clone())] {
+            d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        d.set_symbol_variant("Card variant", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        d.patterns.push(PatternDef::new("Tiles", vec![Arc::new(repeater)]));
+
+        let mut art = [instance("Holder"), square(4, vectorcraft_doc::pattern::pattern_paint("Tiles"))];
+        let mut within = d.clone();
+        take_file_names(&d, &mut within, &mut art);
+        adopt(&mut d, &within, &mut art, "Expand Appearance").unwrap();
+
+        assert_eq!(d.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Card", "Card variant", "Holder"]);
+        assert_eq!(d.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Tiles"]);
+        assert!(matches!(&art[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Holder"));
+        assert!(matches!(&art[1].appearance.fill().unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Tiles"));
+    }
+
+    /// A new definition takes the place of the first held one with its name, and the others keep their
+    /// order. Of two new ones with one name, the last counts. Each name is read once at most, and none
+    /// of the held ones after the last match.
+    #[test]
+    fn new_definitions_take_the_place_of_the_first_with_their_name() {
+        /// The definitions left to add, and the number of names read.
+        fn put(held: &mut [(&'static str, i32)], new: &[(&'static str, i32)]) -> (Vec<(&'static str, i32)>, usize) {
+            let reads = std::cell::Cell::new(0);
+            let added = replace_named(held.iter_mut(), new.to_vec(), |def| {
+                reads.set(reads.get() + 1);
+                def.0
+            });
+            (added, reads.get())
+        }
+        let mut held = [("Star", 1), ("Moon", 2), ("Star", 3), ("Sun", 4)];
+        let new = [("Nova", 5), ("Star", 6), ("Comet", 7), ("Nova", 8), ("Sun", 9), ("Sun", 10)];
+        assert_eq!(put(&mut held, &new), (vec![("Nova", 8), ("Comet", 7)], 10));
+        assert_eq!(held, [("Star", 6), ("Moon", 2), ("Star", 3), ("Sun", 10)]);
+
+        assert_eq!(put(&mut held, &[("Moon", 11)]), (vec![], 3));
+        assert_eq!(held, [("Star", 6), ("Moon", 11), ("Star", 3), ("Sun", 10)]);
+
+        assert_eq!(put(&mut held, &[]), (vec![], 0));
     }
 
     /// The first definition with a name counts, the original goes before its variants, and those
