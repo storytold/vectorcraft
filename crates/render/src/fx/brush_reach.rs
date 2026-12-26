@@ -132,7 +132,7 @@ impl Measure<'_, '_> {
             show_templates(&mut shown);
             return self.object(&shown);
         }
-        if let Some(art) = effects::crop_marks_art(n) {
+        if let Some(art) = effects::crop_marks_art(Some(doc), n) {
             return self.object(&art);
         }
         if effects::addons::halftone::has_halftone(n) {

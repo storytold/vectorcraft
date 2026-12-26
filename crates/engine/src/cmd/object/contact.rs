@@ -658,7 +658,8 @@ impl Shapes<'_, '_> {
                 let doc = self.doc;
                 match own.then(|| self.bounded(|| effects::evaluate_container(Some(doc), n), Node::count_with_masks)).flatten() {
                     Some(art) if art.children().is_none() => self.drawn(&art, depth + 1),
-                    Some(art) => self.members(&art, depth),
+                    // The crop marks around its copies touch nothing, as those around one object do.
+                    Some(art) => self.members(&effects::without_carried_marks(&art), depth),
                     None if self.left.is_some() => self.members(n, depth),
                     None => {}
                 }

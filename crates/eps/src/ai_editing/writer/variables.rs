@@ -308,7 +308,7 @@ pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document)
     }
     let mut marked: HashMap<NodeId, &Node> = HashMap::new();
     source.walk(|n| {
-        if bindings.contains_key(&n.id) && vectorcraft_effects::has_crop_marks(n) {
+        if bindings.contains_key(&n.id) && vectorcraft_effects::has_outer_crop_marks(n) {
             marked.insert(n.id, n);
         }
     });

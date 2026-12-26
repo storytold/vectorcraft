@@ -8578,10 +8578,10 @@ When a Shaper Group's own Transform effect makes copies, each copy holds the fac
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
 geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
 a visible Rasterize effect also listed before that Transform effect, and one with a linked opacity mask,
-Crop Marks, Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
+Vector Halftone, a live-effect plug-in that paints, a perspective, or a painted fill or stroke with
 geometry effects of its own. The copies of the solids that a 3D effect of the group or of any other object draws carry
 those raster effects too, and each shadow is drawn once. On any object with a 3D effect, a visible Rasterize
-or color adjustment also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
+effect also listed before that Transform effect, a linked opacity mask, or a live-effect plug-in
 that paints listed after the 3D effect keeps one set of raster effects around all the copies of the solids instead. The
 group's
 Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
@@ -9632,7 +9632,7 @@ already walks Image Trace. Short agent entry points:
   without a paint and strokes without a width. When the hidden paths leave room for fewer copies in the effects
   budget, the command is refused: delete the hidden rows first. Copies carry no raster effect when
   none is visible before the Transform effect or on a painted row, when a visible Rasterize effect is listed before it, or on a
-  shape with a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints, a
+  shape with a linked opacity mask, a 3D effect, Vector Halftone, a live-effect plug-in that paints, a
   perspective, or a painted row with geometry effects of its own. The brush art then goes
   around all of such copies at once, and the shape stays editable. When Transform Patterns or Scale Strokes & Effects
   is on in the Transform effect, such copies are objects of their own, and a brushed stroke that draws brush art on them
@@ -14390,10 +14390,11 @@ directly and names it by its `id`; an `xml` that isn't one such filter is an err
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
 1000, so a filter with `scale` 600 on a 200% copy runs at 1000. One filter runs around all the copies instead when the
-object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect, Crop Marks,
+object has a linked opacity mask, a 3D effect on a fill or stroke or listed after the Transform effect,
 Vector Halftone, or a painted fill or stroke with
 geometry effects of its own; when a path, group or layer has a live-effect plug-in that paints; when an effect that copies
-do not carry, such as a color adjustment, is also listed before the Transform effect; on a Shaper Group with a
+do not carry is also listed before the Transform effect (a color adjustment there recolors all the copies once, and each
+still has its filter); when type or a symbol instance in perspective has Crop Marks listed there; on a Shaper Group with a
 painted fill or stroke of its own and a geometry effect listed after the copies; and on any object other than a path,
 compound path, compound shape, type, image, symbol instance, group or layer, such as a blend. The copies of the solids
 that an object's 3D effect listed before the Transform effect draws carry the filter too. The copies of type and of
@@ -15537,6 +15538,23 @@ duplicated, merged or deleted. Separations Preview shows it on each plate and PD
 selection, or around every artboard when nothing is selected; `effect.apply {effect: "cropMarks"}` adds live crop
 marks that follow the object. Both use Japanese marks (double lines at the trim and bleed edges, centre marks) when
 the preference `japaneseCropMarks` is on or `style: "japanese"` is given.
+
+Crop marks listed before a Transform effect that makes copies are drawn around each copy, moved, turned and scaled with
+it, and those listed after that effect once around all the copies. Marks do not count in the bounds that the copies,
+later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
+raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
+copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
+Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
+it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
+one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
+all the copies when it is listed after it. An object with a 3D effect has them around the object itself. In the copies
+that a Repeat or another live object makes, later effects and color adjustments can treat the marks as part of the art.
+`object.rasterize` makes its image large enough for the marks around each copy.
+SVG and PDF export can keep type whose copies carry only Crop Marks as type when every Transform effect only moves the
+copies (none rotates, scales, reflects or moves them at random), the marks of the copies do not overlap, and nothing in
+the object could reach the marks of another copy: no member, fill, stroke or type path in it has a raster effect, a 3D
+effect, Vector Halftone, crop marks of its own, a brushed stroke or a symbol with effects or brushes. Otherwise the type
+is exported as outlines. These are VectorCraft's own rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"japaneseCropMarks","value":true}}}

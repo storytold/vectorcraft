@@ -1651,7 +1651,7 @@ fn crop_marks_the_raster_budget_leaves_keep_their_random_move() {
     };
     let mut d = s.doc().unwrap().doc.as_ref().clone();
     let before = d.node(id).cloned().unwrap();
-    assert!(effects::crop_marks_art(&before).is_some(), "the object has crop marks");
+    assert!(effects::crop_marks_art(Some(&d), &before).is_some(), "the object has crop marks");
     let (drawn, keys) = (draw(&d), d.images.keys().cloned().collect::<Vec<_>>());
 
     let mut budget = super::RasterBudget { images: 0, pixels: u64::MAX, ..super::RasterBudget::new() };

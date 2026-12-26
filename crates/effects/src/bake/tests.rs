@@ -1083,6 +1083,82 @@ fn type_with_its_own_transform_effect_copies_stays_type() {
     assert!(!d.node(NodeId(50)).unwrap().visible);
 }
 
+/// Type whose copies carry Crop Marks alone stays type in each place, with the marks where the canvas
+/// draws them. It is outlined when the marks of one copy reach those of another, when each copy
+/// carries a shadow as well, on the object or on a member of the group or its fill, and in a clip
+/// group.
+#[test]
+fn type_whose_copies_carry_crop_marks_stays_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let boxes = |n: &Node| {
+        let mut out = vec![];
+        n.walk(&mut |m| {
+            if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                out.extend(m.geometric_bounds());
+            }
+        });
+        out
+    };
+    let marked = |more: Vec<Effect>, moved: f64| {
+        [vec![fx("cropMarks", json!({}))], more, vec![fx("distort.transform", json!({"moveV": moved, "copies": 1}))]].concat()
+    };
+    let shadow = || vec![fx("stylize.dropShadow", json!({}))];
+    // An effect whose filter was deleted from the document paints nothing.
+    let deleted = || vec![fx("svg.filter", json!({"xml": ""}))];
+    let mut clipping = type_group(marked(vec![], 200.0));
+    clipping.children_mut().unwrap().reverse();
+    clipping.set_clips(true);
+    let own = |effects: Vec<Effect>| {
+        let mut n = type_node(50);
+        n.appearance.effects = effects;
+        n
+    };
+    // The square's shadow, on it or on its fill, falls over the marks of the copy below.
+    let far = fx("stylize.dropShadow", json!({"x": 0, "y": 200, "blur": 0}));
+    let with_square = |change: &dyn Fn(&mut Node)| {
+        let mut n = type_group(marked(vec![], 200.0));
+        change(Arc::make_mut(n.children_mut().unwrap().last_mut().unwrap()));
+        n
+    };
+    let member = with_square(&|square| square.appearance.effects.push(far.clone()));
+    let member_fill = with_square(&|square| square.appearance.items[0].effects_mut().push(far.clone()));
+    for (case, n, stays) in [
+        ("a group with a member's shadow", member, false),
+        ("a group with the shadow of a member's fill", member_fill, false),
+        ("type", own(marked(vec![], 200.0)), true),
+        ("a group", type_group(marked(vec![], 200.0)), true),
+        ("type, marks that meet", own(marked(vec![], 50.0)), false),
+        ("a group, marks that meet", type_group(marked(vec![], 50.0)), false),
+        ("type with a shadow", own(marked(shadow(), 200.0)), false),
+        ("a group with a shadow", type_group(marked(shadow(), 200.0)), false),
+        ("type with a deleted SVG filter", own(marked(deleted(), 200.0)), true),
+        ("a group with a deleted SVG filter", type_group(marked(deleted(), 200.0)), true),
+        ("a clip group", clipping, false),
+    ] {
+        let mut d = Document::new(400.0, 400.0);
+        let canvas = if n.children().is_some() { evaluate_container(Some(&d), &n) } else { reshape(Some(&d), &n, None) };
+        let layer = d.layers[0].id;
+        let id = n.id;
+        d.insert(Some(layer), 0, n).unwrap();
+        let d = bake_document(&d).unwrap();
+        assert_eq!(type_origins(&d), if stays { vec![(20.0, 60.0), (20.0, 260.0)] } else { vec![] }, "{case}");
+        let art = d.node(id).unwrap();
+        let (drawn, want) = (boxes(art), boxes(&canvas.unwrap()));
+        assert_eq!((drawn.len(), want.len()), (2, 2), "{case}");
+        for (a, b) in drawn.iter().zip(&want) {
+            assert!((a.x0 - b.x0).abs() < 1e-6 && (a.y0 - b.y0).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+            assert!((a.x1 - b.x1).abs() < 1e-6 && (a.y1 - b.y1).abs() < 1e-6, "{case}: {a:?}, not {b:?}");
+        }
+        let mut ids = std::collections::HashSet::new();
+        art.walk(&mut |m| {
+            assert!(ids.insert(m.id), "{case}: duplicate id {}", m.id);
+            assert!(!has_crop_marks(m), "{case}: no Crop Marks effect is left");
+        });
+    }
+}
+
 #[test]
 fn type_under_other_geometry_effects_is_still_outlined() {
     for effects in [
@@ -2037,6 +2113,53 @@ fn nested_symbol_art_beside_type_that_is_outlined_counts_once() {
     let once = counted(square);
     assert!(once.0 > 0 && once.1 == 0, "{once:?}");
     assert_eq!(counted(type_node(60)), once);
+}
+
+/// The art of an instance in the Repeat of a group that keeps its type counts as much toward an
+/// export's limit on nested symbol art when the group's copies carry crop marks, or crop marks go
+/// around all of them, as without crop marks: the group's art is made once more only to find the marks.
+#[test]
+fn nested_symbol_art_beside_copies_with_crop_marks_counts_once() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut d = Document::new(800.0, 400.0);
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Inner", Node::group(NodeId(804), vec![Arc::new(square)]));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset_instance(802, "Inner"))], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let mut repeat = Node::new(NodeId(951), NodeKind::Repeat(grid));
+    repeat.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50, "scaleV": 50})));
+    // Without crop marks, with them on each copy, and with them around both copies.
+    let mut counted = |around: usize| {
+        let mut group = Node::group(NodeId(950), vec![Arc::new(type_node(60)), Arc::new(repeat.clone())]);
+        let crop_marks = || fx(crate::CROP_MARKS, json!({}));
+        group.appearance.effects = vec![fx("distort.transform", json!({"moveH": 400, "copies": 1}))];
+        match around {
+            2 => group.appearance.effects.insert(0, crop_marks()),
+            1 => group.appearance.effects.push(crop_marks()),
+            _ => {}
+        }
+        let (out, counted) = counting_nested(|| {
+            INSTANCE_DEPTH.set(1);
+            let out = bake_node(&mut d, &group);
+            INSTANCE_DEPTH.set(0);
+            out
+        });
+        let (mut text, mut marks) = (0, 0);
+        out.expect("the group is baked").walk(&mut |c| {
+            text += usize::from(matches!(c.kind, NodeKind::Text(_)));
+            marks += usize::from(c.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME));
+        });
+        assert_eq!((text, marks), (2, around), "both copies stay type");
+        counted
+    };
+    let plain = counted(0);
+    assert!(plain.0 > 0 && plain.1 == 0, "{plain:?}");
+    assert_eq!(counted(2), plain, "marks on each copy");
+    assert_eq!(counted(1), plain, "marks around both copies");
 }
 
 /// Clip group 704 whose clipping path is `region`, clipping instance 705 of the symbol "Drawn".
@@ -3899,6 +4022,62 @@ fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {
     // GUARDS: a group baked without the copies of its paths kept those of its type.
     assert_eq!(baked(copies.anchors), (3, copies));
     assert_eq!(baked(copies.anchors - 1), (1, BakedCopies { anchors: 0, left_out: true }));
+}
+
+/// Type copied with crop marks around each copy, or around all of them, stays type with room for what
+/// its copies hold as type. Without that room, the marks go around the original alone.
+#[test]
+fn copied_type_with_crop_marks_takes_the_room_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let copying = || fx("distort.transform", json!({"moveV": 200, "copies": 1}));
+    let marks = || fx("cropMarks", json!({}));
+    let own = |effects: Vec<Effect>| {
+        let mut n = type_node(50);
+        n.appearance.effects = effects;
+        n
+    };
+    for (case, n, sets) in [
+        ("type, marks on each copy", own(vec![marks(), copying()]), 2),
+        ("type, marks around the copies", own(vec![copying(), marks()]), 1),
+        ("a group, marks on each copy", type_group(vec![marks(), copying()]), 2),
+        ("a group, marks around the copies", type_group(vec![copying(), marks()]), 1),
+    ] {
+        let d = doc_with(n);
+        // How many labels are type, the heights of the sets of marks, and the copies.
+        let baked = |limit: usize| {
+            let (baked, copies) = with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+            let mut heights = vec![];
+            baked.walk(|m| {
+                if m.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                    heights.extend(m.geometric_bounds().map(|b| b.height()));
+                }
+            });
+            (type_origins(&baked).len(), heights, copies)
+        };
+        let (labels, heights, copies) = baked(usize::MAX);
+        assert_eq!((labels, heights.len(), copies.left_out), (2, sets, false), "{case}");
+        assert_eq!(heights.iter().all(|h| *h > 200.0), sets == 1, "{case}: {heights:?}");
+        // GUARDS: the outlines measured to place the marks were counted, and the copies left out.
+        assert_eq!(baked(copies.anchors), (labels, heights, copies), "{case}");
+        if let Some(less) = copies.anchors.checked_sub(1) {
+            let (labels, heights, copies) = baked(less);
+            assert_eq!((labels, heights.len(), copies.left_out), (1, 1, true), "{case}");
+            assert!(heights.iter().all(|h| *h < 200.0), "{case}: {heights:?}");
+        }
+    }
+    // Marks that meet: the outlines of the original are no copy, and it is outlined without copies too.
+    let meeting = fx("distort.transform", json!({"moveV": 50, "copies": 1}));
+    let d = doc_with(own(vec![marks(), meeting]));
+    let baked = |limit: usize| with_copied_anchor_limit(limit, || bake_document(&d).unwrap());
+    let anchors = |d: &Document| {
+        let held = |n: &Node| crate::written_anchors(d, n, &HashSet::new(), usize::MAX);
+        d.layers.iter().map(|l| held(l)).sum::<usize>()
+    };
+    let (whole, copies) = baked(usize::MAX);
+    assert_eq!((type_origins(&whole).len(), anchors(&whole)), (0, 2 * copies.anchors), "half of the art is the copy");
+    assert_eq!(baked(copies.anchors).1, copies);
 }
 
 /// Each fill and stroke of a group's own that paints counts the anchors of the group's members again,

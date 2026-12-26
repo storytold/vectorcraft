@@ -1253,7 +1253,9 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
     // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
-    let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let marked = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    // The crop marks that copies carry are no part of the area the brush paints around.
+    let evaluated = effects::without_carried_marks(&marked);
     let paths = evaluated.children().into_iter().flatten();
     // Does each copy of the shape's Transform effect carry the raster effects listed before it, or
     // those of the shape's own fills and strokes?
@@ -1265,9 +1267,9 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
     }
     // Such copies cannot share one editable base: each stays a group with its effects, holding its
-    // paths, the hidden ones included, and their brush art.
+    // paths, the hidden ones included, their brush art and its crop marks.
     if nested_brush {
-        let copies = with_hidden_rows(d, n, &evaluated)?;
+        let copies = with_hidden_rows(d, n, &marked)?;
         let copies = copies.children().into_iter().flatten().map(|c| Arc::new(expand_brushes_within(d, c))).collect();
         let mut group = Node::group(NodeId(0), copies);
         group.visible = n.visible;

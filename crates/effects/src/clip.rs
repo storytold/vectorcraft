@@ -484,7 +484,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         && let Some(e) =
             crate::group::evaluate_container(None, cur.with_placed_frames(Some(&crate::reshape::clipping_glyph_region)).as_ref().unwrap_or(cur))
     {
-        return Some(e);
+        // The crop marks that its copies carry clip nothing.
+        return Some(crate::without_carried_marks(&e).into_owned());
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
@@ -500,7 +501,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     if let Some(mut o) = crate::reshape::clipping_text_runs(cur) {
         o.visible = n.visible;
         o.appearance.effects = n.appearance.effects_on_art();
-        if let Some(mut e) = crate::group::evaluate_container(None, &o) {
+        if let Some(e) = crate::group::evaluate_container(None, &o) {
+            // As above, the crop marks that its copies carry clip nothing.
+            let mut e = crate::without_carried_marks(&e).into_owned();
             if let Some(h) = cur.projection() {
                 crate::reshape::project_leaves(&mut e, &h, None);
             }

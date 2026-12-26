@@ -1691,6 +1691,33 @@ fn a_groups_effects_reach_around_what_filters_and_marks_paint() {
     assert!(measured.contains_rect(pixels.inflate(-0.5, -0.5)), "{measured:?} {pixels:?}");
 }
 
+/// Use Preview Bounds leaves an object's crop marks out, those around each of its copies included:
+/// the path without paint (150..200 across) and its copy 100 pt to its right measure 150..300
+/// across. In a group with a shadow 40 pt to the right, those marks cast it, so the group measures
+/// as far as the shadow of the copy's marks (up to 367 across).
+#[test]
+fn crop_marks_around_copies_measure_only_with_the_shadow_they_cast() {
+    let copies = || effect("distort.transform", json!({"moveH": 100, "copies": 1}));
+    let marks = || effect("cropMarks", json!({}));
+    for order in [vec![marks(), copies()], vec![copies(), marks()]] {
+        let first = order[0].id.clone();
+        let mut d = doc();
+        let n = path(&mut d, shapes::rectangle(Rect::new(150.0, 150.0, 200.0, 200.0)), Appearance::default());
+        let marked = with(n, &order);
+        let alone = insert(&mut d, marked.clone());
+        let measured = effects::preview::bounds_of(&d, &[alone], true).unwrap();
+        assert!((measured.x0 - 150.0).abs() < 1e-6 && (measured.x1 - 300.0).abs() < 1e-6, "{first} first: {measured:?}");
+
+        let mut d = doc();
+        let marked = Node { id: d.alloc_id(), ..marked };
+        let g = group(&mut d, vec![marked]);
+        let id = insert(&mut d, with(g, &[shadow(40.0, 0.0)]));
+        let (measured, pixels) = (effects::preview::bounds_of(&d, &[id], true).unwrap(), painted(&d).unwrap());
+        assert!((pixels.x1 - 367.0).abs() < 1.0, "{first} first: {pixels:?}");
+        assert!(measured.contains_rect(pixels.inflate(-0.5, -0.5)), "{first} first: {measured:?} {pixels:?}");
+    }
+}
+
 #[test]
 fn a_turned_frame_holds_what_an_svg_filter_paints_at_its_corners() {
     let angle = -45.0;

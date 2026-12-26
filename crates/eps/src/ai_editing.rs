@@ -1007,7 +1007,8 @@ struct HiddenMembers {
     below: std::ops::Range<usize>,
     /// The others.
     above: std::ops::Range<usize>,
-    /// The container has Crop Marks, which baking makes a group of it and its marks for.
+    /// The container has Crop Marks around its whole art, which baking makes a group of it and its
+    /// marks for. Marks that its copies carry are in the copies.
     marked: bool,
 }
 
@@ -1105,7 +1106,7 @@ fn hidden_members(n: &Node, doc: &mut Document, room: Option<Rect>, lost: &mut V
     let middle = lost.len();
     lost.extend(above.iter().filter_map(|c| hidden_in(c, doc, room)));
     if lost.len() > start {
-        let marked = vectorcraft_effects::has_crop_marks(n);
+        let marked = vectorcraft_effects::has_outer_crop_marks(n);
         held.insert(n.id, HiddenMembers { below: start..middle, above: middle..lost.len(), marked });
     }
 }

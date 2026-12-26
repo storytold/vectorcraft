@@ -1129,9 +1129,10 @@ impl Renderer {
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
         let symbols = if whole_color { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
         let mut art = self.fx_art(symbols, a, cache);
-        // The dots of Vector Halftone and the marks of Crop Marks are drawn as they are, in the
-        // object's own inks, so the visible plates map them here.
-        let drafted = effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a);
+        // The dots of Vector Halftone and the crop marks around the whole object are drawn as they
+        // are, in the object's own inks, so the visible plates map them here. The marks that copies
+        // carry go through the effects listed after the copies, as the copies do.
+        let drafted = effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a);
         if let Some(proof) = separations
             && (!whole_color || drafted)
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
@@ -1143,7 +1144,11 @@ impl Renderer {
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    // The instance inside its crop marks shares its id with the whole object, whose
+                    // art would hold the marks and that instance once more.
+                    let inside = effects::has_outer_crop_marks(source) && !effects::has_outer_crop_marks(a);
+                    let source = if inside { effects::without_outer_crop_marks(source) } else { source.clone() };
+                    let original = self.make_fx_art(symbols, &Arc::new(source));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
@@ -1197,10 +1202,10 @@ impl Renderer {
         let kept = cache && self.fx_arts.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, art));
         let outer = self.made_again;
         self.made_again = outer || !kept;
-        // With Crop Marks, the object inside the art paints its own raster effects; Vector
-        // Halftone samples them with the object. The copies of a Transform effect that carry the
-        // raster effects listed before it paint those themselves.
-        let rfx = if effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
+        // With Crop Marks around it, the object inside the art paints its own raster effects;
+        // Vector Halftone samples them with the object. The copies of a Transform effect that carry
+        // the raster effects listed before it paint those themselves.
+        let rfx = if effects::has_outer_crop_marks(a) || effects::addons::halftone::has_halftone(a) {
             vec![]
         } else {
             effects::raster_effects_of(self.effects_around(art).unwrap_or_else(|| effects::outer_effects(a)), a.id.0)
@@ -1330,7 +1335,8 @@ impl Renderer {
     /// The art [`Self::draw_object_fx`] draws for `a` (cached by `Arc` identity when `cache`):
     /// reshaped by its geometry effects, else type, images and paths as themselves and the others
     /// as their evaluated art (groups and layers: [`effects::evaluate_container`], keeping their
-    /// knockout setting), recoloured by the colour adjustments in it ([`Self::adjusted_art`]);
+    /// knockout setting), recoloured by the colour adjustments in it ([`Self::adjusted_art`]),
+    /// which an object inside crop marks of its own ([`effects::crop_marks_art`]) keeps instead;
     /// without the object's transparency and effects (a path keeps its geometry effects). Art that
     /// is made from live objects it evaluated ([`evaluates_live`]), or from type, symbol art or
     /// colors shaded through the color settings ([`reads_outside`]), is kept only while what it
@@ -1587,7 +1593,9 @@ impl Renderer {
         let container = is_container(a);
         // Whether the art is the steps of a blend object that knocks out.
         let mut steps = false;
-        let art = match effects::crop_marks_art(a)
+        let marked = effects::crop_marks_art(Some(doc), a);
+        let marks_around = marked.is_some();
+        let art = match marked
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
                 let art = if self.three_d_draft {
@@ -1622,9 +1630,15 @@ impl Renderer {
                 item.effects_mut().retain(|e| !effects::is_three_d(&e.id));
             }
         }
-        // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-        let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
-        let mut art = self.adjusted_art(doc, art, outer.as_ref());
+        // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
+        // drawn; the marks keep their paint.
+        let mut art = if marks_around {
+            art
+        } else {
+            // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
+            let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
+            self.adjusted_art(doc, art, outer.as_ref())
+        };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });

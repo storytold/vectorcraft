@@ -2786,10 +2786,13 @@ pub(super) fn try_outline_strokes_with_retry(
     }
 }
 
-/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]).
+/// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
+/// crop marks that a copy in it carries stay lines.
 fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &mut Node) -> Result<()> {
+    let marked = vectorcraft_render::effects::is_marked_copy(n);
     let Some(children) = n.children_mut() else { return Ok(()) };
-    for c in children.iter_mut() {
+    let drawn = if marked { 1 } else { children.len() };
+    for c in children.iter_mut().take(drawn) {
         if let Some(o) = try_outline_strokes(d, brushes, c)? {
             *c = Arc::new(o);
         } else if c.children().is_some() {

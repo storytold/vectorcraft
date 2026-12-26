@@ -16678,6 +16678,27 @@ fn baking_keeps_hidden_members_wherever_a_pathfinder_effect_is() {
     assert_eq!(cut.children().unwrap().iter().filter(|c| !c.visible).count(), 1);
 }
 
+/// Baking a cut group whose two copies each carry crop marks keeps its hidden member once, beside
+/// the copies and not in one of them.
+#[test]
+fn baking_keeps_a_hidden_member_beside_copies_that_carry_crop_marks() {
+    let mut doc = Document::new(200.0, 100.0);
+    let effects = vec![
+        fx("pathfinder.trim", serde_json::json!({})),
+        fx("cropMarks", serde_json::json!({})),
+        fx("distort.transform", serde_json::json!({"moveH": 100, "copies": 1})),
+    ];
+    let cut = stroked_with(&mut doc, true, effects);
+    let cut = with_hidden(&mut doc, cut, "Unseen", false);
+    let id = cut.id;
+    put(&mut doc, cut);
+    let out = super::baked(&doc).unwrap();
+    assert_eq!(hidden_named(&out.layers, "Unseen"), 1);
+    let group = out.layers[0].children().unwrap().iter().find(|n| n.id == id).unwrap();
+    let hidden = group.children().unwrap().iter().filter(|c| !c.visible).count();
+    assert_eq!((group.children().unwrap().len(), hidden), (3, 1), "two copies and the hidden member");
+}
+
 /// Links to graphic styles in pattern tiles count toward the warning about lost links: a tile's
 /// object linked to a style, which is written without its link, warns; and so does an object on the
 /// layers that loses its link while a tile's opacity mask art keeps its own.

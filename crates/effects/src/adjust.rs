@@ -433,9 +433,10 @@ impl ColorVisitor for Live<'_, '_> {
 
 /// `n` with the colour adjustments in it applied, `None` when it has none: its members' first,
 /// then those of its fills and strokes on their paints, then its own followed by `outer` (the
-/// adjustments of an object `n` is the art of) on everything it paints. The adjustment effects
-/// are gone from the result; embedded images take the keys `images` gives. `swatches` tells the
-/// document's global and spot swatches apart ([`crate::addons::duotone::swatch_kind`]).
+/// adjustments of an object `n` is the art of) on everything it paints, the crop marks that copies
+/// in it carry excepted ([`crate::marks::keeping_marks`]). The adjustment effects are gone from the
+/// result; embedded images take the keys `images` gives. `swatches` tells the document's global and
+/// spot swatches apart ([`crate::addons::duotone::swatch_kind`]).
 /// `has_image` tells whether the document holds an image: an image whose color mask's pixels are
 /// missing is recoloured from its own pixels, as it is drawn without the adjustment.
 pub fn adjust(
@@ -472,7 +473,9 @@ pub fn adjust(
         let mm = m.get_or_insert_with(|| n.clone());
         mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
         show_color_masks(mm, has_image);
-        recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
+        crate::marks::keeping_marks(mm, |mm| {
+            recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
+        });
     }
     m
 }

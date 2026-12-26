@@ -385,6 +385,44 @@ fn groups_that_take_their_members_geometry_keep_the_3d_effects_after_their_own()
     assert_eq!(three_d_left(&member), 1, "the member of the filled group keeps its 3D effect: {member:?}");
 }
 
+/// Crop marks that a group's copies carry leave the 3D art of its members to be drawn before the copies are
+/// made: the copies are those of a group with a shadow in place of the marks, and each has marks around its
+/// art, also in a group with an effect. Clicks find the copies without the marks.
+#[test]
+fn copies_that_carry_crop_marks_copy_the_3d_art_of_their_members() {
+    let d = doc();
+    let copied = effect("distort.transform", serde_json::json!({"scaleH": 50, "scaleV": 50, "copies": 1}));
+    let group = |first: Effect| {
+        let mut g = Node::group(NodeId(10), vec![Arc::new(square_with(1, vec![extrude()]))]);
+        g.appearance.effects = vec![first, copied.clone()];
+        g
+    };
+    let marked = || group(effect(crate::CROP_MARKS, serde_json::json!({})));
+    let shadowed = || group(effect("stylize.dropShadow", serde_json::json!({})));
+    let nested = |member: Node| with_effect(Node::group(NodeId(20), vec![Arc::new(member)]), scaled(50.0));
+    for (what, g, like) in [("alone", marked(), shadowed()), ("in a group", nested(marked()), nested(shadowed()))] {
+        let (count, art) = built(|| evaluate_container(Some(&d), &g).unwrap());
+        assert_eq!((count, three_d_left(&art)), (1, 0), "{what}: the 3D art is drawn once, before the copies");
+        let mut carried = 0;
+        art.walk(&mut |c| {
+            if crate::is_marked_copy(c) {
+                carried += 1;
+                let [piece, marks] = c.children().unwrap().as_slice() else { panic!("{what}: a copy and its marks") };
+                let (a, b) = (piece.geometric_bounds().unwrap(), marks.geometric_bounds().unwrap());
+                assert!(b.x0 < a.x0 && b.y0 < a.y0 && b.x1 > a.x1 && b.y1 > a.y1, "{what}: marks {b:?} around {a:?}");
+            }
+        });
+        assert_eq!(carried, 2, "{what}");
+        let copies = drawn_bounds(&crate::without_carried_marks(&art)).unwrap();
+        let want = drawn_bounds(&evaluate_container(Some(&d), &like).unwrap()).unwrap();
+        let differs = [copies.x0 - want.x0, copies.y0 - want.y0, copies.x1 - want.x1, copies.y1 - want.y1].iter().any(|d| d.abs() > 1e-6);
+        assert!(!differs, "{what}: {copies:?}, not {want:?}");
+        let click = |g: &Node| crate::preview::drawn_art(&d.symbol_boxes(), g).unwrap();
+        assert_eq!(drawn_bounds(&click(&g)), drawn_bounds(&click(&like)), "{what}: clicks");
+        click(&g).walk(&mut |c| assert!(!crate::is_marked_copy(c), "{what}: no marks for clicks"));
+    }
+}
+
 /// In Render Settings › Rendered a member draws its image, which the group's Transform moves and scales, and
 /// the measured image has the same box and no pixels. An effect that reshapes paths alone takes the shaded faces,
 /// and the object then has the warning for them.

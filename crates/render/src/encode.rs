@@ -636,6 +636,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         r.stats.three_d_built += solids;
                     }
                     if let Some(art) = art {
+                        let art = crate::effects::without_carried_marks(&art);
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();
                         let members = evaluated_members(symbols, &art, n, true, &mut cache);
