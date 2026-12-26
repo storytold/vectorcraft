@@ -2389,6 +2389,108 @@ pub(crate) fn with_reach_around(symbols: &SymbolBoxes, around: &[Effect], id: ve
     b.inflate(o, o)
 }
 
+/// Does raster effect `id` paint only within its reach of each object it is drawn around
+/// ([`reach_on_sides`]): a shadow, a glow, a feather or a Gaussian blur?
+pub(crate) fn paints_near_each_object(id: &str) -> bool {
+    matches!(id, "stylize.dropShadow" | "stylize.outerGlow" | "stylize.innerGlow" | "stylize.feather" | "blur.gaussian")
+}
+
+/// The visible raster stack, keeping only the last Rasterize effects that the renderer draws.
+pub(crate) fn drawn_raster_effects(art: &Node) -> Vec<effects::RasterFx> {
+    let mut stack = effects::raster_effects_of(&art.appearance.effects, art.id.0);
+    let rasterize = |fx: &effects::RasterFx| matches!(fx, effects::RasterFx::Rasterize(_));
+    let mut skipped = stack.iter().filter(|fx| rasterize(fx)).count().saturating_sub(super::raster::MAX_RASTERIZE);
+    stack.retain(|fx| {
+        let skip = skipped > 0 && rasterize(fx);
+        skipped -= usize::from(skip);
+        !skip
+    });
+    stack
+}
+
+/// Grows the bounds of one object in `art` by how far `art`'s effects that paint near each object
+/// ([`paints_near_each_object`]) paint past it: a drop shadow only where it falls, and a shadow or
+/// glow at 0% opacity not at all. Shadows and outer glows paint below the object, so a blur of the
+/// object does not spread them. Each Rasterize passes the painted bounds of its stage to the next one.
+/// Feather blurs the content and clips it when there is an outline. Create Clipping Mask clips the
+/// whole image made by Rasterize. A piece with no paint left has no bounds.
+pub(crate) fn reach_on_sides(symbols: &SymbolBoxes, art: &Node) -> impl Fn(Rect) -> Option<Rect> + use<> {
+    use effects::RasterFx;
+
+    #[derive(Default)]
+    struct Stage {
+        below: Vec<RasterFx>,
+        blur: f64,
+        feathered: bool,
+        masked: bool,
+        white_image: bool,
+    }
+
+    let line = 72.0 / doc_raster_ppi(symbols.document());
+    let stack = drawn_raster_effects(art);
+    let art_outline = stack
+        .iter()
+        .any(|fx| matches!(fx, RasterFx::Feather { .. }) || matches!(fx, RasterFx::Rasterize(r) if r.clipping_mask))
+        .then(|| effects::clip_outline(art))
+        .flatten()
+        .map(|(outline, _)| outline.bounding_box());
+    let mut stages = Vec::new();
+    let mut stage = Stage::default();
+    // The latest white image supplies the outline for subsequent clips.
+    let mut outline_stages = 0;
+    for fx in stack {
+        let clips = art_outline.is_some() || outline_stages > 0;
+        match fx {
+            RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if opacity > 0.0 => stage.below.push(fx),
+            RasterFx::Feather { .. } if clips => {
+                stage.feathered = true;
+                stage.blur = 0.0;
+            }
+            RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => stage.blur += 1.5 * radius,
+            RasterFx::Rasterize(r) if r.clipping_mask && clips => {
+                stages.truncate(outline_stages);
+                stage = Stage { masked: true, ..Stage::default() };
+            }
+            RasterFx::Rasterize(r) => {
+                let white_image = r.white && !r.clipping_mask;
+                stage.white_image = white_image;
+                stages.push(std::mem::take(&mut stage));
+                if white_image {
+                    outline_stages = stages.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    stages.push(stage);
+    let cut = |b: Rect, outline: Option<Rect>| {
+        let r = outline.map_or(b, |outline| b.intersect(outline));
+        (r.x0 < r.x1 && r.y0 < r.y1).then_some(r)
+    };
+    move |b| {
+        let mut outline = art_outline;
+        stages.iter().try_fold(b, |input, stage| {
+            let input = if stage.masked { cut(input, outline)? } else { input };
+            let content = if stage.feathered { cut(input, outline) } else { Some(input) };
+            let blurred = content.map(|r| r.inflate(stage.blur, stage.blur));
+            let shadows = (!stage.below.is_empty()).then(|| {
+                stage.below.iter().fold(input, |r, e| match e {
+                    RasterFx::DropShadow { dx, dy, blur, .. } => {
+                        let o = 1.5 * blur;
+                        (r + craft_geom::Vec2::new(*dx, *dy)).inflate(o, o).union(r)
+                    }
+                    e => e.spread(r, line),
+                })
+            });
+            let painted = craft_geom::union_opt(blurred, shadows)?;
+            if stage.white_image {
+                outline = Some(painted);
+            }
+            Some(painted)
+        })
+    }
+}
+
 /// `b`, the [`cull_bounds`] of `art`, grown to hold the art that the brushed strokes in it draw
 /// ([`drawn_bounds`]), which can reach past the strokes' own weight: the region that raster effects
 /// around `art` are made from. The members of a plain group that hold no brushed stroke are in `b`

@@ -367,12 +367,16 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// layer's Pathfinder effect makes counts as one object, each contour on its own when the piece is a
 /// path or compound path without effects. Each contour of a clipping layer's clip is tested
 /// separately too.
-/// A layer with both a Pathfinder effect and a geometry effect is tested by the objects of its
-/// evaluated art, where it draws them; retained objects stay whole. A clipping result
-/// with additional visible layer effects is measured as a whole to include their reach. The geometry
-/// effects of a layer without a Pathfinder effect, and a non-clipping layer's own effects other
-/// than geometry and Pathfinder effects, are not measured, those that each copy of its Transform
-/// effect carries included. `None` when no object overlaps `rect`.
+/// A layer with both a Pathfinder effect and a geometry effect, and a clipping layer with a Pathfinder
+/// effect and any other effect, is tested by the objects of its evaluated art, where it draws them,
+/// each with the shadow, glow or blur of the layer around it. Retained objects stay whole. A clipping
+/// layer with an effect that draws around its whole art, such as Crop Marks, an SVG filter or
+/// Rasterize, is measured as a whole. For a layer that does not clip and has both a Pathfinder
+/// effect and a geometry effect, Crop Marks, an SVG filter or Rasterize with a white background
+/// and Create Clipping Mask off makes the layer count as one object. The geometry effects of a
+/// layer without a Pathfinder effect are not measured, nor are the other effects of a layer that
+/// does not clip and has no Pathfinder effect with a geometry effect. `None` when no object overlaps
+/// `rect`.
 /// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None)
@@ -408,11 +412,35 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             && !n.appearance.effects.iter().any(|e| e.visible)
             && !n.appearance.items.iter().any(crate::effects::paints)
     }
+    /// Is layer `n` tested by the objects of its evaluated art: does it have a Pathfinder effect, and
+    /// with it a geometry effect or, when it clips, any other effect?
+    fn tests_evaluated_art(n: &Node) -> bool {
+        let clips = n.clips();
+        let tests = |id: &str| if clips { !crate::effects::is_pathfinder(id) } else { crate::effects::is_geometry(id) };
+        crate::effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && tests(&e.id))
+    }
+    /// Does layer `n` have an effect that draws across or around its whole art? For a layer that does
+    /// not clip, Crop Marks, SVG filters and an unclipped white Rasterize image count.
+    fn draws_around_whole(n: &Node, clips: bool) -> bool {
+        use crate::effects::{CROP_MARKS, RasterFx, SVG_FILTER};
+
+        if !clips {
+            return n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), CROP_MARKS | SVG_FILTER))
+                || fx::drawn_raster_effects(n).iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.white && !r.clipping_mask));
+        }
+        n.appearance.effects.iter().any(|e| {
+            e.visible
+                && !crate::effects::is_pathfinder(&e.id)
+                && !crate::effects::is_geometry(&e.id)
+                && !crate::effects::is_adjustment(&e.id)
+                && !fx::paints_near_each_object(&e.id)
+        })
+    }
     /// Is `n` a copy that the Transform effect of layer `layer` made, in the layer's evaluated art,
-    /// with the raster effects listed before that effect (`carried`)? Those effects are the layer's
-    /// own, which a layer that doesn't clip leaves out of these bounds.
+    /// with the raster effects listed before that effect (`carried`)? The copies of a clipping layer
+    /// that its Pathfinder effect leaves clipping clip too.
     fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
-        carried && matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
+        carried && matches!(n.kind, NodeKind::Group { .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
     }
     /// Bounds of an evaluated object's painting contents: containers with paint of their own are
     /// measured whole, and unpainted result pieces are left out.
@@ -534,7 +562,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             // pointer identity before geometry tells which objects stayed whole.
             if is_placement(c, art.id) || is_carrying_copy(c, source.id, lookup.carried) {
                 let bounds = if lookup.copies {
-                    on_members(symbols, c, source, members, lookup, cache, keep)
+                    // The effects that a copy carries paint around that copy.
+                    let reach = fx::reach_on_sides(symbols, c);
+                    on_members(symbols, c, source, members, lookup, cache, &mut |b| reach(b).and_then(&mut *keep))
                 } else {
                     drawn_bounds_with(symbols, c, None, None).and_then(&mut *keep)
                 };
@@ -603,11 +633,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         mut renderer: Option<&mut crate::Renderer>,
     ) -> Option<Rect> {
         match &n.kind {
-            NodeKind::Layer { template: false, clip, children, .. }
-                if n.visible && (!*clip || (crate::effects::has_pathfinder(n) && crate::effects::has_geometry(&n.appearance.effects))) =>
-            {
+            NodeKind::Layer { template: false, clip, children, .. } if n.visible && (!*clip || tests_evaluated_art(n)) => {
                 // Each painted object in the layer's evaluated art is tested where the layer draws it.
-                if crate::effects::has_pathfinder(n) && crate::effects::has_geometry(&n.appearance.effects) {
+                if tests_evaluated_art(n) {
                     let key = Arc::as_ptr(n) as usize;
                     if let Some(r) = renderer.as_deref_mut()
                         && let Some((node, pieces)) = r.pass_pieces.get(&key)
@@ -615,13 +643,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     {
                         return pieces.iter().fold(None, |acc, b| craft_geom::union_opt(acc, keep(*b)));
                     }
-                    // Other visible effects can draw beyond the pieces, including around an empty result.
-                    if *clip
-                        && n.appearance
-                            .effects
-                            .iter()
-                            .any(|e| e.visible && !crate::effects::is_pathfinder(&e.id) && !crate::effects::is_geometry(&e.id))
-                    {
+                    // Such effects can draw between the pieces and around an empty result.
+                    if draws_around_whole(n, *clip) {
                         let bounds = drawn_bounds_with(symbols, n, Some(n), renderer.as_deref_mut());
                         if let Some(r) = renderer {
                             let pieces: Arc<[Rect]> = bounds.into_iter().collect();
@@ -639,9 +662,11 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         let mut pieces = Vec::new();
                         let mut cache = Members::new();
                         let members = evaluated_members(symbols, &art, n, true, &mut cache);
+                        // The raster effects that no copy carries stay on the art and paint around all of it.
+                        let reach = fx::reach_on_sides(symbols, &art);
                         // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
                         let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |b| {
-                            pieces.push(b);
+                            pieces.extend(reach(b));
                             None
                         });
                         let pieces: Arc<[Rect]> = pieces.into();

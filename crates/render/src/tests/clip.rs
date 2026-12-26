@@ -2118,6 +2118,202 @@ fn a_clipping_layers_bounds_hold_every_pathfinder_piece_with_and_without_other_e
     }
 }
 
+/// Each piece of a layer's Pathfinder result is tested with the layer's shadow of that piece, whether
+/// the layer clips or not: the rectangles at x 0 to 100 and 500 to 600 and their shadows 150 pt to the
+/// right leave x 250 to 500 empty.
+#[test]
+fn artboard_bounds_test_each_pathfinder_piece_with_its_layers_shadow() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let down = |copies: u32| effect("distort.transform", serde_json::json!({"moveV": 200, "copies": copies}));
+    let cases = [
+        ("a shadow", true, 0_u32, vec![shadow()]),
+        ("a shadow around moved pieces", true, 200, vec![down(0), shadow()]),
+        ("a shadow around moved pieces, no clip", false, 200, vec![down(0), shadow()]),
+        ("copies that each carry the shadow", true, 200, vec![shadow(), down(1)]),
+        ("copies that each carry the shadow, no clip", false, 200, vec![shadow(), down(1)]),
+    ];
+    for (case, clips, row, effects) in cases {
+        let mut d = clipping_layer_with("pathfinder.divide");
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(clips);
+        layer.appearance.effects.extend(effects);
+        let image = Renderer::new().render(&d, 600, 300, Affine::IDENTITY, &RenderOptions::default());
+        for x in [25, 75, 175, 225, 550] {
+            assert!(image.pixel(x, row + 50)[3] > 0, "{case}: a piece or its shadow draws at x {x}");
+        }
+        assert_eq!(drawn_pixels(&image, 250..500, 0..300), 0, "{case}: nothing draws between the pieces");
+        let mut renderer = Renderer::new();
+        for x in (0_u32..600).step_by(50) {
+            let board = Rect::new(f64::from(x + 1), f64::from(row), f64::from(x + 49), f64::from(row + 100));
+            let on = crate::encode::art_bounds_on(&d, board);
+            assert_eq!(on, renderer.art_bounds_on(&d, board), "{case}: both entry points measure {board:?} alike");
+            assert_eq!(on.is_some(), !(250..500).contains(&x), "{case}: only artboards near a piece and its shadow have art: {board:?}: {on:?}");
+            if x < 250 {
+                assert!(on.is_some_and(|b| b.x0 > -1.0 && b.x1 < 251.0), "{case}: {board:?} fits the near pieces and their shadows: {on:?}");
+            }
+        }
+    }
+}
+
+/// The copies of a Trap layer clip as the layer does, and each carries its shadow: each contour of the
+/// clipping path, at x 0 to 50 and 500 to 550, is tested with its shadow 100 pt to the right.
+#[test]
+fn artboard_bounds_test_each_clip_contour_of_copies_that_carry_a_shadow() {
+    let mut d = clipping_layer_with("pathfinder.trap");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    let NodeKind::Path { path, .. } = &mut Arc::make_mut(&mut layer.children_mut().unwrap()[0]).kind else { panic!("a clipping path") };
+    path.subpaths.extend(rect(Rect::new(500.0, 0.0, 550.0, 100.0)).subpaths);
+    layer.appearance.effects.extend([
+        vectorcraft_doc::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 100, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}),
+            visible: true,
+        },
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 200, "copies": 1}), visible: true },
+    ]);
+    let image = Renderer::new().render(&d, 600, 300, Affine::IDENTITY, &RenderOptions::default());
+    for x in [25, 125, 525] {
+        assert!(image.pixel(x, 250)[3] > 0, "the copy or its shadow draws at x {x}");
+    }
+    assert_eq!(drawn_pixels(&image, 150..500, 200..300), 0, "nothing draws between the contours");
+    let mut renderer = Renderer::new();
+    for (x, present) in [(0.0, true), (100.0, true), (300.0, false), (400.0, false), (500.0, true)] {
+        let board = Rect::new(x, 200.0, x + 50.0, 300.0);
+        let on = crate::encode::art_bounds_on(&d, board);
+        assert_eq!(on.is_some(), present, "only artboards near a contour and its shadow have art: {board:?}: {on:?}");
+        assert_eq!(on, renderer.art_bounds_on(&d, board), "both entry points measure {board:?} alike");
+    }
+}
+
+/// A shadow at 0% opacity adds nothing to the bounds of a piece, and a blur of the layer does not
+/// spread its shadow, which ends at x 250.
+#[test]
+fn artboard_bounds_end_where_a_layers_shadow_paints() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let on_boards = |opacity: u32, blur: u32| {
+        let mut d = clipping_layer_with("pathfinder.divide");
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(false);
+        layer.appearance.effects.extend([
+            effect("distort.transform", serde_json::json!({"moveV": 200})),
+            effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": opacity, "mode": "normal"})),
+            effect("blur.gaussian", serde_json::json!({"radius": blur})),
+        ]);
+        let mut renderer = Renderer::new();
+        [0.0, 200.0].map(|x| renderer.art_bounds_on(&d, Rect::new(x, 200.0, x + 50.0, 300.0)))
+    };
+    let [near, shadow] = on_boards(0, 0);
+    assert!(near.is_some_and(|b| b.x1 < 101.0), "the clear shadow adds nothing to the near pieces: {near:?}");
+    assert!(shadow.is_none(), "an artboard where only a clear shadow falls has no art: {shadow:?}");
+    let [near, shadow] = on_boards(100, 20);
+    assert!(near.is_some_and(|b| b.x0 < -29.0), "the blur spreads the pieces: {near:?}");
+    assert!(shadow.is_some_and(|b| b.x1 > 249.0 && b.x1 < 251.0), "the blur leaves the shadow's edge: {shadow:?}");
+}
+
+/// Feather clips the blur listed before it to a piece's outline, and Rasterize with Create Clipping
+/// Mask clips the shadow listed before it. The effects listed after them still reach past the piece.
+#[test]
+fn artboard_bounds_follow_clips_in_a_layers_raster_effect_stack() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let blur = effect("blur.gaussian", serde_json::json!({"radius": 20}));
+    let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let mask = effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true}));
+    for (case, stack, xs, reaches) in [
+        ("blur then Feather", [blur.clone(), feather.clone()], 104..124, false),
+        ("Feather then blur", [feather, blur], 104..124, true),
+        ("shadow then Rasterize", [shadow.clone(), mask.clone()], 200..250, false),
+        ("Rasterize then shadow", [mask, shadow], 200..250, true),
+    ] {
+        let mut d = clipping_layer_with("pathfinder.divide");
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(false);
+        layer.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 200})));
+        layer.appearance.effects.extend(stack);
+
+        let mut renderer = Renderer::new();
+        let image = renderer.render(&d, 600, 300, Affine::IDENTITY, &RenderOptions::default());
+        assert!(image.pixel(75, 250)[3] > 0, "{case}: the moved piece paints");
+        let board = Rect::new(f64::from(xs.start), 200.0, f64::from(xs.end), 300.0);
+        assert_eq!(drawn_pixels(&image, xs, 200..300) > 0, reaches, "{case}: pixels on the board");
+        let bounds = renderer.art_bounds_on(&d, board);
+        assert_eq!(bounds.is_some(), reaches, "{case}: art bounds on the board: {bounds:?}");
+    }
+}
+
+/// A masked Rasterize clips the outer half of the stroke before the layer's shadow is drawn.
+#[test]
+fn artboard_bounds_exclude_the_shadow_of_a_stroke_cut_by_rasterize() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let mut d = clipping_layer_with("pathfinder.divide");
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.set_clips(false);
+    let piece = Arc::make_mut(&mut layer.children_mut().unwrap()[2]);
+    *piece.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 40.0);
+    layer.appearance.effects.extend([
+        effect("distort.transform", serde_json::json!({"moveV": 200})),
+        effect("rasterize", serde_json::json!({"background": "transparent", "clippingMask": true})),
+        effect("stylize.dropShadow", serde_json::json!({"x": 150, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"})),
+    ]);
+
+    let mut renderer = Renderer::new();
+    let image = renderer.render(&d, 800, 300, Affine::IDENTITY, &RenderOptions::default());
+    assert!(image.pixel(745, 250)[3] > 0, "the clipped piece still casts a shadow");
+    assert_eq!(drawn_pixels(&image, 755..765, 225..275), 0, "the cut stroke casts no shadow on the board");
+    let board = Rect::new(755.0, 225.0, 765.0, 275.0);
+    let bounds = renderer.art_bounds_on(&d, board);
+    assert!(bounds.is_none(), "the artboard has no art: {bounds:?}");
+}
+
+/// A symbol instance gives the layer painted bounds but contributes no clipping outline.
+#[test]
+fn feather_reaches_past_a_layer_without_an_outline() {
+    let mut d = Document::new(100.0, 100.0);
+    let piece = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let art = Node::path(d.alloc_id(), rect(piece), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    layer.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "stylize.feather".into(),
+        params: serde_json::json!({"radius": 10}),
+        visible: true,
+    });
+    assert!(crate::effects::clip_outline(layer).is_none());
+
+    let reach = crate::fx::reach_on_sides(&d.symbol_boxes(), &d.layers[0]);
+    assert_eq!(reach(piece), Some(piece.inflate(15.0, 15.0)));
+}
+
+/// A white Rasterize image and Crop Marks make a layer's Pathfinder result count as one box,
+/// including after a Transform on a non-clipping layer. The white image paints the gap between the pieces.
+#[test]
+fn artboard_bounds_measure_effects_around_a_layers_whole_result_as_one_box() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    for (clips, y) in [(true, 0), (false, 200)] {
+        for (id, params, fills) in [("rasterize", serde_json::json!({"background": "white"}), true), ("cropMarks", serde_json::json!({}), false)] {
+            let mut d = clipping_layer_with("pathfinder.divide");
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            layer.set_clips(clips);
+            layer.appearance.effects.push(if clips {
+                effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 5, "blur": 0, "opacity": 100, "mode": "normal"}))
+            } else {
+                effect("distort.transform", serde_json::json!({"moveH": 0, "moveV": 200}))
+            });
+            layer.appearance.effects.push(effect(id, params));
+            let image = Renderer::new().render(&d, 600, y + 100, Affine::IDENTITY, &RenderOptions::default());
+            assert!(image.pixel(75, y + 50)[3] > 0, "{id}, clips={clips}: the piece paints");
+            assert_eq!(image.pixel(325, y + 50)[3] > 0, fills, "{id}, clips={clips}: whether the gap between the pieces is painted");
+            let board = Rect::new(300.0, f64::from(y), 350.0, f64::from(y + 100));
+            let on = crate::encode::art_bounds_on(&d, board);
+            assert!(on.is_some_and(|b| b.x0 < 1.0 && b.x1 > 599.0), "{id}, clips={clips}: the gap is inside the layer's one box: {on:?}");
+            assert_eq!(on, Renderer::new().art_bounds_on(&d, board), "{id}, clips={clips}: both entry points measure the box alike");
+        }
+    }
+}
+
 /// A clip group's own Pathfinder effect does not run, so the group goes on clipping what it holds with
 /// another effect beside it too.
 #[test]
