@@ -622,20 +622,23 @@ fn adds_nothing(earlier: &GlyphRun, later: &GlyphRun, blended: bool) -> bool {
 
 /// For each of the glyphs `waiting`, the index of the last one that repeats it: of those after it at the
 /// same place, one after another, where each [`adds_nothing`] over the one before. Its own index where
-/// none does.
+/// none does. It keeps the glyphs and not their [`GlyphRun`]s, each of which has a paint of its own: the
+/// glyphs may share one long gradient.
 fn last_repeats(waiting: &[SpanGlyph], blended: bool) -> Vec<usize> {
     let mut until: Vec<usize> = (0..waiting.len()).collect();
-    let mut next: HashMap<_, (usize, GlyphRun)> = HashMap::new();
+    let mut next: HashMap<_, (usize, &SpanGlyph)> = HashMap::new();
     for (i, g) in waiting.iter().enumerate().rev() {
         let Some((run, _)) = g.drawing() else { continue };
-        let last = match next.get(&(g.place(), g.strokes())) {
-            Some((last, later)) if adds_nothing(&run, later, blended) => *last,
+        // Another paint is told without drawing the later one again.
+        let alike = next.get(&(g.place(), g.strokes())).filter(|(_, later)| later.paint() == g.paint());
+        let last = match alike {
+            Some((last, later)) if later.drawing().is_some_and(|(later, _)| adds_nothing(&run, &later, blended)) => *last,
             _ => i,
         };
         if let Some(until) = until.get_mut(i) {
             *until = last;
         }
-        next.insert((g.place(), g.strokes()), (last, run));
+        next.insert((g.place(), g.strokes()), (last, g));
     }
     until
 }
