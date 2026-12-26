@@ -2415,6 +2415,30 @@ fn an_envelope_or_a_repeat_with_a_knockout_group_shows_its_overlaps() {
     }
 }
 
+/// The art of a repeat with Knockout Group On is not written as a knockout group, so a blend mode in
+/// it gives no warning about one, also in a group that SVG isolates. A group with the setting does.
+#[test]
+fn a_repeat_with_a_knockout_group_is_not_reported_as_one() {
+    let warning = "blend modes inside some knockout groups do not blend with the art below the group";
+    let r = Rect::new(0.0, 0.0, 20.0, 20.0);
+    for repeat in [false, true] {
+        let mut d = Document::new(60.0, 60.0);
+        let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
+        top.blend = BlendMode::Multiply;
+        let members = vec![red.into(), top.into()];
+        let id = d.alloc_id();
+        let mut n =
+            if repeat { Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(members, 40.0, 40.0))) } else { Node::group(id, members) };
+        n.knockout = vectorcraft_doc::Knockout::On;
+        let mut around = Node::group(d.alloc_id(), vec![n.into()]);
+        around.opacity = 0.5;
+        add(&mut d, yellow);
+        add(&mut d, around);
+        let (warnings, svg) = lost_blends(&d);
+        assert_eq!(warnings.iter().any(|w| w == warning), !repeat, "repeat {repeat}: {warnings:?}\n{svg}");
+    }
+}
+
 /// A pattern's tile is a picture of its own: a knockout group around the object that it paints
 /// doesn't knock out the art of a plain group in the tile.
 #[test]

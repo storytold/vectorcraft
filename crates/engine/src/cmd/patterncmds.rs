@@ -1460,7 +1460,13 @@ impl<'a> RepeatExpansion<'a> {
         if !holds_repeat(art) {
             return Ok(());
         }
-        super::live::settle_knockouts(art, false, &|n| vectorcraft_doc::live::draws_as_one_element(n) && holds_repeat(n));
+        // The Repeats and the envelopes that become their art below. Other live objects stay as they
+        // are, also those with a Repeat in their opacity mask only.
+        super::live::settle_knockouts(art, false, &|n| match &n.kind {
+            NodeKind::Repeat(_) => true,
+            NodeKind::Envelope { content, .. } => content.iter().any(|member| holds_repeat(member)),
+            _ => false,
+        });
         self.expand_settled(d, art, (clipping, solid), label)
     }
 
@@ -1884,6 +1890,38 @@ mod expansion_tests {
             });
             assert!(own > 1, "group: {on_group}, repeat: {on_repeat}, {own} copies");
             assert_eq!(characters, if on_group || on_repeat { 0 } else { own }, "group: {on_group}, repeat: {on_repeat}");
+        }
+    }
+
+    /// An envelope around a nested Repeat becomes a group with Knockout Group Off, as its parts never
+    /// knock each other out. One with a Repeat in its opacity mask only stays live and keeps On.
+    #[test]
+    fn a_nested_repeat_leaves_the_knockout_of_an_envelope_that_stays_live() {
+        use vectorcraft_doc::Knockout;
+        for in_mask in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let square = |doc: &mut Document| Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look.clone()));
+            let source = square(&mut doc);
+            let grid = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![source], 2.0, 2.0)));
+            let (content, mask) = if in_mask { (square(&mut doc), Some(grid)) } else { (Arc::new(grid), None) };
+            let envelope = NodeKind::Envelope {
+                content: vec![content],
+                kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let mut art = Node::new(doc.alloc_id(), envelope);
+            art.knockout = Knockout::On;
+            if let Some(mask) = mask {
+                art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            }
+            RepeatExpansion::new(&mut HashSet::new()).expand_nested(&mut doc, &mut art, "Test").unwrap();
+            assert!(!holds_repeat(&art), "in the mask: {in_mask}");
+            assert_eq!(matches!(art.kind, NodeKind::Envelope { .. }), in_mask);
+            assert_eq!(art.knockout, if in_mask { Knockout::On } else { Knockout::Off }, "in the mask: {in_mask}");
         }
     }
 
