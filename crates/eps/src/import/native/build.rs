@@ -321,8 +321,10 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     leave_later_frames(&infos, &broken, &mut stories);
     let made = make_slots(&infos, &stories, template, structure.to_doc, &mut read.notes, |_| false);
     // Page type goes into no empty frame of data VectorCraft wrote ([`slot_content`]).
+    // This only asks whether the slot is one, so what the frame leaves out isn't noted.
     let empty = |info: &SlotInfo, story: &Story| {
-        structure.symbols_own_size && template.is_some_and(|t| blank_frame(info, story, t, structure.to_doc).is_some())
+        let mut unused = super::plan::TypeNotes::default();
+        structure.symbols_own_size && template.is_some_and(|t| blank_frame(info, story, t, structure.to_doc, &mut unused).is_some())
     };
     infos.iter().zip(&stories).zip(&made).all(|((i, s), m)| s.as_deref().is_some_and(|s| m.is_some() || empty(i, s)))
 }
