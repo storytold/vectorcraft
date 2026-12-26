@@ -583,6 +583,10 @@ pub struct UiState {
     /// Used until the shared window store has recorded the main window.
     #[serde(rename = "window", skip_serializing)]
     pub legacy_window: Option<LegacyWindow>,
+    /// No interface state was saved before this start, so nothing in the app is news to the user
+    /// ([`crate::whats_new::show`]). Never written, and false in a state read from a file.
+    #[serde(default, skip)]
+    pub(crate) first_start: bool,
     pub brightness: Brightness,
     /// The panel arrangement: docks, floating windows, closed panels and where each goes back. One
     /// `Arc` the dock area keeps across frames; writers change it through `Arc::make_mut`.
@@ -1811,6 +1815,7 @@ impl Default for UiState {
         Self {
             legacy_language: None,
             legacy_window: None,
+            first_start: true,
             brightness: Brightness::MediumDark,
             dock_workspace: std::sync::Arc::new(crate::panel_docking::default_workspace(&[])),
             float_rects: Default::default(),

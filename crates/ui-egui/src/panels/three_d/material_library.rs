@@ -324,7 +324,9 @@ pub(super) fn refresh(app: &mut VectorcraftApp) {
 }
 
 pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(st) = app.session.active() else { return };
+    let Some(st) = app.session.active() else {
+        return crate::panels::empty_state(ui, "dc-cube", tl!("No document"), tl!("Open a document to use its materials."));
+    };
     let drawing = (st.uid, st.reverts);
     let doc = st.doc.clone();
     let selected = !st.selection.objects.is_empty();

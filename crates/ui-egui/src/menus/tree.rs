@@ -914,6 +914,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("VectorCraft on GitHub", "help.github"),
                 Sep,
                 c("VectorCraft Help…", "help.discover"),
+                c("What's New…", "help.whatsNew"),
                 c("Safe Mode…", "help.safeMode"),
                 c("Copy Troubleshooting Info", "help.copyTroubleshootingInfo"),
                 Sep,

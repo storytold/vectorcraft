@@ -10,6 +10,7 @@ use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
 use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
+use craft::ui::patterns::whats_new::WhatsNewButton;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Frame, MacInset, Title, TitleBar};
@@ -62,20 +63,23 @@ enum Trailing {
     Discord,
     /// The search icon that opens the command palette.
     Search,
+    /// The bell that opens What's New, with a dot while it has unread entries.
+    WhatsNew,
     /// The workspace switcher.
     Switcher,
 }
 
 impl Trailing {
     /// The controls in the order they are drawn.
-    const SHOWN: [Trailing; 4] = [Trailing::Discord, Trailing::Search, Trailing::Safe, Trailing::Switcher];
+    const SHOWN: [Trailing; 5] = [Trailing::Discord, Trailing::Search, Trailing::WhatsNew, Trailing::Safe, Trailing::Switcher];
 
-    /// The rank the bar gives it up in, lowest first: Discord, then the search. Each is also in a menu, so a hidden one
-    /// goes nowhere. Safe Mode and the switcher always show.
+    /// The rank the bar gives it up in, lowest first: Discord, then What's New, then the search. Each is also in a menu,
+    /// so a hidden one goes nowhere. Safe Mode and the switcher always show.
     fn rank(self) -> Option<u8> {
         match self {
             Trailing::Discord => Some(1),
-            Trailing::Search => Some(2),
+            Trailing::WhatsNew => Some(2),
+            Trailing::Search => Some(3),
             Trailing::Safe | Trailing::Switcher => None,
         }
     }
@@ -94,6 +98,7 @@ impl Trailing {
             Trailing::Search => {
                 IconButton::command(IconId::new("search"), PALETTE).label(tl!("Search commands")).show(ui);
             }
+            Trailing::WhatsNew => WhatsNewButton::new(crate::whats_new::listed(app)).show(ui),
             // PLAN: assumed `crate::workspaces::switcher(app: &mut VectorcraftApp, ui: &mut Ui)` (chrome-w14's `WorkspaceSwitcher`).
             Trailing::Switcher => crate::workspaces::switcher(app, ui),
         }
@@ -201,7 +206,7 @@ fn centered_buttons_frame(app: &VectorcraftApp, ctx: &egui::Context) -> Option<F
 }
 
 /// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
-/// the search and the workspace switcher at the end. The title bar draws
+/// the search, What's New and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
 /// menu bar, where the bar has the room the menus leave.
 pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
