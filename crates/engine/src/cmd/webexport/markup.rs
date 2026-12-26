@@ -661,9 +661,10 @@ impl<'a> Writer<'a> {
         };
         let text = &self.html[self.at..self.at + len];
         if !raw {
-            // In XML, a whole CDATA section is the field's text.
-            if self.pass == Pass::KeepSlash && is_section(text.trim()) {
-                self.out.push_str(text);
+            // XML reads a CDATA section as text of the field.
+            if self.pass == Pass::KeepSlash && has_only_sections(text) {
+                let lower = &self.lower[self.at..self.at + len];
+                self.out.push_str(&Writer::new(text, lower, Pass::KeepSlash, true).write()?);
                 self.at += len;
                 return Ok(());
             }
@@ -700,9 +701,14 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Whether `text` is one CDATA section.
-fn is_section(text: &str) -> bool {
-    text.strip_prefix("<![CDATA[").and_then(|section| section.split_once("]]>")).is_some_and(|(_, after)| after.is_empty())
+/// Whether `text` has CDATA sections and no other markup.
+fn has_only_sections(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(i) = rest.find('<') {
+        let Some((_, after)) = rest[i..].strip_prefix("<![CDATA[").and_then(|section| section.split_once("]]>")) else { return false };
+        rest = after;
+    }
+    rest.len() < text.len()
 }
 
 /// Whether the content of the element `name` of the namespace `space`, which `tag` opens, is HTML although the element is
@@ -838,7 +844,7 @@ mod tests {
             "<p><b><div>x</div></b></p>",
             "<a id=\"b\"/>c",
             "<!-- a - b --><![CDATA[a < b]]><?php echo 1 > 2 ?>",
-            "<textarea><![CDATA[a < b]]></textarea>",
+            "<textarea>a &amp; <![CDATA[a < b]]> c</textarea>",
             "<script type=\"text/javascript\">//<![CDATA[\nif (a < b && c) x();\n//]]></script>",
             "<script>if (a &lt; b) f();</script>",
             "<iframe src=\"a.html\"><p>No frames</p></iframe>",
