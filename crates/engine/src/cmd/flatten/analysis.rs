@@ -3039,6 +3039,7 @@ mod tests {
             let mut out = OutlinedInPlace { wrap_dropped: false, id: text.id, painted: vec![], moved: None };
             outline_parts(&mut d, &mut separated, &text, &|_, _| None, &|_| {}, &mut out);
             assert_eq!(out.wrap_dropped, costly_region);
+            assert_eq!(out.painted.len(), 1);
             assert!(out.painted.iter().all(|n| n.extras().wrap.is_none()));
             assert!(
                 out.painted.iter().all(|n| vectorcraft_doc::text::wrap_outline_units(n) > vectorcraft_doc::text::MAX_TAKEN_WRAP),
