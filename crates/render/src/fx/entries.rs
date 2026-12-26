@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use vectorcraft_doc::SymbolBoxes;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
-use super::renderer::PlacedOutline;
+use super::renderer::{PlacedOutline, SymbolRepeats};
 use super::work::{ImageCharge, RasterCharge, RasterWork, ShortShadow};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
@@ -19,6 +19,9 @@ pub(super) struct Content<'a> {
     pub(super) node: &'a Node,
     /// The `Arc` holding `node`, when known: cached rasters keep it and match it by identity.
     pub(super) owner: Option<&'a Arc<Node>>,
+    /// How the shadows and glows of the object charge the symbols they draw again. `None` when there
+    /// are no shadows or glows to charge.
+    pub(super) instance: Option<SymbolRepeats>,
     /// First shadow-cache slot of these effects (`None`: don't cache).
     pub(super) cache: Option<usize>,
     /// Document-space bounds of the painted content.
@@ -381,7 +384,7 @@ pub(super) struct Shadow {
     /// rect it was made for, in this frame's device pixels ([`ViewCrop::served`]).
     pub(super) cropped: Option<Rect>,
     /// [`RasterCharge::left_out_at`] of its silhouette.
-    pub(super) left_out_at: Option<(u64, u64)>,
+    pub(super) left_out_at: Option<(u64, u64, u64)>,
 }
 
 impl ShadowEntry {
@@ -578,6 +581,12 @@ impl Reads {
     /// Does the content show symbol or pattern art?
     pub(crate) fn shows_definitions(self) -> bool {
         self.symbols || self.patterns
+    }
+
+    /// Can drawing the content charge symbol art to the frame? A placed document can show symbols of
+    /// its own.
+    pub(super) fn can_draw_symbols(self) -> bool {
+        self.symbols || self.holds_placed_documents
     }
 
     /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,

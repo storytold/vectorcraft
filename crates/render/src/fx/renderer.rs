@@ -21,7 +21,7 @@ use super::raster::{
     pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, tile_raster_side, tile_scale,
     transparent_bitmap,
 };
-use super::work::ShortShadow;
+use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
@@ -39,8 +39,8 @@ const PLACEMENT_SLOT_SHIFT: u32 = 20;
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
-/// What the placements of a [`effects::placed_image_group`], or of type or an image that a Rasterize
-/// image is made of, share while they are drawn, if anything.
+/// What the placements of a [`effects::placed_image_group`], or of type, an image or a symbol instance
+/// that a Rasterize image is made of, share while they are drawn, if anything.
 #[derive(Default)]
 struct GroupImages {
     /// The image that its Rasterize effect makes.
@@ -51,12 +51,29 @@ struct GroupImages {
     group: bool,
 }
 
+/// The draws of an object and of the shadows and glows around it, which show the symbols in it again
+/// ([`Renderer::draw_symbol_repeat`]).
+#[derive(Clone, Copy)]
+pub(super) struct SymbolRepeats {
+    /// Whether they charge the symbols in the object to the frame once.
+    pub(super) once: bool,
+    /// Whether the object is in the draws of another one whose symbols are charged once.
+    pub(super) nested: bool,
+    /// The own objects of a symbol instance, prepaid for its visible draw. Zero when the content
+    /// charges its instances directly.
+    pub(super) own: u64,
+    /// The frame's symbol total before any of the draws.
+    pub(super) start: u64,
+    /// Whether all of them are in one band of a Rasterize image.
+    in_band: bool,
+}
+
 /// What [`Renderer::draw_fx_group`] draws.
 #[derive(Clone, Copy)]
 enum FxDraw {
     /// An object whose own image no Transform effect places.
     Object,
-    /// Type or an image, in one of the places of its image ([`Renderer::draw_staged`]).
+    /// Type, an image or a symbol instance, in one of the places of its image ([`Renderer::draw_staged`]).
     Stage,
     /// A [`effects::placed_image_group`].
     Group,
@@ -157,6 +174,16 @@ fn measure_shape_bounds(symbols: &SymbolBoxes, node: &Node) -> Option<Rect> {
     drawn_bounds(symbols, node)
 }
 
+/// The most objects that the art of `a` can take of the frame's symbol budget
+/// ([`Renderer::charge_fx_instance`]). `None` when `a` is no symbol instance.
+fn fx_instance_objects(symbols: &SymbolBoxes, a: &Node) -> Option<u64> {
+    let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return None };
+    Some(symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
+        Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
+        None => s.art.count() as u64,
+    }))
+}
+
 /// The art of the symbol that `n` shows, when it is an instance of a symbol of the document.
 fn shown_symbol<'a>(symbols: &SymbolBoxes<'a>, n: &Node) -> Option<&'a Arc<Node>> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
@@ -228,8 +255,9 @@ impl Renderer {
         let interacting = f.opts.interacting;
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
-        // The least stroke width in the silhouette follows the full-size frame's pixels.
-        let inputs = self.raster_inputs(f, n, reads).with(f.coarser.to_bits());
+        // The least stroke width in the silhouette follows the full-size frame's pixels, and what the
+        // symbols in it charged depends on how many objects around it share a charge between their draws.
+        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.can_draw_symbols().then_some(self.repeat_levels)));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let tile_side = self.tile_side;
@@ -773,7 +801,7 @@ impl Renderer {
     /// each of `maps`, the Transform effects after that Rasterize effect, the lowest first: its art
     /// and its image, on the image's own pixel grid, move with each map. A map that flattens the
     /// art leaves nothing to draw. `shape` is a path's own path with its fill rule, and `None` for
-    /// type and images; with `kept`, `stage` is kept across frames and so are the geometry and
+    /// type, images and symbol instances; with `kept`, `stage` is kept across frames and so are the geometry and
     /// rasters drawn for it. With more than one map, the image is made once for all of them
     /// ([`Kept::for_placements`]), and so are the images placed in it that charge no symbols and no
     /// band pixels, outside Rasterize bands ([`PlacedImages`]); each placement keeps its own rasters
@@ -830,20 +858,24 @@ impl Renderer {
         }
     }
 
-    /// Draw type or an image `a` with its Rasterize image in the places that the Transform effects
-    /// after it put it in. `false`, with nothing drawn, when no Transform effect places an image of
-    /// `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its
-    /// document.
+    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform
+    /// effects after it put it in. `false`, with nothing drawn, when no Transform effect places an image
+    /// of `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its document.
     fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
         if !stages_art(a) {
             return false;
         }
         let Some(stage) = self.rasterize_stage_of(f, a, cache.then(|| a.clone())) else { return false };
+        let previous = self.fx_stage_instance;
+        if matches!(a.kind, NodeKind::SymbolInstance { .. }) {
+            self.fx_stage_instance = Some(a.id);
+        }
         self.draw_staged(ctx, f, stage, None);
+        self.fx_stage_instance = previous;
         true
     }
 
-    /// Draw `stage`, type or an image that a Rasterize image is made of, in one of the places of that
+    /// Draw `stage`, type, an image or a symbol instance that a Rasterize image is made of, in one of the places of that
     /// image ([`Self::draw_staged`]): its art with its raster effects, or the images that earlier
     /// Transform effects place in it with the raster effects around them
     /// ([`effects::placed_image_group`]). With `kept`, `stage` is kept across frames.
@@ -1037,6 +1069,7 @@ impl Renderer {
         let content = Content {
             node: n,
             owner: None,
+            instance: None,
             cache: Some(slot),
             reach,
             object: reach,
@@ -1098,7 +1131,13 @@ impl Renderer {
         {
             return self.draw_crossed_placed(ctx, f, p);
         }
-        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) || !self.charge_fx_instance(f.symbols, a) {
+        if shown_symbol(f.symbols, a).is_some_and(|art| self.is_in_symbol_art(art)) {
+            return;
+        }
+        let charged = matches!(a.kind, NodeKind::SymbolInstance { .. }) && self.fx_stage_instance == Some(a.id);
+        // Charge a symbol instance once for all the places its image is drawn in, and for all the
+        // shadows and glows around them. Without room for it, neither it nor they are drawn.
+        if !charged && !self.charge_fx_instance(f.symbols, a) {
             return;
         }
         // A path whose Transform effects after its Rasterize effect hold options that reach its
@@ -1107,7 +1146,13 @@ impl Renderer {
         if !f.opts.outline
             && let Some((group, kept)) = self.placed_group_of(a, cache.then(|| a.clone()))
         {
-            return self.draw_placed_group(ctx, f, &group, kept);
+            let previous = self.fx_stage_instance;
+            if matches!(a.kind, NodeKind::SymbolInstance { .. }) {
+                self.fx_stage_instance = Some(a.id);
+            }
+            self.draw_placed_group(ctx, f, &group, kept);
+            self.fx_stage_instance = previous;
+            return;
         }
         if !f.opts.outline
             && let NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } = &a.kind
@@ -1125,8 +1170,8 @@ impl Renderer {
     /// The art of `a` and the raster effects around it ([`Self::draw_object_fx_art`]). `draws` tells
     /// what `a` is.
     fn draw_fx_group(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, draws: FxDraw) {
-        // One of several placements of the image that the Rasterize effect of a group, of type or of
-        // an image makes ([`Self::draw_placed_group`], [`Self::draw_staged_art`]). What a group holds
+        // One of several placements of the image that the Rasterize effect of a group, of type, of an
+        // image or of a symbol instance makes ([`Self::draw_placed_group`], [`Self::draw_staged_art`]). What a group holds
         // is not one of them, but holds the images that they share.
         let (image, inside) = (self.fx_placement.take(), self.fx_placed.take());
         let images = match draws {
@@ -1167,7 +1212,13 @@ impl Renderer {
             });
             let (made, warnings) = FxArtWarnings::capture(|| match source {
                 Some((symbols, source)) => {
-                    let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
+                    let mut source = source.clone();
+                    // The Transform effects that place an image of the instance do not move its art.
+                    if let Some(marks) = &a.extras().image_marks {
+                        source.appearance.effects = a.appearance.effects.clone();
+                        source.extras_mut().image_marks = Some(marks.clone());
+                    }
+                    let original = self.make_fx_art(symbols, &Arc::new(source));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
@@ -1194,8 +1245,8 @@ impl Renderer {
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With
-    /// `placed`, `a` is a [`effects::placed_image_group`], or type or an image in one of the places of
-    /// its image.
+    /// `placed`, `a` is a [`effects::placed_image_group`], or type, an image or a symbol instance in one
+    /// of the places of its image.
     fn draw_made_fx_art(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool, art: &Arc<Node>, placed: Option<GroupImages>) {
         // Restore COLR foregrounds from source paints after the same live adjustments,
         // including adjustments inherited from a containing group or symbol instance.
@@ -1271,17 +1322,21 @@ impl Renderer {
                         None => rasterizes.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
-                // A symbol's art can change while the instance doesn't: no cached shadows.
-                let cache = (cache && !matches!(a.kind, NodeKind::SymbolInstance { .. })).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
+                // A symbol's art can change while the instance doesn't: no cached shadows, nor any of
+                // the group that an image of an instance is placed in.
+                let shows_symbol = matches!(a.kind, NodeKind::SymbolInstance { .. }) || (group && crate::node_checks::holds_instance(a));
+                let cache = (cache && !shows_symbol).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
                 // Rasterize's bounds hold the brush art already, and so does the reach of placed images.
                 let reach = match bounds {
                     Some(b) => reach.union(b),
                     None if measured.is_some() => reach,
                     None => with_brush_art(f.symbols, art, reach),
                 };
+                let repeats = self.symbol_repeats(f.symbols, a, &rfx);
                 let content = Content {
                     node: a,
                     owner: Some(a),
+                    instance: repeats,
                     cache,
                     reach,
                     object: reach,
@@ -1291,11 +1346,24 @@ impl Renderer {
                     kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
                 };
+                let outer_charge = repeats.map(|_| std::mem::take(&mut self.repeat_charge));
+                let outer_casting = std::mem::replace(&mut self.fx_casting, false);
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
-                    r.draw_fx_art(c, fr, a, art);
+                    match &repeats {
+                        Some(repeats) => r.draw_symbol_repeat(repeats, |r| r.draw_fx_art(c, fr, a, art)),
+                        None => r.draw_fx_art(c, fr, a, art),
+                    }
                     r.fx_placed = None;
                 });
+                self.fx_casting = outer_casting;
+                if let Some(repeats) = repeats.filter(|repeats| repeats.once) {
+                    let charge = self.repeat_charge.most.saturating_add(self.repeat_charge.past_limit);
+                    self.symbol_nodes = self.symbol_nodes.min(repeats.start.saturating_add(charge));
+                }
+                if let Some(charge) = outer_charge {
+                    self.repeat_charge = charge;
+                }
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_fx_art(ctx, f, a, art),
@@ -1311,11 +1379,12 @@ impl Renderer {
     /// can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), since the art made for the
     /// instance ([`Self::fx_art`]) does not tell how many it holds. True for any other object.
     pub(crate) fn charge_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
-        let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return true };
-        let count = symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
-            Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
-            None => s.art.count() as u64,
-        });
+        fx_instance_objects(symbols, a).is_none_or(|count| self.charge_fx_objects(count))
+    }
+
+    /// Whether the frame has room for `count` objects of a symbol instance, which are charged to its
+    /// symbol budget.
+    fn charge_fx_objects(&mut self, count: u64) -> bool {
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         if room {
@@ -1325,6 +1394,78 @@ impl Renderer {
         }
         self.symbol_nodes = used;
         room
+    }
+
+    /// The draws of `a` that the shadows and glows in `rfx` repeat ([`Self::draw_symbol_repeat`]).
+    /// Returns `None` without a Drop Shadow or an Outer Glow. An Inner Glow follows the outline of `a`
+    /// and draws none of its symbols. The draws share a symbol charge within [`MAX_REPEAT_LEVELS`]
+    /// nested objects, also when `a` is in the art of a symbol that another such object shows. Each
+    /// level doubles the draws that share a charge.
+    pub(super) fn symbol_repeats(&self, symbols: &SymbolBoxes, a: &Node, rfx: &[RasterFx]) -> Option<SymbolRepeats> {
+        if !rfx.iter().any(RasterFx::is_below) {
+            return None;
+        }
+        let once = self.repeat_levels < MAX_REPEAT_LEVELS;
+        let nested = once && self.repeat_levels > 0;
+        // The member of the group of a placed image has the id of the instance.
+        let staged = || {
+            let instance = self.fx_stage_instance?;
+            a.children()?.iter().find(|n| n.id == instance)
+        };
+        let own = fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0);
+        let (start, in_band) = (self.symbol_nodes, self.rasterize_band.is_some());
+        Some(SymbolRepeats { once, nested, own, start, in_band })
+    }
+
+    /// Run `draw`, one of `repeats`: the object itself, or, while [`Self::fx_casting`], its art again for a
+    /// shadow or glow. The own objects of an instance are charged before the first of them. What a shadow
+    /// or glow draws is counted in [`Self::repeat_symbol_nodes`], also in the bands of a Rasterize image.
+    /// One without room there is charged to the frame as other art is, and leaves out what does not fit.
+    /// With [`SymbolRepeats::nested`] it shows no symbols instead, since every level could spend the
+    /// room of the frame twice.
+    ///
+    /// With [`SymbolRepeats::once`], the other draws start from the symbol total before the first of
+    /// them: they all find the same room for symbols, and the frame is charged for the one that takes
+    /// the most. Draws culled to different areas, as the one an offset shadow is cast by, can each hold
+    /// a symbol that the others leave out.
+    fn draw_symbol_repeat(&mut self, repeats: &SymbolRepeats, draw: impl FnOnce(&mut Self)) {
+        let casting = self.fx_casting;
+        if !repeats.once && (!casting || repeats.own == 0) {
+            draw(self);
+            return;
+        }
+        let past_limit = casting && self.passes_repeat_limit(repeats);
+        let now = self.symbol_nodes;
+        let outer = self.repeat_levels;
+        self.repeat_levels += usize::from(repeats.once);
+        let counted = self.repeat_symbol_nodes;
+        if casting && !past_limit {
+            self.hold_symbol_repeat(repeats.own);
+        }
+        if past_limit && repeats.nested {
+            self.draw_without_symbol_room(repeats.own, draw);
+        } else if past_limit {
+            if self.charge_fx_objects(repeats.own) {
+                draw(self);
+            }
+            self.charge_repeat_past_limit(self.symbol_nodes.saturating_sub(now));
+        } else if repeats.once {
+            self.symbol_nodes = repeats.start;
+            draw(self);
+            let drawn = self.symbol_nodes.saturating_sub(repeats.start);
+            if casting {
+                self.count_symbol_repeat(counted, drawn);
+            }
+            self.repeat_charge.most = self.repeat_charge.most.max(drawn);
+            // The bands of an image are limited by what each of them draws ([`Self::rasterize_bands`]).
+            let bands = self.rasterize_band.is_some() && !repeats.in_band;
+            // The visible draw is never left out, so with the casts charged to the frame it can take the
+            // last of the room and more.
+            self.symbol_nodes = if bands { now.saturating_add(drawn) } else { self.repeat_charge.frame_symbols(repeats.start, now) };
+        } else {
+            draw(self);
+        }
+        self.repeat_levels = outer;
     }
 
     /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
@@ -1758,6 +1899,7 @@ impl Renderer {
         if !rfx.is_empty() && f.reject_patch() {
             return;
         }
+        let casting = self.fx_casting;
         // Only the last MAX_RASTERIZE Rasterize effects are drawn.
         let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
         let capped: Vec<RasterFx>;
@@ -1844,6 +1986,7 @@ impl Renderer {
                 let inner = Content {
                     node: content.node,
                     owner: content.owner,
+                    instance: content.instance,
                     cache: None,
                     reach: content.reach,
                     object: content.object,
@@ -1859,6 +2002,7 @@ impl Renderer {
                 let outer = Content {
                     node: content.node,
                     owner: content.owner,
+                    instance: content.instance,
                     cache: content.cache.filter(|_| !over),
                     reach,
                     object: content.object,
@@ -1887,12 +2031,23 @@ impl Renderer {
                     // Darkness shades the finished Bitmap (black and transparent), never the colors deciding its cutoff.
                     let frame = Frame { ink: if bitmap { ink.base() } else { ink }, ..*fr };
                     let drawn = colors(r, &frame);
-                    if inner.kept.is_none() || drawn == own {
+                    if inner.kept.is_none() {
                         return r.raster_fx(c, &frame, &inner, before, false, paint);
+                    }
+                    if drawn == own {
+                        // The content uses this same image, so making it counts as drawing the content.
+                        let outer_casting = std::mem::replace(&mut r.fx_casting, casting);
+                        r.raster_fx(c, &frame, &inner, before, false, paint);
+                        r.fx_casting = outer_casting;
+                        return;
                     }
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
+                            if r.fx_casting && inner.instance.is_some_and(|repeats| r.leaves_out_symbol_repeat(&repeats)) {
+                                r.note_symbol_left_out();
+                                return;
+                            }
                             let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px, f.coarser)), tile_side));
                             recolored.push((drawn, image.clone()));
                             image
@@ -1942,9 +2097,13 @@ impl Renderer {
                 && rfx.iter().any(reads_whole_color)
                 && rfx.iter().any(|fx| matches!(fx, RasterFx::DropShadow { darkness: Some(_), .. }))
         });
-        let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| match plates {
-            Some(plates) => r.paint_on_plates(c, fr, plates, paint),
-            None => paint(r, c, fr),
+        let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| {
+            let outer_casting = std::mem::replace(&mut r.fx_casting, true);
+            match plates {
+                Some(plates) => r.paint_on_plates(c, fr, plates, paint),
+                None => paint(r, c, fr),
+            }
+            r.fx_casting = outer_casting;
         };
         let cast: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame) = &mut cast;
         for (i, fx) in rfx.iter().enumerate().filter(|(_, x)| x.is_below()) {
@@ -2039,7 +2198,9 @@ impl Renderer {
                         c.push_layer(None, Some(peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut)), None, None, None);
                     }
                     // The glow is cast by the pixels' alpha alone (the filter takes no color from them).
+                    let outer_casting = std::mem::replace(&mut r.fx_casting, true);
                     paint(r, c, &Frame { opts: solid.as_ref().unwrap_or(fr.opts), ..*fr });
+                    r.fx_casting = outer_casting;
                     if !*center {
                         c.pop_layer();
                     }

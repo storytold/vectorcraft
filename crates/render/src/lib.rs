@@ -317,6 +317,13 @@ pub struct Renderer {
     /// While the placements of a path's Rasterize image are drawn: what is made of the path once for
     /// all of them.
     fx_places: Option<std::rc::Rc<fx::StagePlaces>>,
+    /// The symbol instance already charged to the frame, while its Rasterize stage or the group its
+    /// image is placed in is drawn. `None` inside its symbol's art.
+    fx_stage_instance: Option<NodeId>,
+    /// How many objects whose shadows, glows and own draw charge the symbols in them once are being
+    /// drawn, one in another or in the art of a symbol that another one shows: at most
+    /// `MAX_REPEAT_LEVELS`.
+    repeat_levels: usize,
     /// Per [`effects::placed_image_group`] that `fx_stages` keeps, keyed by `Arc` identity: what the
     /// raster effects on it paint around.
     fx_reach: PtrMap<usize, fx::PlacedReach>,
@@ -485,6 +492,14 @@ pub struct Renderer {
     band_extra_symbol_nodes: u64,
     /// Image-stack work ([`Self::stack_budget`]) charged to repeated and discarded Rasterize bands in this frame.
     band_extra_stack_work: u64,
+    /// Objects of symbol art that shadows and glows draw again in this frame without charging
+    /// `symbol_nodes`, up to [`vectorcraft_doc::MAX_SYMBOL_NODES`]. A draw that starts below the limit
+    /// can pass it by the symbols it holds. Nested draws can each do so ([`Self::repeat_levels`]).
+    repeat_symbol_nodes: u64,
+    /// What the raster effects of the object being drawn charged the frame for the symbols in it.
+    repeat_charge: fx::RepeatCharge,
+    /// The content of raster effects is drawn to cast a shadow or glow around it, not as itself.
+    fx_casting: bool,
     /// Source pixels reserved for Rasterize band plans in this frame or ink pass, those of its
     /// shared draws included.
     band_pixels: fx::BandPixels,
