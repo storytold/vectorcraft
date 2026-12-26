@@ -2043,9 +2043,9 @@ impl Writer<'_> {
         let art = self.eps_page.or_else(drawn);
         let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
         let no_page = Some(Rect::new(f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::INFINITY));
-        // Images written as their drawn look take no check ([`Self::shape_check_left`]).
+        // Images written as their drawn look take no check ([`Self::check_left`]).
         let shapes = self.image_effects == ImageEffects::All;
-        let compared_image = |n: &&Arc<Node>| warped_image(n) || (shapes && shaped_image(n));
+        let compared_image = |n: &&Arc<Node>| (warped_image(n) || (shapes && shaped_image(n))) && !n.appearance.effects.iter().any(warp_map_changes);
         let on_no_page = |n: &Node| crate::import::transform_copies(&n.appearance) > 0;
         let images = self.styled.values().filter(compared_image);
         let mut others: Vec<Option<Rect>> = images.map(|n| if on_no_page(n) { no_page } else { reach(n) }).collect();

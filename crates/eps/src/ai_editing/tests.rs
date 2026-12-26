@@ -12911,6 +12911,45 @@ fn warped_type_that_is_not_compared_leaves_room_for_the_rest() {
     assert_eq!(typed, [Some("Last")]);
 }
 
+/// Images with a Warp of the earlier map, written as their drawn look, leave the reader's checks to
+/// type with a Warp, however many they are.
+#[test]
+fn images_with_a_warp_of_the_earlier_map_leave_the_checks_to_warped_type() {
+    // GUARDS: a check was set aside for each such image, and the type was written as its outlines.
+    let mut doc = one_swatch_document(200.0, 100.0);
+    for _ in 0..crate::import::ENVELOPE_CHECKS {
+        let image = warped_photo(&mut doc, vec![earlier_warp("warp.flag", serde_json::json!({"bend": 40.0}))]);
+        put(&mut doc, image);
+    }
+    let mut n = label(&mut doc, 60.0, 60.0, "Kept");
+    n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+    put(&mut doc, n);
+    let (_, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::EARLIER_WARPS), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+}
+
+/// Images whose Transforms make copies take one of the reader's checks each, before type with a Warp
+/// does: beside as many as there are checks, the type is written as its outlines, with the warning.
+#[test]
+fn images_with_transforms_take_their_checks_before_warped_type() {
+    // GUARDS: the save counted only images with one Warp, and wrote type live that the reader has
+    // no check left for.
+    for (images, outlined) in [(crate::import::ENVELOPE_CHECKS, true), (crate::import::ENVELOPE_CHECKS - 1, false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        for _ in 0..images {
+            let image = warped_photo(&mut doc, vec![fx("distort.transform", serde_json::json!({"moveH": 5.0, "copies": 1}))]);
+            put(&mut doc, image);
+        }
+        let mut n = label(&mut doc, 60.0, 60.0, "Last");
+        n.appearance.effects = vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))];
+        put(&mut doc, n);
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::TYPE), outlined, "{images}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::WARPED_IMAGES), "{images}: {warnings:?}");
+    }
+}
+
 /// Type with a Warp takes one of the reader's checks, as envelopes and images with a Warp do: past
 /// them it is written as its outlines, with the warning, and what was written live opens live. The
 /// envelopes keep their checks whether they are above the type or below it.
