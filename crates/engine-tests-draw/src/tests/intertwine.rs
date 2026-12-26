@@ -1319,6 +1319,20 @@ fn art_brought_out_of_a_member_is_refused_when_it_cannot_be_intertwined() {
     assert_eq!(kids(&s, g)[..3], [a, b, masked]);
 }
 
+/// Delete Symbol is refused when an Intertwine group in another symbol's art can't hold the art of
+/// the instance there.
+#[test]
+fn deleting_a_symbol_is_refused_when_its_art_cannot_be_intertwined_in_another_symbol() {
+    let mut s = session();
+    let repeat = repeat_at(&mut s, 20.0);
+    let instance = id_of(&s.execute("symbol.new", &json!({"ids": [repeat.0], "name": "Tiles"})).unwrap());
+    let (g, ..) = intertwined(&mut s);
+    s.execute("node.move", &json!({"id": instance.0, "parent": g.0})).unwrap();
+    s.execute("symbol.new", &json!({"ids": [g.0], "name": "Woven"})).unwrap();
+    refused(&mut s, "symbol.delete", json!({"name": "Tiles"}), "a Repeat");
+    s.execute("symbol.delete", &json!({"name": "Tiles", "expandInstances": false})).unwrap();
+}
+
 /// A placed document in an Intertwine group becomes its art only when the group can hold the art:
 /// where it is a member, and in the art of a symbol made from the group.
 #[test]

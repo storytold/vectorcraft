@@ -4132,6 +4132,40 @@ fn deleting_a_symbol_leaves_no_instance_in_pattern_or_brush_art() {
     assert!(d.patterns.iter().all(|p| !p.art.is_empty()), "the tile keeps the expanded art");
 }
 
+/// Delete Symbol reaches the instances in opacity masks: on an object of a symbol that stays, and on
+/// an object of a layer.
+#[test]
+fn deleting_a_symbol_leaves_no_instance_in_opacity_masks() {
+    for (expand, nested) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = session();
+        let masked = rect(&mut s, 20.0, 20.0, 60.0, 60.0);
+        rect(&mut s, 30.0, 30.0, 20.0, 20.0);
+        let inst = symbol_of_selection(&mut s, "Inner");
+        select(&mut s, &[masked, inst]);
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        if nested {
+            symbol_of_selection(&mut s, "Outer");
+        }
+        s.execute("symbol.delete", &json!({"name": "Inner", "expandInstances": expand})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let (mut masks, mut paths, mut left) = (0, 0, 0);
+        let mut look = |root: &Node| {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                left += usize::from(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Inner"));
+                if let Some(mask) = n.extras().mask.as_deref() {
+                    masks += 1;
+                    mask.art.walk(&mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+                }
+            });
+        };
+        match nested {
+            true => look(&d.symbol("Outer").unwrap().art),
+            false => d.layers.iter().for_each(|l| look(l)),
+        }
+        assert_eq!((left, masks, paths), (0, 1, usize::from(expand)), "expand {expand}, nested {nested}");
+    }
+}
+
 /// A scaled and rotated instance inside another symbol keeps its scale and turn when Delete
 /// Symbol expands it.
 #[test]

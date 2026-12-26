@@ -1615,6 +1615,25 @@ fn the_in_use_question_expands_or_deletes_the_instances() {
     }
 }
 
+/// A symbol placed only in the art of another symbol gets the in-use question too, since deleting it
+/// changes that art.
+#[test]
+fn a_symbol_used_only_inside_another_symbol_gets_the_in_use_question() {
+    for (choice, paths) in [(PromptChoice::Proceed, 1), (PromptChoice::Alternate, 0)] {
+        let mut app = windowed(leaf_and_dot());
+        let leaf = instance_of(&app, "Leaf").unwrap();
+        app.run("symbol.new", json!({"name": "Tree", "ids": [leaf.0]})).unwrap();
+        assert_eq!(art(&app, "Leaf"), (0, 0), "no layer places Leaf");
+        symbol_delete::ask(&mut app, "Leaf", true);
+        assert_eq!(delete_question(&app), Some(true), "Alt asks as well");
+        choose(&mut app, choice);
+        assert_eq!(symbols(&mut app), ["Dot", "Tree"], "{choice:?}");
+        let mut left = 0;
+        app.session.active().unwrap().doc.symbol("Tree").unwrap().art.walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+        assert_eq!(left, paths, "{choice:?}");
+    }
+}
+
 /// A question asked in one document deletes nothing once another is active, and Yes for a
 /// symbol that has gained an instance since asks the in-use question instead.
 #[test]

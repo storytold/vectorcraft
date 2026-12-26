@@ -1201,6 +1201,8 @@ pub use brushsym::{brush_targets, drawn_brush};
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).
 pub use brushsym::current_symbol;
+/// Whether anything Delete Symbol would change places a symbol, for the question it asks.
+pub use brushsym::symbol_in_use;
 
 /// Whether a symbol instance has changes of its own (Reset Symbol Instance undoes them), and the
 /// symbol that the nested symbol instance selected with Direct Selection shows (the Symbols panel
