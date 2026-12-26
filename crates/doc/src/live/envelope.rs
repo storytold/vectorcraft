@@ -430,6 +430,10 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
 /// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
 /// that Repeat lays out again along the document's axes can lie outside it.
 pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    // These boxes measure every envelope so, and the copies of a Repeat as they are placed.
+    if symbols.measures_drawn_envelopes() {
+        return n.geometric(Some(symbols));
+    }
     let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
     let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
     match &n.kind {

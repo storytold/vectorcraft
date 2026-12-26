@@ -130,6 +130,21 @@ fn an_images_embedded_profile_choice_is_saved_and_read_back() {
     assert!(!path.extras().embedded_profile && path.extras_box().is_none(), "kept for images only");
 }
 
+/// The marks that count the images around an object are not saved, and a file that holds them sets none.
+#[test]
+fn image_marks_are_not_saved_or_read() {
+    let plain = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let saved = serde_json::to_value(&plain).unwrap();
+    let mut marked = plain.clone();
+    marked.extras_mut().image_marks = Some(Box::new(crate::ImageMarks { draws: 7, images: 2, moves_art: vec![0], items_stay: true }));
+    assert_ne!(marked, plain);
+    assert_eq!(serde_json::to_value(&marked).unwrap(), saved);
+    let mut file = saved;
+    file["image_marks"] = serde_json::json!({"draws": 0, "images": 0, "moves_art": [0], "items_stay": true});
+    let back: Node = serde_json::from_value(file).unwrap();
+    assert!(back.extras().image_marks.is_none());
+}
+
 #[test]
 fn rect_live_shape_roundtrip() {
     let l = LiveShape::Rectangle {
