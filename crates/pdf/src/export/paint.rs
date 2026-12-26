@@ -69,7 +69,9 @@ impl DeviceNRejection {
                 "gradients and gradient meshes mixing a spot color with colors written in RGB or Lab, or with a spot color named for a \
                  process ink, lose the spot ink in opacity masks, along or across strokes, and in composite print jobs",
             ),
-            Self::Output => Some("gradients and gradient meshes mixing a spot color with other colors are exported without the spot ink in PDF/A files"),
+            Self::Output => {
+                Some("gradients and gradient meshes mixing a spot color with other colors are exported without the spot ink in PDF/A files")
+            }
             Self::MissingColor => None,
             Self::IncompatibleInks => Some("gradients whose spot inks can't share a DeviceN color space are exported without the spot inks"),
         }

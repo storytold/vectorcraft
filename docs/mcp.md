@@ -3928,7 +3928,8 @@ selected, the bucket's gradient without `ids`, or a fill edit of a Live Paint gr
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a
 function-based shading whose color turns around the origin of its space back as a conic gradient, with its stops'
 opacity, also when the origin lies outside the painted area; in a PDF/A file, or with more than 97 stops on its
-curve, it is written as an image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
+curve (counting those that show two spot inks overlapping when the file can't keep the inks), it is written as an
+image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
 clipped to the shape, others as an image, and on type characters as a linear gradient. CSS (CSS Properties, a swatch
 library saved as CSS) writes `conic-gradient(from …)`, an elliptical sweep as a circular one. EPS and legacy `.ai`
 files get 360 solid wedges, and the `.ai` editing data a linear gradient along the vector with the same stops.
