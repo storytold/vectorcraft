@@ -4,11 +4,11 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_export_file,
+    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
     write_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
@@ -45,14 +45,39 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
     CssOptions::deserialize(p).map_err(|e| bad(cmd, format!("CSS options: {e}")))
 }
 
-/// The CSS of objects `ids` (back to front) with the options of `p`.
-fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<CssSheet> {
+/// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
+/// measured its pictures, which cuts them out.
+fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let opts = options(p, cmd)?;
     let d = &s.doc()?.doc;
-    let apart = d.with_read_symbols_apart();
+    let ids = d.paint_order(ids);
+    // Only pictures are measured, and only the files they show are opened.
+    let pictures = std::cell::RefCell::new(vec![]);
+    let sheet = css_rules_with(d, &ids, &opts, &|n| {
+        pictures.borrow_mut().push(n.id);
+        None
+    });
+    let pictures = pictures.into_inner();
+    if pictures.is_empty() {
+        return Ok((sheet, None));
+    }
+    let output = OutputCrops::of(d, &pictures);
+    let sheet = output.measure(&pictures, |full| {
+        with_crops(full, |crops| {
+            css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {
+                Some(own) => own.measure(&[n.id], |full| with_crops(full, |crops| crops.get(n.id, opts.position))),
+                None => crops.get(n.id, opts.position),
+            })
+        })
+    });
+    Ok((sheet, Some(output)))
+}
+
+/// What `measure` finds with the crops of the objects of `doc`.
+fn with_crops<T>(doc: &Document, measure: impl FnOnce(&ObjectCrops) -> T) -> T {
+    let apart = doc.with_read_symbols_apart();
     let drawn = apart.without_template_sublayers();
-    let crops = ObjectCrops::new(&apart, &drawn);
-    Ok(css_rules_with(d, &d.paint_order(ids), &opts, &|n| crops.get(n.id, opts.position)))
+    measure(&ObjectCrops::new(&apart, &drawn))
 }
 
 /// Every object of the active document: its layers.
@@ -80,7 +105,7 @@ fn result(sheet: &CssSheet) -> Value {
 
 fn selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
-    Ok(result(&sheet(s, p, ids, "css.selection")?))
+    Ok(result(&sheet(s, p, ids, "css.selection")?.0))
 }
 
 /// Checks the form of the `ids` or `id` that `p` gives a command that exports every object and does
@@ -92,7 +117,7 @@ fn unused_ids(p: &Value) -> Result<()> {
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     unused_ids(p)?;
     let ids = everything(s)?;
-    Ok(result(&sheet(s, p, ids, "css.generate")?))
+    Ok(result(&sheet(s, p, ids, "css.generate")?.0))
 }
 
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any value given that is not a
@@ -114,16 +139,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         }
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
-    let mut sheet = sheet(s, p, ids, C)?;
-    let doc = &s.doc()?.doc;
+    let (mut sheet, output) = sheet(s, p, ids, C)?;
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
     // error when no other object has one. A path that paints nothing has a box, so it keeps its rule.
     let mut pictures = Vec::new();
     let mut paints_nothing = None;
     let mut rules = Vec::with_capacity(sheet.rules.len());
     for r in std::mem::take(&mut sheet.rules) {
-        if let Some(name) = &r.image {
-            match isolated(doc, &[r.id], name) {
+        if let (Some(name), Some(output)) = (&r.image, &output) {
+            match output.isolated(&[r.id], name) {
                 Some((d, _)) => pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?)),
                 None => {
                     paints_nothing.get_or_insert(r.selector);
@@ -146,6 +170,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, why));
     }
     let css = format!("{}\n", sheet.text());
+    let doc = &s.doc()?.doc;
     // Add each warning of the pictures once. What CSS can't describe is a loss.
     let mut images = Vec::new();
     let mut notes: Vec<Note> = sheet.warnings.iter().cloned().map(Note::loss).collect();

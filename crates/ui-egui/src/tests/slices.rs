@@ -43,6 +43,30 @@ fn the_canvas_numbers_slices_until_they_are_hidden() {
     assert!(!frame_texts(&mut app, &ctx).iter().any(|t| t == "01"), "hidden");
 }
 
+/// With Clip to Artboard off, the canvas draws the auto slices over all of the art Save for Web
+/// draws, a drop shadow included, and lays them out again when stroke trimming changes.
+#[test]
+fn the_canvas_lays_out_the_slices_web_output_saves() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow", "params": {"x": 30, "y": 0, "blur": 0}})).unwrap();
+    app.run("object.slice.create", json!({"x": 110, "y": 110, "width": 10, "height": 10})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    let mut laid_out = |trim: bool| {
+        with_trim_inner_lobes(trim, || frame_texts(&mut app, &ctx));
+        let (key, layout) = app.canvas.slices.clone().unwrap();
+        let doc = &app.session.active().unwrap().doc;
+        assert_eq!(*layout, vectorcraft_render::encode::slice_layout(doc));
+        let right = layout.iter().map(|a| a.rect.x1).fold(0.0, f64::max);
+        assert!(right > 175.0, "the shadow ends 30 pt right of the rectangle: {right}");
+        // The part of the key that counts stroke trimming, not the placed files read meanwhile.
+        key.inputs[0]
+    };
+    assert_ne!(laid_out(false), laid_out(true));
+}
+
 #[test]
 fn slice_menu_items_follow_the_state() {
     let mut app = app();
