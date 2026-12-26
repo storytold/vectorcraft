@@ -2661,6 +2661,11 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
+    /// The steps taken to compare raised copies with their members
+    /// ([`vectorcraft_doc::intertwine::raised_runs`]).
+    pub(crate) compared: Cell<usize>,
+    /// The objects and anchors of the art given to raised copies ([`Self::charge_copies`]).
+    copied: Cell<u64>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -2745,6 +2750,23 @@ impl SymbolNodes {
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.count.set(if fits { total } else { u64::MAX });
         fits
+    }
+
+    /// Count `size` objects and anchors of art that raised copies are given, which later passes copy for
+    /// each of them: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then on. They have a
+    /// count of their own, so that the operation still runs without the raised areas past it.
+    pub(crate) fn charge_copies(&self, size: u64) -> bool {
+        let total = self.copied.get().saturating_add(size);
+        let fits = total <= SYMBOL_ART_MAX_NODES;
+        self.copied.set(if fits { total } else { u64::MAX });
+        fits
+    }
+
+    /// Has comparing raised copies with their members, or giving them art, passed its limit? Both counts
+    /// go on when the count of symbol art starts again or goes back ([`Self::restart_with`],
+    /// [`Self::restore`]), as they stand for work that has been done.
+    pub(crate) fn refused_copies(&self) -> bool {
+        self.compared.get() == usize::MAX || self.copied.get() == u64::MAX
     }
 
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?

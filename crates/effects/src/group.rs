@@ -241,7 +241,7 @@ fn is_empty_operand(l: &Node) -> bool {
 /// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). An Intertwine in what `n` evaluates to is its
 /// members too: its copies of raised members are marked and add nothing ([`MarkRaised`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
-    let mut found = Leaves { shapes: std::mem::take(out), weaves: vec![] };
+    let mut found = Leaves { shapes: std::mem::take(out), ..Default::default() };
     woven_leaves(doc, n, hook, nodes, &mut found);
     *out = found.shapes;
 }
@@ -253,6 +253,9 @@ struct Leaves {
     shapes: Vec<Node>,
     /// The parts of `shapes` that pass over each other, those inside a part of another one first.
     weaves: Vec<po::Weave>,
+    /// Have the areas of some marked copies been left out of `weaves` for a limit
+    /// ([`SymbolNodes::refused_copies`])?
+    unraised: bool,
 }
 
 impl Leaves {
@@ -260,6 +263,13 @@ impl Leaves {
     fn weave(&mut self, parts: Vec<Range<usize>>, raised: Vec<po::Raised>) {
         if !raised.is_empty() {
             self.weaves.push(po::Weave { parts, raised });
+        }
+    }
+
+    /// Report the operation that uses these weaves as incomplete when some areas are missing from them.
+    fn note_unraised(&self) {
+        if self.unraised {
+            crate::note_incomplete_effect();
         }
     }
 }
@@ -281,13 +291,23 @@ fn leaves_of_each(doc: Option<&Document>, members: &[Arc<Node>], hook: Option<Ou
         woven_leaves(doc, c, hook, nodes, out);
         parts.push(first..out.shapes.len());
     }
-    weave_copies(members, &parts, out);
+    weave_copies(members, &parts, nodes, out);
 }
 
 /// Add to `out` the areas where the marked copies among `members` raise some of them, whose shapes in
-/// `out` are at `parts`.
-fn weave_copies(members: &[Arc<Node>], parts: &[Range<usize>], out: &mut Leaves) {
-    for run in vectorcraft_doc::intertwine::raised_runs(members) {
+/// `out` are at `parts`. The search for the member of each copy counts in `nodes`. Once `nodes` refuses
+/// some copies, none of `members` is raised: without some of the copies, a member could be raised over
+/// one that is raised higher.
+fn weave_copies(members: &[Arc<Node>], parts: &[Range<usize>], nodes: &SymbolNodes, out: &mut Leaves) {
+    if !members.iter().any(|c| c.visible && c.extras().raised_copy) {
+        return;
+    }
+    let runs = vectorcraft_doc::intertwine::raised_runs(members, &nodes.compared);
+    if nodes.refused_copies() {
+        out.unraised = true;
+        return;
+    }
+    for run in runs {
         let first = run.members.start;
         let raised = run.copies.iter().filter_map(|&(copy, member)| {
             let (area, rule) = geometry(members.get(copy)?.children()?.first()?)?;
@@ -517,7 +537,7 @@ pub(crate) fn instance_on_plane(doc: Option<&Document>, n: &Node, hook: OutlineH
 /// that it names ([`vectorcraft_doc::NodeExtras::inside_symbols`]), and one without art draws nothing.
 /// A group or layer with geometry effects that holds one is reshaped by them first. Those in a
 /// clipping path stay: they add nothing to the region, which their art would widen. The marked copies of
-/// raised members take the art of their members, which counts once in `nodes`.
+/// raised members that hold such an instance take the art of their members ([`share_drawn_art`]).
 fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, nodes: &SymbolNodes) {
     fn holds_left(n: &Node) -> bool {
         let mut members = n.children().into_iter().flatten().skip(usize::from(n.clips())).filter(|c| c.visible);
@@ -527,7 +547,15 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
         return;
     }
     let clipping_path = usize::from(n.clips());
-    let runs = vectorcraft_doc::intertwine::raised_runs(n.children().map(Vec::as_slice).unwrap_or_default());
+    let members = n.children().map(Vec::as_slice).unwrap_or_default();
+    let is_left = |c: &Arc<Node>| !c.extras().raised_copy && (crate::reshape::has_instance_geometry(c) || holds_left(c));
+    let left: Vec<bool> = members.iter().map(is_left).collect();
+    let mut copies = vec![];
+    // Art without such an instance leaves the count of comparisons to `weave_copies`.
+    if left.contains(&true) {
+        let runs = vectorcraft_doc::intertwine::raised_runs(members, &nodes.compared);
+        copies.extend(runs.into_iter().flat_map(|r| r.copies).filter(|&(_, member)| left.get(member) == Some(&true)));
+    }
     for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible && !c.extras().raised_copy) {
         if is_container(c)
             && !c.is_compound_shape()
@@ -547,14 +575,39 @@ fn draw_left_instances(doc: Option<&Document>, n: &mut Node, hook: OutlineHook, 
             draw_left_instances(doc, Arc::make_mut(c), hook, nodes);
         }
     }
-    // The copy of a raised member holds the art drawn for that member.
-    for (copy, member) in runs.into_iter().flat_map(|r| r.copies) {
-        let Some(children) = n.children_mut() else { return };
+    share_drawn_art(n, &copies, nodes);
+}
+
+/// Give each of `copies`, the place of a marked copy among the members of `n` and that of its member, the
+/// art drawn for the member. That art counts once in `nodes` as symbol art, and for each copy in
+/// [`SymbolNodes::charge_copies`], as the transparency and the effects around it change every copy apart.
+/// When that has no room, these copies keep the art they have, and [`weave_copies`] raises nothing.
+fn share_drawn_art(n: &mut Node, copies: &[(usize, usize)], nodes: &SymbolNodes) {
+    if copies.is_empty() {
+        return;
+    }
+    let Some(children) = n.children_mut() else { return };
+    let mut sizes = HashMap::new();
+    let mut size_of = |member: usize| *sizes.entry(member).or_insert_with(|| children.get(member).map_or(0, |m| objects_and_anchors(m)));
+    let size = copies.iter().fold(0u64, |total, &(_, member)| total.saturating_add(size_of(member)));
+    if !nodes.charge_copies(size) {
+        return;
+    }
+    for &(copy, member) in copies {
         let Some(drawn) = children.get(member).cloned() else { continue };
         if let Some(art) = children.get_mut(copy).and_then(|c| Arc::make_mut(c).children_mut()?.get_mut(1)) {
             *art = drawn;
         }
     }
+}
+
+/// The objects and the path anchors that `n` holds, opacity masks included.
+fn objects_and_anchors(n: &Node) -> u64 {
+    let mut size = 0u64;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        size = size.saturating_add(1).saturating_add(c.path_data().map_or(0, |p| p.anchor_count() as u64));
+    });
+    size
 }
 
 /// Does [`members_as_drawn`] leave symbol instance `n` with its own geometry effects for a mask: its
@@ -1588,7 +1641,8 @@ fn pathfinder_pieces(
             // The live objects among the members stay live under the traps.
             let charges = RepeaterCharges::now();
             leaves_of_each(doc, &stack, hook, nodes, &mut found);
-            let Leaves { shapes, weaves } = found;
+            found.note_unraised();
+            let Leaves { shapes, weaves, .. } = found;
             let lv = shaped_leaves(doc, shapes, &mut 0);
             charges.take_back();
             let Some(weaves) = fitting_weaves(lv.iter(), weaves).filter(|_| !nodes.spent()) else { return past_budget(lv, members) };
@@ -1626,12 +1680,18 @@ fn pathfinder_pieces(
                 let mut found = Leaves::default();
                 woven_leaves(doc, c, hook, nodes, &mut found);
                 woven.weaves.extend(weaves_at(found.weaves, |i| i + first));
+                woven.unraised |= found.unraised;
                 parts.push(first..first + found.shapes.len());
                 shaped_leaves(doc, found.shapes, &mut segments)
             })
             .collect();
-        weave_copies(&stack, &parts, &mut woven);
-        let weaves = if paints_by_order(op) { woven.weaves } else { vec![] };
+        weave_copies(&stack, &parts, nodes, &mut woven);
+        let weaves = if paints_by_order(op) {
+            woven.note_unraised();
+            woven.weaves
+        } else {
+            vec![]
+        };
         let Some(weaves) = fitting_weaves(all.iter().flatten(), weaves).filter(|_| !nodes.spent()) else {
             return past_budget(all.into_iter().flatten().collect(), members);
         };

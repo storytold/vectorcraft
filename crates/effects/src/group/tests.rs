@@ -5355,6 +5355,102 @@ fn a_raised_instance_with_an_effect_is_drawn_once() {
     assert_eq!(all[2].children().unwrap()[1], members[0]);
 }
 
+/// Past the allowance for the art of raised copies, a plain member beside the instance keeps its stacking
+/// order as well.
+#[test]
+fn past_the_allowance_no_member_of_the_group_is_raised() {
+    let doc = doc_with_nested(&sq(1, 0.0, RED));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+    symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF)];
+    let mut plain = sq(3, 2.0, BLUE);
+    Arc::make_mut(&mut plain).extras_mut().intertwine = Some(Box::new(shapes::rectangle(UPPER_HALF)));
+    let art = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), plain, sq(2, 5.0, BLUE)])
+    };
+    assert_eq!(art.len(), 5, "three members and two copies");
+    for (room, raised) in [(true, 2), (false, 0)] {
+        let nodes = SymbolNodes::default();
+        assert!(nodes.charge_copies(if room { 0 } else { crate::SYMBOL_ART_MAX_NODES }));
+        let mut group = Node::group(NodeId(10), art.iter().cloned().map(Arc::new).collect());
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let mut found = Leaves::default();
+        leaves_of_each(Some(&doc), group.children().unwrap(), Some(&hook), &nodes, &mut found);
+        assert_eq!(found.shapes.len(), 3, "room: {room}");
+        assert_eq!(found.weaves.iter().map(|w| w.raised.len()).sum::<usize>(), raised, "room: {room}");
+    }
+}
+
+/// An effect that paints by the order of its members is incomplete once the areas of their marked copies
+/// are left out for a limit. One that does not use those areas is whole, and so is one over a live
+/// Intertwine, which has no such copies.
+#[test]
+fn an_effect_without_its_raised_areas_is_incomplete() {
+    let doc = Document::new(100.0, 100.0);
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    let woven = red_under_blue(Some(UPPER_HALF));
+    let expanded = {
+        let _marks = MarkRaised::enter();
+        vectorcraft_doc::intertwine::expand(woven.children().unwrap())
+    };
+    assert_eq!(expanded.len(), 3, "two squares and a copy");
+    let live = [woven];
+    let whole = |id: &str, members: &[Node], compared: usize| {
+        let g = Node::group(NodeId(10), members.iter().cloned().map(Arc::new).collect());
+        let g = with_effect(g, effect(id, serde_json::json!({})));
+        let nodes = SymbolNodes::default();
+        nodes.compared.set(compared);
+        crate::try_whole_effects(|| pathfinder_pieces(Some(&doc), &g, Some(&hook), Some(&nodes)).is_ok())
+    };
+    for id in ["pathfinder.divide", crate::trap::TRAP] {
+        assert_eq!(whole(id, &expanded, 0), Ok(true), "{id}");
+        assert_eq!(whole(id, &expanded, usize::MAX), Err(crate::IncompleteEffect), "{id}");
+        assert_eq!(whole(id, &live, usize::MAX), Ok(true), "{id}");
+    }
+    assert_eq!(whole("pathfinder.add", &expanded, usize::MAX), Ok(true));
+}
+
+/// The art drawn for a raised instance counts once more for each of its copies, with its anchors. Past the
+/// allowance for them no copy takes the art, and the members keep their stacking order while the operation
+/// still runs.
+#[test]
+fn the_art_of_many_raised_copies_of_an_instance_is_limited() {
+    const ANCHORS: usize = 30_000;
+    let turn = |i: usize| std::f64::consts::TAU * i as f64 / ANCHORS as f64;
+    let points = (0..ANCHORS).map(|i| Point::new(5.0 + 5.0 * turn(i).cos(), 5.0 + 5.0 * turn(i).sin()));
+    let path = PathData { subpaths: vec![craft_geom::SubPath { anchors: points.map(craft_geom::Anchor::corner).collect(), closed: true }] };
+    let doc = doc_with_nested(&Node::path(NodeId(1), path, Appearance::basic(Paint::solid(RED), Paint::None, 0.0)));
+    let hook = |c: &Node| crate::outline_object(Some(&doc), c);
+    for (copies, given) in [(8, 8), (9, 0)] {
+        let mut symbol = with_effect(instance_of(6, "one"), effect("distort.transform", serde_json::json!({"moveH": 3})));
+        symbol.extras_mut().intertwine_tiers = vec![shapes::rectangle(UPPER_HALF); copies];
+        let art = {
+            let _marks = MarkRaised::enter();
+            vectorcraft_doc::intertwine::expand(&[Arc::new(symbol), sq(2, 5.0, BLUE)])
+        };
+        let mut group = Node::group(NodeId(10), art.into_iter().map(Arc::new).collect());
+        let nodes = SymbolNodes::default();
+        draw_left_instances(Some(&doc), &mut group, &hook, &nodes);
+        let members = group.children().unwrap();
+        assert_eq!(members.len(), 2 + copies);
+        let shared = members[2..].iter().filter(|c| Arc::ptr_eq(&c.children().unwrap()[1], &members[0])).count();
+        assert_eq!(shared, given, "{copies} copies");
+        let size = objects_and_anchors(&members[0]);
+        assert!(size > ANCHORS as u64 && 8 * size <= crate::SYMBOL_ART_MAX_NODES && 9 * size > crate::SYMBOL_ART_MAX_NODES, "{size}");
+        assert_eq!((nodes.refused_copies(), nodes.spent()), (given == 0, false), "{copies} copies");
+        let mut found = Leaves::default();
+        leaves_of_each(Some(&doc), members, Some(&hook), &nodes, &mut found);
+        let raised: usize = found.weaves.iter().map(|w| w.raised.len()).sum();
+        assert_eq!((found.shapes.len(), raised, found.unraised), (2, given, given == 0), "{copies} copies");
+        if given > 0 {
+            // The count holds the art of each copy, and nothing more.
+            assert!(nodes.charge_copies(crate::SYMBOL_ART_MAX_NODES - 8 * size));
+        }
+        assert!(!nodes.charge_copies(1), "{copies} copies");
+    }
+}
+
 /// An Intertwine takes part as its members in their stacking order, without the area where one is
 /// raised, and its opacity and blend mode reach them, in a symbol as well.
 #[test]
