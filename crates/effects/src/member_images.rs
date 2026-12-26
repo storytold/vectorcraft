@@ -161,13 +161,16 @@ pub fn drawn_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         }
         Ok(Some(art))
     };
-    // Copies that a refused placement leaves out do not make the art incomplete.
+    try_placement(evaluate).unwrap_or_else(|()| without_places(|| crate::evaluate_container(doc, n)))
+}
+
+/// Keep the work and report incomplete effects only when the placement succeeds.
+fn try_placement<T>(evaluate: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
     let (attempt, incomplete) = crate::trial_effects(|| undoing_failed_work(evaluate));
-    let Ok(art) = attempt else { return without_places(|| crate::evaluate_container(doc, n)) };
-    if incomplete {
+    if attempt.is_ok() && incomplete {
         crate::note_incomplete_effect();
     }
-    art
+    attempt
 }
 
 /// Count the paths that name a place by their object's ID, stopping when an object exceeds the limit.
@@ -346,7 +349,7 @@ pub(crate) fn placed_images_art(doc: Option<&Document>, n: &Node) -> Option<Node
         return None;
     }
     let mut left = MAX_IMAGES;
-    let art = images_in(doc, n, &mut left)?;
+    let art = try_placement(|| images_in(doc, n, &mut left).ok_or(())).ok()?;
     count_places([(n.id, MAX_IMAGES - left)]);
     Some(art)
 }
@@ -822,5 +825,20 @@ mod tests {
                 assert_near(placed(top, (30.0, 18.0)), (30.0, 18.0), "the original");
             }
         }
+    }
+
+    #[test]
+    fn a_member_past_the_image_limit_keeps_all_copies_with_room_for_its_fallback() {
+        use vectorcraft_doc::live::with_inner_placement_work;
+
+        let list = vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 25, "copies": MAX_IMAGES}))];
+        let g = group(json!({"moveH": 5}), list, fill(), vec![]);
+        let within = |mut room: usize, draw: fn(Option<&Document>, &Node) -> Option<Node>| {
+            with_inner_placement_work(&mut room, || (draw(None, &g), 0)).and_then(|(art, _)| art)
+        };
+        // The least room that takes the reshaped member with all its copies.
+        let (room, plain) = (1..4096).find_map(|room| Some((room, within(room, crate::evaluate_container)?))).unwrap();
+        assert_eq!(leaf_geometry(reshaped_member(&plain)).unwrap().0.subpaths.len(), MAX_IMAGES + 1);
+        assert_eq!(within(room, drawn_container), Some(plain));
     }
 }
