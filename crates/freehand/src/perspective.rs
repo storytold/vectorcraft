@@ -889,8 +889,8 @@ mod tests {
     }
 
     fn text(width: f64, height: f64, path: Option<Subpath>) -> Text {
-        let runs = vec![TextRun { text: "Ink".into(), font: "Times".into(), size: 12.0, color: stops()[0].color }];
-        Text { x: 10.0, y: 20.0, width, height, axes: [1.0, 0.0, 0.0, 1.0], runs, path }
+        let runs = vec![TextRun { text: "Ink".into(), font: "Times".into(), size: 12.0, color: stops()[0].color, shape: None }];
+        Text { x: 10.0, y: 20.0, width, height, axes: [1.0, 0.0, 0.0, 1.0], runs, path, baseline: None }
     }
 
     #[test]

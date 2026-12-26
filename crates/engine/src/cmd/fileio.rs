@@ -38,7 +38,7 @@ pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
-pub(crate) use freehand::freehand_font;
+pub(crate) use freehand::{freehand_font, seat_shape};
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {

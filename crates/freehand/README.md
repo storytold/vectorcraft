@@ -20,7 +20,8 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
 | Tile fills (`TileFill`) | pattern fills, with a pattern swatch for each tile. The tile is the box of the art's outlines without the width of its strokes. Its lower left corner goes to the origin, then the fill's scale, turn, offset and transform apply. Where the art leaves the tile empty, the shape is clear |
-| Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
+| Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour. A box as wide as the only line in it opens as type at a point, on the stored baseline of that line, because such a box is too low for the lines of many fonts. A box with any other text keeps its frame |
+| Shapes in a line of text (character `F005`, property `0x16C9` of its character style) | graphics in the line, in a box or on a path, at the size and with the room that the type size gives them. Shapes that are the same share one symbol, unless their tile fills or images are stored more than once |
 | Text on a path (`TFOnPath`) | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
@@ -95,6 +96,15 @@ top left of the first page. Both cases give a warning. A clip group in a perspec
 content fill still clips the text it holds there. Text that goes to the top left of the page is
 not part of a content fill that holds it: a shape filled with nothing else keeps its own fill, and
 the text is left out. When the fill is drawn, the shape does not clip that text.
+A shape in a line of text is left out, with a warning, when its record is missing or is not a group,
+when it has no width, height or art, when it holds text of its own, or when it would be drawn more
+than 100 times the type size in height or more than 1000 times the type size in width or horizontal
+offset. Its `F005` character never opens as a letter. A shape whose art starts left of its place,
+or more than one em to its right, is moved, with a warning when it moves by more than a hundredth
+of the type size. Room past the tracking limits is changed with a warning. A shape stands on the
+baseline in the font the text opens in; like other graphics in a line, it moves by
+half the difference of the cap heights when the font is changed or loaded later. The
+kerning a text stores is not applied.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
 row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
@@ -233,6 +243,18 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
   line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1
   and 2 store the same shapes as kinds 5 and 6, twelve times larger.
+* **Shapes in text.** The layout comes from FreeHand 9 drawings with shapes in text in boxes and on
+  paths. The character style names a holder with the group of the shape, a width (`0x1774`) and a
+  height (`0x177C`). The transform of the group puts the lower left corner of the art at 0, 0, on the
+  baseline. The stored height is 4/3 of the height of the art, and the art is drawn at the type size
+  divided by it. The stored width, at the same scale, is how far the text moves on. The stored widths of
+  the lines agree with that. No drawing of another version with a shape in text was available to
+  check.
+* **The line of a text box.** The first row of `LineTable` starts with the left end of the baseline and
+  the width of the line, then the first character and the number of characters with the end of the
+  paragraph. In every text box of the same drawings the width is that of the box, and the baseline
+  is 0.8 of the largest type size below its top, except where the size was changed after the line was
+  stored.
 * **Steps of blends.** The reference does not describe the bytes after the lists. In all 71 of
   those blends they start with a number, four zero bytes, and two percentages in 16.16 fixed point.
   The percentages are where the first and the last of that many evenly spaced steps sit. That
@@ -254,6 +276,8 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   past the depth cap. The gradient test builds its own MX records with the synthetic
   drawing helpers. It checks a rotated or reflected group and a mirrored symbol that
   reuses the group, including an off-centre fill on a non-square rectangle.
+* Synthetic files with shapes in a text in a box and on a path, in each supported version, and with each
+  kind of damage that leaves a shape out.
 * Property tests of random bytes and of mutations of a synthetic file.
 * `crates/engine/tests/import_fuzz.rs` mutates a synthetic file and checks that whatever opens also
   renders and exports. A file with groups nested 10_000 deep, and a file with a record cycle,
@@ -306,8 +330,11 @@ allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
-run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each linked image. A spent budget keeps the runs
-already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
+run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each
+linked image. A spent budget keeps the runs already read. A shape in a line of text is built once for each holder and spends the same
+budgets as other art. Each place it stands in spends text budget and counts its art against an
+allowance as large as the segment limit. Shapes past that allowance are left out with a warning.
+The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
 kept once; finding the copies compares at most 2 GiB. An image whose joined file does not fit in memory

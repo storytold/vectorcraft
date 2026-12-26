@@ -130,6 +130,97 @@ fn freehand_text_on_a_path_opens_as_type_on_that_path() {
     assert!(ink.center().x > line.x0 && ink.center().x < line.x1, "{ink:?}");
 }
 
+/// The only text of a drawing, and the warnings from opening it.
+fn opened_text(bytes: &[u8]) -> (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_doc::TextObject, String) {
+    let mut s = Session::new();
+    let result = open_bytes(&mut s, "label.fh9", bytes, None).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let mut texts = Vec::new();
+    walk(&doc.layers[0], &mut |n| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &n.kind {
+            texts.push((**text).clone());
+        }
+    });
+    let [text] = texts.as_slice() else { panic!("one text, got {}", texts.len()) };
+    (doc, text.clone(), result["warnings"].to_string())
+}
+
+/// The box is 21 points tall for type of 20 points, less than the lines of many fonts, and no wider
+/// than its text was in the font of the drawing.
+#[test]
+fn freehand_text_in_a_box_drawn_around_its_line_is_all_shown() {
+    let (_, text, warnings) = opened_text(&vectorcraft_freehand::synth::one_line_box("Wide words", 11, 9));
+    assert_eq!(warnings, "[]");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    assert!(!laid.overflow, "{:?}", text.kind);
+    assert_eq!(laid.lines.len(), 1);
+    let baseline = text.xf * kurbo::Point::ZERO;
+    assert!((baseline.x - 100.0).abs() < 1e-3 && (baseline.y - 116.0).abs() < 1e-3, "{baseline:?}");
+}
+
+/// Each shape is a square 15 points wide and tall in the text, and the text moves on by 16 points
+/// after it.
+#[test]
+fn shapes_in_a_line_of_freehand_text_stand_on_its_baseline() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text};
+
+    for (on_path, x, y) in [(false, 100.0, 116.0), (true, 50.0, 110.0)] {
+        let (doc, text, warnings) = opened_text(&shapes_in_text(9, on_path, ShapeDamage::None));
+        assert!(!warnings.contains("shapes in a line of text"), "{warnings}");
+        let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(content, "\u{FFFC}\u{FFFC}-12");
+        assert_eq!(doc.symbols.len(), 1, "the two shapes are the same");
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(!laid.overflow);
+        let squares: Vec<_> = laid.inlines.iter().map(|art| text.xf.transform_rect_bbox(art.bounds)).collect();
+        assert_eq!(squares.len(), 2);
+        for (i, square) in squares.iter().enumerate() {
+            let left = x + 16.0 * i as f64;
+            for (got, want) in [(square.x0, left), (square.x1, left + 15.0), (square.y0, y - 15.0), (square.y1, y)] {
+                assert!((got - want).abs() < 0.01, "on a path: {on_path}, shape {i}: {square:?}");
+            }
+        }
+    }
+}
+
+/// The font in the folder `Fonts` beside the drawing has taller capitals than the one that stands in
+/// for it while the drawing is read.
+#[test]
+fn shapes_in_freehand_text_stay_on_the_baseline_in_a_font_beside_the_drawing() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text_of};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-shapes-beside-font");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Tall.ttf"), height_font(true).unwrap()).unwrap();
+    let path = dir.join("label.fh9");
+    std::fs::write(&path, shapes_in_text_of(HEIGHT_FAMILY, 9, false, ShapeDamage::None)).unwrap();
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], HEIGHT_FAMILY, "{fonts}");
+    let mut bottoms = Vec::new();
+    walk(&s.doc().unwrap().doc.layers[0], &mut |n| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &n.kind {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+            bottoms.extend(laid.inlines.iter().map(|art| text.xf.transform_rect_bbox(art.bounds).y1));
+        }
+    });
+    assert!(bottoms.len() == 2 && bottoms.iter().all(|y| (y - 116.0).abs() < 0.01), "{bottoms:?}");
+}
+
+#[test]
+fn a_shape_far_too_large_for_its_line_is_left_out_with_a_warning() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text};
+
+    let (doc, text, warnings) = opened_text(&shapes_in_text(9, false, ShapeDamage::TooLow));
+    assert_eq!(doc.symbols.len(), 1, "only the symbol of the shape that is shown");
+    assert!(warnings.contains("shapes in a line of text that could not be drawn were left out"), "{warnings}");
+    let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(content, "\u{FFFC}-12");
+}
+
 #[test]
 fn freehand_open_errors_name_the_problem() {
     let mut s = Session::new();
