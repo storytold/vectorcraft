@@ -118,6 +118,8 @@ impl ClosingAll {
 pub(crate) struct Closed {
     /// The newest first.
     docs: Vec<ClosedDocument>,
+    /// What is left of documents whose files were being read again when the list was emptied: their tab places.
+    being_read: Vec<ClosedDocument>,
     keeping: bool,
     all: Option<ClosingAll>,
     /// The documents about to close whose files hold another version ([`Session::closing_over_changed_files`]).
@@ -156,7 +158,7 @@ impl Closed {
     /// nearest document that stood before `back`.
     fn came_back(&mut self, back: &ClosedDocument, now: u64) {
         let before = back.tabs.split(|uid| *uid == back.uid).next().unwrap_or_default();
-        for tabs in self.docs.iter_mut().map(|c| &mut c.tabs) {
+        for tabs in self.docs.iter_mut().chain(&mut self.being_read).map(|c| &mut c.tabs) {
             if let Some(uid) = tabs.iter_mut().find(|uid| **uid == back.uid) {
                 *uid = now;
             } else {
@@ -301,10 +303,9 @@ impl Session {
     /// The document in tab `index` was read from the file of the closed document `closed`: move it to
     /// that one's old tab place and take the entry off the list. → its tab now.
     pub fn place_reopened(&mut self, closed: u64, index: usize) -> usize {
-        let (Some(now), Some(i)) = (self.docs.get(index).map(|d| d.uid), self.closed.docs.iter().position(|c| c.uid == closed)) else {
-            return index;
-        };
-        let entry = self.closed.docs.remove(i);
+        let Some(now) = self.docs.get(index).map(|d| d.uid) else { return index };
+        let take = |list: &mut Vec<ClosedDocument>| list.iter().position(|c| c.uid == closed).map(|i| list.remove(i));
+        let Some(entry) = take(&mut self.closed.docs).or_else(|| take(&mut self.closed.being_read)) else { return index };
         let at = self.closed_place(&entry);
         // The document leaves its own tab first.
         let to = if index < at { at - 1 } else { at };
@@ -318,9 +319,23 @@ impl Session {
         self.closed.docs.retain(|c| c.uid != uid);
     }
 
-    /// Empty the list of closed documents.
-    pub fn clear_closed(&mut self) {
-        self.closed.docs.clear();
+    /// Empty the list of closed documents. The files of the documents `being_read` are being read again: their tab places
+    /// are kept for [`Session::place_reopened`], and nothing else of them.
+    pub fn clear_closed(&mut self, being_read: &[u64]) {
+        let docs = std::mem::take(&mut self.closed.docs);
+        let left = docs.into_iter().filter(|c| being_read.contains(&c.uid));
+        self.closed.being_read.extend(left.map(|c| ClosedDocument { state: None, ..c }));
+    }
+
+    /// Only the files of the closed documents `being_read` are still being read: forget the tab places that
+    /// [`Session::clear_closed`] kept for the others.
+    pub fn closed_reads_left(&mut self, being_read: &[u64]) {
+        self.closed.being_read.retain(|c| being_read.contains(&c.uid));
+    }
+
+    /// Whether [`Session::place_reopened`] has a tab place for the closed document `uid`.
+    pub fn has_closed_place(&self, uid: u64) -> bool {
+        self.closed.docs.iter().chain(&self.closed.being_read).any(|c| c.uid == uid)
     }
 
     /// The tab `closed` goes to: after the nearest document before it that is open, else before the

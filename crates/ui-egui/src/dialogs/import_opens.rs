@@ -21,7 +21,7 @@ const KINDS: [&str; 4] = [import_pdf::KIND, dxf_import::KIND, text_import::KIND,
 pub(crate) struct ImportOpens {
     /// The files whose dialog waits for another one to close, the next one to ask about first.
     waiting: Vec<Waiting>,
-    /// The file read from a path that was asked about last.
+    /// The file that was asked about last.
     asked: Option<Asked>,
 }
 
@@ -60,10 +60,10 @@ struct Waiting {
     background: bool,
 }
 
-/// The path of a file that was asked about, and the opening of the dialog that asks.
+/// The path of a file that was asked about, `None` for one without, and the opening of the dialog that asks.
 #[derive(Debug)]
 struct Asked {
-    path: String,
+    path: Option<String>,
     /// The egui context whose dialog host shows the dialog ([`context_tag`]): each host numbers its
     /// openings from the start.
     context: u64,
@@ -123,18 +123,28 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
 /// Whether a file read from a path that `same` matches waits for its dialog, or is the one the open
 /// dialog asks about.
 pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
-    let opens = &app.import_opens;
-    let context = app.ui_ctx.as_ref().map(context_tag);
-    let open = |a: &&Asked| context == Some(a.context) && app.dialogs().is_some_and(|d| d.with(|h| h.open_serial(a.dialog)) == Some(a.serial));
-    let asked = opens.asked.iter().filter(open).map(|a| a.path.as_str());
-    opens.waiting.iter().filter_map(|w| w.path.as_deref()).chain(asked).any(same)
+    let asked = asked_now(app).and_then(|a| a.path.as_deref());
+    app.import_opens.waiting.iter().filter_map(|w| w.path.as_deref()).chain(asked).any(same)
 }
 
-/// Notes that the dialog opened last asks about the file read from `path`.
+/// The file whose dialog is open.
+fn asked_now(app: &VectorcraftApp) -> Option<&Asked> {
+    let context = app.ui_ctx.as_ref().map(context_tag);
+    let open = |a: &&Asked| context == Some(a.context) && app.dialogs().is_some_and(|d| d.with(|h| h.open_serial(a.dialog)) == Some(a.serial));
+    app.import_opens.asked.as_ref().filter(open)
+}
+
+/// Whether one of the files asks for its import options now, so that [`waits_for`] tells of each file whether it is
+/// still opening.
+pub(crate) fn one_asks(app: &VectorcraftApp) -> bool {
+    asked_now(app).is_some()
+}
+
+/// Notes that the dialog opened last asks about the file read from `path`, or about one without a path.
 pub(super) fn note_asked(app: &mut VectorcraftApp, path: Option<&str>) {
     let asked = host::top_dialog(app).and_then(|dialog| {
         let serial = app.dialogs()?.with(|h| h.open_serial(dialog))?;
-        Some(Asked { path: path?.to_string(), context: context_tag(app.ui_ctx.as_ref()?), dialog, serial })
+        Some(Asked { path: path.map(str::to_string), context: context_tag(app.ui_ctx.as_ref()?), dialog, serial })
     });
     app.import_opens.asked = asked;
 }

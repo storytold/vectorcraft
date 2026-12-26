@@ -96,9 +96,19 @@ pub(crate) fn closing<R>(app: &mut VectorcraftApp, by: &By, index: Option<usize>
             app.closed_docs.views.insert(*uid, *view);
         }
     }
-    app.closed_docs.views.retain(|uid, _| closed.iter().any(|c| c.uid() == *uid));
-    app.closed_docs.reading.retain(|r| closed.iter().any(|c| c.uid() == r.uid));
+    keep_reading(app, |app, r| app.session.has_closed_place(r.uid));
     r
+}
+
+/// Keeps the documents being read again that `goes_on` holds for, with what a cleared list left of them, and the views of
+/// those and of the listed ones.
+fn keep_reading(app: &mut VectorcraftApp, goes_on: impl Fn(&VectorcraftApp, &Reading) -> bool) {
+    let mut reading = std::mem::take(&mut app.closed_docs.reading);
+    reading.retain(|r| goes_on(app, r));
+    let uids: Vec<u64> = reading.iter().map(|r| r.uid).collect();
+    app.closed_docs.reading = reading;
+    app.session.closed_reads_left(&uids);
+    app.closed_docs.views.retain(|uid, _| app.session.has_closed_place(*uid));
 }
 
 /// May the request being served reopen `closed` and learn its name? A confined client may when it
@@ -122,11 +132,11 @@ pub(crate) fn of_command<'a>(app: &'a VectorcraftApp, id: &str) -> Option<&'a Cl
     SLOTS.iter().position(|slot| *slot == id).and_then(|i| closed.get(i)).filter(|c| readable(c))
 }
 
-/// Empties the list.
+/// Empties the list. A document whose file is being read again still opens in its tab place with its view.
 pub(crate) fn clear(app: &mut VectorcraftApp) {
-    app.session.clear_closed();
-    app.closed_docs.views.clear();
-    app.closed_docs.reading.clear();
+    let reading: Vec<u64> = app.closed_docs.reading.iter().map(|r| r.uid).collect();
+    app.session.clear_closed(&reading);
+    keep_reading(app, |_, _| true);
 }
 
 /// Runs [`LAST`], with its optional `position`, or a row of [`SLOTS`].
@@ -246,7 +256,7 @@ fn restore_view(app: &mut VectorcraftApp, uid: u64, index: usize) {
 /// Reads the closed document `uid` from its file `path`. [`opened`] gives it its place and view,
 /// in a later frame when the file is read in the background, and says so when it has `changed`.
 fn read_again(app: &mut VectorcraftApp, uid: u64, path: &str, changed: bool) -> Result<Value, String> {
-    let forget = |app: &mut VectorcraftApp| app.closed_docs.reading.retain(|r| r.uid != uid);
+    let forget = |app: &mut VectorcraftApp| keep_reading(app, |_, r| r.uid != uid);
     forget(app);
     app.closed_docs.reading.push(Reading { uid, path: path.to_owned(), changed });
     let mut r = io::open_reporting(app, path);
@@ -282,19 +292,21 @@ pub(crate) fn opened(app: &mut VectorcraftApp, index: usize) {
 
 /// The reads of the files `paths` were canceled: a file opened from one of them later is not its closed document's.
 pub(crate) fn reads_canceled(app: &mut VectorcraftApp, paths: &[&str]) {
-    app.closed_docs.reading.retain(|r| !paths.contains(&r.path.as_str()));
+    keep_reading(app, |_, r| !paths.contains(&r.path.as_str()));
 }
 
 /// Each frame, once the answers are in: a file whose open was canceled or failed is no longer read
 /// for its closed document, so opening it later leaves that one on the list.
 pub(crate) fn forget_canceled(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    // A file's import options are questions of their own.
-    if app.closed_docs.reading.is_empty() || app.asking_dialog_open() || !app.import_opens.is_empty() {
+    if app.closed_docs.reading.is_empty() {
         return;
     }
-    let mut reading = std::mem::take(&mut app.closed_docs.reading);
-    reading.retain(|r| io::being_opened(app, &r.path));
-    app.closed_docs.reading = reading;
+    // Another question may be one about a file being read. The import options that are open say which file they are for.
+    let asks = app.asking_dialog_open() || !app.import_opens.is_empty();
+    if asks && !crate::dialogs::import_opens::one_asks(app) {
+        return;
+    }
+    keep_reading(app, |app, r| io::being_opened(app, &r.path));
 }
 
 /// Each frame: acts on the answer about a changed file. Cancel leaves the document on the list.
