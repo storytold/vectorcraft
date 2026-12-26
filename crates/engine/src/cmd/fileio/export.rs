@@ -490,9 +490,8 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
 pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, lost: &HashSet<NodeId>) -> bool {
     use vectorcraft_doc::swatches::walk_with_masks;
 
-    let is_source = |n: &Node| {
-        matches!(n.kind, NodeKind::Blend { .. }) || matches!(&n.kind, NodeKind::Repeat(r) if n.id != NodeId(0) && r.distorted())
-    };
+    let is_source =
+        |n: &Node| matches!(n.kind, NodeKind::Blend { .. }) || matches!(&n.kind, NodeKind::Repeat(r) if n.id != NodeId(0) && r.distorted());
     let no_id = lost.contains(&NodeId(0));
     let mut unknown = lost.clone();
     unknown.remove(&NodeId(0));

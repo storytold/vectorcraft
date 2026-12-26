@@ -957,9 +957,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool, adjus
 /// Is the object that was entered last hidden, in a bake that places no symbols? What it generates
 /// is counted in [`HIDDEN_REPEATERS`].
 fn charged_to_hidden() -> bool {
-    PLACING.with(|p| p.borrow().is_none())
-        && PLACE.with(std::cell::Cell::get) == Place::Undrawn
-        && SHOWS.with(std::cell::Cell::get) == Shows::Hidden
+    PLACING.with(|p| p.borrow().is_none()) && PLACE.with(std::cell::Cell::get) == Place::Undrawn && SHOWS.with(std::cell::Cell::get) == Shows::Hidden
 }
 
 /// `bake` run for a distorted Repeater or a blend ([`bake_blend_steps`]), with the objects it
@@ -1822,9 +1820,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if let Some(m) = bake_distorted_repeater(d, n) {
         return Some(m);
     }
-    if !blend_steps_refused
-        && let Ok(Some(m)) = bake_blend_steps(d, n, place.0, faces, false)
-    {
+    if !blend_steps_refused && let Ok(Some(m)) = bake_blend_steps(d, n, place.0, faces, false) {
         return Some(m);
     }
     if n.children().is_some() {

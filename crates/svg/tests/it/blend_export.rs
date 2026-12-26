@@ -127,9 +127,8 @@ fn a_blend_from_a_compound_shape_to_a_group_is_written_as_the_canvas_draws_it() 
 fn the_steps_between_keys_with_effects_are_written_as_the_canvas_draws_them() {
     let blue = || Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
     // The first digit of each id tells the keys and the symbols' art apart.
-    let square = |id: u64, inset: f64, x: f64| {
-        Node::path(NodeId(id), shapes::rectangle(Rect::new(x + inset, inset, x + 40.0 - inset, 40.0 - inset)), blue())
-    };
+    let square =
+        |id: u64, inset: f64, x: f64| Node::path(NodeId(id), shapes::rectangle(Rect::new(x + inset, inset, x + 40.0 - inset, 40.0 - inset)), blue());
     let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Into::into).collect());
     let with = |mut n: Node, id: &str, params| {
         n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
