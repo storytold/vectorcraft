@@ -87,7 +87,8 @@ pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&s
 }
 
 /// `xml`, the text of filter `n` ([`vectorcraft_effects::svg_filter::element_xml`]), with each
-/// `<feImage>` href that `href` gives a written href for put back as written, XML-escaped.
+/// `<feImage>` href that `href` gives a written href for put back as written, without its tabs and
+/// line breaks ([`vectorcraft_effects::dataurl::without_breaks`]), XML-escaped.
 fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) -> Option<Arc<str>>) -> String {
     // `element_xml` adds namespace declarations to the start tag only, ahead of every child.
     let (start, end) = (n.range().start, n.range().end);
@@ -107,7 +108,7 @@ fn hrefs_as_written(n: roxmltree::Node, mut xml: String, href: &impl Fn(&str) ->
     written.sort_by_key(|(r, ..)| std::cmp::Reverse(r.start));
     for (r, key, h) in written {
         if xml.get(r.clone()) == Some(key) {
-            xml.replace_range(r, &crate::xml_escape(&h));
+            xml.replace_range(r, &crate::xml_escape(&vectorcraft_effects::dataurl::without_breaks(&h)));
         }
     }
     xml

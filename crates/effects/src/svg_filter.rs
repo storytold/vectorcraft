@@ -15,6 +15,7 @@ use serde_json::Value;
 use usvg::roxmltree;
 use vectorcraft_doc::SvgFilter;
 
+use crate::dataurl::{is_raster_data_url, without_breaks};
 use crate::pixel::PixelSpace;
 use crate::util::{num, text};
 
@@ -182,15 +183,9 @@ const STYLE_PROPERTIES: [&str; 5] = ["color", "color-interpolation-filters", "fl
 /// The `image-rendering` values a filter keeps.
 const IMAGE_RENDERING: [&str; 7] = ["auto", "optimizeQuality", "optimizeSpeed", "smooth", "high-quality", "crisp-edges", "pixelated"];
 
-/// The image types a filter's `data:` URLs may hold.
-const IMAGE_TYPES: [&str; 5] = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"];
-
-/// Is `v` a `data:` URL of a PNG, JPEG, GIF or WebP image, by its media type?
-fn image_data_url(v: &str) -> bool {
-    let v = v.trim_start();
-    let Some(rest) = v.get(..5).filter(|s| s.eq_ignore_ascii_case("data:")).and_then(|_| v.get(5..)) else { return false };
-    let media = rest.split([';', ',']).next().unwrap_or_default().trim().to_ascii_lowercase();
-    IMAGE_TYPES.contains(&media.as_str())
+/// The value of attribute `a` as a rebuilt filter holds it: a link without tabs and line breaks.
+fn rebuilt_value(a: roxmltree::Attribute) -> String {
+    if a.name() == "href" { without_breaks(a.value()) } else { a.value().to_string() }
 }
 
 /// `v` written as an XML attribute value.
@@ -215,7 +210,7 @@ fn write_rebuilt(n: roxmltree::Node, out: &mut String) {
     for ns in [None, Some(SVG_NS), Some(XLINK_NS)] {
         for a in n.attributes().filter(|a| a.namespace() == ns && (ns != Some(XLINK_NS) || a.name() == "href")) {
             if FILTER_ATTRIBUTES.contains(&a.name()) && !attrs.iter().any(|(k, _)| *k == a.name()) {
-                attrs.push((a.name(), a.value().to_string()));
+                attrs.push((a.name(), rebuilt_value(a)));
             }
         }
     }
@@ -770,7 +765,7 @@ fn checked_form(xml: &str) -> Result<(String, String), String> {
         if let Some(a) = n.attributes().find(|a| a.name().get(..2).is_some_and(|on| on.eq_ignore_ascii_case("on"))) {
             return Err(format!("an SVG filter has no event attributes such as {}", a.name()));
         }
-        if n.attributes().any(|a| a.name() == "href" && !image_data_url(a.value())) {
+        if n.attributes().any(|a| a.name() == "href" && !is_raster_data_url(a.value())) {
             return Err("an SVG filter's images are PNG, JPEG, GIF or WebP data: URLs".into());
         }
     }
