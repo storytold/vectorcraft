@@ -137,9 +137,15 @@ impl ImageTraceUi {
         }
     }
 
-    /// The preset and the settings the panel shows, to tell later whether they changed.
-    pub(crate) fn settings(&self) -> Value {
-        json!([self.shown.preset, self.shown.params])
+    /// The preset and the AI Enlarge setting the panel shows, for [`ImageTraceUi::enlarge_changed`].
+    pub(crate) fn enlarge_shown(&self) -> (String, Value) {
+        (self.shown.preset.clone(), self.shown.params["enlarge"].clone())
+    }
+
+    /// Whether the panel got another AI Enlarge setting since it showed `before`: its own box, or another preset. A change
+    /// of another setting makes the preset Custom.
+    pub(crate) fn enlarge_changed(&self, (preset, on): &(String, Value)) -> bool {
+        self.shown.params["enlarge"] != *on || (self.shown.preset != *preset && self.shown.preset != "Custom")
     }
 }
 

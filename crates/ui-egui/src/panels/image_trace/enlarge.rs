@@ -201,7 +201,9 @@ pub(super) fn set(app: &mut VectorcraftApp, on: bool) {
     // (An Image Trace object is traced again by the caller.)
     if let Some((doc, id)) = target.object.filter(|_| !target.is_trace) {
         // The panel shows the same box for this picture, also after a preset with a setting of its own.
-        if let Some(params) = app.ui.image_trace_panel.shown.params.as_object_mut() {
+        let shown = &mut app.ui.image_trace_panel.shown;
+        shown.object_gone = false;
+        if let Some(params) = shown.params.as_object_mut() {
             params.remove("enlarge");
         }
         crate::trace_runs::set_enlarge(app, doc, id, on);

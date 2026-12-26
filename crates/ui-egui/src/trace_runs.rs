@@ -56,8 +56,8 @@ pub struct Running {
     asked: Option<(String, Value)>,
     /// AI Enlarge is on in its settings.
     enlarge: bool,
-    /// That was set elsewhere than where the trace was started ([`set_enlarge`]): the settings the panel had then.
-    enlarge_set: Option<Value>,
+    /// That was set elsewhere than where the trace was started ([`set_enlarge`]): what the panel showed then.
+    enlarge_set: Option<(String, Value)>,
     /// Continue in Background: the progress window no longer shows it.
     pub hidden: bool,
     done: Receiver<Done>,
@@ -206,7 +206,7 @@ pub(crate) fn set_enlarge(app: &mut VectorcraftApp, doc: u64, target: NodeId, on
     match start(app, &command, p, from_panel) {
         Ok(_) => {
             if let Some(r) = app.trace_runs.running.iter_mut().rfind(|r| r.doc == doc && r.target == target) {
-                r.enlarge_set = Some(app.ui.image_trace_panel.settings());
+                r.enlarge_set = Some(app.ui.image_trace_panel.enlarge_shown());
             }
         }
         Err(e) => app.status(e),
@@ -314,8 +314,8 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
     traced.hand_in(&mut app.session);
     match app.run(run.command(), run.params().clone()) {
         Ok(_) if r.from_panel => {
-            // The panel's settings may be newer than that.
-            if r.enlarge_set.is_some_and(|before| before == app.ui.image_trace_panel.settings()) {
+            // The panel's setting may be newer than that.
+            if r.enlarge_set.is_some_and(|before| !app.ui.image_trace_panel.enlarge_changed(&before)) {
                 crate::panels::image_trace::enlarge_was_set(app, r.doc, r.target, r.enlarge);
             }
             crate::panels::image_trace::traced(app);
