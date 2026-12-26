@@ -23,77 +23,13 @@ concurrency:
 
 jobs:
   build:
-    name: Nightly .app (${{ matrix.arch }}, unsigned)
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (contains(github.event.pull_request.labels.*.name, 'full-ci') &&
        (github.event.action != 'labeled' || github.event.label.name == 'full-ci'))
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    env:
-      NIGHTLY_ARCH: ${{ matrix.arch }}
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      RUST_BACKTRACE: 1
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
+    uses: storytold/craft-common-actions/.github/workflows/nightly-macos.yml@main
+    with:
+      app-name: vectorcraft
       # The release's pin (release.yml craft-fonts-ref), so the bundle's notices match a shipped build.
-      - name: Check out craft-fonts
-        uses: storytold/craft-common-actions/actions/checkout-craft-fonts@main
-        with:
-          ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@main
-        with:
-          targets: ${{ matrix.arch }}-apple-darwin
-      - uses: step-security/dtolnay-rust-toolchain@b359fd585504ce357228f3cd44e1f2b184083459 # v1.0.1
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: ${{ steps.rust.outputs.targets }}
-          components: ${{ steps.rust.outputs.components }}
-      # A version of the prepared Nightly form for this commit; the real one comes from the feed's
-      # identity job. Only nightly.sh's input checks read it.
-      - name: Prepare a Nightly identity for this commit
-        run: |
-          set -euo pipefail
-          base="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"].split("-")[0])')"
-          sha="$(git rev-parse HEAD)"
-          date="$(date -u +%Y-%m-%d)"
-          {
-            echo "VECTORCRAFT_BUILD_SHA=$sha"
-            echo "VECTORCRAFT_BUILD_DATE=$date"
-            echo "VECTORCRAFT_VERSION=$base-nightly.${date//-/}.$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT.g${sha:0:12}"
-          } >>"$GITHUB_ENV"
-      - name: Build the unsigned Nightly bundle
-        env:
-          VECTORCRAFT_BUILD_CHANNEL: nightly-v1
-          CARGO_TARGET_DIR: ${{ runner.temp }}/nightly-targets
-          DIST: ${{ runner.temp }}/nightly-dist
-          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
-        run: bash packaging/macos/nightly.sh --arch "$NIGHTLY_ARCH"
-      - name: Check the archive and the bundle's version
-        run: bash packaging/macos/nightly-verify.sh --expect unsigned --input "$RUNNER_TEMP/nightly-dist/vectorcraft-$VECTORCRAFT_VERSION-macos-${NIGHTLY_ARCH}-nightly.zip"
-      # Keeps the verified unsigned zip briefly for keyless signer tests and hand testing. Unsigned only.
-      - name: Keep the unsigned archive
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: vectorcraft-nightly-macos-${{ matrix.arch }}-unsigned
-          path: ${{ runner.temp }}/nightly-dist/vectorcraft-${{ env.VECTORCRAFT_VERSION }}-macos-${{ matrix.arch }}-nightly.zip
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      timeout-minutes: 180

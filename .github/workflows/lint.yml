@@ -24,232 +24,29 @@ concurrency:
   group: lint-${{ inputs.pr }}
   cancel-in-progress: true
 
-env:
-  # As in the shared gate: no default branch name hint from the `git init` of actions/checkout.
-  GIT_CONFIG_COUNT: 1
-  GIT_CONFIG_KEY_0: init.defaultBranch
-  GIT_CONFIG_VALUE_0: main
-
 jobs:
-  # Picks the head once; the lint job checks it and the status is written to it. The lint job picks
-  # the base commit when it starts, which can be many minutes later.
-  resolve:
-    name: resolve pull request
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  # craft-common-actions pr-lint.yml: gate.yml's lint leg on the pull request's head merged with the
+  # newest base, reported as the commit status `lint`. Keep the values below in step with ci.yml's
+  # `gate` job. The lint job runs the pull request's code: its token only reads, and it saves no cache.
+  lint:
     permissions:
       contents: read
       pull-requests: read
-    outputs:
-      head: ${{ steps.pull.outputs.head }}
-      branch: ${{ steps.pull.outputs.branch }}
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - name: Pick the head
-        id: pull
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$PR" =~ ^[1-9][0-9]{0,8}$ ]]; then
-            echo "::error::pr must be a pull request number"
-            exit 1
-          fi
-          pull=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.state, .head.sha, .base.ref] | join(" ")')
-          read -r state head branch <<<"$pull"
-          if [ "$state" != open ]; then
-            echo "::error::pull request #$PR is $state"
-            exit 1
-          fi
-          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::expected a commit SHA, got '$head'"
-            exit 1
-          fi
-          echo "Pull request #$PR: head $head, base branch $branch."
-          {
-            echo "head=$head"
-            echo "branch=$branch"
-          } >> "$GITHUB_OUTPUT"
-
-  # The two jobs that write the commit status never check out or run the pull request's code.
-  pending:
-    name: report start
-    needs: resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
       statuses: write
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - name: Set the status to pending
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head }}
-        run: |
-          set -euo pipefail
-          gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            -f context=lint -f state=pending -f description="Running on the head merged with the newest base" \
-            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-
-  # The steps, inputs and environment of the shared gate's `lint` leg (craft-common-actions
-  # gate.yml) as ci.yml's `gate` job calls it, so keep the values below in step with ci.yml. That
-  # workflow checks out the commit of its own run, so it cannot lint a pull request from here.
-  # This job runs the pull request's code: its token only reads, and it saves no cache.
-  lint:
-    name: lint (ubuntu-24.04)
-    needs: resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    permissions:
-      contents: read
-    outputs:
-      what: ${{ steps.merge.outputs.what }}
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      CARGO_NET_RETRY: 10
-      RUST_BACKTRACE: 1
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.resolve.outputs.head }}
-          persist-credentials: false
-
-      # GitHub's own merge commit of a pull request can have an old base commit as its parent, so
-      # this makes the merge with the tip of the base branch. A head that conflicts with it is
-      # linted alone, against its merge base. `cargo xtask test-lint` and the check below compare
-      # the change with the base commit.
-      - name: Merge the head with the newest base
-        id: merge
-        shell: bash
-        env:
-          BRANCH: ${{ needs.resolve.outputs.branch }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head }}
-          GIT_AUTHOR_NAME: github-actions[bot]
-          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-          GIT_COMMITTER_NAME: github-actions[bot]
-          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
-        run: |
-          set -euo pipefail
-          # The merge needs the history of both sides, without the contents of old files.
-          git fetch --no-tags --filter=blob:none --unshallow origin \
-            "$HEAD_SHA" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
-          base=$(git rev-parse --verify "refs/remotes/origin/$BRANCH^{commit}")
-          conflict=0
-          merged=$(git merge-tree --write-tree --name-only --no-messages "$base" "$HEAD_SHA") || conflict=$?
-          case "$conflict" in
-            0)
-              ref=$(git commit-tree "$merged" -p "$base" -p "$HEAD_SHA" -m "Merge $HEAD_SHA into $base")
-              git checkout --quiet --detach "$ref"
-              what="head merged with base ${base::7}"
-              ;;
-            1)
-              files=$(tail -n +2 <<<"$merged" | tr '\n' ' ')
-              echo "::warning::$HEAD_SHA conflicts with $BRANCH at $base in $files"
-              ref=$HEAD_SHA
-              base=$(git merge-base "$base" "$HEAD_SHA")
-              what="head alone: it conflicts with the base branch"
-              ;;
-            *)
-              echo "::error::git merge-tree failed with exit status $conflict"
-              exit 1
-              ;;
-          esac
-          # Fetches the base's side of the changed files in one request.
-          git diff "$base" "$ref" > /dev/null
-          echo "Linting $ref ($what), compared with $base."
-          echo "what=$what" >> "$GITHUB_OUTPUT"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "TEST_LINT_BASE=$base" >> "$GITHUB_ENV"
-
-      - name: Unreached Rust files
-        uses: storytold/craft-common-actions/actions/unreached-rs@main
-        with:
-          mode: diff
-          allow: |
-            **/fixtures/**
-            crates/plugins/example-panel/**
-          base: ${{ steps.merge.outputs.base }}
-
-      - name: Setup
-        uses: storytold/craft-common-actions/actions/gate-setup@main
-        with:
-          # Same craft-fonts commit as ci.yml and release.yml.
-          craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-          dev-debug: "0"
-          dev-strip: "true"
-          packages: >-
-            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
-            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
-            libgl1-mesa-dev
-          targets: wasm32-unknown-unknown
-          tools: cargo-nextest@0.9.150
-          # Restores the entry that the lint leg of main's CI saves.
-          cache-job: lint
-          cache-save: "false"
-          writes: "false"
-          caller-setup: "false"
-
-      - name: Gate
-        uses: storytold/craft-common-actions/actions/gate-run@main
-        with:
-          command: cargo xtask ci checks
-
-      - name: Lockfile unchanged
-        shell: bash
-        run: git diff --exit-code -- Cargo.lock
-
-  # Runs after a failure and a cancellation too, so no status stays pending.
-  report:
-    name: report result
-    needs: [resolve, pending, lint]
-    if: ${{ always() && needs.resolve.outputs.head != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
-        with:
-          egress-policy: audit
-      - name: Set the status to the result
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ needs.resolve.outputs.head }}
-          WHAT: ${{ needs.lint.outputs.what }}
-          RESULT: ${{ needs.lint.result }}
-        run: |
-          set -euo pipefail
-          # Empty when the lint job stopped before or while it made the merge.
-          WHAT=${WHAT:-"head, before it was merged with the newest base"}
-          case "$RESULT" in
-            success) state=success text="Passed on the $WHAT" ;;
-            failure) state=failure text="Failed on the $WHAT" ;;
-            *) state=failure text="Canceled before it finished; start the Lint workflow again" ;;
-          esac
-          for attempt in 1 2 3 4; do
-            if gh api --silent --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-              -f context=lint -f state="$state" -f description="$text" \
-              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; then
-              exit 0
-            fi
-            echo "::warning::Setting the status failed (attempt $attempt)."
-            sleep 5
-          done
-          echo "::error::The lint status could not be set."
-          exit 1
+    uses: storytold/craft-common-actions/.github/workflows/pr-lint.yml@main
+    with:
+      pr: ${{ inputs.pr }}
+      # Same craft-fonts commit as ci.yml and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      dev-debug: "0"
+      dev-strip: true
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev
+      targets: wasm32-unknown-unknown
+      tools: cargo-nextest@0.9.150
+      lint-command: cargo xtask ci checks
+      unreached-rs-allow: |
+        **/fixtures/**
+        crates/plugins/example-panel/**
