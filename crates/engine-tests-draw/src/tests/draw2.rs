@@ -2287,6 +2287,29 @@ fn a_clipping_path_keeps_an_earlier_knife_cut() {
     }
 }
 
+/// A freehand Knife cut across the edge that two pieces of a clipping path share passes it at one
+/// point, though the path fitted to the drag saves anchors in the right piece only.
+#[test]
+fn a_fitted_knife_cut_has_no_step_where_two_pieces_meet() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+    let mask = rect(&mut s, 100.0, 100.0, 200.0, 100.0);
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    s.execute("path.knife", &json!({"points": [[200, 90], [200, 210]]})).unwrap();
+    // One straight step through the left piece and past the shared edge, then an unsteady line.
+    let mut points = vec![[90.0, 150.0], [205.0, 153.0]];
+    points.extend((1..=100).map(f64::from).map(|i| [205.0 + 1.05 * i, 153.0 + 12.0 * (i * 0.06).sin() + 0.3 * (i * 2.1).sin()]));
+    s.execute("path.knife", &json!({"points": points, "fidelity": 2.0})).unwrap();
+    let cut = path(&s, mask);
+    assert_eq!(cut.subpaths.len(), 4, "{cut:?}");
+    let on_edge = |p: &Point| (p.x - 200.0).abs() < 1e-6 && p.y > 100.5 && p.y < 199.5;
+    let crossings: Vec<f64> = cut.subpaths.iter().flat_map(|sp| &sp.anchors).map(|a| a.p).filter(on_edge).map(|p| p.y).collect();
+    assert_eq!(crossings.len(), 4, "one corner of each piece: {crossings:?}");
+    assert!(crossings.iter().all(|y| (y - crossings[0]).abs() < 1e-6), "{crossings:?}");
+}
+
 /// The Eraser takes a corner off one square of a clipping path. A piece cut out of the other square
 /// before that stays separate at the next Knife cut, whichever way the squares run.
 #[test]
