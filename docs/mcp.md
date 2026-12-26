@@ -1797,8 +1797,8 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
-objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
-have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.
+objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
+characters selected, each proxy shows the first selected character's paint and compares only those characters.
 When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
 nonempty runs. Empty text shows its insertion paint.
 
@@ -3931,8 +3931,25 @@ CSS palette export skips contour swatches.
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
 line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). When a
-whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
+`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step). With
+characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
+`gradient.presets.apply` and the point and line commands change only those characters (after Select All in threaded
+text, those of every frame), on the `stroke` param's kind or else the active proxy's, and leave the default for new
+art as it is, as `paint.setFill`, `paint.setStroke`, `addon.color.fillToStroke` and `addon.color.strokeToFill` do for
+selected characters. With New Art Has Basic Appearance off, the next command can inherit the selected type's look
+again. Consecutive character edits keep the previous defaults, and a `defaultsOnly` command can choose new defaults.
+Both ends of a local character selection round down to a character boundary. A selection that rounds to a caret,
+such as one inside a character, stands for the whole object. In `paint.setGradientGeom`, `index` is an alias of
+`item`, so a call that gives it edits that appearance item instead of the characters. With `defaultsOnly: true`,
+`paint.editGradient` and `gradient.presets.apply` change only the default for new
+art and leave the characters as they are. A graph keeps such an edit for the other labels of
+the same kind only when the whole text of the label is selected. A gradient stroke kept that way takes the weight the
+label shows when the graph keeps none for that kind. When the selected characters have different gradients, an edit
+of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
+that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
+`stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
+as they are and edits the others. Characters without that point make the point edit an error, and nothing changes.
+When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
 the stops, of a point `splitLine` adds and of a point `addPoint` adds without `color` is a mix
@@ -13910,8 +13927,8 @@ clear the selection to edit the drawing defaults.
 Use `paint.freeform.setPoint` to edit points on freeform art. By default, `stop` returns an error on
 freeform art. The popover and selected stop controls send `"skipFreeform": true` inside `stop` to skip
 freeform art. A freeform default recolors its points along the edited stops.
-Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient,
-and the edit changes the other targets as usual. The command still
+Outside `stop`, `"skipFreeform": true` leaves out the art whose edited row holds a freeform gradient and
+the characters of type that hold one, and the edit changes the other targets as usual. The command still
 checks the params against the freeform gradients it leaves out, and returns only the objects it
 edits. The Gradient tool sends it with the stops of the vector gradient bar it shows, so a stop edit
 there does not recolor selected freeform points.
@@ -18216,7 +18233,8 @@ path's direction; an inside or outside stroke spans the side it shows on). Acros
 stroke's join does: to a miter's point, in an arc round a round join, straight over a bevel. Along a closed path, the
 start and end colors meet on the bisector of the corner it starts at. `paint.editGradient {stroke: true,
 strokeMode: "within"|"along"|"across"}` sets it (the Gradient panel's Stroke buttons), and `document.inspect` reports it
-as `strokeOptions.gradientMode`. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
+as `strokeOptions.gradientMode`. A gradient on the stroke of characters selected by the Type tool lies within it:
+`along` and `across` are errors there. Width profiles, dashes and arrowheads keep working: the gradient runs on through gaps
 and into the heads. Outline Stroke and Expand turn such a stroke into gradient meshes clipped to its outline; SVG and PDF
 write it as slices of linear gradients clipped to the outline (`vectorcraft_svg::export_with_report` and the PDF
 report warn about it).

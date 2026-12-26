@@ -635,8 +635,12 @@ impl Session {
     /// Returns how the gradient of the stroke behind the Stroke proxy lies on it, as set by
     /// `paint.editGradient {strokeMode}`. Returns `None` without a document, for an object without a stroke, or
     /// when the selection has no object that takes a stroke, such as an empty group or a Live Paint
-    /// group without edges.
+    /// group without edges. Also returns `None` with characters selected by the Type tool: their strokes
+    /// have no mode.
     pub fn proxy_stroke_mode(&self) -> Option<StrokeGradientMode> {
+        if self.proxy_text_selection().is_some() && !self.tool_paints(true) {
+            return None;
+        }
         self.proxy_stroke().map(|st| st.gradient_mode)
     }
 

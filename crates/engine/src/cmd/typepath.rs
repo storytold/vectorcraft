@@ -31,7 +31,7 @@ pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Opti
     let invalid = || super::bad(cmd, "a recorded frame edit needs one or more editable text frames selected");
     if ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|value| !value.is_null()))
         || super::switch_or(p, "defaultsOnly", false, cmd)?
-        || super::textedit::selection_scope(s).is_some_and(|(_, start, end, story)| start != end || story)
+        || s.proxy_text_selection().is_some()
     {
         return Err(invalid());
     }

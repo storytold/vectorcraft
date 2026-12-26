@@ -60,6 +60,81 @@ fn the_background_is_the_locked_art_behind_the_selected_type() {
 }
 
 #[test]
+fn characters_selected_by_the_type_tool_are_measured_alone() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABBCC", "size": 24, "color": "#ff0000"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let red = ratio(&s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap());
+    let stops = json!([{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#000000"}]);
+    let mut measured = |start: usize, paint: Value| {
+        s.select_tool("type", Default::default()).unwrap();
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": start + 2}));
+        s.execute("paint.setFill", &paint).unwrap();
+        ratio(&s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap())
+    };
+    let blue = vectorcraft_color::wcag::contrast_ratio([0.0, 0.0, 1.0], [1.0; 3]);
+    assert!((red - blue).abs() > 1.0);
+    let gradient = measured(2, json!({"gradient": {"kind": "linear", "stops": stops}}));
+    assert!((gradient - blue).abs() < 1e-3, "{gradient}");
+    let solid = measured(4, json!({"color": "#0000ff"}));
+    assert!((solid - blue).abs() < 1e-3, "{solid}");
+}
+
+/// Characters of one color have no one answer when a Duotone recolors only those without a spot swatch, in a
+/// selected range and in whole type.
+#[test]
+fn each_character_run_uses_its_own_spot_link() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABB", "size": 24, "color": "#000080"})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#000080", "spot": true})).unwrap();
+    let duotone = json!({"tones": [{"color": "#ffffff"}], "skipSpot": true});
+    s.execute("effect.apply", &json!({"effect": "addon.color.duotone", "params": duotone})).unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    let select = |s: &mut Session, start: usize, end: usize| {
+        s.set_tool_option("textSelection", &json!({"editing": id, "anchor": start, "caret": end}));
+    };
+    let against = json!({"against": "#ffffff"});
+    select(&mut s, 0, 2);
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    let spot = ratio(&s.execute("color.contrast", &against).unwrap());
+    select(&mut s, 2, 4);
+    let process = ratio(&s.execute("color.contrast", &against).unwrap());
+    assert!(spot > 10.0 && process < 1.1, "spot {spot}, process {process}");
+    select(&mut s, 0, 4);
+    let e = s.execute("color.contrast", &against).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+    s.select_tool("selection", Default::default()).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let e = s.execute("color.contrast", &against).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "whole type: {e}");
+}
+
+#[test]
+fn select_all_in_threaded_text_measures_every_frame() {
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "First frame ".repeat(20), "area": {"width": 100, "height": 40}})).unwrap();
+    let a = r["id"].as_u64().unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 80, "width": 100, "height": 50})).unwrap();
+    let b = r["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a, b], "color": "#000000"})).unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    let select_all = |s: &mut Session| {
+        s.set_tool_option("textSelection", &json!({"editing": b, "anchor": 0, "caret": 1}));
+        s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": b}));
+    };
+    select_all(&mut s);
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    s.execute("transparency.set", &json!({"ids": [b], "opacity": 50})).unwrap();
+    select_all(&mut s);
+    let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+    assert!(e.contains("colors differ"), "{e}");
+}
+
+#[test]
 fn a_translucent_fill_counts_at_the_opacity_it_is_drawn_with() {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
@@ -2385,4 +2460,40 @@ fn contrast_excludes_selected_wireframe_sources() {
     let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
     assert!(e.contains("art above the selection"), "{e}");
     assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+}
+
+#[test]
+fn contrast_measures_the_selected_automatic_point_on_type() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let id = NodeId(
+        s.execute(
+            "text.create",
+            &json!({
+                "x": 10, "y": 10, "text": "AB", "area": {"width": 240, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+        text.runs[0].style.fill = gradient;
+        Ok(())
+    })
+    .unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    let (freeform, _) = s.proxy_freeform(false).unwrap();
+    let last = freeform.points.len() - 1;
+    assert!(last >= 4);
+    s.execute("paint.freeform.selectPoint", &json!({"index": last})).unwrap();
+
+    let measured = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+
+    assert!((ratio(&measured) - 1.0).abs() < 1e-3, "{measured}");
 }

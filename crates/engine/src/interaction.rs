@@ -518,9 +518,16 @@ pub(crate) enum BatchUndoStep {
     Selection,
 }
 
-/// What a running `command.batch` keeps for an error to bring back ([`Session::batch_stash`]).
+/// What a running batch tracks for paint inheritance and rollback ([`Session::batch_stash`]).
 #[derive(Debug, Default)]
 pub(crate) struct BatchStash {
+    /// A step since the last paint note (or batch start) neither chose nor kept the defaults.
+    pub(crate) ordinary: bool,
+    /// A character edit is keeping these paints until a successful step runs without noting paints.
+    pub(crate) characters_edited: bool,
+    /// The current step noted a new-art paint choice or kept it during a character edit.
+    pub(crate) noted: bool,
+    pub(crate) chosen: Option<Option<crate::cmd::newart::NewArtSource>>,
     /// The documents its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.

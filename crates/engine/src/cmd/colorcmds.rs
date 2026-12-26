@@ -2179,7 +2179,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         return Err("the selected objects' colors differ: give `color`".into());
     }
     let (fill, stroke_paint) = s.proxy_paints();
-    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill });
+    let freeform = s
+        .proxy_text_selection()
+        .filter(|_| !targets_layer_row && !s.tool_paints(stroke))
+        .and_then(|scope| super::freeform::characters_freeform(&s.active()?.doc, scope, stroke))
+        .map(|(f, _)| f);
+    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill }, freeform);
     // The Fill proxy shows a gradient mesh's picked points, each drawn at its own opacity.
     let points = if stroke { vec![] } else { s.fill_mesh_points() };
     let source = || {
@@ -2206,23 +2211,45 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
-        for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+        // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
+        let ranges = if targets_layer_row { vec![] } else { super::gradient::character_ranges(s) };
+        let characters = !ranges.is_empty();
+        let subjects = if characters { ranges.iter().map(|(id, ..)| *id).collect() } else { st.selection.subjects().to_vec() };
+        for n in subjects.iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
+            let sources = if characters { vec![(n, None)] } else { shown_sources(st, n, active, stroke) };
+            for (n, item) in sources.into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
-                let paint = super::paint::proxy_paint(n, stroke, item);
-                // Picked mesh points have their own colors instead of an appearance row's paint.
-                let source = if points.iter().any(|(id, _)| *id == n.id) { proxy.clone() } else { linked_paint_color(s, &paint) };
+                // Picked mesh points and type's runs have their own colors instead of an appearance row's paint. Runs of
+                // one color can differ in their swatch links, which the live adjustments read.
+                let colors: Vec<_> = if points.iter().any(|(id, _)| *id == n.id) {
+                    vec![proxy.clone()]
+                } else if let Some((_, start, end)) = ranges.iter().find(|(id, ..)| *id == n.id)
+                    && let NodeKind::Text(text) = &n.kind
+                {
+                    super::paint::character_styles(&text.runs, *start, *end)
+                        .map(|(_, style)| {
+                            let paint = if stroke { &style.stroke } else { &style.fill };
+                            let freeform = super::freeform::character_freeform(text, style, stroke).map(|(f, _)| f);
+                            linked_paint_color(s, paint, freeform)
+                        })
+                        .collect()
+                } else if item.is_none() {
+                    super::paint::compared_paints(n, stroke).map(|paint| linked_paint_color(s, &paint, None)).collect()
+                } else {
+                    vec![linked_paint_color(s, &super::paint::proxy_paint(n, stroke, item), None)]
+                };
                 if measured.is_none() {
-                    measured = source.clone();
+                    measured = colors.iter().flatten().next().cloned();
                 }
-                let color = source.map(|((mut c, link), _)| {
-                    let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
-                    for map in &d.adjust {
-                        map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
-                    }
-                    c
-                });
-                adjusted.push(color);
+                adjusted.extend(colors.into_iter().map(|source| {
+                    source.map(|((mut c, link), _)| {
+                        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
+                        for map in &d.adjust {
+                            map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
+                        }
+                        c
+                    })
+                }));
                 let picked = picked_opacities(n, &points);
                 if picked.is_empty() {
                     drawn.push(d);
@@ -2259,12 +2286,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
 }
 
 /// The proxy's color, swatch link and opacity in `paint`, at its selected stop or freeform point.
-fn linked_paint_color(s: &Session, paint: &Paint) -> Option<(LinkedColor, f32)> {
+fn linked_paint_color(s: &Session, paint: &Paint, freeform: Option<vectorcraft_color::Freeform>) -> Option<(LinkedColor, f32)> {
     let linked = |swatch: &Option<String>, tint: f32| swatch.clone().map(|n| (n, tint));
     match paint {
         Paint::Solid { color, swatch, tint } => Some(((*color, linked(swatch, *tint)), 1.0)),
         Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => {
-            let f = g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0));
+            let f = freeform.map_or_else(|| g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0)), std::borrow::Cow::Owned);
             let i = s.selected_freeform_point().filter(|i| *i < f.points.len()).unwrap_or(0);
             f.points.get(i).map(|pt| ((pt.color, None), pt.opacity))
         }

@@ -107,6 +107,26 @@ fn gradient_only_selected_characters_keep_the_existing_edit_path() {
 }
 
 #[test]
+fn the_type_buttons_change_only_the_selected_characters_gradient() {
+    let mut app = app(json!({"gradient": {}}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCDEF"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+    app.session.set_tool_option("select", &json!({"start": 2, "end": 4}));
+    let kinds = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let kind = |paint: &Paint| if let Paint::Gradient(g) = paint { Some(g.gradient.kind) } else { None };
+        text.runs.iter().map(|run| (run.text.clone(), kind(&run.style.fill))).collect::<Vec<_>>()
+    };
+    let expected = [("AB", GradientKind::Linear), ("CD", GradientKind::Radial), ("EF", GradientKind::Linear)];
+    let mut rig = Rig::new(app);
+    rig.click("Radial Gradient");
+    assert_eq!(kinds(&rig.app()), expected.map(|(text, kind)| (text.to_string(), Some(kind))));
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Radial), "the panel shows the selected characters' gradient");
+}
+
+#[test]
 fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     let enabled = |app: &VectorcraftApp| {
         let mut states = CommandStates::new();
@@ -5459,4 +5479,82 @@ fn a_joined_location_recolor_preserves_tracking_only_for_its_target() {
             assert_eq!(app.session.selected_stop(), Some(if outcome == "failure" { 1 } else { 2 }), "{outcome}: settlement follows the correct stop");
         }
     }
+}
+
+#[test]
+fn a_swatch_only_recolors_one_stop_of_each_selected_run() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [id], "gradient": {"kind": "linear"}})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 2, "caret": 4}));
+    app.run("paint.editGradient", json!({"stops": four_stops()})).unwrap();
+    app.run("swatch.new", json!({"name": "Ink", "color": "#008000", "global": true})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 4}));
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let stops = |app: &VectorcraftApp| {
+        app.session
+            .proxy_character_paints(false)
+            .into_iter()
+            .map(|(_, _, paint)| {
+                let Paint::Gradient(g) = paint else { panic!("expected gradient") };
+                g.gradient.stops.clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected = stops(&app);
+    assert_eq!(expected.len(), 2);
+    assert_ne!(expected[0][1..], expected[1][1..]);
+    let color = Color::from_hex("#008000").unwrap();
+    for stops in &mut expected {
+        stops[0].set_color(color, Some(("Ink".into(), 1.0)));
+        stops[0].opacity = 1.0;
+    }
+
+    assert!(recolor_selected(&mut app, color, &json!({"swatch": "Ink"})));
+
+    assert_eq!(stops(&app), expected);
+
+    let label = format!("Color stop 2 of {}", expected[0].len());
+    for stops in &mut expected {
+        stops[1].set_color(color, Some(("Ink".into(), 1.0)));
+        stops[1].opacity = 1.0;
+    }
+    let mut rig = Rig::with(app, with_swatches);
+    rig.drag(rig.swatch("Ink"), rig.at(&label));
+    assert_eq!(stops(&rig.app()), expected);
+}
+
+#[test]
+fn the_gradient_panel_uses_the_automatic_points_fitted_to_selected_type() {
+    let mut app = app(json!({"gradient": {}}));
+    let id = app
+        .run(
+            "text.create",
+            json!({
+                "x": 20, "y": 100, "text": "AB", "area": {"width": 240, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    app.session
+        .edit("Text fixture", |doc, _| {
+            let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("expected text") };
+            let gradient = Gradient::new(GradientKind::Freeform, Gradient::default().stops);
+            text.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            Ok(())
+        })
+        .unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 2}));
+    let (freeform, _) = app.session.proxy_freeform(false).unwrap();
+    let last = freeform.points.len() - 1;
+    assert!(last >= 4);
+    app.run("paint.freeform.selectPoint", json!({"index": last})).unwrap();
+
+    let rig = Rig::new(app);
+
+    assert!(!rig.disabled("Edit the point"));
+    assert_eq!(rig.number("Opacity"), Some(100.0));
 }

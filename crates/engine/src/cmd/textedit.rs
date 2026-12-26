@@ -2359,6 +2359,56 @@ pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool
     Some((id, at("start"), at("end"), story))
 }
 
+/// An ordered character range, or None at a caret. During typing, the tool's byte offsets
+/// refer to text that may not be in the document yet. Otherwise, local ranges round down
+/// to character boundaries when both offsets are within the document text.
+pub(crate) fn selected_characters(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
+    let (id, a, b, story) = selection_scope(s)?;
+    if super::edit::typing_in_progress(s) {
+        return (a != b).then_some((id, a.min(b), a.max(b), story));
+    }
+    round_character_scope(s, (id, a, b, story))
+}
+
+fn round_character_scope(s: &Session, (id, a, b, story): (NodeId, usize, usize, bool)) -> Option<(NodeId, usize, usize, bool)> {
+    if a == b {
+        return None;
+    }
+    let (start, end) = (a.min(b), a.max(b));
+    // After Select All in threaded text the range stands for the whole text of every frame.
+    let doc = &s.active()?.doc;
+    let story = story && !super::threads::story_of(doc, id).is_empty();
+    let runs = match doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) if !story => &t.runs,
+        _ => return Some((id, start, end, story)),
+    };
+    let (mut offset, mut rounded_start, mut rounded_end) = (0, None, None);
+    for run in runs {
+        let next = offset + run.text.len();
+        if rounded_start.is_none() && start <= next {
+            rounded_start = Some(offset + edit::floor_char(&run.text, start - offset));
+        }
+        if end <= next {
+            rounded_end = Some(offset + edit::floor_char(&run.text, end - offset));
+            break;
+        }
+        offset = next;
+    }
+    let Some(rounded_end) = rounded_end else {
+        return Some((id, start, end, story));
+    };
+    let (start, end) = (rounded_start.unwrap_or(rounded_end), rounded_end);
+    (start < end).then_some((id, start, end, story))
+}
+
+/// The characters [`selected_characters`] reads, for an edit: the typing session ends first, as for
+/// [`editing_range`].
+pub(crate) fn editing_characters(s: &mut Session) -> Result<Option<(NodeId, usize, usize)>> {
+    let raw = selection_scope(s);
+    editing_range(s)?;
+    Ok(raw.and_then(|scope| round_character_scope(s, scope)).map(|(id, start, end, _)| (id, start, end)))
+}
+
 /// The frames of the story whose whole text the Type tool has selected after Select All in a
 /// frame of threaded text, in thread order; empty when its selection is in one type object.
 pub(crate) fn editing_story(s: &Session) -> Vec<NodeId> {

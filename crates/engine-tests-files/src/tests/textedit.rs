@@ -3878,6 +3878,128 @@ fn ending_typing_for_another_edit_keeps_the_typing() {
     });
 }
 
+fn selected_pending_characters() -> (Session, NodeId) {
+    let mut s = session();
+    let id = text(&mut s, "Hello");
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 5, "end": 5}));
+    s.tool_text(" world", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 6, "end": 11}));
+    super::unapply_typing(&mut s);
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+    (s, id)
+}
+
+#[test]
+fn a_fill_on_pending_characters_colors_only_the_selected_range() {
+    let (mut s, id) = selected_pending_characters();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+    s.execute("paint.setFill", &json!({"color": "#00a000"})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.runs.len(), 2);
+    assert_eq!((&*t.runs[0].text, &t.runs[0].style.fill), ("Hello ", &before));
+    assert_eq!((&*t.runs[1].text, t.runs[1].style.fill.color()), ("world", vectorcraft_color::Color::from_hex("#00a000")));
+}
+
+#[test]
+fn a_gradient_edit_on_pending_characters_colors_only_the_selected_range() {
+    let (mut s, id) = selected_pending_characters();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "radial"})).unwrap();
+    let t = obj(&s, id);
+    assert_eq!(t.runs.len(), 2);
+    assert_eq!((&*t.runs[0].text, &t.runs[0].style.fill), ("Hello ", &before));
+    assert_eq!(t.runs[1].text, "world");
+    assert!(matches!(&t.runs[1].style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
+}
+
+#[test]
+fn a_gradient_edit_after_select_all_includes_a_frame_filled_by_pending_typing() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = NodeId(
+        s.execute(
+            "text.create",
+            &json!({
+                "x": 10, "y": 10, "text": "A", "area": {"width": 100, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let b = NodeId(
+        s.execute(
+            "shape.rectangle",
+            &json!({
+                "x": 10, "y": 80, "width": 100, "height": 50
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 1, "caret": 1}));
+    s.tool_text(&" more words".repeat(20), v).unwrap();
+    assert!(!obj(&s, b).plain_text().is_empty());
+    let editing = s.tool_options()["editing"].clone();
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": editing}));
+    assert!(s.in_interaction());
+    super::unapply_typing(&mut s);
+    assert!(obj(&s, b).plain_text().is_empty());
+
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+
+    let frame = obj(&s, b);
+    assert!(!frame.plain_text().is_empty());
+    assert!(
+        frame
+            .runs
+            .iter()
+            .filter(|run| !run.text.is_empty())
+            .all(|run| { matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial) })
+    );
+}
+
+#[test]
+fn a_gradient_edit_uses_the_boundaries_of_pending_replacement_text() {
+    let mut s = session();
+    let id = text(&mut s, "AéZ");
+    let v = ViewInfo::default();
+    let before = obj(&s, id).runs[0].style.fill.clone();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": id.0, "start": 1, "end": 3}));
+    s.tool_text("ab", v).unwrap();
+    s.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    super::unapply_typing(&mut s);
+    assert_eq!(obj(&s, id).plain_text(), "AéZ");
+
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "radial"})).unwrap();
+    let runs = &obj(&s, id).runs;
+    assert_eq!(runs.len(), 3);
+    assert_eq!((&*runs[0].text, &runs[0].style.fill), ("A", &before));
+    assert_eq!(runs[1].text, "a");
+    assert!(matches!(&runs[1].style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial));
+    assert_eq!((&*runs[2].text, &runs[2].style.fill), ("bZ", &before));
+}
+
+#[test]
+fn a_fill_with_opacity_on_pending_characters_is_refused_without_ending_typing() {
+    let (mut s, id) = selected_pending_characters();
+    let before = undo_labels(&s);
+
+    let error = s.execute("paint.setFill", &json!({"color": "#00a000", "opacity": 50})).unwrap_err();
+    assert!(error.to_string().contains("type characters have no opacity of their own"), "{error}");
+    assert!(s.in_interaction(), "still typing");
+    assert_eq!(obj(&s, id).plain_text(), "Hello");
+    assert_eq!(undo_labels(&s), before);
+}
+
 /// An effect applied while typing keeps the typing as its own step first, and the effect's own
 /// step still keeps the effect it applied.
 #[test]

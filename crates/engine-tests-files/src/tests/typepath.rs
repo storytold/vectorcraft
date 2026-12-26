@@ -2289,6 +2289,52 @@ fn review6_aligned_frame_strokes_resolve_each_row() {
     }
 }
 
+/// `skipFreeform` leaves out the frames painted with a freeform gradient.
+#[test]
+fn skip_freeform_leaves_out_frames_with_a_freeform_gradient() {
+    let mut s = session();
+    let (a, b) = (area(&mut s), area(&mut s));
+    for (id, kind) in [(a, "freeform"), (b, "linear")] {
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": kind})).unwrap();
+    }
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let (freeform, linear) = (type_path(&s, a), type_path(&s, b));
+    let stops = json!([{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#ffff00"}]);
+    let edit = json!({"stops": stops, "skipFreeform": true});
+    assert_eq!(s.execute("paint.editGradient", &edit).unwrap()["ids"], json!([b.0]));
+    assert_eq!(type_path(&s, a), freeform);
+    assert_ne!(type_path(&s, b), linear);
+
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    let (steps, default, last) = (undo_len(&s), s.paint.fill.clone(), s.last_gradient.clone());
+    let reverse = json!({"reverse": true, "skipFreeform": true});
+    assert_eq!(s.execute("paint.editGradient", &reverse).unwrap()["ids"], json!([]));
+    assert_eq!(type_path(&s, a), freeform);
+    assert_eq!((undo_len(&s), &s.paint.fill, &s.last_gradient), (steps, &default, &last));
+}
+
+#[test]
+fn a_stop_edit_remembers_the_gradient_after_a_solid_frame() {
+    let mut s = session();
+    let (a, b) = (area(&mut s), area(&mut s));
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let last_solid = Color::BLACK;
+    s.last_solid = last_solid;
+    let before = type_path(&s, a);
+    s.execute("paint.editGradient", &json!({"stop": {"index": 0, "color": "#00ff00"}})).unwrap();
+    assert_eq!(type_path(&s, a), before);
+    let after = type_path(&s, b);
+    let Paint::Gradient(edited) = &after.fill().unwrap().paint else { panic!("expected an edited gradient") };
+    assert_eq!(edited.gradient.stops[0].color.to_hex(), "#00ff00");
+    assert_eq!(&s.last_gradient, edited.as_ref());
+    assert_eq!(s.last_solid, last_solid);
+}
+
 /// Naming one frame lets a freeform gesture leave another selected solid frame alone.
 #[test]
 fn review6_freeform_named_frame_is_atomic() {

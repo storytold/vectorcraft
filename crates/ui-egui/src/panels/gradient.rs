@@ -815,14 +815,30 @@ fn drag_link(app: &VectorcraftApp, drag: &PanelDrag) -> Option<(String, f32)> {
 pub(crate) fn recolor_selected(app: &mut VectorcraftApp, c: Color, params: &Value) -> bool {
     let Paint::Gradient(g) = active_paint(app) else { return false };
     if edits_points(app, &g) {
-        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_points(&g).points.len()) else { return false };
+        let Some(i) = app.session.selected_freeform_point().filter(|i| *i < shown_proxy_points(app, &g).points.len()) else { return false };
         edit_point(app, "paint.freeform.setPoint", json!({ "index": i, "color": super::color_json(&c), "keepModel": true }));
         return true;
     }
     let Some(i) = app.session.shown_stop().filter(|i| *i < g.gradient.stops.len()) else { return false };
-    let (v, i) = drop_color(&g.gradient, Some(i), 0.0, c, dropped_link(app, params));
-    set_stops_keeping_models(app, &v, Some(i), Live::Released);
+    let link = dropped_link(app, params);
+    recolor_stop(app, &g.gradient, i, c, link);
     true
+}
+
+fn recolor_stop(app: &mut VectorcraftApp, g: &Gradient, i: usize, c: Color, link: Option<(String, f32)>) {
+    if app.session.proxy_text_selection().is_some() && !app.session.tool_paints(!app.session.fill_active) {
+        let mut patch = json!({ "color": super::color_json(&c), "opacity": 1.0 });
+        if let Some((name, tint)) = link {
+            patch["swatch"] = json!(name);
+            patch["tint"] = json!(f64::from(tint) * 100.0);
+        }
+        if let Err(e) = edit_stop(app, i, patch, true, Some(i), Live::Released) {
+            app.status(e);
+        }
+    } else {
+        let (v, i) = drop_color(g, Some(i), 0.0, c, link);
+        set_stops_keeping_models(app, &v, Some(i), Live::Released);
+    }
 }
 
 /// Whether the Location gesture whose preview is open moves stop `index` of the gradient behind the active proxy.
@@ -1514,6 +1530,16 @@ pub(crate) fn shown_points(g: &GradientPaint) -> std::borrow::Cow<'_, Freeform> 
     g.freeform_on(craft_geom::Rect::new(0.0, 0.0, 1.0, 1.0))
 }
 
+/// Points behind the active proxy, fitted to the type bounds for selected characters.
+pub(crate) fn shown_proxy_points<'a>(app: &VectorcraftApp, g: &'a GradientPaint) -> std::borrow::Cow<'a, Freeform> {
+    if app.session.proxy_text_selection().is_some()
+        && let Some((f, _)) = app.session.proxy_freeform(!app.session.fill_active)
+    {
+        return std::borrow::Cow::Owned(f);
+    }
+    shown_points(g)
+}
+
 /// Run a `paint.freeform.*` command on the paint behind the active proxy.
 pub(crate) fn edit_point(app: &mut VectorcraftApp, cmd: &str, mut params: Value) {
     params["stroke"] = json!(!app.session.fill_active);
@@ -1568,7 +1594,7 @@ fn draw_row(app: &mut VectorcraftApp, ui: &mut Ui, mode: FreeformMode) {
 /// The freeform section: the proxy beside the Draw toggle, then the selected point's colour
 /// (click: its popover, as a stop's), opacity and spread, and Delete Point.
 fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
-    let f = shown_points(g);
+    let f = shown_proxy_points(app, g);
     draw_row(app, ui, f.mode);
     let sel = app.session.selected_freeform_point().filter(|i| *i < f.points.len());
     let point = sel.and_then(|i| f.points.get(i)).copied();
@@ -2256,13 +2282,14 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         && let Some(c) = drag.color()
     {
         let link = drag_link(app, drag);
-        let (on, offset) = match *place {
-            StopDrop::OnStop(i) => (Some(i), 0.0),
-            StopDrop::At(at) => (None, at),
-            _ => return,
-        };
-        let (v, i) = drop_color(&g.gradient, on, offset, c, link);
-        set_stops_keeping_models(app, &v, Some(i), Live::Released);
+        match *place {
+            StopDrop::OnStop(i) => recolor_stop(app, &g.gradient, i, c, link),
+            StopDrop::At(at) => {
+                let (v, i) = drop_color(&g.gradient, None, at, c, link);
+                set_stops_keeping_models(app, &v, Some(i), Live::Released);
+            }
+            _ => {}
+        }
     }
 }
 
