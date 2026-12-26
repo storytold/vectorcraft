@@ -899,6 +899,22 @@ fn one_shown_constant_attribute_of_several_alike_is_enough() {
 }
 
 #[test]
+fn codes_in_an_inserts_attribute_are_read_only_for_multiline_constants() {
+    let (tables, blocks) = tag_block(1);
+    let line = with_flags(&blocks, "2");
+    // The constant text is a single line: the braces are part of the insert's text.
+    let r = owned_drawing(&tables, &line, &tag_insert("{default}"));
+    assert_eq!((symbol_words(&r), words(&texts(&r.document))), (vec!["default".to_string()], vec!["{default}".to_string()]));
+    // It is multiline text: the braces are codes, and the insert repeats it.
+    let mut lines = line.clone();
+    let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "default")];
+    lines.splice(lines.len() - 1..lines.len() - 1, embedded.map(|(c, v)| (c, v.to_string())));
+    let r = owned_drawing(&tables, &lines, &tag_insert("{default}"));
+    assert_eq!(symbol_words(&r), ["default"]);
+    assert!(texts(&r.document).is_empty());
+}
+
+#[test]
 fn multiline_attributes_keep_their_lines() {
     let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (1, "LINE A\\PLINE B")];
     let embedded = embedded.map(|(c, v)| (c, v.to_string()));

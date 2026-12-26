@@ -466,7 +466,7 @@ impl Converter {
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => mtext(t, e.tags).map(Geom::Text),
             // The block shows its constant attributes itself.
-            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(Geom::Text),
+            model::EntityKind::AttDef(_) if self.in_block => constant_attribute(e).map(|(t, _)| Geom::Text(t)),
             model::EntityKind::Insert(ins) => self.insert(ins, &e.followers, ocs),
             // A dimension draws the anonymous block of its lines, arrows and text.
             model::EntityKind::Dimension(d) => {
@@ -618,12 +618,14 @@ impl Converter {
                 continue;
             }
             let a = model::Attrib::read("ATTRIB", r.tags);
-            let Some(t) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
+            let Some((t, multiline)) = attribute_text(&a, r.tags, ocs(c.extrusion)) else { continue };
             if let Some(constants) = constants.filter(|c| !c.is_empty()) {
-                // An insert may repeat multiline text on one line, with its codes.
-                let coded = super::text::mtext(&r.groups().s(1).unwrap_or_default()).0;
-                let repeats = [t.text.clone(), coded].into_iter().any(|text| {
-                    let layers = constants.get(&(a.tag.to_uppercase(), text));
+                // An insert may repeat multiline text on one line, with its codes. In the text of any
+                // other attribute they are characters.
+                let coded = (!multiline).then(|| super::text::mtext(&r.groups().s(1).unwrap_or_default()).0);
+                let same = [(t.text.clone(), false), (t.text.clone(), true)];
+                let repeats = same.into_iter().chain(coded.map(|text| (text, true))).any(|(text, multiline)| {
+                    let layers = constants.get(&(a.tag.to_uppercase(), text, multiline));
                     layers.is_some_and(|l| l.show(|layer| self.shows_in_block(layer)))
                 });
                 if repeats {
@@ -1088,8 +1090,9 @@ fn text(t: &model::Text, g: &Groups<'_>, attrib: bool, ocs: Affine) -> Option<Te
 }
 
 /// The text of a constant attribute (bit 2 of group 70), which ATTDEF `e` holds and every insert of
-/// its block shows. `None` for any other definition, and for one that shows nothing.
-pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<TextItem> {
+/// its block shows, and whether it is multiline text. `None` for any other definition, and for one
+/// that shows nothing.
+pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<(TextItem, bool)> {
     let c = model::Common::read(e.tags);
     let a = model::Attrib::read("ATTDEF", e.tags);
     if !c.visible || a.flags & 2 == 0 {
@@ -1099,14 +1102,14 @@ pub(super) fn constant_attribute(e: &EntityRecord<'_>) -> Option<TextItem> {
 }
 
 /// The text of `a`, an ATTRIB or ATTDEF with the groups `tags`: its embedded multiline text, else its
-/// own line. `None` for an invisible one.
-fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<TextItem> {
+/// own line; and whether it is the multiline text. `None` for an invisible one.
+fn attribute_text(a: &model::Attrib, tags: &[craft_dxf::Tag], ocs: Affine) -> Option<(TextItem, bool)> {
     if a.flags & 1 != 0 {
         return None;
     }
     match embedded_text(a, tags).filter(|(m, _)| !m.contents.is_empty()) {
-        Some((m, embedded)) => mtext(&m, embedded),
-        None => text(&a.text, &Groups(tags), true, ocs),
+        Some((m, embedded)) => mtext(&m, embedded).map(|t| (t, true)),
+        None => text(&a.text, &Groups(tags), true, ocs).map(|t| (t, false)),
     }
 }
 
