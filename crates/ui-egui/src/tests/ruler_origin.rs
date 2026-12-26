@@ -173,8 +173,31 @@ fn ruler_origin_drag_draws_its_lines_at_the_snapped_point() {
     assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
 }
 
-/// Dragged onto a snap and back over the rulers' corner, the origin is at its start again: no guide stays, and the
-/// release records no undo step.
+/// How near a target pulls the dragged origin counts from the zoom the frame shows: in the frame a pinch moves the
+/// rectangle's corner out of reach, the lines are at the pointer already.
+#[test]
+fn ruler_origin_drag_snaps_at_the_zoom_a_pinch_gives_in_the_same_frame() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let target = Point::new(100.0, 100.0);
+    let to = app.canvas_view().unwrap().to_screen(target) + vec2(2.0, -2.0);
+    start_drag(&mut app, &ctx, to);
+    assert!(!app.session.overlays(app.view_info()).is_empty(), "it snaps before the pinch");
+    let (upright, level) = long_lines(&mut app, &ctx, vec![Event::Zoom(3.0)]);
+    let snapped = app.canvas_view().unwrap().to_screen(target);
+    let reach = app.session.prefs.snapping_tolerance as f32;
+    assert!((snapped.x - to.x).abs() > reach && (snapped.y - to.y).abs() > reach, "the pinch moves the corner away: {snapped:?} {to:?}");
+    let near = |lines: &[f32], at: f32| lines.iter().any(|v| (v - at).abs() < 1.0);
+    assert!(near(&upright, to.x) && near(&level, to.y), "at the pointer: {to:?} {upright:?} {level:?}");
+    assert!(!near(&upright, snapped.x) && !near(&level, snapped.y), "at the corner: {snapped:?} {upright:?} {level:?}");
+}
+
+/// Dragged onto a snap and back over the rulers' corner, the origin is at its start again: the frame that takes it there
+/// paints no guide, and the release records no undo step.
 #[test]
 fn ruler_origin_dragged_back_over_the_corner_shows_no_snapping_guide() {
     let mut app = app();
@@ -186,9 +209,11 @@ fn ruler_origin_dragged_back_over_the_corner_shows_no_snapping_guide() {
     let undo = app.session.doc().unwrap().history.undo.len();
     let to = app.canvas_view().unwrap().to_screen(Point::new(100.4, 99.6));
     start_drag(&mut app, &ctx, to);
-    assert!(!app.session.overlays(app.view_info()).is_empty(), "the guide shows");
+    // The smart guide on a path's corner is its label.
+    let labels = |texts: Vec<(String, Rect)>| texts.iter().filter(|(text, _)| text == "anchor").count();
+    assert_eq!(labels(frame(&mut app, &ctx, vec![], canvas::show)), 1, "the guide shows");
     let back = corner(&app);
-    frame(&mut app, &ctx, vec![Event::PointerMoved(back)], canvas::show);
+    assert_eq!(labels(frame(&mut app, &ctx, vec![Event::PointerMoved(back)], canvas::show)), 0, "none is painted over the corner");
     assert!(app.session.overlays(app.view_info()).is_empty(), "the guide is gone");
     frame(&mut app, &ctx, vec![press(back, false)], canvas::show);
     assert_eq!(app.ruler_origin(), Point::ZERO);

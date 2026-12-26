@@ -191,7 +191,7 @@ fn ruler_guide_shift_origin_preview_release_and_history() {
     let to = Point::new(125.25, 90.5);
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        assert!(snap_zero(app, ui.ctx(), to).distance(to) < 1e-4, "nothing to snap to");
+        assert!(snap_zero(app, ui.ctx(), to, 1.0).distance(to) < 1e-4, "nothing to snap to");
         zero_update(app, ui);
     });
     assert_eq!(&*app.session.active().unwrap().doc, &*before, "the preview does not edit");
@@ -208,7 +208,7 @@ fn ruler_guide_shift_origin_cancel_preserves_redo() {
     let before = app.session.active().unwrap().doc.clone();
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0));
+        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), 1.0);
         zero_update(app, ui);
     });
     zero(&mut app, &ctx, zero_cancel);
@@ -262,7 +262,7 @@ fn trim_view_toggled_during_a_ruler_origin_drag_cancels_it() {
     zero(&mut app, &ctx, zero_begin);
     app.ui.view.trim_view = true;
     zero(&mut app, &ctx, |app, ui| {
-        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0)), Point::new(50.0, 60.0));
+        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), 1.0), Point::new(50.0, 60.0));
     });
     // Turned off again before the release, the drag stays cancelled.
     app.ui.view.trim_view = false;

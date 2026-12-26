@@ -320,9 +320,9 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let navigation = crate::app::view::navigation(&app.session.prefs);
     // The rulers ask where a dragged zero point snaps before the body runs, in the same pass: both use the app.
     let (shared, zero_snapped, pass_ctx) = (RefCell::new(&mut *app), Cell::new(false), ui.ctx().clone());
-    let origin_snap = |at: craft_geom::Point| {
+    let origin_snap = |at: craft_geom::Point, view: &CanvasView| {
         zero_snapped.set(true);
-        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at)
+        rulers::snap_zero(&mut shared.borrow_mut(), &pass_ctx, at, view.zoom)
     };
     let mut canvas = Canvas::new("Document")
         .id(canvas_id(win))
@@ -347,6 +347,9 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let shown = canvas.show(ui, |ui, env| {
         let mut held = shared.borrow_mut();
         let app: &mut VectorcraftApp = &mut held;
+        if kind == BodyKind::Live && !measuring && !zero_snapped.get() {
+            rulers::drop_zero_guides(app, ui.ctx());
+        }
         if let Some(mut space) = canvas_space(&env.env) {
             let mut pass = tool_pass(&env.env);
             let bar_paint = PaintSlot::reserve(ui.painter());

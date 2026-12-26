@@ -9,6 +9,7 @@ use craft_geom::Point;
 use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
+use vectorcraft_engine::ViewInfo;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 pub(crate) use vectorcraft_ui_dialogs::lengths::{general_lengths, lengths, unit_kind};
 
@@ -211,15 +212,9 @@ pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput, snapp
             _ => {}
         }
     }
-    if !snapped && drag_state(ui.ctx(), ZERO).is_some() {
-        if !ui.input(|i| i.pointer.primary_down()) {
-            // The button went up with no release or cancel reported (the canvas it began on is gone).
-            zero_cancel(app, ui);
-        } else if zero_live(app, ui.ctx()) {
-            // Over the corner the zero point is back at its start: no guide shows what it snapped to before.
-            let view = app.view_info();
-            app.session.ruler_origin_drag(None, view);
-        }
+    if !snapped && drag_state(ui.ctx(), ZERO).is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        // The button went up with no release or cancel reported (the canvas it began on is gone).
+        zero_cancel(app, ui);
     }
     if let Some(unit) = out.unit_picked.and_then(unit_of) {
         run(app, "document.setUnits", json!({ "units": unit.label() }));
@@ -244,13 +239,23 @@ fn zero_live(app: &mut VectorcraftApp, ctx: &Context) -> bool {
 }
 
 /// Where the zero point dragged to `at` goes, snapped as a drawn point is, for the rulers' lines, readout and release
-/// (`Rulers::origin_snap`); the engine shows what it snapped to. Nothing is edited before the release.
-pub(super) fn snap_zero(app: &mut VectorcraftApp, ctx: &Context, at: Point) -> Point {
+/// (`Rulers::origin_snap`); the engine shows what it snapped to. `zoom` is the canvas's in this pass, which the app's
+/// view takes only after the canvas: it sets how near a target pulls. Nothing is edited before the release.
+pub(super) fn snap_zero(app: &mut VectorcraftApp, ctx: &Context, at: Point, zoom: f64) -> Point {
     if !zero_live(app, ctx) {
         return at;
     }
-    let view = app.view_info();
+    let view = ViewInfo { zoom, ..app.view_info() };
     app.session.ruler_origin_drag(Some(at), view).unwrap_or(at)
+}
+
+/// The rulers did not ask [`snap_zero`] in this pass: a zero-point drag still running is over the corner, back at its
+/// start, or ends in this pass. The guides of what it snapped to before go, ahead of the body that paints them.
+pub(super) fn drop_zero_guides(app: &mut VectorcraftApp, ctx: &Context) {
+    if drag_state(ctx, ZERO).is_some() && zero_live(app, ctx) {
+        let view = app.view_info();
+        app.session.ruler_origin_drag(None, view);
+    }
 }
 
 /// The zero point moved: the drag is remembered, or latched when it no longer counts.
