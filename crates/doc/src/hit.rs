@@ -980,8 +980,9 @@ fn combines_mask(n: &Node) -> bool {
 /// a piece neither shows nor clips, so no click or marquee takes it. Pieces that show stay: those of
 /// a sublayer whose Preview is off, in outline, and those covered by a single shape painted by a
 /// group or layer that holds the clipping path, including the combining layer. The bounds must
-/// fit within 0.01 pt, and every outline segment's start and midpoint must lie within 0.01 pt of
-/// the painted shape's outline or inside its area when its fill draws.
+/// fit within 0.01 pt of what the shape paints, and four points along every outline segment must lie
+/// within 0.01 pt of the painted shape's outline, of a stroke that draws on it, or of its area when
+/// its fill draws. A dashed stroke counts as a solid one.
 fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
     const SLOP: f64 = 0.01;
 
@@ -1029,7 +1030,18 @@ fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
             && c.appearance.paints_members()
             && let Some(bounds) = c.geometric_bounds()
         {
-            painted.entry(c.id).or_default().push((bounds.inflate(SLOP, SLOP), c.clone()));
+            let mut shape = c.clone();
+            shape.appearance.items.retain(|i| match i {
+                AppearanceItem::Fill(_) => true,
+                AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0 && s.opacity > 0.0,
+            });
+            for item in &mut shape.appearance.items {
+                if let AppearanceItem::Stroke(s) = item {
+                    s.dash = None;
+                }
+            }
+            let reach = shape.appearance.outset() + SLOP;
+            painted.entry(c.id).or_default().push((bounds.inflate(reach, reach), shape));
         }
         for child in c.children().into_iter().flatten() {
             collect_painted(child, painters, painted);
@@ -1051,8 +1063,13 @@ fn drop_unpainted_mask_pieces(n: &Node, art: &mut Node) {
         near.filter(|(a, _)| a.x0 <= b.x0 && a.y0 <= b.y0 && b.x1 <= a.x1 && b.y1 <= a.y1).any(|(_, shape)| {
             let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }) = &shape.kind else { return false };
             let (Some(piece), Some(paint)) = (outline.get_or_init(|| c.stroke_path()), shape.stroke_path()) else { return false };
-            let contains = |p| (shape.appearance.has_drawn_fill() && fill_contains(&paint, *rule, p)) || stroke_contains(&paint, 0.0, SLOP, p);
-            piece.segments().all(|seg| contains(seg.start()) && contains(seg.eval(0.5)))
+            let look = &shape.appearance;
+            let contains = |p| {
+                (look.has_drawn_fill() && fill_contains(&paint, *rule, p))
+                    || stroke_contains(&paint, 0.0, SLOP, p)
+                    || look.stroke_hit(&paint, *rule, p, SLOP)
+            };
+            piece.segments().all(|seg| [0.0, 0.25, 0.5, 0.75].into_iter().all(|t| contains(seg.eval(t))))
         })
     };
     let shows = |c: &Node, painters: &[NodeId]| {

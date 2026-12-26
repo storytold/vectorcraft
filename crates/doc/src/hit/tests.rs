@@ -765,7 +765,8 @@ fn hovers_past_more_clip_groups_than_the_boxes_kept_evaluate_few_again() {
 /// one with a visible `pathfinder.subtract` only its clipping path, before its other effects. The
 /// layer's own fills and strokes then paint the clipping path's shape, 100 pt to its right with
 /// `test.shift` on one of them and 50 pt with `test.nudge`. The `test.diamond` effect turns and
-/// scales the fill or stroke about its center. With both `test.shift` and `test.copy` an
+/// scales the fill or stroke about its center, and `test.inset` makes a shape 100 pt wide 5 pt
+/// smaller on each side. With both `test.shift` and `test.copy` an
 /// object draws 100 pt and 200 pt to the right. A blend with one of the first two draws as the group
 /// of its keys and steps. Without any of these, no geometry effect changes what an object draws.
 fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
@@ -809,6 +810,10 @@ fn shifted_art(s: &SymbolBoxes<'_>, n: &Node) -> Option<Node> {
                         let center = b.center().to_vec2();
                         let diamond = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale(std::f64::consts::FRAC_1_SQRT_2);
                         Affine::translate(center) * diamond * Affine::translate(-center)
+                    }),
+                    "test.inset" => paint.geometric_bounds().map(|b| {
+                        let center = b.center().to_vec2();
+                        Affine::translate(center) * Affine::scale(0.9) * Affine::translate(-center)
                     }),
                     _ => None,
                 });
@@ -2916,6 +2921,34 @@ fn a_piece_of_a_clipping_path_that_the_layer_paints_is_hit_on_its_outline() {
     assert_eq!([40.0, 140.0, 240.0].map(|x| hit(&d, x)), [None; 3], "beside the layer's fill");
     d.node_mut(l).unwrap().appearance.items[0].effects_mut()[0] = effect("test.diamond");
     assert!(hit_test(&d, Point::new(140.0, 50.0), SELECTING).is_none(), "at the exposed edge inside the fill's bounds");
+}
+
+/// A stroke of the clipping layer's own that is wide enough to paint the whole outline of a piece of
+/// the clipping path keeps that outline selectable, also when the path that the stroke follows is
+/// smaller than the piece or crosses it, and when the stroke is dashed. One that leaves a part of the
+/// outline exposed, or that draws nothing, does not.
+#[test]
+fn a_piece_of_a_clipping_path_under_a_wide_stroke_of_the_layer_is_hit_on_its_outline() {
+    let (mut d, l, clip, _) = masked_square_with(true, &["pathfinder.subtract", "test.shift"]);
+    // The inset path runs 5 pt inside the piece. The diamond leaves its corners 35 pt away.
+    for (id, width, opacity, hit) in [
+        ("test.inset", 12.0, 1.0, Some(clip)),
+        ("test.inset", 8.0, 1.0, None),
+        ("test.inset", 12.0, 0.0, None),
+        ("test.diamond", 80.0, 1.0, Some(clip)),
+        ("test.diamond", 60.0, 1.0, None),
+    ] {
+        for dash in [None, Some(crate::Dash { pattern: vec![1.0, 90.0], ..Default::default() })] {
+            let what = format!("{id}, a {width} pt stroke at opacity {opacity}, dashed {}", dash.is_some());
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            let stroke = look.stroke_mut().unwrap();
+            (stroke.opacity, stroke.dash, stroke.effects) = (opacity, dash, vec![effect(id)]);
+            d.node_mut(l).unwrap().appearance.items = look.items;
+            for y in [50.0, 90.0] {
+                assert_eq!(hit_test(&d, Point::new(140.0, y), SELECTING).map(|h| h.leaf), hit, "{what}, at y {y}");
+            }
+        }
+    }
 }
 
 /// A Pathfinder effect that combines the clipping path with the layer's members leaves no selection
