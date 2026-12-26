@@ -664,7 +664,7 @@ fn multileaders_report_what_is_left_out() {
 }
 
 #[test]
-fn fills_behind_multiline_text_are_reported() {
+fn fills_and_frames_of_multiline_text_are_reported() {
     // Groups 291 and 292 of a multileader's context; at the entity's level they are its dogleg and
     // its frame.
     let lines = [(170, "1"), (172, "2")];
@@ -679,9 +679,10 @@ fn fills_behind_multiline_text_are_reported() {
     }
     // Group 90 of multiline text: 1 and 2 are fills, 16 is a frame.
     let text = [(0, "MTEXT"), (8, "Off"), (10, "4"), (20, "30"), (40, "7"), (1, "Drill two holes")];
-    for (flags, filled) in [("0", false), ("1", true), ("2", true), ("3", true), ("16", false)] {
+    for (flags, filled, framed) in [("0", false, false), ("1", true, false), ("2", true, false), ("16", false, true), ("17", true, true)] {
         let r = Parts::entities(&[&text[..], &[(90, flags)]].concat()).open();
-        assert_eq!(warned(&r, "fills behind"), filled, "{flags}: {:?}", r.warnings);
+        let got = (warned(&r, "fills behind multiline"), warned(&r, "frames around multiline"));
+        assert_eq!(got, (filled, framed), "{flags}: {:?}", r.warnings);
     }
     // A block's text or multileader on a layer that is off never shows.
     let mut leader = [NOTE, &[(292, "1")], TWO_LINES, &lines].concat();
@@ -1116,9 +1117,10 @@ fn multiline_attributes_keep_their_lines() {
 }
 
 #[test]
-fn fills_behind_multiline_attributes_are_reported() {
+fn fills_and_frames_of_multiline_attributes_are_reported() {
     let (tables, blocks) = tag_block(1);
-    for (flags, filled) in [("0", false), ("1", true)] {
+    let reported = |r: &Imported| (warned(r, "fills behind"), warned(r, "frames around"));
+    for (flags, want) in [("0", (false, false)), ("1", (true, false)), ("16", (false, true))] {
         let embedded = [(101, "Embedded Object"), (10, "3"), (20, "1"), (40, "2"), (71, "1"), (90, flags), (1, "LINE A\\PLINE B")];
         // Before the ENDBLK or SEQEND, so in the attribute or its definition.
         let with_lines = |entities: &[(i32, String)]| {
@@ -1129,15 +1131,15 @@ fn fills_behind_multiline_attributes_are_reported() {
         // Of a constant definition, in the block's art.
         let r = owned_drawing(&tables, &with_lines(&with_flags(&blocks, "2")), &tag_insert(""));
         assert_eq!(symbol_words(&r), ["LINE A\nLINE B"]);
-        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
-        // Of a multileader, whose definition holds the fill.
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
+        // Of a multileader, whose definition holds the flags.
         let r = owned_drawing(&tables, &with_lines(&blocks), &block_note(1));
         assert_eq!(words(&texts(&r.document)), ["No 0"]);
-        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
         // Of an insert.
         let r = owned_drawing(&tables, &blocks, &with_lines(&tag_insert("LINE A\\PLINE B")));
         assert_eq!(words(&texts(&r.document)), ["LINE A\nLINE B"]);
-        assert_eq!(warned(&r, "fills behind"), filled, "{:?}", r.warnings);
+        assert_eq!(reported(&r), want, "{:?}", r.warnings);
     }
 }
 

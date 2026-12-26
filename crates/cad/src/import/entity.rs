@@ -320,6 +320,7 @@ const MANY_ARRAYS: &str = "array inserts are limited to 2,000,000 copies in all"
 const FAR_AWAY: &str = "entities with coordinates out of range are left out";
 const MANY_PART_ELEMENTS: &str = "points, leaders and multilines past 4,000,000 path points in all are left out";
 const TEXT_FILLS: &str = "fills behind multiline text are left out";
+const TEXT_FRAMES: &str = "frames around multiline text are left out";
 const FLAT_IMAGES: &str = "images with no width or height are left out";
 const IMAGE_ADJUSTMENTS: &str = "the brightness, contrast and fade of images are left out";
 const OPAQUE_IMAGES: &str = "images set to show opaque keep their file's transparency";
@@ -523,13 +524,13 @@ impl Converter {
             model::EntityKind::Text(t) => text(t, &g, false, ocs).map(Geom::Text),
             model::EntityKind::MText(t) => {
                 let text = mtext(t, e.tags)?;
-                self.note_fill(text_fill(model::text::split_embedded(e.tags).0), &m.common.layer);
+                self.note_back(TextBack::read(model::text::split_embedded(e.tags).0), &m.common.layer);
                 Some(Geom::Text(text))
             }
             // The block shows its constant attributes itself.
             model::EntityKind::AttDef(a) if self.in_block && self.attributes.shows(a.flags) => {
                 let text = constant_attribute(e)?;
-                self.note_fill(attribute_fill(e.tags), &m.common.layer);
+                self.note_back(TextBack::of_attribute(e.tags), &m.common.layer);
                 Some(Geom::Text(text))
             }
             model::EntityKind::Insert(ins) => self.insert(ins, &m.common.layer, &e.followers, ocs),
@@ -697,17 +698,23 @@ impl Converter {
                     continue;
                 }
             }
-            self.note_fill(attribute_fill(r.tags), layer);
+            self.note_back(TextBack::of_attribute(r.tags), layer);
             out.extend(self.attribute(&Props::read(&c), t));
         }
         out
     }
 
-    /// Warn when text has a `fill` behind it, unless its entity is a block's art on `layer`, which
-    /// does not show.
-    pub(super) fn note_fill(&mut self, fill: bool, layer: &str) {
-        if fill && (!self.in_block || self.shows_in_block(layer)) {
+    /// Warn about the fill and the frame in `back`, unless the text's entity is a block's art on
+    /// `layer`, which does not show.
+    pub(super) fn note_back(&mut self, back: TextBack, layer: &str) {
+        if self.in_block && !self.shows_in_block(layer) {
+            return;
+        }
+        if back.fill {
             self.warn(TEXT_FILLS);
+        }
+        if back.frame {
+            self.warn(TEXT_FRAMES);
         }
     }
 
@@ -1202,16 +1209,25 @@ fn embedded_text<'t>(a: &model::Attrib, tags: &'t [craft_dxf::Tag]) -> Option<(m
     Some((m, embedded))
 }
 
-/// Whether the embedded multiline text of an ATTRIB or ATTDEF with the groups `tags` has a fill
-/// behind it.
-pub(super) fn attribute_fill(tags: &[craft_dxf::Tag]) -> bool {
-    model::text::split_embedded(tags).1.is_some_and(text_fill)
+/// What multiline text has behind and around it, which the import leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextBack {
+    pub fill: bool,
+    pub frame: bool,
 }
 
-/// Whether multiline text with the groups `own` has a fill behind it: group 90, 1 in a color of its
-/// own and 2 in the drawing window's.
-fn text_fill(own: &[craft_dxf::Tag]) -> bool {
-    Groups(own).i(90).is_some_and(|v| v & 3 != 0)
+impl TextBack {
+    /// Of multiline text with the groups `own`. The bits of group 90: 1 a fill in a color of its own,
+    /// 2 one in the drawing window's, 16 a frame.
+    fn read(own: &[craft_dxf::Tag]) -> Self {
+        let flags = Groups(own).i_or(90, 0);
+        Self { fill: flags & 3 != 0, frame: flags & 16 != 0 }
+    }
+
+    /// Of the embedded multiline text of an ATTRIB or ATTDEF with the groups `tags`.
+    pub fn of_attribute(tags: &[craft_dxf::Tag]) -> Self {
+        model::text::split_embedded(tags).1.map(Self::read).unwrap_or_default()
+    }
 }
 
 /// How the text of the attributes of ATTDEF `e` is set when it has several lines.

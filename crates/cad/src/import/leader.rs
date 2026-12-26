@@ -12,7 +12,7 @@ use craft_geom::{Affine, Point, Vec2};
 use kurbo::BezPath;
 
 use super::curve;
-use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextItem, line, multiline, multiline_as, polygon};
+use super::entity::{Converter, Geom, InsertItem, Item, Lines, Lw, Props, Shade, TextBack, TextItem, line, multiline, multiline_as, polygon};
 use super::reader::point;
 use super::refs::{Attribute, AttributeDisplay, NO_ARROW, Refs, stored_width};
 
@@ -254,7 +254,7 @@ impl Converter {
         if more.frame {
             self.warn(TEXT_FRAMES);
         }
-        self.note_fill(more.fill, &own.layer);
+        self.note_back(TextBack { fill: more.fill, frame: false }, &own.layer);
         if m.leader_type != Some(0) && m.roots.iter().any(|r| underlined(m, r, along.unwrap_or(Vec2::from_angle(lines.angle)))) {
             self.warn(TEXT_UNDERLINES);
         }
@@ -308,7 +308,7 @@ impl Converter {
                 break;
             }
             self.leader_attribs += 1;
-            self.note_fill(def.fill, &own.layer);
+            self.note_back(def.back, &own.layer);
             let xf = cell * Affine::translate(-def.base.to_vec2()) * set.xf;
             attribs.extend(self.attribute(&def.props, TextItem { xf, ..set }));
         }
