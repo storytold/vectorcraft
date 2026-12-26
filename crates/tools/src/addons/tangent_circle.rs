@@ -32,7 +32,9 @@
 //! with Smart Guides on, where Smart Guides' Snapping Tolerance counts instead when it is larger,
 //! or with Smart Guides off while `snapWithoutGuides` is on. Without snapping a segment is picked
 //! within the selection tolerance, as a click on a path picks it, and that is also the least reach
-//! snapping has. Of the segments within reach the nearest is picked ([`pick_at`]). By default
+//! snapping has. Of the segments within reach the nearest is picked, where the canvas shows it: not
+//! on a part that a clipping mask hides, and where a blend draws it ([`pick_at`]). A picked segment
+//! counts whole: the circle may touch a part of it that a mask hides. By default
 //! `addPoints` is off, the cross and the lines show, the color is red, the tolerance is 3 px and
 //! `snapWithoutGuides` is on. `askRadius` (above) and `autoUpdateDefault`, which makes the radius
 //! given in the dialog the tool's `radius`, are off by default.
@@ -43,7 +45,7 @@ use kurbo::{CubicBez, ParamCurveNearest, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
 pub const ID: &str = "tangentCircle";
@@ -181,31 +183,11 @@ impl Default for TangentCircleTool {
 }
 
 /// The nearest path segment within `reach` of `p`, of any editable path; of segments at the same
-/// distance, one of a selected path, then the one on top.
+/// distance, one of a selected path, then the one on top. The segments are where the canvas draws
+/// them, without the parts that a clipping mask hides ([`crate::draw2::nearest_segment`]).
 fn pick_at(cx: &ToolContext, p: Point, reach: f64) -> Option<Pick> {
-    let mut best: Option<((NodeId, usize, usize, f64), f64)> = None;
-    for id in crate::draw2::candidate_paths(cx) {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.path_data()) else { continue };
-        // A path whose control points' box, with its edges, lies out of reach holds no point within
-        // reach.
-        let near = |b: craft_geom::Rect| p.x >= b.x0 - reach && p.x <= b.x1 + reach && p.y >= b.y0 - reach && p.y <= b.y1 + reach;
-        if pd.control_bounds().is_none_or(|b| !near(b)) {
-            continue;
-        }
-        if let Some((subpath, segment, t, _, d)) = pd.nearest(p)
-            && d <= reach
-            && best.is_none_or(|(_, b)| d < b)
-        {
-            best = Some(((id, subpath, segment, t), d));
-        }
-    }
-    let ((id, subpath, segment, t), _) = best?;
-    let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
-    if segment >= sp.segment_count() {
-        return None;
-    }
-    let curve = sp.segment(segment);
-    Some(Pick { id, subpath, segment, t, p: curve.eval(t), curve })
+    let hit = crate::draw2::nearest_segment(cx, crate::draw2::candidate_paths(cx), p, reach, |_, _| true)?;
+    Some(Pick { id: hit.id, subpath: hit.subpath, segment: hit.segment, t: hit.t, p: hit.curve.eval(hit.t), curve: hit.curve })
 }
 
 /// A segment's place in the document: its path, subpath and index.
@@ -222,9 +204,10 @@ fn segment_now(cx: &ToolContext, pick: &Pick) -> Option<CubicBez> {
     segment_at(cx.doc, pick.place())
 }
 
-/// The segment of `doc` at `place`: none when its path, subpath or segment is gone.
+/// The segment of `doc` at `place`, where the canvas draws it ([`crate::drawn`]): none when its path,
+/// subpath or segment is gone.
 fn segment_at(doc: &Document, (id, subpath, segment): Place) -> Option<CubicBez> {
-    let sp = doc.node(id)?.path_data()?.subpaths.get(subpath)?;
+    let sp = drawn::subpath(doc, id, subpath)?;
     (segment < sp.segment_count()).then(|| sp.segment(segment))
 }
 
@@ -249,13 +232,13 @@ fn second_segments(cx: &ToolContext, first: &Pick, second: &Pick) -> Vec<(usize,
     second_segments_at(cx.doc, first.place(), second.place())
 }
 
-/// [`second_segments`] for the segments of `doc` at `first` and `second`.
+/// [`second_segments`] for the segments of `doc` at `first` and `second`, where the canvas draws them.
 fn second_segments_at(doc: &Document, first: Place, second: Place) -> Vec<(usize, CubicBez)> {
     if first == second {
         return vec![];
     }
     let (id, subpath, i) = second;
-    let Some(sp) = doc.node(id).and_then(|n| n.path_data()).and_then(|p| p.subpaths.get(subpath)) else { return vec![] };
+    let Some(sp) = drawn::subpath(doc, id, subpath) else { return vec![] };
     // A subpath edited down to no segments (while the radius dialog is open) has nothing to touch.
     let n = sp.segment_count();
     if n == 0 {
@@ -1554,6 +1537,67 @@ mod tests {
             assert_eq!(t.options()["addPoints"], json!(true), "{bad}");
         }
         assert_eq!(t.check_option("addPoints", &json!(false)), Ok(()));
+    }
+
+    /// The part of a line that a clipping mask hides is not picked, except in Outline view, which
+    /// shows it; the part that shows is.
+    #[test]
+    fn a_segment_a_mask_hides_is_not_picked() {
+        // The mask, (400, 400)–(500, 500), hides the line at y = 450 from x = 500 on. The line at
+        // y = 490 lies over the clip group.
+        let (mut d, _, _, art) = doc_with_masked_square();
+        let line = |y: f64| craft_geom::shapes::line(Point::new(420.0, y), Point::new(560.0, y));
+        *d.node_mut(art).unwrap().path_data_mut().unwrap() = line(450.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(l), usize::MAX, Node::path(id, line(490.0), Appearance::default_art())).unwrap();
+        let (sel, p) = (Selection::default(), paint());
+        let masked = cx(&d, &sel, &p);
+        let outline = ToolContext { outline: true, ..masked };
+        let mut t = TangentCircleTool::default();
+        let mut draw = |cx: &ToolContext, x: f64| {
+            t.key(cx, ToolKey::Escape, Mods::default());
+            t.pointer(cx, &ev(PointerKind::Down, x, 490.0));
+            t.pointer(cx, &ev(PointerKind::Up, x, 490.0));
+            t.pointer(cx, &ev(PointerKind::Down, x, 450.0));
+            up(&mut t, cx, &ev(PointerKind::Up, x, 450.0))
+        };
+        assert_eq!(draw(&masked, 540.0), vec![], "hidden");
+        assert!(close(drawn(&draw(&outline, 540.0)), (520.0, 450.0, 40.0, 40.0)), "outline");
+        assert!(close(drawn(&draw(&masked, 450.0)), (430.0, 450.0, 40.0, 40.0)), "shown");
+    }
+
+    /// A segment that a blend turns is picked and touched where the blend draws it, and gets its
+    /// anchor point there.
+    #[test]
+    fn a_turned_blend_key_is_touched_where_it_is_drawn() {
+        // The line (70, 100)–(130, 100) is drawn from (100, 70) to (100, 130).
+        let mut d = Document::new(500.0, 500.0);
+        let (l, key, plain) = (d.layers[0].id, d.alloc_id(), d.alloc_id());
+        let line = |a: (f64, f64), b: (f64, f64)| craft_geom::shapes::line(Point::from(a), Point::from(b));
+        add_turned_blend_key(&mut d, Node::path(key, line((70.0, 100.0), (130.0, 100.0)), Appearance::default_art()));
+        d.insert(Some(l), usize::MAX, Node::path(plain, line((140.0, 70.0), (140.0, 130.0)), Appearance::default_art())).unwrap();
+        let (sel, p) = (Selection::default(), paint());
+        let cx = cx(&d, &sel, &p);
+        assert_eq!(pick_at(&cx, Point::new(120.0, 100.0), cx.pick_tol()), None, "only the stored line passes there");
+        let mut t = TangentCircleTool::default();
+        let press = |t: &mut TangentCircleTool| {
+            for (x, kind) in [(140.0, PointerKind::Down), (140.0, PointerKind::Up), (100.0, PointerKind::Down)] {
+                t.pointer(&cx, &ev(kind, x, 115.0));
+            }
+            up(t, &cx, &ev(PointerKind::Up, 100.0, 115.0))
+        };
+        let around = (100.0, 95.0, 40.0, 40.0);
+        assert!(close(drawn(&press(&mut t)), around));
+        t.set_option("addPoints", &json!(true));
+        let steps = batch_steps(&press(&mut t));
+        let (_, anchor) = steps.iter().find(|(_, p)| p["id"] == json!(key.0)).unwrap();
+        let at = drawn::subpath(&d, key, 0).unwrap().segment(0).eval(anchor["t"].as_f64().unwrap());
+        assert!(at.distance(Point::new(100.0, 115.0)) < 1e-6, "{at:?}");
+        // The radius dialog holds the segments as they are drawn, and finds them unchanged.
+        t.set_option("askRadius", &json!(true));
+        let params = asked(&press(&mut t));
+        assert!(segments_unchanged(&d, &params), "{params}");
+        assert!(close(boxed(&radius_circle(&params, params["radius"].as_f64().unwrap()).unwrap()), around), "{params}");
     }
 
     #[test]

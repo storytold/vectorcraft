@@ -654,7 +654,7 @@ impl CanvasTool for SessionTool<'_> {
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
-        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels, tool_mods(pointer.mods, cx.held(Key::Space)));
+        app.canvas.tool_hover = ToolHover::picked(self.view, &app.session, tool_mods(pointer.mods, cx.held(Key::Space)));
         drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
@@ -1267,7 +1267,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels, super::held_mods(ui.ctx()));
+        let picked = ToolHover::picked(settled, &app.session, super::held_mods(ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }
