@@ -1047,9 +1047,10 @@ impl Reader<'_> {
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
-/// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
-/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// array, no outline that Zig Zag or Pucker & Bloat draws, no Transform's copies, no colors and no
+/// group with drawn looks put back in it against a drawn look, and it finds no area that a compound
+/// path with type clips to, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::ops::OutlineChecks`], [`super::CopyChecks`],
 /// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
 /// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's. It reads no placed PDF
 /// in a symbol.
