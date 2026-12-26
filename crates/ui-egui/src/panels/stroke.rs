@@ -20,7 +20,7 @@ use craft::ui::contract::{
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Grid, Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -709,8 +709,7 @@ pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label
 fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
     let field = weight_row(app, ui, label, side, weight);
-    let open_id = field.output.id.with("stroke_popover_open");
-    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) };
+    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { app.ui.bar_popovers.stroke };
     if let Some(out) = field.inner {
         open ^= out.link;
     }
@@ -718,7 +717,8 @@ fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, we
         Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     if !properties {
-        ui.data_mut(|d| d.insert_temp(open_id, open));
+        app.ui.bar_popovers.stroke = open;
+        crate::chrome::note_popover_opener(app, ui, crate::chrome::BarOpener::Stroke);
     }
     open
 }
@@ -848,7 +848,14 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
                 let select = Select::new(*label, Bind::given(head.clone()), &entries)
                     .picture(move |a, cx, rect| arrow_thumb(cx, rect, a.as_ref(), start))
                     .picture_only()
-                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1));
+                    .picture_aspect(ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1))
+                    // The rows' pictures are a size up from a picker's usual, so the heads are told apart at a glance (#13762).
+                    .decorate(move |a, row| {
+                        let head = a.clone();
+                        row.thumb_aspect(ThumbSize::Medium, ThumbAspect::new(ARROWHEAD_ASPECT.0, ARROWHEAD_ASPECT.1), move |cx, rect| {
+                            arrow_thumb(cx, rect, head.as_ref(), start)
+                        })
+                    });
                 // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
                 let listed = entries.iter().any(|entry| entry.value() == Some(head));
                 let out = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) }.show(ui);
@@ -1598,6 +1605,34 @@ mod tests {
         panel.app().run("stroke.set", json!({"startArrow": imported(" ")})).unwrap();
         panel.frame();
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
+    }
+
+    /// A click on an arrowhead row's picture picks the head, as a click on its name does (#13762).
+    #[test]
+    fn clicking_an_arrowheads_picture_picks_it() {
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        panel.click_part("Barbed", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        panel.click(tl!("End arrowhead"));
+        panel.click_part("Chevron", ThumbTarget::First.part(), egui::Modifiers::NONE);
+        let st = current_stroke(&panel.app()).unwrap();
+        assert_eq!(st.start_arrow, Some(Arrowhead::Barbed), "the picture's head is the stroke's start head");
+        assert_eq!(st.end_arrow, Some(Arrowhead::Chevron), "the picture's head is the stroke's end head");
+    }
+
+    /// The arrowhead rows' pictures are a size up from a picker's usual small thumbnail (18 points in both size
+    /// sets), so the heads read apart (#13762).
+    #[test]
+    fn arrowhead_pictures_are_larger_than_a_small_thumbnail() {
+        use craft::ui::contract::Role;
+        use craft::ui::list::ThumbTarget;
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.click(tl!("Start arrowhead"));
+        let thumb = panel.part_rect_role("Barbed", Role::LIST_BOX_OPTION, ThumbTarget::First.part()).expect("the Barbed row has a picture");
+        assert!(thumb.height() > 18.0, "the picture {thumb:?} stands taller than a small thumbnail");
     }
 
     /// Whether the latest frame paints the Profile select's tooltip.

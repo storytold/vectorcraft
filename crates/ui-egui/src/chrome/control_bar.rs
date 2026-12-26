@@ -345,11 +345,83 @@ fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     ranked(ui, rank::DETAIL, |ui| {
         let options = IconButton::new(IconId::new("chevron-down")).label(label).enabled(!on).show(ui);
         // Properties' popover with the bar's own flag: closed while Global Edit is on, and it stays closed after.
-        let id = options.response.id.with("open");
-        let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        let mut open = app.ui.bar_popovers.global_edit;
         crate::panels::properties::global_edit_popover(app, ui, &options.response, &mut open);
-        ui.data_mut(|d| d.insert_temp(id, open));
+        app.ui.bar_popovers.global_edit = open;
+        note_popover_opener(app, ui, BarOpener::GlobalEdit);
     });
+}
+
+/// A control of the Control bar whose popover's open state the app keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarOpener {
+    /// The Fill or Stroke chip with this response id, the one its open palette keeps.
+    PaintChip(egui::Id),
+    /// The "Stroke:" link.
+    Stroke,
+    /// The "Opacity:" link.
+    Opacity,
+    /// The Global Edit Options dropdown.
+    GlobalEdit,
+    /// The Transform link.
+    Transform,
+}
+
+/// The open popovers of the Control bar, and which of the controls that open them the bar drew in this pass.
+/// `UiState::paint_popover` holds the Fill and Stroke chips' popover, and the Transform panel's state the Transform
+/// link's.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BarPopovers {
+    /// The Stroke panel is open under the "Stroke:" link.
+    pub(crate) stroke: bool,
+    /// The Transparency panel is open under the "Opacity:" link.
+    pub(crate) transparency: bool,
+    /// The Global Edit Options are open.
+    pub(crate) global_edit: bool,
+    /// Whether the bar last ran floating.
+    floating: bool,
+    /// The controls drawn in this pass.
+    drawn: Vec<BarOpener>,
+    /// The bar ran in this pass to be drawn.
+    ran: bool,
+    /// The bar ran in this pass to be measured.
+    measured: bool,
+}
+
+impl BarPopovers {
+    /// Whether a popover kept here is open.
+    fn any_open(&self) -> bool {
+        self.stroke || self.transparency || self.global_edit
+    }
+}
+
+/// Notes that the Control bar draws `opener` in this pass. A run that only measures the bar notes nothing: it also runs
+/// the members that a narrow bar leaves out.
+pub(crate) fn note_popover_opener(app: &mut VectorcraftApp, ui: &Ui, opener: BarOpener) {
+    let drawn = &mut app.ui.bar_popovers.drawn;
+    if !crate::panels::measuring(ui) && !drawn.contains(&opener) {
+        drawn.push(opener);
+    }
+}
+
+/// Closes each popover of the Control bar whose control the bar did not draw in this pass: the bar is hidden or too
+/// narrow for the control, or the selection, the tool or the bar's panel menu took the control away. A popover left
+/// open would open again with its control. Runs after the shell's pass. A pass that only measured the bar closes
+/// nothing here. While one of these popovers is open the bar's slot runs in every pass ([`control_version`]), so a bar on
+/// screen always notes its controls.
+pub(crate) fn close_hidden_bar_popovers(app: &mut VectorcraftApp) {
+    let popovers = &mut app.ui.bar_popovers;
+    let drawn = std::mem::take(&mut popovers.drawn);
+    let (ran, measured) = (std::mem::take(&mut popovers.ran), std::mem::take(&mut popovers.measured));
+    if measured && !ran {
+        return;
+    }
+    let shows = |opener| drawn.contains(&opener);
+    popovers.stroke &= shows(BarOpener::Stroke);
+    popovers.transparency &= shows(BarOpener::Opacity);
+    popovers.global_edit &= shows(BarOpener::GlobalEdit);
+    app.ui.transform_panel.popover &= shows(BarOpener::Transform);
+    crate::panels::close_hidden_bar_palette(app, |chip| shows(BarOpener::PaintChip(chip)));
 }
 
 /// The Control bar's Fill and Stroke group: the fill and stroke chips, the Stroke link with the weight, and
@@ -388,15 +460,15 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
             link |= number.link;
             keep_events(&mut edit, number.edit);
         });
-        let open_id = field.output.id.with("transparency_popover_open");
-        let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+        let mut open = app.ui.bar_popovers.transparency;
         if link {
             open = !open;
         }
         Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::popup_view::show(app, ui, crate::panels::transparency::show));
         });
-        ui.data_mut(|d| d.insert_temp(open_id, open));
+        app.ui.bar_popovers.transparency = open;
+        note_popover_opener(app, ui, BarOpener::Opacity);
     });
     if let Some(edit) = edit {
         crate::panels::transparency::apply_opacity(app, &edit, selected);
@@ -793,6 +865,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         || !app.edit_scopes.is_empty()
         || !app.edit_previews.is_empty()
         || app.ui.paint_popover.is_some()
+        || app.ui.bar_popovers.any_open()
         || crate::panels::transform::memo_pending(app, ctx);
     let live = editing.then(|| ctx.cumulative_pass_nr());
     // This group owns a pass-scoped style popover and reads a private thumbnail preview
@@ -823,7 +896,20 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
 /// or the bottom of the window, or floating over the body ([`control_bar_place`]). It starts with the grip that
 /// moves it and ends with the panel menu; a bar too narrow for its members leaves them out by their [`rank`].
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if crate::panels::measuring(ui) {
+        app.ui.bar_popovers.measured = true;
+    } else {
+        app.ui.bar_popovers.ran = true;
+    }
     let floating = control_bar_place(&app.ui).floating;
+    if app.ui.bar_popovers.floating != floating {
+        // The bar left the window's edge or docked: the popovers opened from it before close, as when it is hidden.
+        let popovers = &mut app.ui.bar_popovers;
+        popovers.floating = floating;
+        (popovers.stroke, popovers.transparency, popovers.global_edit) = (false, false, false);
+        app.ui.transform_panel.popover = false;
+        crate::panels::close_hidden_bar_palette(app, |_| false);
+    }
     let menu_rows = panel_menu_rows(app);
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
