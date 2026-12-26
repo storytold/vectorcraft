@@ -116,11 +116,7 @@ impl Model {
         let Some(job) = &self.job else { return };
         let cancelled = job.cancel.load(Ordering::Relaxed);
         // A completed material belongs in its own edit, after the user's current gesture.
-        if job.installs_material
-            && !cancelled
-            && self.consent
-            && (app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()))
-        {
+        if job.installs_material && !cancelled && self.consent && crate::canvas::edit_in_progress(app) {
             return;
         }
         let result = match job.result.try_recv() {

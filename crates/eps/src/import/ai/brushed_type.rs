@@ -72,7 +72,7 @@ pub(crate) fn draws_as_look<'b>(
     let mut weighed = vec![];
     for &at in &strokes {
         let Some((stroke, brush)) = brushed_stroke(appearance, at).and_then(|(s, name)| Some((s, named(name)?))) else { return false };
-        let Some(stroke) = WeighedStroke::new(text, appearance, at, vec![], art_width(brush, stroke)) else { return false };
+        let Some(stroke) = WeighedStroke::new(text, appearance, at, art_width(brush, stroke)) else { return false };
         weighed.push(stroke);
     }
     let Some(reach) = art_reach(doc, &live, &strokes, named, room) else { return false };
@@ -333,7 +333,7 @@ mod tests {
     /// The type of `ids` that opens live once it is settled. Only the looks it takes the place of go.
     fn settled((mut doc, mut warped, ids): (Document, WarpedType, Vec<NodeId>)) -> Vec<NodeId> {
         let threaded = doc.text_threads.iter().flatten().copied().collect();
-        let live = warped.settle_dashed(&mut doc, Some, &HashMap::new(), &threaded, &mut vec![]).live;
+        let live = warped.settle_dashed(&mut doc, &mut [], Some, &HashMap::new(), &threaded, &mut vec![]).live;
         for id in &ids {
             assert_eq!(doc.node(*id).unwrap().appearance.items.len(), usize::from(live.contains(id)));
         }
@@ -390,7 +390,7 @@ mod tests {
             let t = TextObject::point(Point::new(20.0, 60.0), words, style);
             let (mut doc, mut warped, ids) = waiting(&[t], &[look(&ribbons(1.0, 1))]);
             doc.remove(warped.dashed[0].look.take().unwrap()).unwrap();
-            let live = warped.settle_dashed(&mut doc, Some, &HashMap::new(), &BTreeSet::new(), &mut vec![]).live;
+            let live = warped.settle_dashed(&mut doc, &mut [], Some, &HashMap::new(), &BTreeSet::new(), &mut vec![]).live;
             assert_eq!(live, if takes { ids.clone() } else { vec![] }, "{words:?}");
             assert_eq!(doc.node(ids[0]).unwrap().appearance.items.len(), usize::from(takes), "{words:?}");
         }

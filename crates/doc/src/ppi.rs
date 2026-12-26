@@ -133,7 +133,7 @@ pub fn tiff(b: &[u8]) -> Option<(f64, f64)> {
         let rational = || -> Option<f64> {
             let at = u32_at(e + 8)? as usize;
             let (n, d) = (u32_at(at)?, u32_at(at.checked_add(4)?)?);
-            (d != 0).then(|| n as f64 / d as f64)
+            (d != 0).then_some(n as f64 / d as f64)
         };
         match u16_at(e)? {
             282 => x = rational(),
