@@ -151,7 +151,19 @@ fn stands_in_for_children(n: &Node) -> bool {
 /// looking out from `from` as far as the first plain group or layer. The boundary of a Repeater takes
 /// none.
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
-    wrap_from_holder(wrap_holder_left(d, id, from, to)?, std::slice::from_ref(d.node(id)?))
+    let holder = wrap_holder_left(d, id, from, to)?;
+    // The outline of a Live Paint group counts the art drawn in it, also the paths of a compound path,
+    // so that art is no larger than the group was before the move.
+    if is_live_paint(holder) {
+        let mut at = from;
+        while d.node(at).is_some_and(|n| n.visible && matches!(n.kind, NodeKind::Compound { .. })) {
+            at = d.parent_of(at)?;
+        }
+        if at == holder.id {
+            return holder.extras().wrap;
+        }
+    }
+    wrap_from_holder(holder, std::slice::from_ref(d.node(id)?))
 }
 
 /// The text wrap options that `art`, an object or the pieces copied of one, takes along from `holder`
@@ -1687,6 +1699,55 @@ mod tests {
             apply(&mut s, &[id], "edit.copy", &json!({}));
             let copied: Vec<_> = s.clipboard.nodes.iter().map(|n| n.extras().wrap).collect();
             assert_eq!(copied, [wrap], "object {id}");
+        }
+    }
+
+    /// A path past the outline limit drawn in a Live Paint group, by itself or in a compound path, has the
+    /// group's text wrap options when it moves out: the group's outline counted the path before the move.
+    #[test]
+    fn a_large_path_moved_out_of_a_live_paint_group_takes_its_text_wrap() {
+        use std::sync::Arc;
+
+        use craft_geom::{FillRule, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node, text::MAX_TAKEN_WRAP};
+
+        for (command, in_compound) in [
+            ("layer.move", false),
+            ("layer.move", true),
+            ("node.move", false),
+            ("node.move", true),
+            ("layer.collectInNew", false),
+            ("object.arrange.sendToCurrentLayer", false),
+        ] {
+            let (mut s, _, _) = type_page();
+            let path = ellipse(&mut s);
+            let group = apply(&mut s, &[path], "livePaint.make", &json!({})).unwrap();
+            let large = s
+                .edit("Add", |d, _| {
+                    let mut n = Node::path(d.alloc_id(), zigzag(MAX_TAKEN_WRAP), Appearance::default_art());
+                    let id = n.id.0;
+                    if in_compound {
+                        let small = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 20.0, 10.0, 30.0)), Appearance::default_art());
+                        let children = vec![Arc::new(small), Arc::new(n)];
+                        n = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
+                    }
+                    d.insert(Some(NodeId(group)), usize::MAX, n)?;
+                    Ok(id)
+                })
+                .unwrap();
+            wrap_each(&mut s, &[(group, Some(WRAP))]);
+            assert_eq!(wrap_of(&s, large), None, "{command}, in a compound path {in_compound}: before");
+            let layer = s.doc().unwrap().doc.layers[0].id.0;
+            let p = match command {
+                "layer.move" => json!({"ids": [large], "target": group, "place": "above"}),
+                "node.move" => json!({"id": large, "parent": layer}),
+                "layer.collectInNew" => json!({ "ids": [large] }),
+                _ => json!({}),
+            };
+            apply(&mut s, &[large], command, &p);
+            let around = s.doc().unwrap().doc.ancestry(NodeId(large)).unwrap();
+            assert!(!around.contains(&NodeId(group)), "{command}, in a compound path {in_compound}: moved out");
+            assert_eq!([large, group].map(|id| wrap_of(&s, id)), [Some(WRAP); 2], "{command}, in a compound path {in_compound}");
         }
     }
 

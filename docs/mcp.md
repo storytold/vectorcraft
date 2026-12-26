@@ -22914,12 +22914,14 @@ The limit of 20,000 anchors and subpaths applies here too. When the outline of t
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.
 Make Compound Path drops those of a group when the paths in the group are over the limit and larger than its outline.
 Release counts the outlines of all the shown objects it gives back together: when they are over the limit and larger
-than that of the object it releases, none of them gets its options, however small each one is. A Pathfinder result,
+than that of the object it releases, none of them gets its options, however small each one is. When a clip group
+is taken apart, only its clipping path counts, and the art it clipped does not. A Pathfinder result,
 expanded compound shape or instance has none when its outline is over the limit and larger than those of the objects it
 is made of together. The objects of a symbol's art that share options keep theirs on Break Link to Symbol when their
 outlines together are over the limit and larger than the instance's. An object that leaves a live object counts by
-its own outline, and the pieces of a path copied out of one count by theirs together. A path that leaves a compound path
-always has its options. These rules are VectorCraft's own.
+its own outline against that of the live object it was in, and the pieces of a path copied out of one count by theirs
+together. A path without options of its own that leaves a compound path takes its options however large the path is.
+These rules are VectorCraft's own.
 
 ### Vertical alignment
 
