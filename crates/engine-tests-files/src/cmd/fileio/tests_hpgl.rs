@@ -44,11 +44,10 @@ fn document_open_reads_a_plot_file() {
 fn file_place_places_a_plot_file_as_one_group() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-    let p = json!({"name": "part.plt", "dataBase64": b64(PLOT), "thumbnail": 16});
-    let info = s.execute("file.place.info", &p).unwrap();
+    let info = s.execute("file.place.info", &json!({"name": "part.plt", "dataBase64": b64(PLOT), "thumbnail": 16})).unwrap();
     assert_eq!(info["format"], "hpgl", "{info}");
     assert!((info["width"].as_f64().unwrap() - 72.25).abs() < 1e-9, "{info}");
-    let r = s.execute("file.place", &p).unwrap();
+    let r = s.execute("file.place", &json!({"name": "part.plt", "dataBase64": b64(PLOT)})).unwrap();
     assert_eq!((&r["format"], r["ids"].as_array().map(Vec::len)), (&json!("hpgl"), Some(1)), "{r}");
     let doc = &s.doc().unwrap().doc;
     let group = doc.node(vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
