@@ -2294,6 +2294,19 @@ fn a_new_float_closed_before_it_is_drawn_grows_when_it_opens_again() {
     }
 }
 
+/// The Open action on a new window that is not drawn yet only brings its panel to the front: the window still grows.
+#[test]
+fn opening_a_new_float_again_before_it_is_drawn_preserves_growth() {
+    let mut h = tall_trace_harness();
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let action = Action::open("imageTrace".to_owned(), None);
+    h.app.run("window.panel.layout", json!({"action": action})).unwrap();
+    h.frames(4);
+    let start = floating_size("imageTrace").y;
+    let height = float_rect(&h, "imageTrace").height();
+    assert!(height > start, "the window grew from {start} to {height}");
+}
+
 /// Floats the Stroke panel in a window of its own 380 pt tall and adds Image Trace to it as a tab.
 fn share_a_window_with_stroke(h: &mut Harness) {
     h.app.run("window.panel.float", json!({"panel": "stroke", "x": 500, "y": 300, "width": 340, "height": 380})).unwrap();
@@ -2354,22 +2367,54 @@ fn a_float_that_left_a_shared_window_keeps_a_remembered_or_given_height() {
 }
 
 /// Image Trace added as a tab to a window with the default height, and alone there before the next draw, keeps that
-/// height, which was given to the window it joined: whether it was closed before or waited to grow in a window of its own.
+/// height, which was given to the window it joined: whether it was closed before or waited to grow in a window of its own,
+/// and whichever command moved it there.
 #[test]
 fn a_tab_left_alone_in_the_window_it_joined_does_not_grow() {
     let start = floating_size("imageTrace").y;
-    for opened in [false, true] {
+    let onto = json!({"panel": "imageTrace", "onto": "stroke"});
+    let action = Action::move_panel("imageTrace".to_owned(), Target::at("stroke".to_owned(), DockPlacement::tab(None)));
+    let open_at = Action::open_at("imageTrace".to_owned(), "stroke".to_owned(), DockPlacement::tab(None));
+    for (opened, closed, command, params) in [
+        (false, false, "window.panel.float", onto.clone()),
+        (true, false, "window.panel.float", onto),
+        (true, false, "window.panel.move", json!({"panel": "imageTrace", "anchor": "stroke"})),
+        (true, false, "window.panel.layout", json!({"action": action})),
+        (true, true, "window.panel.layout", json!({"action": open_at})),
+    ] {
         let mut h = tall_trace_harness();
         if opened {
             h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
         }
+        if closed {
+            h.app.run("window.panel.close", json!({"panel": "imageTrace"})).unwrap();
+        }
         h.app.run("window.panel.float", json!({"panel": "stroke", "x": 200, "y": 100, "width": 260, "height": start})).unwrap();
-        h.app.run("window.panel.float", json!({"panel": "imageTrace", "onto": "stroke"})).unwrap();
+        h.app.run(command, params).unwrap();
+        assert_eq!(window_of(&h.layout(), "imageTrace").len(), 2, "it joined the window: opened {opened}, closed {closed}, {command}");
         h.app.run("window.panel.close", json!({"panel": "stroke"})).unwrap();
-        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it is alone in the window it joined: opened {opened}");
+        assert_eq!(window_of(&h.layout(), "imageTrace"), ["imageTrace"], "it is alone there: opened {opened}, closed {closed}, {command}");
         h.frames(4);
-        assert_eq!(float_rect(&h, "imageTrace").height(), start, "opened {opened}");
+        assert_eq!(float_rect(&h, "imageTrace").height(), start, "opened {opened}, closed {closed}, {command}");
     }
+}
+
+/// A window opened at the height of a float area shorter than its default height grows in the room the area has by the
+/// time it is first drawn.
+#[test]
+fn a_new_float_grows_after_the_float_area_does() {
+    let mut h = tall_trace_harness();
+    let start = floating_size("imageTrace").y;
+    let bars = h.screen.height() - float_area(&h.app).height();
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN.width(), bars + start - 20.0));
+    h.frames(3);
+    h.app.run("window.panel", json!({"panel": "imageTrace"})).unwrap();
+    let opened = float_rect(&h, "imageTrace").height();
+    assert!(opened < start, "the area caps the window at {opened}");
+    h.screen = SCREEN;
+    h.frames(4);
+    let height = float_rect(&h, "imageTrace").height();
+    assert!(height > start, "the window grew from {opened} to {height}");
 }
 
 /// The room the panel asks for counts only once it is drawn in a window of its own: a command of the same pass can float
@@ -2379,7 +2424,8 @@ fn a_tab_of_a_shared_window_asks_for_no_room() {
     let mut h = Harness::new();
     share_a_window_with_stroke(&mut h);
     let asked = |h: &mut Harness| {
-        h.app.dock_rt.float_growth = Some(FloatGrowth { panel: "imageTrace".into(), keeps_top: false, more: None });
+        let height = floating_size("imageTrace").y;
+        h.app.dock_rt.float_growth = Some(FloatGrowth { panel: "imageTrace".into(), height, keeps_top: false, more: None });
         let input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
         h.ctx.run_ui(input, |ui| ask_float_room(&mut h.app, ui, "imageTrace", SCREEN.bottom() + 50.0)).textures_delta.clear();
         h.app.dock_rt.float_growth.take().unwrap().more.is_some()

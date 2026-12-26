@@ -129,6 +129,8 @@ const MEASURED_FLOATS: &[&str] = &["imageTrace"];
 /// A floating panel whose window grows once to the room its content asks for.
 struct FloatGrowth {
     panel: String,
+    /// The default height its window opened at, in the float area of that moment.
+    height: f32,
     /// The command gave the window's top, which stays where it is.
     keeps_top: bool,
     /// How much taller the content asked the window to be when it was last drawn (0 or less: it fits). `None` until the
@@ -172,7 +174,7 @@ fn grow_new_float(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone();
     let rect = shown_rect(ctx.as_ref(), window);
     let area = float_area(app);
-    let new = (window.rect.height() - floating_size(&panel).y.min(area.height())).abs() <= SETTLED && area.expand(SETTLED).contains_rect(rect);
+    let new = (window.rect.height() - growth.height).abs() <= SETTLED && area.expand(SETTLED).contains_rect(rect);
     let room = if growth.keeps_top { area.bottom() - rect.top() } else { area.height() };
     let height = (rect.height() + more).min(room);
     let actions = (new && more > SETTLED && height > rect.height() + SETTLED).then(|| {
@@ -1389,16 +1391,20 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
             Action::OpenAt { panel, .. } => Some(panel.clone()),
             _ => None,
         };
-        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window.
+        // A whole rect is a height and a place of the window's own, and so is the placement of an OS window. A panel put
+        // anywhere else leaves its new window.
         let placed = match &action {
             Action::Float { panel, .. }
             | Action::MoveFloating { panel, .. }
-            | Action::MovePanel { panel, to: Target::Float { .. }, .. }
-            | Action::MoveGroup { panel, to: Target::Float { .. }, .. }
-            | Action::MoveColumn { panel, to: Target::Float { .. }, .. }
-            | Action::MoveWindow { panel, to: Target::Float { .. }, .. } => Some(panel.clone()),
+            | Action::Move { panel, .. }
+            | Action::MovePanel { panel, .. }
+            | Action::MoveGroup { panel, .. }
+            | Action::MoveColumn { panel, .. }
+            | Action::MoveWindow { panel, .. }
+            | Action::OpenAt { panel, .. }
+            | Action::Restore { panel, .. } => Some(panel.clone()),
+            Action::Open { panel, .. } if !layout_of(&app.ui).contains(panel) => Some(panel.clone()),
             Action::SetNative { panel, placement: Some(_), .. } if float_host(app) => Some(panel.clone()),
-            Action::Restore { panel, location, .. } if location.floating.is_some() => Some(panel.clone()),
             _ => None,
         };
         let value = run(app, vec![action], reveal)?;
@@ -1522,11 +1528,14 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
         more.push(Action::set_minimized(panel.clone(), minimized));
     }
     actions.extend(more);
-    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), keeps_top: p.y.is_some(), more: None });
+    let height = floating_size(&panel).y.min(space.area.height());
+    let growth = grows.then(|| FloatGrowth { panel: panel.clone(), height, keeps_top: p.y.is_some(), more: None });
+    // The panel leaves its new window, or the window is given a height.
+    let ends = joins || matches!(id, "window.panel.move" | "window.panel.dock") || p.height.is_some();
     let growing = app.dock_rt.float_growth.as_ref().is_some_and(|growth| growth.panel == panel);
     let reveal = (!matches!(id, "window.panel.close" | "window.panel.minimize")).then_some(panel);
     let value = run(app, actions, reveal)?;
-    if grows || (growing && (joins || p.height.is_some())) {
+    if grows || (growing && ends) {
         app.dock_rt.float_growth = growth;
     } else if growing
         && p.y.is_some()
