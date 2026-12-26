@@ -91,6 +91,7 @@ fn export_with_crop(
     // An exporter plug-in, or a live effect's, that the launch is still loading is installed
     // before the format is looked up and the document drawn.
     app.session.finish_plugin_loads();
+    app.session.finish_fonts().map_err(|e| e.to_string())?;
     let f = fileio::writable_format(format, path.as_deref())?;
     if selection && f.id == "eps" {
         fileio::eps::check_scoped_export(&params, "document.exportSelection").map_err(|e| e.to_string())?;
@@ -100,36 +101,38 @@ fn export_with_crop(
     crate::canvas::apply_requests(app, r);
     // A `.ai` file names the view's active artboard.
     remember_active_artboard(app);
-    let st = app.session.active().ok_or("no document")?;
-    if f.id == "eps" {
-        fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
-    }
-    let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
-    fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let trim_inner_lobes = trims_inner_lobes();
-    let (doc, crop_lobe_fallback) = if selection {
-        let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
-        let doc = crop.map_err(|e| e.to_string())?.0;
-        (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
-    } else {
-        let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
-            std::borrow::Cow::Borrowed(_) => st.doc.clone(),
-            std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
+    // A tool that waits for its next click keeps the open document from being laid out in the fonts now.
+    let (expanded, doc, crop_lobe_fallback, own_title, uid, document_fonts) = app.session.with_layout_now(|session| {
+        let st = session.active().ok_or("no document")?;
+        if f.id == "eps" {
+            fileio::eps::check_editable_scope(&st.doc, &params).map_err(|e| e.to_string())?;
+        }
+        let checked = fileio::expand_export_presets(session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
+        fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
+        let (doc, crop_lobe_fallback) = if selection {
+            let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id)));
+            let doc = crop.map_err(|e| e.to_string())?.0;
+            (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
+        } else {
+            let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
+                std::borrow::Cow::Borrowed(_) => st.doc.clone(),
+                std::borrow::Cow::Owned(d) => std::sync::Arc::new(d),
+            };
+            (doc, false)
         };
-        (doc, false)
-    };
-    fileio::check_linked_images("file.exportAs", f.id, st, &doc, &checked).map_err(|e| e.to_string())?;
-    // A PDF shows its title in the viewer's title bar only when it is the document's own, not the
-    // file name it was titled after, as `document.export` writes it.
-    let own_title = fileio::has_own_title(&doc);
-    let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
-    let uid = st.uid;
-    let document_fonts = st.document_fonts();
+        fileio::check_linked_images("file.exportAs", f.id, st, &doc, &checked).map_err(|e| e.to_string())?;
+        // A PDF shows its title in the viewer's title bar only when it is the document's own, not the
+        // file name it was titled after, as `document.export` writes it.
+        let own_title = fileio::has_own_title(&doc);
+        let doc = fileio::titled_for_export(&doc, st.path.as_deref(), f.id).map_or(doc, std::sync::Arc::new);
+        let expanded = match checked {
+            std::borrow::Cow::Borrowed(_) => None,
+            std::borrow::Cow::Owned(options) => Some(options),
+        };
+        Ok::<_, String>((expanded, doc, crop_lobe_fallback, own_title, st.uid, st.document_fonts()))
+    })?;
     let made_at = retry.unwrap_or_else(|| WriteSnapshot::capture(app));
-    let expanded = match checked {
-        std::borrow::Cow::Borrowed(_) => None,
-        std::borrow::Cow::Owned(options) => Some(options),
-    };
     let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at, document_fonts };
     export_path(app, path, f, None, move |app, path| write_export(app, export, path))
 }

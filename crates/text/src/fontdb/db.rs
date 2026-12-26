@@ -44,7 +44,7 @@ impl FontDb {
 
     /// [`FontDb::with_font_dirs`] whose every scan also calls `lister` before it reads a folder,
     /// for tests that hold a scan until they let it go on.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fonts"))]
     pub(crate) fn with_font_dirs_and_lister(font_dirs: Vec<PathBuf>, lister: craft::font_catalog::Lister) -> Self {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -80,6 +80,10 @@ impl FontDb {
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
+            no_installed: std::sync::OnceLock::new(),
+            stood_in: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            scan_asked: Default::default(),
             documents: RwLock::new(Vec::new()),
             file_faces: RwLock::new(super::FileFaces::default()),
             canonical_cache: Mutex::new(CanonicalNames::new()),
@@ -132,6 +136,12 @@ impl FontDb {
     /// [`FontDb::scan_in_background`]).
     pub fn global() -> &'static FontDb {
         GLOBAL.get_or_init(|| FontDb::new(system_catalog()))
+    }
+
+    /// Make `db` the process's [`FontDb::global`]. Whether it is: not when one has been made.
+    #[cfg(any(test, feature = "test-fonts"))]
+    pub(crate) fn make_global(db: FontDb) -> bool {
+        GLOBAL.set(db).is_ok()
     }
 
     /// [`FontDb::global`] when it has been made, without making it.
@@ -221,10 +231,13 @@ impl FontDb {
         self.lent_generation(self.own_generation())
     }
 
-    /// [`FontDb::generation`] without a loan's: the database's count and its catalog's.
+    /// [`FontDb::generation`] without a loan's: the database's count, its catalog's and
+    /// [`FontDb::late_scans`].
     pub(crate) fn own_generation(&self) -> u64 {
-        // Both count up from 0, so their sum moves whenever either does.
-        self.generation.load(Ordering::Relaxed).wrapping_add(self.catalog.generation())
+        // Each counts up from 0, so their sum moves whenever one does.
+        let changes = self.generation.load(Ordering::Relaxed).wrapping_add(self.catalog.generation()).wrapping_add(self.late_scans());
+        // A thread that waits for the scan doesn't take what others made without the installed fonts.
+        if self.stands_in() && !self.answers_without_installed() { changes ^ (1 << 63) } else { changes }
     }
 
     /// A number no other database made in this process has: with [`FontDb::generation`], it tells
@@ -242,7 +255,7 @@ impl FontDb {
     /// [`FontDb::families`], shared: cheap to call every frame.
     pub fn family_list(&self) -> Arc<[String]> {
         // The catalog's list is the same `Arc` until it rescans (here or in its watch).
-        let installed = self.catalog().families();
+        let installed = self.lookup_catalog().families();
         let mut cache = self.family_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((from, list)) = cache.as_ref()
             && Arc::ptr_eq(from, &installed)
@@ -291,8 +304,9 @@ impl FontDb {
     /// [`FontDb::menu_family_list`] built from `all`, the families [`FontDb::family_list`] gives.
     fn menu_families_of(&self, all: &[String]) -> Arc<[String]> {
         let key = |f: &str| f.to_ascii_lowercase();
-        let cataloged: std::collections::HashSet<String> = self.catalog().families().iter().map(|f| key(f)).collect();
-        let listed: std::collections::HashSet<String> = self.catalog().listed_families().iter().map(|f| key(f)).collect();
+        let catalog = self.lookup_catalog();
+        let cataloged: std::collections::HashSet<String> = catalog.families().iter().map(|f| key(f)).collect();
+        let listed: std::collections::HashSet<String> = catalog.listed_families().iter().map(|f| key(f)).collect();
         let shown = |f: &&String| !f.starts_with('.') && (listed.contains(&key(f)) || !cataloged.contains(&key(f)));
         composites_first(self.composite_names_in_use(), all.iter().filter(shown).cloned())
     }
@@ -342,7 +356,7 @@ impl FontDb {
         // face has them, so that the label stays the same once a face is loaded (every face of a
         // family has the same names: one is enough). `resolve` can also find another family, by a
         // legacy or full name.
-        let installed = self.catalog().resolve(&family, "").filter(|(f, _)| f.family.eq_ignore_ascii_case(&family));
+        let installed = self.lookup_catalog().resolve(&family, "").filter(|(f, _)| f.family.eq_ignore_ascii_case(&family));
         let mut names = installed.map(|(f, _)| f.localized_families).unwrap_or_default();
         let loaded = names_of(&self.read_faces());
         names.extend(loaded.iter().flat_map(|names| names.iter().cloned()));
@@ -366,7 +380,7 @@ impl FontDb {
                 v.push((f.italic, f.weight, f.style.clone()));
             }
         }
-        for f in self.catalog().styles(family) {
+        for f in self.lookup_catalog().styles(family) {
             if !v.iter().any(|(_, _, s)| s.eq_ignore_ascii_case(&f.style)) {
                 v.push((f.italic, f.weight, f.style));
             }
@@ -406,7 +420,7 @@ impl FontDb {
         }
         // A cataloged face whose style is loaded is left to the loaded face, as a lookup leaves it
         // when it decides whether to load the family ([`FontDb::nearer_unloaded`]).
-        for f in self.catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
+        for f in self.lookup_catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
             consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }
         // A document's own face answers as in a lookup ([`FontDb::face`]): for a family with no other
@@ -570,12 +584,11 @@ impl FontDb {
     }
 
     /// Catalog the installed fonts on a background thread, so the first lookup by family name
-    /// (opening a file, the font menus) doesn't wait for the scan. A no-op once they are
-    /// cataloged, and on wasm.
+    /// (opening a file, the font menus) doesn't wait for the scan. A no-op once this or a lookup
+    /// that doesn't wait has started it, and on wasm.
     pub fn scan_in_background(&'static self) {
-        // A failed spawn leaves the scan to the first lookup that needs it.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.catalog().scan_in_background();
+        // A failed spawn leaves the scan to the first lookup that waits for it.
+        self.start_first_scan();
     }
 
     /// Scan the font folders again (fonts installed or removed since), cataloging the faces
