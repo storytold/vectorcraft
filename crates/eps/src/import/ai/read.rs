@@ -576,7 +576,9 @@ pub(crate) fn shortened_inks(data: &[u8], names: NameEncoding) -> Option<HashMap
 pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, names: NameEncoding) -> Result<Box<Structure>, String> {
     with_known_black(|mode| {
         let mut header = Reader::header_of(ps, names);
-        if !header.custom_colors.is_empty() && let Some(shortened) = shortened_inks(data, names) {
+        if !header.custom_colors.is_empty()
+            && let Some(shortened) = shortened_inks(data, names)
+        {
             header.custom_colors.retain(|n| !shortened.contains_key(&n.name));
         }
         let mut read = Reader::read_whole(|| {
