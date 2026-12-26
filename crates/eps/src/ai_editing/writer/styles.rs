@@ -307,10 +307,7 @@ fn raster_effect(e: &Effect) -> bool {
 /// draws with the Warps and Transforms as its drawn look ([`draws_as_look`]).
 fn shaped_image(n: &Node) -> bool {
     let mut shapes = n.appearance.effects.iter().filter(|e| !raster_effect(e)).peekable();
-    flat_unpainted_image(n)
-        && !warped_image(n)
-        && shapes.peek().is_some()
-        && shapes.all(|e| e.id.starts_with("warp.") || e.id == "distort.transform")
+    flat_unpainted_image(n) && !warped_image(n) && shapes.peek().is_some() && shapes.all(|e| e.id.starts_with("warp.") || e.id == "distort.transform")
 }
 
 /// How many of the reader's checks `orig`, a [`warped_image`] or a [`shaped_image`], takes
