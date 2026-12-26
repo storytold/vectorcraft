@@ -130,15 +130,11 @@ impl TextObject {
         if let TextKind::OnPath { path: local, start, end } = &mut self.kind {
             let (drawn, new) = (ArcPath::new(&path), ArcPath::new(local));
             let (xf, to_text) = (self.xf, self.xf.inverse());
-            let moved = |f: f64| {
-                // Brackets at or past the ends keep their fractions.
-                if f <= 0.0 || f >= 1.0 {
-                    return f;
-                }
-                drawn.nearest(xf * old.at(f * old.len()).0).and_then(|s| new.fraction_at(to_text * drawn.at(s).0)).unwrap_or(f)
-            };
-            *start = moved(*start);
-            *end = end.map(moved);
+            // Brackets at or past the ends keep their fractions.
+            for f in std::iter::once(start).chain(end.as_mut()).filter(|f| **f > 0.0 && **f < 1.0) {
+                let moved = drawn.nearest(xf * old.at(*f * old.len()).0).and_then(|s| new.fraction_at(to_text * drawn.at(s).0));
+                *f = moved.unwrap_or(*f);
+            }
         }
         self.fitted = Some(Box::new(record));
         Ok(())
