@@ -1374,11 +1374,19 @@ fn sort_tabs(st: &mut ParaStyle, attrs: &Map<String, Value>, kept: Option<&Map<S
 }
 
 /// Check a character style's `fill` or `stroke` (`key`): each solid color and gradient stop has a
-/// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes.
+/// tint from 0 to 1, and a link to a global swatch of `d`, whose color at that tint it takes. A
+/// gradient equal to the one its gradient swatch in `d` holds keeps the links and colors of that
+/// swatch's stops, as the gradient of a text range does.
 fn style_paint(d: &Document, paint: &mut vectorcraft_color::Paint, key: &str, c: &str) -> Result<()> {
     match paint {
         vectorcraft_color::Paint::Solid { color, swatch, tint } => style_color(d, color, swatch.as_deref(), *tint, key, c),
         vectorcraft_color::Paint::Gradient(g) => {
+            let same = |held: &vectorcraft_color::Paint| matches!(held, vectorcraft_color::Paint::Gradient(h) if h.gradient == g.gradient);
+            let swatch = g.swatch.as_deref().and_then(|name| d.swatch(name));
+            let tints_fit = g.gradient.stops.iter().all(|stop| (0.0..=1.0).contains(&stop.tint));
+            if tints_fit && swatch.is_some_and(|w| same(&w.paint) || same(&super::gradient::unplaced(&w.paint))) {
+                return Ok(());
+            }
             g.gradient.stops.iter_mut().try_for_each(|stop| style_color(d, &mut stop.color, stop.swatch.as_deref(), stop.tint, key, c))
         }
         _ => Ok(()),

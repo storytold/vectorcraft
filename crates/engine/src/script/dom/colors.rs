@@ -17,10 +17,11 @@
 //! says. A color read from an object gives that object the same color when it is assigned back.
 //! A gray within about 1e-14 % of white reads as 100, since one number cannot hold it; assigning it
 //! to a fill or stroke whose gray also reads as 100 leaves that paint as it is, and assigning it to
-//! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>)
-//! and a `GradientColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/>) can be
-//! assigned to a path's `fillColor` and `strokeColor` and to a swatch's `color`. A `PatternColor` can
-//! be read from an object but not assigned yet.
+//! any other paint gives white. A `SpotColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/SpotColor/>),
+//! a `GradientColor` (<https://ai-scripting.docsforadobe.dev/jsobjref/GradientColor/>) and a
+//! `PatternColor` (the `patterns` module) can be assigned to the `fillColor` and `strokeColor` of a
+//! path, of text or of a character or paragraph style, to a document's `defaultFillColor` and
+//! `defaultStrokeColor` and to a swatch's `color`.
 
 use std::rc::Rc;
 
@@ -28,11 +29,11 @@ use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction};
 
-use super::{Link, current, num, text};
+use super::{Link, current, num, patterns, text};
 
-/// The classes whose objects [`assigned`] refuses as not available yet. A path's `fillColor` and
-/// `strokeColor` and a swatch's `color` take a `SpotColor` and a `GradientColor` before [`assigned`]
-/// runs; a spot's `color`, a text color and the default colors of a document do not.
+/// The classes whose objects [`assigned`] refuses as not available yet. The colors of paths, text,
+/// character and paragraph styles and swatches and the default colors of a document take them
+/// before [`assigned`] runs; a spot's `color` does not.
 const LATER: &[&str] = &["GradientColor", "SpotColor", "PatternColor"];
 
 /// The components of each color class, with the value `new` gives them.
@@ -86,16 +87,18 @@ pub(in crate::script) fn of_color(c: &Color) -> Data {
     }
 }
 
-/// What reading `fillColor` or `strokeColor` gives for `paint`: a new color object, a `SpotColor`
-/// with its `tint` for a color linked to a global or spot swatch, and a `GradientColor` whose
-/// `gradient` is null for a gradient.
+/// The color object for `paint` without the object it names, which
+/// [`super::resources::paint_color`] adds: a new color object, a `SpotColor`
+/// with its `tint` for a color linked to a global or spot swatch, a `GradientColor` whose `gradient`
+/// is null for a gradient and a `PatternColor` whose `pattern` is null for a pattern.
 pub(super) fn of_paint(paint: &Paint) -> Data {
+    let without = |class: &str, member: &str| Data::Object(vec![("typename".into(), text(class)), (member.into(), Data::Null)]);
     match paint {
         Paint::None => color_object("NoColor", &[]),
         Paint::Solid { swatch: Some(_), tint, .. } => color_object("SpotColor", &[("tint", shown(*tint, 100.0))]),
         Paint::Solid { color, .. } => of_color(color),
-        Paint::Gradient(_) => Data::Object(vec![("typename".into(), text("GradientColor")), ("gradient".into(), Data::Null)]),
-        Paint::Pattern { .. } => color_object("PatternColor", &[]),
+        Paint::Gradient(_) => without("GradientColor", "gradient"),
+        Paint::Pattern { .. } => without("PatternColor", "pattern"),
     }
 }
 
@@ -128,13 +131,13 @@ fn component(o: &[(String, Data)], class: &str, key: &str, min: f64, max: f64) -
 }
 
 /// The properties of `d` when it is a color object of `class`.
-fn color_of<'a>(d: &'a Data, class: &str) -> Option<&'a [(String, Data)]> {
+pub(super) fn color_of<'a>(d: &'a Data, class: &str) -> Option<&'a [(String, Data)]> {
     let Data::Object(o) = d else { return None };
     matches!(property(o, "typename"), Data::String(s) if s == class).then_some(o)
 }
 
 /// The property `key` of the object `o`, `undefined` when it has none.
-fn property<'a>(o: &'a [(String, Data)], key: &str) -> &'a Data {
+pub(super) fn property<'a>(o: &'a [(String, Data)], key: &str) -> &'a Data {
     o.iter().find(|(k, _)| k == key).map_or(&Data::Undefined, |(_, v)| v)
 }
 
@@ -206,6 +209,9 @@ pub(super) fn classes(link: &Link) -> Vec<HostClass> {
         let class = name.to_string();
         let f: HostFunction = Rc::new(move |_| {
             current(&l)?.charge_call(64)?;
+            if class == "PatternColor" {
+                return patterns::new_color();
+            }
             let zeros: Vec<(&str, f64)> = components.iter().map(|k| (*k, if *k == "tint" { 100.0 } else { 0.0 })).collect();
             Ok(color_object(&class, &zeros))
         });

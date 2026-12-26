@@ -112,8 +112,10 @@ mod gradients;
 mod images;
 mod item_settings;
 pub(super) mod layers;
+mod links;
 mod matrix;
 mod paths;
+mod patterns;
 mod perspective;
 pub mod preferences;
 mod print;
@@ -242,7 +244,7 @@ thread_local! {
 /// answers of which objects are on a locked artboard for the last [`ITEM_LISTS`] documents read,
 /// each kept while its document is unchanged, the lists of paths, the point changes of a path not
 /// written yet, how many times each path's points went stale and each path as the run last saw its
-/// points, the swatches, symbols, styles and brushes the run's objects name, whether a call's own
+/// points, the swatches, patterns, symbols, styles and brushes the run's objects name, whether a call's own
 /// savepoint ([`atomically`]) is open, the settings of each
 /// `DocumentPreset` the run made, with the size of the values they hold now and the most they may
 /// hold (the run's heap), the `Variable` and `Dataset` objects it gave out, the lists of art and
@@ -279,7 +281,7 @@ pub(super) struct State {
     /// resource object or [`forget_removed`] marks stale, and how many names the last command's
     /// steps compared, which [`charge_scanned`] charges when the command ends.
     resources_gone: RefCell<GoneResources>,
-    /// The swatches, symbols, styles and brushes the run's objects name ([`resources`]).
+    /// The swatches, patterns, symbols, styles and brushes the run's objects name ([`resources`]).
     resources: RefCell<resources::Table>,
     saving: Cell<bool>,
     /// The last [`layers::ART_LISTS`] lists of art [`layers`]' collections gave, least recently

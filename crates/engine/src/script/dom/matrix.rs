@@ -29,7 +29,7 @@ pub(super) type Matrix = [f64; 6];
 
 const KEYS: [&str; 6] = ["mValueA", "mValueB", "mValueC", "mValueD", "mValueTX", "mValueTY"];
 
-const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(super) const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// The matrix functions of `Application`.
 pub(super) fn app_members(link: &Link) -> Vec<Described> {

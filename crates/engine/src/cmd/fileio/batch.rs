@@ -35,6 +35,10 @@ pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
 /// Journal metadata for a kept transform preview followed by commands run directly inside it.
 pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
+/// Journal metadata for a batch whose `standalonePaints` steps each updated the last color, the last gradient and the
+/// recent colors. A kept preview remembered only its last paint, as did every batch of an older version, so a replay of
+/// an entry without it does too. Only a replay reads it.
+pub(crate) const REMEMBERS_EACH_PAINT: &str = "remembersEachPaint";
 
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
@@ -131,6 +135,14 @@ pub(crate) fn checked_shape_trail_steps(p: &Value) -> Result<&[Value]> {
     shape_trail_steps(p).ok_or_else(|| bad("shape.drawTrail", "commands must be a nonempty trail of basic shape commands within the copy limit"))
 }
 
+/// Is one of `steps`, or of the shapes of a trail among them, a `standalonePaints` step?
+pub(super) fn has_standalone_paints(steps: &[Value]) -> bool {
+    steps.iter().any(|step| {
+        step["standalonePaints"] == true
+            || (step["command"] == "shape.drawTrail" && step["params"]["commands"].as_array().is_some_and(|shapes| has_standalone_paints(shapes)))
+    })
+}
+
 /// Keep a trail as one recorded action, rather than flattening it into individually selected shapes.
 pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let steps = checked_shape_trail_steps(p)?;
@@ -195,7 +207,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
     // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
     // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
-    // whose mark is in the documents).
+    // whose mark is in the documents, the last color and gradient and Recent Colors).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -214,6 +226,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
+    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
     let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
@@ -239,7 +252,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
-    s.batch_stash = Some(BatchStash::default());
+    let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
+    s.batch_stash = Some(BatchStash { remembers_each_paint, ..Default::default() });
     let mut grouped = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -287,6 +301,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
+            (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
             s.prefs.repeater_presets = repeater_presets;
             s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;
@@ -393,7 +408,13 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         // The batch journals itself, whichever document it ends in.
         let mut entry = p.clone();
         if let Some(o) = entry.as_object_mut() {
+            let standalone_paints = has_standalone_paints(&cmds);
             o.insert("commands".into(), Value::Array(cmds));
+            if remembers_each_paint && standalone_paints {
+                o.insert(REMEMBERS_EACH_PAINT.into(), json!(true));
+            } else {
+                o.remove(REMEMBERS_EACH_PAINT);
+            }
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry));
@@ -830,6 +851,11 @@ fn run_steps(
             // The enclosing batch inherits after its last step, so use the restored source.
             s.note_defaults_only();
         } else if standalone_paints {
+            // A later step can apply the paint again (Apply Last Color) or take its place as the pending
+            // one. A batch that fails puts back what it remembered.
+            if s.batch_stash.as_ref().is_some_and(|stash| stash.remembers_each_paint) {
+                s.remember_pending_paint();
+            }
             s.inherit_new_art();
             if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
                 s.load_selection_paints();
