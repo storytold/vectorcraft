@@ -4911,6 +4911,7 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     let sources0 = sources_looks(&s, g);
     assert_eq!(s.execute("paint.setFill", &json!({"color": "#ff00ff"})).unwrap()["objects"], faces0.len());
     let (faces1, edges1) = part_looks(&s, g);
+    assert_eq!(faces1.len(), 3);
     assert!(faces1.iter().all(|f| f.fill_paint() == magenta));
     assert_eq!(edges1, edges0, "edges take no fill");
     let p = s.execute("paint.proxies", &json!({})).unwrap();
@@ -4920,6 +4921,7 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     assert_eq!(s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap()["objects"], edges0.len());
     assert_eq!(sources_looks(&s, g), sources0, "the hidden source paths keep their paint");
     let (faces2, edges2) = part_looks(&s, g);
+    assert!(edges2.len() >= 4, "{}", edges2.len());
     assert!(edges2.iter().all(|e| e.stroke_paint() == blue));
     assert_eq!(faces2, faces1, "faces take no stroke");
     let p = s.execute("paint.proxies", &json!({})).unwrap();
@@ -4930,16 +4932,19 @@ fn live_paint_group_fill_goes_to_faces_and_stroke_to_edges() {
     let (faces3, edges3) = part_looks(&s, g);
     assert_eq!(edges3, edges2, "edges take no fill given by id");
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
+    assert_eq!(faces3.len(), 3);
     assert!(faces3.iter().all(|f| f.fill_paint() == green));
     s.execute("object.group", &json!({"ids": [g.0]})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     let (faces4, edges4) = part_looks(&s, g);
     assert_eq!(faces4, faces3, "faces of a grouped Live Paint group take no stroke");
+    assert_eq!(edges4.len(), edges2.len());
     assert!(edges4.iter().all(|e| e.stroke_paint() == Paint::solid(Color::from_hex("#ff0000").unwrap())));
     // The bucket then paints one face, and nothing in the group draws a fill over it.
     let r = s.execute("livePaint.fill", &json!({"group": g.0, "point": [75, 50], "color": "#ffff00"})).unwrap();
     let face = NodeId(r["face"].as_u64().unwrap());
     assert_eq!(node(&s, face).appearance.fill_paint(), Paint::solid(Color::from_hex("#ffff00").unwrap()));
+    assert_eq!(part_looks(&s, g).1.len(), edges2.len());
     assert!(part_looks(&s, g).1.iter().all(|e| e.fill_paint().is_none()));
 }
 
@@ -5273,6 +5278,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     assert_eq!(s.execute("stroke.set", &json!({"weight": 5})).unwrap()["objects"], edges0.len());
     let (faces1, edges1) = part_looks(&s, g);
     assert_eq!(faces1, faces0, "faces take no stroke weight");
+    assert!(edges1.len() >= 4, "{}", edges1.len());
     assert!(edges1.iter().all(|e| e.stroke().is_some_and(|st| st.width == 5.0)));
     assert_eq!(s.shown_stroke().map(|st| st.width), Some(5.0));
     assert!(!s.doc().unwrap().stroke_mixed().weight);
@@ -5280,6 +5286,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     s.execute("stroke.set", &json!({"cap": "round"})).unwrap();
     let (faces2, edges2) = part_looks(&s, g);
     assert_eq!(faces2, faces0, "faces take no stroke step or cap");
+    assert_eq!(edges2.len(), edges1.len());
     assert!(edges2.iter().all(|e| e.stroke().is_some_and(|st| st.width == 6.0 && st.cap == LineCap::Round)));
     // A stroke on the faces (from a file, say) leaves the panel showing the edges' stroke.
     let face_ids: Vec<NodeId> = vectorcraft_tools::builder::faces(&node(&s, g)).iter().map(|f| f.id).collect();
@@ -5305,6 +5312,7 @@ fn live_paint_group_stroke_panel_edits_change_its_edges() {
     })
     .unwrap();
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    assert_eq!(part_looks(&s, g).1.len(), edges1.len());
     assert!(part_looks(&s, g).1.iter().all(|e| e.stroke_width() == 3.0));
     assert_eq!(node(&s, g).appearance.stroke().map(|st| st.width), Some(1.0));
 }
@@ -5687,6 +5695,7 @@ fn live_paint_group_contents_take_a_graphic_style_by_kind() {
         assert!(faces.iter().all(|a| a.items.iter().any(|it| *it.paint() == red)), "add {add}: each face takes the style's fill");
         assert!(edges.iter().all(|a| a.items.iter().any(|it| *it.paint() == blue)), "add {add}: each edge takes the style's stroke");
         let n = node(&s, g);
+        assert_eq!(vectorcraft_tools::builder::faces(&n).len(), 3, "add {add}");
         let mut parts = vectorcraft_tools::builder::faces(&n).into_iter().chain(vectorcraft_tools::builder::edges(&n));
         assert!(parts.all(|p| p.extras().graphic_style.is_none()), "add {add}: no face or edge is linked");
     }
@@ -6561,6 +6570,7 @@ fn live_paint_bucket_double_and_triple_click_paint_joined_and_same_stroke_edges(
     let r =
         s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [25, 0], "color": "#00ff00", "width": 3, "scope": "connected"})).unwrap();
     assert_eq!(r["count"], outer.len());
+    assert!(stroke(&s, &outer).len() >= 2, "an outline on each side of the middle edge");
     assert!(stroke(&s, &outer).iter().all(|p| *p == green));
     assert!(outer.iter().all(|e| node(&s, *e).appearance.stroke_width() == 3.0));
     assert!(stroke(&s, &middle).iter().all(|p| *p == red), "another stroke is left");
@@ -9206,6 +9216,7 @@ fn image_trace_keep_colors_traces_only_the_colors_listed() {
     let (colors, fills) = traced(json!(["#000000", "#c8283c"])).unwrap();
     assert_eq!(colors, 2);
     assert!(has(&fills, black) && has(&fills, red), "{fills:?}");
+    assert!(fills.len() >= 2, "{fills:?}");
     assert!(fills.iter().all(|f| *f == Paint::solid(black) || *f == Paint::solid(red)), "{fills:?}");
     // A color that is none is refused.
     let e = traced(json!(["#000000", "black"])).unwrap_err().to_string();
@@ -10538,6 +10549,7 @@ fn image_trace_document_library_same_color_is_unlinked_in_both_swatch_orders() {
     let process_first = trace_fill(false);
     let global_first = trace_fill(true);
     assert_eq!(process_first, global_first);
+    assert!(!process_first.is_empty());
     assert!(process_first.iter().all(|p| p.color() == Some(Color::rgb8(200, 40, 40))));
 }
 

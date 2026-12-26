@@ -708,9 +708,9 @@ fn frame(r: &mut Renderer, d: &Document, scale: f64) -> Rendered {
     r.render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
 }
 
-/// The tiles rasterized on this thread so far: the tile renderer counts a frame for each.
+/// The tiles rasterized for renders on this thread so far: the tile renderer counts a frame for each.
 fn tiles_rasterized() -> u64 {
-    CACHE.with(|c| c.borrow().renderer.as_ref().map_or(0, |r| r.stamp))
+    CACHE.with(|c| c.borrow().page.renderer.as_ref().map_or(0, |r| r.stamp))
 }
 
 #[test]
@@ -732,6 +732,129 @@ fn objects_at_two_pattern_scales_keep_their_tiles_between_frames() {
         let zoomed = tiles_rasterized();
         assert!(frame(&mut r, &d, 1.0).pixels == first, "tiles scaled by {s}");
         assert_eq!(tiles_rasterized(), zoomed, "tiles scaled by {s}: back at 100%");
+    }
+}
+
+/// How many objects the renderer of swatches (when `swatch`) or of the tiles of renders keeps bounds
+/// and paths for, and whether `n` is one of them.
+fn tile_geometry(swatch: bool, n: &Arc<Node>) -> (usize, bool) {
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let r = c.kept(swatch).renderer.as_ref().expect("a tile was drawn");
+        (r.geom.len(), r.geom.contains_key(&(Arc::as_ptr(n) as usize)))
+    })
+}
+
+/// Give the pattern of `d` new art, as an edit does, and return the art it had.
+fn move_tile_art(d: &mut Document) -> std::sync::Weak<Node> {
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.transform(Affine::translate((0.25, 0.0)), false);
+    let old = std::mem::replace(&mut d.patterns[0].art, vec![Arc::new(art)]);
+    Arc::downgrade(&old[0])
+}
+
+/// The tile renderer lets go of the versions of a pattern's art that it no longer draws, whether the
+/// tiles are drawn for a page or a swatch, in one pass or in a pass for each ink plane.
+#[test]
+fn edits_of_a_pattern_do_not_pile_up_in_the_tile_renderer() {
+    type Draw = fn(&mut Renderer, &Document);
+    let page: Draw = |r, d| drop(frame(r, d, 1.0));
+    let swatch: Draw = |_, d| drop(render_pattern_swatch(d, "Checks", 20));
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        for (name, draw) in [("page", page), ("swatch", swatch)] {
+            let mut d = doc_with_pattern(TileType::Grid);
+            d.color_mode = mode;
+            let mut r = Renderer::new();
+            draw(&mut r, &d);
+            let oldest = move_tile_art(&mut d);
+            for _ in 0..12 {
+                draw(&mut r, &d);
+                move_tile_art(&mut d);
+            }
+            draw(&mut r, &d);
+            let (kept, newest) = tile_geometry(name == "swatch", &d.patterns[0].art[0]);
+            assert!(newest, "{mode:?} {name}: the art drawn last stays");
+            assert!(kept <= 4, "{mode:?} {name}: {kept} versions kept");
+            assert!(oldest.upgrade().is_none(), "{mode:?} {name}: nothing keeps the art drawn first");
+        }
+    }
+}
+
+/// What the tiles of one render made stays after it, however many tiles it draws: later renders that
+/// draw from those tiles leave it alone, and so do three that draw one of the patterns again, and any
+/// number of swatches.
+#[test]
+fn a_render_keeps_what_all_its_tiles_used() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let l = d.layers[0].id;
+    for i in 0..8u8 {
+        let mut def = d.patterns[0].clone();
+        def.name = format!("Checks {i}");
+        def.art = vec![Arc::new((*def.art[0]).clone())];
+        let at = f64::from(i) * 20.0;
+        let square = shapes::rectangle(Rect::new(at, 0.0, at + 20.0, 20.0));
+        let n = Node::path(d.alloc_id(), square, Appearance::basic(pattern_paint(&def.name), Paint::None, 0.0));
+        d.patterns.push(def);
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    let mut r = Renderer::new();
+    let start = tiles_rasterized();
+    for _ in 0..6 {
+        frame(&mut r, &d, 1.0);
+        assert_eq!(tiles_rasterized() - start, 9, "each tile is drawn once");
+        for p in &d.patterns {
+            render_pattern_swatch(&d, &p.name, 20).unwrap();
+        }
+        for p in &d.patterns {
+            assert!(tile_geometry(false, &p.art[0]).1, "the art of {} stays", p.name);
+        }
+    }
+    let edits = 3;
+    for edit in 1..=edits {
+        move_tile_art(&mut d);
+        frame(&mut r, &d, 1.0);
+        assert_eq!(tiles_rasterized() - start, 9 + edit, "only the edited pattern's tile is drawn again");
+        for p in &d.patterns {
+            assert!(tile_geometry(false, &p.art[0]).1, "edit {edit}: the art of {} stays", p.name);
+        }
+    }
+    // The next edit is the fourth render since the first one, whose other art is let go.
+    move_tile_art(&mut d);
+    frame(&mut r, &d, 1.0);
+    let (kept, newest) = tile_geometry(false, &d.patterns[0].art[0]);
+    assert!(newest && kept <= 4, "{kept} objects kept");
+}
+
+/// A panic while a tile is drawn drops the kept renderer. The one made in its place keeps what the
+/// tiles of a render used as long as the first one did, also when the same render goes on with it.
+#[test]
+fn a_tile_renderer_made_after_a_panic_keeps_the_last_renders_too() {
+    type Draw = fn(&mut Renderer, &Document);
+    let page: Draw = |r, d| drop(frame(r, d, 1.0));
+    let swatch: Draw = |_, d| drop(render_pattern_swatch(d, "Checks", 20));
+    for (name, draw) in [("page", page), ("swatch", swatch)] {
+        let is_swatch = name == "swatch";
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut r = Renderer::new();
+        for _ in 0..8 {
+            draw(&mut r, &d);
+            move_tile_art(&mut d);
+        }
+        // The page's tiles are drawn inside a render, swatches outside one.
+        let render = (!is_swatch).then(TileFrame::begin);
+        assert!(std::panic::catch_unwind(|| with_tile_renderer(|_| panic!("tile boom"))).is_err());
+        let first = d.patterns[0].art[0].clone();
+        draw(&mut r, &d);
+        drop(render);
+        for later in 1..=3 {
+            move_tile_art(&mut d);
+            draw(&mut r, &d);
+            assert!(tile_geometry(is_swatch, &first).1, "{name}: the first art stays after {later} later renders");
+        }
+        move_tile_art(&mut d);
+        draw(&mut r, &d);
+        let (kept, stays) = tile_geometry(is_swatch, &first);
+        assert!(!stays && kept <= 4, "{name}: the fourth later render lets the first art go, {kept} objects kept");
     }
 }
 
@@ -1680,6 +1803,32 @@ fn tile_renderer_depth_survives_caught_panics() {
         assert!(r.is_err());
     }
     assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
+}
+
+/// A missing pattern draws its gray in a document and nothing on a separation's plate, where gray is
+/// ink. Mask art has no inks, so a missing pattern in an opacity mask masks alike on both.
+#[test]
+fn a_missing_pattern_draws_nothing_on_a_plate() {
+    let mut filled = doc_with_pattern(TileType::Grid);
+    filled.patterns.clear();
+    let mut masked = filled.clone();
+    let layer = Some(masked.layers[0].id);
+    let mask = Arc::unwrap_or_clone(masked.children_mut(layer).unwrap().remove(0));
+    let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let square = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), black)
+        .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    masked.insert(layer, 0, square).unwrap();
+    let on_plate = |d: &Document| {
+        let mut plate = d.clone();
+        plate.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+        plate
+    };
+    let at = |d: &Document| render(d, 1.0).pixel(100, 100);
+    assert_eq!(at(&filled), [128, 128, 128, 255]);
+    assert_eq!(at(&on_plate(&filled)), [255; 4]);
+    let half = at(&masked);
+    assert!(half[0] > 0 && half[0] < 255, "the mask's gray shows part of the square: {half:?}");
+    assert_eq!(at(&on_plate(&masked)), half);
 }
 
 #[test]

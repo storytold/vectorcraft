@@ -579,12 +579,19 @@ impl Session {
             }
         }
         let appearance_item = self.active_appearance_item.clone();
+        let writes = self.appearance_item_writes;
+        let preview_moved_row = self
+            .document_mut(uid)
+            .and_then(|st| st.interaction.as_ref()?.active_appearance_item.as_ref())
+            .filter(|row| row.before != row.after && row.after == appearance_item)
+            .map(|_| writes);
         Some(UndoScope {
             uid,
             id,
             outer_scopes,
             new_type,
             appearance_item,
+            preview_moved_row,
             row_metadata,
             row_remaps,
             journal,
@@ -910,11 +917,14 @@ impl Session {
         if discarded_preview {
             self.pending_paint = None;
         }
-        if active == Some(scope.uid)
-            && let Some(changed) = preview_item
-            && self.active_appearance_item == changed.after
-        {
-            self.active_appearance_item = changed.before;
+        if active == Some(scope.uid) {
+            if scope.preview_moved_row == Some(self.appearance_item_writes) {
+                self.active_appearance_item = scope.appearance_item.clone();
+            } else if let Some(changed) = preview_item
+                && self.active_appearance_item == changed.after
+            {
+                self.active_appearance_item = changed.before;
+            }
         }
         self.deliver_swatch_changes(scope.uid, &swatch_edits, Delivery::Undo);
         if rows_changed && active == Some(scope.uid) {

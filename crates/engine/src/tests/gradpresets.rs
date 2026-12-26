@@ -52,6 +52,7 @@ fn built_in_presets_are_the_gradient_libraries_by_theme_with_unique_names() {
         ]
     );
     let mut seen = std::collections::HashSet::new();
+    assert_eq!(names(&list).len(), rows.len());
     assert!(names(&list).iter().all(|n| seen.insert(n.to_lowercase())), "a name names one preset");
     let vignette = rows.iter().find(|r| r["name"] == "Vignette").unwrap();
     assert_eq!((vignette["library"].as_str(), vignette["gradient"]["kind"].as_str()), (Some("Neutral Gradients"), Some("radial")));

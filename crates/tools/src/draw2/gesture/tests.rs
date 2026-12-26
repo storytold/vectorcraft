@@ -4220,6 +4220,7 @@ fn smooth_needs_selection_and_brackets_resize() {
     let cx = cx(&d, &s, &p);
     let mut t = GestureTool::new("smooth");
     let acts = drag(&mut t, &cx, &[(50.0, 150.0), (250.0, 150.0)], Mods::default());
+    // test-lint: allow all-unguarded acts holds the actions of the press, the drag and the release
     assert!(acts.iter().all(|a| a.is_empty()));
     let mut b = GestureTool::new("blobBrush");
     b.key(&cx, ToolKey::BracketRight, Mods::default());
@@ -4403,6 +4404,25 @@ fn a_tip_reads_the_wheel_only_with_a_value_on_stylus_wheel() {
     t.set_option("sizeMode", &json!("stylusWheel"));
     t.set_option("sizeVariation", &json!(4));
     assert!(t.reads_wheel(&cx), "the Blob Brush's size on Stylus Wheel");
+}
+
+#[test]
+fn a_tip_reads_the_pen_only_with_a_value_that_varies_with_it() {
+    assert!(GestureTool::new("paintbrush").reads_pen(), "its strokes record the pen");
+    for id in ["pencil", "blobBrush", "eraser"] {
+        assert!(!GestureTool::new(id).reads_pen(), "{id} at its defaults");
+    }
+    let mut t = GestureTool::new("eraser");
+    t.set_option("angleMode", &json!("tilt"));
+    assert!(!t.reads_pen(), "Tilt with no Variation");
+    t.set_option("angleVariation", &json!(20));
+    assert!(t.reads_pen(), "the Eraser's angle on Tilt");
+    t.set_option("angleMode", &json!("random"));
+    assert!(!t.reads_pen(), "Random takes nothing from the pen");
+    let mut t = GestureTool::new("blobBrush");
+    t.set_option("sizeMode", &json!("pressure"));
+    t.set_option("sizeVariation", &json!(4));
+    assert!(t.reads_pen(), "the Blob Brush's size on Pressure");
 }
 
 /// The pressure message a release gives, if any.

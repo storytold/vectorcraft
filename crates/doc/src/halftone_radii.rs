@@ -8,7 +8,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::limits::FORMAT_VERSION;
-use crate::{Appearance, Document, Effect, Node};
+use crate::style_libs::StyleLibrary;
+use crate::{Appearance, Document, Effect, Node, NodeKind, RepeatKind};
 
 /// The first document version whose Color Halftone radii are in pixels.
 const PIXEL_RADII_SINCE: u32 = 3;
@@ -34,7 +35,7 @@ impl Document {
         }
         self.version = FORMAT_VERSION;
         let k = self.raster_ppi() / 72.0;
-        self.each_halftone(&mut |e| rescale(e, k));
+        self.each_effect(HALFTONE, &mut |e| rescale(e, k));
     }
 
     /// For a file saved for an app before version 3 (every native file version before today's):
@@ -48,51 +49,65 @@ impl Document {
         }
         self.version = PIXEL_RADII_SINCE - 1;
         let k = 72.0 / self.raster_ppi();
-        self.each_halftone(&mut |e| rescale(e, k));
+        self.each_effect(HALFTONE, &mut |e| rescale(e, k));
     }
 
-    /// `fix` each effect in the art, symbols, patterns (and the one being edited as it was), graph
-    /// designs, opacity masks, Shaper edits, graphic styles and brush definitions that use a Color
-    /// Halftone.
-    fn each_halftone(&mut self, fix: &mut dyn FnMut(&mut Effect)) {
+    /// `fix` each effect `id` in the art, symbols, patterns (and the one being edited as it was),
+    /// graph designs, opacity masks, Shaper edits, graphic styles and brush definitions.
+    pub(crate) fn each_effect(&mut self, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
         for l in &mut self.layers {
-            node(l, fix);
+            node(l, id, fix);
         }
         for s in &mut self.symbols {
-            node(&mut s.art, fix);
+            node(&mut s.art, id, fix);
         }
         // Pattern editing is saved with the pattern as it was, which Cancel puts back.
         for p in self.patterns.iter_mut().chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut())) {
             for a in &mut p.art {
-                node(a, fix);
+                node(a, id, fix);
             }
         }
         for g in &mut self.graph_designs {
-            node(&mut g.art, fix);
+            node(&mut g.art, id, fix);
         }
-        if self.graphic_styles.iter().any(|s| has_halftone(&s.appearance)) {
+        if self.graphic_styles.iter().any(|s| has_effect(&s.appearance, id)) {
             for s in self.graphic_styles.iter_mut() {
-                appearance(&mut s.appearance, fix);
+                appearance(&mut s.appearance, id, fix);
             }
         }
         if let Some(b) = self.unknown.get_mut(BRUSHES) {
-            brushes(b, fix);
+            brushes(b, id, fix);
         }
     }
 }
 
-/// `fix` each Color Halftone in JSON `v` (brush definitions): every object whose `id` is
-/// [`HALFTONE`] is a serialized [`Effect`] (object ids are numbers).
-fn brushes(v: &mut Value, fix: &mut dyn FnMut(&mut Effect)) {
+impl StyleLibrary {
+    /// `fix` each effect `id` in the styles and in the art of the patterns and brushes.
+    pub(crate) fn each_effect(&mut self, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
+        for s in &mut self.styles {
+            appearance(&mut s.appearance, id, fix);
+        }
+        for a in self.patterns.iter_mut().flat_map(|p| &mut p.art) {
+            node(a, id, fix);
+        }
+        for b in &mut self.brushes {
+            brushes(b, id, fix);
+        }
+    }
+}
+
+/// `fix` each effect `id` in JSON `v` (brush definitions): every object whose `id` is that text is
+/// a serialized [`Effect`] (object ids are numbers).
+fn brushes(v: &mut Value, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     match v {
-        Value::Object(m) if m.get("id").and_then(Value::as_str) == Some(HALFTONE) => {
+        Value::Object(m) if m.get("id").and_then(Value::as_str) == Some(id) => {
             let params = m.get("params").cloned().unwrap_or(Value::Null);
-            let mut e = Effect { id: HALFTONE.into(), params, visible: true };
+            let mut e = Effect { id: id.into(), params, visible: true };
             fix(&mut e);
             m.insert("params".into(), e.params);
         }
-        Value::Object(m) => m.values_mut().for_each(|v| brushes(v, fix)),
-        Value::Array(a) => a.iter_mut().for_each(|v| brushes(v, fix)),
+        Value::Object(m) => m.values_mut().for_each(|v| brushes(v, id, fix)),
+        Value::Array(a) => a.iter_mut().for_each(|v| brushes(v, id, fix)),
         _ => {}
     }
 }
@@ -111,38 +126,57 @@ fn rescale(e: &mut Effect, k: f64) {
     e.params[RADIUS] = json!(px.clamp(*RANGE.start(), *RANGE.end()));
 }
 
-fn has_halftone(a: &Appearance) -> bool {
-    a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.id == HALFTONE)
+fn has_effect(a: &Appearance, id: &str) -> bool {
+    a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.id == id)
 }
 
-fn appearance(a: &mut Appearance, fix: &mut dyn FnMut(&mut Effect)) {
-    for e in a.effects.iter_mut().chain(a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())) {
+fn appearance(a: &mut Appearance, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
+    for e in a.effects.iter_mut().chain(a.items.iter_mut().flat_map(|i| i.effects_mut().iter_mut())).filter(|e| e.id == id) {
         fix(e);
     }
 }
 
-/// Fix the effects of `n`'s subtree, its opacity masks and its Shaper edits (copying only what
-/// changes).
-fn node(n: &mut Arc<Node>, fix: &mut dyn FnMut(&mut Effect)) {
+/// Fix the effects `id` of `n`'s subtree, its type paths' own fills and strokes, its Repeaters'
+/// stored boundary effects, its opacity masks and its Shaper edits (copying only what changes).
+/// A Color Halftone on a type path or in a Repeater's stored list keeps its radius: both hold it in
+/// pixels in every document version, also in the version 2 documents that VectorCraft 0.26 and
+/// 0.27 save for older apps.
+fn node(n: &mut Arc<Node>, id: &str, fix: &mut dyn FnMut(&mut Effect)) {
     let n = Arc::make_mut(n);
-    if has_halftone(&n.appearance) {
-        appearance(&mut n.appearance, fix);
+    if has_effect(&n.appearance, id) {
+        appearance(&mut n.appearance, id, fix);
+    }
+    let own_lists = id != HALFTONE;
+    if own_lists
+        && let NodeKind::Text(t) = &mut n.kind
+        && t.type_path_paint.as_deref().is_some_and(|a| has_effect(a, id))
+        && let Some(a) = t.type_path_paint.as_deref_mut()
+    {
+        appearance(a, id, fix);
+    }
+    // A Repeater keeps its boundary's effects apart from the boundary's own.
+    if own_lists
+        && let NodeKind::Repeat(r) = &mut n.kind
+        && let RepeatKind::Repeater(grid) = &mut r.kind
+        && let Some(b) = grid.boundary_distortion.as_deref_mut()
+    {
+        b.effects.iter_mut().filter(|e| e.id == id).for_each(&mut *fix);
     }
     if let Some(x) = n.extras_if_any() {
         if let Some(m) = x.mask.as_mut() {
-            node(&mut m.art, fix);
+            node(&mut m.art, id, fix);
         }
         // A Shaper Group's face and edge edits paint with appearances of their own.
         if let Some(s) = x.shaper.as_mut() {
             let faces = s.faces.iter_mut().filter_map(|f| f.paint.as_mut());
             for p in faces.chain(s.edges.iter_mut().filter_map(|e| e.paint.as_mut())) {
-                appearance(p, fix);
+                appearance(p, id, fix);
             }
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch {
-            node(c, fix);
+            node(c, id, fix);
         }
     }
 }
@@ -256,6 +290,47 @@ mod tests {
         d.halftone_radii_to_points();
         let (face, brush) = radii(&d);
         assert!((face - 8.0).abs() < 1e-9 && (brush - 8.0).abs() < 1e-9, "back in points: {face}, {brush}");
+    }
+
+    /// A type path's own effects and a Repeater's stored boundary effects hold the radius in pixels
+    /// in documents of every version, while the object's own effect is converted.
+    #[test]
+    fn type_paths_and_stored_boundary_effects_keep_their_radii() {
+        let mut look = Appearance::default_art();
+        look.effects = vec![halftone(Some(30.0))];
+        let square = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut text = crate::TextObject::point(craft_geom::Point::new(10.0, 10.0), "Hi", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: square() };
+        text.type_path_paint = Some(Box::new(look.clone()));
+        let mut d = Document::new(100.0, 100.0);
+        d.raster_effects_ppi = 300.0;
+        let [type_id, repeat_id, tile, boundary] = [d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id()];
+        let mut area = Node::new(type_id, NodeKind::Text(Box::new(text)));
+        area.appearance = look.into();
+        let plain = |id| Arc::new(Node::path(id, square(), Appearance::default_art()));
+        let mut spec = crate::RepeatSpec::repeater(vec![plain(tile)], plain(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        let effects = vec![halftone(Some(30.0))];
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects }));
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, area).unwrap();
+        d.insert(Some(l), 0, Node::new(repeat_id, NodeKind::Repeat(spec))).unwrap();
+        let radii = |d: &Document| {
+            let area = d.node(type_id).unwrap();
+            let NodeKind::Text(t) = &area.kind else { panic!("the type") };
+            let NodeKind::Repeat(r) = &d.node(repeat_id).unwrap().kind else { panic!("the Repeater") };
+            let RepeatKind::Repeater(grid) = &r.kind else { panic!("a Repeater") };
+            let stored = grid.boundary_distortion.as_ref().unwrap();
+            [radius(&area.appearance.effects[0]), radius(&t.type_path_paint.as_ref().unwrap().effects[0]), radius(&stored.effects[0])]
+        };
+        d.halftone_radii_to_points();
+        let [own, frame, stored] = radii(&d);
+        assert!((own - 7.2).abs() < 1e-9, "30 px at 300 ppi is 7.2 pt: {own}");
+        assert_eq!([frame, stored], [30.0, 30.0], "saved for an older app");
+        d.migrate_halftone_radii();
+        let [own, frame, stored] = radii(&d);
+        assert!((own - 30.0).abs() < 1e-9, "in pixels again: {own}");
+        assert_eq!([frame, stored], [30.0, 30.0], "opened here");
     }
 
     #[test]

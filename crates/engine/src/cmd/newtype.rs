@@ -35,7 +35,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         "Character Settings for New Type",
         [],
         None,
-        "{reset?: bool = false (first go back to [Normal Character Style]), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings that differ from [Normal Character Style], as text.create and charStyle.new take them), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
+        "{reset?: bool = false (first go back to [Normal Character Style]), …character settings of text.setRangeStyle} choose the character settings the Type tools give new type in the active document, what the Character and OpenType panels, the Control panel and the font menus do with no type selected; settings left out stay as chosen, and with none given nothing changes. id, start, end, story, keepLineGap, fill, stroke, keepModel, strokeWidth, strokeOptions, kerningBefore and glyphAlternate are refused. Kept until the document closes: not saved, not undoable. text.create takes them only from its own `attrs` → {attrs: {name: value} (the settings that differ from [Normal Character Style], as text.create and charStyle.new take them), fontChanged?: bool (with font: whether new type was set in another family before), warning?: text (the font or style set isn't available: new type is drawn in the fallback font or the family's closest style)}",
         has_doc,
         set
     )]
@@ -69,12 +69,16 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "attrs": *chosen }));
     }
     let plain = plain(s)?;
-    let mut style = if reset { plain.clone() } else { with_stored_char_attrs(&plain, &chosen, ID)? };
+    let before = with_stored_char_attrs(&plain, &chosen, ID)?;
+    let mut style = if reset { plain.clone() } else { before.clone() };
     // New type is made at its own size: its points are the document's.
     change.localize(&TextObject::point(Point::ZERO, "", style.clone()), ID)?;
     change.apply(&mut style);
     let attrs = differing(&style, &plain);
     let mut out = json!({ "attrs": attrs });
+    if given(p, "font").is_some() {
+        out["fontChanged"] = json!(!super::textedit::same_family(&before, &style));
+    }
     let typing = !s.previewing && super::typing_in_progress(s);
     if typing || attrs != *chosen {
         // Not a change to the document, so its revision stays, as with Ignore All.

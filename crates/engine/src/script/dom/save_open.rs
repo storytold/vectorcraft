@@ -1331,8 +1331,9 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
         return false;
     }
     let options = Value::Object(crate::cmd::fileio::remembered_save_options(st));
+    let doc = st.confirmed_doc();
     let svg = matches!(st.format, "svg" | "svgz");
-    if svg && crate::cmd::fileio::svg_lost_artboards_warning(&st.doc, &options, st.format).is_some() {
+    if svg && crate::cmd::fileio::svg_lost_artboards_warning(doc, &options, st.format).is_some() {
         return true;
     }
     if st.format == "pdf" && options.get("useArtboards") == Some(&Value::Bool(false)) {
@@ -1342,7 +1343,7 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
     if matches!(st.format, "ai" | "ait") && options.get("separateArtboards") == Some(&Value::Bool(true)) && !legacy {
         return false;
     }
-    let count = st.doc.artboards.len();
+    let count = doc.artboards.len();
     // A `.ai` file other than a legacy one saves with `range` "all" (a `range` that isn't text is
     // left for the save to refuse).
     let modern_ai = matches!(st.format, "ai" | "ait") && !legacy;
@@ -1358,7 +1359,7 @@ fn picks_artboards(st: &crate::doc_state::DocState) -> bool {
     if modern_ai {
         return resolved.is_err();
     }
-    if svg && crate::cmd::fileio::svg_preserves_editing(&st.doc, &options) {
+    if svg && crate::cmd::fileio::svg_preserves_editing(doc, &options) {
         return options.get("useArtboards") != Some(&Value::Bool(false)) && resolved.is_err();
     }
     match resolved {

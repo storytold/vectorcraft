@@ -5,7 +5,8 @@
 //! color is a pen: by default pen 1 is the first color the plot draws in, pen 2 the next new one,
 //! and so on; with a pen table each path takes the pen whose color is nearest its own. The plots
 //! of one export ([`export_regions`]) share the numbering. A path's color is its topmost visible
-//! stroke's, else its topmost visible fill's (one at 0% opacity does not count); a gradient is the
+//! stroke's, else its topmost visible fill's (one at 0% opacity does not count, nor does a gradient
+//! whose every color is at 0% opacity, unless brush art draws along it); a gradient is the
 //! average of its stops and a pattern its first visible solid fill (gray without one). Curves are
 //! flattened to straight moves within a tolerance. Type is drawn as its glyph outlines, a gradient
 //! mesh as its outline in the average of its shown points' colors, clipping masks cut what they clip,
@@ -30,13 +31,15 @@ mod clip;
 mod nest;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
-use kurbo::PathEl;
+use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::coverage::draws_color;
+use vectorcraft_doc::node::ClipPaint;
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -65,6 +68,11 @@ const MAX_MASK_POINTS: usize = if cfg!(test) { 10_000 } else { 10_000_000 };
 /// The most objects live art (blends, envelopes, repeats) may make for a plot, together, as one
 /// evaluation of live art may make ([`vectorcraft_doc::live::MAX_GENERATED`]).
 const MAX_GENERATED: u64 = if cfg!(test) { 1_000 } else { vectorcraft_doc::live::MAX_GENERATED as u64 };
+
+/// How many steps [`Walk::inner_effects_reach`] takes to double the size of the art it measures.
+const SIZE_STEPS: f64 = 4.0;
+/// The most steps it takes up or down from the art's own size: a million times larger or smaller.
+const MAX_SIZE_STEPS: i32 = 80;
 
 const TEXT_OUTLINES: &str = "type is plotted as its glyph outlines";
 const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
@@ -249,6 +257,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         let range = Rect::new(o.x - span, o.y - span, o.x + span, o.y + span);
         let mut walk = Walk::new(doc, r.intersect(range), tolerance);
         walk.points = points;
+        walk.origin = Some(o);
         // Only a region past the range can have art the range cuts off.
         if r.intersect(range) != r {
             walk.range = Some((range, r));
@@ -259,17 +268,12 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         }
         points = walk.points;
         let Walk { runs, warnings, .. } = walk;
-        let to_plu = |p: Point| {
-            let x = ((p.x - o.x) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            let y = ((o.y - p.y) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            (x, y)
-        };
         let lines = runs
             .into_iter()
             .filter_map(|run| {
                 let mut pts: Vec<(i64, i64)> = Vec::with_capacity(run.points.len());
                 for p in run.points {
-                    let q = to_plu(p);
+                    let q = to_plu(p, o);
                     if pts.last() != Some(&q) {
                         pts.push(q);
                     }
@@ -321,6 +325,12 @@ fn warn(warnings: &mut Vec<String>, w: &str) {
     if !warnings.iter().any(|x| x == w) {
         warnings.push(w.to_string());
     }
+}
+
+/// `p` in plotter units from the origin `o`, y up.
+fn to_plu(p: Point, o: Point) -> (i64, i64) {
+    let unit = |v: f64| (v * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
+    (unit(p.x - o.x), unit(o.y - p.y))
 }
 
 /// The corners of `r`, as a clipping ring.
@@ -549,6 +559,8 @@ struct Walk<'a> {
     range: Option<(Rect, Rect)>,
     /// The region asked for, to cut a line at before testing it against the range.
     asked: Option<Region>,
+    /// The point plotter units count from, to leave out lines shorter than one.
+    origin: Option<Point>,
     tolerance: f64,
     /// The clipping masks around the current object, outermost first.
     clips: Vec<Region>,
@@ -568,11 +580,40 @@ struct Walk<'a> {
     generated: u64,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
+    /// For each object around the current one that has raster effects and whose box does not show on
+    /// the region ([`Walk::shows`]), outermost first: how far those effects paint past its art, and
+    /// how many of `clips` lie around it.
+    spreads: Vec<(f64, usize)>,
+    /// While the fill of a clipping path is drawn: how many of `spreads` lie around it, and the box of
+    /// that path, which clips what the fill and its effects paint.
+    fill_clip: Option<(usize, Rect)>,
+    /// While a clipping path with a fill and a stroke is drawn whole: [`Walk::spread_warning`] has
+    /// measured the two apart already.
+    spread_asked: bool,
+    /// How many more objects may be copied to measure how far changed symbol art and placed documents
+    /// paint. The plot spends none of it.
+    copies_left: std::cell::Cell<usize>,
+    /// How far the raster effects in the art of each symbol paint past it, by how many symbols deep it
+    /// lies and how much larger it is placed ([`Walk::inner_effects_reach`]).
+    symbol_reaches: std::cell::RefCell<HashMap<(String, u32, i32), f64>>,
+    /// What the walks of [`Walk::art_past_range`] have spent of limits of their own; the plot's while
+    /// one runs. [`Walk::measured_effects_draw`] spends `look_left` of it too.
+    range_walks: Spent,
+    range_walking: bool,
     /// A copy of the document without its layers, to bake symbol art in ([`Walk::baked`]).
     scratch: Option<Document>,
     /// The symbols whose art holds geometry effects ([`Walk::baked`]), or instances of such
     /// symbols.
     effect_symbols: HashSet<String>,
+}
+
+/// What a walk has spent of its limits, under the names [`Walk`] has for them.
+struct Spent {
+    points: usize,
+    clip_tests: u64,
+    symbol_nodes: u64,
+    generated: u64,
+    look_left: usize,
 }
 
 impl<'a> Walk<'a> {
@@ -585,6 +626,7 @@ impl<'a> Walk<'a> {
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
             range: None,
             asked: None,
+            origin: None,
             tolerance,
             clips: vec![],
             mask_points: 0,
@@ -600,6 +642,13 @@ impl<'a> Walk<'a> {
             #[cfg(not(test))]
             symbol_nodes: 0,
             generated: 0,
+            spreads: vec![],
+            fill_clip: None,
+            spread_asked: false,
+            copies_left: std::cell::Cell::new(vectorcraft_effects::MAX_LOOKED_AT),
+            symbol_reaches: Default::default(),
+            range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
+            range_walking: false,
             scratch: None,
             effect_symbols: effect_symbols(doc),
         }
@@ -609,8 +658,43 @@ impl<'a> Walk<'a> {
         warn(&mut self.warnings, w);
     }
 
+    fn warned(&self, w: &str) -> bool {
+        self.warnings.iter().any(|x| x == w)
+    }
+
     fn full(&self) -> bool {
         self.points >= MAX_POINTS
+    }
+
+    /// Can the type in `n`, whose box `b` is off `area`, draw past that box onto it? Area type's box
+    /// is its frame, which its glyphs can hang past, and type on a path's is its path, each grown by
+    /// the type's own strokes. Type itself is measured by its glyphs without their strokes, as the
+    /// plot draws center lines. An object that holds type is measured by how far that type can paint
+    /// past the object's box ([`vectorcraft_effects::type_reach_within`]), and the type in it again
+    /// when it is drawn.
+    fn type_reaches(&self, n: &Node, b: Rect, area: Rect) -> bool {
+        if let NodeKind::Text(t) = &n.kind
+            && n.projection().is_none()
+        {
+            return glyphs_box(t).is_some_and(|glyphs| overlaps(glyphs, area));
+        }
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        reach > 0.0 && overlaps(b.inflate(reach, reach), area)
+    }
+
+    /// The box round all `n` can paint ([`Node::reach_bounds_with`]). The members of a layer or group
+    /// without a clipping path that are hidden or at 0% opacity are left out of it.
+    fn reach(&self, n: &Node) -> Option<Rect> {
+        let (NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) = &n.kind else {
+            return n.reach_bounds_with(&self.symbols);
+        };
+        let o = n.appearance.outset();
+        shown(n.editing_children()).filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b)).map(|b| b.inflate(o, o))
+    }
+
+    /// Can art in the box `b` show on the region through the clipping masks around it?
+    fn shows(&self, b: Rect) -> bool {
+        cut_box(b, &self.clips).is_some_and(|b| overlaps(b, self.region))
     }
 
     fn node(&mut self, n: &Node, force: bool) {
@@ -631,31 +715,323 @@ impl<'a> Walk<'a> {
         // Bounds don't measure the effects in symbol art, which apply only once an instance is
         // placed: an instance of such art, and what holds one, is not skipped by its bounds.
         let unmeasured = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols);
-        // The box round all the object can paint, a blend's steps on its spine included.
-        if !n.is_layer() && !unmeasured {
-            match n.reach_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => {
-                    // Art over the asked-for region but past the plotter's range is cut off.
-                    if self.range.is_some_and(|(_, whole)| overlaps(b, whole)) {
-                        self.warn(OUT_OF_RANGE);
+        let skips = !n.is_layer() && !unmeasured;
+        // An object whose box is off the region, or that the clipping masks around it hide there, may
+        // still draw on it. It gives the warnings about its own look only once something in it is
+        // plotted, or for raster effects such as shadows, when they can paint on the region from art
+        // in it that is not ([`Walk::spread_warning`]).
+        let mut unsure = false;
+        let spreads = self.spreads.len();
+        // The box round all the object can paint, a blend's steps on its spine included, and past it
+        // the type whose glyphs lie outside its own box. A layer's box is only for its warnings.
+        if !n.is_layer() || has_mask(n) || vectorcraft_effects::has_raster_effects(n) {
+            match self.reach(n) {
+                Some(b) => {
+                    let skipped = skips && !overlaps(b, self.region) && !self.type_reaches(n, b, self.region);
+                    unsure = !self.shows(b);
+                    if unsure && !skipped && !self.warned(RASTER_FX) {
+                        // The outlines of type have the effects of its own fills and strokes.
+                        let own = self.effects_reach(n, b, !matches!(n.kind, NodeKind::Text(_)));
+                        if own > 0.0 {
+                            self.spreads.push((own, self.clips.len()));
+                        }
                     }
-                    return;
+                    if skipped || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)) {
+                        self.spread_warning(n, skipped);
+                    }
+                    if skipped {
+                        // Art over the asked-for region but past the plotter's range is cut off.
+                        if let Some((_, whole)) = self.range
+                            && !self.warned(OUT_OF_RANGE)
+                            && (overlaps(b, whole) || self.type_reaches(n, b, whole))
+                            && self.art_past_range(n)
+                        {
+                            self.warn(OUT_OF_RANGE);
+                        }
+                        return;
+                    }
                 }
-                None if !n.is_container() => return,
-                _ => {}
+                None if skips && !n.is_container() => return,
+                None => unsure = true,
             }
         }
-        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        // A clipping mask can cut away all of the art in a box that shows through the mask's box.
+        let cut = unsure || !self.clips.is_empty();
+        if !unsure {
+            self.note_raster_effects(n, true);
+        }
+        let before = self.runs.len();
+        self.art(n, cut);
+        self.spreads.truncate(spreads);
+        let plotted = self.runs.len() > before;
+        if has_mask(n) && (!cut || plotted) {
             self.warn(MASKS);
         }
-        // Asked until the first warning: it can take the art of brushes.
-        if !self.warnings.iter().any(|w| w == RASTER_FX)
-            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+        if unsure && plotted {
+            self.note_raster_effects(n, true);
+        }
+    }
+
+    /// The warning about the raster effects in [`Walk::spreads`], when they can paint on the region
+    /// from the art of `n`, taken with its own effects when they are not in it (`own`). The clipping
+    /// masks inside an object cut the art its effects paint around, and those outside it cut what the
+    /// effects paint. An object with no such effects around it gives no warning of its own.
+    fn spread_warning(&mut self, n: &Node, own: bool) {
+        if self.spreads.is_empty() || self.spread_asked || self.range_walking || self.warned(RASTER_FX) {
+            return;
+        }
+        let mut art = self.painted_box(n, own);
+        let mut inside = self.clips.as_slice();
+        let mut fill_clip = self.fill_clip;
+        for (i, &(by, around)) in self.spreads.iter().enumerate().rev() {
+            if let Some((_, clip)) = fill_clip.take_if(|(outside, _)| i < *outside) {
+                art = art.and_then(|a| common(a, clip));
+            }
+            let (outer, inner) = inside.split_at(around.min(inside.len()));
+            art = art.and_then(|a| cut_box(a, inner)).map(|a| a.inflate(by, by));
+            inside = outer;
+        }
+        if let Some((_, clip)) = fill_clip {
+            art = art.and_then(|a| common(a, clip));
+        }
+        if art.and_then(|a| cut_box(a, inside)).is_some_and(|a| overlaps(a, self.region)) {
+            self.warn(RASTER_FX);
+        }
+    }
+
+    /// The box of what the canvas paints of `n`, which raster effects around it are measured from: type
+    /// by its characters and its painted frame or type path, strokes with their brush art, clipped art
+    /// inside its clipping path with what that path paints, and with `own` what the raster effects of
+    /// `n` paint past it. `None` when it paints nothing.
+    fn painted_box(&mut self, n: &Node, own: bool) -> Option<Rect> {
+        if n.is_guide() || n.is_template() {
+            return None;
+        }
+        let b = match &n.kind {
+            NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. } => {
+                let o = n.appearance.outset();
+                shown(n.editing_children()).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b))?.inflate(o, o)
+            }
+            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
+                let (first, rest) = children.split_at_checked(1)?;
+                let past = vectorcraft_effects::type_reach_within(&self.symbols, n);
+                let region = self.reach(n).map(|b| b.inflate(past, past));
+                // The fill of the clipping path is clipped too, and the rest of what it paints is not.
+                let ClipPaint { background, fill, stroke } = shown(first).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let inside = shown(rest).map(|c| &**c).chain(&fill).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b));
+                let inside = region.zip(inside).and_then(|(r, a)| common(r, a));
+                let outside = [background, stroke].into_iter().flatten().filter_map(|c| self.painted_box(&c, true));
+                inside.into_iter().chain(outside).reduce(|a, b| a.union(b))?
+            }
+            // Without paint, only an effect that draws by itself, such as Rasterize's white
+            // background, shows.
+            NodeKind::Path { .. } | NodeKind::Compound { .. }
+                if !paints(self.doc, &self.brushes, n) && !vectorcraft_effects::has_painted_effects(n) && !self.measured_effects_draw(n, false) =>
+            {
+                return None;
+            }
+            // Along its shape: a stroke's miter limit says how far its corners could reach, not how
+            // far these do.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => n.visual_bounds()?,
+            NodeKind::Text(_) if plots_nothing(self.doc, &self.brushes, n) => return None,
+            NodeKind::Text(t) if n.projection().is_none() => {
+                let characters = vectorcraft_effects::glyphs_box(&self.symbols, t, n.appearance.outset());
+                let frame = n.type_path_shape().and_then(|frame| self.painted_box(&frame, true));
+                characters.into_iter().chain(frame).reduce(|a, b| a.union(b))?
+            }
+            // Measured by its art, whose brush art and hanging type can reach past the box.
+            NodeKind::PlacedDocument(p) if self.copies_left.get() > 0 => {
+                let art = self.placed_art(n, p);
+                if art.is_empty() { self.reach(n)? } else { art.iter().filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b))? }
+            }
+            _ => {
+                // Effects paint around the type that hangs past the box too, so the two add up.
+                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
+                self.reach(n)?.inflate(past, past)
+            }
+        };
+        let brush = match &n.kind {
+            NodeKind::Layer { .. } | NodeKind::Group { .. } => vectorcraft_brush::reach(n),
+            // The room the renderer leaves for the brush art in a symbol.
+            NodeKind::SymbolInstance { symbol, .. } => {
+                self.symbols.instance_brush_width(n, symbol).map_or(0.0, |w| 16.0 * w.max(1.0) + 8.0).max(vectorcraft_brush::reach(n))
+            }
+            _ => vectorcraft_brush::reach_within(n),
+        };
+        let b = b.inflate(brush, brush);
+        let past = if own { self.effects_reach(n, b, true) } else { 0.0 };
+        Some(b.inflate(past, past))
+    }
+
+    /// How far the raster effects of `n` paint past its art in the box `b`: those of its fills and
+    /// strokes (with `rows`), and past them the object's own. 0 when they draw nothing.
+    fn effects_reach(&mut self, n: &Node, b: Rect, rows: bool) -> f64 {
+        let mut first = 0.0_f64;
+        for item in n.appearance.items.iter().filter(|_| rows) {
+            let reach = chained_reach(item.effects(), b);
+            if reach > first {
+                // The fill or stroke by itself: another one that draws does not count for it.
+                let mut alone = n.clone();
+                alone.appearance = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() }.into();
+                if self.measured_effects_draw(&alone, true) {
+                    first = reach;
+                }
+            }
+        }
+        first + chained_reach(&n.appearance.effects, b.inflate(first, first))
+    }
+
+    /// The art that placed document `n` shows, to measure it: none past the limit on copied art, where
+    /// the document counts by its box.
+    fn placed_art(&self, n: &Node, placed: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
+        if self.copies_left.get() == 0 {
+            return vec![];
+        }
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+            return vec![];
+        }
+        placed.art_in(n, Some(self.doc))
+    }
+
+    /// Take the objects of `art`, which is about to be copied to measure it, off
+    /// [`Walk::copies_left`]. `false` when it holds more than are left: neither it nor any later art
+    /// is copied then.
+    fn charge_copy(&self, art: &Node) -> bool {
+        let (left, count) = (self.copies_left.get(), art.count_with_masks().max(1));
+        self.copies_left.set(left.saturating_sub(count));
+        count <= left
+    }
+
+    /// How far the raster effects of the objects in symbol instance or live object `n` can paint past
+    /// their art, `nest` symbols deep. An instance places its art without scaling its effects, but an
+    /// effect such as a zoom blur reaches further from larger art. `steps` says how much larger the
+    /// symbols around `n` place it ([`SIZE_STEPS`]), rounded up; art they make smaller is measured at
+    /// its own size. Of a group or layer with a clipping path only the stroke and type frame of that
+    /// path count, as the clip cuts what the effects of its fill and of the members paint. The paths of
+    /// a compound path have no look of their own.
+    fn inner_effects_reach(&self, n: &Node, nest: u32, steps: i32) -> f64 {
+        let with_own = |c: &Node, nest: u32, steps: i32| {
+            let inner = self.inner_effects_reach(c, nest, steps);
+            let art = self.reach(c).unwrap_or_default();
+            // An SVG filter whose region has a size of its own reaches less far past larger art, so the
+            // art's own size counts too.
+            let placed = Rect::from_center_size(art.center(), art.size() * (f64::from(steps.max(0)) / SIZE_STEPS).exp2());
+            let reach = |effects: &[vectorcraft_doc::Effect], past: f64| {
+                chained_reach(effects, art.inflate(past, past)).max(chained_reach(effects, placed.inflate(past, past)))
+            };
+            let rows = c.appearance.items.iter().filter(|i| vectorcraft_effects::draws_effects(c, i));
+            let first = rows.map(|i| reach(i.effects(), inner)).fold(0.0, f64::max);
+            inner + first + reach(&c.appearance.effects, inner + first)
+        };
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } if nest < MAX_NEST => {
+                let Some(source) = self.doc.symbols.iter().find(|s| s.name == *symbol) else { return 0.0 };
+                // Rounded up, so that a symbol placed at many sizes is measured at a few of them.
+                let stretch = match self.symbols.slice_map(symbol, *xf) {
+                    Some(cells) => cells.max_stretch(),
+                    None => vectorcraft_doc::image_quad::max_stretch(*xf),
+                };
+                let more = (stretch.log2() * SIZE_STEPS - 1e-9).ceil() as i32;
+                let steps = steps.saturating_add(more).clamp(-MAX_SIZE_STEPS, MAX_SIZE_STEPS);
+                // The instance's changes can show an object and the effects of its fill. Past the limit
+                // on copied art, the symbol's art stands for the changed art.
+                if !n.extras().symbol_overrides.is_empty() && self.copies_left.get() > 0 && self.charge_copy(&source.art) {
+                    return with_own(&vectorcraft_brush::instance_art(&source.art, n), nest + 1, steps);
+                }
+                // Kept for each depth: art that nests too deep from here counts nothing.
+                let key = (symbol.clone(), nest, steps);
+                if let Some(reach) = self.symbol_reaches.borrow().get(&key) {
+                    return *reach;
+                }
+                let reach = with_own(&source.art, nest + 1, steps);
+                self.symbol_reaches.borrow_mut().insert(key, reach);
+                reach
+            }
+            // A clipped Repeater cuts what the effects of its copies paint.
+            NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => 0.0,
+            NodeKind::Repeat(r) => shown(r.repeated()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
+            // The steps between hidden keys show, with the effects of the keys.
+            NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
+            NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1, steps)).fold(0.0, f64::max),
+            NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
+            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
+                let ClipPaint { background, stroke, .. } =
+                    shown(children.get(..1).unwrap_or_default()).next().map(|c| c.clip_paint()).unwrap_or_default();
+                [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
+            }
+            _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
+        }
+    }
+
+    /// [`Walk::raster_effects_draw`] of art that is only measured: what it looks at does not come off
+    /// what the plot may look at. `drawn` says whether the art of `n` draws.
+    fn measured_effects_draw(&mut self, n: &Node, drawn: bool) -> bool {
+        let left = if self.range_walking { &mut self.look_left } else { &mut self.range_walks.look_left };
+        vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, left, &mut |path, st, left| self.brushes.art_along(self.doc, path, st, left))
+    }
+
+    /// Warn when raster effects of `n` that draw are left out, `drawn` saying whether its art draws
+    /// ([`vectorcraft_effects::raster_effects_draw`]). Asked until the first warning: it can take the
+    /// art of brushes.
+    fn note_raster_effects(&mut self, n: &Node, drawn: bool) {
+        if !self.warned(RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, &mut self.look_left, &mut |path, st, left| {
                 self.brushes.art_along(self.doc, path, st, left)
             })
         {
             self.warn(RASTER_FX);
         }
+    }
+
+    /// Does the art of `n`, which lies off the plotted region, draw a line on the region asked for past
+    /// the plotter's range? The box of `n` can touch that region where nothing is drawn: fills and
+    /// strokes can paint nothing, and [`Walk::type_reaches`] measures an object that holds type by a
+    /// box that can be larger than its glyphs. So the art itself is walked, and [`Walk::add`] warns of
+    /// a line that crosses. The plot draws none of this art, so the walk keeps no lines. When no line
+    /// crosses, the plot takes the walk's warnings of what shows without one: images, inline graphics
+    /// and the raster effects that draw where the art does not. The walk spends limits of its own. Art
+    /// that a limit keeps it from walking counts as crossing.
+    fn art_past_range(&mut self, n: &Node) -> bool {
+        if self.range_walking {
+            // Inside such a walk, the art gives its warnings to that walk.
+            self.note_raster_effects(n, false);
+            self.art(n, true);
+            return false;
+        }
+        self.range_walking = true;
+        self.swap_spent();
+        let kept = std::mem::take(&mut self.warnings);
+        let drawn = self.runs.len();
+        self.note_raster_effects(n, false);
+        self.art(n, true);
+        self.runs.truncate(drawn);
+        let walked = std::mem::replace(&mut self.warnings, kept);
+        self.swap_spent();
+        self.range_walking = false;
+        let warned = |w: &str| walked.iter().any(|walked| walked == w);
+        let crosses = [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].into_iter().any(warned);
+        if !crosses {
+            for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
+                self.warn(w);
+            }
+        }
+        crosses
+    }
+
+    /// Exchange what the plot has spent of its limits with [`Walk::range_walks`].
+    fn swap_spent(&mut self) {
+        let other = &mut self.range_walks;
+        std::mem::swap(&mut self.points, &mut other.points);
+        std::mem::swap(&mut self.clip_tests, &mut other.clip_tests);
+        std::mem::swap(&mut self.symbol_nodes, &mut other.symbol_nodes);
+        std::mem::swap(&mut self.generated, &mut other.generated);
+        std::mem::swap(&mut self.look_left, &mut other.look_left);
+    }
+
+    /// The runs of `n`'s own art and of the objects in it. With `unsure`, `n` may draw nothing on the
+    /// region, and what changes the look of its art gives a warning only when some of it is plotted.
+    fn art(&mut self, n: &Node, unsure: bool) {
+        let before = self.runs.len();
         match &n.kind {
             // Non-printing layers aren't plotted.
             NodeKind::Layer { children, printable, clip, .. } => {
@@ -677,12 +1053,19 @@ impl<'a> Walk<'a> {
                 self.shape(n, &bp);
             }
             NodeKind::Text(t) => {
+                // The box of the laid-out type, which reaches the region, holds the graphics in it, so
+                // one can be left out there where no glyph is plotted.
                 if t.runs.iter().any(|r| r.inline.is_some()) {
                     self.warn(INLINE_GRAPHICS);
                 }
                 if let Some(o) = vectorcraft_effects::outline_text(n) {
-                    self.warn(TEXT_OUTLINES);
+                    if !unsure {
+                        self.warn(TEXT_OUTLINES);
+                    }
                     self.node(&o, true);
+                    if unsure && self.runs.len() > before {
+                        self.warn(TEXT_OUTLINES);
+                    }
                 }
             }
             NodeKind::Image(_) => self.warn(IMAGES),
@@ -715,14 +1098,14 @@ impl<'a> Walk<'a> {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
                 self.generated += count;
                 self.nest += 1;
                 art.iter().for_each(|c| self.node(c, false));
                 self.nest -= 1;
+                let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
+                if (!unsure || self.runs.len() > before) && vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
             }
             NodeKind::RulerGuide { .. } => {}
         }
@@ -805,16 +1188,28 @@ impl<'a> Walk<'a> {
             self.node(background, false);
         }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
-        let type_stroke = |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
+        let type_stroke =
+            |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
-        paint.stroke = paint.stroke.filter(|s| top_stroke(s).is_some() || type_stroke(s) || strokes_in_pieces(s));
-        if paint.stroke.is_none()
-            && let Some(fill) = &paint.fill
-        {
-            self.node(fill, false);
+        let (doc, brushes) = (self.doc, &self.brushes);
+        paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
+        let outline = vectorcraft_effects::clip_outline(first);
+        let mut spread_asked = false;
+        if let Some(fill) = &paint.fill {
+            // The canvas clips the fill, with its effects, to the clipping path as well.
+            let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
+            let outer = std::mem::replace(&mut self.fill_clip, clip);
+            if paint.stroke.is_none() {
+                self.node(fill, false);
+            } else if !self.spreads.is_empty() && !matches!(first.kind, NodeKind::Text(_)) && first.visible && first.opacity > 0.0 {
+                // The stroke alone, or the path whole, is drawn below.
+                self.spread_warning(fill, true);
+                spread_asked = true;
+            }
+            self.fill_clip = outer;
         }
-        match vectorcraft_effects::clip_outline(first).map(|(bp, rule)| (self.rings(&bp), rule)) {
+        match outline.map(|(bp, rule)| (self.rings(&bp), rule)) {
             Some((Some(rings), rule)) => {
                 let held: usize = rings.iter().map(Vec::len).sum();
                 if let Some(region) = Region::new(rings, rule) {
@@ -847,7 +1242,12 @@ impl<'a> Walk<'a> {
                 }
                 self.node(&foreground, false);
             } else {
+                if spread_asked {
+                    self.spread_warning(stroke, true);
+                }
+                let asked = std::mem::replace(&mut self.spread_asked, spread_asked);
                 self.node(first, false);
+                self.spread_asked = asked;
             }
         }
     }
@@ -875,7 +1275,7 @@ impl<'a> Walk<'a> {
             return;
         }
         let fill = top_fill(n);
-        let paint = match (top_stroke(n), fill) {
+        let paint = match (top_stroke(self.doc, &self.brushes, n), fill) {
             (Some(s), _) => {
                 if s.dash.as_ref().is_some_and(|d| d.is_dashed())
                     || s.brush.is_some()
@@ -980,7 +1380,7 @@ impl<'a> Walk<'a> {
     fn add(&mut self, rgb: [u8; 3], line: Vec<Point>) {
         // Only the part over the region asked for counts: the rest is cut off anyway.
         if let (Some((range, _)), Some(asked)) = (self.range, &self.asked)
-            && !self.warnings.iter().any(|w| w == OUT_OF_RANGE)
+            && !self.warned(OUT_OF_RANGE)
         {
             let mut unlimited = u64::MAX;
             if asked.cut(&line, &mut unlimited).unwrap_or_default().iter().flatten().any(|p| !holds(range, *p)) {
@@ -1015,23 +1415,72 @@ impl<'a> Walk<'a> {
                 return;
             }
             self.points += points.len();
+            // A piece that lies in one plotter unit isn't written, so it doesn't count as plotted. Its
+            // points still come off the budget, which bounds the work.
+            if let (Some(o), Some((&first, rest))) = (self.origin, points.split_first())
+                && rest.iter().all(|p| to_plu(*p, o) == to_plu(first, o))
+            {
+                continue;
+            }
             self.runs.push(Run { rgb, points });
         }
     }
+}
+
+/// The box in the document of the laid-out glyphs of `t`, without their strokes; `None` for empty type.
+fn glyphs_box(t: &TextObject) -> Option<Rect> {
+    let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    (glyphs.width() > 0.0 || glyphs.height() > 0.0).then(|| t.xf.transform_rect_bbox(glyphs))
+}
+
+/// How far the visible raster effects of `effects` paint past art in the box `b`, each one past what
+/// the ones before it paint.
+fn chained_reach(effects: &[vectorcraft_doc::Effect], b: Rect) -> f64 {
+    vectorcraft_effects::raster_effects(effects).iter().fold(0.0, |past, fx| past + fx.outset(b.inflate(past, past)))
+}
+
+/// The part of the box `b` that the boxes of all `clips` hold; `None` when there is none.
+fn cut_box(b: Rect, clips: &[Region]) -> Option<Rect> {
+    clips.iter().try_fold(b, |b, c| c.cut_box(b))
+}
+
+/// The objects of `nodes` that are not hidden or at 0% opacity.
+fn shown(nodes: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
+    nodes.iter().filter(|n| n.visible && n.opacity > 0.0)
+}
+
+/// The box that `a` and `b` share, if any.
+fn common(a: Rect, b: Rect) -> Option<Rect> {
+    overlaps(a, b).then(|| a.intersect(b))
+}
+
+/// Has `n` an opacity mask that applies?
+fn has_mask(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
 }
 
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
+/// Whether a fill or stroke of `n` itself paints in a plot.
+pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    top_fill(n).is_some() || top_stroke(doc, brushes, n).is_some()
+}
+
 /// Whether a plot draws nothing of `n` wherever it is, apart from what every export leaves out
 /// (hidden objects, guides and template layers): an object at 0% opacity, a non-printing layer, a
-/// placed image, a gradient mesh whose every point is at 0% opacity, or a path or compound path
-/// without effects whose fills and strokes paint nothing. An image or a mesh in `doc` with a
-/// visible Crop Marks effect, or with a Vector Halftone effect that makes dots, is not one of them.
-/// A clipping path still clips when the plot draws nothing of it.
-pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && top_stroke(n).is_none() && top_fill(n).is_none() && !n.appearance.keeps_outline();
+/// placed image, a gradient mesh whose every point is at 0% opacity, or a path, compound path or
+/// type without visible effects whose fills and strokes paint nothing. A path or compound path with a
+/// live-effect plug-in that paints its returned pieces counts as drawn, including on a clear
+/// gradient. An image or a mesh in `doc` with a visible Crop Marks effect, or with a Vector
+/// Halftone effect that makes dots, also counts as drawn.
+/// A clipping path still clips when the plot draws nothing of it. `brushes` finds the brushes of
+/// strokes in `doc`: calls for the nodes of one document share it.
+pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
+    let painted = || paints(doc, brushes, n) || vectorcraft_effects::has_painted_effects(n) || n.appearance.keeps_outline();
+    let unpainted = || !shown(&n.appearance.effects) && !painted();
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0
@@ -1040,6 +1489,20 @@ pub fn plots_nothing(doc: &Document, n: &Node) -> bool {
             NodeKind::Image(_) => !adds_art(),
             NodeKind::Mesh(m) => !adds_art() && m.points.iter().all(|p| p.opacity <= 0.0),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
+            // Type whose characters paint nothing is laid out: its own fills and strokes, its type
+            // path or its paragraph shading can still draw. Type with visible effects counts as drawn.
+            NodeKind::Text(t) => {
+                if shown(&n.appearance.effects)
+                    || t.runs.iter().any(|r| draws_color(&r.style.fill) || (r.style.has_stroke() && draws_color(&r.style.stroke)))
+                    || n.appearance.items.iter().any(|i| shown(i.effects()))
+                    || t.type_path_appearance().is_some_and(|a| shown(&a.effects) || a.items.iter().any(|i| shown(i.effects())))
+                    || vectorcraft_effects::needs_bake(n)
+                {
+                    return false;
+                }
+                vectorcraft_effects::outline_text(n)
+                    .is_none_or(|o| !paints(doc, brushes, &o) && !fills_in_pieces(&o) && !strokes_in_pieces(doc, brushes, &o))
+            }
             _ => false,
         }
 }
@@ -1138,18 +1601,25 @@ fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
     own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
-/// The topmost stroke of `n` that paints: visible, with a paint, a weight and some opacity.
-fn top_stroke(n: &Node) -> Option<&StrokeLayer> {
+/// The topmost stroke of `n` that paints: visible, with a paint that draws ([`draws_color`]), a
+/// weight and some opacity. The art of a scatter, art or pattern brush keeps its own colors under
+/// a gradient, so a stroke with one paints under a clear gradient too; `brushes` finds it in `doc`.
+fn top_stroke<'n>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &'n Node) -> Option<&'n StrokeLayer> {
+    let has_art = |s: &StrokeLayer| brushes.stroke(doc, s).is_some_and(|b| !b.art().is_empty());
     n.appearance.items.iter().rev().find_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.opacity > 0.0 => Some(s),
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0 && s.opacity > 0.0 && (draws_color(&s.paint) || has_art(s)) => {
+            Some(s)
+        }
         _ => None,
     })
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),
 /// with it and the groups around it shown and not fully transparent.
-fn strokes_in_pieces(n: &Node) -> bool {
-    n.children().is_some_and(|ch| ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_stroke(c).is_some() || strokes_in_pieces(c)))
+fn strokes_in_pieces(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
+    n.children().is_some_and(|ch| {
+        ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_stroke(doc, brushes, c).is_some() || strokes_in_pieces(doc, brushes, c))
+    })
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a fill that paints ([`top_fill`]),
@@ -1158,10 +1628,11 @@ fn fills_in_pieces(n: &Node) -> bool {
     n.children().is_some_and(|ch| ch.iter().filter(|c| c.visible && c.opacity > 0.0).any(|c| top_fill(c).is_some() || fills_in_pieces(c)))
 }
 
-/// The paint of the topmost fill of `n` that paints: visible, with a paint and some opacity.
+/// The paint of the topmost fill of `n` that paints: visible, with a paint that draws
+/// ([`draws_color`]) and some opacity.
 fn top_fill(n: &Node) -> Option<&Paint> {
     n.appearance.items.iter().rev().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() && f.opacity > 0.0 => Some(&f.paint),
+        AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && draws_color(&f.paint) => Some(&f.paint),
         _ => None,
     })
 }

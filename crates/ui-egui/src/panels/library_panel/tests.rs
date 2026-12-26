@@ -26,6 +26,7 @@ fn the_swatch_libraries_footer_button_uses_the_interface_language() {
         let mut fixture = Fixture::new(move |ui| crate::panels::swatches::show(&mut app, ui));
         fixture.settle();
         assert!(fixture.by_label(label).is_some(), "missing {locale} Swatch Libraries button name: {label}");
+        assert_eq!(fixture.by_label("Swatch Libraries Menu").is_some(), locale == "en", "only English shows the English name, in {locale}");
     }
 }
 

@@ -46,7 +46,7 @@ fn the_width_tool_edits_a_compound_paths_stroke() {
 #[test]
 fn the_width_tool_says_why_it_leaves_a_brushed_compound_path_alone() {
     let (mut s, c, _) = compound();
-    s.execute("brush.apply", &json!({"ids": [c.0], "name": "3 pt. Round"})).unwrap();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "Bristle Round"})).unwrap();
     let steps = s.journal.len();
     let v = ViewInfo::default();
     s.select_tool("width", v).unwrap();
@@ -57,6 +57,39 @@ fn the_width_tool_says_why_it_leaves_a_brushed_compound_path_alone() {
     }
     assert_eq!(profile(&s, c), None);
     assert_eq!(s.journal.len(), steps, "no command ran");
+}
+
+/// A drag of the Width tool on a stroke with a Calligraphic brush widens what the brush draws there,
+/// with the brush and the path kept, as one undo step; the brush's own size can be taken back.
+#[test]
+fn the_width_tool_widens_a_calligraphic_stroke() {
+    let (mut s, c, _) = compound();
+    s.execute("brush.apply", &json!({"ids": [c.0], "name": "3 pt. Round"})).unwrap();
+    // How tall the upper line's brush art is.
+    let height = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let st = doc.node(c).unwrap().appearance.stroke().unwrap();
+        let brush = vectorcraft_brush::find(doc, st.brush.as_deref().unwrap()).unwrap();
+        let line = craft_geom::shapes::line((100.0, 200.0).into(), (300.0, 200.0).into()).to_bezpath();
+        vectorcraft_brush::stroke_pieces(doc, &brush, &line, st)[0].geometric_bounds().unwrap().height()
+    };
+    let (plain, path) = (height(&s), s.doc().unwrap().doc.node(c).unwrap().kind.clone());
+    let v = ViewInfo::default();
+    s.select_tool("width", v).unwrap();
+    for (k, y) in [(PointerKind::Down, 201.0), (PointerKind::Drag, 210.0), (PointerKind::Drag, 220.0), (PointerKind::Up, 220.0)] {
+        s.pointer(&PointerEvent::new(k, 200.0, y), v).unwrap();
+    }
+    let widened = height(&s);
+    assert!(widened > 1.5 * plain, "{widened} from {plain}");
+    let node = s.doc().unwrap().doc.node(c).unwrap();
+    assert_eq!(node.appearance.stroke().unwrap().brush.as_deref(), Some("3 pt. Round"));
+    assert_eq!(node.kind, path, "the path stays as it was");
+    s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": false})).unwrap();
+    assert_eq!(height(&s), plain, "the brush's own size again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(height(&s), widened);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((height(&s), profile(&s, c)), (plain, None), "one undo step takes the drag back");
 }
 
 #[test]

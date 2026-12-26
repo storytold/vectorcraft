@@ -34,6 +34,7 @@ mod series;
 
 #[cfg(test)]
 use axis::{nice_axis, tick_values};
+pub(crate) use columns::holds_total;
 #[cfg(test)]
 use columns::{fill_totals, total_text};
 pub use commands::specs;
@@ -53,7 +54,8 @@ pub(crate) use series::{
     capture_line_fill_stroke_rows, capture_line_kind_rows, capture_line_paint_writes, capture_line_row_writes, capture_line_rows,
     capture_series_object_opacity, capture_series_opacity, capture_series_top_paints, follow_wedge_shades, graph_labels_among, graph_part_members,
     is_design_art, is_graph_line, is_series_group, label_object_opacity_differs, label_rows, labels_in, paint_targets, plain_labels,
-    series_group_marks, series_group_marks_where, series_groups_among, series_marks_in, series_object_opacity_differs, shown_paint, wedge_shades,
+    series_group_marks, series_group_marks_where, series_groups_among, series_marks_in, series_object_opacity_differs, shown_paint,
+    shown_stroke_style, wedge_shades,
 };
 #[cfg(test)]
 use series::{WEDGE_BUDGET, default_series_color, legend_on_dark};

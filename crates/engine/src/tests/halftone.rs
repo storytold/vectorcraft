@@ -51,6 +51,7 @@ fn halftone_options() {
     let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
     let inks: Vec<String> = g.children().unwrap().iter().map(|c| fill_hex(c)).collect();
     assert_eq!(inks.len(), 2, "{inks:?}");
+    // test-lint: allow all-unguarded inks, asserted above, holds the fill of each of the two children
     assert!(g.children().unwrap().iter().all(|c| c.blend == vectorcraft_color::BlendMode::Multiply));
     // Light art gets no dots; inverted, it does.
     let mut s = session();

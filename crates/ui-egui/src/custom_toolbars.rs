@@ -882,6 +882,12 @@ impl CommandLook {
         self.text.as_ref().is_some_and(|t| t.command.id == crate::menus::TODO)
     }
 
+    /// Whether a click opens the list of snapping presets: the command with no preset named only reports the preset in
+    /// use.
+    fn opens_presets(&self) -> bool {
+        self.text.is_some() && self.id == crate::menus::snapping_presets::COMMAND
+    }
+
     /// The label the button shows: its own, else the command's, or its id while the command is gone.
     fn label(&self) -> &str {
         self.own.as_deref().unwrap_or_else(|| self.text.as_ref().map_or(self.id.as_str(), |t| t.label.as_str()))
@@ -939,7 +945,8 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 /// command's, cut short with … when it is longer than the toolbar is wide, and the command's full
 /// name and shortcut in its tooltip (never the button's own label), with the reason under it while
 /// the command can't run; a screen reader says [`CommandLook::said`]. A click runs what the
-/// command's menu item runs, and the button is dimmed while that item is dimmed and pressed while
+/// command's menu item runs, or opens the list of presets for Snapping Preset
+/// ([`CommandLook::opens_presets`]), and the button is dimmed while that item is dimmed and pressed while
 /// it is checked, or, for a Show or Hide item, while the setting its label follows is on
 /// ([`crate::menus::flip_state`]). An item that is not built yet is dimmed and its tooltip says so. A command that is
 /// gone shows its own label or its id, dimmed. Its context menu moves it up or down among the
@@ -949,7 +956,9 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, name: &str) 
 fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &CommandLook, place: (usize, usize), measuring: bool) {
     // The button's tooltip ends with its command's own shortcut; a panel's item runs a command of its own, which has
     // none, so the panel's shortcut goes in the text.
-    let shown = look.text.as_ref().is_some_and(|t| commands::chord(ui.ctx(), &t.command).is_some());
+    // A button that opens a list runs no command of its own either.
+    let opens_presets = look.opens_presets();
+    let shown = !opens_presets && look.text.as_ref().is_some_and(|t| commands::chord(ui.ctx(), &t.command).is_some());
     let shortcut = if shown { None } else { items::shortcut(app, &look.id).map(|c| c.display(crate::keymap::platform())) };
     let tip = match (&look.text, shortcut) {
         (Some(t), _) if look.unbuilt() => {
@@ -988,6 +997,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             }
             if let Some(icon) = look.icon.map(IconId::new) {
                 let button = match command {
+                    Some(_) if opens_presets => IconButton::new(icon).label(look.said()).popup(PopupKind::Menu),
                     Some(command) => IconButton::command(icon, command).label(look.said()),
                     None => IconButton::new(icon).label(look.said()).enabled(false),
                 };
@@ -999,6 +1009,7 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
                 return;
             }
             let button = match command {
+                Some(_) if opens_presets => Button::new(look.said()).popup(PopupKind::Menu),
                 Some(command) => Button::command(command).label(look.said()),
                 None => Button::new(look.said()).enabled(false),
             };
@@ -1017,6 +1028,15 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
         return;
     }
     let Some(response) = response else { return };
+    if opens_presets {
+        Menu::new(tl!("Presets")).opened_by(&response, Trigger::Click).side(Side::End).show(ui, |ui, _| {
+            for node in crate::menus::snapping_presets::menu_items() {
+                let crate::menus::Node::Item(item) = node else { continue };
+                let label = crate::menus::shown_label(app, &item.command.id, &item.command.params, &item.label);
+                MenuItem::command(item.command).label(label).show(ui);
+            }
+        });
+    }
     let (i, n) = place;
     let moved = |at: usize| CommandRef::with_params("toolbar.addCommand", json!({ "command": look.id, "toolbar": bar, "at": at }));
     let removed = CommandRef::with_params("toolbar.removeCommand", json!({ "command": look.id, "toolbar": bar }));

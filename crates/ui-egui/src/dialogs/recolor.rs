@@ -4618,6 +4618,7 @@ mod tests {
         assert_eq!((t[0][TIE].clone(), t[2][FOLLOWS].clone()), (json!(1), json!(1)), "its follower follows the row merged into: {t:?}");
         let before = r.clone();
         let mut shuffled: Vec<Value> = r.iter().map(without_marks).collect();
+        assert_eq!(shuffled.len(), 4);
         assert!(shuffled.iter().all(|x| x.get(BASE).is_none()));
         keep_marks(&before, &mut shuffled);
         assert_eq!(shuffled, before);
@@ -4627,7 +4628,10 @@ mod tests {
         let mut d = Fields::new(json!({}));
         d.fields.insert("rows".into(), json!(before));
         d.fields.insert("__art".into(), json!(true));
-        assert!(apply_params(&d)["map"].as_array().unwrap().iter().all(|x| x.get(BASE).is_none()));
+        let applied = apply_params(&d);
+        let map = applied["map"].as_array().unwrap();
+        assert_eq!(map.len(), 4);
+        assert!(map.iter().all(|x| x.get(BASE).is_none()));
     }
 
     /// A color added on a marker's line moves with that marker when the colors are unlinked; it

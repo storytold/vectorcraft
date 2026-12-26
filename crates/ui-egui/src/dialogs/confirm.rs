@@ -441,11 +441,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         });
         if let Some(reason) = refusal {
             app.status(reason);
-        } else if let Err(e) = scope.run(|| {
-            crate::file_asks::as_automated(app, automated, |app| match then {
-                Some(then) => then(app),
-                None => app.run(&command, params),
-            })
+        } else if let Err(e) = crate::file_asks::as_answered(app, scope, automated, |app| match then {
+            Some(then) => then(app),
+            None => app.run(&command, params),
         }) {
             app.status(e);
         }

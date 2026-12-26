@@ -864,7 +864,7 @@ fn unicode_bidi_is_not_inherited_and_reads_from_the_cascade() {
     assert!(w.len() == 1 && w[0].contains("inside another"), "{w:?}");
     // A `unicode-bidi` on the `<text>` or a group is not passed on to the `<tspan>`.
     let (t, _) = read(r#"<g unicode-bidi="embed"><text y="40" unicode-bidi="embed">ab <tspan direction="rtl">12</tspan></text></g>"#);
-    assert!(t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
+    assert!(!t.runs.is_empty() && t.runs.iter().all(|r| r.style.char_direction.is_none()), "{:?}", t.runs);
     // From a CSS rule and from `style`; `direction` inherits from the `<text>`.
     for body in [
         r#"<style>.e{unicode-bidi:embed}</style><text y="40" direction="rtl">ab <tspan class="e">12</tspan></text>"#,
@@ -1658,6 +1658,7 @@ fn plain_texts_among_siblings_stay_texts() {
 fn far_off_positions_stay_finite() {
     let d = open(r#"<text x="1e308 -1e308 1e308" y="1e308" dx="1e308 1e308" dy="1e308 1e308" rotate="inf 5" text-anchor="middle">abc</text>"#);
     let t = only_text(&d);
+    // test-lint: allow all-unguarded an affine transform has 6 coefficients
     assert!(t.xf.as_coeffs().iter().all(|v| v.is_finite()), "{:?}", t.xf);
     for r in &t.runs {
         assert!(r.style.baseline_shift.is_finite() && r.style.kerning.is_none_or(f64::is_finite) && r.style.rotation.is_finite(), "{r:?}");

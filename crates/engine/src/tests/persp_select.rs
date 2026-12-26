@@ -129,6 +129,87 @@ fn shift_drag_moves_on_a_plane_axis() {
     assert_eq!(plane_pts(&s, id, Plane::Right, 0.0), before);
 }
 
+/// A drag of the perspective tools ends at the position of its release, with the Shift and Alt held
+/// then: the same edit and undo step as when a move there comes before the release.
+#[test]
+fn a_perspective_drag_ends_at_its_release() {
+    let v = ViewInfo::default();
+    let session = |tool: &str| {
+        let (mut s, id) = persp_session();
+        s.execute("perspective.grid.show", &json!({"visible": true})).unwrap();
+        s.select_tool(tool, v).unwrap();
+        (s, id)
+    };
+    let (s, id) = session("perspectiveSelection");
+    let g = grid(&s);
+    let b = bounds_of(&plane_pts(&s, id, Plane::Right, 0.0));
+    let h = g.homography(Plane::Right).unwrap();
+    let (centre, corner) = (h.apply(b.center()).unwrap(), h.apply(Point::new(b.x1, b.y1)).unwrap());
+    let (_, widget) = g.plane_widgets().into_iter().find(|(p, _)| *p == Plane::Right).unwrap();
+    let (plain, near, far) = (Mods::default(), Vec2::new(-14.0, 5.0), Vec2::new(-25.0, 12.0));
+    let (shift, alt) = (Mods { shift: true, ..plain }, Mods { alt: true, ..plain });
+    for (tool, press, what) in [
+        ("perspectiveSelection", centre, "move"),
+        ("perspectiveSelection", corner, "scale"),
+        ("perspectiveSelection", widget, "plane"),
+        ("perspectiveGrid", widget, "plane"),
+        ("perspectiveGrid", Point::new(g.vp_left, g.horizon), "vanishing point"),
+    ] {
+        let run = |events: &[(PointerKind, Vec2, Mods)]| {
+            let (mut s, _) = session(tool);
+            let n = undo_len(&s);
+            for (kind, by, mods) in events {
+                let at = press + *by;
+                s.pointer(&PointerEvent::new(*kind, at.x, at.y).with_mods(*mods), v).unwrap();
+            }
+            let st = s.doc().unwrap();
+            (st.doc.as_ref().clone(), undo_len(&s) - n, st.history.undo.last().unwrap().label.clone())
+        };
+        for (held, by, released) in [(plain, far, plain), (plain, near, shift), (shift, near, plain), (plain, near, alt), (alt, near, plain)] {
+            let start = [(PointerKind::Down, Vec2::ZERO, held), (PointerKind::Drag, near, held)];
+            let up = (PointerKind::Up, by, released);
+            let ended = run(&[start[0], start[1], up]);
+            let moved_first = run(&[start[0], start[1], (PointerKind::Drag, by, released), up]);
+            assert_eq!(ended.1, 1, "{tool}, {what}: one undo step");
+            assert!(ended == moved_first, "{tool}, {what}: {held:?}, released by {by:?} with {released:?}");
+        }
+        // A move too short to start moving the objects, then a release farther on.
+        let short = [(PointerKind::Down, Vec2::ZERO, plain), (PointerKind::Drag, Vec2::new(1.0, 0.0), plain)];
+        let up = (PointerKind::Up, far, plain);
+        let ended = run(&[short[0], short[1], up]);
+        assert_eq!(ended.1, 1, "{tool}, {what}: one undo step after a short move");
+        assert!(ended == run(&[short[0], short[1], (PointerKind::Drag, far, plain), up]), "{tool}, {what}: after a short move");
+        // With no move before it, a release elsewhere is a click.
+        assert_eq!(run(&[(PointerKind::Down, Vec2::ZERO, plain), (PointerKind::Up, far, plain)]).1, 0, "{tool}, {what}: a click");
+    }
+}
+
+/// A release past the vanishing point is refused as a move there is: the objects go back to where
+/// they were, with no undo step.
+#[test]
+fn a_perspective_move_released_past_the_vanishing_point_gives_the_objects_back() {
+    let v = ViewInfo::default();
+    for moved_first in [false, true] {
+        let (mut s, id) = persp_session();
+        s.select_tool("perspectiveSelection", v).unwrap();
+        let before = plane_pts(&s, id, Plane::Right, 0.0);
+        let n = undo_len(&s);
+        let from = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().center();
+        let past = Point::new(grid(&s).vp_right + 50.0, from.y);
+        s.pointer(&PointerEvent::new(PointerKind::Down, from.x, from.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, from.x + 20.0, from.y), v).unwrap();
+        assert_ne!(plane_pts(&s, id, Plane::Right, 0.0), before);
+        let mut told = vec![];
+        if moved_first {
+            told.extend(s.pointer(&PointerEvent::new(PointerKind::Drag, past.x, past.y), v).unwrap());
+        }
+        told.extend(s.pointer(&PointerEvent::new(PointerKind::Up, past.x, past.y), v).unwrap());
+        assert!(matches!(told.as_slice(), [UiRequest::Status(msg)] if msg.contains("horizon")), "told once: {told:?}");
+        assert_eq!((plane_pts(&s, id, Plane::Right, 0.0), undo_len(&s)), (before, n), "moved first: {moved_first}");
+        assert!(!s.in_interaction());
+    }
+}
+
 /// An attached rectangle with a horizontal edge close enough to a gridline to be pulled by snapping.
 fn near_gridline_session() -> (Session, NodeId) {
     let (mut s, id) = persp_session();
@@ -352,6 +433,23 @@ fn shift_drag_keeps_its_displacement_after_a_plane_key() {
     for (a, b) in before.iter().zip(plane_pts(&s, id, Plane::Right, 0.0)) {
         assert!((b - *a - Vec2::new(80.0, 0.0)).hypot() < 1e-6, "plane key: {a:?} → {b:?}");
     }
+}
+
+/// A release like the last move, such as the one sent for a release that never came, keeps what
+/// the drag shows, also when a key pressed since then changed it.
+#[test]
+fn a_release_like_the_last_move_keeps_the_shift_of_a_later_plane_key() {
+    let (mut s, id) = persp_session();
+    let v = ViewInfo::default();
+    s.select_tool("perspectiveSelection", v).unwrap();
+    let from = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().center();
+    let to = from + Vec2::new(30.0, 15.0);
+    s.pointer(&PointerEvent::new(PointerKind::Down, from.x, from.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, to.x, to.y), v).unwrap();
+    s.tool_key(ToolKey::Digit(2), Mods { shift: true, ..Default::default() }, v).unwrap();
+    let shown = plane_pts(&s, id, Plane::Right, 0.0);
+    s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y), v).unwrap();
+    assert_eq!(plane_pts(&s, id, Plane::Right, 0.0), shown);
 }
 
 #[test]

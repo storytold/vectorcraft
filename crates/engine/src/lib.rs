@@ -20,6 +20,8 @@ mod font_formats;
 mod font_gradients;
 mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font_install;
 mod font_metadata;
 mod font_opentype;
 mod font_spacing;
@@ -237,6 +239,8 @@ pub struct Session {
     shape_drawn: bool,
     /// The categories `prefs.reset` reset, `None` for every one ([`Session::take_prefs_resets`]).
     prefs_resets: Vec<Option<&'static str>>,
+    /// The saved export presets deleted since the last [`Session::take_deleted_export_presets`].
+    pub(crate) deleted_export_presets: std::collections::BTreeSet<String>,
     /// The last file each open document was saved to as its own ([`Session::take_saved_files`]).
     saved_files: Vec<cmd::fileio::SavedFile>,
     /// Set when the active tool panicked (see [`guard`]); reported by the next tool event.
@@ -273,6 +277,8 @@ pub struct Session {
     /// The Appearance panel's active fill/stroke row (`appearance.setActiveItem`); not saved. Read
     /// it through [`Session::appearance_item`], which drops it once the selection changes.
     pub(crate) active_appearance_item: Option<cmd::appearance::ActiveItem>,
+    /// Successful `appearance.setActiveItem` commands outside a preview, including the same row or none.
+    pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
     pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
@@ -292,6 +298,9 @@ pub struct Session {
     /// A desktop worker may parse an ambientCG archive before its matching install command.
     #[cfg(not(target_arch = "wasm32"))]
     pub prepared_material_source: Option<cmd::materials::ambientcg::PreparedDownload>,
+    /// Where Create Font and `document.installFont` install fonts; `None` until the app sets it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub own_fonts: Option<Arc<font_install::OwnFonts>>,
     /// The graph designs of the documents loaded as swatch libraries (Window → Swatch Libraries →
     /// Other Library…), for the Graph Column and Graph Marker dialogs; not saved.
     pub graph_design_libraries: cmd::swatchlib::DesignLibraries,
@@ -474,6 +483,8 @@ pub struct Session {
     /// While [`Session::import_image_read`] runs `clipboard.importImage`: the image read for it,
     /// which the command loads instead of reading `dataBase64`; `None` otherwise.
     pub(crate) image_hand_off: Option<cmd::clipboard::ImageRead>,
+    /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
+    pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
@@ -560,6 +571,12 @@ pub struct Session {
     /// The jobs the last run that printed to a printer prepared, until the frontend takes them
     /// ([`Session::take_script_prints`]).
     pub(crate) script_prints: Vec<script::printing::PreparedPrint>,
+    /// The copy of the frontend's workspaces the next run takes: `app.saveWorkspace` and the other
+    /// workspace methods change it. `None`: there are no workspaces here.
+    pub script_workspaces: Option<Box<dyn script::workspaces::ScriptWorkspaces>>,
+    /// The changes the kept runs made to the workspaces, until the frontend takes them
+    /// ([`Session::take_script_workspace_changes`]).
+    pub(crate) script_workspace_changes: Vec<script::workspaces::WorkspaceChange>,
     /// The desktop app supplies each window by (document uid, runtime window identity) while a
     /// script runs. Scripts read them as `Document.views`, and the app applies their zoom, center,
     /// and screen mode. This list is empty without windows (headless).
@@ -613,6 +630,9 @@ pub struct Session {
     /// applied before any other action of the tool, before a preview of another command, and when the
     /// samples end.
     pub(crate) sampled_preview: Option<(String, serde_json::Value)>,
+    /// [`Session::pointer_samples`] is feeding a batch of samples to the tool: what their previews drew is
+    /// on show only once the batch ends ([`Interaction::copy_shown`]).
+    pub(crate) feeds_samples: bool,
     /// The [`crate::Interaction::id`] the tool's last `Action::Begin` began or joined, until the tool commits or
     /// cancels it. It stays set when something else ends the interaction, so the rest of the gesture does not act on
     /// an interaction opened since ([`Session::tool_drag_ended`]).
@@ -735,7 +755,8 @@ pub(crate) use command_sets::SELECTS_GIVEN_IDS;
 #[cfg(test)]
 use command_sets::given_ids;
 pub use command_sets::{
-    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, waits_for_plugin_loads, waits_for_tool_edit,
+    DRAWS_NEW_ART, DRAWS_SHAPE, FIT_ACTIVE_ARTBOARD, ON_ACTIVE_ARTBOARD, journaled_file_query, refreshes_fonts, waits_for_plugin_loads,
+    waits_for_tool_edit,
 };
 pub use doc_state::{DocState, LastSelectionCommand, LayersReveal, Moved, OpenRows, RecalledSelection, WindowView};
 pub use error::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};

@@ -54,9 +54,9 @@ fn the_meshes_of_one_object_share_one_triangle_budget() {
     let shapes = [Profile { path: profile(&n).unwrap().0, rule: FillRule::NonZero, items: solid_paints(&n), opacity: 1.0, scopes: vec![] }];
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = 0;
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_ok());
+    assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_ok());
     let mut total = MAX_MESH_TRIANGLES - first + 1;
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
+    assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
 }
 
 /// A mesh past the budget stops the export before the solids after it are built.
@@ -69,7 +69,7 @@ fn the_solids_after_a_mesh_past_the_budget_are_not_built() {
     let Some(effect) = n.appearance.effects.first() else { panic!("no effect") };
     let mut total = MAX_MESH_TRIANGLES - first + 1;
     SOLIDS_BUILT.with(|b| b.set(0));
-    assert!(meshes_for(effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
+    assert!(meshes_for(None, effect, &shapes, &mut total, MAX_MESH_TRIANGLES, false).is_err_and(|e| e.contains("too complex")));
     assert_eq!(SOLIDS_BUILT.with(std::cell::Cell::get), 1, "the stroke's solid is never built");
 }
 
@@ -209,6 +209,47 @@ fn a_gradient_takes_the_average_of_its_stops() {
     assert!(close(mesh_color(&pattern, 0.5), [0.5, 0.5, 0.5, 0.5]));
 }
 
+#[test]
+fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = |kind| Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone()))));
+    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
+    let meshes = |id: &str, fill: Paint, stroke: Paint| {
+        let mut n = square_node(1, 100.0);
+        n.appearance = Appearance::basic(fill, stroke, 4.0).into();
+        n.opacity = 0.5;
+        n.appearance.effects.push(fx(id, json!({})));
+        three_d_meshes(&n).unwrap_or_else(|e| panic!("{id}: {e}"))
+    };
+    for id in SOLIDS.into_iter().chain([crate::REVOLVE]) {
+        let made = meshes(id, gradient(GradientKind::Linear), Paint::None);
+        assert_eq!(made.len(), 1, "{id}");
+        let paint = made[0].paint.as_ref().unwrap_or_else(|| panic!("{id}: no paint"));
+        // The gradient is placed on the square, though the solid is turned.
+        let Paint::Gradient(g) = &paint.paint else { panic!("{id}: {:?}", paint.paint) };
+        let mut placed = GradientPaint::new(g.gradient.clone());
+        placed.pin(Rect::new(100.0, 100.0, 200.0, 200.0));
+        assert_eq!(g.geom, placed.geom, "{id}");
+        assert_eq!(paint.fit, Some(Rect::new(100.0, 100.0, 200.0, 200.0)), "{id}");
+        assert_eq!((paint.opacity, paint.object, paint.art.len()), (1.0, 0.5, made[0].mesh.positions.len()), "{id}");
+        // Every corner shows a point of the square, up to its edge.
+        let b = paint.art_bounds().unwrap();
+        assert!(b.x0 > 99.99 && b.y0 > 99.99 && b.x1 < 200.01 && b.y1 < 200.01, "{id}: {b:?}");
+        assert_eq!(meshes(id, pattern.clone(), Paint::None)[0].paint.as_ref().map(|p| &p.paint), Some(&pattern), "{id}");
+        // A solid color and a gradient along the outline keep the one color.
+        for one in [Paint::solid(RED), gradient(GradientKind::Contour)] {
+            assert!(meshes(id, one, Paint::None)[0].paint.is_none(), "{id}");
+        }
+    }
+    // A stroke's gradient is placed on the bounds its outline is drawn in.
+    let made = meshes(EXTRUDE, Paint::None, gradient(GradientKind::Linear));
+    let Some(Paint::Gradient(g)) = made[0].paint.as_ref().map(|p| &p.paint) else { panic!("no gradient") };
+    let mut placed = GradientPaint::new(g.gradient.clone());
+    placed.pin(Rect::new(98.0, 98.0, 202.0, 202.0));
+    assert_eq!(g.geom, placed.geom);
+    assert_eq!(made[0].paint.as_ref().and_then(|p| p.fit), Some(Rect::new(98.0, 98.0, 202.0, 202.0)));
+}
+
 /// The meshes of Extrude & Bevel or Inflate `fx` on `shapes`, each built apart from the facets that
 /// decide which solids are drawn ([`built_solids`], then [`vectorcraft_three_d::extrude_mesh`] or
 /// [`vectorcraft_three_d::inflate_meshes`]), for comparing with [`meshes_for`].
@@ -312,7 +353,7 @@ fn one_build_exports_the_meshes_built_apart() {
         for nodes in &sets {
             let shapes = shapes_of(nodes);
             let (mut once, mut apart) = (0, 0);
-            let built = meshes_for(&effect, &shapes, &mut once, MAX_MESH_TRIANGLES, false).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
+            let built = meshes_for(None, &effect, &shapes, &mut once, MAX_MESH_TRIANGLES, false).unwrap_or_else(|e| panic!("{id} {params}: {e}"));
             let reference = meshes_built_apart(&effect, &shapes, &mut apart, MAX_MESH_TRIANGLES).unwrap();
             assert!(!reference.is_empty());
             assert_eq!(mesh_bits(&built), mesh_bits(&reference), "{id} {params}");
@@ -320,7 +361,7 @@ fn one_build_exports_the_meshes_built_apart() {
             // Past the budget, at the same mesh, with the same count.
             let limit = once - 1;
             let (mut once, mut apart) = (0, 0);
-            let built = meshes_for(&effect, &shapes, &mut once, limit, false);
+            let built = meshes_for(None, &effect, &shapes, &mut once, limit, false);
             assert!(built.is_err(), "{id} {params}");
             assert_eq!(built.err(), meshes_built_apart(&effect, &shapes, &mut apart, limit).err(), "{id} {params}");
             assert_eq!(once, apart, "{id} {params}");
@@ -349,7 +390,7 @@ fn a_stroke_past_the_limits_is_left_out_of_the_export() {
         let shapes = shapes_of(&[&n]);
         // The fill's mesh alone has more triangles than an export takes.
         let (mut once, mut apart) = (0, 0);
-        let built = meshes_for(&effect, &shapes, &mut once, usize::MAX, false).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let built = meshes_for(None, &effect, &shapes, &mut once, usize::MAX, false).unwrap_or_else(|e| panic!("{id}: {e}"));
         assert_eq!(built.len(), 1, "{id}: the fill's mesh alone");
         assert!(close(built[0].color, [0.8, 0.2, 0.1, 1.0]), "{id}");
         let reference = meshes_built_apart(&effect, &shapes, &mut apart, usize::MAX).unwrap();

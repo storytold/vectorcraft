@@ -86,6 +86,7 @@ const ICONS: &[(&str, &str)] = &[
     ("artboard.delete", "trash-2"),
     ("artboard.rearrange", "dc-rearrange"),
     ("file.exportSelection", "share-2"),
+    ("file.exportSelectionMultiple", "share-2"),
     ("file.exportForScreens", "share-2"),
 ];
 

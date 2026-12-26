@@ -18,7 +18,8 @@ fn select(s: &mut Session, ids: &[NodeId]) {
     s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
 }
 
-/// A clipping group, a blend and a symbol instance, each made through its command.
+/// A clipping group, a blend, a symbol instance, an envelope, a repeat and a Repeater, each made
+/// through its command.
 fn sources(s: &mut Session) -> Vec<(&'static str, NodeId)> {
     let art = rect(s, 20.0, 20.0, 60.0, 60.0);
     let clip = rect(s, 40.0, 10.0, 20.0, 80.0);
@@ -31,7 +32,21 @@ fn sources(s: &mut Session) -> Vec<(&'static str, NodeId)> {
     let blend = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
     let art = rect(s, 20.0, 200.0, 50.0, 40.0);
     let instance = id_of(&s.execute("symbol.new", &json!({"name": "Box", "ids": [art.0]})).unwrap());
-    vec![("clipping group", clipped), ("blend", blend), ("symbol instance", instance)]
+    let art = rect(s, 120.0, 200.0, 60.0, 30.0);
+    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"ids": [art.0], "style": "arc", "bend": 40})).unwrap());
+    let art = rect(s, 220.0, 200.0, 20.0, 20.0);
+    let repeat = id_of(&s.execute("object.repeat.grid", &json!({"ids": [art.0], "rows": 2, "cols": 2})).unwrap());
+    let boundary = rect(s, 300.0, 200.0, 70.0, 50.0);
+    let art = rect(s, 310.0, 210.0, 20.0, 10.0);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({"ids": [boundary.0, art.0], "boundary": boundary.0})).unwrap());
+    vec![
+        ("clipping group", clipped),
+        ("blend", blend),
+        ("symbol instance", instance),
+        ("envelope", envelope),
+        ("repeat", repeat),
+        ("Repeater", repeater),
+    ]
 }
 
 fn session() -> Session {
@@ -41,7 +56,7 @@ fn session() -> Session {
 }
 
 #[test]
-fn every_three_d_type_applies_to_clipping_groups_blends_and_symbol_instances_in_one_undo_step() {
+fn every_three_d_type_applies_to_live_objects_clipping_groups_and_symbol_instances_in_one_undo_step() {
     for id in TYPES {
         let mut s = session();
         for (what, target) in sources(&mut s) {
@@ -61,6 +76,61 @@ fn every_three_d_type_applies_to_clipping_groups_blends_and_symbol_instances_in_
                 .unwrap_or_else(|e| panic!("{id} on a {what}: {e}"));
         }
     }
+}
+
+/// Expand Appearance makes a live object or a symbol instance the art its 3D effect draws, with no
+/// 3D effect left to draw a second solid.
+#[test]
+fn expand_appearance_keeps_the_solid_of_live_objects_and_symbol_instances() {
+    use vectorcraft_render::effects;
+    for id in TYPES {
+        let mut s = session();
+        for (what, target) in sources(&mut s).into_iter().filter(|(what, _)| *what != "clipping group") {
+            select(&mut s, &[target]);
+            s.execute("effect.apply", &json!({"effect": id, "item": null})).unwrap_or_else(|e| panic!("{id} on a {what}: {e}"));
+            let solid = {
+                let d = &s.doc().unwrap().doc;
+                let n = d.node(target).unwrap();
+                effects::revolve_art_in(Some(d), n).or_else(|| effects::solid_art_in(Some(d), n)).unwrap()
+            };
+            s.execute("effect.expandAppearance", &json!({})).unwrap_or_else(|e| panic!("{id} on a {what}: {e}"));
+            let n = s.doc().unwrap().doc.node(target).unwrap().clone();
+            assert!(matches!(n.kind, NodeKind::Group { .. }), "{id} on a {what}: {:?}", n.kind);
+            n.walk(&mut |c| assert!(!c.appearance.effects.iter().any(|e| effects::is_three_d(&e.id)), "{id} on a {what}: an effect stays"));
+            let (a, b) = (n.geometric_bounds().unwrap(), solid.geometric_bounds().unwrap());
+            let off = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1];
+            for d in off {
+                assert!(d.abs() < 1.0, "{id} on a {what}: {a:?}, drawn {b:?}");
+            }
+        }
+    }
+}
+
+/// The translucent solids of a blend show through each other, though a new blend is a knockout
+/// group, and still do after Expand Appearance.
+#[test]
+fn expand_appearance_keeps_a_blends_translucent_solids_from_knocking_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let mut s = session();
+    let a = rect(&mut s, 60.0, 60.0, 80.0, 80.0);
+    let b = rect(&mut s, 100.0, 100.0, 80.0, 80.0);
+    select(&mut s, &[a, b]);
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let blend = id_of(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap());
+    select(&mut s, &[blend]);
+    s.execute("effect.apply", &json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(blend).unwrap().knockout, Knockout::On);
+    let draw =
+        |s: &Session| vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &Default::default());
+    let before = draw(&s).pixels;
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let n = s.doc().unwrap().doc.node(blend).unwrap();
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{:?}", n.kind);
+    assert_eq!(n.knockout, Knockout::Off);
+    let after = draw(&s).pixels;
+    assert_eq!(before.len(), after.len());
+    let apart = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(apart.is_some_and(|d| d <= 2), "Expand Appearance changes the drawing by {apart:?}");
 }
 
 #[test]

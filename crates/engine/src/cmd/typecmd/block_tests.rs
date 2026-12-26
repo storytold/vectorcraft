@@ -99,6 +99,7 @@ fn block_sets_each_typed_line_to_the_frame_width_by_its_size() {
         assert!(((size * 10.0).round() - size * 10.0).abs() < 1e-6, "{size} is a whole number of tenths");
     }
     // Each character's leading is its size (line gap 0).
+    assert_eq!(t.runs.len(), 3, "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| r.style.leading == Some(r.style.size)), "{:?}", t.runs);
     // Inspect reports it.
     let doc = s.execute("document.inspect", &json!({})).unwrap();
@@ -258,6 +259,7 @@ fn gaps_set_word_spacing_and_leading() {
     assert_eq!(t.para_at(0).justification.word_spacing, [80.0, 100.0, 133.0]);
     assert_eq!(t.layout_justification(t.para_at(0)).word_spacing, [80.0, 300.0, 300.0]);
     assert_eq!(t.plain_text(), "two words\nthree more words", "the runs hold the text");
+    assert_eq!(t.runs.len(), 2, "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| (r.style.leading.unwrap() - r.style.size - 6.0).abs() < 1e-9), "{:?}", t.runs);
     assert_block(&t);
     assert!(size_at(&t, 0) < size_at(&plain, 0), "wider word spaces leave the letters less room");
@@ -416,6 +418,7 @@ fn block_fits_columns_lists_vertical_and_right_to_left_type() {
     s.execute("type.dynamicText", &json!({"on": true})).unwrap();
     let t = text(&s, cols);
     assert_block(&t);
+    assert_eq!(lines(&t).len(), 2, "{:?}", lines(&t));
     assert!(lines(&t).iter().all(|l| (l.2 - 190.0).abs() < 1e-6), "{:?}", lines(&t));
     // A bulleted list: each item stays one line, the marker and its tab taking their room before
     // the text (the room the layout reports takes in the marker's too).
@@ -445,6 +448,7 @@ fn block_fits_columns_lists_vertical_and_right_to_left_type() {
     let t = text(&s, v);
     assert!(t.vertical);
     assert_block(&t);
+    assert_eq!(lines(&t).len(), 2, "{:?}", lines(&t));
     assert!(lines(&t).iter().all(|l| (l.2 - 200.0).abs() < 1e-6), "{:?}", lines(&t));
 }
 
@@ -893,6 +897,7 @@ fn a_range_leading_change_with_block_on_moves_the_line_gap() {
     assert!((t.area.line_gap - 5.0).abs() < 1e-9, "line gap {}", t.area.line_gap);
     assert!(leading_at(&t, 4).is_some_and(|l| (l - second - 5.0).abs() < 1e-9), "{:?}", leading_at(&t, 4));
     assert_eq!(t.plain_text(), "BIG\na much longer second line\nmid one", "the runs hold the text");
+    assert_eq!(t.runs.len(), 3, "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - r.style.size - 5.0).abs() < 1e-9)), "every line spreads");
     // Reset Panel's form: the leading is set and Block keeps the line gap.
     s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 10, "leading": "auto", "keepLineGap": true})).unwrap();

@@ -59,8 +59,9 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// is given `SaveOptions.SAVECHANGES`, which has its row above. `Document.fullName` and
 /// `Document.path` only name its file and folder. `app.open` reads the file it is given, and
 /// `PlacedItem.file=` and `PlacedItem.relink` read the image file they are given. The perspective
-/// grid preset files of `Document`, and the workspace methods, `loadColorSettings` and
-/// `showPresets` of `Application`, throw "not available yet". Reading a preference changes nothing,
+/// grid preset files of `Document`, and `loadColorSettings` and `showPresets` of `Application`,
+/// throw "not available yet". The workspace methods change the app's workspaces, as Window ›
+/// Workspace does, and write no file the script names. Reading a preference changes nothing,
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
@@ -105,6 +106,7 @@ const INSIDE: &[(&str, &str)] = &[
         "activeDocument activeDocument= app Application Artboard Artboards BlendModes Brush Brushes ColorModel CompoundPathItem \
          CompoundPathItems CoordinateSystem Document DocumentArtboardLayout DocumentColorSpace DocumentPreset DocumentPresetType \
          DocumentPreviewMode DocumentRasterResolution DocumentTransparencyGrid documents Documents ElementPlacement \
+         Gradient Gradients GradientStop GradientStops GradientType \
          GraphicStyle GraphicStyles GroupItem GroupItems Layer Layers PageItem PageItems PathItem PathItems PathPoint \
          PathPointSelection PathPoints PerspectiveGridPlaneType PerspectiveGridType PlacedItem PlacedItems PluginItem PointType \
          PolarityValues Preferences RasterItem RasterItems RulerUnits ScreenMode selection selection= Spot SpotColorKind Spots \
@@ -116,11 +118,11 @@ const INSIDE: &[(&str, &str)] = &[
         "Application.prototype.",
         "activeDocument activeDocument= beep beep= concatenateMatrix concatenateRotationMatrix concatenateScaleMatrix \
          concatenateTranslationMatrix constructor coordinateSystem coordinateSystem= copy cut deleteWorkspace \
-         deleteWorkspace= documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
+         documents doScript executeMenuCommand getIdentityMatrix getIsFileOpen getPresetSettings \
          getRotationMatrix getScaleMatrix getTranslationMatrix invertMatrix isEqualMatrix isSingularMatrix loadAction \
          loadAction= loadColorSettings loadColorSettings= open paste PPDFileList preferences printPresetsList printerList \
-         redo redraw resetWorkspace resetWorkspace= saveWorkspace saveWorkspace= selection selection= selectTool \
-         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace switchWorkspace= textFonts toString \
+         redo redraw resetWorkspace saveWorkspace selection selection= selectTool \
+         showColorPicker showPresets showPresets= startupPresetsList switchWorkspace textFonts toString \
          typename undo unloadAction unloadAction= userInteractionLevel userInteractionLevel=",
     ),
     ("Preferences.", "prototype"),
@@ -144,7 +146,7 @@ const INSIDE: &[(&str, &str)] = &[
          defaultStrokeDashOffset= defaultStrokeDashes defaultStrokeDashes= defaultStrokeJoin defaultStrokeJoin= \
          defaultStrokeMiterLimit defaultStrokeMiterLimit= defaultStrokeOverprint defaultStrokeOverprint= \
          defaultStrokeWidth defaultStrokeWidth= defaultStroked defaultStroked= documentColorSpace \
-         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane gradients gradients= \
+         exportPerspectiveGridPreset exportPerspectiveGridPreset= fullName getPerspectiveActivePlane gradients \
          graphicStyles groupItems height hidePerspectiveGrid importPerspectiveGridPreset importPerspectiveGridPreset= \
          layers name pageItems paragraphStyles parent path pathItems patterns patterns= placedItems rasterItems \
          rulerOrigin rulerOrigin= rulerUnits saved saved= scaleFactor selectPerspectivePreset selection selection= \
@@ -263,6 +265,15 @@ const INSIDE: &[(&str, &str)] = &[
     ("Spots.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("Spot.", "prototype"),
     ("Spot.prototype.", "color color= colorType colorType= constructor getInternalColor name name= parent remove spotKind typename"),
+    ("Gradients.", "prototype"),
+    ("Gradients.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("Gradient.", "prototype"),
+    ("Gradient.prototype.", "constructor gradientStops name name= parent remove type type= typename"),
+    ("GradientStops.", "prototype"),
+    ("GradientStops.prototype.", "add constructor getByName index length parent removeAll typename"),
+    ("GradientStop.", "prototype"),
+    ("GradientStop.prototype.", "color color= constructor midPoint midPoint= opacity opacity= parent rampPoint rampPoint= remove typename"),
+    ("GradientType.", "LINEAR RADIAL"),
     ("SwatchGroups.", "prototype"),
     ("SwatchGroups.prototype.", "add constructor getByName index length parent removeAll typename"),
     ("SwatchGroup.", "prototype"),
@@ -506,9 +517,9 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
+         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
+         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
          textSelection= words",
     ),
     ("TextRange.", "prototype"),
@@ -519,20 +530,29 @@ const INSIDE: &[(&str, &str)] = &[
          duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
-         horizontalScale= insertionPoints insertionPoints= justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines lines= move move= paragraphAttributes paragraphStyles \
+         horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
+         leftIndent leftIndent= length length= lines move move= paragraphAttributes paragraphStyles \
          paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textRanges= textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
-    ("Characters.prototype.", "add addBefore constructor length parent typename"),
+    ("Characters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Words.", "prototype"),
-    ("Words.prototype.", "add addBefore constructor length parent typename"),
+    ("Words.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("Paragraphs.", "prototype"),
-    ("Paragraphs.prototype.", "add addBefore constructor length parent typename"),
+    ("Paragraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "InsertionPoint InsertionPoints Lines TextRanges"),
+    ("Lines.", "prototype"),
+    ("Lines.prototype.", "constructor index length parent removeAll typename"),
+    ("InsertionPoints.", "prototype"),
+    ("InsertionPoints.prototype.", "constructor index length parent typename"),
+    ("InsertionPoint.", "prototype"),
+    ("InsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("TextRanges.", "prototype"),
+    ("TextRanges.prototype.", "constructor index length parent removeAll typename"),
     ("CharacterAttributes.", "prototype"),
     (
         "CharacterAttributes.prototype.",
@@ -583,8 +603,8 @@ const INSIDE: &[(&str, &str)] = &[
     ("Story.", "prototype"),
     (
         "Story.prototype.",
-        "characters constructor insertionPoints insertionPoints= length lines lines= paragraphs parent textFrames textRange \
-         textRanges textRanges= textSelection textSelection= typename words",
+        "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
+         textRanges textSelection textSelection= typename words",
     ),
     ("StoryRange.", "prototype"),
     (
@@ -593,18 +613,27 @@ const INSIDE: &[(&str, &str)] = &[
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
          contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
-         getTextRunLength= horizontalScale horizontalScale= insertionPoints insertionPoints= kerning kerning= leading leading= \
-         length length= lines lines= move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
+         length length= lines move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
          paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textRanges= textSelection textSelection= tracking tracking= typename \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection textSelection= tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),
-    ("StoryCharacters.prototype.", "constructor length parent typename"),
+    ("StoryCharacters.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryWords.", "prototype"),
-    ("StoryWords.prototype.", "constructor length parent typename"),
+    ("StoryWords.prototype.", "add addBefore constructor index length parent removeAll typename"),
     ("StoryParagraphs.", "prototype"),
-    ("StoryParagraphs.prototype.", "constructor length parent typename"),
+    ("StoryParagraphs.prototype.", "add addBefore constructor index length parent removeAll typename"),
+    ("", "StoryInsertionPoint StoryInsertionPoints StoryLines StoryTextRanges"),
+    ("StoryLines.", "prototype"),
+    ("StoryLines.prototype.", "constructor index length parent removeAll typename"),
+    ("StoryInsertionPoints.", "prototype"),
+    ("StoryInsertionPoints.prototype.", "constructor index length parent typename"),
+    ("StoryInsertionPoint.", "prototype"),
+    ("StoryInsertionPoint.prototype.", "characters constructor lines paragraphs parent story textRanges typename words"),
+    ("StoryTextRanges.", "prototype"),
+    ("StoryTextRanges.prototype.", "constructor index length parent removeAll typename"),
     // Variables and data sets. `importVariables` reads the library file it is given. `PageItem`'s
     // `visibilityVariable` is in its row above.
     ("", "Dataset Datasets Variable VariableKind Variables"),

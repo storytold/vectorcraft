@@ -23,7 +23,7 @@ use super::fileio::{self, create_dir, extension, read_file, write_file, write_ne
 use super::menucmds::squash;
 use super::package::free_name;
 use super::patternlib;
-use super::swatch::{map_default_paints, map_swatch_links, str_list, swatch_json};
+use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, relink_ramp, relink_ramps, str_list, swatch_json};
 use super::{Color, CommandSpec, Result, Session, always, bad, cmd, has_doc, switch_or, text_param};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Swatches",
             ["Window", "Swatch Libraries"],
             None,
-            "{replace?: false} bring back the default swatches and colour groups of the document's colour mode that are missing (by name), as one undo step; replace: true makes the swatches exactly the defaults (art linked to a removed global swatch keeps its colour, unlinked) → {added: [names]}",
+            "{replace?: false} bring back the default swatches and colour groups of the document's colour mode that are missing (by name), as one undo step; replace: true makes the swatches exactly the defaults (art linked to a removed global or gradient swatch keeps its color or gradient, unlinked) → {added: [names]}",
             has_doc,
             reset_defaults
         ),
@@ -1691,9 +1691,11 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let replace = switch_or(p, "replace", false, "swatch.resetDefaults")?;
     let model = s.doc()?.doc.color_mode.model();
     let (defaults, groups) = default_swatches(model);
-    // With replace, links to swatches that are no longer global ones are dropped (the art keeps
-    // its colour); filled in by the edit.
+    // With replace, color links to swatches that are not global ones and gradient links to
+    // swatches that are not gradients are dropped (the art keeps its color or gradient); filled
+    // in by the edit.
     let mut live: Vec<String> = vec![];
+    let mut live_ramps: Vec<String> = vec![];
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let added = s.edit("Default Swatches", |d, _| {
         let mut added = vec![];
@@ -1702,7 +1704,9 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
             (d.swatches, d.swatch_groups) = (defaults.into(), groups.into());
             added.extend(d.swatches_iter().filter(|w| !before.contains(&w.name)).map(|w| w.name.clone()));
             live.extend(d.swatches_iter().filter(|w| w.global).map(|w| w.name.clone()));
+            live_ramps.extend(d.swatches_iter().filter(|w| matches!(w.paint, Paint::Gradient(_))).map(|w| w.name.clone()));
             map_swatch_links(d, &mut |_, l, _| unlink_dead(&live, l));
+            relink_ramps(d, &|n| live_ramps.iter().all(|l| l != n), None);
             super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("swatch.resetDefaults", e))?;
             return Ok(added);
         }
@@ -1734,6 +1738,7 @@ fn reset_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if replace {
         map_default_paints(s, &mut |_, l, _| unlink_dead(&live, l))?;
+        map_default_paints_by(s, &mut |p| relink_ramp(p, &|n| live_ramps.iter().all(|l| l != n), None))?;
     }
     Ok(json!({ "added": added }))
 }

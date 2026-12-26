@@ -1102,6 +1102,7 @@ mod tests {
         app.run("colorTheme.save", json!({"color": "#2266aa", "rule": "complementary", "name": "Harbor"})).unwrap();
         edit_saved(&mut app, "Harbor");
         let colors = draft(&mut app).colors;
+        assert_eq!(colors.len(), 5, "a theme has five colors");
         assert!(colors.iter().all(|c| matches!(c, Color::Rgb { .. })), "{colors:?}");
         add_draft_to_swatches(&mut app);
         let g = app.session.doc().unwrap().doc.swatch_groups.last().expect("the group");

@@ -10,7 +10,7 @@ mod mask;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use mask::refresh as refresh_color_masks;
+pub(crate) use mask::{MaskPixels, hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Remove Background…",
         ["Object", "Plug-ins", "Image Tools"],
         None,
-        "{background?: \"edges\" (default: the most common color along the image's edges; nothing is cleared when the edges hold at least as many clear pixels as pixels of that color) | \"corners\" (the average of the image's four corner pixels that are not clear; nothing is cleared when all four are clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 colors, each a hex color \"#rrggbb\" or \"#rgb\" with or without the # or one of black, white, red, green and blue; needed with background: colors, and checked but not used with edges or corners), contiguous?: bool (true: only background pixels that reach in from an edge are cleared; false: they are cleared wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a background color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (with distance, % of the largest RGB distance; with channels, % of 255 steps on one channel; a pixel this near a background color is cleared; 10), softness?: 0..100 (% past the tolerance over which pixels fade from cleared to kept; 10), ids?: [id…] (default: the selected images)} make the background of each image transparent in its own pixels, as one undo step: the image stays an image, embedded as a PNG with an alpha channel at the depth of its pixels (16-bit images keep 16 bits and grayscale images stay gray) with the source's color profile and resolution, and a linked image is embedded; a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a result with no pixel left, and a grayscale image colorized with a process color (which can't colorize gray pixels with transparency) are refused, and an image whose pixels do not change is left as it is (no undo step when none changes) → {changed: the images changed, ids, cleared: the pixels made fully clear in them}",
+        "{background?: \"edges\" (default: the most common color along the image's edges; nothing is cleared when the edges hold at least as many clear pixels as pixels of that color) | \"corners\" (the average of the image's four corner pixels that are not clear; nothing is cleared when all four are clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 colors, each a hex color \"#rrggbb\" or \"#rgb\" with or without the # or one of black, white, red, green and blue; needed with background: colors, and checked but not used with edges or corners), contiguous?: bool (true: only background pixels that reach in from an edge are cleared; false: they are cleared wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a background color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (with distance, % of the largest RGB distance; with channels, % of 255 steps on one channel; a pixel this near a background color is cleared, and so is, with background: colors, a 16-bit pixel that rounds to one of `colors` at 8 bits; 10), softness?: 0..100 (% past the tolerance over which pixels fade from cleared to kept; 10), ids?: [id…] (default: the selected images)} make the background of each image transparent in its own pixels, as one undo step: the image stays an image, embedded as a PNG with an alpha channel at the depth of its pixels (16-bit images keep 16 bits and grayscale images stay gray) with the source's color profile and resolution, and a linked image is embedded; a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a result with no pixel left, and a grayscale image colorized with a process color (which can't colorize gray pixels with transparency) are refused, and an image whose pixels do not change is left as it is (no undo step when none changes) → {changed: the images changed, ids, cleared: the pixels made fully clear in them}",
         can_remove_background,
         remove_background
     )];
@@ -260,14 +260,15 @@ fn cmyk_refusal(cmd: &str) -> crate::EngineError {
     if masks(cmd) { bad(cmd, "a CMYK image can't take a color mask") } else { bad(cmd, "a CMYK image has no transparency to set") }
 }
 
-/// An image with its background cleared: its PNG, its size in pixels, and how many of its pixels
-/// were made fully clear.
+/// An image with its background cleared: its PNG, its size in pixels, how many of its pixels were
+/// made fully clear, and whether any that is not fully clear is left.
 #[derive(Clone, Debug)]
 pub(crate) struct Cleared {
     pub blob: ImageBlob,
     pub width: u32,
     pub height: u32,
     pub cleared: u64,
+    pub left: bool,
 }
 
 /// An image's pixels as straight RGBA, at 8 or 16 bits a sample.
@@ -399,21 +400,30 @@ pub(crate) fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut
         None => decode(blob, kept, cmd)?,
     };
     // The pixels kept for the next run stay as they are; ones not kept are worked on in place.
-    let mut px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
+    let px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
     let (w, h) = px.dimensions();
     let levels = levels(w as usize, h as usize, &|i| px.rgba16(i), settings);
-    let Some(cleared) = apply(&mut px, &levels) else { return Ok(None) };
-    let left = match &px {
-        Pixels::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
-        Pixels::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
-    };
-    if !left {
+    let out = leveled(blob, px, gray, icc, &levels, cmd)?;
+    if out.as_ref().is_some_and(|out| !out.left) {
         return Err(if masks(cmd) {
             bad(cmd, "the mask would hide every pixel")
         } else {
             bad(cmd, "every pixel matches the background: no image would be left")
         });
     }
+    Ok(out)
+}
+
+/// `blob`, decoded as `px`, `gray` and `icc` ([`decode`]), with each pixel's alpha scaled by its
+/// level, as a PNG with the source's ICC profile and resolution, or `None` when no pixel changes.
+/// The result can have no pixel left ([`Cleared::left`]).
+fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, levels: &[u8], cmd: &str) -> Result<Option<Cleared>> {
+    let (w, h) = px.dimensions();
+    let Some(cleared) = apply(&mut px, levels) else { return Ok(None) };
+    let left = match &px {
+        Pixels::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
+        Pixels::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
+    };
     let raw = match (px, gray) {
         (Pixels::Eight(img), false) => {
             craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, img.into_raw())
@@ -448,7 +458,7 @@ pub(crate) fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut
     if let Some(r) = ppi::resolution(&blob.bytes) {
         png = ppi::with_png_resolution(&png, r);
     }
-    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared }))
+    Ok(Some(Cleared { blob: ImageBlob::png(png), width: w, height: h, cleared, left }))
 }
 
 /// The image's size and the bytes a pixel of it takes to change, read from its header: its
@@ -488,6 +498,8 @@ fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> Resu
     }
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_alloc = MAX_RASTER_ALLOC;
+    // As stored, which is how an image is drawn: an EXIF orientation does not turn it.
+    opts.keep_orientation = true;
     let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).map_err(|e| match e {
         // Within the allowance from its header: a file that can't hold the pixels it declares.
         craft_image_codecs::CodecError::LimitExceeded(_) if header.is_none() => bad(cmd, "the image is too large to change"),
@@ -553,7 +565,8 @@ fn apply(px: &mut Pixels, levels: &[u8]) -> Option<u64> {
 
 /// How much of each of the `w` × `h` pixels `px` gives (row by row, straight RGBA at 16 bits a
 /// sample) stays, from 0 (cleared) to 255 (kept), as `settings` say. Each pixel's distance to the
-/// background is worked out once. A pixel past the first `u32::MAX` is left kept by the edge search.
+/// background is worked out once. A pixel whose 8-bit color is one of [`Background::Colors`] is cleared
+/// at any tolerance. A pixel past the first `u32::MAX` is left kept by the edge search.
 pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], settings: &Settings) -> Vec<u8> {
     let n = w.saturating_mul(h);
     let refs: Vec<[u16; 3]> = match &settings.background {
@@ -567,10 +580,15 @@ pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], setting
             None => return vec![255; n],
         },
     };
+    // A pixel of 16 bits a sample seldom has the exact number of an 8-bit color.
+    let is_listed = |c: [u16; 3]| match &settings.background {
+        Background::Colors(colors) => colors.contains(&c.map(|v| ((u32::from(v) + 128) / 257) as u8)),
+        Background::Edges | Background::Corners => false,
+    };
     let mut out: Vec<u8> = (0..n)
         .map(|i| {
             let [r, g, b, _] = px(i);
-            level([r, g, b], &refs, settings)
+            if is_listed([r, g, b]) { 0 } else { level([r, g, b], &refs, settings) }
         })
         .collect();
     if settings.contiguous {

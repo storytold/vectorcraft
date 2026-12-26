@@ -13,6 +13,7 @@ use egui_kittest::Harness;
 use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::{registry, wat as tpl};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use super::plugins::{approve, window};
 use crate::dialogs::plugin::InstallPrompt;
@@ -233,6 +234,49 @@ fn a_heavy_filter_s_result_needs_the_document_as_it_was() {
     let doc = app.session.doc().unwrap().doc.clone();
     wait(&mut app);
     assert_eq!(app.session.doc().unwrap().doc, doc, "nothing changed");
+    assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
+}
+
+/// Draws and selects 40 overlapping squares and points the Shape Builder at an overlap, so that
+/// [`click_overlap`] merges them on another thread.
+fn point_at_overlap(app: &mut VectorcraftApp) {
+    let ids: Vec<_> = (0..40)
+        .map(|k| app.run("shape.rectangle", json!({"x": f64::from(k) * 10.0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
+        .collect();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let v = app.view_info();
+    app.session.select_tool("shapeBuilder", v).unwrap();
+    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
+    app.session.tool_poll(v, true).unwrap();
+}
+
+/// Clicks the overlap of [`point_at_overlap`]: the merge is being computed on another thread, and
+/// the document is as it was.
+fn click_overlap(app: &mut VectorcraftApp) {
+    let v = app.view_info();
+    let revision = app.session.doc().unwrap().revision;
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), v).unwrap();
+    }
+    assert!(app.session.tool_editing(), "the merge is being computed");
+    assert_eq!(app.session.doc().unwrap().revision, revision, "the merge is not applied yet");
+}
+
+/// An edit the active tool still computes on another thread (a Shape Builder merge) when a run ends
+/// goes first, and the run was not given it: its result does not apply, and the filter does not run
+/// again on what the edit left.
+#[test]
+fn a_heavy_filter_s_result_does_not_apply_after_the_tool_edit_in_progress() {
+    let (mut h, jobs) = held_window();
+    let app = h.state_mut();
+    let id = "test.ui.heavy.tooledit";
+    install(app, id, 1, "{}");
+    point_at_overlap(app);
+    assert_eq!(app.run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
+    click_overlap(app);
+    finish_held(app, &jobs);
+    assert!(!app.session.tool_editing(), "the merge applied");
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Shape Builder", "nothing after the merge");
     assert_eq!(app.ui.status, format!("“Test {id}” finished, but the document or the plug-in changed meanwhile: run it again"));
 }
 
@@ -1424,7 +1468,6 @@ fn on_the_web_a_failed_check_ends_while_a_run_holds_the_documents() {
 /// worker run is given the document, so the run sees it and its output still applies.
 #[test]
 fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
-    use vectorcraft_tools::{PointerEvent, PointerKind};
     let (mut app, fake) = web_app();
     let id = "test.ui.web.tooledit";
     let manifest = format!(
@@ -1432,19 +1475,8 @@ fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
     );
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::returning(&manifest, TRIANGLE)).unwrap());
     app.run("plugin.install", json!({"dataBase64": data, "grant": ["doc.read", "doc.write"]})).unwrap();
-    // 40 overlapping squares, which the Shape Builder merges on another thread.
-    let ids: Vec<_> = (0..40)
-        .map(|k| app.run("shape.rectangle", json!({"x": f64::from(k) * 10.0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
-        .collect();
-    app.run("select.set", json!({ "ids": ids })).unwrap();
-    let v = app.view_info();
-    app.session.select_tool("shapeBuilder", v).unwrap();
-    app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), v).unwrap();
-    app.session.tool_poll(v, true).unwrap();
-    for kind in [PointerKind::Down, PointerKind::Up] {
-        app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), v).unwrap();
-    }
-    assert!(app.session.tool_editing(), "the merge is being computed");
+    point_at_overlap(&mut app);
+    click_overlap(&mut app);
     let unmerged = app.session.doc().unwrap().doc.clone();
     assert_eq!(app.run(&format!("plugin.{id}.same"), json!({})).unwrap()["background"], true);
     assert!(!app.session.tool_editing(), "the merge is no longer in progress");
@@ -1455,6 +1487,26 @@ fn on_the_web_a_worker_run_starts_after_the_tool_edit_in_progress() {
     plugin_runs::poll(&mut app);
     assert!(app.plugin_runs.running.is_empty());
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Same", "{}", app.ui.status);
+}
+
+/// One that starts while a worker runs goes before the worker's output, which was made without it
+/// and does not apply.
+#[test]
+fn on_the_web_a_worker_s_output_does_not_apply_after_the_tool_edit_in_progress() {
+    let (mut app, fake) = web_app();
+    let id = "test.ui.web.tooledit.during";
+    install_light(&mut app, id, false, "{}", "");
+    point_at_overlap(&mut app);
+    assert_eq!(app.run("plugin.dialog", json!({"id": id})).unwrap()["background"], true);
+    fake.ready(0);
+    plugin_runs::poll(&mut app);
+    fake.serve(0);
+    click_overlap(&mut app);
+    plugin_runs::poll(&mut app);
+    assert!(app.plugin_runs.running.is_empty());
+    assert!(!app.session.tool_editing(), "the merge applied");
+    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Shape Builder", "nothing after the merge");
+    assert_eq!(app.ui.status, format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again"));
 }
 
 /// The progress window shows the run that holds the documents at once, with Cancel only, also when

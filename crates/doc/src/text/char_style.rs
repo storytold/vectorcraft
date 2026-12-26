@@ -120,7 +120,7 @@ pub struct CharStyle {
     pub stroke_cap: LineCap,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub stroke_join: LineJoin,
-    #[serde(default = "ten", skip_serializing_if = "is_ten")]
+    #[serde(default = "ten", deserialize_with = "crate::appearance::read_miter_limit", skip_serializing_if = "is_ten")]
     pub stroke_miter_limit: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke_dash: Option<Dash>,
@@ -887,6 +887,13 @@ impl CharStyle {
         self.stroke_miter_limit = st.miter_limit;
         self.stroke_dash = st.dash.clone();
         self.stroke_align = st.align;
+    }
+    /// Keeps the weight, miter limit and dashes of the character stroke within the ranges
+    /// [`Self::check_ranges`] takes, as [`StrokeLayer::keep_in_range`] keeps an object's.
+    pub fn keep_stroke_in_range(&mut self) {
+        self.stroke_width = crate::appearance::stroke_width_in_range(self.stroke_width);
+        self.stroke_miter_limit = crate::appearance::miter_limit_in_range(self.stroke_miter_limit);
+        self.stroke_dash = self.stroke_dash.take().and_then(Dash::in_range);
     }
     /// How far the character stroke paints past the glyph outlines (text space): half the weight
     /// centred, the whole weight outside, nothing inside (miter spikes aside).

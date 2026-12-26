@@ -1130,6 +1130,7 @@ mod tests {
                 Color::Gray { k } => vec![k],
                 Color::Lab { l, .. } => vec![l / 100.0],
             };
+            // test-lint: allow all-unguarded each arm above gives the components of its color model
             assert!(comps.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{out:?}");
         }
     }

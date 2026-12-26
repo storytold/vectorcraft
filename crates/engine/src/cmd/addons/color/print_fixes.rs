@@ -157,7 +157,7 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 true
             };
             let scope = Scope { fill: fixes.fill, stroke: fixes.stroke, images: false, patterns: false };
-            ink = keeping_series_paint(d, &ids, |d| Ok(Recolor::with_links(scope, &|c| fixes.limit(c), &links).run(d, &ids)))?;
+            ink = keeping_series_paint(d, &ids, |d| Recolor::with_links(scope, &|c| fixes.limit(c), &links).run(d, &ids))?;
         }
         if !fixes.remove_white_overprint && fixes.overprint_black <= 0.0 {
             return Ok(ink);

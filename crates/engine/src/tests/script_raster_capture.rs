@@ -789,6 +789,7 @@ fn capture_refuses_a_destination_that_is_not_utf8() {
 /// file's name in the other form is the linked file.
 #[cfg(target_os = "macos")]
 #[test]
+// test-lint: allow never-run macOS only; CI runs tests on Linux, FreeBSD and Windows
 fn capture_to_a_missing_links_name_in_the_other_normalization_form_writes_nothing() {
     let base = folder("missing-nfd");
     let (mut s, dir) = capture_doc(&base);

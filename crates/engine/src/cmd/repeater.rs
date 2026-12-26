@@ -29,7 +29,9 @@ use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, reshaped_clip_outline};
+use vectorcraft_render::effects::{
+    appearance_graphic_symbols, graphic_symbols, has_plugin_effect, is_geometry, pin_transforms, reshaped_clip_outline,
+};
 
 use super::textwrap::WrapRefreshBudget;
 
@@ -504,7 +506,9 @@ fn same_backdrop_pattern(old: &PatternDef, current: &PatternDef) -> bool {
 
 fn boundary_distortion(boundary: &Node) -> Option<Box<BoundaryDistortion>> {
     let outline = reshaped_clip_outline(boundary)?.map(|(path, rule)| (PathData::from_bezpath(&path), rule));
-    let effects = boundary.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
+    let mut pinned = boundary.clone();
+    pin_transforms(&mut pinned);
+    let effects = pinned.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
     Some(Box::new(BoundaryDistortion { outline, effects }))
 }
 

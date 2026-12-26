@@ -50,6 +50,9 @@
 //! among them it may change: type's runs and paragraph styles, an image's transform and opacity,
 //! an instance's symbol and transform, and each one's name ([`objects::decode_output_writing`]).
 //!
+//! The paths and compound paths a filter or a panel is given come with the anchors and segments
+//! picked on them with Direct Selection ([`objects::encode_input_picked`]).
+//!
 //! A filter, or a live effect's command, whose manifest lists `context` (plug-in API level 3) is
 //! also given the parts of the active document it names in `_context.document`, whether or not
 //! anything is selected: the settings, artboards, layers and swatches, as plain values
@@ -241,7 +244,8 @@ pub struct FilterRun {
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
     parent: Option<NodeId>,
-    /// The document it was made from, and that document's revision then.
+    /// The document it was made from, and that document's revision then, which a change of its
+    /// selection moves on too.
     document: (u64, u64),
     scope: InputScope,
     active_layer: Option<NodeId>,
@@ -453,14 +457,15 @@ impl FilterRun {
             charged = (given.items as u64).saturating_mul(context::CONTEXT_FUEL_PER_ITEM);
         }
         let params = serde_json::to_vec(&params).map_err(|e| bad(c, e.to_string()))?;
-        // The input and the parameters may use half the plug-in's memory together.
-        let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
-        let (input, read_only) = objects::encode_input_with(&st.doc, &inputs, &kinds, capacity).map_err(|error| match error {
-            vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
-                err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
-            }
-            other => err(other),
-        })?;
+        // The input and the parameters share what a run takes.
+        let capacity = plugin.max_input_bytes().saturating_sub(params.len());
+        let (input, read_only) =
+            objects::encode_input_picked(&st.doc, &inputs, &kinds, Some(&st.selection), capacity).map_err(|error| match error {
+                vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
+                    err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
+                }
+                other => err(other),
+            })?;
         if !scope.is_selection() && !plugin.takes(input.len().saturating_add(params.len())) {
             return Err(err(vectorcraft_plugins::Error::Limit(scope.too_large().into())));
         }
@@ -508,8 +513,10 @@ impl FilterRun {
         self.document.0
     }
 
-    /// Does it still apply: is the active document the one it was made from, unchanged since, and
-    /// the plug-in still installed as it was?
+    /// Does it still apply: is the active document the one it was made from, it and its selection
+    /// (the picked anchors and segments included) unchanged since, and the plug-in still installed
+    /// as it was? An edit the active tool computes on another thread is not in the document yet:
+    /// apply it first ([`Session::finish_tool_edit`]).
     pub fn current(&self, s: &Session) -> bool {
         let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
         installed
@@ -635,7 +642,9 @@ impl FilterRun {
     /// it keeps with the document from now on. An output its permissions don't allow, and one that
     /// changes or leaves out a read-only object it was given, is refused, and the document stays as
     /// it was. An output that changes neither the objects nor the kept data records no undo step and
-    /// leaves the document unmodified; its objects are still selected.
+    /// leaves the document unmodified; its objects are still selected. Either way the anchors and
+    /// segments picked on them stay picked where the output kept their numbers
+    /// ([`vectorcraft_doc::Selection::set_keeping_picks`]), so the next run is given them again.
     fn finish(self, s: &mut Session, output: &[u8]) -> Result<Value> {
         let m = self.plugin.manifest();
         let may = m.permissions();
@@ -706,7 +715,7 @@ impl FilterRun {
         if same_art(&d.layers, &now.layers) && d.plugin_data(&m.id) == now.plugin_data(&m.id) {
             let st = s.doc()?;
             let mut sel = st.selection.clone();
-            sel.set(selectable(&st.doc));
+            sel.set_keeping_picks(selectable(&st.doc), &st.doc, &st.doc);
             if sel != st.selection {
                 s.select(|_, selection| *selection = sel)?;
             }
@@ -714,8 +723,8 @@ impl FilterRun {
             // The document is shared with `now` no longer, so `s.edit` does not copy it again.
             drop(now);
             s.edit(&label, |doc, sel| {
+                sel.set_keeping_picks(selectable(&d), doc, &d);
                 *doc = d;
-                sel.set(selectable(doc));
                 Ok(())
             })?;
         }
@@ -895,7 +904,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         None => (None, Value::Null),
     };
     let objects = s.active().zip(targets.as_deref()).map(|(st, ids)| (&*st.doc, ids));
-    let answer = panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, document_data }).map_err(err)?;
+    let selection = s.active().map(|st| &st.selection);
+    let answer =
+        panel::run(&plugin, panel::Given { event: &event, state: &state, values: &values, objects, selection, document_data }).map_err(err)?;
     // Commands that select would send the panel another selection event, and so on.
     if event == panel::Event::Selection && !answer.commands.is_empty() {
         return Err(bad(C, format!("{} may not run commands in answer to a selection event: they could change the selection again", m.name)));

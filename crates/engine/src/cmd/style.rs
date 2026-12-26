@@ -20,6 +20,7 @@ use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
+use vectorcraft_render::effects;
 
 use super::paint::expands;
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, index_opt, object_param, ok, str_param, switch_or, unique_name};
@@ -104,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select All Unused",
             ["Window", "Graphic Styles"],
             None,
-            "{} → {names: [the styles no object is linked to]} (the panel selects them)",
+            "{} → {names: [the styles no object is linked to]} (the panel selects them); objects in opacity masks, symbols, graph designs, pattern tiles and brush art count",
             has_doc,
             style_unused
         ),
@@ -161,17 +162,44 @@ fn painted<'a>(n: &'a Node, top: bool, out: &mut Vec<&'a Node>) {
 
 /// Does `n` still have style `g`'s look (its transparency, and the style's appearance as its own;
 /// a group or layer with no appearance of its own: on every painted object inside it, the look a
-/// style made from it captures)? Linked objects that don't are no longer linked.
+/// style made from it captures)? What a placement gave the object's Transform effects, which
+/// [`captured`] leaves out of a style, makes no difference. Linked objects that don't are no longer linked.
 pub(crate) fn in_sync(n: &Node, g: &GraphicStyle) -> bool {
     if !g.transparency_matches(n) {
         return false;
     }
-    if g.appearance_on(n).approx_eq(&n.appearance) {
+    if has_style_look(n, g) {
         return true;
     }
     let mut leaves = vec![];
     painted(n, true, &mut leaves);
-    n.appearance == Appearance::default() && leaves.iter().all(|l| l.id != n.id && g.appearance_on(l).approx_eq(&l.appearance))
+    n.appearance == Appearance::default() && leaves.iter().all(|l| l.id != n.id && has_style_look(l, g))
+}
+
+/// Is `n`'s own appearance the one style `g` gives it, the maps that a placement gave Transform
+/// effects aside?
+fn has_style_look(n: &Node, g: &GraphicStyle) -> bool {
+    let style = g.appearance_on(n);
+    if style.approx_eq(&n.appearance) {
+        return true;
+    }
+    if !effects::has_reference_maps(&n.appearance) {
+        return false;
+    }
+    let (mut style, mut look) = (style.into_owned(), (*n.appearance).clone());
+    effects::forget_reference_maps(&mut style);
+    effects::forget_reference_maps(&mut look);
+    style.approx_eq(&look)
+}
+
+/// The appearance that holds the maps a placement gave the Transform effects of `n`: its own, or,
+/// for a group or layer without one, that of a painted object in it, which was placed with it.
+fn placed_look(n: &Node) -> Option<&Appearance> {
+    let mut looks = vec![n];
+    if n.appearance == Appearance::default() {
+        painted(n, true, &mut looks);
+    }
+    looks.into_iter().map(|n| &*n.appearance).find(|look| effects::has_reference_maps(look))
 }
 
 /// The style `n` is linked to (and still looks like).
@@ -216,9 +244,11 @@ fn unitized(mut ap: Appearance, from: Option<Rect>) -> Appearance {
 /// The appearance a new or redefined style takes from `n`: its own. A group without fills or
 /// strokes of its own lends those of its topmost painted object, and type its characters' fill
 /// and stroke. Placed gradients come relative to the unit box (from the bounds of the object
-/// they're on). The pen pressure of strokes stays with their own path.
+/// they're on). The pen pressure of strokes stays with their own path, and what a placement gave the
+/// reference points of Transform effects with their own object.
 pub(crate) fn captured(n: &Node) -> Appearance {
     let mut ap = (*n.appearance).clone().without_pressure();
+    effects::forget_reference_maps(&mut ap);
     if !ap.items.is_empty() {
         return unitized(ap, n.geometric_bounds());
     }
@@ -583,11 +613,27 @@ pub(crate) fn redefine_in(d: &mut Document, before: &Document, i: usize, look: G
     let edited: HashSet<NodeId> = edited.into_iter().collect();
     let takes_style = |nid: NodeId| d.node(nid).is_some_and(|n| n.extras().graphic_style.is_none_or(|g| g == id));
     follow_marks.retain(|nid| Some(*nid) != src && !edited.contains(nid) && takes_style(*nid));
-    super::appearance::clear_stood_for(d, &super::appearance::stood_for(&follow, &follow_marks));
+    let groups = super::appearance::stood_for(&follow, &follow_marks);
+    super::appearance::clear_stood_for(d, &groups);
+    // The Transform effects that a group passes on were placed with the group. A member with its own link to the
+    // style has effects of its own.
+    let group_looks: HashMap<NodeId, &Appearance> =
+        groups.iter().filter_map(|nid| Some((*nid, &*before.node(*nid)?.appearance))).filter(|(_, look)| effects::has_reference_maps(look)).collect();
+    let group_look = |nid: NodeId| {
+        if group_looks.is_empty() || before.node(nid)?.extras().graphic_style.is_some() {
+            return None;
+        }
+        group_looks.get(&before.parent_of(nid)?).copied()
+    };
     let g = d.graphic_styles[i].clone();
     let mut shared = None;
     for nid in &follow_marks {
+        let was = group_look(*nid).or_else(|| d.node(*nid).and_then(placed_look)).cloned();
         apply_style(d, *nid, &g, &mut shared, chars);
+        // The object is still placed as it was.
+        if let Some((was, n)) = was.zip(d.node_mut(*nid)) {
+            effects::keep_reference_maps(&was, &mut n.appearance);
+        }
     }
     super::appearance::capture_series_writes(before, d, &follow_marks, (true, true), (true, true), false, true);
     super::graph::capture_label_rows(d, &follow_marks);
@@ -629,9 +675,47 @@ fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn style_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let links = links(d);
-    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !links.contains_key(&g.id)).map(|g| g.name.as_str()).collect();
+    let used = used_styles(d);
+    let names: Vec<&str> = d.graphic_styles.iter().filter(|g| !used.contains(&g.id)).map(|g| g.name.as_str()).collect();
     Ok(json!({ "names": names }))
+}
+
+/// The ids of the styles objects are linked to: an object in the layers while it still has the
+/// style's look, and any object that names the style in an opacity mask, a symbol, a graph design, a
+/// pattern tile (those that pattern editing's Cancel puts back included) or the art of a brush.
+fn used_styles(d: &Document) -> HashSet<u32> {
+    fn named(n: &Node, out: &mut HashSet<u32>) {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| out.extend(m.extras().graphic_style));
+    }
+    let mut used: HashSet<u32> = links(d).into_keys().collect();
+    for l in &d.layers {
+        l.walk(&mut |n| {
+            if let Some(mask) = &n.extras().mask {
+                named(&mask.art, &mut used);
+            }
+        });
+    }
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    let trees = d.symbols.iter().map(|s| &s.art).chain(d.graph_designs.iter().map(|g| &g.art)).chain(patterns.flat_map(|p| &p.art));
+    trees.for_each(|n| named(n, &mut used));
+    vectorcraft_brush::library(d).iter().flat_map(|b| b.art()).for_each(|n| named(n, &mut used));
+    used
+}
+
+/// Delete the styles no object is linked to ([`style_unused`]) except the Default Graphic Style,
+/// which the panel never deletes → how many went. An object whose look was edited away from a
+/// deleted style forgets it.
+pub(super) fn delete_unused_styles(d: &mut Document) -> usize {
+    let used = used_styles(d);
+    let unused = |g: &GraphicStyle| g.name != DEFAULT_GRAPHIC_STYLE && !used.contains(&g.id);
+    let gone: Vec<u32> = d.graphic_styles.iter().filter(|g| unused(g)).map(|g| g.id).collect();
+    if !gone.is_empty() {
+        d.graphic_styles.retain(|g| !unused(g));
+        let ids: HashSet<u32> = gone.iter().copied().filter(|id| *id != 0).collect();
+        let edited = objects_where(d, |n| n.extras().graphic_style.is_some_and(|id| ids.contains(&id)));
+        set_link(d, &edited, None);
+    }
+    gone.len()
 }
 
 fn style_sort(s: &mut Session, _: &Value) -> Result<Value> {

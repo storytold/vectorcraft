@@ -5,10 +5,12 @@
 //! step, selection and errors. The files the Place dialog loads the place cursor with are read, and
 //! their thumbnails made, the same way, and so is the file each click or drag of the place cursor
 //! places. A Paste the user gives decodes another app's bitmap on the same thread, and runs once it
-//! is decoded ([`adopt_for_paste`]). Files are read and placed in the order they were started.
-//! `file.place`, `file.place.queue` and `edit.paste*` from MCP and scripts run at once, and so does
-//! every place and paste on wasm (no threads), with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests
-//! that do not set `off_the_ui_thread` ([`available`]).
+//! is decoded ([`adopt_for_paste`]). Embed Image and Break Link convert the images Color Settings'
+//! policies change on it too, and run once they are converted ([`embed`]). Files are read and placed
+//! in the order they were started. `file.place`, `file.place.queue`, `links.embed` and `edit.paste*`
+//! from MCP and scripts run at once, and so does every place, paste and embed on wasm (no threads),
+//! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
+//! ([`available`]).
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -16,7 +18,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use craft::ui::dialog::{DialogId, dialog_id};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
-use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead};
+use vectorcraft_engine::cmd::clipboard::{Clipboard, Flavour, ImageRead, ImageWork};
+use vectorcraft_engine::cmd::fileio::ImagePolicies;
+use vectorcraft_engine::cmd::links::{EmbedJob, EmbedRead};
 use vectorcraft_engine::cmd::place::{PlaceRead, QueueRead};
 use vectorcraft_engine::file_access::ScopeHandle;
 
@@ -27,10 +31,11 @@ use crate::sysclip::{CopySource, DecodedCopy};
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
-/// to paste, or a paste whose question was answered.
+/// to paste, a paste whose question was answered, or the images to embed (and what embeds them).
 enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
+    Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),
 }
@@ -185,6 +190,8 @@ pub struct Pending {
     dropped: bool,
     /// Whether it is a paste's bitmap ([`adopt_for_paste`]) rather than a file.
     pub(crate) paste: bool,
+    /// Whether it is the images Embed Image or Break Link embeds ([`embed`]).
+    embed: bool,
     /// The number of the paste's chain ([`Placing::chains`]).
     chain: Option<u64>,
     done: Receiver<Result<Read, String>>,
@@ -407,6 +414,61 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
     spawn(app, names.clone(), names, false, move || job.read().map(|r| Read::Queue(r, asks)).map_err(|e| e.to_string()))
 }
 
+/// Runs `run`, which embeds the images `p` (the params of `links.embed`) names, with the params to
+/// embed them with. Where placed files are read off the UI thread ([`available`]), the images Color
+/// Settings' policies change are read and converted there first, and `run` then runs in the document
+/// they were embedded in, for the same objects ([`vectorcraft_engine::Session::prepare_embed`])
+/// → `{background: true, status}` then, and null when it ran at once.
+pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) -> Value {
+    if !available(app) {
+        run(app, p);
+        return Value::Null;
+    }
+    // The objects selected are those after the edit the tool computes on another thread.
+    let r = app.session.finish_tool_edit();
+    crate::canvas::apply_requests(app, r);
+    let Some(job) = app.session.prepare_embed(&p) else {
+        run(app, p);
+        return Value::Null;
+    };
+    let (name, ids, links) = (job.name().to_string(), job.ids(), job.links().clone());
+    let label = format!("Embedding {name}");
+    let read = move || {
+        let read = job.read().map_err(|e| e.to_string())?;
+        // While `p` still names the same objects with the same links, a recorded action takes the
+        // command as it was given. Otherwise the links that are left are embedded. Nothing runs with
+        // none left: the objects were deleted or relinked to other files, or an embed started
+        // earlier took them.
+        let run = move |app: &mut VectorcraftApp| {
+            let left = app.session.still_linked(&links);
+            if left.is_empty() {
+                return;
+            }
+            let same = left.len() == links.count() && app.session.embed_targets(&p).as_ref() == Some(&ids);
+            run(app, if same { p } else { json!({ "ids": left }) });
+        };
+        Ok(Read::Embed(Box::new(read), Box::new(run)))
+    };
+    match spawn_labeled(app, name, label, false, None, read) {
+        Ok(reply) => {
+            if let Some(started) = app.placing.pending.last_mut() {
+                started.embed = true;
+            }
+            reply
+        }
+        Err(e) => {
+            app.status(e);
+            Value::Null
+        }
+    }
+}
+
+/// Whether `clipboard` holds a bitmap another app copied that is still to be converted for the active
+/// document.
+fn converts_image(app: &VectorcraftApp, clipboard: &Clipboard) -> bool {
+    app.session.doc().is_ok_and(|st| clipboard.imported.as_ref().is_some_and(|imported| imported.work(&st.doc).is_some()))
+}
+
 /// Before paste command `id` with `p`: what another app put on the system clipboard replaces the
 /// internal clipboard ([`VectorcraftApp::adopt_system_clipboard`]) → `None`, and the paste runs at
 /// once. For a Paste the user gives ([`crate::menus::invoke`]) where placed files are read off the
@@ -428,8 +490,9 @@ pub fn adopt_for_paste(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<
     let make = app.adopt_system_clipboard_or_defer(true)?;
     // A paste that takes the internal clipboard as it is (what another app put there was loaded
     // at once, or nothing was) runs at once, unless a paste whose bitmap is read waits: then it
-    // waits behind that one, with the internal clipboard as it is now.
-    if make.is_none() && !app.placing.pending.iter().any(|p| p.paste) {
+    // waits behind that one, with the internal clipboard as it is now. One whose bitmap is still to
+    // be converted for this document waits until it is ([`decode_again`]).
+    if make.is_none() && !app.placing.pending.iter().any(|p| p.paste) && !converts_image(app, &app.session.clipboard) {
         return Ok(None);
     }
     let copied = app.clipboard_publishing.latest();
@@ -513,6 +576,7 @@ fn spawn_labeled(
         reverts,
         dropped,
         paste: chain.is_some(),
+        embed: false,
         chain,
         done,
         ready: None,
@@ -624,54 +688,93 @@ pub fn poll(app: &mut VectorcraftApp) {
     }
 }
 
-/// When the color spaces of the first paste's document have changed since its copy was decoded, decodes
-/// the copy again for them off the UI thread → whether it does. The paste keeps its place: what was
-/// started after it is placed after it. The copy is decoded on the thread that reads placed files, before
-/// the reads that wait there.
+/// What is made again of a read for the color settings its document has now ([`decode_again`]).
+enum Again {
+    /// The copy a paste brings, decoded for these settings.
+    Copy(CopySource, std::sync::Arc<vectorcraft_color::cms::Cms>),
+    /// The bitmap a paste brings.
+    Image(ImageWork),
+    /// The images a place or an embed takes in.
+    Policies(ImagePolicies),
+    /// The images of an embed whose files were read again since.
+    Images(EmbedJob),
+}
+
+/// When the color settings of the first read's document have changed since it was read, makes again
+/// what follows them (the copy or bitmap of a paste, the images of a placed file or of an embed) off
+/// the UI thread, from what was read → whether it does. So it makes the images of an embed whose
+/// files Update Link or a data set read again meanwhile. The read keeps its place: what was started
+/// after it is placed after it. The work runs on the thread that reads placed files, before the
+/// reads that wait there.
 fn decode_again(app: &mut VectorcraftApp) -> bool {
     let Some(p) = app.placing.pending.first_mut() else { return false };
     let Some(st) = app.session.documents().iter().find(|st| st.uid == p.doc && st.reverts == p.reverts) else { return false };
-    let source = match &mut p.ready {
-        Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
-            Ok(Some(Pasted::Copy(copy))) => &mut copy.source,
-            _ => return false,
-        },
-        Some(Ok(Read::Answered(paste))) => &mut paste.waiting.source,
-        _ => return false,
+    let copy = |source: &mut Option<CopySource>| {
+        let now = vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc);
+        source.take_if(|source| !source.converted_for(&now)).map(|source| Again::Copy(source, now))
     };
-    let now = vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc);
-    let Some(source) = source.take_if(|source| !source.converted_for(&now)) else { return false };
+    let again = match &mut p.ready {
+        Some(Ok(Read::Paste(paste))) => match &mut paste.pasted {
+            Ok(Some(Pasted::Copy(decoded))) => copy(&mut decoded.source),
+            Ok(Some(Pasted::Image(_, Ok(read)))) => read.imported().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
+            Ok(None) => paste.clipboard.imported.as_ref().and_then(|imported| imported.work(&st.doc)).map(Again::Image),
+            _ => None,
+        },
+        Some(Ok(Read::Answered(paste))) => copy(&mut paste.waiting.source),
+        Some(Ok(Read::Place(read, _))) => Some(ImagePolicies::of(&st.doc)).filter(|now| !read.follows(now)).map(Again::Policies),
+        Some(Ok(Read::Embed(read, _))) => {
+            let now = ImagePolicies::of(&st.doc);
+            if read.follows(&now) { read.left_to_make(st).map(Again::Images) } else { Some(Again::Policies(now)) }
+        }
+        _ => None,
+    };
+    let Some(again) = again else { return false };
     let Some(r) = p.ready.take() else { return false };
     let (scope, token) = (p.scope.clone(), p.token.clone());
     let done = read_on_lane(app, true, scope, token, move || {
-        let mut read = r?;
+        let read = r?;
         if cancel::is_cancelled() {
             return Ok(read);
         }
-        match &mut read {
-            Read::Paste(paste) => {
-                // The earlier copy is dropped before the new one is made: both can hold large images.
-                paste.pasted = Ok(None);
-                paste.pasted = source.decode(&now).map(|copy| Some(Pasted::Copy(copy)));
-            }
-            Read::Answered(paste) => {
-                // The copy its question was asked about is kept: it shares its images with the internal
-                // clipboard. A later one is dropped before the new one is made.
-                let earlier = std::mem::take(&mut paste.waiting.clipboard);
-                paste.waiting.replaced.get_or_insert(earlier);
-                let copy = source.decode(&now)?;
-                paste.waiting.clipboard = *copy.clip;
-                paste.waiting.source = copy.source;
-                paste.report = copy.report;
-            }
-            Read::Place(..) | Read::Queue(..) => {}
-        }
-        Ok(read)
+        made_again(read, again)
     });
     if let Some(p) = app.placing.pending.first_mut() {
         p.done = done;
     }
     true
+}
+
+/// `read` with `again` done.
+fn made_again(read: Read, again: Again) -> Result<Read, String> {
+    Ok(match (read, again) {
+        (Read::Paste(mut paste), Again::Copy(source, now)) => {
+            // The earlier copy is dropped before the new one is made: both can hold large images.
+            paste.pasted = Ok(None);
+            paste.pasted = source.decode(&now).map(|copy| Some(Pasted::Copy(copy)));
+            Read::Paste(paste)
+        }
+        (Read::Answered(mut paste), Again::Copy(source, now)) => {
+            // The copy its question was asked about is kept: it shares its images with the internal
+            // clipboard. A later one is dropped before the new one is made.
+            let earlier = std::mem::take(&mut paste.waiting.clipboard);
+            paste.waiting.replaced.get_or_insert(earlier);
+            let copy = source.decode(&now)?;
+            paste.waiting.clipboard = *copy.clip;
+            paste.waiting.source = copy.source;
+            paste.report = copy.report;
+            Read::Answered(paste)
+        }
+        (Read::Paste(mut paste), Again::Image(work)) => {
+            if let Err(e) = work() {
+                paste.pasted = Err(e.to_string());
+            }
+            Read::Paste(paste)
+        }
+        (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
+        (Read::Embed(read, run), Again::Policies(now)) => Read::Embed(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
+        (Read::Embed(read, run), Again::Images(job)) => Read::Embed(Box::new(read.with(job.read().map_err(|e| e.to_string())?)), run),
+        (read, _) => read,
+    })
 }
 
 /// What the status bar shows while a paste whose bitmap is ready waits for a dialog to close or for
@@ -714,6 +817,8 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         let name = &p.name;
         if p.paste {
             app.status("Couldn't paste: the document it was pasted in was closed");
+        } else if p.embed {
+            app.status(format!("Couldn't embed {name}: the document was closed"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was closed"));
         } else {
@@ -727,6 +832,8 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
         let name = &p.name;
         if p.paste {
             app.status("Couldn't paste: the document it was pasted in was reverted");
+        } else if p.embed {
+            app.status(format!("Couldn't embed {name}: the document was reverted"));
         } else if p.dropped {
             app.status(format!("Couldn't place {name}: the document it was dropped on was reverted"));
         } else {
@@ -780,6 +887,13 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
                 None
             })
             .map_err(|e| e.to_string()),
+        Ok(Read::Embed(read, run)) => {
+            app.sync_views();
+            app.session.hand_in_embed(Some(*read));
+            run(app);
+            app.session.hand_in_embed(None);
+            return;
+        }
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Ok(Read::Answered(paste)) => {
             app.show_paste_losses(&paste.report);
@@ -900,9 +1014,12 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// the image replaces the internal clipboard, the objects selected when the paste started are
 /// selected again, and the paste command runs as it runs at once ([`VectorcraftApp::run`]), into
 /// the layer that was current when it started, with its errors in the status bar. A Copy or Cut
-/// made since the paste started keeps the internal clipboard it made.
+/// made since the paste started keeps the internal clipboard it made, and so does a
+/// `clipboard.import*` command.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
-    let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    let import = app.session.clipboard.import.number();
+    let imported = import.is_some() && import != paste.clipboard.import.number();
+    let kept = (imported || app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
     let mut source = None;
     // What another app copied replaces the internal clipboard; the formats of the app's last copy then
     // belong to a Copy or Cut made since the paste started, when there is one.
@@ -1119,6 +1236,7 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         reverts,
         dropped: false,
         paste: true,
+        embed: false,
         chain: Some(chain),
         done: channel().1,
         ready: Some(Ok(Read::Answered(Box::new(AnsweredPaste { waiting, report: Default::default(), question, answer })))),
@@ -1290,7 +1408,7 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<Shown> {
     let more = waiting.len() - 1;
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(&first.label)),
-        step: tl!("Reading the file…").to_string(),
+        step: if first.embed { tl!("Converting colors…") } else { tl!("Reading the file…") }.to_string(),
         fraction: None,
         counts: None,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),

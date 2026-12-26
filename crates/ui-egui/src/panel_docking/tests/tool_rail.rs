@@ -400,6 +400,58 @@ fn high_contrast_puts_an_edge_around_the_open_panels_icon() {
     assert_eq!(edge_contrast(&h, "swatches"), None, "the icon of a closed panel at High");
 }
 
+/// With Contrast at System the interface takes the system's contrast and follows it as it changes, with no preference
+/// changed: the edges of the active tool, of a toggle that is on in a panel and of the open panel's icon come and go
+/// with it. Standard and High keep their look whatever the system asks for.
+#[test]
+fn system_contrast_follows_the_systems_setting() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    use craft::ui::testing::style::report_os_contrast;
+    let least = non_text_contrast_min(Contrast::High);
+    let edged = |h: &Harness, on: &str| edge_contrast(h, on).is_some_and(|ratio| ratio >= least);
+    let mut h = settled();
+    h.app.ui.view.guides = true;
+    h.app.select_tool("pencil");
+    pref(&mut h, "uiBrightness", json!("mediumLight"));
+    pref(&mut h, "uiContrast", json!("system"));
+    h.frames(12);
+    for on in ["Pencil Tool", "Hide Guides"] {
+        assert_eq!(edge_contrast(&h, on), None, "{on} while the system gives no answer");
+    }
+    for (asked, high) in [(Contrast::High, true), (Contrast::Standard, false), (Contrast::High, true)] {
+        report_os_contrast(&h.ctx, asked);
+        h.frames(12);
+        assert_eq!(h.app.session.prefs.ui_contrast, "system");
+        for on in ["Pencil Tool", "Hide Guides"] {
+            if high {
+                assert!(edged(&h, on), "{on} with the system at {asked:?}");
+            } else {
+                assert_eq!(edge_contrast(&h, on), None, "{on} with the system at {asked:?}");
+            }
+        }
+        assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "a tool that is not active with the system at {asked:?}");
+    }
+
+    pref(&mut h, "uiContrast", json!("standard"));
+    h.frames(12);
+    assert_eq!(edge_contrast(&h, "Pencil Tool"), None, "Standard with the system at High");
+    report_os_contrast(&h.ctx, Contrast::Standard);
+    pref(&mut h, "uiContrast", json!("high"));
+    h.frames(12);
+    assert!(edged(&h, "Pencil Tool"), "High with the system at Standard");
+
+    pref(&mut h, "uiContrast", json!("system"));
+    run(&mut h, "window.collapseDock", json!({"collapsed": true}));
+    h.frames(1);
+    h.f7();
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the Layers flyout is open");
+    assert_eq!(edge_contrast(&h, "layers"), None, "the open panel's icon with the system at Standard");
+    report_os_contrast(&h.ctx, Contrast::High);
+    h.frames(12);
+    assert!(edged(&h, "layers"), "the open panel's icon with the system at High");
+}
+
 /// The names screen readers read for the toolbars that hold a button named `tool` in the last frame, sorted.
 fn rails_with(h: &Harness, tool: &str) -> Vec<String> {
     use egui::accesskit::{Node, NodeId, Role};

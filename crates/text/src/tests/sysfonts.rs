@@ -40,6 +40,7 @@ fn concurrent_fallback_lookups_all_find_the_installed_face() {
                 .collect();
             workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
         });
+        // test-lint: allow all-unguarded faces holds the answer of each of the 16 workers
         assert!(
             faces.iter().all(|face| face.as_ref().is_some_and(|face| face.family == "Concurrent Sans")),
             "{} of 16 lookups missed the installed face",

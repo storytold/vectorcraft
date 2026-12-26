@@ -1967,10 +1967,11 @@ fn scissors_with_alt_adds_an_anchor_point() {
     assert_eq!(p.anchor_count(), 7);
 }
 
+/// Shift+Alt with the Scissors tool cuts an open path and divides its width profile between the pieces in one undo
+/// step, whatever the stored `scissorsCutWidthProfile` holds.
 #[test]
-fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
+fn scissors_shift_alt_cuts_the_width_profile() {
     let mut s = session();
-    assert!(!s.prefs.scissors_cut_width_profile);
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
@@ -1979,16 +1980,8 @@ fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
     let v = view();
     s.select_tool("scissors", v).unwrap();
     let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
-    // Default off: Alt+Shift behaves like Alt (PenAdd cursor, inserts an anchor without splitting).
-    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::PenAdd);
-    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
-    assert_eq!(paths(&s).len(), 1);
-    assert_eq!(path(&s, id).anchor_count(), 3);
-    s.execute("edit.undo", &json!({})).unwrap();
-    // Enabled: Alt+Shift shows Scissors and splits the width profile.
-    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
-    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    assert_eq!(gesture(&mut s, &[(200.0, 100.0)], alt_shift), 1);
     let ps = paths(&s);
     assert_eq!(ps.len(), 2);
     let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
@@ -2005,12 +1998,17 @@ fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
     let ps = paths(&s);
     assert_eq!(ps.len(), 1);
     assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+    // A stored `false` no longer turns the cut off.
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": false})).unwrap();
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, left_prof.points);
 }
 
 #[test]
 fn scissors_alt_shift_rotates_closed_path_width_profile() {
     let mut s = session();
-    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
     let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -3150,6 +3148,7 @@ fn a_higher_smoothness_leaves_a_smoother_path() {
     };
     let offs: Vec<f64> = [0.0, 25.0, 50.0, 75.0, 100.0].iter().map(|&x| smoothed_jagged_line(json!(x)).1).collect();
     assert!(offs[0] < original, "even 0% refits within Fidelity: {offs:?}, {original} before");
+    assert_eq!(offs.len(), 5);
     assert!(offs.windows(2).all(|w| w[1] < w[0]), "each step up smooths more: {offs:?}");
     assert_eq!(smoothed_jagged_line(json!(null)).0, smoothed_jagged_line(json!(50)).0, "left out is 50%");
 }
@@ -4425,6 +4424,7 @@ fn smooth_drags_again_and_again_along_part_of_an_ellipse_add_no_anchors_or_corne
         smooth_pass(&mut s, &drag);
         let p = path(&s, id);
         let turns = smooth_anchor_turns(&p.subpaths[0]);
+        assert_eq!(turns.len(), p.anchor_count(), "pass {pass}");
         assert!(turns.iter().all(|t| *t < 1.0), "pass {pass} leaves a corner: {turns:?}");
         assert_eq!(p.anchor_count(), *first.get_or_insert(p.anchor_count()), "pass {pass}");
     }
@@ -4686,6 +4686,7 @@ fn rectangular_grid_options_frame_fill_and_skew() {
     let most = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 500, "columnSkew": -500}))));
     let beyond = dividers(&grid(&mut s, CMD, with(&base, json!({"rowSkew": 1e300, "columnSkew": -1e300}))));
     assert_eq!(most, beyond);
+    assert_eq!(most.len(), 6, "{most:?}");
     assert!(most.iter().all(|v| *v > 0.0 && *v < 100.0), "{most:?}");
 }
 

@@ -79,6 +79,10 @@ enum Ref<'a> {
     Family(&'a str),
     /// The font family a dimension draws its label in.
     DimensionFamily(&'a str),
+    /// A brush of the file placed under a key: the key, then the brush's name in that file.
+    PlacedBrush(&'a str, &'a str),
+    /// A placed document's object, and the key its file is held under.
+    Placed(&'a Node, &'a str),
 }
 
 type Visit<'v> = &'v mut dyn FnMut(Ref<'_>);
@@ -111,7 +115,10 @@ fn appearance_refs(a: &Appearance, f: Visit) {
         if let AppearanceItem::Stroke(l) = it
             && let Some(b) = &l.brush
         {
-            f(Ref::Name(Res::Brush, b));
+            f(match &l.brush_placement {
+                Some(key) => Ref::PlacedBrush(key, b),
+                None => Ref::Name(Res::Brush, b),
+            });
         }
     }
 }
@@ -218,7 +225,10 @@ fn node_refs(n: &Node, f: Visit) {
                     f(Ref::ImagePlates(&im.key, link));
                 }
             }
-            NodeKind::PlacedDocument(pl) => f(Ref::Name(Res::Image, &pl.key)),
+            NodeKind::PlacedDocument(pl) => {
+                f(Ref::Name(Res::Image, &pl.key));
+                f(Ref::Placed(m, &pl.key));
+            }
             NodeKind::SymbolInstance { symbol, .. } => f(Ref::Name(Res::Symbol, symbol)),
             NodeKind::Mesh(m) => m.points.iter().for_each(|p| paint_refs(&p.paint(), f)),
             _ => {}
@@ -294,8 +304,20 @@ struct Defs<'a> {
     para_styles: &'a [TextStyleDef],
     brushes: Brushes<'a>,
     graph_designs: &'a [GraphDesign],
+    /// The placed files references are followed into; `None` keeps to the document's own
+    /// definitions, with a placed file's brush looked up in them by its name.
+    placed: Option<PlacedArt<'a>>,
     /// Where each name is defined, built the first time a kind is followed.
     index: DefIndex,
+}
+
+/// The placed files of a document that holds their resources and names the brushes of their strokes
+/// ([`Document::with_placed_art`], [`vectorcraft_brush::with_placed_brushes`]).
+#[derive(Clone, Copy)]
+struct PlacedArt<'a> {
+    doc: &'a Document,
+    /// The art written for a placed document's object; `None` when none of it is.
+    written: &'a dyn Fn(&Node) -> Option<Node>,
 }
 
 /// The positions of a kind's definitions by name.
@@ -359,6 +381,7 @@ impl<'a> Defs<'a> {
             para_styles: &d.para_styles,
             brushes: Brushes::Lazy(d, brushes),
             graph_designs: &d.graph_designs,
+            placed: None,
             index: DefIndex::default(),
         }
     }
@@ -367,6 +390,8 @@ impl<'a> Defs<'a> {
 /// What references lead out of.
 enum Source<'a> {
     Node(&'a Node),
+    /// Art of a placed file or of one of its brushes.
+    Placed(Arc<Node>),
     Appearance(&'a Appearance),
     Attrs(&'a Map<String, Value>),
     Paint(&'a Paint),
@@ -385,6 +410,12 @@ pub(super) struct Used {
     families: BTreeSet<String>,
     /// Those of [`Self::families`] that dimensions name.
     dimension_families: BTreeSet<String>,
+    /// The brushes of placed files followed: (the file's key, the brush's name).
+    placed_brushes: BTreeSet<(String, String)>,
+    /// The keys of the placed files whose art was followed.
+    placed_files: BTreeSet<String>,
+    /// The art of those brushes and files.
+    placed_art: Vec<Arc<Node>>,
 }
 
 type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
@@ -417,6 +448,7 @@ impl Used {
             let mut found = |r: Ref<'_>| self.note(defs, r, &mut todo);
             match src {
                 Source::Node(n) => node_refs(n, &mut found),
+                Source::Placed(n) => node_refs(&n, &mut found),
                 Source::Appearance(a) => appearance_refs(a, &mut found),
                 Source::Attrs(a) => attrs_refs(a, &mut found),
                 Source::Paint(p) => paint_refs(p, &mut found),
@@ -464,6 +496,37 @@ impl Used {
                 self.dimension_families.insert(name.to_lowercase());
                 return;
             }
+            Ref::PlacedBrush(key, name) => {
+                let Some(files) = defs.placed else {
+                    self.note(defs, Ref::Name(Res::Brush, name), todo);
+                    return;
+                };
+                if !self.placed_brushes.insert((key.to_string(), name.to_string())) {
+                    return;
+                }
+                match vectorcraft_brush::placed_brush_with_resources(files.doc, key, name) {
+                    // The stroke takes the document's own brush, as the writers draw it
+                    // ([`vectorcraft_brush::resolve_stroke`]).
+                    Some((_, true)) if !files.doc.holds_placed_resources(key) => self.note(defs, Ref::Name(Res::Brush, name), todo),
+                    Some((brush, _)) => {
+                        for art in brush.art() {
+                            self.follow_placed(art.clone(), todo);
+                        }
+                    }
+                    None => {}
+                }
+                return;
+            }
+            Ref::Placed(node, key) => {
+                if let Some(files) = defs.placed
+                    && !self.placed_files.contains(key)
+                    && let Some(art) = (files.written)(node)
+                {
+                    self.placed_files.insert(key.to_string());
+                    self.follow_placed(art, todo);
+                }
+                return;
+            }
             Ref::Name(res, name) => (res, name),
         };
         let set = self.names.entry(res).or_default();
@@ -491,6 +554,13 @@ impl Used {
             Res::GraphDesign => todo.extend(named(&ix.graph_designs, defs.graph_designs, |g| &g.name, name).map(|g| Source::Node(&g.art))),
             _ => {}
         }
+    }
+
+    /// Keep `art`, a placed file's or that of one of its brushes, and follow it too.
+    fn follow_placed(&mut self, art: Node, todo: &mut Vec<Source<'_>>) {
+        let art = Arc::new(art);
+        self.placed_art.push(art.clone());
+        todo.push(Source::Placed(art));
     }
 
     fn has(&self, r: Res, name: &str) -> bool {
@@ -1142,10 +1212,10 @@ impl<'c> Def<'c> {
 
     /// Call `f` with each named resource it uses, including those its graphs draw with.
     fn each_use(&self, resources: &Defs<'_>, f: &mut dyn FnMut(Res, &str)) {
-        let mut g = |r: Ref<'_>| {
-            if let Ref::Name(res, n) = r {
-                f(res, n);
-            }
+        let mut g = |r: Ref<'_>| match r {
+            Ref::Name(res, n) => f(res, n),
+            Ref::PlacedBrush(_, n) => f(Res::Brush, n),
+            _ => {}
         };
         match self {
             Def::Style(_, s) => attrs_refs(&s.attrs, &mut g),
@@ -1423,6 +1493,19 @@ impl Clipboard {
         Self::with_used(src, &used, &library, nodes)
     }
 
+    /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
+    /// ([`Document::with_placed_art`], [`vectorcraft_brush::with_placed_brushes`]), and the art of the
+    /// placed files that `nodes` and those resources use: the art of each placed document still held
+    /// as an object, as `written` gives it, and that of each brush of a placed file. The resources
+    /// that art uses are gathered too.
+    pub(crate) fn gather_with_placed(src: &Document, nodes: Vec<Node>, written: &dyn Fn(&Node) -> Option<Node>) -> (Self, Vec<Arc<Node>>) {
+        let library = OnceCell::new();
+        let defs = Defs { placed: Some(PlacedArt { doc: src, written }), ..Defs::of(src, &library) };
+        let mut used = Used::of(&defs, &nodes);
+        let art = std::mem::take(&mut used.placed_art);
+        (Self::with_used(src, &used, &library, nodes), art)
+    }
+
     /// `nodes` and the resources of `src` that `used` names (`library`: the brush library of `src`,
     /// read when a brush was used).
     fn with_used(src: &Document, used: &Used, library: &OnceCell<Vec<Brush>>, nodes: Vec<Node>) -> Self {
@@ -1496,6 +1579,7 @@ impl Clipboard {
             para_styles: &self.para_styles,
             brushes: Brushes::Ready(&self.brushes),
             graph_designs: designs,
+            placed: None,
             index: DefIndex::default(),
         }
     }

@@ -98,7 +98,8 @@ tempfile = "3"
 # Agents in the open window (`src/agents.rs`): the ArtCraft Launcher's switch, the link host with its control
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
 # The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
-craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index"] }
+# The user's font library, read only (`font-marks`, `src/font_library.rs`).
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index", "font-marks"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
@@ -123,6 +124,8 @@ rustix = { workspace = true, features = ["std", "process"] }
 rayon-core = "1.13"
 
 [dev-dependencies]
+# The coverage of the faces the web serves, which its build records, for the interface font tests.
+craft-fonts-build = { workspace = true }
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # The path operation errors the untranslated-message report lists.

@@ -136,9 +136,11 @@ pub struct RenderOptions {
     pub smooth_images: bool,
     /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
     /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
-    /// images are. Images stacked on one pixel grid follow their stack's rule either way.
-    /// Import comparison can pair an editable mask with a flattened image; it turns this off
-    /// to sample both representations consistently.
+    /// images are, and so is an image marked [`vectorcraft_doc::NodeExtras::pixelated`]. Images
+    /// stacked on one pixel grid follow their stack's rule either way.
+    /// Import comparison can pair an editable mask with a flattened image, or a pixelated image
+    /// of the page with the layers' image, which isn't marked; it turns this off to sample both
+    /// representations consistently.
     pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
@@ -544,8 +546,13 @@ impl Rendered {
             bits: 1,
             alpha: false,
         };
-        let layout =
-            encode::tiff::Layout { byte_order: encode::tiff::ByteOrder::Little, compression: encode::tiff::Compression::PackBits, ppi, icc: None };
+        let layout = encode::tiff::Layout {
+            byte_order: encode::tiff::ByteOrder::Little,
+            compression: encode::tiff::Compression::PackBits,
+            ppi,
+            icc: None,
+            xmp: None,
+        };
         Ok(("image/tiff", encode::tiff::write(&image, &layout)?))
     }
     /// Encode as JPEG (flattened on white) at `quality` 1..=100.
@@ -554,7 +561,7 @@ impl Rendered {
     }
     /// Encode as lossless WebP.
     pub fn to_webp(&self) -> Result<Vec<u8>, String> {
-        encode::webp(self, None, false)
+        encode::webp(self, None, false, None)
     }
     /// Straight-alpha RGBA at (x, y).
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {

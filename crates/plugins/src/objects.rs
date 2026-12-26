@@ -15,8 +15,8 @@ use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::cmyk::oversized_tiff;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
-    TextKind, TextObject,
+    Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
+    SymbolBoxes, TextKind, TextObject,
 };
 
 use crate::{Error, InputKind, Result};
@@ -187,6 +187,17 @@ pub fn encode(n: &Node) -> Option<Value> {
     Some(o)
 }
 
+/// [`encode`] with what `selection` has picked on the object with Direct Selection, if anything:
+/// `selected: {anchors: [[subpath, anchor], …], segments: [[subpath, segment], …]}`, numbered as in
+/// its `path`.
+pub(crate) fn encode_picked(n: &Node, selection: Option<&Selection>) -> Option<Value> {
+    let mut o = encode(n)?;
+    if let Some(picks) = selection.and_then(|s| picks::selected(n, s)) {
+        o["selected"] = picks;
+    }
+    Some(o)
+}
+
 /// The input document of a filter run: `{"objects": [...]}` for `ids` (paths and compound paths;
 /// others are left out).
 pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
@@ -204,8 +215,53 @@ pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
 /// may list, is an [`Error::Limit`] too. Also returns where those objects are in the input, which
 /// the filter must return as they were ([`decode_output_with`]).
 pub fn encode_input_with(doc: &Document, ids: &[NodeId], kinds: &[InputKind], capacity: usize) -> Result<(Vec<u8>, ReadOnlySpans)> {
-    encode_input_within(doc, ids, kinds, Allowance { input: capacity.saturating_sub(EMPTY_INPUT.len()), ..Allowance::FULL })
+    encode_input_picked(doc, ids, kinds, None, capacity)
 }
+
+/// [`encode_input_with`] with what `selection` has picked on each path and compound path with Direct
+/// Selection, if anything, as its `selected`: `{anchors: [[subpath, anchor], …], segments:
+/// [[subpath, segment], …]}`, numbered as in its `path`. The picks count toward `capacity`: an input
+/// that fits only without them, or that would leave out pixels or text for them, has none and ends
+/// with `"selectedOmitted": true`, which counts toward `capacity` too.
+pub fn encode_input_picked(
+    doc: &Document,
+    ids: &[NodeId],
+    kinds: &[InputKind],
+    selection: Option<&Selection>,
+    capacity: usize,
+) -> Result<(Vec<u8>, ReadOnlySpans)> {
+    let left = Allowance { input: capacity.saturating_sub(EMPTY_INPUT.len()), ..Allowance::FULL };
+    let encoded = encode_input_within(doc, ids, kinds, selection, left);
+    let picked = selection.is_some_and(|s| !s.anchors.is_empty() || !s.segments.is_empty());
+    let short = match &encoded {
+        Ok((bytes, read_only)) => !read_only.is_empty() && lacks_content(bytes),
+        Err(e) => matches!(e, Error::Limit(_)),
+    };
+    if !picked || !short {
+        return encoded;
+    }
+    // Room to say so is kept: without the key, the plug-in would take the objects for whole ones.
+    let left = Allowance { input: left.input.saturating_sub(PICKS_OMITTED.len()), ..left };
+    let Ok((mut bytes, read_only)) = encode_input_within(doc, ids, kinds, None, left) else { return encoded };
+    // Pixels or text left out for another reason are no longer without the picks.
+    let content = |spans: &ReadOnlySpans| spans.values().map(ExactSizeIterator::len).sum::<usize>();
+    if encoded.as_ref().is_ok_and(|(_, with_picks)| content(&read_only) <= content(with_picks)) {
+        return encoded;
+    }
+    bytes.pop();
+    bytes.extend_from_slice(PICKS_OMITTED);
+    bytes.push(b'}');
+    Ok((bytes, read_only))
+}
+
+/// Is an object of input `bytes` without its pixels or some of its text ([`encode_read_only_within`])?
+/// A quote inside a string is escaped, so these keys are not found in one.
+fn lacks_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|s| s.contains(r#""pixelsOmitted":true"#) || s.contains(r#""truncated":true"#))
+}
+
+/// The last member of an input whose objects come without their picks, as they don't fit with them.
+const PICKS_OMITTED: &[u8] = b",\"selectedOmitted\":true";
 
 /// Where each read-only object of an input is in the input's bytes.
 pub type ReadOnlySpans = HashMap<NodeId, Range<usize>>;
@@ -227,9 +283,15 @@ impl Allowance {
     const FULL: Allowance = Allowance { pixels: MAX_INPUT_PIXELS_TOTAL, text: MAX_INPUT_TEXT_TOTAL, input: usize::MAX };
 }
 
-/// [`encode_input_with`] within `left` of the totals. Each object is held only while it is written
+/// [`encode_input_picked`] within `left` of the totals. Each object is held only while it is written
 /// into the input.
-fn encode_input_within(doc: &Document, ids: &[NodeId], kinds: &[InputKind], mut left: Allowance) -> Result<(Vec<u8>, ReadOnlySpans)> {
+fn encode_input_within(
+    doc: &Document,
+    ids: &[NodeId],
+    kinds: &[InputKind],
+    selection: Option<&Selection>,
+    mut left: Allowance,
+) -> Result<(Vec<u8>, ReadOnlySpans)> {
     let mut read_only = HashMap::new();
     let symbols = doc.symbol_boxes();
     let mut out = b"{\"objects\":[".to_vec();
@@ -242,7 +304,7 @@ fn encode_input_within(doc: &Document, ids: &[NodeId], kinds: &[InputKind], mut 
                 Some(o) => (o, true),
                 None => continue,
             },
-            None => match encode(n) {
+            None => match encode_picked(n, selection) {
                 Some(o) => (o, false),
                 None => continue,
             },
@@ -1566,6 +1628,7 @@ pub fn output_geometry(objects: Vec<OutObject>) -> PathData {
     PathData::new(objects.into_iter().filter_map(|o| o.path).flat_map(|p| p.subpaths).collect())
 }
 
+mod picks;
 mod writes;
 
 #[cfg(test)]

@@ -115,6 +115,14 @@ impl Writer<'_> {
         self.opts.profile == Profile::Tiny12
     }
 
+    /// The id of a new `<clipPath>`. The SVG Tiny 1.2 profile keeps clipping paths, with a warning.
+    pub(super) fn clip_path_id(&mut self) -> String {
+        if self.tiny() {
+            self.warn("SVG Tiny 1.2 has no clipping paths: viewers limited to it draw clipped art whole");
+        }
+        self.fresh_id("clip-path")
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
         fmt_num(v, self.decimals)
     }

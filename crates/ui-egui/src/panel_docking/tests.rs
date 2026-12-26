@@ -2013,34 +2013,43 @@ fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
     }
 }
 
-/// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
-/// the Cycle Display Sizes button after the group's tabs.
+/// A click on the icon of a panel with display sizes opens its flyout and leaves the key focus nowhere, so the canvas has
+/// the keys: not on the icon, on the Cycle Display Sizes button at the start of the group's tab strip or on a control of
+/// the panel's body. A click whose press and release come in one frame leaves it nowhere too.
 #[test]
-fn an_icon_flyout_opens_with_the_focus_off_cycle_display_sizes() {
-    let mut h = Harness::new();
-    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
-    h.frames(1);
-    assert!(in_iconic_column(&h.layout(), "transform"));
-    let icon = h.icon("transform").expect("the Transform icon");
-    h.click(icon.center());
-    h.frames(2);
-    assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "the icon opens its flyout");
-    assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
-    let focused = h.focused_node().map(|node| (node.role(), node.label()));
-    assert_eq!(focused, Some((egui::accesskit::Role::CheckBox, Some("Scale Corners"))), "the first enabled control of the body takes the focus");
+fn an_icon_flyout_opened_by_a_click_leaves_the_keys_to_the_canvas() {
+    for one_frame in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+        h.frames(1);
+        assert!(in_iconic_column(&h.layout(), "transform"));
+        let at = h.icon("transform").expect("the Transform icon").center();
+        if one_frame {
+            h.frame(vec![Event::PointerMoved(at)]);
+            h.frame(vec![button(at, true), button(at, false)]);
+        } else {
+            h.click(at);
+        }
+        h.frames(3);
+        assert_eq!(h.app.ui.open_panel.as_deref(), Some("transform"), "one frame {one_frame}: the icon opens its flyout");
+        assert!(h.node_named("Cycle Display Sizes").is_some(), "the flyout's tab strip shows Cycle Display Sizes");
+        let focused = h.ctx.memory(|memory| memory.focused());
+        assert_eq!(focused, None, "one frame {one_frame}: no control has the focus: {:?}", h.focused_node());
+    }
 }
 
 /// A panel the Window menu floats opens tall enough for its content: every control of Asset Export
 /// and Fold Lines, every Image Trace control down to the top of its Advanced section, and every
 /// control 3D and Materials shows for an extruded object, lies between the body's top and bottom,
-/// none scrolled or clipped away.
+/// none scrolled or clipped away. The label of the last of them, the Advanced heading in Image Trace,
+/// is painted whole.
 #[test]
 fn window_menu_floats_open_tall_enough_for_their_content() {
-    for (panel, title, until) in [
-        ("assetExport", "Asset Export", None),
-        ("foldLines", "Fold Lines", None),
-        ("imageTrace", "Image Trace", Some("Advanced")),
-        ("threeD", "3D and Materials", None),
+    for (panel, title, until, last) in [
+        ("assetExport", "Asset Export", None, "Export"),
+        ("foldLines", "Fold Lines", None, "Fold Preview"),
+        ("imageTrace", "Image Trace", Some("Advanced"), "Advanced"),
+        ("threeD", "3D and Materials", None, "Export 3D Object"),
     ] {
         let mut h = Harness::new();
         if panel == "threeD" {
@@ -2082,10 +2091,52 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
             .map(|(node, r)| (node.role(), node.label().map(str::to_owned), *r))
             .collect();
         assert!(outside.is_empty(), "{panel}: controls outside its body {body:?}: {outside:?}");
-        if panel == "threeD" {
-            let export = drawn.iter().any(|(node, _)| node.role() == egui::accesskit::Role::Button && node.label() == Some("Export 3D Object"));
-            assert!(export, "the panel's last button is drawn");
-        }
+        // The accessibility bounds are clipped to the scroll area, so a cut off control passes above: the last label is
+        // compared as it is painted, against its clip.
+        let (text, clip) = painted_text(&h, |text| text == last).unwrap_or_else(|| panic!("{panel}: {last} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{panel}: {last} at {text:?} is cut off at {clip:?}");
+    }
+}
+
+/// At the size 3D and Materials floats at, the Lighting page of an extruded object shows whole, down to the last button,
+/// and the number field of each of its sliders stands on its label's line.
+#[test]
+fn the_three_d_panel_opens_large_enough_for_its_lighting_page() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1200.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.app.run("window.panel", json!({"panel": "threeD"})).unwrap();
+    h.frames(3);
+    let tab = h
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Tab && node.label() == Some("Lighting"))
+        .and_then(|(_, node)| node.bounds())
+        .expect("the Lighting tab is drawn");
+    h.click(pos2((tab.x0 + tab.x1) as f32 / 2.0, (tab.y0 + tab.y1) as f32 / 2.0));
+    h.frames(3);
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area.
+    let text = |label: &str| {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        text
+    };
+    for label in ["Move Light to Back", "Shadows", "Export 3D Object"] {
+        text(label);
+    }
+    for label in ["Intensity", "Rotation", "Height", "Softness", "Ambient Light"] {
+        // With its colon, as the Rotation tab has the same name.
+        let caption = text(&format!("{label}:"));
+        let field = h
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::SpinButton && node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("{label} has a number field"));
+        let line = field.y0 as f32..=field.y1 as f32;
+        assert!(line.contains(&caption.center().y), "{label} at {caption:?} is on the line of its field {field:?}");
+        assert!(caption.right() <= field.x0 as f32, "{label} at {caption:?} is before its field {field:?}");
     }
 }
 

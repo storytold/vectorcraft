@@ -38,11 +38,21 @@ fn a_set_reads_its_actions_and_steps() {
     assert_eq!(names, ["First", "二番目"]);
     let step = |a: usize, s: usize| set.actions[a].steps[s].clone();
     let values = vec![
-        AiaValue { key: Some(1), kind: Some("unit real".into()), value: None },
-        AiaValue { key: None, kind: Some("ustring".into()), value: Some(AiaData::Text(b"a } brace".to_vec())) },
-        AiaValue { key: None, kind: Some("raw".into()), value: None },
+        AiaValue { key: Some(1), kind: Some("unit real".into()), value: Some(AiaData::Real(2.5)), unit: None },
+        AiaValue { key: None, kind: Some("ustring".into()), value: Some(AiaData::Text(b"a } brace".to_vec())), unit: None },
+        AiaValue { key: None, kind: Some("raw".into()), value: None, unit: None },
     ];
-    let join = AiaStep { name: "sample_join".into(), label: Some("Join".into()), on: Some(1), params: 3, values, declared: Some(3), line: 9 };
+    let join = AiaStep {
+        name: "sample_join".into(),
+        label: Some("Join".into()),
+        on: Some(1),
+        first_quadrant: None,
+        show_dialog: None,
+        params: 3,
+        values,
+        declared: Some(3),
+        line: 9,
+    };
     assert_eq!(step(0, 0), join);
     assert_eq!((step(1, 0).name.as_str(), step(1, 0).label.clone(), step(1, 0).on), ("sample)one", None, Some(0)));
     assert_eq!((step(1, 1).label.as_deref(), step(1, 1).on, step(1, 1).line), (Some("Second Step"), None, 39));
@@ -90,13 +100,48 @@ fn recorded_values_come_back_with_their_keys_and_types() {
             {"key": 1952807028, "type": "ustring", "value": "Größe ✓", "bytes": 11},
             {"key": 2003792484, "type": "boolean", "value": 1},
             {"key": 7, "type": "ustring", "value": null, "bytes": 2},
-            {"key": null, "type": "real", "value": null},
+            {"key": null, "type": "real", "value": 4.5},
             {"key": 3, "type": "text", "value": "plain", "bytes": 5},
             {"key": null, "type": null, "value": null},
         ])
     );
     let bad = "/version 3 /action-1 { /event-1 { /parameter-1 { /key 1 /type (ustring) /value [ 3 4142 ] } } }";
     assert_eq!(s.execute("actionSet.read", &json!({ "data": bad })).unwrap()["truncated"], true);
+}
+
+/// A real `/value` comes back as a number with the block's `/unit`; one that is not finite, is
+/// longer than 64 bytes or is another word comes back null, without marking the set truncated.
+/// `firstQuadrant` and `showDialog` are there only when the step sets `/useRulersIn1stQuadrant` and
+/// `/showDialog` to another number than 0.
+#[test]
+fn real_values_come_back_with_their_units() {
+    let long = |n: usize| format!("0.{}", "1".repeat(n));
+    let cases = [
+        ("-12.5".to_string(), json!(-12.5)),
+        (".5".into(), json!(0.5)),
+        ("1.5e2".into(), json!(150.0)),
+        (long(62), json!(1.0 / 9.0)),
+        (long(63), json!(null)),
+        ("1e999".into(), json!(null)),
+        ("inf".into(), json!(null)),
+        ("NaN".into(), json!(null)),
+        ("1.2.3".into(), json!(null)),
+    ];
+    let mut s = Session::new();
+    for (word, want) in cases {
+        let text = format!("/version 3 /action-1 {{ /event-1 {{ /parameter-1 {{ /key 1 /type (unit real) /value {word} /unit 592476268 }} }} }}");
+        let r = s.execute("actionSet.read", &json!({ "data": text })).unwrap();
+        let step = &r["actions"][0]["steps"][0];
+        assert_eq!(step["values"], json!([{"key": 1, "type": "unit real", "value": want, "unit": 592476268}]), "{word}");
+        assert_eq!((&r["truncated"], step.get("firstQuadrant")), (&json!(false), None), "{word}");
+    }
+    for (flag, want) in [(0, None), (1, Some(&json!(true)))] {
+        for (field, name) in [("/useRulersIn1stQuadrant", "firstQuadrant"), ("/showDialog", "showDialog")] {
+            let text = format!("/version 3 /action-1 {{ /event-1 {{ {field} {flag} }} }}");
+            let r = s.execute("actionSet.read", &json!({ "data": text })).unwrap();
+            assert_eq!(r["actions"][0]["steps"][0].get(name), want, "{field} {flag}");
+        }
+    }
 }
 
 /// At most 100,000 recorded values are kept in a set: the others are still counted, so a step's
@@ -111,7 +156,7 @@ fn recorded_values_past_the_cap_are_counted_but_not_kept() {
     assert_eq!(steps().map(|s| s.params).sum::<usize>(), 150_000);
     assert_eq!(steps().map(|s| s.values.len()).sum::<usize>(), 100_000);
     assert_eq!(set.actions[2].steps[0].values.len(), 0);
-    assert_eq!(set.actions[1].steps[49].values[999], AiaValue { key: Some(1), kind: None, value: Some(AiaData::Int(0)) });
+    assert_eq!(set.actions[1].steps[49].values[999], AiaValue { key: Some(1), value: Some(AiaData::Int(0)), ..AiaValue::default() });
 }
 
 /// `actionSet.read` takes exactly one of `path`, `data` and `dataBase64`, and text for the text

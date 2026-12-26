@@ -395,6 +395,125 @@ fn assert_drawn(d: &Document, x: u32, want: [u8; 3]) {
     }
 }
 
+/// A live blend with three steps between a red square and a blue one at `opacity`. All five cover
+/// the middle of a 20 × 20 document.
+fn red_to_blue_blend(d: &mut Document, opacity: f32, knockout: vectorcraft_doc::Knockout) -> Node {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let mut first = rect(Rect::new(0.0, 0.0, 12.0, 20.0), (200.0 / 255.0, 0.0, 0.0));
+    first.id = d.alloc_id();
+    let mut last = rect(Rect::new(8.0, 0.0, 20.0, 20.0), (0.0, 0.0, 200.0 / 255.0));
+    (last.id, last.opacity) = (d.alloc_id(), opacity);
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![first.into(), last.into()], spec: Box::new(spec) });
+    blend.knockout = knockout;
+    blend
+}
+
+/// The translucent steps of a live blend that knocks out are one PDF knockout group, as after
+/// Expand, with the blend's own opacity and blend mode around it. Without knockout the steps show
+/// through each other, and opaque steps need no group.
+#[test]
+fn the_steps_of_a_live_blend_knock_out_as_on_the_canvas() {
+    use vectorcraft_doc::Knockout;
+
+    // The last key's opacity, the blend's knockout, opacity and mode, the color where every step
+    // is, and the knockout groups in the file.
+    let cases = [
+        (0.2, Knockout::On, 1.0, BlendMode::Normal, [204, 204, 244], 1),
+        (0.2, Knockout::On, 0.5, BlendMode::Normal, [230, 230, 250], 1),
+        (0.2, Knockout::On, 1.0, BlendMode::Multiply, [204, 204, 244], 1),
+        (0.2, Knockout::Off, 1.0, BlendMode::Normal, [76, 0, 124], 0),
+        (0.2, Knockout::Neutral, 1.0, BlendMode::Normal, [76, 0, 124], 0),
+        (1.0, Knockout::On, 1.0, BlendMode::Normal, [0, 0, 200], 0),
+    ];
+    for (last, knockout, opacity, mode, want, groups) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let mut blend = red_to_blue_blend(&mut d, last, knockout);
+        (blend.opacity, blend.blend) = (opacity, mode);
+        let expanded = vectorcraft_doc::live::expanded_group(&blend, None);
+        for n in [blend, expanded] {
+            let mut d = d.clone();
+            let case = format!("{} with the last key at {last}, knockout {knockout:?}, {opacity} {mode:?}", n.kind_label());
+            add(&mut d, n);
+            assert_eq!(text(&d).matches("/Ktrue").count(), groups, "{case}");
+            assert_drawn(&d, 10, want);
+        }
+    }
+}
+
+/// A blend that is neutral to knockout knocks out inside a knockout group. The blend is one element
+/// of that group: the art below shows through as much as the steps let it.
+#[test]
+fn a_neutral_live_blend_knocks_out_in_a_knockout_group() {
+    let mut d = Document::new(20.0, 20.0);
+    let blend = red_to_blue_blend(&mut d, 0.2, vectorcraft_doc::Knockout::Neutral);
+    // A fifth blue over the red square.
+    assert_drawn(&knockout_over_red(d, vec![blend]), 10, [160, 0, 40]);
+}
+
+/// A step that is a live object is one element of the blend's knockout group: the pieces of a
+/// Repeat show through each other, and knock out the steps below together.
+#[test]
+fn a_repeat_in_the_steps_of_a_live_blend_is_one_element() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, Knockout, NodeKind, RepeatKind, RepeatSpec};
+
+    let mut d = Document::new(20.0, 20.0);
+    // A half-opaque square and its reflection, one on the other: 75% of the color.
+    let mut mirrored = |opacity: f32| {
+        let mut square = bytes_square(&mut d, [0, 0, 200]);
+        square.opacity = 0.5;
+        let kind = RepeatKind::Mirror { angle: 90.0, center: craft_geom::Point::new(10.0, 10.0) };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![square.into()] }));
+        n.opacity = opacity;
+        std::sync::Arc::new(n)
+    };
+    let children = vec![mirrored(0.5), mirrored(1.0)];
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+    let mut blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::new(spec) });
+    blend.knockout = Knockout::On;
+    add(&mut d, blend);
+    // Each step leaves a quarter of what is below it, and adds 75% of blue at its own opacity (50%,
+    // 75% and 100%): 91.4% in all.
+    assert_drawn(&d, 10, [22, 22, 205]);
+}
+
+/// Steps whose translucency is in their fills look the same drawn over each other, so they need no
+/// knockout group, which could not hold their brushed strokes. A brush whose art multiplies with
+/// what is below it does need the group.
+#[test]
+fn steps_with_translucent_fills_and_brushed_strokes_need_no_knockout_group() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::AppearanceItem;
+
+    for (art_blend, grouped) in [(vectorcraft_color::BlendMode::Normal, false), (vectorcraft_color::BlendMode::Multiply, true)] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut art = bytes_square(&mut d, [0, 0, 0]);
+        art.blend = art_blend;
+        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, size: (1.0, 1.0), ..Default::default() }) }]);
+        let mut blend = red_to_blue_blend(&mut d, 1.0, vectorcraft_doc::Knockout::On);
+        for key in blend.children_mut().unwrap() {
+            let key = std::sync::Arc::make_mut(key);
+            for item in &mut key.appearance.items {
+                if let AppearanceItem::Fill(fill) = item {
+                    fill.opacity = 0.5;
+                }
+            }
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.5);
+            stroke.brush = Some("Dots".into());
+            key.appearance.items.push(AppearanceItem::Stroke(stroke));
+        }
+        add(&mut d, blend);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_BRUSHES), grouped, "{art_blend:?}: {:?}", r.warnings);
+        if !grouped {
+            assert!(!text(&d).contains("/Ktrue"));
+            // Five half-opaque fills over each other.
+            assert_drawn(&d, 10, [49, 8, 161]);
+        }
+    }
+}
+
 /// An element of a knockout group with a partly transparent knockout shape leaves as much of the
 /// art below as its shape lets through, whatever its own opacity, as on the canvas. The elements
 /// below one that paints as its shape need no mask for it.

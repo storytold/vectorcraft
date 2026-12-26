@@ -75,7 +75,7 @@ fn needs_outline_dashes(st: &StrokeLayer) -> bool {
 
 /// Do these pieces of `st` need filled outlines (see [`is_plain`])? Alignment alone doesn't; a
 /// gradient along or across the stroke paints slices clipped to them.
-fn needs_outline(pieces: &StrokePieces, st: &StrokeLayer) -> bool {
+pub(super) fn needs_outline(pieces: &StrokePieces, st: &StrokeLayer) -> bool {
     !pieces.heads.is_empty() || st.profile.is_some() || needs_outline_dashes(st) || st.path_gradient().is_some()
 }
 

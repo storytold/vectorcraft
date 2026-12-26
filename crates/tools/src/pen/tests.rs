@@ -485,6 +485,7 @@ fn sheet(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_
 /// An image over `r`.
 fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
     let xf = craft_geom::Affine::translate((r.x0, r.y0));
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
     let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
     vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
 }
@@ -507,24 +508,48 @@ fn a_join_takes_an_end_under_a_faded_locked_image() {
     assert!(!joins(1.0, Some(50)), "a dimmed image");
 }
 
-/// The art of a template layer covers an end while the view shows template layers. With them hidden, the
-/// end of a path under it is joined.
+/// An image whose pixels are missing covers no end, nor does a filled shape with an opacity mask, which
+/// shows the end where the mask is dark.
+#[test]
+fn a_join_takes_an_end_under_a_missing_image_or_masked_art() {
+    let missing = joins_an_end_under(|d, layer, r| {
+        let image = photo(d, r);
+        d.images.clear();
+        d.insert(Some(layer), 0, image).unwrap();
+    });
+    assert!(missing, "an image without pixels");
+    let masked = |disabled| {
+        joins_an_end_under(|d, layer, r| {
+            let (mut art, dark) = (sheet(d, r), sheet(d, r));
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..vectorcraft_doc::OpacityMask::new(dark, true) }));
+            d.insert(Some(layer), 0, art).unwrap();
+        })
+    };
+    assert!(masked(false), "an opacity mask");
+    assert!(!masked(true), "a disabled opacity mask");
+}
+
+/// The art of a template layer covers an end while the view shows template layers, also with the layer's
+/// Preview off, which draws another layer in outline. With them hidden, the end of a path under it is
+/// joined.
 #[test]
 fn a_join_leaves_an_end_under_a_shown_template_layer() {
-    let joins = |on, hide_templates| {
+    let joins = |on, shown, hide_templates| {
         joins_an_end_in_view(hide_templates, |d, layer, r| {
             let art = photo(d, r);
             d.insert(Some(layer), 0, art).unwrap();
             let n = d.node_mut(layer).unwrap();
             n.locked = true;
-            if let NodeKind::Layer { template, .. } = &mut n.kind {
-                *template = on;
+            if let NodeKind::Layer { template, preview, .. } = &mut n.kind {
+                (*template, *preview) = (on, shown);
             }
         })
     };
-    assert!(!joins(true, false), "a template layer");
-    assert!(joins(true, true), "a hidden template layer");
-    assert!(!joins(false, true), "a locked layer that is not a template");
+    assert!(!joins(true, true, false), "a template layer");
+    assert!(!joins(true, false, false), "a template layer with Preview off");
+    assert!(joins(true, true, true), "a hidden template layer");
+    assert!(!joins(false, true, true), "a locked layer that is not a template");
+    assert!(joins(false, false, false), "a layer in outline");
 }
 
 /// In a knockout group, a half-transparent shape erases what is below it in that group, so it covers an
@@ -787,6 +812,124 @@ fn alt_pressed_mid_drag_keeps_the_incoming_handle() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 440.0).with_mods(alt));
     let drag = PointerEvent::new(PointerKind::Drag, 340.0, 440.0).with_mods(alt);
     assert_eq!(handles(t.pointer(&cx, &drag)), (json!([300.0, 440.0]), json!([340.0, 440.0])));
+}
+
+/// The incoming and outgoing handles that the preview `acts` gives the anchor being placed.
+fn placed_handles(acts: &[Action]) -> (Point, Point) {
+    let anchor = match acts {
+        [Action::Preview(c, v)] if c == "path.create" => &v["anchors"][0],
+        [Action::Preview(c, v)] if c == "path.appendAnchor" => v,
+        other => panic!("not an anchor preview: {other:?}"),
+    };
+    let at = |key: &str| Point::new(anchor[key][0].as_f64().unwrap(), anchor[key][1].as_f64().unwrap());
+    (at("in"), at("out"))
+}
+
+const CMD: Mods = Mods { shift: false, alt: false, cmd: true, ctrl: false, space: false };
+
+/// #3851: Cmd/Ctrl pressed while a drag places an anchor keeps the incoming handle, and only the
+/// length of the outgoing one follows the pointer, on the first anchor of a path and on a later one.
+#[test]
+fn cmd_pressed_mid_drag_changes_the_length_of_the_outgoing_handle_alone() {
+    let (empty, none) = (vectorcraft_doc::Document::new(800.0, 800.0), Selection::default());
+    let (d, _, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 300.0)], false));
+    let p = paint();
+    for (cx, mut t) in [(plain(&empty, &none, &p), PenTool::default()), (plain(&d, &s, &p), PenTool { drawing: true, ..PenTool::default() })] {
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 400.0, 420.0));
+        let mut drag = |x: f64, y: f64, m: Mods| {
+            let handles = placed_handles(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y).with_mods(m)));
+            let out = handles.1 - Point::new(400.0, 420.0);
+            assert_eq!(t.readout(&cx), drag_readout(out.x, out.y), "the Info panel shows the handle drawn");
+            handles
+        };
+        let incoming = Point::new(350.0, 420.0);
+        assert_eq!(drag(450.0, 420.0, Mods::default()), (incoming, Point::new(450.0, 420.0)));
+        assert_eq!(drag(480.0, 420.0, CMD), (incoming, Point::new(480.0, 420.0)), "longer");
+        assert_eq!(drag(430.0, 500.0, CMD), (incoming, Point::new(430.0, 420.0)), "in line, off the pointer");
+        let shift = Mods { shift: true, ..CMD };
+        assert_eq!(drag(480.0, 450.0, shift), (incoming, Point::new(480.0, 420.0)), "Shift changes nothing");
+        // Back over the anchor, the outgoing handle retracts instead of crossing to the other side.
+        assert_eq!(drag(370.0, 420.0, CMD), (incoming, Point::new(400.0, 420.0)));
+        assert_eq!(drag(460.0, 420.0, CMD), (incoming, Point::new(460.0, 420.0)), "out again");
+        // Alt has the say while both are held; letting it go takes the outgoing handle back in line.
+        let both = Mods { alt: true, ..CMD };
+        assert_eq!(drag(400.0, 480.0, both), (incoming, Point::new(400.0, 480.0)));
+        assert_eq!(drag(440.0, 480.0, CMD), (incoming, Point::new(440.0, 420.0)));
+        // Without it the handles mirror each other again.
+        assert_eq!(drag(400.0, 450.0, Mods::default()), (Point::new(400.0, 390.0), Point::new(400.0, 450.0)));
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 400.0, 450.0)), vec![Action::Commit]);
+    }
+}
+
+/// Cmd/Ctrl or Alt down before the drag has pulled a handle out: the handles start at the anchor
+/// pressed, not where an earlier drag left them. Cmd/Ctrl has no line to keep, so they mirror each
+/// other; Alt leaves the incoming one retracted.
+#[test]
+fn a_modifier_down_before_the_first_handle_starts_at_the_new_anchor() {
+    let (d, s, p) = (vectorcraft_doc::Document::new(500.0, 500.0), Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let at = Point::new(300.0, 200.0);
+    let place = |m: Mods, to: [Point; 2]| {
+        let mut t = PenTool::default();
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 100.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 150.0, 100.0));
+        t.deactivate(&cx);
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        to.map(|q| placed_handles(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, q.x, q.y).with_mods(m))))
+    };
+    let to = [Point::new(310.0, 200.0), Point::new(300.0, 240.0)];
+    assert_eq!(place(CMD, to), [(Point::new(290.0, 200.0), to[0]), (Point::new(300.0, 160.0), to[1])]);
+    assert_eq!(place(Mods { alt: true, ..Mods::default() }, to), [(at, to[0]), (at, to[1])]);
+}
+
+/// Cmd/Ctrl let go and pressed again with no drag in between keeps the handles shaped by then.
+#[test]
+fn cmd_pressed_again_between_two_drags_keeps_the_incoming_handle() {
+    let (d, s, p) = (vectorcraft_doc::Document::new(500.0, 500.0), Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let mut t = PenTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
+    // Down before a handle was out: the two mirror each other.
+    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 220.0, 200.0).with_mods(CMD));
+    assert_eq!(placed_handles(&acts), (Point::new(180.0, 200.0), Point::new(220.0, 200.0)));
+    t.pointer_cmd_released();
+    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 200.0).with_mods(CMD));
+    assert_eq!(placed_handles(&acts), (Point::new(180.0, 200.0), Point::new(260.0, 200.0)));
+}
+
+/// Alt pressed and let go while Cmd/Ctrl stays down is no new press of Cmd/Ctrl: handles that mirrored
+/// each other because none was out go on doing so, until Cmd/Ctrl itself is let go, with Alt held or not.
+#[test]
+fn alt_let_go_while_cmd_stays_down_keeps_the_handles_mirrored() {
+    let (d, s, p) = (vectorcraft_doc::Document::new(500.0, 500.0), Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let mut t = PenTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
+    let mut drag = |x: f64, y: f64, m: Mods| placed_handles(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, x, y).with_mods(m)));
+    let alt = Mods { alt: true, ..Mods::default() };
+    let both = Mods { alt: true, ..CMD };
+    let incoming = Point::new(180.0, 200.0);
+    assert_eq!(drag(220.0, 200.0, CMD), (incoming, Point::new(220.0, 200.0)), "no handle was out");
+    assert_eq!(drag(200.0, 240.0, both), (incoming, Point::new(200.0, 240.0)), "Alt keeps the incoming handle");
+    assert_eq!(drag(200.0, 260.0, CMD), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)), "still mirrored");
+    // Cmd/Ctrl let go and pressed again under Alt is a new press: the incoming handle stays.
+    assert_eq!(drag(200.0, 260.0, both), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)));
+    assert_eq!(drag(200.0, 260.0, alt), (Point::new(200.0, 140.0), Point::new(200.0, 260.0)));
+    assert_eq!(drag(240.0, 280.0, CMD), (Point::new(200.0, 140.0), Point::new(200.0, 280.0)));
+}
+
+/// Space with Cmd/Ctrl held moves the anchor with both handles, their lengths kept.
+#[test]
+fn space_moves_an_anchor_with_handles_of_unequal_length() {
+    let (d, s, p) = (vectorcraft_doc::Document::new(500.0, 500.0), Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let mut t = PenTool::default();
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 200.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 220.0, 200.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 280.0, 200.0).with_mods(CMD));
+    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 290.0, 230.0).with_mods(Mods { space: true, ..CMD }));
+    assert_eq!(placed_handles(&acts), (Point::new(190.0, 230.0), Point::new(290.0, 230.0)));
 }
 
 #[test]

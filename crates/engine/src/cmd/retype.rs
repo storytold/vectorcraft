@@ -166,8 +166,15 @@ fn type_can_paint(ap: &Appearance) -> bool {
 }
 
 /// The faces to match against: the families in `fonts`, the document's fonts, the faces earlier
-/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face.
-fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vectorcraft_text::FontFace>> {
+/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face. With
+/// `script`, those a search limited to it compares alone, and no family it does not read is loaded.
+fn candidate_faces(
+    db: &FontDb,
+    d: &Document,
+    fonts: &[String],
+    script: Option<vectorcraft_text::retype::Script>,
+) -> Vec<Arc<vectorcraft_text::FontFace>> {
+    let compared = |f: &vectorcraft_text::FontFace| script.is_none_or(|s| s.compares(f));
     let mut families: Vec<String> = fonts.iter().take(MAX_FONT_PARAMS).cloned().collect();
     d.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -181,12 +188,16 @@ fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vecto
     let cap = vectorcraft_text::retype::MAX_FACES;
     let mut faces = vec![];
     'families: for f in &families {
+        if script.is_some_and(|s| !s.reads(db, f)) {
+            continue;
+        }
         for style in db.styles(f) {
             // No more faces are loaded than the index takes.
             if faces.len() >= cap {
                 break 'families;
             }
             if let Some(face) = db.face(f, &style)
+                && compared(&face)
                 && !faces.iter().any(|k: &Arc<vectorcraft_text::FontFace>| k.id() == face.id())
             {
                 faces.push(face);
@@ -198,7 +209,7 @@ fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vecto
         if faces.len() >= cap {
             break;
         }
-        if !faces.iter().any(|k| k.id() == face.id()) {
+        if compared(&face) && !faces.iter().any(|k| k.id() == face.id()) {
             faces.push(face);
         }
     }
@@ -2123,7 +2134,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     let search_installed = installed::wanted(C, p)?;
     let roots = selected_roots(s)?;
     let traced = installed::traced(s, &roots, threshold);
-    let handed = installed::handed(s);
+    let handed = installed::handed(s, None);
     let db = FontDb::global();
     let system_layout = s.doc()?.doc.setup.system_layout;
     let (lines, unmatched, letters_unmatched, not_read, truncated, installed) = {
@@ -2157,7 +2168,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         let near = tolerance > 0.0 || (image_tolerance > 0.0 && pieces.iter().any(|pc| pc.image.is_some()));
         // Nothing to match (every shape stays an outline): no font is read.
         let keyed = !(wanted.is_empty() && near_wanted.is_empty());
-        let cands = if keyed { candidate_faces(db, d, &fonts) } else { vec![] };
+        let cands = if keyed { candidate_faces(db, d, &fonts, None) } else { vec![] };
         let mut compared: Vec<u32> = cands.iter().map(|f| f.id()).collect();
         let build = |faces: Vec<Arc<vectorcraft_text::FontFace>>| {
             if keyed { RetypeIndex::build_near(db, faces, &wanted, &near_wanted) } else { RetypeIndex::default() }

@@ -849,6 +849,7 @@ mod tests {
             true
         });
         let Paint::Gradient(g) = g else { panic!("a gradient") };
+        assert_eq!(g.gradient.stops.len(), 2);
         assert!(g.gradient.stops.iter().all(|s| s.swatch.as_deref() == Some("Ink") && s.tint == 0.5));
     }
 
@@ -877,6 +878,7 @@ mod tests {
         let mut p = Paint::Gradient(Box::new(GradientPaint::new(stale)));
         assert!(p.map_links(&mut |_, _, _| false));
         let Paint::Gradient(pp) = &p else { panic!("a gradient") };
+        assert_eq!(pp.gradient.stops.len(), 2);
         assert!(pp.gradient.stops.iter().all(|s| s.plates.is_none()));
     }
 

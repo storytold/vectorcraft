@@ -703,6 +703,7 @@ mod tests {
             t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 10.0, 10.0));
             assert!(!t.claims_key(&cx, key('f')), "{id}: no drag yet");
             t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 60.0, 40.0));
+            // test-lint: allow all-unguarded the 4 letters written here
             assert!("fvxc".chars().all(|c| t.claims_key(&cx, key(c))), "{id}");
             assert!(!t.claims_key(&cx, key('e')), "{id}");
             let skews = |a: Vec<Action>| match &a[..] {

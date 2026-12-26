@@ -416,8 +416,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Include the font scan's counts and any selection warning in the copy report.
-fn include_rescan_result(out: &mut Value, r: &Value) {
+/// Include the font scan's counts and any selection warning in the report of a command that added or removed fonts.
+pub(crate) fn include_rescan_result(out: &mut Value, r: &Value) {
     out["families"] = r["families"].clone();
     out["faces"] = r["faces"].clone();
     if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {

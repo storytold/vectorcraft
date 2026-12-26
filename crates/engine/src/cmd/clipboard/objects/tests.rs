@@ -234,6 +234,69 @@ fn an_end_arrowhead_on_a_named_subpath_pastes_as_its_fallback() {
     }
 }
 
+/// A stroke's weight, miter limit and dashes paste within the ranges a document takes.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), 2.0 * max);
+    stroke.miter_limit = 9000.0;
+    stroke.dash = Some(Dash { pattern: vec![2.0 * max, 2.0], offset: 0.0, align_corners: false });
+    let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+    let (back, _) = round_trip(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+    let st = back.nodes[0].appearance.stroke().expect("a stroke");
+    assert_eq!((st.width, st.miter_limit), (max, 500.0));
+    assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(vec![max, 2.0]));
+}
+
+/// A stroke's numbers are kept in range at the size the stroke pastes at, after the scale of its
+/// object's transform.
+#[test]
+fn a_pasted_strokes_numbers_are_kept_in_range_at_its_objects_scale() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (length, scale, want) in [(3.0, 2.0, [6.0, 4.0]), (0.5 * max, 4.0, [max, 8.0]), (2.0 * max, 0.25, [0.5 * max, 0.5])] {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 0.5)), length);
+        stroke.dash = Some(Dash { pattern: vec![length, 2.0], offset: 0.0, align_corners: false });
+        let n = path(1, line((0.0, 0.0), (100.0, 0.0)), vec![AppearanceItem::Stroke(stroke)]);
+        let mut payload = to_objects(&Clipboard { nodes: vec![n], ..Clipboard::default() });
+        payload.nodes[0].transform = Some(Affine::scale(scale));
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let st = back.nodes[0].appearance.stroke().expect("a stroke");
+        assert_eq!(st.width, want[0], "{length} at {scale}");
+        assert_eq!(st.dash.as_ref().map(|d| d.pattern.clone()), Some(want.to_vec()), "{length} at {scale}");
+    }
+}
+
+/// A character stroke's weight pastes within the range the style commands take.
+#[test]
+fn a_pasted_character_strokes_weight_is_kept_in_range() {
+    let max = vectorcraft_doc::MAX_COORD;
+    for (weight, want) in [(2.0, 2.0), (2.0 * max, max), (-3.0, 0.0)] {
+        let mut attrs = CharAttrs::new(FontId(0), 12.0);
+        attrs.stroke_width = weight;
+        let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
+        payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
+        payload.stories =
+            vec![Story { text: "Ink".into(), paragraphs: vec![Paragraph::default()], runs: vec![Run::new(3, attrs)], frames: vec![CoId(1)] }];
+        let corners = [(0.0, 0.0), (80.0, 0.0), (80.0, 40.0), (0.0, 40.0)];
+        let path = vec![SubPath::new(corners.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true)];
+        payload.nodes = vec![CoNode::new(CoId(1), CoKind::Text(Text::new(StoryId(0), Frame::Area { path })))];
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let mut styles = vec![];
+        for n in &clip.nodes {
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    styles.extend(t.runs.iter().map(|r| r.style.clone()));
+                }
+            });
+        }
+        let [style] = &styles[..] else { panic!("one run: {styles:?}") };
+        assert_eq!(style.stroke_width, want);
+        assert_eq!(style.check_ranges(|key| key == "stroke_width"), Ok(()), "{weight}");
+    }
+}
+
 /// A contour gradient, which no gradient shape of the format draws, pastes as its fallback and the
 /// report names it.
 #[test]
@@ -1089,6 +1152,32 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     back.nodes[0].walk(&mut |c| texts += usize::from(matches!(c.kind, NodeKind::Text(_))));
     assert_eq!(texts, 0);
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// Written with the format's core kinds only, flat type holds the art of its inline graphics, except
+/// in a clipping path, where they are no part of the region.
+#[test]
+fn type_in_core_kinds_holds_its_inline_graphics() {
+    let (mut s, _, _) = in_perspective();
+    let text = NodeId(s.execute("text.create", &json!({"x": 40, "y": 100, "text": "HI", "size": 48})).unwrap()["id"].as_u64().unwrap());
+    let paths = |s: &crate::Session, clipping: bool| {
+        let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+        let resources = Clipboard { nodes: vec![], ..clip.clone() };
+        let mut w = super::write::Writer::new(&resources, usize::MAX);
+        w.clipping = clipping;
+        let mut lost = vec![];
+        let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
+        let mut payload = w.payload().unwrap();
+        payload.nodes = vec![node];
+        let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+        let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+        let mut paths = 0;
+        back.nodes[0].walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })));
+        paths
+    };
+    let letters = paths(&s, false);
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 2, "symbol": "Box"})).unwrap();
+    assert_eq!((paths(&s, false), paths(&s, true)), (letters + 1, letters));
 }
 
 /// `clip_path` clipping `art`, in a group `id`.

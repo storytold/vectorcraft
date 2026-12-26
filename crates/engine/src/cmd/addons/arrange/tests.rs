@@ -194,6 +194,7 @@ fn offset_chains_pixel_aligned_objects_from_where_they_snap() {
     s.execute("addon.arrange.offset", &json!({"gap": 0.25})).unwrap();
     let b: Vec<Rect> = ids.iter().map(|i| bounds(&s, *i)).collect();
     let gaps: Vec<f64> = b.windows(2).map(|w| w[1].x0 - w[0].x1).collect();
+    assert_eq!(gaps.len(), 3, "{gaps:?}");
     assert!(gaps.iter().all(|g| *g < 2.0), "they moved together: {gaps:?}");
     // Each one starts from where the one before it snapped to, so every gap is the same.
     assert!(gaps.iter().all(|g| (g - gaps[0]).abs() < 1e-6), "{gaps:?}");

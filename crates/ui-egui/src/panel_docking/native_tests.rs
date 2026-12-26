@@ -21,6 +21,8 @@ const ORIGIN: Pos2 = pos2(100.0, 50.0);
 struct Window {
     /// Desktop rect of its content.
     rect: Rect,
+    /// The physical pixels per point of the display it is on.
+    scale: f32,
     tool_window: Option<bool>,
     resizable: Option<bool>,
     events: Vec<Event>,
@@ -73,16 +75,16 @@ struct Host {
 
 impl Host {
     fn infos(&self) -> egui::ViewportIdMap<egui::ViewportInfo> {
-        let info = |id: ViewportId, rect: Rect| egui::ViewportInfo {
+        let info = |id: ViewportId, rect: Rect, scale: f32| egui::ViewportInfo {
             inner_rect: Some(rect),
             outer_rect: Some(rect),
             focused: Some(self.focus == id),
-            native_pixels_per_point: Some(1.0),
+            native_pixels_per_point: Some(scale),
             ..Default::default()
         };
-        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
+        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()), 1.0)))
             .chain(self.windows.iter().map(|(id, w)| {
-                let mut info = info(*id, w.rect);
+                let mut info = info(*id, w.rect, w.scale);
                 info.minimized = Some(w.minimized);
                 if w.close_requested {
                     info.events.push(egui::ViewportEvent::Close);
@@ -122,6 +124,7 @@ impl Host {
             let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
             host.windows.entry(id).or_insert_with(|| Window {
                 rect,
+                scale: 1.0,
                 tool_window: builder.tool_window,
                 resizable: builder.resizable,
                 events: Vec::new(),
@@ -244,7 +247,7 @@ impl Harness {
         full
     }
 
-    fn frames(&mut self, n: usize) {
+    pub(crate) fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame(vec![]);
         }
@@ -292,9 +295,53 @@ impl Harness {
         self.ctx.clone()
     }
 
-    /// One frame with `events` sent to the native window `viewport`.
-    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) {
-        frame_in(self, viewport, events);
+    /// One frame with `events` sent to the window `viewport`: the main window's output.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) -> egui::FullOutput {
+        if viewport == ViewportId::ROOT { self.main_frame(events) } else { frame_in(self, viewport, events) }
+    }
+
+    /// Gives the window `viewport` the keyboard, which brings it to the front.
+    pub(crate) fn focus_window(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().focus = viewport;
+    }
+
+    /// Puts the native window `viewport` at `rect`, in its own points, on a display with `scale` pixels per point.
+    pub(crate) fn place(&mut self, viewport: ViewportId, rect: Rect, scale: f32) {
+        let mut host = self.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).expect("the window is open");
+        (window.rect, window.scale) = (rect, scale);
+    }
+
+    /// Minimizes the native window `viewport`.
+    pub(crate) fn minimize(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.get_mut(&viewport).expect("the window is open").minimized = true;
+    }
+
+    /// Takes the closed native window `viewport` off the desktop.
+    pub(crate) fn forget(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.remove(&viewport).expect("the window was open");
+    }
+
+    /// Where the content of the window `viewport` starts on the desktop, in its own points, and its pixels per point.
+    fn origin(&self, viewport: ViewportId) -> (Pos2, f32) {
+        if viewport == ViewportId::ROOT {
+            return (ORIGIN, 1.0);
+        }
+        let host = self.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.rect.min, window.scale)
+    }
+
+    /// The desktop pixel at the point `at` of the window `viewport`.
+    pub(crate) fn pixel_at(&self, viewport: ViewportId, at: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        (min + at.to_vec2()) * scale
+    }
+
+    /// The desktop pixel `pixel` in the points of the window `viewport`.
+    pub(crate) fn point_in(&self, viewport: ViewportId, pixel: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        pixel / scale - min.to_vec2()
     }
 
     /// One frame with the focus on `control` in the window `viewport`.
@@ -1728,6 +1775,42 @@ fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_fo
             assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
         }
     }
+}
+
+/// The Image Map list of a floating Attributes panel stays open while the focus settles after it opens: its popup
+/// window has the focus for a frame, no window of the app has it for two, and then the popup window has it again
+/// (#14289). A click on Rectangle then sets the object's image map.
+#[test]
+fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    let image_map = |h: &Harness| h.app.session.attributes_info().image_map;
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::None), "the object starts without an image map");
+    let viewport = h.float("attributes");
+    h.frames(2);
+    let at = h.control(viewport, Role::ComboBox, "Image Map").center();
+    let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(1);
+    let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+    let popup = popup.expect("the Image Map list shows in a popup window");
+    for (focus, frames) in [(popup, 1), (ViewportId::from_hash_of("another app"), 2), (popup, 12)] {
+        h.host.borrow_mut().focus = focus;
+        h.frames(frames);
+    }
+    let shown = {
+        let host = h.host.borrow();
+        host.windows[&popup].drawn_in == host.main_frames
+    };
+    assert!(shown, "the list is still open after the focus settled");
+    let rectangle = h.control(popup, Role::ListBoxOption, "Rectangle").center();
+    frame_in(&mut h, popup, vec![Event::PointerMoved(rectangle), button(rectangle, true)]);
+    frame_in(&mut h, popup, vec![button(rectangle, false)]);
+    h.frames(2);
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

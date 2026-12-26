@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{Node, NodeKind, TextKind, TextObject};
 use vectorcraft_text::TextLayout;
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
@@ -247,6 +247,39 @@ fn direct_selection_marquee_selects_frame_anchors() {
     // A click on empty canvas deselects; the arrow keys are then no longer the tool's.
     drag(&mut s, "directSelection", Point::new(600.0, 500.0), Point::new(600.0, 500.0));
     assert!(!s.tool_claims_key(ToolKey::Left, v));
+}
+
+/// A frame corner Shift-clicked beside a selected ruler guide moves with the guide, in one step, by
+/// the arrow keys and by a drag, as a path's anchors do; without `guides` the guide stays.
+#[test]
+fn a_frame_corner_picked_beside_a_guide_moves_with_the_guide() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 120.0, 40.0, STORY);
+    s.execute("guide.add", &json!({"vertical": true, "pos": 500})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    let guide = |s: &Session| s.doc().unwrap().doc.ruler_guides()[0].pos;
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 160.0, 80.0).with_mods(Mods { shift: true, ..Mods::default() }), v).unwrap();
+    }
+    assert_eq!((s.doc().unwrap().selection.objects.as_slice(), super::selected_guides(&s)), ([id].as_slice(), vec![0]));
+    let n = undo_len(&s);
+    s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+    assert_eq!((undo_len(&s), last_step(&s).as_str()), (n + 1, "Reshape Type Area"));
+    let moved = |x: f64, y: f64| vec![Point::ZERO, Point::new(120.0, 0.0), Point::new(x, y), Point::new(0.0, 40.0)];
+    assert_eq!((corners(&s, id), guide(&s)), (moved(121.0, 40.0), 501.0));
+    drag(&mut s, "directSelection", Point::new(161.0, 80.0), Point::new(181.0, 100.0));
+    assert_eq!(undo_len(&s), n + 2, "one step");
+    assert_eq!((corners(&s, id), guide(&s)), (moved(141.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0})).unwrap();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0, 2]], "dx": 4, "dy": 0, "guides": "yes"})).unwrap_err();
+    assert_eq!((corners(&s, id), guide(&s)), (moved(145.0, 60.0), 521.0));
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!((corners(&s, id), guide(&s)), (moved(120.0, 40.0), 500.0));
 }
 
 /// `text.reshapeArea` with `items` moves several frames' anchors in one step, and fails whole.
@@ -557,4 +590,303 @@ fn a_handle_resize_moves_the_type_path_gradient_without_scaling_characters() {
     assert_eq!(after.runs, before.runs);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(text(&s, id), before);
+}
+
+/// The type a click at `p` hits and the types a small marquee around it touches, which agree.
+fn picked(d: &Document, p: Point) -> Option<NodeId> {
+    let hit = vectorcraft_doc::hit::hit_test(d, p, Default::default()).map(|h| h.leaf);
+    let touched = vectorcraft_doc::hit::marquee(d, Rect::from_center_size(p, (1.0, 1.0)), None, true);
+    assert_eq!(touched, hit.into_iter().collect::<Vec<_>>(), "a marquee as a click at {p:?}");
+    hit
+}
+
+/// The box, in the document, of the glyph that starts at byte `at`.
+fn glyph_box(t: &TextObject, at: usize) -> Rect {
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let glyph = layout.glyphs.iter().find(|g| g.byte == at).unwrap();
+    t.xf.transform_rect_bbox(craft_geom::Shape::bounding_box(&glyph.outline))
+}
+
+/// Letters above the frame of area type are picked line by line: the blank canvas past the end of a
+/// short first line passes to the art behind, though the next line runs farther, and with a tight
+/// leading the letters of the next line that reach above the frame there are picked.
+#[test]
+fn letters_above_the_frame_are_picked_as_far_as_their_line_goes() {
+    for (leading, next_line_reaches_up) in [(48.0, false), (20.0, true)] {
+        let mut s = session();
+        let at = json!({"x": 100, "y": 200, "size": 40, "area": {"width": 400, "height": 200}, "text": "H\nHHHHHH"});
+        let id = id_of(&s.execute("text.create", &at).unwrap());
+        s.execute("text.setStyle", &json!({"ids": [id.0], "leading": leading})).unwrap();
+        s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+        let t = text(&s, id);
+        let (first, last) = (glyph_box(&t, 0), glyph_box(&t, 7));
+        let frame_top = t.bounds().unwrap().y0;
+        assert!((first.y1 - frame_top).abs() < 1.0, "setup: the first line stands on the frame's top edge");
+        assert_eq!(last.y0 < frame_top - 5.0, next_line_reaches_up, "setup: the second line's letters");
+
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(picked(d, Point::new(first.center().x, first.y0 + 1.0)), Some(id), "leading {leading}: on the first line");
+        let past = Point::new(last.center().x, frame_top - 5.0);
+        assert_eq!(picked(d, past), next_line_reaches_up.then_some(id), "leading {leading}: past its end");
+        if next_line_reaches_up {
+            // The caret goes to the letter clicked, not to the end of the line above it.
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            assert!(vectorcraft_text::hit_byte(&layout, t.xf.inverse() * past) >= 7, "in the second line");
+        }
+    }
+}
+
+/// A letter above the frame is picked on its own stroke, the mitered corner included, and not past
+/// its edge because of a wide stroke on another line.
+#[test]
+fn letters_above_the_frame_are_picked_on_their_own_stroke() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 200, "size": 40, "area": {"width": 400, "height": 300}, "text": "H\nHHHHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [id.0], "leading": 150})).unwrap();
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut plain = text(&s, id);
+    let style = plain.runs[0].style.clone();
+    plain.runs = vec![vectorcraft_doc::TextRun::new("H\n", style.clone()), vectorcraft_doc::TextRun::new("HHHHHH", style)];
+    let letter = glyph_box(&plain, 0);
+    let beside = Point::new(letter.x1 + 20.0, letter.center().y);
+    let corner = Point::new(letter.x0 - 25.0, letter.y0 - 25.0);
+    assert!(beside.y < plain.bounds().unwrap().y0 - 5.0, "setup: above the frame");
+    for (stroked_run, on_stroke) in [(0, true), (1, false)] {
+        let mut t = plain.clone();
+        t.runs[stroked_run].style.stroke = Paint::solid(Color::BLACK);
+        t.runs[stroked_run].style.stroke_width = 60.0;
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(picked(&d, beside), on_stroke.then_some(type_id), "beside the letter, stroke on run {stroked_run}");
+        assert_eq!(picked(&d, corner), on_stroke.then_some(type_id), "off its corner, stroke on run {stroked_run}");
+    }
+}
+
+/// A letter above the frame is picked on an outward contour gradient that fills it, and not past its
+/// edge because of such a fill on another line.
+#[test]
+fn letters_above_the_frame_are_picked_on_their_own_contour_fill() {
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 200, "size": 40, "area": {"width": 400, "height": 300}, "text": "H\nHHHHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.setStyle", &json!({"ids": [id.0], "leading": 150})).unwrap();
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut plain = text(&s, id);
+    let style = plain.runs[0].style.clone();
+    plain.runs = vec![vectorcraft_doc::TextRun::new("H\n", style.clone()), vectorcraft_doc::TextRun::new("HHHHHH", style)];
+    let letter = glyph_box(&plain, 0);
+    let beside = Point::new(letter.x1 + 20.0, letter.center().y);
+    let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { distance: 30.0, direction: ContourDirection::Outward });
+    let fill = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }));
+    for (filled_run, on_fill) in [(0, true), (1, false)] {
+        let mut t = plain.clone();
+        t.runs[filled_run].style.fill = fill.clone();
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(picked(&d, beside), on_fill.then_some(type_id), "contour fill on run {filled_run}");
+    }
+}
+
+/// The miter spike at an acute corner of a letter above the frame, which reaches past the box of the
+/// letter and its stroke, is picked by a click, a marquee and a loop, also in turned type and on type
+/// placed by an uneven scale. The blank canvas as far out below the spike is not.
+#[test]
+fn miter_spikes_of_letters_above_the_frame_are_picked_where_they_paint() {
+    use craft_geom::kurbo::{self, Shape};
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let at = json!({"x": 300, "y": 300, "size": 40, "area": {"width": 400, "height": 200}, "text": "V"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut t = text(&s, id);
+    let style = &mut t.runs[0].style;
+    (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 100.0);
+
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let outline = &layout.glyphs[0].outline;
+    let letter = outline.bounding_box();
+    let pen = kurbo::Stroke::new(100.0).with_join(kurbo::Join::Miter).with_miter_limit(10.0);
+    let painted = kurbo::stroke(outline.iter(), &pen, &kurbo::StrokeOpts::default(), 0.01);
+    let spike = Point::new(letter.x0 - 60.0, letter.y0 - 48.0);
+    let below = Point::new(spike.x, letter.y1 - 2.0);
+    assert_ne!(painted.winding(spike), 0, "setup: the spike paints 60 pt left of the letter");
+    assert_eq!(painted.winding(below), 0, "setup: blank below it");
+
+    let origin = t.xf.translation();
+    let quarter_turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    for (turn, what) in [(Affine::IDENTITY, "upright"), (quarter_turn, "turned"), (Affine::scale_non_uniform(1.0, 2.0), "stretched")] {
+        let xf = Affine::translate(origin) * turn;
+        let mut d = Document::new(800.0, 800.0);
+        let type_id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(TextObject { xf, ..t.clone() })))).unwrap();
+        assert_eq!(picked(&d, xf * spike), Some(type_id), "{what}: on the spike");
+        assert_eq!(picked(&d, xf * below), None, "{what}: below it");
+        let around = [(-1.0, -1.0), (1.0, -1.0), (0.0, 1.0)].map(|(x, y)| xf * (spike + craft_geom::Vec2::new(x, y)));
+        let strokes_only = vectorcraft_doc::hit::PathTouchOptions { ignore_fills: true, ..Default::default() };
+        assert_eq!(vectorcraft_doc::hit::touched_by_loop(&d, &around, strokes_only), [type_id], "{what}: a loop that leaves out fills");
+    }
+
+    // The fill of the frame is not a stroke of the letters: by path only a click on it passes.
+    t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::default_art()));
+    let on_frame = t.xf * Point::new(letter.x1 + 150.0, 50.0);
+    let mut d = Document::new(800.0, 800.0);
+    let type_id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(type_id, NodeKind::Text(Box::new(t)))).unwrap();
+    let hit = |path_only| {
+        let opt = vectorcraft_doc::hit::HitOptions { path_only, ..Default::default() };
+        vectorcraft_doc::hit::hit_test(&d, on_frame, opt).map(|h| h.leaf)
+    };
+    assert_eq!(hit(false), Some(type_id), "on the fill of the frame");
+    assert_eq!(hit(true), None, "on that fill by path only");
+}
+
+/// Letters on an arch are picked where they stand above it, and the blank corner of the box around
+/// them all is not.
+#[test]
+fn letters_on_an_arch_are_picked_along_it() {
+    let mut s = session();
+    let path = id_of(&s.execute("path.create", &json!({"d": "M100 300 C200 100 400 100 500 300"})).unwrap());
+    let on_path = json!({"path": path.0, "mode": "onPath", "text": "HHHHHHHHHHHH", "size": 60, "at": [100, 300]});
+    let id = id_of(&s.execute("text.createInPath", &on_path).unwrap());
+    let t = text(&s, id);
+    let arch = t.bounds().unwrap();
+    let letters = t.xf.transform_rect_bbox(t.ink().flatten().unwrap());
+    assert!(letters.y0 < arch.y0 - 20.0, "setup: the letters stand above the arch");
+    let y = letters.y0 + 10.0;
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(picked(d, Point::new(arch.center().x, y)), Some(id), "on the letters at the top");
+    assert_eq!(picked(d, Point::new(arch.x0 + 10.0, y)), None, "above the start of the arch");
+}
+
+/// In a symbol whose clipping path grows by an effect, a click and a small marquee outside the
+/// instance's box pick the instance inside the stem of a letter above the type's frame, and on ink
+/// past the laid-out lines of turned type. The blank canvas between two stems picks nothing.
+#[test]
+fn letters_outside_the_frame_are_picked_where_they_paint_in_symbol_art() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    let mut s = session();
+    let at = json!({"x": 0, "y": 0, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let mut t = text(&s, id);
+    t.xf = Affine::IDENTITY;
+    let letter = glyph_box(&t, 3);
+    let (stem, gap) = (Point::new(letter.x0 + 8.0, letter.y0 + 20.0), Point::new(letter.center().x, letter.y0 + 20.0));
+
+    let raised = TextObject { xf: Affine::translate((100.0, 300.0)), ..t.clone() };
+    // Only the feet of the letters are in the laid-out lines, so the rest is ink past them.
+    let mut turned = TextObject { xf: Affine::translate((300.0, 100.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4), ..t };
+    let ink = turned.ink().unwrap();
+    let feet = Rect::new(0.0, -10.0, letter.x1, 10.0);
+    turned.cached_bounds = Some(feet);
+    turned.cached_ink = Some((feet, ink));
+    assert!(!raised.bounds().unwrap().contains(raised.xf * stem), "setup: above the frame");
+    assert!(turned.bounds().unwrap().contains(turned.xf * stem), "setup: in the upright box of the turned frame");
+
+    // An inline graphic that is filled only, after the letters and as high as they are.
+    let square = Rect::new(0.0, 0.0, 20.0, 20.0);
+    let mut graphic = raised.clone();
+    let inline = vectorcraft_doc::InlineArt { bounds: Some(square), ..vectorcraft_doc::InlineArt::new("Square") };
+    let style = graphic.runs[0].style.clone();
+    graphic.runs.push(vectorcraft_doc::TextRun::inline(inline, style));
+    crate::cmd::typecmd::refresh_bounds_for_first_frame(&mut graphic);
+    let room = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &graphic).inlines[0].bounds;
+    assert!(!graphic.bounds().unwrap().contains(graphic.xf * room.center()), "setup: the graphic is above the frame");
+
+    let cases = [(raised, stem, "above the frame"), (turned, stem, "past the lines"), (graphic, room.center(), "in the filled graphic")];
+    for (t, stem, what) in cases {
+        let (stem, gap) = (t.xf * stem, t.xf * gap);
+        let mut d = Document::new(1200.0, 1200.0);
+        let fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(square), fill);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+        let mask_path = craft_geom::shapes::rectangle(Rect::new(0.0, 1100.0, 10.0, 1110.0));
+        let mut mask = Node::path(d.alloc_id(), mask_path, Default::default());
+        let params = json!({"offset": 3000});
+        mask.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(text)]);
+        art.set_clips(true);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(art) });
+        let instance = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(instance, NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })).unwrap();
+        let instance_box = d.node(instance).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(!instance_box.contains(stem), "setup: outside the instance's box");
+
+        assert_eq!(picked(&d, stem), Some(instance), "{what}: in a stem");
+        if what != "past the lines" {
+            assert_eq!(picked(&d, gap), None, "{what}: between the stems");
+        }
+    }
+}
+
+/// A symbol of area type or type on a path alone is picked in the stem of a letter outside the frame
+/// or away from the path, at the edge of its art, and not between the stems: moved, turned or
+/// enlarged, in the art of another symbol and in a Repeat. Letters that only the upright box of a
+/// turned frame holds are picked too when the instance turns the frame back.
+#[test]
+fn letters_at_the_edge_of_a_symbols_art_are_picked() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+    let mut s = session();
+    let at = json!({"x": 100, "y": 300, "size": 200, "area": {"width": 900, "height": 200}, "text": "HHHH"});
+    let id = id_of(&s.execute("text.create", &at).unwrap());
+    s.execute("text.areaOptions", &json!({"ids": [id.0], "firstBaseline": "fixed", "firstBaselineMin": 0})).unwrap();
+    let area = text(&s, id);
+    let line = id_of(&s.execute("path.create", &json!({"d": "M100 300 L1000 300"})).unwrap());
+    let along = json!({"path": line.0, "mode": "onPath", "text": "HHHH", "size": 200, "at": [100, 300]});
+    let on_path = id_of(&s.execute("text.createInPath", &along).unwrap());
+    let on_path = text(&s, on_path);
+
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let mut turned = area.clone();
+    turned.transform(turn);
+    let instance = |symbol: &str, xf| NodeKind::SymbolInstance { symbol: symbol.into(), xf };
+    let mirror = |kind| {
+        let source = vec![Arc::new(Node::new(NodeId(9000), kind))];
+        NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(3000.0, 0.0) }, source })
+    };
+    let (moved, large) = (Affine::translate((30.0, 40.0)), Affine::scale(2.0));
+    let upended = Affine::rotate(std::f64::consts::FRAC_PI_2);
+    // The type, what shows it, and the transform from the type as it is to where it is drawn.
+    let cases = [
+        (&area, instance("Type", moved), moved, "moved"),
+        (&area, instance("Type", large), large, "enlarged"),
+        (&area, instance("Type", upended), upended, "turned"),
+        (&area, instance("Outer", moved), moved * large, "in another symbol"),
+        (&area, mirror(instance("Type", moved)), moved, "in a repeat"),
+        (&on_path, instance("Type", moved), moved, "on a path"),
+        (&turned, instance("Type", turn.inverse()), turn.inverse(), "turned back"),
+    ];
+    for (t, kind, to_doc, what) in cases {
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyph = layout.glyphs.iter().find(|g| g.byte == 3).unwrap();
+        let letter = craft_geom::Shape::bounding_box(&glyph.outline);
+        let to_doc = to_doc * t.xf;
+        let (stem, gap) = (to_doc * Point::new(letter.x0 + 8.0, letter.y0 + 20.0), to_doc * Point::new(letter.center().x, letter.y0 + 20.0));
+
+        let mut d = Document::new(1200.0, 1200.0);
+        let type_ = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+        d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: Arc::new(type_) });
+        let outer = Node::new(d.alloc_id(), instance("Type", large));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(outer) });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, kind)).unwrap();
+        let shown = d.node(id).unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(!shown.contains(stem), "setup, {what}: outside the box");
+
+        assert_eq!(picked(&d, stem), Some(id), "{what}: in a stem");
+        assert_eq!(picked(&d, gap), None, "{what}: between the stems");
+        let drag = |p: Point| vectorcraft_doc::hit::touched_by_path(&d, &[p, p + craft_geom::Vec2::new(1.0, 1.0)], Default::default());
+        assert_eq!(drag(stem), [id], "{what}: a drag in a stem");
+        assert!(drag(gap).is_empty(), "{what}: a drag between the stems");
+    }
 }

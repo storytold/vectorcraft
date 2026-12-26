@@ -1482,14 +1482,17 @@ mod tests {
                     && [s[2], s[3]].iter().all(|v| (v - 8.0 * 3f64.sqrt()).abs() < 1e-9)
                     && (s[4] - 2.0 * 3f64.sqrt()).abs() < 1e-9
             };
+            assert_eq!(shares.len(), 8, "{mode:?}: one crack for each row");
             assert!(shares.iter().all(fits), "{mode:?}: {shares:?}");
             assert!(contour);
         }
         // Black and White's tones are no area's colors.
         let (shares, contour) = steps(40, 20, ramp, &[[120; 3], [160; 3]], Mode::BlackAndWhite);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[0] == 1.0 && s[1] == 1.0 && s[2..].iter().all(|v| v.is_nan())) && !contour, "{shares:?}");
         // By the image's border there is nothing further out.
         let (shares, contour) = steps(6, 3, ramp, &[[90; 3], [130; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[1].is_nan()) && contour, "{shares:?}");
     }
 
@@ -1499,22 +1502,26 @@ mod tests {
         // half the step between the two entries, but the same further out.
         let flat = |x: u32| if x < 10 { [140; 3] } else { [255; 3] };
         let (shares, contour) = steps(20, 10, flat, &[[10; 3], [255; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] < 0.5 && s[0] == s[1] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // Two flat grays 6 levels apart, in entries 25 apart: under a half of the step and a
         // change of under `FLAT`, but nothing changes within either side.
         let close = |split: u32| move |x: u32| if x < split { [100; 3] } else { [106; 3] };
         let (shares, contour) = steps(20, 10, close(10), &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| (s[0] - 0.24).abs() < 1e-9 && s[0] == s[1] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // The same by the image's border, where there is nothing further out.
         let (shares, contour) = steps(6, 3, close(3), &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[1].is_nan() && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
         // Two flat colors whose difference is square to the line between their entries: none of
         // the step near the crack or further out.
         let square = |x: u32| if x < 10 { [100, 100, 100] } else { [100, 106, 94] };
         let (shares, contour) = steps(20, 10, square, &[[90; 3], [115; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8);
         assert!(shares.iter().all(|s| s[0] == 0.0 && s[1] == 0.0 && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1535,6 +1542,7 @@ mod tests {
             _ => 2,
         };
         let (shares, contour) = steps_labeled(20, 10, color, label, &[[255; 3], [140; 3], [0; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] < 0.5 && s[1] > 1.25 * s[0] && s[4] == 0.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1545,6 +1553,7 @@ mod tests {
         // same 200, so read as colors the image would make none of the step between them.
         let flat = |x: u32| if x < 10 { [200, 0, 0] } else { [0, 200, 0] };
         let (shares, contour) = steps(20, 10, flat, &[[60; 3], [117; 3]], Mode::Grayscale);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] == 1.0 && s[1] == 1.0), "{shares:?}");
         assert!(!contour);
     }
@@ -1563,6 +1572,7 @@ mod tests {
             Mode::Grayscale,
             |job, cracks| cracks.into_iter().map(|c| job.shift(c)).collect(),
         );
+        assert_eq!(shifts.len(), 8, "one crack for each row");
         assert!(shifts.iter().all(|&s| s == 0.0), "{shifts:?}");
     }
 
@@ -1572,6 +1582,7 @@ mod tests {
         // from black towards white.
         let flat = |x: u32| if x < 10 { [160, 0, 0] } else { [0, 160, 0] };
         let (shares, contour) = steps(20, 10, flat, &[[0; 3], [255; 3]], Mode::Color);
+        assert_eq!(shares.len(), 8, "one crack for each row");
         assert!(shares.iter().all(|s| s[0] == 0.0 && s[1] == 0.0 && (s[3] - 160.0 * 2f64.sqrt()).abs() < 1e-9), "{shares:?}");
         assert!(!contour);
     }

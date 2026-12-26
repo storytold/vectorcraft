@@ -603,7 +603,9 @@ mod tests {
         assert!(apart.r() == apart.g() && apart.g() == apart.b(), "the lone square is grey: {apart:?}");
         // Without a highlight it is in colour.
         let plain = render(r, shot, fit, [300, 200], Highlight::None, Overprints::Preserve, egui::Color32::RED);
-        assert!(plain.pixels.iter().any(|p| i32::from(p.b()) > i32::from(p.r()) + 40), "the blue shows");
+        // Inside the rectangle, right of the type under it.
+        let blue = plain.pixels[100 * plain.width() + 180];
+        assert!(i32::from(blue.b()) > i32::from(blue.r()) + 40, "the blue shows: {blue:?}");
     }
 
     #[test]

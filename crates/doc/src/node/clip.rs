@@ -1,5 +1,6 @@
 use super::kind::NodeKind;
-use super::{Arc, BezPath, FillRule, Node, Outliner, Rect, shapes};
+use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, Outliner, Rect, shapes};
+use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -11,16 +12,17 @@ pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
 impl Node {
     /// The filled regions this object clips to as the clipping path of a clip group, in document
-    /// space, each with its fill rule: a path, a compound path (with its holes), an image's frame,
-    /// text outlined by `text` (glyph outlines need the font engine, above this crate), the visible
-    /// members of a group (their union) and the clipping path of a nested clip group. Live objects
-    /// are evaluated first, without the live art in them that adds nothing: hidden members, what a
-    /// nested clip group clips and opacity masks. Guides and symbol instances add nothing. A group
-    /// that clips by its members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
-    /// [`Self::clip_parts`], not by these shapes alone.
+    /// space, each with its fill rule: a path, a compound path (with its holes), the frame of an
+    /// image or a placed document (also in a live object), text outlined by `text` (glyph outlines
+    /// need the font engine, above this crate), the visible members of a group (their union) and
+    /// the clipping path of a nested clip group. Live objects are evaluated first, without the live
+    /// art in them that adds nothing: hidden members, what a nested clip group clips and opacity
+    /// masks. Guides and symbol instances add nothing. A group that clips by its members' overlap
+    /// ([`crate::NodeExtras::clip_intersect`]) is clipped to by [`Self::clip_parts`], not by these
+    /// shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
         let mut out = vec![];
-        self.push_clip_shapes(text, false, &mut out);
+        self.push_clip_shapes(text, &mut out);
         out
     }
 
@@ -50,9 +52,7 @@ impl Node {
         }
     }
 
-    /// [`Self::clip_shapes`]. In the art of a live object (`in_live`), a placed document clips by
-    /// its art instead of its frame.
-    fn push_clip_shapes(&self, text: Outliner, in_live: bool, out: &mut Vec<(BezPath, FillRule)>) {
+    fn push_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
         match &self.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => {}
             NodeKind::Path { path, rule, .. } => out.push((path.to_bezpath(), *rule)),
@@ -65,17 +65,17 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } => {
                 if let Some(c) = children.first() {
-                    c.push_clip_shapes(text, in_live, out);
+                    c.push_clip_shapes(text, out);
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for c in children.iter().skip(usize::from(self.extras().shaper.is_some())).filter(|c| c.visible) {
-                    c.push_clip_shapes(text, in_live, out);
+                    c.push_clip_shapes(text, out);
                 }
             }
             NodeKind::Text(_) => {
                 if let Some(o) = text.and_then(|f| f(self)) {
-                    o.push_clip_shapes(None, in_live, out);
+                    o.push_clip_shapes(None, out);
                 }
             }
             NodeKind::Image(im) => {
@@ -86,17 +86,100 @@ impl Node {
                 };
                 out.push((frame, FillRule::NonZero));
             }
-            NodeKind::PlacedDocument(p) if !in_live => {
-                let frame = shapes::rectangle(p.natural()).transformed(p.xf);
-                out.push((frame.to_bezpath(), FillRule::NonZero));
+            NodeKind::PlacedDocument(p) => out.push((p.frame().to_bezpath(), FillRule::NonZero)),
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
+                self.push_live_clip_shapes(text, out)
             }
-            NodeKind::Blend { .. }
-            | NodeKind::Envelope { .. }
-            | NodeKind::Mesh(_)
-            | NodeKind::Repeat(_)
-            | NodeKind::Intertwine { .. }
-            | NodeKind::PlacedDocument(_) => self.push_live_clip_shapes(text, out),
         }
+    }
+
+    /// A placed document as the path of its frame, which it clips by in a clipping path
+    /// ([`Self::clip_shapes`]): with its id, name, transparency and object effects, and without
+    /// fills and strokes, which a placed document does not paint there. `None` for other objects.
+    pub fn placed_frame(&self) -> Option<Node> {
+        let NodeKind::PlacedDocument(p) = &self.kind else { return None };
+        let mut frame = self.clone();
+        frame.kind = Node::path(self.id, p.frame(), Appearance::default()).kind;
+        frame.appearance.items.clear();
+        frame.appearance.contents_index = None;
+        frame.set_clipping_path(self.is_clipping_path());
+        Some(frame)
+    }
+
+    /// This object, a clipping path or art in one, with each placed document in it as a clip group of
+    /// its art, clipped to its frame, so it clips by the frames and still holds the art. The placed
+    /// document's effects stay on it, in the clip group, so they do not reshape the frame: an envelope
+    /// clips by the shapes of the objects in it without their effects. Clip groups and live objects in
+    /// this object stay as they are. `None` when nothing changes.
+    pub(crate) fn with_framed_placed_art(&self) -> Option<Node> {
+        if let NodeKind::PlacedDocument(p) = &self.kind {
+            let mut frame = Node::path(NodeId(0), p.frame(), Appearance::default());
+            frame.set_clipping_path(true);
+            let children = vec![Arc::new(frame), Arc::new(self.clone())];
+            let mut framed = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+            framed.visible = self.visible;
+            let mode = self.extras().shape_mode;
+            if mode != Default::default() {
+                framed.extras_mut().shape_mode = mode;
+            }
+            return Some(framed);
+        }
+        if self.clips() || !matches!(self.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return None;
+        }
+        let mut out: Option<Node> = None;
+        for (i, c) in self.children().into_iter().flatten().enumerate() {
+            if let Some(framed) = c.with_framed_placed_art()
+                && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+            {
+                *slot = Arc::new(framed);
+            }
+        }
+        out
+    }
+
+    /// This object, a clipping path or art in one, with each placed document that adds to its
+    /// region ([`Self::clip_shapes`]) as the path of its frame ([`Self::placed_frame`]), for code
+    /// that evaluates the object without knowing that it clips. A live object that holds a placed
+    /// document becomes the group of the art it clips by, with its effects; an envelope's type is
+    /// outlined by `text`. The placed documents in hidden members and in the source art of a Shaper
+    /// group add nothing and become their frames last, with what is left of the budget that live art
+    /// shares ([`MAX_GENERATED`]). `None` when nothing changes.
+    pub fn with_placed_frames(&self, text: Outliner) -> Option<Node> {
+        let region = self.placed_frames_pass(text, true);
+        // One budget for all of these, however many copies the live art has made of them.
+        let rest = with_generation_budget(MAX_GENERATED, || region.as_ref().unwrap_or(self).placed_frames_pass(text, false));
+        rest.or(region)
+    }
+
+    /// One pass of [`Self::with_placed_frames`], over the members that add to the region alone when
+    /// `region_only` is set.
+    pub(crate) fn placed_frames_pass(&self, text: Outliner, region_only: bool) -> Option<Node> {
+        if let Some(frame) = self.placed_frame() {
+            return Some(frame);
+        }
+        if is_live(self) {
+            let mut placed = false;
+            self.walk(&mut |n| placed |= matches!(n.kind, NodeKind::PlacedDocument(_)));
+            return placed.then(|| expanded_with_placed_frames(self, text, region_only));
+        }
+        let clips = self.clips();
+        let members = if clips { 1 } else { usize::MAX };
+        let source = self.extras().shaper.is_some();
+        // A clip group clips by its first child, shown or hidden.
+        let shapes = |i: usize, c: &Node| clips || (c.visible && !(source && i == 0));
+        let mut out: Option<Node> = None;
+        for (i, c) in self.children().into_iter().flatten().enumerate().take(members) {
+            if region_only && !shapes(i, c) {
+                continue;
+            }
+            if let Some(framed) = c.placed_frames_pass(text, region_only)
+                && let Some(slot) = out.get_or_insert_with(|| self.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+            {
+                *slot = Arc::new(framed);
+            }
+        }
+        out
     }
 
     /// The shapes of live object `self`, evaluated one level at a time so that the live objects in
@@ -104,12 +187,10 @@ impl Node {
     /// [`crate::live::MAX_GENERATED`]; one past it adds nothing
     /// ([`crate::live::generation_refusals`]).
     fn push_live_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
-        use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, with_generation_budget};
-
         let hooks = Hooks { outline: text, clipping: true, visible_appearance_only: true, without_masks: true, ..Default::default() };
         with_generation_budget(MAX_GENERATED, || {
             if let Some(art) = expanded_clip_group(self, hooks) {
-                art.push_clip_shapes(text, true, out);
+                art.push_clip_shapes(text, out);
             }
         });
     }
@@ -226,10 +307,13 @@ impl Node {
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
     /// also only its characters' fills or strokes). A type path is returned separately as background
     /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
-    /// Make Clipping Mask. Only paths, compound paths and type paint as clipping paths, and so does
-    /// a group of the pieces a clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]),
-    /// even after effects around it split or copy those pieces into groups: each part is then that
-    /// group keeping only the pieces of those fills or strokes.
+    /// Make Clipping Mask. When a Transform effect of the object, or of a fill or stroke that
+    /// paints, scales strokes or moves patterns, the parts are ordinary art, without the mark of a
+    /// clipping path, so the effect draws them as it draws any path. Only paths,
+    /// compound paths and type paint as clipping paths, and so does a group of the pieces a
+    /// clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]), even after
+    /// effects around it split or copy those pieces into groups: each part is then that group
+    /// keeping only the pieces of those fills or strokes.
     pub fn clip_paint(&self) -> ClipPaint {
         use crate::appearance::AppearanceItem;
         let item = |fill: bool, i: &AppearanceItem| match i {
@@ -255,6 +339,8 @@ impl Node {
             let run = |r: &crate::text::TextRun| if fill { !r.style.fill.is_none() } else { !r.style.stroke.is_none() && r.style.stroke_width > 0.0 };
             self.appearance.items.iter().any(item) || runs.is_some_and(|rs| rs.iter().any(run))
         };
+        let as_art =
+            transforms_paint(&self.appearance.effects) || self.appearance.items.iter().any(|i| item(i.is_fill(), i) && transforms_paint(i.effects()));
         let part = |fill: bool| {
             paints(fill).then(|| {
                 let mut n = self.clone();
@@ -262,6 +348,9 @@ impl Node {
                     if matches!(n.appearance.items[i], AppearanceItem::Fill(_)) != fill {
                         n.appearance.remove_item(i);
                     }
+                }
+                if as_art {
+                    n.set_clipping_path(false);
                 }
                 if let NodeKind::Text(t) = &mut n.kind {
                     t.type_path_paint = None;
@@ -275,9 +364,10 @@ impl Node {
         let (fill, stroke) = (part(true), part(false));
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
-                if !self.appearance.effects.is_empty() {
+                let effects = self.appearance.effects_on_art();
+                if !effects.is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
-                    outer.appearance.effects = self.appearance.effects.clone();
+                    outer.appearance.effects = effects;
                     frame = outer;
                 }
                 frame.visible = self.visible;
@@ -296,6 +386,12 @@ impl Node {
             });
         ClipPaint { background, fill, stroke }
     }
+}
+
+/// Do `effects` hold a visible Transform effect with Transform Patterns or Scale Strokes & Effects on?
+fn transforms_paint(effects: &[crate::Effect]) -> bool {
+    let on = |v: &serde_json::Value| v.as_bool().unwrap_or_else(|| v.as_f64().is_some_and(|v| v != 0.0));
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && ["patterns", "strokes"].iter().any(|k| e.params.get(k).is_some_and(on)))
 }
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only the pieces of its fills

@@ -102,7 +102,7 @@ pub(super) struct Writer<'a> {
     /// outlines, which the canvas clips to, and a node there with features the core can't carry has
     /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
     /// group clips is not in a clipping path, even when that clip group is one.
-    clipping: bool,
+    pub(super) clipping: bool,
 }
 
 impl<'a> Writer<'a> {

@@ -123,7 +123,7 @@ impl<'a> Drawn<'a> {
             NodeKind::Compound { children, .. } => {
                 children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())) && n.appearance.items.iter().any(|i| self.item(n, i))
             }
-            NodeKind::Text(_) => crate::outline_text(n).is_some_and(|o| self.node(&o, true)),
+            NodeKind::Text(_) => crate::outline_text_with_graphics(self.doc, n).is_some_and(|o| self.node(&o, true)),
             NodeKind::Image(_) => true,
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;

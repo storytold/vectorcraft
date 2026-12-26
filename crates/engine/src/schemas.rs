@@ -110,6 +110,7 @@ mod tests {
         let last = SCHEMA_HASHES.last().copied();
         assert_eq!(last.map(|(level, _)| level), Some(API_VERSION), "the last row of SCHEMA_HASHES is not API_VERSION's");
         assert_eq!(last.map(|(_, hash)| hash), Some(schema_hash()), "the schemas changed: {:#x}", schema_hash());
+        // test-lint: allow all-unguarded the last row is asserted above, and one row alone is in order
         assert!(SCHEMA_HASHES.windows(2).all(|w| w[0].0 < w[1].0), "the API levels go up");
     }
 

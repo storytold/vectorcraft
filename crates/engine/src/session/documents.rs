@@ -32,6 +32,13 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        // Clicks and marquees find the letters that stand out of a type area or off a type path.
+        vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
+        // An image that a renderer found it can't decode covers nothing.
+        vectorcraft_doc::hit::set_image_decodes(
+            |blob| vectorcraft_render::image_known_decodable(blob) != Some(false),
+            vectorcraft_render::undecodable_images_noted,
+        );
         vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
@@ -122,6 +129,7 @@ impl Session {
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
@@ -137,6 +145,7 @@ impl Session {
             gradient_mid: None,
             gradient_midpoint_writes: 0,
             active_appearance_item: None,
+            appearance_item_writes: 0,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
             last_gradient: GradientPaint::new(Default::default()),
@@ -175,6 +184,8 @@ impl Session {
             plugin_files: None,
             #[cfg(not(target_arch = "wasm32"))]
             own_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_fonts: None,
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
@@ -207,6 +218,7 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),
@@ -233,6 +245,7 @@ impl Session {
             pointer_held: false,
             holds_previews: false,
             sampled_preview: None,
+            feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
             press_drag: None,
@@ -279,6 +292,8 @@ impl Session {
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),
+            script_workspaces: None,
+            script_workspace_changes: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }

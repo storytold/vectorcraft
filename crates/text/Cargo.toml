@@ -65,9 +65,15 @@ rustix = { workspace = true, features = ["std", "fs"] }
 [build-dependencies]
 # Embeds the craft-fonts faces (`Embed::write`) and, for the web, writes the served ones (`Embed::serve`).
 craft-fonts-build = { workspace = true }
+# Cut the web's face for the language names from the Chinese one (`build/language_names.rs`). Both
+# MIT OR Apache-2.0 and already in Cargo.lock (the engine's outlines, and the subsets above).
+subsetter = { version = "0.2", default-features = false }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# `build/language_names.rs` is tested in the crate.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 # Packs the table of letter shapes that `examples/letter_shapes.rs` writes.
 flate2 = { workspace = true }
 

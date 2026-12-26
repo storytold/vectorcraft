@@ -227,7 +227,7 @@ fn outlined_art_keeps_the_hidden_locked_and_knockout_shape_states() {
     assert_eq!(ch.len(), 2);
     let (sq, ln) = (&ch[0], &ch[1]);
     assert!(!sq.visible && !sq.locked, "the square's art stays hidden: {sq:?}");
-    assert_eq!(sq.children().map(|c| c.len()), Some(2), "a fill copy and the outline");
+    assert_eq!(sq.children().unwrap().len(), 2, "a fill copy and the outline");
     assert!(sq.children().unwrap().iter().all(|c| c.visible && !c.locked), "showing it shows all of it: {sq:?}");
     assert!(ln.visible && ln.locked && ln.knockout_shape, "the line's outline stays locked: {ln:?}");
 }
@@ -1079,6 +1079,36 @@ fn flatten_transparency_checks_failed_strokes_inside_their_clip() {
     s.execute("object.move", &json!({"dx": -110, "dy": -110})).unwrap();
     let error = flatten_expanded_noting_in(&s.doc().unwrap().doc, &FlattenOptions::default(), &[page]).unwrap_err();
     assert_eq!(error.to_string(), crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+}
+
+/// The command leaves out a failed stroke that the clipping path around it hides, in a group it
+/// flattens and in an opaque one it keeps with its strokes outlined.
+#[test]
+fn flatten_transparency_ignores_an_outline_failure_that_a_clipping_path_hides() {
+    for (opacity, strokes_to_outlines) in [(100, true), (50, false)] {
+        for hidden in [true, false] {
+            let (mut s, stroke) = filled_path_with_complex_stroke();
+            let rectangle = translucent_rectangle(&mut s);
+            s.execute("transparency.set", &json!({"ids": [rectangle], "opacity": 100})).unwrap();
+            let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            if !hidden {
+                s.execute("object.move", &json!({"ids": [clip], "dx": -110, "dy": -110})).unwrap();
+            }
+            s.execute("select.set", &json!({"ids": [stroke.0, rectangle, clip]})).unwrap();
+            let group = s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("transparency.set", &json!({"ids": [group], "opacity": opacity})).unwrap();
+            let apart = translucent_rectangle(&mut s);
+            s.execute("object.move", &json!({"ids": [apart], "dx": 100, "dy": 100})).unwrap();
+            let params = json!({"ids": [group, apart], "strokesToOutlines": strokes_to_outlines});
+
+            if hidden {
+                let out = s.execute("object.flattenTransparency", &params).unwrap();
+                assert!(out["vector"].as_u64().unwrap() > 0, "group opacity {opacity}");
+            } else {
+                assert_flatten_reports_outline_failure(&mut s, params);
+            }
+        }
+    }
 }
 
 #[test]

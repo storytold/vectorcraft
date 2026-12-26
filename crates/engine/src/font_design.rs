@@ -509,6 +509,11 @@ fn post_table(letters: &Letters, cff: bool) -> Post {
     post
 }
 
+/// The PostScript name that the font of the trimmed `family` and `style` has.
+pub(crate) fn postscript_name(family: &str, style: crate::font_opentype::Style) -> String {
+    format!("{}-{}", family.replace(' ', ""), style.label().replace(' ', ""))
+}
+
 fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<Vec<u8>, String> {
     let web = matches!(flavor, Flavor::Web);
     let cff = matches!(flavor, Flavor::Cff);
@@ -516,7 +521,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let family = family.trim();
     let style = letters.plan.style;
     let label = style.label();
-    let ps = format!("{}-{}", family.replace(' ', ""), label.replace(' ', ""));
+    let ps = postscript_name(family, style);
     let (major, minor) = letters.plan.metadata.version_parts()?;
     let version = format!("{major}.{minor:03}");
     let names = [family.to_owned(), label.into(), format!("{version};{ps}"), format!("{family} {label}"), format!("Version {version}"), ps];

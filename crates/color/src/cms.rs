@@ -17,6 +17,7 @@
 //!   thread, as for a document drawn through its own profiles ([`for_document`]). Code that needs
 //!   deterministic numbers builds its own [`Cms`] with [`Cms::new`].
 
+mod blues;
 pub mod generic;
 pub mod icc;
 pub mod installed;
@@ -109,7 +110,8 @@ impl Intent {
 }
 
 /// A color management policy (Edit → Color Settings): what opening a document does with a profile
-/// it is tagged with that is not the working space of its model.
+/// it is tagged with that is not the working space of its model, and what embedding an image does
+/// with a profile its file embeds that is not the document's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Policy {
@@ -923,10 +925,37 @@ impl Cms {
         source.to_rgb_of(&destination, values, self.settings.intent, self.settings.bpc)
     }
 
+    /// Convert a run of pixels tagged with `source` to the destination RGB space with its
+    /// conversion options, in one pass of the cached transforms: the profile's channels a pixel in
+    /// `values`, three values a pixel in `out`. A `source` that is the destination's own profile
+    /// converts like any other ([`Self::uses_rgb_icc`] tells). `None` when the slices don't hold
+    /// the same number of whole pixels or no transform can be built.
+    pub fn tagged_to_rgb_pixels(&self, source: &IccProfile, values: &[f32], out: &mut [f32]) -> Option<()> {
+        let destination = match &self.rgb {
+            RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
+            RgbSpace::Icc(profile) => Arc::clone(profile),
+        };
+        source.to_rgb_pixels_of(&destination, values, out, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Bytes of the RGB profile this context actually uses, for tagging its output.
+    pub fn rgb_icc_bytes(&self) -> Result<Arc<[u8]>, CmsError> {
+        match &self.rgb {
+            RgbSpace::Icc(profile) if !BUILTIN_RGB.contains(&profile.name.as_str()) => profile.bytes().map(Arc::from),
+            RgbSpace::Srgb | RgbSpace::Icc(_) => icc_bytes(&self.settings.rgb),
+        }
+    }
+
     /// Convert inks from a carried CMYK profile into this context's CMYK space with its conversion
     /// options. Inks already in that space stay as they are. `None` when the profile has no
     /// transform for the rendering intent.
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
+        self.tagged_cmyk_with_status(profile, values).map(|(color, _)| color)
+    }
+
+    /// [`Self::tagged_cmyk`], and whether the conversion went without the black-point compensation
+    /// asked for because a profile's black point can't be measured.
+    pub fn tagged_cmyk_with_status(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<(Color, bool)> {
         let matches_destination = match &self.cmyk {
             CmykSpace::Icc(own) => {
                 Arc::ptr_eq(own, profile)
@@ -937,22 +966,25 @@ impl Cms {
         };
         if matches_destination {
             let [c, m, y, k] = values;
-            return Some(Color::cmyk(c, m, y, k));
+            return Some((Color::cmyk(c, m, y, k), false));
         }
         let (intent, bpc) = (self.settings.intent, self.settings.bpc);
         let inks = values.map(|v| v.clamp(0.0, 1.0));
         // A built-in press separates the profile's own Lab, so inks outside sRGB keep their color.
-        let [c, m, y, k] = match &self.cmyk {
+        let ([c, m, y, k], bpc_skipped) = match &self.cmyk {
             CmykSpace::Generic(press) => {
-                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, bpc_skipped)| press.from_lab(lab, intent, bpc && !bpc_skipped))
+                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, skipped)| (press.from_lab(lab, intent, bpc && !skipped), skipped))
             }
             // A profile without an inverse has no measurable black: it converts uncompensated.
-            CmykSpace::Device => builtin_rgb_cache(SRGB)
-                .and_then(|srgb| profile.to_rgb_of(&srgb, &inks, intent, bpc).or_else(|| profile.to_rgb_of(&srgb, &inks, intent, false)))
-                .map(naive_rgb_to_cmyk),
-            CmykSpace::Icc(dest) => profile.to_cmyk_of(dest, &inks, intent, bpc),
+            CmykSpace::Device => {
+                let srgb = builtin_rgb_cache(SRGB)?;
+                let uncompensated = || profile.to_rgb_of(&srgb, &inks, intent, false).map(|rgb| (rgb, bpc));
+                let made = profile.to_rgb_of_with_status(&srgb, &inks, intent, bpc).or_else(uncompensated);
+                made.map(|(rgb, skipped)| (naive_rgb_to_cmyk(rgb), skipped))
+            }
+            CmykSpace::Icc(dest) => profile.to_cmyk_of_with_status(dest, &inks, intent, bpc),
         }?;
-        Some(Color::cmyk(c, m, y, k))
+        Some((Color::cmyk(c, m, y, k), bpc_skipped))
     }
 
     /// Convert untagged sRGB values to the destination RGB space as the same values tagged sRGB
@@ -1217,8 +1249,9 @@ impl Cms {
     /// Working Space). RGB converts directly from profile to profile, with this context's
     /// black-point compensation. CMYK converts between two loaded profiles through ProPhoto RGB
     /// ([`IccProfile::to_same_model_of`]), and through Lab when either space is built in: the Lab it
-    /// displays as ([`Self::cmyk_display_lab`]), or for Absolute Colorimetric its absolute Lab. Grey
-    /// and Lab colours stay as they are.
+    /// displays as ([`Self::cmyk_display_lab`]), or for Absolute Colorimetric its absolute Lab. CMYK
+    /// between two spaces that hold the same loaded profile stays as it is, under whatever names, and
+    /// so do grey and Lab colours.
     pub fn convert_into(&self, dest: &Cms, c: &Color, intent: Intent) -> Color {
         self.convert_into_with_status(dest, c, intent).0
     }
@@ -1238,6 +1271,8 @@ impl Cms {
                     .unwrap_or_else(|| dest.srgb_to_rgb(self.rgb_to_srgb([r, g, b])));
                 (Color::Rgb { r, g, b }, false)
             }
+            // The profile's own tables, and the blacks of its two directions, would change the inks.
+            Color::Cmyk { .. } if matches!(self.cmyk, CmykSpace::Icc(_)) && self.same_source_profile(dest, ProfileKind::Cmyk) => (*c, false),
             Color::Cmyk { c, m, y, k } => {
                 let inks = [c, m, y, k].map(|v| v.clamp(0.0, 1.0));
                 if let (CmykSpace::Icc(s), CmykSpace::Icc(d)) = (&self.cmyk, &dest.cmyk)

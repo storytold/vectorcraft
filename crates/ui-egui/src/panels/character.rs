@@ -152,7 +152,7 @@ fn first_selected_text_node(app: &VectorcraftApp) -> Option<&vectorcraft_doc::No
     first_selected_text_node_in(&st.doc, &st.selection)
 }
 
-pub(super) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
+pub(crate) fn first_selected_text_node_in<'a>(doc: &'a Document, selection: &Selection) -> Option<&'a vectorcraft_doc::Node> {
     for node in selection.objects.iter().filter_map(|id| doc.node(*id)) {
         let mut text = None;
         node.walk(&mut |n| {
@@ -1499,7 +1499,15 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
             }
         }
         "edit.paste" | "edit.pasteWithoutFormatting" => {
-            if let Err(e) = text_paste(app, None, id == "edit.pasteWithoutFormatting") {
+            // After a `clipboard.import*` command with nothing copied since: its text, or nothing when it is not all type.
+            let imported = match app.import_is_newest() {
+                Ok(newest) => newest.then(|| app.session.clipboard.text().unwrap_or_default()),
+                Err(e) => {
+                    app.text_or_paste_error(Err(e));
+                    return Some(Err(app.ui.status.clone()));
+                }
+            };
+            if let Err(e) = text_paste(app, imported, id == "edit.pasteWithoutFormatting") {
                 return Some(Err(e));
             }
         }
@@ -1877,7 +1885,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     let catalog = vectorcraft_text::FontDb::global().catalog();
     let mut hold = font_menu::hold(app);
     let before = hold.settings.clone();
-    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added);
+    let sets = font_menu::family_sets(hold.document.as_deref(), &hold.recently_added, &hold.library);
     let sample = font_menu::sample_text(app);
     let unit = type_unit(app);
     let target = character_target(app, true);

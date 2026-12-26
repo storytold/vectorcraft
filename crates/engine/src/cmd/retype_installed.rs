@@ -14,7 +14,7 @@ use std::sync::Arc;
 use kurbo::BezPath;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_text::retype::{MAX_FACES, NearKey, RetypeIndex, encoded_glyphs, is_plain, shape_key};
+use vectorcraft_text::retype::{MAX_FACES, NearKey, RetypeIndex, Script, encoded_glyphs_in, is_plain, shape_key};
 use vectorcraft_text::{FontDb, FontFace, InstalledFace};
 
 use super::super::{EngineError, Result, Session, bad};
@@ -30,9 +30,12 @@ struct Limits {
     glyphs: usize,
     /// The faces found: the faces after the last one found are not compared.
     faces: usize,
+    /// The script whose fonts are read ([`Script::reads`]) and whose characters are compared: every
+    /// font and character without one.
+    script: Option<Script>,
 }
 
-const LIMITS: Limits = Limits { file: 256 << 20, read: 2 << 30, glyphs: 500_000, faces: MAX_FACES };
+const LIMITS: Limits = Limits { file: 256 << 20, read: 2 << 30, glyphs: 500_000, faces: MAX_FACES, script: None };
 
 /// The `installed` param: whether to look in the installed fonts (default true).
 pub(super) fn wanted(cmd: &str, p: &Value) -> Result<bool> {
@@ -136,9 +139,34 @@ pub(super) fn search_beside(db: &FontDb, shapes: &[Sought], loaded: &[&RetypeInd
 }
 
 /// [`search`] comparing every face within the limits, for a list of at most `faces` faces: a face
-/// found that `listed` turns down is loaded and not listed, and takes no place of the `faces`.
-pub(super) fn search_listed(db: &FontDb, shapes: &[&BezPath], faces: usize, listed: &dyn Fn(&FontFace) -> bool) -> Result<Installed> {
-    search_sought(db, &whole(shapes), &[], 0.0, true, Limits { faces: faces.min(MAX_FACES), ..LIMITS }, listed)
+/// found that `listed` turns down is loaded and not listed, and takes no place of the `faces`. With
+/// `script`, the fonts and characters of the script alone.
+pub(super) fn search_listed(
+    db: &FontDb,
+    shapes: &[&BezPath],
+    faces: usize,
+    script: Option<Script>,
+    listed: &dyn Fn(&FontFace) -> bool,
+) -> Result<Installed> {
+    search_sought(db, &whole(shapes), &[], 0.0, true, Limits { faces: faces.min(MAX_FACES), script, ..LIMITS }, listed)
+}
+
+/// The installed faces not loaded yet ([`FontDb::unloaded_installed_faces`]) that a search reads:
+/// with `script`, those of the families it reads ([`Script::reads`]). A cancel stops it between
+/// families.
+pub(super) fn unloaded(db: &FontDb, script: Option<Script>) -> Result<Vec<InstalledFace>> {
+    let mut faces = db.unloaded_installed_faces();
+    if let Some(script) = script {
+        let mut reads: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        for f in &faces {
+            if !reads.contains_key(&f.family) {
+                vectorcraft_doc::cancel::check()?;
+                reads.insert(f.family.clone(), script.reads(db, &f.family));
+            }
+        }
+        faces.retain(|f| reads.get(&f.family).copied().unwrap_or(true));
+    }
+    Ok(faces)
 }
 
 /// Would a search for `shapes`, matched whole and exactly, read any installed file: is one of them
@@ -253,7 +281,7 @@ fn search_sought(
     // The faces wanted from each file, smallest file first.
     let mut files: Vec<File> = vec![];
     let mut at: std::collections::HashMap<std::path::PathBuf, usize> = std::collections::HashMap::new();
-    for f in db.unloaded_installed_faces() {
+    for f in unloaded(db, limits.script)? {
         match at.get(&f.path).and_then(|i| files.get_mut(*i)) {
             Some(file) => file.2.push(f),
             None => {
@@ -285,21 +313,25 @@ fn search_sought(
             continue;
         }
         let wanted = |f: &FontFace| styles.iter().any(|s| f.family.eq_ignore_ascii_case(&s.family) && f.style.eq_ignore_ascii_case(&s.style));
-        let faces: Vec<Arc<FontFace>> = file.faces.into_iter().filter(|f| wanted(f)).collect();
+        let mut faces: Vec<Arc<FontFace>> = file.faces.into_iter().filter(|f| wanted(f)).collect();
+        // The file's faces of other scripts are neither compared nor counted.
+        let of_file = faces.len();
+        faces.retain(|f| limits.script.is_none_or(|s| s.compares(f)));
+        let rest = styles.len().saturating_sub(of_file - faces.len());
         'face: for (j, face) in faces.iter().enumerate() {
             if out.faces.len() >= limits.faces {
                 // The faces not compared past the cap: the rest of this file's and the later files'.
-                out.skipped += styles.len().saturating_sub(j) + files.iter().skip(i + 1).map(|f| f.2.len()).sum::<usize>();
+                out.skipped += rest.saturating_sub(j) + files.iter().skip(i + 1).map(|f| f.2.len()).sum::<usize>();
                 return Ok(out);
             }
-            let n = encoded_glyphs(face);
+            let n = encoded_glyphs_in(face, limits.script);
             if n > glyphs_left {
                 out.skipped += 1;
                 continue;
             }
             glyphs_left -= n;
             out.read += 1;
-            let index = RetypeIndex::build_unloaded_near(db, face.clone(), keys, near);
+            let index = RetypeIndex::build_unloaded_near(db, face.clone(), keys, near, limits.script);
             if index.is_empty() {
                 continue;
             }
@@ -340,7 +372,7 @@ fn search_sought(
             // It loads with the faces it completes shapes with, once they are known.
             let Some(loaded) = db.read_face_as_loaded(face) else { continue };
             let same = loaded.id() == face.id();
-            let (mut fits, index) = still_fit(db, face, &loaded, index, keys, near, fits, &fit);
+            let (mut fits, index) = still_fit(db, face, &loaded, index, keys, near, limits.script, fits, &fit);
             if fits.is_empty() {
                 continue;
             }
@@ -564,7 +596,8 @@ pub(super) fn found(db: &FontDb) -> Vec<Arc<FontFace>> {
 /// Of `fits` (the shapes `index`, the index of `read`, fits as `fit` tells), those that `loaded`,
 /// the face loading `read` gave, fits too, with the index they fit in: all of them and `index`
 /// when it is `read` itself. Another face of the same family, style and version, loaded from
-/// another file, may have other glyphs; it is indexed by `keys` and `near`.
+/// another file, may have other glyphs; it is indexed by `keys` and `near`, in `script`, and fits
+/// none when a search limited to `script` does not compare it ([`Script::compares`]).
 #[allow(clippy::too_many_arguments)]
 fn still_fit(
     db: &FontDb,
@@ -573,13 +606,17 @@ fn still_fit(
     index: RetypeIndex,
     keys: &BTreeSet<u64>,
     near: &[NearKey],
+    script: Option<Script>,
     fits: Vec<usize>,
     fit: &dyn Fn(&RetypeIndex, usize) -> bool,
 ) -> (Vec<usize>, RetypeIndex) {
     if loaded.id() == read.id() {
         return (fits, index);
     }
-    let index = RetypeIndex::build_near(db, [loaded.clone()], keys, near);
+    if script.is_some_and(|s| !s.compares(loaded)) {
+        return (vec![], index);
+    }
+    let index = RetypeIndex::build_near_in(db, [loaded.clone()], keys, near, script);
     let fits = fits.into_iter().filter(|k| fit(&index, *k)).collect();
     (fits, index)
 }
@@ -637,6 +674,8 @@ pub struct RetypeSearch {
     faces: Faces,
     /// `type.retype`'s tolerance (0 for `type.retypeFonts`).
     tolerance: f64,
+    /// `type.retypeFonts`'s script (none for `type.retype`).
+    script: Option<Script>,
 }
 
 /// The loaded faces a [`RetypeSearch`] compares first.
@@ -652,12 +691,13 @@ enum Faces {
 }
 
 impl Faces {
-    fn get(&self, db: &FontDb) -> Vec<Arc<FontFace>> {
+    /// The faces, for `type.retypeFonts` those of `script` alone when one is given.
+    fn get(&self, db: &FontDb, script: Option<Script>) -> Vec<Arc<FontFace>> {
         match self {
             #[cfg(test)]
             Faces::Given(faces) => faces.clone(),
-            Faces::Of { doc, fonts: Some(fonts) } => super::candidate_faces(db, doc, fonts),
-            Faces::Of { doc, fonts: None } => super::fonts::listed_faces(db, doc),
+            Faces::Of { doc, fonts: Some(fonts) } => super::candidate_faces(db, doc, fonts, script),
+            Faces::Of { doc, fonts: None } => super::fonts::listed_faces(db, doc, script),
         }
     }
 }
@@ -693,13 +733,16 @@ struct Traced {
 pub struct RetypeFound {
     traced: Option<Traced>,
     doc: u64,
+    /// The script the search was limited to ([`RetypeSearch`]'s).
+    script: Option<Script>,
     installed: Installed,
 }
 
 impl RetypeFound {
     /// Hand its traced pieces and fonts to the next `type.retype` or `type.retypeFonts`, which compares the faces found as
-    /// its own search of the installed fonts would, in the document the search was made for. Any
-    /// such command takes it; one in another document compares only what is loaded.
+    /// its own search of the installed fonts would, in the document and for the script the search
+    /// was made for. Any such command takes it; one in another document or for another script
+    /// drops the fonts and searches as if nothing was handed in.
     pub fn hand_in(self, s: &mut Session) {
         s.retype_hand_off = Some(self);
     }
@@ -716,12 +759,13 @@ impl RetypeFound {
     }
 }
 
-/// What a search found for the active document of `s`, handed in for this command ([`RetypeFound`]).
-/// It is taken whatever the document, so it is used once.
-pub(super) fn handed(s: &mut Session) -> Option<Installed> {
+/// What a search limited to `script` (none for every one) found for the active document of `s`,
+/// handed in for this command ([`RetypeFound`]). A search for another script read other fonts, so
+/// its result is not used. It is taken whatever the document and script, so it is used once.
+pub(super) fn handed(s: &mut Session, script: Option<Script>) -> Option<Installed> {
     let found = s.retype_hand_off.take()?;
     let doc = s.doc().ok()?.uid;
-    (found.doc == doc).then_some(found.installed)
+    (found.doc == doc && found.script == script).then_some(found.installed)
 }
 
 /// Take traced shapes only for the same content, selection and threshold. A later command
@@ -756,11 +800,11 @@ impl RetypeRun {
     /// is needed (`installed` is false, or no shape starts a search: [`starts`]). An error where the command fails on its params or on the selection.
     /// The faces to compare are picked when the search runs.
     pub fn prepare(s: &Session, command: &str, p: &Value) -> Result<Option<RetypeRun>> {
-        let (command, fonts, tolerance) = match command {
-            "type.retype" => ("type.retype", Some(super::fonts_param(p)?), super::tolerance_param(p)?),
+        let (command, fonts, tolerance, script) = match command {
+            "type.retype" => ("type.retype", Some(super::fonts_param(p)?), super::tolerance_param(p)?, None),
             "type.retypeFonts" => {
                 super::fonts::count_param(p)?;
-                ("type.retypeFonts", None, 0.0)
+                ("type.retypeFonts", None, 0.0, super::fonts::script_param(p)?)
             }
             other => return Err(EngineError::Other(format!("`{other}` doesn't search the installed fonts"))),
         };
@@ -802,7 +846,7 @@ impl RetypeRun {
             doc: st.uid,
             content: st.doc.clone(),
             selection: st.selection.objects.clone(),
-            search: Arc::new(RetypeSearch { images, command, doc: st.uid, shapes, faces, tolerance }),
+            search: Arc::new(RetypeSearch { images, command, doc: st.uid, shapes, faces, tolerance, script }),
         }))
     }
 
@@ -865,15 +909,15 @@ impl RetypeSearch {
             })
             .transpose()?;
         if self.images.as_ref().is_some_and(|work| !work.installed) {
-            return Ok(RetypeFound { traced, doc: self.doc, installed: Installed::default() });
+            return Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed: Installed::default() });
         }
-        let picked = self.faces.get(db);
+        let picked = self.faces.get(db, self.script);
         let installed = if self.command == "type.retypeFonts" {
             let (shapes, letters) = match &traced {
                 Some(t) => super::fonts::rank_paths(&t.pieces.0),
                 None => (self.shapes.iter().map(|s| &s.path).collect(), vec![]),
             };
-            let (ranked, mut found) = super::fonts::rank_fonts(db, picked, &shapes, &letters, true, None)?;
+            let (ranked, mut found) = super::fonts::rank_fonts(db, picked, &shapes, &letters, self.script, true, None)?;
             // The loaded faces that match are handed in too, ahead of the installed ones found:
             // loading those can move a loaded face past the 96 the command lists.
             let mut faces: Vec<Arc<FontFace>> = ranked.iter().map(|r| r.face().clone()).collect();
@@ -929,7 +973,7 @@ impl RetypeSearch {
             found.scanned = scanned;
             found
         };
-        Ok(RetypeFound { traced, doc: self.doc, installed })
+        Ok(RetypeFound { traced, doc: self.doc, script: self.script, installed })
     }
 }
 

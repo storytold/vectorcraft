@@ -22,6 +22,8 @@ fn wrap(mode: MaterialWrap) -> Wrap {
 struct Export<'a> {
     doc: &'a Document,
     preset: &'a MaterialPreset,
+    /// The material format the warnings name.
+    format: &'static str,
     scene: Scene,
     bytes: usize,
     warnings: Vec<String>,
@@ -71,6 +73,19 @@ impl Export<'_> {
         })
     }
 
+    /// The size one picture of all of `images` has ([`dimensions`]), with a warning once when that is
+    /// smaller than the largest of them.
+    fn size(&mut self, images: &[Option<&RgbaImage>]) -> (u32, u32) {
+        let (w, h) = dimensions(images);
+        if images.iter().flatten().any(|image| image.width() > w || image.height() > h) {
+            let warning = format!("The {} material has pictures of at most 4096 pixels along a side; larger maps were made smaller.", self.format);
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        (w, h)
+    }
+
     fn single(&mut self, name: &str, role: Role) -> ReadResult<Option<TextureRef>> {
         self.load(role)?.map(|image| self.texture(name, image)).transpose()
     }
@@ -81,7 +96,7 @@ impl Export<'_> {
         if color.is_none() && opacity.is_none() {
             return Ok((None, false));
         }
-        let (w, h) = dimensions(&[color.as_ref(), opacity.as_ref()]);
+        let (w, h) = self.size(&[color.as_ref(), opacity.as_ref()]);
         let mut color = resize(color, w, h, [255; 4], &self.preset.surface, Role::BaseColor)?;
         if let Some(opacity) = opacity {
             let opacity = resize(Some(opacity), w, h, [255; 4], &self.preset.surface, Role::Opacity)?;
@@ -104,7 +119,7 @@ impl Export<'_> {
         if rough.is_none() && metal.is_none() {
             return Ok(None);
         }
-        let (w, h) = dimensions(&[rough.as_ref(), metal.as_ref()]);
+        let (w, h) = self.size(&[rough.as_ref(), metal.as_ref()]);
         let rough = resize(rough, w, h, [255; 4], &self.preset.surface, Role::Roughness)?;
         let metal = resize(metal, w, h, [255; 4], &self.preset.surface, Role::Metallic)?;
         let packed = RgbaImage::from_fn(w, h, |x, y| image::Rgba([255, rough.get_pixel(x, y).0[0], metal.get_pixel(x, y).0[0], 255]));
@@ -114,12 +129,13 @@ impl Export<'_> {
     fn normal(&mut self) -> ReadResult<Option<TextureRef>> {
         if let Some(image) = self.load(Role::Normal)? {
             if self.preset.surface.maps.contains_key(&Role::Height) {
-                self.warnings.push("The glTF material carries its normal map; keep the texture-set package for the separate height map.".into());
+                self.warnings
+                    .push(format!("The {} material carries its normal map; keep the texture-set package for the separate height map.", self.format));
             }
             return Ok(Some(self.texture("Normal", image)?));
         }
         let Some(height) = self.load(Role::Height)? else { return Ok(None) };
-        let (w, h) = dimensions(&[Some(&height)]);
+        let (w, h) = self.size(&[Some(&height)]);
         let height = resize(Some(height), w, h, [0; 4], &self.preset.surface, Role::Height)?;
         let mut limits = craft_texture::Limits::default();
         limits.max_side = 4096;
@@ -145,7 +161,7 @@ impl Export<'_> {
         let image = RgbaImage::from_fn(w, h, |x, y| {
             image::Rgba(normal.get(i64::from(x), i64::from(y), false).map(|p| (p.clamp(0.0, 1.0) * 255.0).round() as u8))
         });
-        self.warnings.push("The height map was converted to a tangent-space normal map for glTF.".into());
+        self.warnings.push(format!("The height map was converted to a tangent-space normal map for {}.", self.format));
         Ok(Some(self.texture("Normal", image)?))
     }
 }
@@ -158,7 +174,9 @@ fn dimensions(images: &[Option<&RgbaImage>]) -> (u32, u32) {
     ((f64::from(w) * scale).round().max(1.0) as u32, (f64::from(h) * scale).round().max(1.0) as u32)
 }
 
-fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &SurfaceMaterial, role: Role) -> ReadResult<RgbaImage> {
+/// `image` filtered to `w` × `h` pixels, at most 4096 along a side; `default` everywhere without one.
+/// Color maps are in sRGB.
+pub(crate) fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &SurfaceMaterial, role: Role) -> ReadResult<RgbaImage> {
     let Some(image) = image else { return Ok(RgbaImage::from_pixel(w, h, image::Rgba(default))) };
     if image.dimensions() == (w, h) {
         return Ok(image);
@@ -177,10 +195,15 @@ fn resize(image: Option<RgbaImage>, w: u32, h: u32, default: [u8; 4], surface: &
     }))
 }
 
-/// A material with its glTF texture images, reused by material and 3D-object export.
-pub(crate) fn surface_material(doc: &Document, preset: &MaterialPreset) -> ReadResult<(craft_mesh::Material, Vec<craft_mesh::Image>, Vec<String>)> {
+/// A material with its glTF texture images, reused by material and 3D-object export. The warnings
+/// name `format`, the format the material is written in. Each image belongs to one texture.
+pub(crate) fn surface_material(
+    doc: &Document,
+    preset: &MaterialPreset,
+    format: &'static str,
+) -> ReadResult<(craft_mesh::Material, Vec<craft_mesh::Image>, Vec<String>)> {
     let s = &preset.surface;
-    let mut export = Export { doc, preset, scene: Scene::default(), bytes: 0, warnings: vec![] };
+    let mut export = Export { doc, preset, format, scene: Scene::default(), bytes: 0, warnings: vec![] };
     let (base_color_texture, transparent) = export.base()?;
     let base_color = s.base_color.unwrap_or([1.0; 4]);
     let alpha_mode = match s.alpha {
@@ -212,7 +235,7 @@ pub(crate) fn surface_material(doc: &Document, preset: &MaterialPreset) -> ReadR
 }
 
 pub(super) fn export(doc: &Document, preset: &MaterialPreset, json_file: bool) -> ReadResult<Exported> {
-    let (material, images, warnings) = surface_material(doc, preset)?;
+    let (material, images, warnings) = surface_material(doc, preset, "glTF")?;
     let scene = Scene { materials: vec![material], images, ..Default::default() };
     Ok(Exported { bytes: encode_scene(&scene, json_file)?, warnings })
 }

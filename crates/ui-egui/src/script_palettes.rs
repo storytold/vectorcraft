@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use craft::ui::contract::{Bind, ShowContainer as _};
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::dialog::{Dialog, DialogHost, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
 use craft::ui::runtime::focus::Initial;
 use egui::Ui;
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -32,6 +32,12 @@ pub const KIND: &str = "scriptPalette";
 /// The dialog id of the palette `id` ([`ScriptPalette::id`]).
 pub(crate) fn palette_id(id: u64) -> DialogId {
     dialog_id((KIND, id))
+}
+
+/// The palette that the dialog `id` of `host` draws, and how many times its script had shown it then: the session's
+/// palette may have been shown anew since the dialog last followed it.
+pub(crate) fn drawn(host: &DialogHost, id: DialogId) -> Option<(u64, u64)> {
+    host.get_by_id::<PaletteWindow>(id).map(|w| (w.palette.id, w.palette.shows))
 }
 
 /// One batch of given events: its pass's scope, its own scope, the events, and the typed texts as
@@ -281,6 +287,10 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let s = &app.session;
     let modal = s.script_window().is_some() || s.script_dialog().is_some() || s.script_picker().is_some() || s.script_waiting();
     let waiting = s.script_palette_changes_waiting();
+    // A palette that closed because it panicked opens again once its script shows it anew, also when the script hid and
+    // showed it in one run.
+    app.caught.closed.retain(|id, shows| shown.iter().any(|p| p.id == *id && p.shows == *shows));
+    let failed = app.caught.closed.clone();
     let taken = with_host(app, |host, ctx| {
         let ids: Vec<DialogId> = shown.iter().map(|p| palette_id(p.id)).collect();
         for d in host.open_dialogs() {
@@ -296,7 +306,7 @@ pub fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                     w.sync(p.clone(), &waiting);
                     taken.push((p.id, std::mem::take(&mut w.drafts), std::mem::take(&mut w.draft_scopes), std::mem::take(&mut w.given)));
                 }
-                None if !modal => {
+                None if !modal && !failed.contains_key(&p.id) => {
                     host.open(PaletteWindow::new(p.clone()));
                 }
                 None => {}
@@ -519,14 +529,17 @@ pub(crate) fn clear_failed_start(app: &mut VectorcraftApp, ctx: &egui::Context) 
 
 /// Starts the run of the oldest waiting palette event when no run is going. → whether one started.
 /// A run that could not begin shows its own error: the last report is an earlier run's. The run
-/// lists the printers it may print to ([`crate::print::script_printers`]), as `script.run` does.
+/// lists the printers it may print to ([`crate::print::script_printers`]) and gets the workspaces it
+/// may change ([`crate::workspaces::for_script`]), as `script.run` does.
 pub(crate) fn start_next(app: &mut VectorcraftApp) -> bool {
     if !can_start(app) {
         return false;
     }
     app.session.script_printers = crate::print::script_printers(app);
+    app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
     let started = app.session.script_palette_start();
     app.session.script_printers = None;
+    app.session.script_workspaces = None;
     match started {
         None => false,
         Some(Ok(_)) => true,

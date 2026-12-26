@@ -759,6 +759,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -1155,6 +1156,7 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.
@@ -2259,6 +2261,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.

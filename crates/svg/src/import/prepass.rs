@@ -39,6 +39,8 @@ pub(super) struct Found {
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
+    /// Ids of the open paths our export marked as unpainted ([`UNPAINTED`](crate::export::UNPAINTED)).
+    pub(super) unpainted: HashSet<String>,
     /// Ids of the clip paths of the groups our export marked as not isolated ([`mixing`]).
     pub(super) mixing: HashSet<String>,
     /// The text importer reads styles from this SVG before tracking IDs are added.
@@ -285,6 +287,11 @@ pub(super) fn prepass<'s>(
     if ellipses {
         for e in elements().filter(|e| matches!(e.tag_name().name(), "circle" | "ellipse")) {
             found.ellipses.insert(edits.id(svg, e));
+        }
+    }
+    if markers.contains(crate::export::UNPAINTED) {
+        for e in elements().filter(|e| e.has_attribute(crate::export::UNPAINTED)) {
+            found.unpainted.insert(edits.id(svg, e));
         }
     }
     if markers.contains("script") {

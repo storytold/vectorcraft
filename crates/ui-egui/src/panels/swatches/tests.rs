@@ -1190,6 +1190,21 @@ fn double_clicking_a_pattern_edits_it_without_painting_its_tile() {
     }
 }
 
+/// While a pattern is edited, a click on its own swatch leaves the selected tile art as it is and
+/// says why in the status bar.
+#[test]
+fn clicking_the_edited_patterns_swatch_does_not_paint_its_tile() {
+    let mut app = app();
+    let tile = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20})).unwrap();
+    let before = doc(&app);
+    clicked(&mut app, "Dots", none());
+    assert!(app.ui.status.contains("a pattern can't paint its own tile"), "{}", app.ui.status);
+    assert_eq!(doc(&app), before, "the tile keeps its paint");
+    app.run("object.pattern.done", json!({})).unwrap();
+    assert!(doc(&app).pattern_edit.is_none());
+}
+
 #[test]
 fn reordering_moves_into_groups_as_one_undo_step_each() {
     let mut app = app();
@@ -2349,6 +2364,10 @@ fn the_active_tint_or_gradient_swatch_is_highlighted_and_a_tint_edits_its_base()
     assert_eq!(active_swatch(&app).as_deref(), Some("Ink 40%"));
     let tint = groups(&app, &index_of(&app), Kind::Color, "Ink 40").into_iter().flat_map(|g| g.entries).find(|e| e.name == "Ink 40%").unwrap();
     assert_eq!(tint.kind, SwatchKind::Spot, "a tint swatch shows its base's kind");
+    app.run("swatch.new", json!({"name": "Alias", "color": "#112233"})).unwrap();
+    app.run("swatch.edit", json!({"name": "Alias", "paint": {"swatch": "Ink"}, "anyKind": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink"})).unwrap();
+    assert_eq!(active_swatch(&app).as_deref(), Some("Ink"), "a tint swatch at 100% does not stand for its base");
     app.run("paint.setFill", json!({"swatch": "Sunset"})).unwrap();
     assert_eq!(active_swatch(&app).as_deref(), Some("Sunset"), "the applied gradient swatch");
     app.run("ui.swatchOptions", json!({"name": "Ink 40%"})).unwrap();

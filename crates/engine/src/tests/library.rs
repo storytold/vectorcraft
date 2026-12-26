@@ -1627,6 +1627,139 @@ fn a_library_of_one_repeated_name_imports_numbered() {
     assert_eq!((colors.len(), colors[1]["name"].as_str(), colors[9_999]["name"].as_str()), (10_000, Some("Red 2"), Some("Red 10000")));
 }
 
+/// A repeated name of an imported file is cut to make room for its number: colors, graphics and
+/// their ids, groups and the library itself keep names of at most 256 characters, which stay as they are, each
+/// item in its group, when the library is exported and imported again.
+#[test]
+fn imported_long_names_are_cut_with_their_numbers() {
+    let mut s = session();
+    let long = "n".repeat(300);
+    let numbered = |sep: &str, n: usize| {
+        let suffix = format!("{sep}{n}");
+        format!("{}{suffix}", "n".repeat(256 - suffix.len()))
+    };
+    let color = |i: usize| json!({"name": long, "color": {"model": "rgb", "r": 1, "g": 0, "b": i as f64 / 16.0}});
+    let graphic = json!({"id": long, "name": long, "width": 1, "height": 1, "data": ""});
+    let lib = json!({
+        "name": long,
+        "colors": (0..11).map(color).collect::<Vec<_>>(),
+        "graphics": [graphic, graphic],
+        "groups": [
+            {"name": long, "items": [{"kind": "color", "item": numbered(" ", 2)}]},
+            {"name": long.to_uppercase(), "items": [{"kind": "graphic", "item": numbered("-", 2)}]}
+        ]
+    });
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let names = |list: &str, key: &str| got[list].as_array().unwrap().iter().map(|i| i[key].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let mut colors = vec!["n".repeat(256)];
+    colors.extend((2..=11).map(|n| numbered(" ", n)));
+    assert_eq!(names("colors", "name"), colors);
+    assert_eq!(names("graphics", "name"), colors[..2]);
+    assert_eq!(names("graphics", "id"), ["n".repeat(256), numbered("-", 2)]);
+    assert_eq!(names("groups", "name"), ["n".repeat(256), format!("{} 2", "N".repeat(254))]);
+    // A color the library has is reported by the name it is kept under.
+    let r = run(&mut s, "library.add", json!({"kind": "fillColor", "color": got["colors"][1]["color"]}));
+    assert_eq!((&r["name"], &r["existing"]), (&json!(colors[1]), &json!(true)));
+
+    let data = run(&mut s, "library.export", json!({}))["data"].clone();
+    let again = run(&mut s, "library.import", json!({"data": data}));
+    assert_eq!(again["name"], format!("{} (2)", "n".repeat(252)));
+    let after = run(&mut s, "library.get", json!({}));
+    for list in ["colors", "graphics", "groups"] {
+        assert_eq!(after[list], got[list], "{list}");
+    }
+    assert_eq!(after["groups"][0]["items"], json!([{"kind": "color", "item": colors[1]}]));
+}
+
+/// A file written when numbers went after the 256 characters: each group keeps the item it names,
+/// whatever name the item gets, in any order of the items.
+#[test]
+fn groups_of_a_file_with_longer_names_keep_their_items() {
+    let mut s = session();
+    let long = "n".repeat(256);
+    let color = |name: String, b: f64| json!({"name": name, "color": {"model": "rgb", "r": 1, "g": 0, "b": b}});
+    let graphic = |id: String, name: &str| json!({"id": id, "name": name, "width": 1, "height": 1, "data": ""});
+    let lib = json!({
+        "name": "Old",
+        "colors": [color(format!("{long} 2"), 0.25), color(long.clone(), 0.5)],
+        "graphics": [graphic(long.clone(), "A"), graphic(format!("{long}-2"), "B")],
+        "groups": [
+            {"name": "One", "items": [{"kind": "color", "item": format!("{long} 2")}]},
+            {"name": "Two", "items": [{"kind": "color", "item": long}, {"kind": "graphic", "item": format!("{long}-2")}]}
+        ]
+    });
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let (second, id) = (format!("{} 2", &long[..254]), format!("{}-2", &long[..254]));
+    let colors: Vec<(&str, f64)> =
+        got["colors"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["color"]["b"].as_f64().unwrap())).collect();
+    assert_eq!(colors, [(long.as_str(), 0.25), (second.as_str(), 0.5)]);
+    assert_eq!(got["graphics"][1]["id"], id);
+    let kept = [("One".into(), refs(&[("color", &long)])), ("Two".into(), refs(&[("color", &second), ("graphic", &id)]))];
+    assert_eq!(groups(&mut s), kept);
+}
+
+/// Long names that differ only where the number goes still get names of their own.
+#[test]
+fn imported_long_names_alike_up_to_their_numbers_stay_apart() {
+    let mut s = session();
+    let color = |end: &str| json!({"name": format!("{}{end}", "n".repeat(254)), "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}});
+    let lib = json!({"name": "Ends", "colors": [color("ab"), color("ab"), color("cd"), color("cd")]});
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let ends: Vec<&str> = got["colors"].as_array().unwrap().iter().map(|c| &c["name"].as_str().unwrap()[254..]).collect();
+    assert_eq!(ends, ["ab", " 2", "cd", " 3"]);
+}
+
+/// The names are cut by characters, and white space before the cut stays.
+#[test]
+fn imported_long_names_are_cut_at_whole_characters() {
+    let mut s = session();
+    let color = |name: &str| json!({"name": name, "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}});
+    let (wide, spaced) = ("漢é".repeat(150), format!("{} {}", "n".repeat(253), "m".repeat(40)));
+    let lib = json!({"name": "Cut", "colors": [color(&wide), color(&wide), color(&spaced), color(&spaced)]});
+    run(&mut s, "library.import", json!({"data": lib.to_string()}));
+    let got = run(&mut s, "library.get", json!({}));
+    let names: Vec<&str> = got["colors"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let n = "n".repeat(253);
+    assert_eq!(names, ["漢é".repeat(128), format!("{} 2", "漢é".repeat(127)), format!("{n} mm"), format!("{n}  2")]);
+    assert!(names.iter().all(|name| name.chars().count() == 256));
+}
+
+/// A library whose file could not be read again is not written: the change that makes it too large
+/// is undone, and the export is refused.
+#[test]
+fn a_library_too_large_to_read_again_is_not_written() {
+    let dir = std::env::temp_dir().join(format!("vc-libraries-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    run(&mut s, "library.create", json!({"name": "Full"}));
+    run(&mut s, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
+    let file = dir.join("Full.vclibrary");
+    let before = std::fs::read(&file).unwrap();
+    let max = &crate::cmd::library::MAX_FILE_IN_TEST;
+    let usual = max.replace(before.len() as u64);
+    let refused = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_err().to_string();
+    let e = refused(&mut s, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    assert_eq!(run(&mut s, "library.get", json!({}))["colors"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    run(&mut s, "library.export", json!({}));
+    // Without a folder the library stays small enough to export, too.
+    let mut t = session();
+    run(&mut t, "library.create", json!({"name": "Full"}));
+    run(&mut t, "library.add", json!({"kind": "fillColor", "color": "#ff0000", "name": "Red"}));
+    let e = refused(&mut t, "library.add", json!({"kind": "fillColor", "color": "#00ff00", "name": "Green"}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    max.set(before.len() as u64 - 1);
+    let e = refused(&mut s, "library.export", json!({}));
+    assert!(e.contains("larger than 512 MB"), "{e}");
+    max.set(usual);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The full-strength color of the ink `Kiss-cut` that the color theme tests use.
 const KISS_CUT: vectorcraft_color::Color = vectorcraft_color::Color::Cmyk { c: 0.0, m: 1.0, y: 0.0, k: 0.0 };
 

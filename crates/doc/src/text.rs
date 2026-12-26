@@ -49,8 +49,8 @@ pub use tabs_lists::{
     TabAlign, TabStop,
 };
 pub use wrap::{
-    changed_wrap_copy_units, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded, same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units,
-    wrap_members, wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
+    MAX_WRAP_WORK, changed_wrap_copy_units, clipping_wrap_members, has_area_type_below, resolve_symbol_wrap, resolve_wrap, resolve_wrap_bounded,
+    same_wrap_inputs, symbol_wrap_copy_units, wrap_copy_units, wrap_members, wrap_outline, wrap_source_objects, wrap_sources, wrap_work,
 };
 
 /// A text object. `runs` split into paragraphs at `\n`.

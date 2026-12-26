@@ -4,10 +4,12 @@
 //! ruler guides and, like the drawing tools, to art: the drag previews `object.slice.create` and
 //! commits it as one undo step. The Slice Selection tool clicks a slice to select it (Shift adds or
 //! drops it), drags the selected slices to move them (`object.slice.move`: an object slice moves
-//! its object), drags a selected user slice's edge or corner handle to resize it
-//! (`object.slice.setRect`: what the handle moves snaps as the Slice tool's drag does, Shift keeps
-//! the proportions and Alt resizes about the center), opens Slice Options on a double click and
-//! deletes the selected slices with Delete. Hidden or locked slices (View menu) can't be picked.
+//! its object, and the slices snap together as the Selection tool's move does), drags a selected
+//! user slice's edge or corner handle to resize it (`object.slice.setRect`: what the handle moves
+//! snaps as the Slice tool's drag does, Shift keeps the proportions and Alt resizes about the
+//! center), opens Slice Options on a double click and deletes the selected slices with Delete.
+//! Cmd/Ctrl pressed during a move or a resize suspends its snapping until it is let go. Hidden or
+//! locked slices (View menu) can't be picked.
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
@@ -15,9 +17,10 @@ use vectorcraft_doc::{NodeId, OrientedBox, SliceSource};
 
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag};
 use crate::guides::{DrawSnap, PointSnap, Targets};
+use crate::select::MoveSnap;
 use crate::shape::drag_rect;
 use crate::xform::{BLUE, polygon, rect_corners};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
 
 /// Create a slice tool by id (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -230,8 +233,12 @@ pub struct SliceSelectionTool {
     drag: Option<Drag>,
     /// What the user slice handle being dragged snaps to.
     snap: Option<ResizeSnap>,
-    /// The guides showing what the resize snapped to.
+    /// What the slices being moved snap to, gathered when the move begins.
+    moving: Option<MoveSnap>,
+    /// The guides showing what the move or the resize snapped to.
     guides: Vec<Overlay>,
+    /// Whether the Cmd/Ctrl held was down at the press: only one pressed after it suspends snapping.
+    cmd: PressCmd,
 }
 
 /// Can the slices be picked (not hidden or locked)?
@@ -256,6 +263,12 @@ impl SliceSelectionTool {
     fn select(ids: &[NodeId]) -> Action {
         Action::Exec("object.slice.select".into(), json!({ "slices": json_ids(ids) }))
     }
+
+    /// Forget what the drag snapped to and the guides showing it.
+    fn clear_snap(&mut self) {
+        (self.snap, self.moving) = (None, None);
+        self.guides.clear();
+    }
 }
 
 impl Tool for SliceSelectionTool {
@@ -267,13 +280,17 @@ impl Tool for SliceSelectionTool {
         self.drag.is_some()
     }
 
+    fn pointer_cmd_released(&mut self) {
+        self.cmd.release();
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let (p, m) = (ev.pos, ev.mods);
+        self.cmd.note(ev);
         match (ev.kind, self.drag.clone()) {
             (PointerKind::Down, _) => {
                 self.drag = None;
-                self.snap = None;
-                self.guides.clear();
+                self.clear_snap();
                 if !pickable(cx) {
                     return vec![];
                 }
@@ -303,9 +320,17 @@ impl Tool for SliceSelectionTool {
                     if p.distance(start) < cx.tol(3.0) {
                         return out;
                     }
+                    // Gathered before the first preview moves anything.
+                    self.moving = Some(MoveSnap::of_slices(cx, &ids));
                     out.push(Action::Begin("Move Slice".into()));
                 }
-                let d = move_delta(start, p, m.shift, cx.constrain_angle);
+                let mut d = move_delta(start, p, m.shift, cx.constrain_angle);
+                self.guides.clear();
+                if !self.cmd.suspends_snapping(m)
+                    && let Some(s) = &mut self.moving
+                {
+                    (d, self.guides) = if m.shift { s.snap_along(cx, start, d, false) } else { s.snap(cx, start, d, false) };
+                }
                 out.push(Action::Preview("object.slice.move".into(), json!({ "slices": json_ids(&ids), "dx": d.x, "dy": d.y })));
                 self.drag = Some(Drag::Move { start, ids, began: true });
                 out
@@ -317,7 +342,10 @@ impl Tool for SliceSelectionTool {
                 }
                 self.drag = Some(Drag::Resize { id, handle, rect, began: true });
                 let mut a = scale_for_drag(rect, handle, p, m.shift, m.alt);
-                if let Some(s) = &self.snap {
+                self.guides.clear();
+                if !self.cmd.suspends_snapping(m)
+                    && let Some(s) = &self.snap
+                {
                     (a, self.guides) = s.scale(cx, rect, handle, a, m);
                 }
                 let r = a.transform_rect_bbox(rect);
@@ -330,14 +358,12 @@ impl Tool for SliceSelectionTool {
             }
             (PointerKind::Up, Some(d)) => {
                 self.drag = None;
-                self.snap = None;
-                self.guides.clear();
+                self.clear_snap();
                 if d.began() { vec![Action::Commit] } else { vec![] }
             }
             (PointerKind::DoubleClick, _) => {
                 self.drag = None;
-                self.snap = None;
-                self.guides.clear();
+                self.clear_snap();
                 match slice_at(cx, p).filter(|_| pickable(cx)) {
                     Some(id) if cx.selection.slices == [id] => vec![Action::Dialog("sliceOptions".into(), json!({}))],
                     Some(id) => vec![Self::select(&[id]), Action::Dialog("sliceOptions".into(), json!({}))],
@@ -406,8 +432,7 @@ impl Tool for SliceSelectionTool {
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
-        self.snap = None;
-        self.guides.clear();
+        self.clear_snap();
         if self.drag.take().is_some_and(|d| d.began()) { vec![Action::Cancel] } else { vec![] }
     }
 }
@@ -416,7 +441,9 @@ impl Tool for SliceSelectionTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use vectorcraft_doc::{Document, Guide, Selection, Slice};
+    use craft_geom::shapes;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Guide, Node, Selection, Slice};
 
     fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
         PointerEvent::new(kind, x, y)
@@ -744,6 +771,235 @@ mod tests {
             t.pointer(down, &ev(PointerKind::Down, 60.0, 25.0));
             let r = set_rect(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 25.0)));
             assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "{r:?}");
+        }
+    }
+
+    /// Drag the selected slices, pressed at (20, 20) in the first, by `by` with `mods`: how far the
+    /// drag previews moving them.
+    fn moved(c: &ToolContext, by: (f64, f64), mods: Mods) -> Vec2 {
+        let mut t = SliceSelectionTool::default();
+        assert!(t.pointer(c, &ev(PointerKind::Down, 20.0, 20.0)).is_empty());
+        moved_by(&t.pointer(c, &with(PointerKind::Drag, 20.0 + by.0, 20.0 + by.1, mods)))
+    }
+
+    /// The shift of the last `object.slice.move` preview in `a`.
+    fn moved_by(a: &[Action]) -> Vec2 {
+        let Some(Action::Preview(c, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(c, "object.slice.move");
+        Vec2::new(v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap())
+    }
+
+    fn by(d: Vec2, x: f64, y: f64) -> bool {
+        (d - Vec2::new(x, y)).hypot() < 1e-9
+    }
+
+    /// A moved slice snaps as the Selection tool's move does: its sides line up with the art while
+    /// Smart Guides is on, and with it off View › Snap to Point lands the pressed point on an anchor.
+    #[test]
+    fn a_moved_slice_snaps_to_the_art() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let none = Mods::default();
+        let on = cx(&d, &sel, &p);
+        // The right side, 3 px from the rectangle's left edge (x = 100), lands on it, and the guide
+        // shows until the button goes up.
+        let lines = |t: &SliceSelectionTool| t.overlays(&on).iter().filter(|o| matches!(o, Overlay::Line { .. })).count();
+        let mut t = SliceSelectionTool::default();
+        t.pointer(&on, &ev(PointerKind::Down, 20.0, 20.0));
+        let m = moved_by(&t.pointer(&on, &ev(PointerKind::Drag, 57.0, 23.0)));
+        assert!(by(m, 40.0, 3.0), "{m:?}");
+        assert_ne!(lines(&t), 0);
+        assert_eq!(t.pointer(&on, &ev(PointerKind::Up, 57.0, 23.0)), vec![Action::Commit]);
+        assert_eq!(lines(&t), 0);
+        // Escape during a move forgets the guides too.
+        t.pointer(&on, &ev(PointerKind::Down, 20.0, 20.0));
+        t.pointer(&on, &ev(PointerKind::Drag, 57.0, 23.0));
+        assert_eq!(t.key(&on, ToolKey::Escape, none), vec![Action::Cancel]);
+        assert_eq!(lines(&t), 0);
+        // Shift keeps the move level, and it slides along its line onto the edge.
+        let m = moved(&on, (37.0, 0.0), Mods { shift: true, ..none });
+        assert!(by(m, 40.0, 0.0), "{m:?}");
+        // Smart Guides off: Snap to Point lands the pressed point, 1.4 px from the corner, on it.
+        let off = ToolContext { smart_guides: false, ..cx(&d, &sel, &p) };
+        let m = moved(&off, (79.0, 81.0), none);
+        assert!(by(m, 80.0, 80.0), "{m:?}");
+        // Snap to Point off too: the slice follows the pointer.
+        let neither = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) };
+        for to in [(37.0, 3.0), (79.0, 81.0)] {
+            let m = moved(&neither, to, none);
+            assert!(by(m, to.0, to.1), "{m:?}");
+        }
+    }
+
+    /// With View › Snap to Grid on, a moved slice's nearest side lands on a gridline (every 9 pt by
+    /// default) on each axis; with Snap to Pixel on, its top left lands on whole pixels.
+    #[test]
+    fn a_moved_slice_snaps_to_the_grid_and_to_pixels() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let grid = ToolContext { snap_to_grid: true, ..cx(&d, &sel, &p) };
+        // The left side, dragged to x = 26, lands on 27; the bottom side, dragged to y = 43, on 45.
+        let m = moved(&grid, (16.0, 3.0), Mods::default());
+        assert!(by(m, 17.0, 5.0), "{m:?}");
+        let pixel = ToolContext { snap_to_pixel: true, ..cx(&d, &sel, &p) };
+        let m = moved(&pixel, (16.4, 2.6), Mods::default());
+        assert!(by(m, 16.0, 3.0), "{m:?}");
+    }
+
+    /// A moved slice's side lands on a ruler guide while View › Snap to Point is on, until the
+    /// guides are locked or hidden, before the press or during the drag.
+    #[test]
+    fn a_moved_slice_snaps_to_the_ruler_guides_shown() {
+        let (mut d, a, _) = doc_with_slices();
+        d.add_ruler_guide(&Guide::new(true, 78.0));
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let shown = cx(&d, &sel, &p);
+        let hidden = guides_hidden(&shown);
+        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        let no_point = ToolContext { snap_to_point: false, ..cx(&d, &sel, &p) };
+        for (down, drag, x) in
+            [(&shown, &shown, 18.0), (&shown, &hidden, 16.0), (&hidden, &hidden, 16.0), (&shown, &locked, 16.0), (&no_point, &no_point, 16.0)]
+        {
+            let mut t = SliceSelectionTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 20.0, 20.0));
+            // The targets are gathered when the move begins; the right side is then at x = 70.
+            t.pointer(down, &ev(PointerKind::Drag, 30.0, 23.0));
+            // The right side at x = 76.
+            let m = moved_by(&t.pointer(drag, &ev(PointerKind::Drag, 36.0, 23.0)));
+            assert!(by(m, x, 3.0), "{m:?}");
+        }
+    }
+
+    /// With Snap to Slices on, a moved slice lines up with the slices that stay, and slices moved
+    /// together line up by the box around them, with none of their own rectangles holding them.
+    #[test]
+    fn a_moved_slice_snaps_to_the_slices_that_stay() {
+        let (d, a, b) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let none = Mods::default();
+        for on in [false, true] {
+            let c = ToolContext { snap_to_slices: on, ..cx(&d, &sel, &p) };
+            // The left side 3 pt right of the slice at 300–400.
+            let m = moved(&c, (393.0, 3.0), none);
+            assert!(by(m, if on { 390.0 } else { 393.0 }, 3.0), "{on}: {m:?}");
+            // Within reach of where it was.
+            let m = moved(&c, (3.5, 0.0), none);
+            assert!(by(m, 3.5, 0.0), "{on}: {m:?}");
+        }
+        sel.set_slices([a, b]);
+        let c = ToolContext { snap_to_slices: true, ..cx(&d, &sel, &p) };
+        // The box around both (10–400) has its right side 3 pt left of the artboard's edge, and its
+        // center 2 pt right of where the second slice's left side was.
+        let m = moved(&c, (97.0, 3.0), none);
+        assert!(by(m, 100.0, 3.0), "{m:?}");
+    }
+
+    /// An object slice moves its object, which is no target of its own move.
+    #[test]
+    fn a_moved_object_slice_does_not_snap_to_its_object() {
+        let (mut d, id) = doc_with_rect();
+        d.node_mut(id).unwrap().extras_mut().slice = Some(Box::default());
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([id]);
+        let c = cx(&d, &sel, &p);
+        let mut t = SliceSelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 120.0, 130.0));
+        let m = moved_by(&t.pointer(&c, &ev(PointerKind::Drag, 123.5, 130.0)));
+        assert!(by(m, 3.5, 0.0), "{m:?}");
+    }
+
+    /// A moved object slice snaps by its object's geometry, as the object moved with the Selection
+    /// tool does, and not by the slice's rectangle, which takes in the stroke.
+    #[test]
+    fn a_moved_object_slice_snaps_without_its_stroke() {
+        let (mut d, _) = doc_with_rect();
+        d.add_ruler_guide(&Guide::new(true, 450.0));
+        let (layer, id) = (d.layers[0].id, d.alloc_id());
+        let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+        d.insert(Some(layer), 1, Node::path(id, shapes::rectangle(Rect::new(300.0, 250.0, 400.0, 350.0)), look)).unwrap();
+        d.node_mut(id).unwrap().extras_mut().slice = Some(Box::default());
+        assert_eq!(d.slice_bounds(id), Some(Rect::new(295.0, 245.0, 405.0, 355.0)));
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([id]);
+        let drag = |c: &ToolContext, dx: f64, dy: f64| {
+            let mut t = SliceSelectionTool::default();
+            t.pointer(c, &ev(PointerKind::Down, 330.0, 270.0));
+            moved_by(&t.pointer(c, &ev(PointerKind::Drag, 330.0 + dx, 270.0 + dy)))
+        };
+        // Its left side goes to x = 103, near the other rectangle's at 100.
+        let c = cx(&d, &sel, &p);
+        let m = drag(&c, -197.0, 0.0);
+        assert!(by(m, -200.0, 0.0), "{m:?}");
+        // Its right side goes to x = 448, near the ruler guide at 450.
+        let m = drag(&c, 48.0, 0.0);
+        assert!(by(m, 50.0, 0.0), "{m:?}");
+        // Its right side goes to x = 404, near the gridline at 405, and its top to y = 253, near the
+        // one at 252.
+        let grid = ToolContext { snap_to_grid: true, ..cx(&d, &sel, &p) };
+        let m = drag(&grid, 4.0, 3.0);
+        assert!(by(m, 5.0, 2.0), "{m:?}");
+    }
+
+    /// Cmd/Ctrl pressed during a move or a resize suspends its snapping until it is let go; one held
+    /// since the press does not.
+    #[test]
+    fn cmd_pressed_during_a_slice_drag_suspends_snapping() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let c = cx(&d, &sel, &p);
+        let (none, cmd) = (Mods::default(), Mods { cmd: true, ..Mods::default() });
+        // The right side, moved from inside the slice or resized by its handle, 3 px from x = 100.
+        let right = |a: &[Action]| match a.last() {
+            Some(Action::Preview(c, v)) if c == "object.slice.move" => 60.0 + v["dx"].as_f64().unwrap(),
+            Some(Action::Preview(_, v)) => v["x"].as_f64().unwrap() + v["width"].as_f64().unwrap(),
+            _ => panic!("{a:?}"),
+        };
+        for (x, y) in [(20.0, 20.0), (60.0, 25.0)] {
+            let mut t = SliceSelectionTool::default();
+            let mut drag = |down: Mods, held: Mods| {
+                t.pointer(&c, &with(PointerKind::Down, x, y, down));
+                let out = right(&t.pointer(&c, &with(PointerKind::Drag, x + 37.0, y, held)));
+                (out, t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { .. })))
+            };
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+            let (at, guide) = drag(none, none);
+            assert!(near(at, 100.0) && guide, "from {x}: {at}");
+            let (at, guide) = drag(none, cmd);
+            assert!(near(at, 97.0) && !guide, "from {x}: {at}");
+            let (at, guide) = drag(cmd, cmd);
+            assert!(near(at, 100.0) && guide, "from {x}: {at}");
+            // Let go and pressed again, it suspends the snapping; let go, the slice snaps again.
+            t.pointer_cmd_released();
+            for (held, to) in [(cmd, 97.0), (none, 100.0)] {
+                let at = right(&t.pointer(&c, &with(PointerKind::Drag, x + 37.0, y, held)));
+                assert!(near(at, to), "from {x}: {at}");
+            }
+        }
+    }
+
+    /// Smart Guides › Snap to Last Location puts a slice back where its move began.
+    #[test]
+    fn a_moved_slice_snaps_back_to_its_last_location() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        for (on, x, y) in [(true, 0.0, 0.0), (false, 6.0, 5.0)] {
+            let c = ToolContext { snap_to_last_location: on, snapping_tolerance: 8.0, ..cx(&d, &sel, &p) };
+            let m = moved(&c, (6.0, 5.0), Mods::default());
+            assert!(by(m, x, y), "{on}: {m:?}");
         }
     }
 

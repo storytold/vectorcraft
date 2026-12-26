@@ -693,6 +693,7 @@ fn export_selection_keeps_the_effects_in_the_crop() {
         // 2 pt past the square's stroke, on the right.
         assert!(img.get_pixel((122.5 - b[0]) as u32, h / 2)[3] > 0, "{effect}: the effect is in the image");
         let edge = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+        // test-lint: allow all-unguarded the pixel read above shows the image has an edge
         assert!(edge.into_iter().all(|(x, y)| img.get_pixel(x, y)[3] == 0), "{effect}: nothing is cut off at the image's edge");
         let art = s.execute("document.export", &json!({"format": "png", "useArtboards": false, "background": "transparent"})).unwrap();
         assert!(png(&art) == img, "{effect}: the same image as the art's bounds");

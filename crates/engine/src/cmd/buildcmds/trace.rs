@@ -1393,10 +1393,10 @@ fn trace_with_limits(
         #[cfg(test)]
         CMYK_DECODES.with(|n| n.set(n.get() + 1));
         let decoded = if cmyk_canvas_size(&c.blob) {
-            vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes)
-                .map_err(|e| EngineError::Other(e.into()))?
-                .map(|(inks, alpha)| (inks, Some(alpha)))
-                .or_else(|| c.blob.cmyk().map(|inks| (inks, None)))
+            match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes).map_err(|e| EngineError::Other(e.into()))? {
+                Some((inks, alpha)) => Some((inks, Some(alpha))),
+                None => c.blob.try_cmyk().map_err(|e| EngineError::Other(e.to_string()))?.map(|inks| (inks, None)),
+            }
         } else {
             None
         };

@@ -87,6 +87,8 @@ pub(super) const GAUSSIAN_BLUR: &str = "blur.gaussian";
 const GAUSSIAN_BLUR_TRACK: RangeInclusive<f64> = 0.1..=250.0;
 /// The Radial Blur effect (Effect › Blur › Radial Blur…).
 pub(super) const RADIAL_BLUR: &str = "blur.radial";
+/// The Smart Blur effect (Effect › Blur › Smart Blur…).
+pub(super) const SMART_BLUR: &str = "blur.smart";
 /// Film Grain (Effect › Artistic › Film Grain…).
 const FILM_GRAIN: &str = "artistic.filmGrain";
 
@@ -180,12 +182,14 @@ pub(super) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let id = cx.id.as_str();
     let Some(info) = vectorcraft_effects::effect_info(id) else { return Vec::new() };
     let relative = fields.contains("relative") && effect_rows::is_relative(fields);
+    // With no rows every key passes through, those the effect keeps without a row included.
+    let values = Value::Object(form::json_of(&[], fields));
     let mut defaults: Vec<(&String, &Value)> = info.defaults.as_object().into_iter().flatten().collect();
     defaults.sort_by_key(|(key, _)| doc_rank(info.params, key));
     defaults
         .into_iter()
         .filter_map(|(key, default)| {
-            let mut row = generic_row(cx, key, default, relative)?;
+            let mut row = generic_row(cx, key, default, relative, &values)?;
             row.label = tl!(row.label.as_str()).to_owned().into();
             Some(row)
         })
@@ -196,11 +200,13 @@ pub(super) fn generic(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 /// installed): the JSON type of each value decides the kind, as for [`generic`].
 pub(crate) fn stored_params(cx: &EffectCx, values: &Map<String, Value>) -> Vec<Param> {
     let relative = values.get("relative").and_then(Value::as_bool).unwrap_or(false);
-    values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative)).collect()
+    let stored = Value::Object(values.clone());
+    values.iter().filter_map(|(key, value)| generic_row(cx, key, value, relative, &stored)).collect()
 }
 
-/// The row of parameter `key` whose default is `default`; none for a value no control edits.
-fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Option<Param> {
+/// The row of parameter `key` whose default is `default`, in the dialog of an effect with parameters `values`; none for
+/// a value no control edits.
+fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool, values: &Value) -> Option<Param> {
     let id = cx.id.as_str();
     let label = form::humanize(key);
     let label = label.trim_end_matches(':').to_string();
@@ -222,8 +228,20 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
                 blur_radius_row(key, label, n).length(cx.lengths)
             } else if let (RADIAL_BLUR, "amount", Some(track)) = (id, key, vectorcraft_effects::number_range(id, key)) {
                 Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Linear)).decimals(2).arrow_step(1.0)
+            } else if let (SMART_BLUR, "radius", Some(track)) = (id, key, vectorcraft_effects::length_range(id, key)) {
+                Param::new(key, label, ParamKind::range(*track.start(), *track.end(), n, SliderScale::Log)).length(cx.lengths)
+            } else if let (SMART_BLUR, "threshold", Some(levels)) = (id, key, vectorcraft_effects::level_range(id, key)) {
+                // The slider stops at whole levels, counted from its low end; the field takes every level the effect draws.
+                Param::new(key, label, ParamKind::range(levels.start().ceil(), *levels.end(), n, SliderScale::Linear))
+                    .decimals(2)
+                    .arrow_step(1.0)
+                    .numeric_range(levels)
             } else if vectorcraft_effects::is_length(id, key, relative) {
-                Param::number(key, label, n, 1.0, 2).length(cx.lengths)
+                let row = Param::number(key, label, n, 1.0, 2).length(cx.lengths);
+                match vectorcraft_effects::drawn_length_range(id, key, values) {
+                    Some(range) => row.bounds(Some(*range.start()), Some(*range.end())),
+                    None => row,
+                }
             } else if let Some(range) = vectorcraft_effects::raster_px_range(id, key) {
                 Param::number(key, label, n, 1.0, 0).bounds(Some(*range.start()), Some(*range.end())).unit(UnitKind::Pixels)
             } else if let Some(track) = vectorcraft_effects::texture_surface_range(id, key) {

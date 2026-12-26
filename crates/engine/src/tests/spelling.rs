@@ -523,6 +523,7 @@ fn misspellings_of_one_object_are_what_the_check_lists() {
     let none = Default::default();
     let (found, cut) = misspellings(&t, &none, 10);
     assert_eq!((found.iter().map(|m| m.range.clone()).collect::<Vec<_>>(), cut), (listed.clone(), false));
+    assert_eq!(found.len(), 3);
     assert!(found.iter().all(|m| m.lang.tag() == "en"), "{found:?}");
     let (first, cut) = misspellings(&t, &none, 2);
     assert_eq!((first.iter().map(|m| m.range.clone()).collect::<Vec<_>>(), cut), (listed[..2].to_vec(), true));

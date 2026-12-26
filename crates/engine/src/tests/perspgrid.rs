@@ -139,6 +139,7 @@ fn built_in_views_apply_by_name_or_type() {
     assert_eq!(&names[..3], ["[1P-Normal View]", "[1P-Low View]", "[1P-High View]"]);
     assert!(names.contains(&"[3P-Normal View]".to_string()));
     let r = run(&mut s, "perspective.presets.list", json!({}));
+    assert_eq!(r["presets"].as_array().unwrap().len(), 8);
     assert!(r["presets"].as_array().unwrap().iter().all(|p| p["builtIn"] == json!(true)));
     run(&mut s, "perspective.grid.preset", json!({"name": "[2P-low view]"}));
     let low = grid(&s);
@@ -442,6 +443,28 @@ fn lock_grid_keeps_the_widgets_still_but_planes_switch() {
     run(&mut s, "perspective.grid.lock", json!({"on": false}));
     drag(&mut s, "perspectiveGrid", Point::new(g.vp_left, g.horizon), Point::new(g.vp_left - 50.0, g.horizon));
     assert!((grid(&s).vp_left - (g.vp_left - 50.0)).abs() < 1e-6);
+}
+
+/// Neither the moves of a handle drag nor its release bring back the plane that was active at the press.
+#[test]
+fn a_plane_key_during_a_handle_drag_keeps_its_plane() {
+    let v = ViewInfo::default();
+    for ends in [&[(PointerKind::Drag, 60.0), (PointerKind::Up, 60.0)][..], &[(PointerKind::Up, 60.0)]] {
+        let mut s = session();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "perspective.plane.set", json!({"plane": "right"}));
+        s.select_tool("perspectiveGrid", v).unwrap();
+        let g = grid(&s);
+        let send = |s: &mut Session, kind, by: f64| s.pointer(&PointerEvent::new(kind, g.vp_left - by, g.horizon), v).unwrap();
+        send(&mut s, PointerKind::Down, 0.0);
+        send(&mut s, PointerKind::Drag, 40.0);
+        s.tool_key(ToolKey::Digit(2), Mods::default(), v).unwrap();
+        for (kind, by) in ends {
+            send(&mut s, *kind, *by);
+        }
+        assert_eq!(grid(&s).plane, Plane::Ground, "{ends:?}");
+        assert!(near(grid(&s).vp_left, g.vp_left - 60.0), "{ends:?}");
+    }
 }
 
 #[test]

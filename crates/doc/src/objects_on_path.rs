@@ -97,6 +97,13 @@ impl Member {
         let frame = upright_frame(n);
         Self { id: n.id, frame, angle: x_angle(frame) }
     }
+
+    /// Does the frame keep an area? [`place`] leaves an object whose frame is flattened to almost
+    /// none where it is.
+    pub fn has_area(&self) -> bool {
+        let det = self.frame.determinant();
+        det.is_finite() && det.abs() >= 1e-12
+    }
 }
 
 impl ObjectsOnPath {
@@ -429,8 +436,7 @@ fn tilt(rotate: f64) -> f64 {
 /// by `angle` (radians, the document's axes) instead of `m`'s angle: the frame's own scale, shear
 /// and reflection are kept. Symbol instances are measured by their art (`symbols`).
 fn placed_frame(n: &Node, symbols: &SymbolBoxes, m: &Member, pivot: u8, at: Point, angle: f64) -> Option<Affine> {
-    let det = m.frame.determinant();
-    if !det.is_finite() || det.abs() < 1e-12 || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
+    if !m.has_area() || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
         return None;
     }
     let mut local = n.clone();

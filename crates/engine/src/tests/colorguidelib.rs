@@ -72,6 +72,8 @@ fn document_swatches_limit_the_guide_and_recolor() {
     let members = doc_hexes(&s);
     assert!(members.contains("#123456"), "colour groups count");
     let r = s.execute("color.harmony", &json!({"color": "#103050", "rule": "splitComplementary", "limitTo": "document"})).unwrap();
+    // Each color of the rule, and its grid row of four steps to each side of it.
+    assert_eq!(all_colours(&r).len(), r["colors"].as_array().unwrap().len() * 10, "{r}");
     assert!(all_colours(&r).iter().all(|h| members.contains(h)), "{r}");
     assert_eq!(r["colors"][0], "#123456", "the base snaps to the nearest swatch");
     // Recolor Artwork limits to the document's swatches the same way.

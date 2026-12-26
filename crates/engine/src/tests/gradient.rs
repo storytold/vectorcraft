@@ -31,16 +31,34 @@ fn fill_gradient(s: &Session, id: NodeId) -> GradientPaint {
 }
 
 #[test]
-fn contour_gradient_creation_requires_an_opt_in_and_keeps_valid_geometry() {
+fn commands_take_contour_gradients_while_the_panels_do_not_offer_them() {
+    let mut s = session();
+    assert!(!s.prefs.show_contour_gradient, "the preference is off by default");
+    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
+    let contour = |paint: Paint| match paint {
+        Paint::Gradient(g) => g.contour().map(|c| c.distance),
+        _ => None,
+    };
+
+    let edited = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
+    s.execute("paint.editGradient", &gradient).unwrap();
+    assert_eq!(contour(node(&s, edited).appearance.fill_paint()), Some(14.0));
+
+    let painted = rect(&mut s, 200.0, 60.0, 90.0, 90.0);
+    s.execute("paint.setStroke", &json!({"gradient": gradient})).unwrap();
+    assert_eq!(contour(node(&s, painted).appearance.stroke_paint()), Some(14.0));
+
+    s.execute("swatch.new", &json!({"name": "Edge", "gradient": gradient})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Edge"})).unwrap();
+    let fill = fill_gradient(&s, painted);
+    assert_eq!((fill.contour().map(|c| c.distance), fill.swatch.as_deref()), (Some(14.0), Some("Edge")));
+}
+
+#[test]
+fn contour_gradient_edits_keep_valid_geometry() {
     let mut s = session();
     let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
-    let gradient = json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}});
-    let params = json!({"gradient": gradient});
-    for command in ["paint.setFill", "paint.setStroke"] {
-        assert!(s.execute(command, &params).is_err(), "{command} must respect the preference");
-    }
-    assert!(s.execute("paint.editGradient", &gradient).is_err());
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    let params = json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}}});
     s.execute("paint.setFill", &params).unwrap();
     let before = fill_gradient(&s, id);
     let visible = node(&s, id).visual_bounds().unwrap();
@@ -66,7 +84,6 @@ fn a_contour_drawing_default_leaves_selected_vector_gradient_edits_available() {
     let mut s = session();
     let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
     s.execute("paint.setFill", &json!({"gradient": {"kind": "linear"}})).unwrap();
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
     s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
     let default = s.paint.fill.clone();
     s.execute("paint.editGradient", &json!({"id": id.0, "angle": 40.0, "spread": "repeat"})).unwrap();
@@ -80,7 +97,6 @@ fn a_contour_drawing_default_leaves_selected_vector_gradient_edits_available() {
 fn contour_gradient_exports_write_an_image_and_report_the_conversion() {
     let mut s = session();
     rect(&mut s, 60.0, 60.0, 90.0, 90.0);
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
     s.execute("paint.editGradient", &json!({"kind": "contour", "contour": {"direction": "outward", "distance": 14.0}})).unwrap();
     let doc = &s.doc().unwrap().doc;
     let (xml, warnings) = vectorcraft_svg::export_with_report(doc, &vectorcraft_svg::ExportOptions::default());
@@ -3011,7 +3027,6 @@ fn contour_drawing_default_allows_freeform_mode_edits() {
     let mut s = session();
     let id = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
     s.execute("paint.editGradient", &json!({"kind": "freeform", "mode": "points"})).unwrap();
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
     s.execute("paint.setFill", &json!({"defaultsOnly": true, "gradient": {"kind": "contour"}})).unwrap();
     let default = s.paint.fill.clone();
     s.execute("paint.editGradient", &json!({"id": id.0, "mode": "lines"})).unwrap();
@@ -3027,7 +3042,6 @@ fn contour_paint_refuses_selection_spanning_for_fill_and_stroke() {
     let mut s = session();
     let a = rect(&mut s, 60.0, 60.0, 90.0, 90.0);
     let b = rect(&mut s, 260.0, 60.0, 90.0, 90.0);
-    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
     for command in ["paint.setFill", "paint.setStroke"] {
         let mut params = json!({"ids": [a.0, b.0], "gradient": {"kind": "contour"}, "span": "selection"});
         let before = node(&s, a).appearance.clone();

@@ -544,9 +544,9 @@ fn script_file_whose_write_fails_partway_is_named_as_written() {
     let r = run_in(&mut s, &base, "var f = new File(Folder.userData.fsName + '/f.txt'); f.open('w'); f.write('old'); f.close(); vc.log(f.fsName);")
         .unwrap();
     let path = r["log"][0].as_str().unwrap().to_string();
-    crate::script::files::FLUSH_WRITE_FAILS.with(|f| f.set(true));
+    crate::script::files::FLUSH_WRITE_FAILS.set(u32::MAX);
     let r = run_in(&mut s, &base, "var f = new File(Folder.userData.fsName + '/f.txt'); f.open('e'); f.write('new'); f.close();");
-    crate::script::files::FLUSH_WRITE_FAILS.with(|f| f.set(false));
+    crate::script::files::FLUSH_WRITE_FAILS.set(0);
     let e = format!("{}", r.unwrap_err());
     assert!(e.split("these files stay written:").nth(1).is_some_and(|w| w.contains(&path)), "{e}");
     let _ = std::fs::remove_dir_all(base);
@@ -634,6 +634,7 @@ fn a_grants_change_does_not_use_another_writers_temporary_file() {
     assert_eq!(crate::script::files::revoke_grants(&data, None, None).unwrap(), 1);
     let left: Value = serde_json::from_slice(&std::fs::read(base.join("settings/Script Grants.json")).unwrap()).unwrap();
     assert_eq!(left["grants"], json!([]));
+    assert_eq!(left_behind.len(), 8);
     assert!(left_behind.iter().all(|p| std::fs::read(p).is_ok_and(|b| b == b"earlier")), "files this write did not make stay");
     let _ = std::fs::remove_dir_all(base);
 }

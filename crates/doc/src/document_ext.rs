@@ -82,6 +82,14 @@ impl Document {
         self.saved_selections = kept.into();
     }
 
+    /// Make saved selections, assets and variable bindings forget the objects that reading a file
+    /// removed, by [`Document::limit_depth`] or [`Document::drop_beyond_canvas`].
+    pub fn forget_removed_objects(&mut self) {
+        self.tidy_saved_selections();
+        self.prune_assets();
+        self.prune_variable_bindings();
+    }
+
     /// Saved views as a file gives them, made safe to list and go to: at most [`SavedView::MAX`],
     /// each with a clean, unique name, a finite centre and a finite, positive zoom (a rotation
     /// that isn't finite becomes 0°).
@@ -147,9 +155,9 @@ impl Document {
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
         use std::borrow::Cow;
         match self.with_read_symbols_apart() {
-            Cow::Borrowed(_) => self.with_templates_emptied(false),
+            Cow::Borrowed(_) => self.with_templates_emptied(false, false),
             Cow::Owned(apart) => {
-                let emptied = match apart.with_templates_emptied(false) {
+                let emptied = match apart.with_templates_emptied(false, false) {
                     Cow::Owned(emptied) => Some(emptied),
                     Cow::Borrowed(_) => None,
                 };
@@ -269,17 +277,30 @@ impl Document {
     /// symbol with 9-slice guides. For a caller that measures or counts the art, where no writer skips
     /// the template layers.
     pub fn without_template_layers(&self) -> std::borrow::Cow<'_, Document> {
-        self.with_templates_emptied(true)
+        self.with_templates_emptied(true, false)
     }
 
-    fn with_templates_emptied(&self, all: bool) -> std::borrow::Cow<'_, Document> {
-        let (read, sliced) = self.appearance_symbols();
+    /// [`Self::without_template_layers`] for a caller that writes or draws the art: in the art of a
+    /// symbol whose box decides where other art is drawn ([`Self::symbols_that_place`]), the emptied
+    /// layers hold a guide path that keeps the box, as [`Self::without_template_sublayers`] leaves it in
+    /// a symbol with 9-slice guides.
+    pub fn without_template_layers_for_output(&self) -> std::borrow::Cow<'_, Document> {
+        self.with_templates_emptied(true, true)
+    }
+
+    /// `all`: every template layer is to be emptied. `keeps_boxes`: those in the art of a symbol whose
+    /// box decides where other art is drawn hold a guide path for `all` too.
+    fn with_templates_emptied(&self, all: bool, keeps_boxes: bool) -> std::borrow::Cow<'_, Document> {
+        let (read, mut sliced) = self.appearance_symbols();
+        if keeps_boxes {
+            sliced.extend(self.symbols_that_place());
+        }
         let boxes = self.symbol_boxes();
         let first = self.layers.len();
         let emptied = |(i, n): (usize, &Arc<Node>)| {
             let symbol = i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
             let is_in = |names: &HashSet<&str>| symbol.is_some_and(|name| names.contains(name));
-            with_template_sublayers_emptied(n, is_in(&read), all, is_in(&sliced).then_some(&boxes))
+            with_template_sublayers_emptied(n, is_in(&read), all, is_in(&sliced).then_some(Sliced { boxes: &boxes, always: keeps_boxes }))
         };
         let changed: Vec<Option<Arc<Node>>> = self.art_roots().enumerate().map(emptied).collect();
         if changed.iter().all(Option::is_none) {
@@ -750,6 +771,14 @@ fn with_symbols_inside<'a>(
     all
 }
 
+/// The boxes of the symbols, for art whose box 9-slice guides cut or, with `always`, whose box places
+/// other art. `always`: an emptied template layer keeps its box when every template layer is emptied too.
+#[derive(Clone, Copy)]
+struct Sliced<'s, 'd> {
+    boxes: &'s SymbolBoxes<'d>,
+    always: bool,
+}
+
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: an object that holds `n` has a visible fill, stroke or
 /// effect. `all`: every template layer is to be emptied, except in a blend, envelope or repeat that
@@ -759,11 +788,19 @@ fn with_symbols_inside<'a>(
 /// group and the boundary of a Repeater stay as they are, but for the art of the opacity masks on them
 /// and on the objects in them.
 /// `sliced`, the boxes of the symbols: 9-slice guides cut the box of the art `n` is in, which counts
-/// the hidden members of a group, so without `all` a template layer keeps its box, as a guide in place
-/// of its art.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
+/// the hidden members of a group, so without `all`, or with [`Sliced::always`], a template layer keeps
+/// its box, as a guide in place of its art.
+fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
+    // The guide paths left in emptied layers are not other art.
+    let holds_other_art = |bare: &Node| {
+        if sliced.is_some_and(|s| s.always) {
+            with_template_members_emptied(n, read, true, None).is_some_and(|bare| holds_objects(&bare))
+        } else {
+            holds_objects(bare)
+        }
+    };
     let new = match with_template_members_emptied(n, read, all, sliced) {
-        Some(bare) if all && places_by_boxes(n) && holds_objects(&bare) => with_template_members_emptied(n, read, false, sliced),
+        Some(bare) if all && places_by_boxes(n) && holds_other_art(&bare) => with_template_members_emptied(n, read, false, sliced),
         new => new,
     };
     with_mask_templates_emptied(n, new, all)
@@ -832,7 +869,7 @@ fn holds_objects(n: &Node) -> bool {
 
 /// [`with_template_sublayers_emptied`], with every template layer in a blend, envelope or repeat `n`
 /// emptied for `all`.
-fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
+fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: Option<Sliced>) -> Option<Arc<Node>> {
     let children = match &n.kind {
         NodeKind::Compound { .. } => return None,
         _ => n.children()?,
@@ -848,8 +885,8 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
             return None;
         }
         let mut guide = None;
-        if !all
-            && let Some(boxes) = sliced
+        if let Some(Sliced { boxes, always }) = sliced
+            && (always || !all)
             && let Some(first) = children.first()
         {
             if children.len() == 1 && first.is_guide() {

@@ -16,7 +16,7 @@ use vectorcraft_effects::{
     try_live_outlines,
 };
 
-use super::{SAMPLED, art, drafted_art};
+use super::{KEPT, SAMPLED, art, drafted_art};
 use crate::{RenderOptions, Renderer};
 
 /// A document with a mid-grey square of side `side` at (`x`, 10) carrying Vector Halftone with
@@ -55,6 +55,7 @@ fn the_effect_draws_the_grey_as_black_dots_on_white() {
     let mut plain = d.clone();
     let id = d.layers[0].children().unwrap()[0].id;
     plain.node_mut(id).unwrap().appearance.effects.clear();
+    assert_eq!(square_pixels(&plain, 10.0, 60.0).len(), 60 * 60);
     assert!(square_pixels(&plain, 10.0, 60.0).iter().all(|p| (100..=160).contains(&p[0])));
 }
 
@@ -98,6 +99,31 @@ fn unchanged_art_is_not_sampled_again() {
     let (moved, m) = doc(31.0, 50.0, json!({"frequency": 12}));
     art(&moved, &m).unwrap();
     assert_eq!(sampled(), before + 3);
+}
+
+/// Art made on another thread, as other tests make it, leaves the art kept on this one, while as
+/// much new art on this thread pushes it out.
+#[test]
+fn halftones_of_another_thread_do_not_push_out_the_art_kept_on_this_one() {
+    let fill_cache = || {
+        for k in 0..KEPT {
+            let (other, m) = doc(60.0 + k as f64, 20.0, json!({"frequency": 12}));
+            assert!(art(&other, &m).is_some(), "halftone {k} is made");
+        }
+    };
+    let (d, n) = doc(35.0, 50.0, json!({"frequency": 12}));
+    let first = art(&d, &n);
+    assert!(first.is_some());
+    std::thread::scope(|s| {
+        s.spawn(fill_cache);
+    });
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before, "the art is still kept");
+    fill_cache();
+    let before = sampled();
+    assert_eq!(art(&d, &n), first);
+    assert_eq!(sampled(), before + 1, "the art used longest ago is let go");
 }
 
 /// The dots kept for an open path are not those of the path with Don't Fill Open Paths turned on.
@@ -167,6 +193,7 @@ fn too_many_cells_draw_the_object_as_it_is() {
     let (d, n) = doc(40.0, 10_000.0, json!({"frequency": 300}));
     assert!(art(&d, &n).is_none());
     // Drawn without dots, and without a panic.
+    assert_eq!(square_pixels(&d, 40.0, 100.0).len(), 100 * 100);
     assert!(square_pixels(&d, 40.0, 100.0).iter().all(|p| (100..=160).contains(&p[0])));
     let (d, n) = doc(40.0, 0.0, json!({}));
     assert!(art(&d, &n).is_none(), "no area");

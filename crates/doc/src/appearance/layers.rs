@@ -23,6 +23,14 @@ impl Effect {
                 "convertToShape.rectangle" | "convertToShape.roundedRectangle" | "convertToShape.ellipse" | "path.outlineObject"
             )
     }
+
+    /// Whether the group of an object's art carries this effect of the object, for an object that is
+    /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
+    /// effect does nothing on such an object, but would combine the pieces of its art in the group,
+    /// so it stays off it.
+    pub fn goes_on_art(&self) -> bool {
+        !(self.visible && self.id.starts_with("pathfinder."))
+    }
 }
 
 fn yes() -> bool {
@@ -103,7 +111,7 @@ pub struct StrokeLayer {
     pub cap: LineCap,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub join: LineJoin,
-    #[serde(default = "ten", skip_serializing_if = "is_ten")]
+    #[serde(default = "ten", deserialize_with = "read_miter_limit", skip_serializing_if = "is_ten")]
     pub miter_limit: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub align: StrokeAlign,
@@ -272,6 +280,17 @@ impl StrokeLayer {
             wheel: None,
         }
     }
+    /// Keeps the numbers an importer reads for a stroke within the ranges a character's stroke
+    /// takes ([`crate::CharStyle::check_ranges`]), and the opacity within 0 to 1: the weight at most
+    /// [`crate::MAX_COORD`], the miter limit ([`miter_limit_in_range`]) and the dashes
+    /// ([`Dash::in_range`]). A saved document holds only finite numbers. Numbers within their
+    /// ranges stay as they are; a weight that is not a number becomes 0.
+    pub fn keep_in_range(&mut self) {
+        self.width = stroke_width_in_range(self.width);
+        self.miter_limit = miter_limit_in_range(self.miter_limit);
+        self.dash = self.dash.take().and_then(Dash::in_range);
+        self.opacity = if self.opacity.is_nan() { 1.0 } else { self.opacity.clamp(0.0, 1.0) };
+    }
     /// The index of the subpath, of a path's `count`, whose end has the end arrowhead
     /// ([`Self::end_arrow_subpath`]). The start arrowhead is always on the first.
     pub fn end_arrow_index(&self, count: usize) -> usize {
@@ -316,6 +335,11 @@ impl StrokeLayer {
     /// The widest the width profile makes the stroke, as a factor of its weight (1 without one).
     pub fn profile_max(&self) -> f64 {
         self.profile.as_ref().and_then(|p| p.points.iter().map(|&(_, l, r)| l.max(r)).reduce(f64::max)).unwrap_or(1.0).max(0.0)
+    }
+    /// The stroke's weight, times the most its brush widens with the width points it follows. The
+    /// room left for brush art is measured from it.
+    pub fn brush_weight(&self) -> f64 {
+        self.width * if self.brush_uses_width_profile { self.profile_max().max(1.0) } else { 1.0 }
     }
     /// [`Self::profile_start`] wrapped into `[0, 1)`, returning `0.0` when there is no profile or
     /// the offset is non-finite.
@@ -423,6 +447,23 @@ pub fn normalize_profile_start(raw: f64) -> f64 {
     }
     let s = raw.rem_euclid(1.0);
     if s >= 1.0 - 1e-12 || s <= 1e-12 { 0.0 } else { s }
+}
+
+/// `width`, a stroke weight, within 0 to [`crate::MAX_COORD`]: 0 when it is not a number.
+pub fn stroke_width_in_range(width: f64) -> f64 {
+    if width.is_nan() { 0.0 } else { width.clamp(0.0, crate::MAX_COORD) }
+}
+
+/// `limit`, a miter limit, within [`crate::text::CHAR_MITER_LIMIT`], the range the Stroke panel
+/// takes: the default, 10, when it is not a number.
+pub fn miter_limit_in_range(limit: f64) -> f64 {
+    if limit.is_nan() { ten() } else { limit.clamp(*crate::text::CHAR_MITER_LIMIT.start(), *crate::text::CHAR_MITER_LIMIT.end()) }
+}
+
+/// Reads a miter limit. JSON holds an infinite one as null, which reads as the largest limit of
+/// the range.
+pub(crate) fn read_miter_limit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(d)?.unwrap_or(*crate::text::CHAR_MITER_LIMIT.end()))
 }
 
 fn deserialize_profile_start<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {

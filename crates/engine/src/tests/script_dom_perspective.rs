@@ -346,10 +346,6 @@ fn startup_presets_list_names_presets_add_document_takes() {
 fn members_not_built_yet_say_so() {
     let mut s = doc();
     for (owner, member) in [
-        ("app", "saveWorkspace"),
-        ("app", "switchWorkspace"),
-        ("app", "deleteWorkspace"),
-        ("app", "resetWorkspace"),
         ("app", "loadColorSettings"),
         ("app", "showPresets"),
         ("app.activeDocument", "exportPerspectiveGridPreset"),

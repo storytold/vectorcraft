@@ -489,8 +489,10 @@ fn open_does_not_inherit_an_existing_documents_link_permission() {
         &base,
         &format!("Folder.userData; app.activeDocument.imageCapture(new File({})); app.open(new File({}));", quoted(&capture), quoted(&page)),
     );
+    // The capture has the bounds of the art, which is the placed image alone.
     let pixels = image::open(&capture).unwrap().to_rgb8();
-    assert!(pixels.pixels().any(|p| p.0 == [255, 0, 0]), "existing art can still read its linked image");
+    let center = pixels.get_pixel(pixels.width() / 2, pixels.height() / 2);
+    assert_eq!(center.0, [255, 0, 0], "existing art can still read its linked image");
     let mut images = vec![];
     s.active().unwrap().doc.walk(|n| {
         if let NodeKind::Image(im) = &n.kind {

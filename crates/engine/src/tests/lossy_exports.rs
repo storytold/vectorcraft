@@ -102,6 +102,42 @@ fn an_export_that_names_its_files_does_not_replace_a_lossy_source_unacknowledged
     }
 }
 
+/// The pictures a library material's maps are written to beside an OBJ or USDA are checked as the
+/// mesh file is, before anything is written.
+#[test]
+fn a_library_materials_picture_does_not_replace_a_lossy_source_unacknowledged() {
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 40, 40, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = vectorcraft_format::base64_encode(&png.into_inner());
+    for format in ["obj", "usda"] {
+        let dir = TempDir::new("lossy-exports-material");
+        let mut s = session();
+        run(&mut s, "material.new", &json!({"name": "Brick"}));
+        run(&mut s, "material.setMap", &json!({"name": "Brick", "role": "baseColor", "dataBase64": png}));
+        let assets = run(&mut s, "assets.list", &json!({}))["assets"].clone();
+        let solid = assets.as_array().unwrap().iter().find(|a| !a["format3D"].is_null()).unwrap();
+        run(&mut s, "material.apply", &json!({"name": "Brick", "ids": solid["nodes"]}));
+        run(&mut s, "assets.set3DFormat", &json!({"assets": [solid["id"]], "format": format}));
+        let mut p = json!({"folder": dir.to_string_lossy()});
+        let written = run(&mut s, "assets.export3D", &p)["files"].clone();
+        let picture = written.as_array().unwrap().iter().filter_map(Value::as_str).find(|f| f.ends_with("-texture-1.png"));
+        let source = PathBuf::from(picture.unwrap_or_else(|| panic!("{format} writes the material's picture: {written}")));
+        for file in files_under(&dir) {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::write(&source, b"the original").unwrap();
+        read_with_losses(&mut s, &source);
+        let e = s.execute("assets.export3D", &p).unwrap_err().to_string();
+        assert!(e.contains("left things out") && e.contains("-texture-1.png"), "{format}: {e}");
+        assert_eq!(files_under(&dir), [source.as_path()], "{format}: nothing is written before the check");
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{format}");
+
+        p["acknowledgeLoss"] = json!(true);
+        run(&mut s, "assets.export3D", &p);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{format}");
+    }
+}
+
 /// A folder that is not there yet, followed by `..`, does not hide the source file: the export
 /// would make that folder, and its files would then land on the source.
 #[test]

@@ -1,0 +1,407 @@
+//! What the objects a program holds and the filters it runs count for: the memory of strings,
+//! arrays, dictionaries and graphics states for as long as they live, and the work of a filter
+//! also when it fails.
+
+use std::rc::Rc;
+
+use craft_geom::{Affine, Rect};
+use vectorcraft_doc::Document;
+
+use super::graphics::{GState, Out};
+use super::interp::{Interp, max_ops, with_live_limit, with_ops_limit};
+use super::obj::{Obj, PsError, Res, live_bytes};
+
+/// An interpreter that ran `src`, and how that ended.
+fn ran(src: &str) -> (Interp<'_>, Res) {
+    let mut doc = Document::new(100.0, 100.0);
+    doc.layers.clear();
+    let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+    let mut it = Interp::new(src.as_bytes(), GState::default(), Out::new(doc, page, Rect::new(0.0, 0.0, 100.0, 100.0)));
+    let end = it.run();
+    (it, end)
+}
+
+/// The operations `src` spent, when it left `failed` on the stack (`stopped`'s result).
+fn spent(src: &str, failed: bool) -> u64 {
+    let (it, end) = ran(src);
+    assert_eq!(end, Ok(()), "{:.200}", src);
+    assert!(matches!(it.stack.last(), Some(Obj::Bool(b)) if *b == failed), "{:.200}", src);
+    max_ops() + 64 * src.len() as u64 - it.ops_left()
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Data that fails after a filter made about a megabyte of it is charged for that megabyte, from a
+/// string, a file and the program's own data. A program catches the error with `stopped`, so an
+/// uncharged failure could run again for each operation of the budget.
+#[test]
+fn a_filter_that_fails_is_charged_for_what_it_made() {
+    const MADE: usize = 1 << 20;
+    let mut flate = crate::ps::deflate(&vec![0u8; MADE]);
+    *flate.last_mut().unwrap() ^= 0xFF; // the checksum
+    let mut lzw = craft_stream_codecs::lzw::encode(&vec![0u8; MADE], true);
+    let end = lzw.len() - 8;
+    lzw[end..].fill(0xFF); // codes past the table
+    let mut runs = [129u8, 200].repeat(MADE / 128);
+    runs.extend([5, 0]); // six bytes announced, one there
+    for (filter, data) in [("FlateDecode", flate), ("LZWDecode", lzw), ("RunLengthDecode", runs)] {
+        let data = hex(&data);
+        for program in [
+            format!("{{ <{data}> /{filter} filter }} stopped"),
+            format!("{{ <{data}> /ReusableStreamDecode filter /{filter} filter }} stopped"),
+            format!("{{ currentfile /ASCIIHexDecode filter /{filter} filter 1 string readstring }} stopped\n{data}>"),
+        ] {
+            let spent = spent(&program, true);
+            assert!(spent > MADE as u64 / 128, "{filter}: {spent} operations, {:.60}", program);
+        }
+    }
+}
+
+/// A row of fax data can take one bit and make one byte, and the end of two-dimensional data is
+/// searched for bit by bit: both are charged.
+#[test]
+fn fax_rows_and_the_search_for_their_end_are_charged() {
+    // Each 1 bit codes a white row like the one above it.
+    let rows = format!("{{ <{}> << /K -1 /Columns 1 /Rows 32768 /EndOfBlock false >> /CCITTFaxDecode filter }} stopped", "ff".repeat(4096));
+    let count = spent(&rows, false);
+    assert!(count > 32_000, "{count} operations");
+    // No end of line in 64 KiB of zeros, and no row either.
+    let zeros = format!("{{ <{}> << /K 1 /Columns 70 >> /CCITTFaxDecode filter }} stopped", "00".repeat(1 << 16));
+    let count = spent(&zeros, true);
+    assert!(count > 8000, "{count} operations");
+}
+
+/// Paints in a gradient of 2,050 stops (about 160 KB), the most a stitched shading gives.
+const GRADIENT: &str = "/F << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> def \
+    /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] \
+    /Functions [ 1025 { F } repeat ] /Bounds [ 1 1 1024 { 1025 div } for ] >> >> def \
+    << /PatternType 2 /Shading S >> matrix makepattern setpattern";
+
+/// What a program holds counts for its memory however it was made: entries added to a dictionary,
+/// arrays and dictionaries built from operands, the objects themselves when they are empty, the
+/// names in a text that runs again and again, and the gradient a graphics state object or a saved
+/// graphics state paints in.
+#[test]
+fn what_a_program_holds_is_limited() {
+    let keep = |n: usize, made: &str| format!("/k {n} array def 0 1 {} {{ k exch {made} put }} for", n - 1);
+    // A text of 60,000 `A`s after a `/`, and as the one name in a procedure.
+    let name = "/s 60001 string def 0 1 60000 { s exch 65 put } for s 0 47 put";
+    let procedure = "/s 60002 string def 0 1 60001 { s exch 65 put } for s 0 123 put s 60001 125 put";
+    // A procedure of 30,000 names of one letter, which take more than their text.
+    let short = "/s 60002 string def 1 2 59999 { s exch (/a) putinterval } for s 0 123 put s 60001 125 put";
+    for program in [
+        format!("{name} {}", keep(100, "s 1 60000 getinterval token pop exch pop")),
+        format!("{short} {}", keep(3, "s cvx exec")),
+        format!("{name} {}", keep(100, "s cvx exec")),
+        format!("{name} {}", keep(100, "s token pop exch pop")),
+        format!("{procedure} {}", keep(100, "s cvx exec")),
+        "/d 1 dict def 0 1 200000 { d exch 0 put } for".to_string(),
+        "0 1 200000 { dup def } for".to_string(),
+        keep(4000, "[ 0 1 100 { } for ]"),
+        keep(4000, "0 1 100 { } for 101 packedarray"),
+        keep(2000, "<< 0 1 199 { dup } for >>"),
+        format!("/a 1 dict def 0 1 199 {{ a exch 0 put }} for {}", keep(2000, "a 1 dict copy")),
+        keep(100_000, "1 dict"),
+        keep(100_000, "0 string"),
+        keep(100_000, "gstate"),
+        format!("{GRADIENT} {}", keep(100, "gstate")),
+        format!("{GRADIENT} 100 {{ gsave }} repeat"),
+    ] {
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&program));
+        assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{program}");
+        it.release();
+    }
+}
+
+/// Each object drawn in a gradient, and each run of its type, holds a copy of the gradient, which
+/// counts for the program's 1 GiB of memory, as an image mask's or a gradient's copies of the name
+/// of its ink do, once each. Type added to the path, an image mask that paints nothing, an object
+/// left out because it is far off the page, and a gradient that is replaced or can't be made leave
+/// no copy.
+#[test]
+fn the_paints_of_the_art_drawn_are_counted() {
+    // Is less than 2 MB of the memory left?
+    let nearly_all = |paint: &str, drawing: &str| {
+        let src = format!("{paint} /Helvetica findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        let full = it.alloc((1 << 30) - 2_000_000).is_err();
+        it.release();
+        full
+    };
+    let characters = "ab".repeat(20);
+    let tracked = format!("({characters}) [{}] xshow", "10 20 ".repeat(20));
+    let changed = format!("0 setgray {{ pop pop 0 1 rmoveto S2 setpattern }} ({characters}) kshow");
+    let gradient = format!("{GRADIENT} /S2 << /PatternType 2 /Shading S >> matrix makepattern def");
+    let outlines = "/Ryumin-Light-90ms-RKSJ-H findfont 20 scalefont setfont 20 { <4142> false charpath newpath 0 0 moveto } repeat".to_string();
+    for drawing in ["", &outlines, "20 { 1 1 true [1 0 0 1 0 0] { <00> } imagemask } repeat"] {
+        assert!(!nearly_all(&gradient, drawing), "{drawing}");
+    }
+    for drawing in [
+        "20 { 0 0 9 9 rectfill } repeat",
+        "20 { 0 0 9 9 rectstroke } repeat",
+        "20 { (A) show } repeat",
+        "20 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
+        "20 { 2 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat",
+        "10 { 0 0 moveto (ab) [1 1] yshow } repeat",
+        &tracked,
+        &changed,
+    ] {
+        assert!(nearly_all(&gradient, drawing), "{drawing}");
+        // The same two million points above the page, where all of it is left out.
+        let far = format!("0 2000000 translate 0 0 moveto {drawing}");
+        assert!(!nearly_all(&gradient, &far), "{far}");
+    }
+    assert!(nearly_all(&gradient, "20 { S shfill } repeat"));
+    // An ink with a name of 60,000 characters.
+    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    let linear = "<< /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>";
+    let patterns = format!("20 {{ << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern }} repeat");
+    // A gradient of two stops has two copies of the name: 120,000 bytes.
+    let shfills = |n: usize| format!("{n} {{ {linear} shfill }} repeat");
+    let masks = "40 { 1 1 true [1 0 0 1 0 0] { <80> } imagemask } repeat";
+    let far = format!("0 2000000 translate {masks}");
+    // The second half of its function is no function, which is found after stops of the first half.
+    let broken = "20 { { << /ShadingType 2 /ColorSpace I /Coords [0 0 100 0] /Function << /FunctionType 3 /Domain [0 1] /Bounds [0.5] \
+        /Encode [0 1 0 1] /Functions [<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> 0] >> >> shfill } stopped \
+        not { broken } if } repeat";
+    for drawing in ["", &shfills(9), &patterns, &far, broken] {
+        assert!(!nearly_all(ink, drawing), "{drawing}");
+    }
+    for drawing in [masks, &shfills(20)] {
+        assert!(nearly_all(ink, drawing), "{drawing}");
+    }
+    // The gradient painted in counts for its two copies of the name until another paint replaces it.
+    let held = |then: &str| {
+        let before = live_bytes();
+        let src = format!("{ink} << /PatternType 2 /Shading {linear} >> matrix makepattern setpattern {then}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{then}");
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    let (gradient, gray) = (held(""), held("0 setgray"));
+    assert!(gradient >= gray + 120_000, "{gradient} and {gray} bytes");
+}
+
+/// A dictionary that a tint transform fills for the colors between two stops is as small as before
+/// once they are worked out, and counts for no more.
+#[test]
+fn a_dictionary_filled_between_the_stops_counts_as_before() {
+    let held = |value: &str| {
+        let before = live_bytes();
+        // Red goes from 1 to 0, so only the colors in the middle fill the dictionary.
+        let src = format!(
+            "/d 1 dict def << /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+             {{ pop dup 0.4 gt 1 index 0.6 lt and {{ 0 1 2000 {{ {value} }} for }} if 0 0 }}] /Coords [0 0 100 0] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill"
+        );
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{value}");
+        assert!(!it.out.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{value}: {:?}", it.out.warnings);
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    // The table for the 2,000 entries takes about 100 KB.
+    let (filled, unchanged) = (held("d exch 1 put"), held("d length pop pop"));
+    assert!(filled < unchanged + 10_000, "{filled} and {unchanged} bytes");
+}
+
+/// The gradient the program paints in counts once for as long as it does, however it was set, and
+/// stops counting when another paint replaces it, also after `gsave` and `grestore`.
+#[test]
+fn the_current_paint_counts_until_it_is_replaced() {
+    let held = |then: &str| {
+        let before = live_bytes();
+        let src = format!("{GRADIENT} {then}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{then}");
+        let held = live_bytes() - before;
+        it.release();
+        held
+    };
+    let gray = held("0 setgray");
+    let gradient = held("");
+    assert!(gradient > gray + 100_000, "{gradient} and {gray} bytes");
+    for then in ["gsave grestore", "gsave 0 setgray grestore", "gstate 0 setgray setgstate"] {
+        assert_eq!(held(then), gradient, "{then}");
+    }
+    for then in ["gsave grestore 0 setgray", "gsave 0 setgray grestore 0 setgray", "gstate setgstate 0 setgray"] {
+        assert_eq!(held(then), gray, "{then}");
+    }
+}
+
+/// Type whose characters all move by the same amount is one run with one copy of its paint: the run
+/// it was set in before its tracking was known doesn't count besides it.
+#[test]
+fn a_run_replaced_by_its_tracked_runs_does_not_count() {
+    let taken = |drawing: &str| {
+        let src = format!("{GRADIENT} /Helvetica findfont 10 scalefont setfont 0 0 moveto {drawing}");
+        let (mut it, end) = ran(&src);
+        assert_eq!(end, Ok(()), "{drawing}");
+        // The most the program could still ask for.
+        let (mut least, mut most) = (0usize, 1usize << 30);
+        while least < most {
+            let n = least + (most - least).div_ceil(2);
+            // Bytes refused aren't counted: only those given are given back.
+            if it.alloc(n).is_ok() {
+                it.unalloc(n);
+                least = n;
+            } else {
+                most = n - 1;
+            }
+        }
+        it.release();
+        (1 << 30) - least
+    };
+    let none = taken("");
+    let copy = taken("(aa) show") - none;
+    assert!(copy > 100_000, "{copy} bytes");
+    for (drawing, runs) in [("(aa) [9 9] xshow", 1), ("(aa) [9 20] xshow", 2)] {
+        let bytes = taken(drawing) - none;
+        // To the nearest copy: the string and the widths take a few bytes.
+        assert_eq!((bytes + copy / 2) / copy, runs, "{drawing}: {bytes} bytes, {copy} a copy");
+    }
+}
+
+/// Art in a plain color is still drawn when an image left out has used up the memory.
+#[test]
+fn a_plain_color_needs_none_of_the_memory() {
+    let (mut it, end) = ran("");
+    assert_eq!(end, Ok(()));
+    assert!(it.alloc(usize::MAX).is_err());
+    assert_eq!(it.keep(0), Ok(()));
+    it.release();
+}
+
+/// Copying the gradient painted in is charged by its bytes, also when the copy is dropped at once,
+/// so a loop of such copies runs out of the operation budget. So is each run of type that a string
+/// is split into, and the name of the ink an image mask is painted in.
+#[test]
+fn copying_a_gradient_is_charged() {
+    let count = |copies: &str| spent(&format!("{GRADIENT} /Helvetica findfont 10 scalefont setfont {copies} false"), false);
+    let without = count("");
+    // Each character moves by another amount than the one before it, so it is a run of its own.
+    let split = format!("0 0 moveto 2 {{ ({}) [{}] xshow }} repeat", "ab".repeat(25), "10 20 ".repeat(25));
+    for copies in [
+        "100 { 0 0 9 9 rectfill } repeat",
+        &split,
+        "100 { gsave grestore } repeat",
+        "100 { gstate pop } repeat",
+        "gstate dup 100 { dup currentgstate pop } repeat pop pop",
+        "gstate 100 { dup setgstate } repeat pop",
+        "100 { 0 0 moveto 9 9 lineto strokepath newpath } repeat",
+        "100 { (A) stringwidth pop pop } repeat",
+    ] {
+        let copying = count(copies) - without;
+        assert!(copying > 60_000, "{copies}: {copying} operations");
+    }
+    // An ink with a name of 60,000 characters.
+    let ink = "/I [/Separation 60000 string cvn /DeviceGray { 1 exch sub }] def I setcolorspace 1 setcolor";
+    let masks = |n: usize| spent(&format!("{ink} {n} {{ 1 1 true [1 0 0 1 0 0] {{ <80> }} imagemask }} repeat false"), false);
+    // Only the masks differ: 200 of them against 100.
+    let copying = masks(200) - masks(100);
+    assert!(copying > 100 * 60_000 / 256, "{copying} operations");
+}
+
+/// A name a program drops stops counting, so a text of one long name can run any number of times,
+/// also when the program keeps more than half of its memory. A name that is read again and is still
+/// there counts once.
+#[test]
+fn dropped_names_stop_counting() {
+    let text = |first: u8| format!("/s 60001 string def 0 1 60000 {{ s exch 65 put }} for s 0 {first} put");
+    let (literal, executable) = (text(b'/'), text(b'A'));
+    for src in [
+        format!("{literal} 1000 {{ s cvx exec pop }} repeat"),
+        format!("{literal} /k 44 array def 0 1 43 {{ k exch s cvx exec put }} for 1000 {{ s cvx exec pop }} repeat"),
+        format!("{executable} 1000 {{ s token pop pop pop }} repeat"),
+        format!("{executable} /e s token pop exch pop def 1000 {{ (//e) token pop pop pop }} repeat"),
+    ] {
+        let before = live_bytes();
+        let (mut it, end) = with_live_limit(4 << 20, || ran(&src));
+        assert_eq!(end, Ok(()), "{src}");
+        it.release();
+        drop(it);
+        assert_eq!(live_bytes(), before, "{src}");
+    }
+}
+
+/// A limit that only the last operation goes past ends the program with its error, not as if it
+/// had run to its end.
+#[test]
+fn a_limit_passed_at_the_end_of_the_program_is_an_error() {
+    // What the interpreter holds before the program makes anything.
+    let before = live_bytes();
+    let (mut it, end) = ran("");
+    assert_eq!(end, Ok(()));
+    let empty = live_bytes() - before;
+    it.release();
+    drop(it);
+    for (src, expected) in [("", Ok(())), ("gstate", Err(PsError::Limit("the program uses too much memory")))] {
+        let (mut it, end) = with_live_limit(empty, || ran(src));
+        assert_eq!(end, expected, "{src}");
+        it.release();
+    }
+    // The operations run out in the filters of an image read at a lower resolution, which is then
+    // left out.
+    for filters in ["/RunLengthDecode filter", "/ASCIIHexDecode filter /LZWDecode filter"] {
+        let operands = format!("0 1 20000 {{ pop }} for 10000 10000 8 [1 0 0 1 0 0] currentfile {filters}");
+        let (mut it, end) = ran(&operands);
+        assert_eq!(end, Ok(()), "{filters}");
+        let used = max_ops() + 64 * operands.len() as u64 - it.ops_left();
+        it.release();
+        let src = format!("{operands} image");
+        // Each run of a filter costs 256 operations.
+        let (mut it, end) = with_ops_limit(used + 100 - 64 * src.len() as u64, || ran(&src));
+        assert_eq!(end, Err(PsError::Limit("the program runs too long")), "{filters}");
+        it.release();
+    }
+}
+
+/// Objects a program dropped no longer count, those that held themselves included once the
+/// interpreter is done.
+#[test]
+fn dropped_objects_stop_counting() {
+    let src = "100000 { [ 1 2 3 4 ] pop << /A 1 >> pop 8 string pop gstate pop } repeat \
+               /a 1 array def a 0 a put /d 1 dict def d /d d put gstate setgstate";
+    let before = live_bytes();
+    let (mut it, end) = with_live_limit(4 << 20, || ran(src));
+    assert_eq!(end, Ok(()));
+    assert!(live_bytes() > before);
+    it.release();
+    drop(it);
+    assert_eq!(live_bytes(), before);
+}
+
+/// `eq` compares files, graphics state objects and `save`s by identity.
+#[test]
+fn files_and_graphics_states_equal_themselves() {
+    for (src, expected) in [
+        ("currentfile currentfile eq", true),
+        ("currentfile dup cvx eq", true),
+        ("<00> /ASCIIHexDecode filter <00> /ASCIIHexDecode filter eq", false),
+        ("currentfile <00> /ASCIIHexDecode filter eq", false),
+        ("gstate dup eq", true),
+        ("gstate gstate eq", false),
+        ("save dup eq", true),
+        ("save save eq", false),
+        ("gstate null eq", false),
+    ] {
+        let (mut it, end) = ran(src);
+        assert_eq!(end, Ok(()), "{src}");
+        assert!(matches!(it.stack.last(), Some(Obj::Bool(same)) if *same == expected), "{src}");
+        it.release();
+    }
+}
+
+/// `currentfile` gives the same file each time, not a new object for each operation.
+#[test]
+fn currentfile_is_one_file() {
+    let (it, end) = ran("currentfile currentfile");
+    assert_eq!(end, Ok(()));
+    assert!(matches!(it.stack.as_slice(), [Obj::File { stream: a, .. }, Obj::File { stream: b, .. }] if Rc::ptr_eq(a, b)));
+}

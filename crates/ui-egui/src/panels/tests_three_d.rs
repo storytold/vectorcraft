@@ -1751,7 +1751,7 @@ fn a_key_leaves_the_other_setting_as_each_selected_effect_has_it() {
     assert_eq!((settings(a), settings(b)), ((1.0, 20.0), (1.0, 40.0)));
 }
 
-/// A press on a light selects it in the list without an undo step, and the button below the sphere
+/// A press on a light selects it in the list without an undo step, and the button beside Add Light and Delete Light
 /// moves only the selected light to the back of the object, then back to the front.
 #[test]
 fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
@@ -1819,10 +1819,93 @@ fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
     assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
+/// The rects of the controls named `name` of role `role` in the shown panel, in the tree's order.
+fn rects(fixture: &Fixture, name: &str, role: craft::ui::contract::Role) -> Vec<egui::Rect> {
+    let tree = fixture.tree();
+    let keys = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name) && tree.role_of(*key) == Some(role));
+    keys.filter_map(|key| fixture.target(key)).map(|target| target.rect).collect()
+}
+
+/// In the panel the selected light's color is on the light list's line, and Add Light, Delete Light and Move Light to
+/// Back are on one line under it, in that order. A 3D (Classic) effect's lights have no color, so its list has no swatch.
+#[test]
+fn the_light_list_and_its_buttons_take_a_line_each_in_the_panel() {
+    use craft::ui::contract::Role;
+    for (id, colored) in [("threeD.extrude", true), ("threeD.classicExtrude", false)] {
+        let mut app = app();
+        let params = if colored { json!({}) } else { json!({"surface": "plastic"}) };
+        app.run("effect.apply", json!({"effect": id, "item": null, "params": params})).unwrap();
+        app.three_d.page = "lighting".into();
+        let (_app, mut fixture) = shown(app);
+        fixture.room(egui::vec2(290.0, crate::tests::panel_harness::ROOM.y)).settle();
+        let one = |name: &str, role: Role| {
+            let found = rects(&fixture, name, role);
+            assert_eq!(found.len(), 1, "{id}: one {name} of role {role:?}");
+            found[0]
+        };
+        let list = one("Lights", Role::COMBO_BOX);
+        let swatches = rects(&fixture, "Color", Role::COLOR_WELL);
+        assert_eq!(swatches.len(), usize::from(colored), "{id}: the light's color");
+        if let Some(swatch) = swatches.first() {
+            assert!(swatch.y_range().contains(list.center().y), "{id}: the swatch {swatch:?} is on the line of the list {list:?}");
+            assert!(swatch.left() >= list.right(), "{id}: the swatch {swatch:?} is after the list {list:?}");
+        }
+        let buttons = ["Add Light", "Delete Light", "Move Light to Back"].map(|name| one(name, Role::BUTTON));
+        assert!(buttons[0].top() >= list.bottom(), "{id}: the buttons {buttons:?} are under the list {list:?}");
+        for pair in buttons.windows(2) {
+            assert!(pair[0].y_range().contains(pair[1].center().y), "{id}: the buttons share a line: {buttons:?}");
+            assert!(pair[0].right() <= pair[1].left(), "{id}: the buttons are in order and apart: {buttons:?}");
+        }
+    }
+}
+
+/// The Object page of Extrude & Bevel (Classic) in the panel has Edit Bevels…, and no Map Art…, whose page only the
+/// options dialog can leave.
+#[test]
+fn the_classic_object_page_in_the_panel_has_the_panels_buttons() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    let (_app, mut fixture) = shown(app);
+    fixture.room(crate::tests::panel_harness::ROOM).settle();
+    let shows = |name: &str| rects(&fixture, name, Role::BUTTON).len();
+    assert_eq!((shows("Edit Bevels…"), shows("Map Art…")), (1, 0));
+}
+
+/// In a panel too narrow for a label, a slider and a number on one line, the labels go above their sliders and every
+/// number field and button stays inside the panel.
+#[test]
+fn the_lighting_page_keeps_its_controls_inside_a_narrow_panel() {
+    use craft::ui::contract::Role;
+    let width = 200.0;
+    let (_app, mut fixture) = lighting(json!({}));
+    fixture.room(egui::vec2(width, crate::tests::panel_harness::ROOM.y)).settle();
+    let left = rects(&fixture, "Add Light", Role::BUTTON).first().expect("Add Light").left();
+    let named = [
+        ("Color", Role::COLOR_WELL),
+        ("Delete Light", Role::BUTTON),
+        ("Move Light to Back", Role::BUTTON),
+        ("Intensity", Role::SPIN_BUTTON),
+        ("Rotation", Role::SPIN_BUTTON),
+        ("Height", Role::SPIN_BUTTON),
+        ("Softness", Role::SPIN_BUTTON),
+        ("Ambient Light", Role::SPIN_BUTTON),
+    ];
+    for (name, role) in named {
+        let rect = *rects(&fixture, name, role).first().unwrap_or_else(|| panic!("the panel shows {name}"));
+        assert!(rect.left() >= left - 0.5 && rect.right() <= left + width + 0.5, "{name} at {rect:?} is inside the panel, {width} wide from {left}");
+        if role == Role::SPIN_BUTTON {
+            let label = *rects(&fixture, name, Role::LABEL).first().unwrap_or_else(|| panic!("{name} has a label"));
+            assert!(label.bottom() <= rect.top() + 0.5, "{name}'s label {label:?} is above its field {rect:?}");
+        }
+    }
+}
+
 /// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;
 /// the rows inside the first group are a row gap apart.
 #[test]
-fn the_light_settings_are_a_stack_gap_below_the_sphere_and_its_button() {
+fn the_light_settings_are_a_stack_gap_below_the_sphere() {
     let gaps = Rc::new(std::cell::Cell::new((0.0, 0.0)));
     let seen = Rc::clone(&gaps);
     Fixture::new(move |ui| {
@@ -1833,24 +1916,16 @@ fn the_light_settings_are_a_stack_gap_below_the_sphere_and_its_button() {
     let (row, stack) = gaps.get();
     assert!(row > 0.0 && stack > row, "the interface resolved its gaps: row {row}, stack {stack}");
     let (_app, fixture) = lighting(json!({}));
-    let tree = fixture.tree();
-    let rect = |name: &str, role: craft::ui::contract::Role| {
-        tree.keys()
-            .into_iter()
-            .find(|key| tree.name_of(*key) == Some(name) && tree.role_of(*key) == Some(role))
-            .and_then(|key| fixture.target(key))
-            .unwrap_or_else(|| panic!("the panel shows {name}"))
-            .rect
-    };
+    let rect = |name: &str, role: craft::ui::contract::Role| *rects(&fixture, name, role).first().unwrap_or_else(|| panic!("the panel shows {name}"));
     let (sphere, button, settings) = (
         rect("Lights", craft::ui::contract::Role::GROUP),
         rect("Move Light to Back", craft::ui::contract::Role::BUTTON),
         rect("Light Settings", craft::ui::contract::Role::GROUP),
     );
-    let below_button = settings.min.y - button.max.y;
-    assert!((below_button - stack).abs() < 0.01, "the settings are {below_button} below the button, the stack gap is {stack}");
-    let below_sphere = button.min.y - sphere.max.y;
-    assert!((below_sphere - row).abs() < 0.01, "the button is {below_sphere} below the sphere, the row gap is {row}");
+    let below_sphere = settings.min.y - sphere.max.y;
+    assert!((below_sphere - stack).abs() < 0.01, "the settings are {below_sphere} below the sphere, the stack gap is {stack}");
+    let below_button = sphere.min.y - button.max.y;
+    assert!((below_button - row).abs() < 0.01, "the sphere is {below_button} below the button, the row gap is {row}");
 }
 
 /// A light the pointer took has the keyboard focus: the arrow keys raise and lower it and turn it

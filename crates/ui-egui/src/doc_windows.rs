@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
 use crate::canvas::{BodyKind, show_document};
+use crate::caught::dock_part;
 
 mod views;
 pub(crate) use views::{
@@ -377,6 +378,43 @@ pub(crate) fn focus_main_window(app: &VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// The id under which the window `key` ([`views::key`]) stops when its document panics ([`dock_part`]).
+fn part_id((uid, view): (u64, u32)) -> String {
+    format!("document {uid} {view}")
+}
+
+/// The id under which the canvas panel's body, all that is under the document tabs, stops when what panics in it is no
+/// one document's.
+pub(crate) const BODY_PART: &str = "documents";
+
+/// [`part_id`] of window `w`; [`BODY_PART`] when its document has gone.
+pub(crate) fn window_part(app: &VectorcraftApp, w: Win) -> String {
+    key(app, w).map_or_else(|| BODY_PART.to_owned(), part_id)
+}
+
+/// Whether nothing draws the current document's canvas because it stopped, or what holds it did. The canvas panel does
+/// not hold a document that shows in a floating window.
+pub(crate) fn current_stopped(app: &VectorcraftApp) -> bool {
+    let stopped = |id: &str| app.caught.stopped(id);
+    let own_window = !presenting(app) && current(app).is_some_and(|w| floats(app, w));
+    app.window_stopped()
+        || (!own_window && (stopped(crate::panel_docking::CANVAS) || stopped(BODY_PART)))
+        || current(app).is_some_and(|w| stopped(&window_part(app, w)))
+}
+
+/// [`window_part`] of the window that the canvas panel's body shows under the tabs. The Home screen and the empty window
+/// have an id of their own, so neither stops a document or hides behind one that stopped.
+pub(crate) fn docked_part(app: &VectorcraftApp) -> String {
+    let shown = if crate::menus::home_showing(app) {
+        None
+    } else if current_floats(app) {
+        tab_window(app)
+    } else {
+        current(app)
+    };
+    shown.map_or_else(|| "home".to_owned(), |w| window_part(app, w))
+}
+
 /// Draw the floating document windows, after the main window's canvas, then the drop catcher of the main window's
 /// pane, which waited for the current window's body. Call once per frame from the main window.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
@@ -489,12 +527,13 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             // The display that shows the window, the size of its body and whether its view fits it in this frame.
             let ppi = if os_windows { crate::services::screen_ppi_at(&app.services.screens, ui.ctx()) } else { None };
             found = (ppi, Some(areas[0].1.size()), unfitted.first().copied().unwrap_or(false));
-            if live {
+            let part = part_id((w.uid, w.view));
+            if live || app.caught.stopped(&part) {
                 // The canvas fills the area below the tab, as a pane's does.
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(areas[0].1));
-                show_document(app, &mut body, win, BodyKind::Live);
+                dock_part(app, &mut body, &part, |app, ui| _ = show_document(app, ui, win, BodyKind::Live));
             } else {
-                pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
+                dock_part(app, ui, &part, |app, ui| pressed |= crate::canvas::pane(app, ui, win, areas[0].1));
             }
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
                 crate::place::window_files(app, ui);
@@ -587,7 +626,7 @@ fn take_window_ppi(
     let following = crate::canvas::panes::follows_fit(app, win, size);
     // A zoom set as a percentage (View › Zoom, Actual Size) is not a fit, and the first reading
     // keeps its percentage.
-    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom == Some(v.zoom));
+    let fit = following && view(app, win).is_some_and(|v| v.fit_zoom.is_some_and(|zoom| v.has_zoom(zoom)));
     app.settle_window_ppi(win, !(fit && (first || fitted_now)));
     // A view that still fits its window keeps fitting it at the zoom the new density gave it.
     if following {
@@ -602,5 +641,7 @@ fn pressed_on_layer(ui: &egui::Ui) -> bool {
     at.is_some_and(|at| ui.ctx().layer_id_at(at) == Some(ui.layer_id()))
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod os_drag_tests;
 #[cfg(test)]
 mod tests;

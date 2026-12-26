@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::axis::{LABEL_SIZE, MAX_CATEGORY_TICKS, MAX_TICK_MARKS, one_line, radar_axis, tick_values, value_axis};
 use super::columns::{Allowance, ColumnArt, column_art, column_designs};
 use super::data::fmt_value;
@@ -6,7 +8,9 @@ use super::labels::{
     recolour_text, runs, shadow_of,
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
-use super::series::{picks_legend_fill, series_marks, with_series_gradients, with_series_group_opacity, with_series_opacity};
+use super::series::{
+    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_gradients, with_series_group_opacity, with_series_opacity,
+};
 use super::{
     Arc, BezPath, Color, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, shapes,
 };
@@ -345,7 +349,7 @@ impl<'a> Plot<'a> {
         let kinds: Vec<GraphKind> = (0..nser).map(|s| g.series_kind(s)).collect();
         Plot {
             g,
-            b: Gen { d, out: vec![], styles: &g.label_styles, columns: Allowance::new() },
+            b: Gen { d, out: vec![], styles: &g.label_styles, columns: Allowance::new(), bands: HashSet::new() },
             column_looks,
             designs,
             r: g.rect,
@@ -1055,6 +1059,14 @@ impl<'a> Plot<'a> {
         let g = self.g;
         if !g.drop_shadow || self.shadowed.len() > SHADOW_BUDGET {
             self.shadowed.clear();
+        }
+        // The caps, joins, miter limit and dashes each series keeps go on its marks and their shadows. A Filled Lines band
+        // keeps its thin black outline, which is not the series' stroke.
+        let marks = self.series.iter_mut().enumerate().flat_map(|(s, items)| items.iter_mut().map(move |n| (s, n)));
+        for (s, n) in marks.chain(self.shadowed.iter_mut().map(|(s, n)| (*s, n))) {
+            if let Some(style) = series_stroke_style(g, s).filter(|_| !self.b.bands.contains(&n.id)) {
+                style_series_path(style, n);
+            }
         }
         let mut series: Vec<(usize, Vec<Arc<Node>>)> = std::mem::take(&mut self.series).into_iter().enumerate().collect();
         // First Column in Front: the first series drawn last in its layer, over the others.

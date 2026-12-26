@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+use super::history;
 use crate::*;
 
 fn new_doc() -> Session {
@@ -180,6 +181,218 @@ fn constrain_angle_keeps_guides_selected_with_art_on_the_page_axes() {
     // With a copy, the guides' copies keep to the page too.
     s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "copy": true})).unwrap();
     assert_eq!(pos(&s), [60.0, 60.0, 70.0, 60.0]);
+}
+
+/// A document with a 10 pt Keyboard Increment and Constrain Angle `angle`, holding a rectangle, an
+/// S-curve from (100, 200) to (200, 300) with level handles, and a vertical and a horizontal guide
+/// at 50. Nothing is selected.
+fn turned_axes(angle: i32) -> (Session, NodeId, NodeId) {
+    let mut s = new_doc();
+    set_pref(&mut s, "keyboardIncrement", json!(10));
+    set_pref(&mut s, "constrainAngle", json!(angle));
+    let art = rect(&mut s, 300.0, 100.0);
+    let anchors = json!([{"x": 100, "y": 200, "out": [150, 200]}, {"x": 200, "y": 300, "in": [150, 300]}]);
+    let path = NodeId(s.execute("path.create", &json!({ "anchors": anchors })).unwrap()["id"].as_u64().unwrap());
+    for vertical in [true, false] {
+        s.execute("guide.add", &json!({"vertical": vertical, "pos": 50})).unwrap();
+    }
+    s.execute("select.none", &json!({})).unwrap();
+    (s, art, path)
+}
+
+/// Adds the ruler guides at `indexes` to the selection.
+fn add_guides(s: &mut Session, indexes: &[usize]) {
+    s.execute("guide.select", &json!({"indexes": indexes, "toggle": true})).unwrap();
+}
+
+fn guide_positions(s: &Session) -> Vec<f64> {
+    s.doc().unwrap().doc.ruler_guides().iter().map(|g| g.pos).collect()
+}
+
+fn first_anchor(s: &Session, id: NodeId) -> Point {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p
+}
+
+/// The arrow keys move ruler guides selected with a direct-selected anchor along the page's axes
+/// and the anchor along the turned ones, in one undo step, with Shift's ten steps and with an
+/// object selected whole beside them too.
+#[test]
+fn constrain_angle_keeps_guides_selected_with_anchors_on_the_page_axes() {
+    for angle in [0, 30, 90] {
+        for (dx, dy) in [(1, 0), (0, 1)] {
+            for (big, step) in [(false, 10.0), (true, 100.0)] {
+                for with_object in [false, true] {
+                    let why = format!("{angle}°, arrow ({dx}, {dy}), big {big}, with an object {with_object}");
+                    let (mut s, art, path) = turned_axes(angle);
+                    if with_object {
+                        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+                    }
+                    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+                    add_guides(&mut s, &[0, 1]);
+                    let (from, art_from, steps) = (first_anchor(&s, path), centre(&s, art), history(&s).0);
+
+                    s.execute("object.nudge", &json!({"dx": dx, "dy": dy, "big": big})).unwrap();
+
+                    let page = Vec2::new(f64::from(dx), f64::from(dy)) * step;
+                    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+                    let turned = Vec2::new(page.x * cos + page.y * sin, page.y * cos - page.x * sin);
+                    assert_eq!(guide_positions(&s), [50.0 + page.x, 50.0 + page.y], "{why}: the guides");
+                    let moved = first_anchor(&s, path) - from;
+                    assert!((moved - turned).hypot() < 1e-6, "{why}: the anchor moved by {moved:?}");
+                    let art_moved = centre(&s, art) - art_from;
+                    let want = if with_object { turned } else { Vec2::ZERO };
+                    assert!((art_moved - want).hypot() < 1e-6, "{why}: the object moved by {art_moved:?}");
+                    assert_eq!(history(&s).0, steps + 1, "{why}: one undo step");
+
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(guide_positions(&s), [50.0, 50.0], "{why}: undone");
+                    assert_eq!(first_anchor(&s, path), from, "{why}: undone");
+                }
+            }
+        }
+    }
+}
+
+/// Transform Again after an arrow key repeats the guides' step along the page's axes and the art's
+/// along the turned ones, with an anchor or a whole object selected, and the journal plays back to
+/// the same places.
+#[test]
+fn transform_again_repeats_a_nudge_of_guides_along_the_page_axes() {
+    for whole in [false, true] {
+        let start = || {
+            let (mut s, _, path) = turned_axes(90);
+            if whole {
+                s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+            } else {
+                s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0]]})).unwrap();
+            }
+            add_guides(&mut s, &[0, 1]);
+            (s, path)
+        };
+        let (mut s, path) = start();
+        let from = s.journal.len();
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        for (guide, y) in [(70.0, 180.0), (80.0, 170.0)] {
+            s.execute("object.transformAgain", &json!({})).unwrap();
+            assert_eq!(guide_positions(&s), [guide, 50.0], "whole {whole}: the guides");
+            assert_eq!(first_anchor(&s, path), Point::new(100.0, y), "whole {whole}: the art");
+        }
+        let saved = s.journal.since(from).to_vec();
+        assert_eq!(saved.len(), 3, "{saved:?}");
+        let (mut played, path) = start();
+        for (cmd, p) in &saved {
+            played.replay(cmd, p).unwrap();
+        }
+        assert_eq!(guide_positions(&played), [80.0, 50.0], "whole {whole}: played back");
+        assert_eq!(first_anchor(&played, path), Point::new(100.0, 170.0), "whole {whole}: played back");
+    }
+}
+
+/// A nudge to the grid (`gridDelta`) moves ruler guides by the same page displacement as the art, and
+/// Transform Again moves a guide selected after it by that displacement too, not by the Keyboard
+/// Increment.
+#[test]
+fn a_nudge_to_the_grid_moves_guides_by_its_displacement() {
+    let nudge = json!({"dx": 1, "dy": 0, "gridDelta": [9, 0]});
+    for angle in [0, 90] {
+        for whole in [false, true] {
+            for guides_first in [false, true] {
+                let why = format!("{angle}°, whole {whole}, guides selected first {guides_first}");
+                let (mut s, _, path) = turned_axes(angle);
+                if whole {
+                    s.execute("select.set", &json!({"ids": [path.0]})).unwrap();
+                } else {
+                    s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0]]})).unwrap();
+                }
+                if guides_first {
+                    add_guides(&mut s, &[0, 1]);
+                }
+                s.execute("object.nudge", &nudge).unwrap();
+                let nudged = if guides_first { 59.0 } else { 50.0 };
+                assert_eq!(guide_positions(&s), [nudged, 50.0], "{why}: the guides after the nudge");
+                assert_eq!(first_anchor(&s, path), Point::new(109.0, 200.0), "{why}: the art after the nudge");
+                if !guides_first {
+                    add_guides(&mut s, &[0, 1]);
+                }
+                s.execute("object.transformAgain", &json!({})).unwrap();
+                assert_eq!(guide_positions(&s), [nudged + 9.0, 50.0], "{why}: the guides after the repeat");
+                assert_eq!(first_anchor(&s, path), Point::new(118.0, 200.0), "{why}: the art after the repeat");
+            }
+        }
+        let (mut s, ..) = turned_axes(angle);
+        add_guides(&mut s, &[0, 1]);
+        s.execute("object.nudge", &nudge).unwrap();
+        assert_eq!(guide_positions(&s), [59.0, 50.0], "{angle}°: guides selected alone");
+    }
+}
+
+/// A nudge of a pixel-aligned path's anchors that the pixel-grid snap takes back, beside a guide
+/// that runs along the arrow, records no undo step; a guide across the arrow moves in one.
+#[test]
+fn a_nudge_the_pixel_grid_takes_back_beside_a_guide_along_it_records_no_undo_step() {
+    let mut s = new_doc();
+    set_pref(&mut s, "keyboardIncrement", json!(0.25));
+    let id = NodeId(s.execute("path.create", &json!({"d": "M10 10 L20 10 L20 20 L10 20 Z"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    for vertical in [true, false] {
+        s.execute("guide.add", &json!({"vertical": vertical, "pos": 50})).unwrap();
+    }
+    for (guide, want, more) in [(1, [50.0, 50.0], 0), (0, [50.25, 50.0], 1)] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 1], [0, 2]]})).unwrap();
+        add_guides(&mut s, &[guide]);
+        let (before, steps) = (s.doc().unwrap().doc.node(id).cloned(), history(&s).0);
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(guide_positions(&s), want, "guide {guide}");
+        assert_eq!(history(&s).0, steps + more, "guide {guide}");
+        assert_eq!(s.doc().unwrap().doc.node(id).cloned(), before, "guide {guide}: the path stays on the pixel grid");
+    }
+}
+
+/// An arrow key that neither bends the selected curved segment nor moves the selected guide, which
+/// runs along it, records no undo step; a guide across the arrow moves in one.
+#[test]
+fn a_nudge_along_a_guide_beside_a_held_segment_records_no_undo_step() {
+    let (mut s, _, path) = turned_axes(90);
+    // → is up on the page here, across the segment's level handles.
+    for (guide, want, more) in [(1, [50.0, 50.0], 0), (0, [60.0, 50.0], 1)] {
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]]})).unwrap();
+        add_guides(&mut s, &[guide]);
+        let (before, steps) = (s.doc().unwrap().doc.node(path).cloned(), history(&s).0);
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(guide_positions(&s), want, "guide {guide}");
+        assert_eq!(history(&s).0, steps + more, "guide {guide}");
+        assert_eq!(s.doc().unwrap().doc.node(path).cloned(), before, "guide {guide}: the segment stays");
+    }
+}
+
+/// An arrow key on guides alone, or on guides beside a selected curved segment, which holds its
+/// anchors, leaves what Transform Again repeats as it was: the move of the rectangle before it.
+#[test]
+fn a_nudge_of_guides_alone_or_beside_a_held_segment_keeps_the_transform_again_before_it() {
+    for held in [false, true] {
+        let (mut s, art, path) = turned_axes(90);
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        if held {
+            s.execute("select.segments", &json!({"id": path.0, "segments": [[0, 0]]})).unwrap();
+        }
+        add_guides(&mut s, &[0]);
+        let from = first_anchor(&s, path);
+
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(guide_positions(&s), [60.0, 50.0], "held {held}: the nudge");
+        assert_eq!(first_anchor(&s, path), from, "held {held}: the nudge leaves the path");
+
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert_eq!(guide_positions(&s), [65.0, 50.0], "held {held}: the repeat moves the guide by 5 pt");
+        let by = if held { 5.0 } else { 0.0 };
+        assert_eq!(first_anchor(&s, path), from + Vec2::new(by, 0.0), "held {held}: the path after the repeat");
+    }
 }
 
 /// General › Corner Radius is the Rounded Rectangle tool's radius, a change while the tool is

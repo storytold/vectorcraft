@@ -33,10 +33,10 @@ pub(crate) use control_bar::{control_bar_place, control_version, rank, set_contr
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
-pub(crate) use status_bar::status_version;
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
+pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
 pub(crate) use tabs::{TabClose, TabCommand, document_window_title, show_document, window_tab};
@@ -215,9 +215,23 @@ pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
     // for an OS close.
     if out.close_requested {
-        let ctx = ui.ctx().clone();
-        WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
+        close_window(ui);
     }
+}
+
+/// The title bar with the title and the caption buttons alone, for a window whose content does not draw
+/// ([`crate::caught`]).
+pub(crate) fn plain_bar(ui: &mut Ui) {
+    let bar = TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(caption_title()), |_, _| {}, |_, _| {});
+    if bar.close_requested {
+        close_window(ui);
+    }
+}
+
+/// Asks the window host to close the window `ui` is in.
+fn close_window(ui: &Ui) {
+    let ctx = ui.ctx().clone();
+    WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix

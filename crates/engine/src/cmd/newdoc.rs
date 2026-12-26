@@ -128,6 +128,39 @@ impl ArtboardLayout {
     }
 }
 
+/// Which side the first artboard of a Rearrange Artboards layout is at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArtboardOrder {
+    /// The first column at the left. One column has only that one: the first artboard is at the top.
+    #[default]
+    LeftToRight,
+    /// The first column at the right. One column has only that one: the first artboard is at the top.
+    RightToLeft,
+    /// One column with the first artboard at the top.
+    TopToBottom,
+    /// One column with the first artboard at the bottom.
+    BottomToTop,
+}
+
+impl ArtboardOrder {
+    pub const ALL: [Self; 4] = [Self::LeftToRight, Self::RightToLeft, Self::TopToBottom, Self::BottomToTop];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::LeftToRight => "leftToRight",
+            Self::RightToLeft => "rightToLeft",
+            Self::TopToBottom => "topToBottom",
+            Self::BottomToTop => "bottomToTop",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.id().eq_ignore_ascii_case(s))
+    }
+    /// An order along a column, which only [`ArtboardLayout::Column`] takes.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::TopToBottom | Self::BottomToTop)
+    }
+}
+
 /// How a new document previews: normally, as pixels (Pixel Preview) or with Overprint Preview.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -722,15 +755,18 @@ pub(crate) fn grid_origins_rc(
 
 /// Rearrange Artboards' grid for artboards of `sizes`, in their order, its top-left at `origin`:
 /// `lines` is the column count of a grid by row and the row count of a grid by column (kept to 1
-/// to the artboard count), and `rtl` puts the first column at the right. Returns each artboard's
-/// top-left corner and the grid's rows and columns.
+/// to the artboard count). `order` puts the first column at the left or at the right, or, in one
+/// column, the first artboard at the top or at the bottom; a vertical order changes no other layout.
+/// A `spacing` below minus a row's height or a column's width reverses the step past it, and
+/// `origin` is still the top-left of the cell in the first row and column.
+/// Returns each artboard's top-left corner and the grid's rows and columns.
 pub fn rearrange_grid(
     sizes: &[(f64, f64)],
     origin: Point,
     layout: ArtboardLayout,
     lines: u64,
     spacing: f64,
-    rtl: bool,
+    order: ArtboardOrder,
 ) -> (Vec<Point>, usize, usize) {
     let n = sizes.len().max(1);
     let lines = usize::try_from(lines).unwrap_or(usize::MAX).clamp(1, n);
@@ -740,8 +776,15 @@ pub fn rearrange_grid(
         ArtboardLayout::Row => (1, n),
         ArtboardLayout::Column => (n, 1),
     };
-    let origins = grid_origins_rc(sizes, origin, (rows, cols), spacing, layout == ArtboardLayout::GridByColumn, rtl);
-    (origins, rows, cols)
+    if layout == ArtboardLayout::Column && order == ArtboardOrder::BottomToTop {
+        // The column of the artboards in reverse, each corner given back to its artboard.
+        let reversed: Vec<(f64, f64)> = sizes.iter().rev().copied().collect();
+        let mut origins = grid_origins_rc(&reversed, origin, (rows, cols), spacing, false, false);
+        origins.reverse();
+        return (origins, rows, cols);
+    }
+    let (by_column, rtl) = (layout == ArtboardLayout::GridByColumn, order == ArtboardOrder::RightToLeft);
+    (grid_origins_rc(sizes, origin, (rows, cols), spacing, by_column, rtl), rows, cols)
 }
 
 /// The built-in presets: (category, presets as (name, width, height, units)), with the category's

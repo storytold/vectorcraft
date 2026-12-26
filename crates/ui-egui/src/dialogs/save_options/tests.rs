@@ -1041,6 +1041,8 @@ fn eps_save_as_shows_use_artboards_off_and_writes_the_art_or_the_artboard() {
 /// Every option the save options dialog shows, in every format it serves, has a written label, so
 /// none is shown as its name split into words.
 #[test]
+// test-lint: allow census an option without a written label is the fault this looks for, in every format
+// test-lint: allow only-weak a missing label is the fault this looks for
 fn save_options_have_written_labels() {
     for id in SAVE_FORMATS.iter().chain(TEMPLATE_FORMATS) {
         let f = fileio::format(id).unwrap();

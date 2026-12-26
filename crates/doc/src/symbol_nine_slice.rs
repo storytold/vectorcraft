@@ -405,7 +405,7 @@ impl NineSliceMap {
     }
 
     /// How much the map stretches the most stretched direction of the art in any of the nine cells.
-    pub(crate) fn max_stretch(&self) -> f64 {
+    pub fn max_stretch(&self) -> f64 {
         let cells = (0..9).map(|n| crate::image_quad::max_stretch(self.cell_xf(n % 3, n / 3)));
         cells.fold(0.0, f64::max)
     }

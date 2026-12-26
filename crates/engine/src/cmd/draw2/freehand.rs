@@ -871,6 +871,11 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
             return Err(no_stroke(name));
         }
         if let Some(st) = look.appearance.stroke_mut() {
+            // A width profile set before the stroke had this brush leaves the brush its own size, as
+            // when the brush is applied to a path.
+            if st.brush.as_deref() != Some(name) {
+                st.brush_uses_width_profile = false;
+            }
             st.brush = Some(name.to_string());
         }
     }

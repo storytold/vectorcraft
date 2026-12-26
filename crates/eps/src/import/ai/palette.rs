@@ -64,6 +64,14 @@ impl Palette {
         self.swatches.is_empty() && self.groups.iter().all(|(_, s)| s.is_empty())
     }
 
+    /// The names and colors of the global colors among the swatches, in order.
+    pub fn colors(&self) -> impl Iterator<Item = (String, Color)> {
+        self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter_map(|e| match &e.cell {
+            Cell::Color { color, global: true, .. } => Some((e.name.clone(), *color)),
+            _ => None,
+        })
+    }
+
     /// The names the palette gives its color groups and swatches, except the name a swatch takes
     /// from its gradient or pattern.
     pub fn own_names(&self) -> impl Iterator<Item = &str> {

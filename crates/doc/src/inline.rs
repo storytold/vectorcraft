@@ -30,6 +30,13 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
     r.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() >= 0.0 && r.height() > 1e-9)
 }
 
+/// Whether `art` holds a symbol instance, the art of its opacity masks included.
+fn holds_instances(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::SymbolInstance { .. })
+        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
+        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+}
+
 /// How an inline graphic places its symbol's art ([`Document::inline_placement`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct InlinePlacement {
@@ -58,6 +65,18 @@ impl Document {
     /// art at its natural size by `type_xf`: the type's transform times the graphic's in the type.
     pub fn inline_placement(&self, symbol: &str, type_xf: Affine) -> InlinePlacement {
         InlinePlacement { xf: type_xf * self.symbol_natural_xf(symbol), stroke_scale: type_xf.determinant().abs().sqrt() }
+    }
+
+    /// The instance of the symbol named `symbol` that shows the art of an inline graphic placed by
+    /// `placement` ([`Self::inline_placement`]), with id `id`. The strokes keep the weight they have
+    /// in the type. The type scales the art's own strokes and not those of the instances in it, which
+    /// the instance would scale too, so art that holds instances keeps the symbol's weights.
+    pub fn inline_instance(&self, id: NodeId, symbol: &str, placement: InlinePlacement) -> Node {
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: symbol.to_owned(), xf: placement.xf });
+        if self.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| !holds_instances(&s.art)) {
+            instance.scale_art_strokes(placement.stroke_scale);
+        }
+        instance
     }
 
     /// Symbol space → the symbol's art at its natural size. Symbols made in the app keep their

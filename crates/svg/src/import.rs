@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::Reuse;
-use crate::{ImportOptions, ImportSizing, SvgError, fnv1a};
+use crate::{ImportOptions, ImportSizing, Imported, LinkPlaceholder, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -40,6 +40,7 @@ mod importer;
 mod layers;
 mod prepass;
 
+pub(crate) use colors::{has_word, is_color, sheet_edits};
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, clip_path_ids, made_up, mask_flags, midpoint_stops, only_clips};
@@ -53,6 +54,8 @@ use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
+mod circles;
+mod colors;
 mod css;
 mod css_transform;
 mod depth;
@@ -60,6 +63,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod nesting;
 mod server_transform;
 mod symbol_units;
 mod text;
@@ -77,6 +81,14 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
         .map_err(|e| SvgError::Parse(e.to_string()))
 }
 
+/// The texts [`Source::read`] makes of an SVG: with only colors usvg reads, then with its custom
+/// properties worked out.
+#[derive(Default)]
+struct Texts {
+    colored: Option<String>,
+    resolved: Option<variables::Resolved>,
+}
+
 /// An SVG's text, with what one pass over it finds, its XML, what usvg would make of it, and the
 /// warnings about what it couldn't keep so far.
 struct Source<'t> {
@@ -85,7 +97,9 @@ struct Source<'t> {
     xml: roxmltree::Document<'t>,
     spent: budget::Cost,
     warnings: Vec<String>,
-    /// The XML as it was written, when its custom properties were worked out.
+    /// The colors that can't be read, where there is no other.
+    unread: colors::Unread,
+    /// The XML as it was written, when its colors or custom properties were changed.
     written: Option<roxmltree::Document<'t>>,
 }
 
@@ -99,20 +113,45 @@ impl<'t> Source<'t> {
         }
         let xml = parse(svg)?;
         let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
-        Ok(Source { svg, scan, xml, spent, warnings: vec![], written: None })
+        Ok(Source { svg, scan, xml, spent, warnings: vec![], unread: colors::Unread::default(), written: None })
     }
 
-    /// `svg` with its custom properties worked out ([`variables`]), its text then in `resolved`.
-    fn read(svg: &'t str, resolved: &'t mut Option<variables::Resolved>) -> Result<Self, SvgError> {
-        let source = Source::of(svg)?;
-        *resolved = variables::resolve(svg, &source.scan.markers, &source.xml);
-        match resolved {
-            Some(variables::Resolved { svg, warnings }) => Ok(match Source::of(svg) {
-                Ok(resolved) => Source { warnings: std::mem::take(warnings), written: Some(source.xml), ..resolved },
-                Err(_) => Source { warnings: vec![variables::UNRESOLVED.into()], ..source },
-            }),
-            None => Ok(source),
+    /// `svg` with only colors usvg reads ([`colors::readable`]) and then with its custom properties
+    /// worked out ([`variables`]), its text in `texts` when it changes. The colors come first: a
+    /// declaration that can't be read doesn't count, so one before it with a `var()` does.
+    fn read(svg: &'t str, texts: &'t mut Texts) -> Result<Self, SvgError> {
+        let Texts { colored, resolved } = texts;
+        let mut source = Source::of(svg)?;
+        let (text, has_unread) = colors::readable(svg, &source.xml);
+        *colored = text;
+        match colored.as_deref().map(Source::of) {
+            Some(Ok(mut readable)) => {
+                if has_unread {
+                    readable.unread.find(&source.xml, &readable.xml);
+                }
+                source = Source { written: Some(source.xml), ..readable };
+            }
+            unchanged => {
+                source.warnings.extend(unchanged.map(|_| colors::UNCHANGED.into()));
+                if has_unread {
+                    source.unread.find(&source.xml, &source.xml);
+                }
+            }
         }
+        *resolved = variables::resolve(source.svg, &source.scan.markers, &source.xml);
+        let Some(variables::Resolved { svg, warnings, unread }) = resolved else { return Ok(source) };
+        Ok(match Source::of(svg) {
+            Ok(resolved) => {
+                source.unread.extend(unread);
+                source.warnings.append(warnings);
+                let written = source.written.or(Some(source.xml));
+                Source { warnings: source.warnings, unread: source.unread, written, ..resolved }
+            }
+            Err(_) => {
+                source.warnings.push(variables::UNRESOLVED.into());
+                source
+            }
+        })
     }
 }
 
@@ -121,7 +160,7 @@ pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
     RootUnits::of(root, ImportSizing::Legacy).unit == Unit::Points
 }
 
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
+pub(crate) const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Refuse the one `feConvolveMatrix` usvg cannot handle: an `order` whose two sides overflow the
 /// `order_x * order_y` u32 multiply its parser makes (`usvg-0.48.1/src/parser/filter.rs:673`, and
@@ -163,8 +202,8 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 /// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
 /// out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
-    let mut resolved = None;
-    let Source { svg, xml, .. } = Source::read(svg, &mut resolved)?;
+    let mut texts = Texts::default();
+    let Source { svg, xml, .. } = Source::read(svg, &mut texts)?;
     if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
         return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
     }
@@ -173,25 +212,36 @@ pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) 
 
 /// The document SVG text `svg` holds, read with `opts`, and the warnings about what it couldn't keep.
 pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
-    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
+    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|r| (r.document, r.warnings))
+}
+
+/// How deep `src`, the text usvg reads, nests, up to `most`: `height`, that of the SVG as it came,
+/// unless `src` `differs` from it. The prepass writes links in `style` attributes that the SVG has in
+/// rules usvg drops, and a link can lead to another element once the ids in a text are gone.
+fn height_as_read(src: &str, differs: bool, height: usize, most: usize) -> Result<usize, SvgError> {
+    if !differs {
+        return Ok(height);
+    }
+    depth::height(&parse(src)?, most).ok_or(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
-/// object named after it), by element id.
+/// object named after it), by element id, and the placeholders of the linked images not read.
 pub(crate) fn import_finding(
     svg: &str,
     opts: &ImportOptions,
     max_nodes: usize,
     wanted: &HashSet<String>,
     sizing: ImportSizing,
-) -> Result<(Document, Vec<String>, crate::Found), SvgError> {
+) -> Result<Imported, SvgError> {
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
-    // each element it reads; measured again below on the text usvg reads when that differs.
-    let mut resolved = None;
-    let Source { svg, scan, xml, spent, mut warnings, written } = Source::read(svg, &mut resolved)?;
+    // Before `depth::height` matches the style sheets' rules, and the style cascade of the prepass,
+    // which keeps the declarations of each element it reads; measured again below on the text usvg
+    // reads when that differs.
+    let mut texts = Texts::default();
+    let Source { svg, scan, xml, spent, mut warnings, unread, written } = Source::read(svg, &mut texts)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -216,13 +266,19 @@ pub(crate) fn import_finding(
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
-    let spent = match &src {
-        Cow::Borrowed(_) if !rewritten => spent,
-        Cow::Borrowed(_) => budget::check(&xml, budget::Cost::limits(), usize::MAX)?,
-        Cow::Owned(prepared) => budget::check(&parse(prepared)?, budget::Cost::limits(), usize::MAX)?,
+    let prepared = match &src {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(prepared) => Some(parse(prepared)?),
     };
+    let read = prepared.as_ref().unwrap_or(&xml);
+    let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
+    // Before usvg converts them by recursion, each as many times as the SVG makes it.
+    let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;
+    let once = circles::Usage::ONCE;
+    let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;
-    files.spent_by_svg(spent);
+    files.spent_by_svg(spent, reuse.into_images(once));
+    let height = height_as_read(&src, rewritten | (src != svg), height, depth::MAX_ELEMENT_DEPTH)?;
     let tree = {
         let opt = usvg::Options {
             dpi: units.dpi as f32,
@@ -277,6 +333,7 @@ pub(crate) fn import_finding(
         ellipses: found.ellipses,
         mixing: found.mixing,
         clip_paths: clip_path_ids(&xml),
+        unpainted: found.unpainted,
         blending: HashMap::new(),
         screen: k,
         converted_nodes: 1,
@@ -291,7 +348,7 @@ pub(crate) fn import_finding(
     if im.files.nested_text() {
         im.warn("text inside an SVG image isn't imported".into());
     }
-    for note in im.files.left_out() {
+    for note in im.files.left_out().into_iter().chain(im.files.unread_colors(unread)) {
         im.warn(note);
     }
 
@@ -460,7 +517,25 @@ pub(crate) fn import_finding(
         });
         im.found.retain(|_, id| retained.contains(id));
     }
-    Ok((im.doc, im.warnings, im.found))
+    let placeholders = placeholders(&im.doc, std::mem::take(&mut im.files.placeholders));
+    Ok(Imported { document: im.doc, warnings: im.warnings, found: im.found, placeholders })
+}
+
+/// The placeholders `doc` shows, of those `made` (each one's warning and the path its link keeps).
+/// One whose image isn't in the document (it isn't displayed) is left out.
+fn placeholders(doc: &Document, made: Vec<(String, String)>) -> Vec<LinkPlaceholder> {
+    if made.is_empty() {
+        return vec![];
+    }
+    let mut keys: HashMap<&str, &str> = HashMap::new();
+    doc.visit_images(|_, image| {
+        if let Some(link) = &image.link
+            && doc.images.get(&image.key).is_some_and(ImageBlob::is_proxy)
+        {
+            keys.insert(&link.path, &image.key);
+        }
+    });
+    made.into_iter().filter_map(|(warning, path)| Some(LinkPlaceholder { key: keys.get(path.as_str())?.to_string(), warning })).collect()
 }
 
 struct Importer {
@@ -472,8 +547,9 @@ struct Importer {
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
     slots: TextSlots,
-    /// Pattern swatch made for each usvg pattern.
-    patterns: HashMap<usize, String>,
+    /// Pattern swatch made for each usvg pattern: `None` for one without any art, which isn't read
+    /// again either.
+    patterns: HashMap<usize, Option<String>>,
     /// Midpoint stops by gradient id (see [`midpoint_stops`]).
     midpoints: HashMap<String, Vec<Option<f32>>>,
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
@@ -527,6 +603,8 @@ struct Importer {
     mixing: HashSet<String>,
     /// The ids of the file's own clip paths ([`Importer::isolates`]).
     clip_paths: HashSet<String>,
+    /// Ids of the open paths our export marked as unpainted ([`prepass`]).
+    unpainted: HashSet<String>,
     /// Whether something in a group blends with the art below the group, unless it is isolated, by
     /// address in the usvg tree ([`Importer::blends`]).
     blending: HashMap<usize, bool>,

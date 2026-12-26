@@ -32,6 +32,7 @@ mod kept;
 mod layout;
 pub mod letter_shapes;
 pub mod retype;
+mod sfnt;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
@@ -42,8 +43,10 @@ pub mod thread;
 
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
-pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_changes, alternates_in_context, is_alternate_feature};
-pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
+pub use context_alternates::{
+    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, is_alternate_feature, shaped_features,
+};
+pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, LANGUAGE_NAME_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 /// The shared craft-fonts manifest reader, also used by the web font loader.
@@ -173,7 +176,9 @@ impl Default for LayoutOptions {
 /// One laid-out glyph.
 #[derive(Clone, Debug)]
 pub struct PositionedGlyph {
-    /// Outline in text space.
+    /// Outline in text space. Its contours run the way the font draws them, except in horizontal
+    /// type with an underline or strikethrough whose glyphs run both ways (`glyf` and `CFF` fonts
+    /// together): there the fewer glyphs are turned round to run as the others do.
     pub outline: BezPath,
     /// Index of the run (`TextObject::runs`) the glyph came from.
     pub run: usize,
@@ -364,6 +369,10 @@ impl PositionedGlyph {
 pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
+    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
+    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
+    /// path it is the first paragraph's, and `rtl` aligns the line.
+    pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
     pub x0: f64,
@@ -509,6 +518,23 @@ impl Default for TextLayout {
     }
 }
 
+/// The box of glyph `g`'s outline in text space. `None` for a glyph without one.
+fn outline_ink(g: &PositionedGlyph) -> Option<Rect> {
+    (!g.outline.elements().is_empty()).then(|| {
+        #[cfg(any(test, feature = "test-fonts"))]
+        test_fonts::count_ink_outline();
+        g.outline.bounding_box()
+    })
+}
+
+/// The boxes in text space of what glyph `g` draws: its outline, its image and its color art, those
+/// it has.
+fn glyph_ink(g: &PositionedGlyph) -> impl Iterator<Item = Rect> {
+    let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
+    let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
+    [outline_ink(g), image, colour].into_iter().flatten()
+}
+
 impl TextLayout {
     /// The list marker that glyph `i` of [`Self::glyphs`] belongs to, if any.
     pub fn marker_of(&self, i: usize) -> Option<&ListMarker> {
@@ -556,24 +582,47 @@ impl TextLayout {
         self.for_each_ink(|_, ink| bounds = Some(bounds.map_or(ink, |bounds| bounds.union(ink))));
         bounds
     }
-    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
-        let outlined = |g: &PositionedGlyph| {
-            (!g.outline.elements().is_empty()).then(|| {
-                #[cfg(any(test, feature = "test-fonts"))]
-                test_fonts::count_ink_outline();
-                g.outline.bounding_box()
-            })
-        };
+    /// The ink that [`Self::ink_bounds`] measures as smaller boxes in text space, between which the
+    /// canvas is blank: one for the glyphs of each line, or on a path one for each two glyphs that
+    /// follow each other (for a lone glyph, its own), and one for each ruby glyph and inline
+    /// graphic. The ink of each glyph is grown first by `paint_reach` of its run, how far the paint of
+    /// its characters reaches past it. What a click on letters outside a type area or off a type path
+    /// tests.
+    pub fn ink_boxes(&self, paint_reach: impl Fn(usize) -> f64) -> Vec<Rect> {
+        let painted = |run: usize, ink: Rect| ink.inflate(paint_reach(run), paint_reach(run));
+        let mut out: Vec<Rect> = vec![];
+        // The line and the box of the last glyph with ink, and whether that box is in `out` alone.
+        let mut last: Option<(usize, Rect, bool)> = None;
         for g in &self.glyphs {
-            let image = g.placed_image().map(|(image, xf)| xf.transform_rect_bbox(image.rect()));
-            let colour = g.colour.as_ref().and_then(|c| c.geometric_bounds()).map(|b| g.xf.transform_rect_bbox(b));
-            for ink in [outlined(g), image, colour].into_iter().flatten() {
+            let Some(ink) = glyph_ink(g).reduce(|a, b| a.union(b)).map(|ink| painted(g.run, ink)) else { continue };
+            last = Some(match (last, out.last_mut()) {
+                (Some((line, before, alone)), Some(open)) if line == g.line => {
+                    if alone || !self.on_path {
+                        *open = open.union(ink);
+                    } else {
+                        out.push(before.union(ink));
+                    }
+                    (g.line, ink, false)
+                }
+                _ => {
+                    out.push(ink);
+                    (g.line, ink, true)
+                }
+            });
+        }
+        out.extend(self.ruby.iter().filter_map(|g| Some(painted(g.run, outline_ink(g)?))));
+        out.extend(self.inlines.iter().map(|i| i.bounds));
+        out
+    }
+    fn for_each_ink(&self, mut add: impl FnMut(usize, Rect)) {
+        for g in &self.glyphs {
+            for ink in glyph_ink(g) {
                 add(g.run, ink);
             }
         }
         // Ruby is covered by its line's ascent, but its ink can overhang sideways past the line.
         for g in &self.ruby {
-            if let Some(ink) = outlined(g) {
+            if let Some(ink) = outline_ink(g) {
                 add(g.run, ink);
             }
         }
@@ -727,8 +776,21 @@ pub fn alternate_caret_position(layout: &TextLayout, byte: usize) -> Option<(Poi
     Some((top, bottom, after.rtl))
 }
 
-/// Byte offset nearest to the text-space point `p` (for clicking/dragging with the Type tool).
+/// Byte offset nearest to the text-space point `p`, without regard to character strokes
+/// ([`hit_byte_of`]).
 pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |_| 0.0)
+}
+
+/// Byte offset nearest to the text-space point `p` in `t`, laid out as `layout` (for clicking and
+/// dragging with the Type tool). Where lines overlap, a letter's stroke, or its fill when that is a
+/// gradient reaching past its outline, counts as the letter.
+pub fn hit_byte_of(t: &TextObject, layout: &TextLayout, p: Point) -> usize {
+    hit_byte_with(layout, p, |run| t.runs.get(run).map_or(0.0, |r| r.style.stroke_outset().max(r.style.fill.contour_outset())))
+}
+
+/// [`hit_byte`], with `paint_reach` the distance the paint of a run's characters reaches past them.
+fn hit_byte_with(layout: &TextLayout, p: Point, paint_reach: impl Fn(usize) -> f64) -> usize {
     if layout.on_path {
         // The distance from `p` to a glyph's middle, or to one of its inner ligature caret stops
         // when that is nearer (a stop can lie past the glyph's advance).
@@ -783,13 +845,66 @@ pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
         // Vertical distance first (to 1/100 pt), then the nearest column.
         ((dy * 100.0).round(), dx)
     };
-    let Some(li) = (0..layout.lines.len()).min_by(|&a, &b| {
-        let (da, db) = (dist(&layout.lines[a]), dist(&layout.lines[b]));
-        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1))
-    }) else {
-        return 0;
+    // With a tight leading the bands of lines overlap: a click on a letter goes to its line, and one
+    // between the letters of a line (on a space) to that line, before the nearest band.
+    let lines = layout.lines.iter().enumerate().map(|(li, l)| (li, line_ink_at(layout, li, p, &paint_reach), dist(l)));
+    let nearest = lines.min_by(|(_, ink_a, a), (_, ink_b, b)| ink_a.cmp(ink_b).then(a.0.total_cmp(&b.0)).then(a.1.total_cmp(&b.1)));
+    nearest.map_or(0, |(li, ..)| byte_near(layout, li, p.x, Some(p.y)))
+}
+
+/// What of a line's letters a point is on, nearest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LineInk {
+    /// A letter, a ruby letter or an inline graphic.
+    Letter,
+    /// Between two of these, or on the spaces before the first, at the height of one beside the point.
+    Between,
+    Outside,
+}
+
+/// Where `p` (inline/block coordinates, [`TextLayout::logical_point`]) lies on line `li` of type that
+/// is not on a path. A letter counts between the top and the bottom of its ink, and across its ink
+/// and its advance, grown by how far the paint of its run reaches past it (`paint_reach`).
+fn line_ink_at(layout: &TextLayout, li: usize, p: Point, paint_reach: &impl Fn(usize) -> f64) -> LineInk {
+    let Some(line) = layout.lines.get(li) else { return LineInk::Outside };
+    let to_logical = |r: Rect| if layout.vertical { layout.line_xf.inverse().transform_rect_bbox(r) } else { r };
+    let letter = |g: &PositionedGlyph| {
+        let reach = paint_reach(g.run);
+        // The box of the outline's points holds the outline: one wholly above or below `p` needs no
+        // closer measure.
+        let points = (!g.outline.elements().is_empty()).then(|| to_logical(g.outline.control_box()));
+        let clear = |b: &Rect| p.y < b.y0 - reach || p.y > b.y1 + reach;
+        let plain = g.image.is_none() && g.colour.is_none();
+        let ink = match points.filter(clear) {
+            Some(b) if plain => b,
+            _ => glyph_ink(g).map(to_logical).reduce(|a, b| a.union(b))?,
+        };
+        let x = layout.logical_point(g.origin).x;
+        let (left, right) = (x.min(x + g.advance), x.max(x + g.advance));
+        Some(Rect::new(ink.x0.min(left), ink.y0, ink.x1.max(right), ink.y1).inflate(reach, reach))
     };
-    byte_near(layout, li, p.x, Some(p.y))
+    if layout.ruby.iter().filter(|g| g.line == li).filter_map(letter).any(|ink| ink.contains(p)) {
+        return LineInk::Letter;
+    }
+    let range = line.glyph_start..line.glyph_end;
+    let letters = layout.glyphs[range.clone()].iter().filter_map(letter);
+    let inlines = layout.inlines.iter().filter(|i| range.contains(&i.glyph)).map(|i| to_logical(i.bounds));
+    // The letters nearest `p` on its left and on its right, and whether one lies above or below it.
+    let (mut left, mut right, mut over): (Option<Rect>, Option<Rect>, bool) = (None, None, false);
+    for ink in letters.chain(inlines) {
+        if ink.contains(p) {
+            return LineInk::Letter;
+        }
+        if ink.x1 <= p.x {
+            left = left.filter(|l| l.x1 >= ink.x1).or(Some(ink));
+        } else if ink.x0 >= p.x {
+            right = right.filter(|r| r.x0 <= ink.x0).or(Some(ink));
+        } else {
+            over = true;
+        }
+    }
+    let beside = [left, right].into_iter().flatten().any(|ink| (ink.y0..=ink.y1).contains(&p.y));
+    if beside && !over && (line.x0..=line.x1).contains(&p.x) { LineInk::Between } else { LineInk::Outside }
 }
 
 /// Byte offset nearest to `x` on line `li`.
@@ -1153,7 +1268,7 @@ fn caret_horizontal_filtered(layout: &TextLayout, byte: usize, right: bool, vali
 /// Does paragraph `text` run right to left: its `direction`, else (None) from its first strong
 /// character (numbers and punctuation don't count)?
 pub fn paragraph_is_rtl(text: &str, direction: Option<vectorcraft_doc::ParaDirection>) -> bool {
-    layout::is_rtl(layout::para_bidi(text, direction).as_ref())
+    layout::is_rtl(layout::para_bidi(text, direction).as_ref(), direction)
 }
 
 /// Is the character at byte `at` of paragraph `text` set right to left: its bidi level is odd, with
@@ -1185,6 +1300,9 @@ pub fn line_metrics(data: &[u8], index: u32) -> Option<(f32, f32, f32, f32)> {
     Some((f32::from(m.units_per_em.max(1)), m.ascent, m.descent, m.leading))
 }
 
+#[cfg(test)]
+#[path = "../build/language_names.rs"]
+mod language_names_build;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

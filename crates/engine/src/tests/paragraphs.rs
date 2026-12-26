@@ -272,6 +272,7 @@ fn ranged_set_format_sets_direction_mojikumi_and_leading_model_per_paragraph() {
     assert_eq!(t.para_at(2).direction, Some(ParaDirection::RightToLeft));
     // No range: every paragraph.
     s.execute("text.setFormat", &json!({"ids": [id], "direction": "auto"})).unwrap();
+    assert_eq!(text(&s, id).paragraph_styles().len(), 3);
     assert!(text(&s, id).paragraph_styles().iter().all(|p| p.direction.is_none()));
 }
 

@@ -13,8 +13,8 @@
 //! the anchor, handles and all, as while drawing with the Pen. Blend spine points and handles
 //! follow the same conversions (#2544).
 //! Scissors: hover and click snap as the Pen does; click a path to split it there (Alt = add,
-//! as the Add Anchor Point tool does; with Cut Width Profiles with Scissors on, Alt+Shift = also
-//! split/rotate a variable-width stroke profile so widths stay in place). While hovering, the point
+//! as the Add Anchor Point tool does; Shift+Alt = split it and also split/rotate its
+//! variable-width stroke profile so widths stay in place). While hovering, the point
 //! a click would cut is marked; with Highlight Nearest Scissors Cut Point on, the nearest point a
 //! click could cut is also highlighted while the pointer is not on it.
 //! Add, Delete and Anchor Point edit the path of selected type on a path outside perspective as
@@ -570,10 +570,10 @@ impl AnchorTool {
 
     fn scissors_press(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        if scissors_adds(cx, ev.mods) {
+        if scissors_adds(ev.mods) {
             return Self::add(cx, p);
         }
-        let cut_vsw = cx.scissors_cut_width_profile && ev.mods.alt && ev.mods.shift;
+        let cut_vsw = ev.mods.alt && ev.mods.shift;
         let snapped = self.scissors_snap.press(cx, p, &[], None);
         let mut params = match self.resolve_scissors_snap(cx, p, snapped) {
             Some(ScissorsCut::Anchor { id, si, ai }) => json!({"id": id.0, "subpath": si, "anchor": ai}),
@@ -887,8 +887,8 @@ impl Tool for AnchorTool {
     /// handle, a segment, a blend spine's point, handle or segment) cancels it: what it moved goes
     /// back and the release does nothing. Escape after a press that has not moved yet drops the
     /// press, so its release converts nothing.
-    fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
-        if self.id == "scissors" && (key == ToolKey::Escape || scissors_adds(cx, mods)) {
+    fn key(&mut self, _: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
+        if self.id == "scissors" && (key == ToolKey::Escape || scissors_adds(mods)) {
             self.clear_scissors_snap();
         }
         if key != ToolKey::Escape || matches!(self.state, State::Idle) {
@@ -913,7 +913,7 @@ impl Tool for AnchorTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.handle_hover = None;
         let p = ev.pos;
-        if self.id == "scissors" && scissors_adds(cx, ev.mods) {
+        if self.id == "scissors" && scissors_adds(ev.mods) {
             self.clear_scissors_snap();
         }
         match (self.id, ev.kind) {
@@ -932,7 +932,7 @@ impl Tool for AnchorTool {
                 }
             }
             ("scissors", PointerKind::Move) => {
-                if !scissors_adds(cx, ev.mods) {
+                if !scissors_adds(ev.mods) {
                     let snapped = self.scissors_snap.hover(cx, p, &[], None);
                     let _ = self.resolve_scissors_snap(cx, p, snapped);
                 }
@@ -1223,7 +1223,7 @@ impl Tool for AnchorTool {
             "addAnchor" => Cursor::PenDelete,
             "deleteAnchor" if !m.alt => Cursor::PenDelete,
             "deleteAnchor" => Cursor::PenAdd,
-            "scissors" if scissors_adds(cx, m) => Cursor::PenAdd,
+            "scissors" if scissors_adds(m) => Cursor::PenAdd,
             "scissors" => {
                 let cut = self.current_scissors_hover(cx).filter(|h| h.raw == p).map_or_else(
                     || {
@@ -1246,9 +1246,10 @@ impl Tool for AnchorTool {
     }
 }
 
-/// Whether `mods` temporarily switches the Scissors tool to Add Anchor Point.
-fn scissors_adds(cx: &ToolContext, mods: Mods) -> bool {
-    mods.alt && !(mods.shift && cx.scissors_cut_width_profile)
+/// Whether `mods` temporarily switches the Scissors tool to Add Anchor Point: Alt does, and Shift+Alt
+/// cuts the path and its width profile instead.
+fn scissors_adds(mods: Mods) -> bool {
+    mods.alt && !mods.shift
 }
 
 /// The Anchor Point tool's cursor for a press at `p`: the Reshape Segment cursor where it takes a

@@ -3,10 +3,11 @@
 //!
 //! Drawing: a click adds the next anchor with a straight or a curved segment into it, as the
 //! `next` option says (the Smart Pen panel's choice; a curve after a straight segment leaves it
-//! tangent); a drag makes a smooth anchor (Alt held breaks the outgoing handle off, Shift keeps it
-//! to 45° steps, Space moves the anchor); Tab switches the segment into the anchor being placed, or
-//! the last one drawn, between straight and curved. A rubber band shows the next segment. A click
-//! on the first anchor closes the path (a drag from it shapes the closing segment as the Pen's
+//! tangent); a drag makes a smooth anchor (Alt held breaks the outgoing handle off,
+//! Cmd/Ctrl pressed once the drag has pulled the handles out changes its length alone, whatever
+//! Shift says, otherwise Shift keeps it to 45° steps, Space moves the anchor); Tab
+//! switches the segment into the anchor being placed, or the last one drawn, between
+//! straight and curved. A rubber band shows the next segment. A click on the first anchor closes the path (a drag from it shapes the closing segment as the Pen's
 //! closing drag does), on an end of another open path joins the two, and away
 //! from paths, with no path being drawn, starts a new one. Enter or Esc ends the path.
 //!
@@ -34,7 +35,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind};
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
 use crate::guides::{DrawSnap, Leave};
-use crate::pen::{active_path, close_drag, continue_from, first_anchor, open_end_at};
+use crate::pen::{PulledHandles, active_path, close_drag, continue_from, first_anchor, open_end_at};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, drawn};
 
 /// The tool's id.
@@ -72,13 +73,13 @@ struct Press {
     what: Target,
 }
 
-/// An anchor being placed at `at`, its handles `h_in` and `h_out`, on `path` (none: the first
-/// anchor of a new path); `seg` is the segment into it (straight, curved, or as its handles make
-/// it), `tabbed` once Tab chose it.
+/// An anchor being placed at `at`, its incoming handle in `pulled` and its outgoing one `h_out`, on
+/// `path` (none: the first anchor of a new path); `seg` is the segment into it (straight, curved, or
+/// as its handles make it), `tabbed` once Tab chose it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     at: Point,
-    h_in: Point,
+    pulled: PulledHandles,
     h_out: Point,
     path: Option<(NodeId, usize)>,
     seg: Option<bool>,
@@ -278,7 +279,7 @@ impl SmartPenTool {
 
     /// The command that previews the anchor being placed: with its handles once `dragged`.
     fn place_preview(&self, cx: &ToolContext, pl: &Place, dragged: bool) -> Action {
-        let Place { at, h_in, h_out, path, seg, tabbed } = *pl;
+        let Place { at, pulled: PulledHandles { incoming: h_in, .. }, h_out, path, seg, tabbed } = *pl;
         let Some((id, si)) = path else {
             let mut a = json!({"x": at.x, "y": at.y});
             if dragged {
@@ -356,7 +357,7 @@ impl SmartPenTool {
                     // A new path: the engine makes it, and the next event picks it up.
                     (self.drawing, self.path) = (true, None);
                 }
-                let pl = Place { at: p, h_in: p, h_out: p, path, seg: self.curved.then_some(true), tabbed: false };
+                let pl = Place { at: p, pulled: PulledHandles::at(p), h_out: p, path, seg: self.curved.then_some(true), tabbed: false };
                 self.press = Some(Press { begun: true, ..press(Target::Place(pl)) });
                 vec![Action::Begin("Smart Pen".into()), self.place_preview(cx, &pl, false)]
             }
@@ -378,13 +379,10 @@ impl SmartPenTool {
                 if ev.mods.space {
                     let d = ev.pos - self.last;
                     pl.at += d;
-                    pl.h_in += d;
+                    pl.pulled.translate(d);
                 }
-                pl.h_out = Self::handle_to(cx, pl.at, ev.pos, pl.at, shift, false);
-                // Alt keeps the incoming handle where it is: only the outgoing one follows.
-                if !alt {
-                    pl.h_in = pl.at - (pl.h_out - pl.at);
-                }
+                let turned = Self::handle_to(cx, pl.at, ev.pos, pl.at, shift, false);
+                pl.h_out = pl.pulled.drag(pl.at, ev.pos, turned, ev.mods);
                 pr.what = Target::Place(pl);
                 ("", self.place_preview(cx, &pl, true))
             }
@@ -561,6 +559,12 @@ impl Tool for SmartPenTool {
             ToolKey::Tab => self.tab(cx),
             ToolKey::Enter | ToolKey::Escape => self.deactivate(cx),
             _ => vec![],
+        }
+    }
+
+    fn pointer_cmd_released(&mut self) {
+        if let Some(Press { what: Target::Place(pl), .. }) = &mut self.press {
+            pl.pulled.release_cmd();
         }
     }
 

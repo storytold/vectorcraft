@@ -14,8 +14,8 @@ mod solid;
 mod visibility;
 pub use solid::{
     Bevel, BevelProfile, BevelShape, DepthPlane, Extrude, FaceMap, Facet, Inflate, MapCell, MeshFace, PlanarFace, SolidSurface, SurfaceKind,
-    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate, inflate_each,
-    inflate_together, plane, plane_face_map, plane_lines, plane_mesh_face,
+    TOO_COMPLEX_SOLID, View, extrude, extrude_face_map, extrude_mesh_art, extrude_mesh_face, extrude_side_size, extrude_surfaces, inflate,
+    inflate_each, inflate_mesh_art, inflate_together, plane, plane_face_map, plane_lines, plane_mesh_art, plane_mesh_face, revolve_mesh_art,
 };
 pub use visibility::{VisibleFace, visible_faces};
 mod shading;
@@ -27,8 +27,8 @@ pub use material::{Highlight, Material};
 mod caps;
 mod mesh;
 pub use mesh::{
-    Mesh, MeshPart, MeshProjection, MeshedSolid, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh, plane_meshed,
-    revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
+    Mesh, MeshPart, MeshProjection, MeshedSolid, NumberedMesh, SurfaceMesh, extrude_mesh, extrude_meshed, inflate_meshed, inflate_meshes, plane_mesh,
+    plane_meshed, revolve_mesh, revolve_mesh_projection, revolve_mesh_surface,
 };
 mod shadow;
 pub use shadow::{
@@ -1240,9 +1240,21 @@ fn keep_profile(
 /// each piece of its profile ([`along_profile`]) and the surface angle at each end of a step.
 type SurfaceLayout<'a> = (&'a [[f64; 2]], &'a dyn Fn(usize) -> [f64; 2]);
 
-/// Where the corners of the faces of Revolve's mesh lie on its side surface: the index of a face
-/// among the faces kept, and the surface point of each of its four corners, in order.
+/// Where the corners of the faces of the mesh of Revolve or Extrude & Bevel lie on its side
+/// unrolled: the index of a face among the faces kept, and the surface point of each of its four
+/// corners, in order.
 pub(crate) type SurfaceQuads = Vec<(usize, [Point; 4])>;
+
+/// Where the corners of the faces of Extrude & Bevel's mesh lie on its surfaces laid out flat.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LaidOut {
+    /// On the side unrolled, with [`Extrude::map_surface`].
+    pub(crate) side: SurfaceQuads,
+    /// On the numbered walls and bevels, with [`Extrude::map_surfaces`].
+    pub(crate) numbered: SurfaceQuads,
+    /// The surface each of `numbered` lies on, as [`MapCell::surface`] counts them.
+    pub(crate) surfaces: Vec<usize>,
+}
 
 /// Twice the signed area of the polygon `ring`.
 fn ring_area(ring: &[Point]) -> f64 {

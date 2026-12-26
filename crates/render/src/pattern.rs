@@ -157,10 +157,64 @@ struct TileEntry {
     nested_at: Option<u32>,
 }
 
+/// A renderer kept for tiles that are inside no other.
+#[derive(Default)]
+struct KeptRenderer {
+    renderer: Option<Box<Renderer>>,
+    /// The stamp of the last tile. A renderer made anew after a panic counts on from it, so that
+    /// `starts` and the first stamp of a render still drawing hold for that one too.
+    stamp: u64,
+    /// The stamps of the first tile of each of the last three renders that drew any, latest first.
+    starts: [u64; 3],
+}
+
+impl KeptRenderer {
+    /// The stamp of the next tile.
+    fn next(&self) -> u64 {
+        self.stamp + 1
+    }
+
+    /// Take the renderer to draw a tile with it.
+    fn take(&mut self) -> Box<Renderer> {
+        self.renderer.take().unwrap_or_else(|| {
+            let mut r = tile_renderer();
+            r.stamp = self.stamp;
+            r
+        })
+    }
+
+    /// Keep `r`, taken with [`Self::take`], for the next tile.
+    fn put_back(&mut self, r: Box<Renderer>) {
+        self.stamp = r.stamp;
+        self.renderer = Some(r);
+    }
+
+    /// End the frames that the tiles of one render started, from stamp `first` on. What the tiles of
+    /// this render and of the three before it that drew any used stays, however many tiles each
+    /// drew. Without a tile since `first`, what the last ones used stays.
+    fn end_render(&mut self, first: u64) {
+        let Some(r) = self.renderer.as_mut().filter(|r| r.stamp >= first) else { return };
+        let [last, before, oldest] = self.starts;
+        self.starts = [first, last, before];
+        r.end_frames_since(oldest);
+    }
+}
+
+/// A new renderer for tiles.
+fn tile_renderer() -> Box<Renderer> {
+    let mut r = Renderer::new();
+    r.threads = 0;
+    Box::new(r)
+}
+
 struct PatternCache {
     /// Per ink ([`Ink`] as index), each within [`lru::PATTERN_BUDGET`], least recently used first out.
     tiles: [FrameCache<TileKey, TileEntry>; 5],
-    renderer: Option<Box<Renderer>>,
+    /// For the tiles that renders paint with.
+    page: KeptRenderer,
+    /// For swatches ([`pattern_swatch`]), which are drawn outside a render: drawing many of them
+    /// leaves what is kept for the page's tiles alone.
+    swatches: KeptRenderer,
     depth: u32,
     /// During a render, tracks whether any tile depends on the frame's band work.
     frame_has_fallbacks: Option<bool>,
@@ -176,7 +230,8 @@ impl Default for PatternCache {
     fn default() -> Self {
         Self {
             tiles: std::array::from_fn(|_| FrameCache::new(lru::PATTERN_BUDGET, usize::MAX)),
-            renderer: None,
+            page: KeptRenderer::default(),
+            swatches: KeptRenderer::default(),
             depth: 0,
             frame_has_fallbacks: None,
             plugin_revision: 0,
@@ -186,6 +241,11 @@ impl Default for PatternCache {
 }
 
 impl PatternCache {
+    /// The renderer kept for swatches when `swatch`, else for the tiles of renders.
+    fn kept(&mut self, swatch: bool) -> &mut KeptRenderer {
+        if swatch { &mut self.swatches } else { &mut self.page }
+    }
+
     /// When a plug-in has been installed or removed since the last check, drop the tiles whose art
     /// can draw differently with it: art with a plug-in effect, art that holds a placed document,
     /// and art that shows symbols or patterns ([`crate::fx::Reads::plugins_can_change`]). When
@@ -510,7 +570,16 @@ fn rasterize_as<T>(
     });
     let repeats = r.band_pixels.repeated_draws(&band_pixels);
     let pixels = finish(r, &mut ctx);
+    // Nothing ends the frames of a tile.
+    r.brushes.sweep(r.stamp);
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels, repeats)
+}
+
+/// Draws a tile without art in `r`, for tests of what the renderer keeps between tiles.
+#[cfg(test)]
+pub(crate) fn draw_blank_tile(r: &mut Renderer, doc: &Document) {
+    let at = (Rect::new(0.0, 0.0, 8.0, 8.0), (8, 8), true);
+    rasterize_as(r, doc, &PatternDef::new("Blank", Vec::new()), at, TileDraw::default(), (false, false, false, false), |_, _| ());
 }
 
 /// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray
@@ -523,25 +592,25 @@ pub(crate) fn tile_depth() -> u32 {
 }
 
 /// Run `f` with an off-screen renderer (None when nested too deep: a pattern whose art
-/// uses a pattern whose art uses a pattern…). Tiles inside no other share one renderer. A tile
-/// inside another has a renderer of its own, so that what it draws around the gray of a pattern
-/// nested too deep (effect images, shadows, sampled art) is not used where that pattern can be drawn.
+/// uses a pattern whose art uses a pattern…). Tiles inside no other share one renderer, and
+/// swatches another. A tile inside another has a renderer of its own, so that what it draws around
+/// the gray of a pattern nested too deep (effect images, shadows, sampled art) is not used where that
+/// pattern can be drawn.
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     let keep = !vectorcraft_effects::requires_complete_outlines();
-    let r = CACHE.with(|c| {
+    let (r, swatch) = CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.depth >= MAX_TILE_DEPTH {
             return None;
         }
-        let kept = if keep && c.depth == 0 { c.renderer.take() } else { None };
+        // Outside a render, no [`TileFrame`] is open.
+        let swatch = c.frame_has_fallbacks.is_none();
+        let r = if keep && c.depth == 0 { c.kept(swatch).take() } else { tile_renderer() };
         c.depth += 1;
-        Some(kept.unwrap_or_else(|| {
-            let mut r = Renderer::new();
-            r.threads = 0;
-            Box::new(r)
-        }))
+        Some((r, swatch))
     })?;
     let mut r = r;
+    let first = r.stamp + 1;
     // Restores the depth even if `f` panics and the panic is caught (the renderer is then dropped).
     struct Restore;
     impl Drop for Restore {
@@ -555,15 +624,24 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if keep && c.depth == 0 {
-            c.renderer = Some(r);
+            let kept = c.kept(swatch);
+            kept.put_back(r);
+            // The tiles of a render end with it ([`TileFrame`]).
+            if swatch {
+                kept.end_render(first);
+            }
         }
     });
     Some(out)
 }
 
-/// The scope of one render for tiles whose Rasterize images depended on the frame's band work:
-/// nested renders keep them, and the outermost render drops them when it ends.
-pub(crate) struct TileFrame(bool);
+/// The scope of one render for the tiles it draws. Nested renders keep the tiles whose Rasterize
+/// images depended on the frame's band work, and the outermost render drops them when it ends. It
+/// then also ends the frames that its tiles started in the kept renderer ([`KeptRenderer`]), so that
+/// what one tile made stays for the render's other tiles and ink planes, and old art is let go.
+///
+/// Holds the stamp of the first of those frames for the outermost render, `None` for a nested one.
+pub(crate) struct TileFrame(Option<u64>);
 
 impl TileFrame {
     pub(crate) fn begin() -> Self {
@@ -571,16 +649,17 @@ impl TileFrame {
             let mut c = c.borrow_mut();
             let outer = c.frame_has_fallbacks.is_none();
             c.frame_has_fallbacks.get_or_insert(false);
-            outer
+            outer.then(|| c.page.next())
         }))
     }
 }
 
 impl Drop for TileFrame {
     fn drop(&mut self) {
-        if self.0 {
+        if let Some(first) = self.0 {
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
+                c.page.end_render(first);
                 if c.frame_has_fallbacks.take() == Some(true) {
                     for tiles in &mut c.tiles {
                         tiles.retain(|entry| !entry.band_work_fallback);
@@ -593,11 +672,16 @@ impl Drop for TileFrame {
 
 /// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
 /// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
-/// band pixels.
+/// band pixels. `false`, with no paint set, when it paints nothing: a pattern without art, or a
+/// missing one on a separation's plate, where gray is the plate's own ink and the printed plate
+/// leaves it out.
 pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
     let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
+        if f.brush_plate.is_some() {
+            return false;
+        }
         ctx.set_paint(missing());
         return true;
     };

@@ -31,10 +31,18 @@ pub(crate) fn luminance(c: &Color) -> f32 {
     rgb.iter().zip(MASK_LUM).map(|(v, w)| v * w).sum()
 }
 
-/// A rectangle (at most 6 path elements, its area that of its bounds).
+/// A rectangle (at most 6 path elements, its area that of its bounds). An open path counts as closed,
+/// as a clip or a fill takes it.
 pub(crate) fn is_rectangle(p: &kurbo::BezPath) -> bool {
+    if p.elements().len() > 6 {
+        return false;
+    }
     let b = p.bounding_box();
-    p.elements().len() <= 6 && b.area() > 0.0 && (p.area().abs() - b.area()).abs() <= b.area() * 1e-3
+    let mut closed = p.clone();
+    if !matches!(closed.elements().last(), Some(kurbo::PathEl::ClosePath)) {
+        closed.close_path();
+    }
+    b.area() > 0.0 && (closed.area().abs() - b.area()).abs() <= b.area() * 1e-3
 }
 
 /// Is the luminance of `c` a gray, more than an 8-bit level from black and from white? Full black

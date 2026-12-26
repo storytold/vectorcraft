@@ -13,7 +13,7 @@ use vectorcraft_color::Paint;
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, open_held_with};
-use super::swatch_options::{NO_WINDOW, color_of, colour_fields, colour_params, colour_rows, hosted, name_row, with_dialog};
+use super::swatch_options::{NO_WINDOW, colour_fields, colour_in_mode, colour_params, colour_rows, hosted, name_row, with_dialog};
 use crate::VectorcraftApp;
 use crate::panels::color::gamut;
 
@@ -85,7 +85,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     if !fields.contains("color") || fields.text("name") != Some(auto.as_str()) {
         return;
     }
-    let Some(next) = app.session.active().map(|st| st.doc.new_swatch_name(&Paint::solid(color_of(&fields)))) else { return };
+    let Some(next) = app.session.active().map(|st| st.doc.new_swatch_name(&Paint::solid(colour_in_mode(&fields)))) else { return };
     if next != auto {
         with_dialog(app, id, |d| d.set_field("name", FieldValue::Text(next.clone())));
         if let Some(open) = app.ui.new_swatch.as_mut() {
@@ -236,6 +236,26 @@ mod tests {
         with_dialog(&app, id, |d| d.set_field("color", FieldValue::Json(json!(color)))).unwrap();
         pump(&mut app, &ctx);
         assert_eq!(draft_name(&app), suggested(&app, color));
+    }
+
+    /// The untouched name follows the color as the Color Mode shows it, and the draft keeps the color: going back to
+    /// the first mode gives the first name again.
+    #[test]
+    fn an_untouched_name_follows_the_color_mode_there_and_back() {
+        let (ctx, mut app) = setup();
+        app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+        open(&mut app, false, false, None).unwrap();
+        let id = app.ui.new_swatch.as_ref().unwrap().id;
+        let mut name_in = |mode: &str| {
+            with_dialog(&app, id, |d| d.set_field("mode", FieldValue::Text(mode.to_owned()))).unwrap();
+            pump(&mut app, &ctx);
+            let (name, shown) = with_dialog(&app, id, |d| (d.fields().text("name").unwrap().to_owned(), colour_in_mode(d.fields()))).unwrap();
+            assert_eq!(name, app.session.doc().unwrap().doc.new_swatch_name(&Paint::solid(shown)), "{mode}");
+            name
+        };
+        let first = name_in("rgb");
+        assert_ne!(name_in("cmyk"), first);
+        assert_eq!(name_in("rgb"), first);
     }
 
     #[test]

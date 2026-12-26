@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
+use crate::swatches::walk_with_masks;
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, PatternDef, StrokeAlign,
-    StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
+    StrokeAlign, StrokeLayer, WidthProfile,
 };
 
 /// A graphic style library: its name, its styles and the patterns and brushes they paint with.
@@ -96,6 +97,47 @@ impl GraphicStyle {
             _ => None,
         })
     }
+
+    /// The names of the brushes the style draws with, each once: those its strokes use
+    /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
+    /// with, looked up in `patterns` ([`art_brushes`]).
+    pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
+        let mut out: Vec<&str> = vec![];
+        let mut add = |b: &'a str| {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        };
+        self.brushes().for_each(&mut add);
+        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+            for art in &p.art {
+                art_brushes(art, false, &mut add);
+            }
+        }
+        out
+    }
+}
+
+/// Call `f` with the name of the brush of each stroke in `n` and its subtree, including type
+/// paths, opacity masks and Shaper looks, as [`GraphicStyle::brushes`] counts a style's strokes.
+/// Only the Shaper looks that edges can show count ([`crate::shaper::ShaperSpec::edge_looks`]),
+/// unless `undrawn` adds the others: a face draws no stroke.
+pub fn art_brushes<'a>(n: &'a Node, undrawn: bool, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks(n, &mut |m| {
+        let type_path = match &m.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        let recipes = m.extras().shaper.iter().flat_map(|spec| if undrawn { spec.looks().collect::<Vec<_>>() } else { spec.edge_looks() });
+        for it in std::iter::once(&*m.appearance).chain(type_path).chain(recipes).flat_map(|a| &a.items) {
+            if let AppearanceItem::Stroke(s) = it
+                && s.brush_placement.is_none()
+                && let Some(b) = s.brush.as_deref()
+            {
+                f(b);
+            }
+        }
+    });
 }
 
 /// Unlink `paint` from the swatches it names: the color or gradient it shows stays.
@@ -116,8 +158,9 @@ pub fn unlink_paint(paint: &mut Paint) {
 pub const STYLES_EXT: &str = "vcstyles";
 
 /// The version of the `.vcstyles` files [`write`] writes. Version 2: a positive Twist angle turns
-/// clockwise ([`crate::twist`]).
-const STYLES_VERSION: u32 = crate::twist::TWIST_CLOCKWISE_SINCE;
+/// clockwise ([`crate::twist`]). Version 3: Pucker & Bloat moves an anchor its whole amount of the
+/// way to the center ([`crate::pucker_bloat`]).
+const STYLES_VERSION: u32 = 3;
 
 /// The file: a header around the library.
 #[derive(Serialize, Deserialize)]
@@ -167,15 +210,19 @@ fn rarity_tiers() -> Vec<GraphicStyle> {
 }
 
 /// Read a `.vcstyles` file; an unnamed library is called `name`. A version 1 file was written by
-/// an app that turned Twist counterclockwise: its Twist angles are negated.
+/// an app that turned Twist counterclockwise: its Twist angles are negated. A file before version 3
+/// has its Pucker & Bloat amounts halved.
 pub fn read(text: &str, name: &str) -> Result<StyleLibrary, String> {
     let f: NativeFile = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("not a graphic style library: {e}"))?;
     if f.format != STYLES_EXT {
         return Err(format!("not a graphic style library (format `{}`)", f.format));
     }
     let mut lib = f.library;
-    if f.version < STYLES_VERSION {
+    if f.version < crate::twist::TWIST_CLOCKWISE_SINCE {
         crate::twist::negate_library(&mut lib);
+    }
+    if f.version < STYLES_VERSION {
+        crate::pucker_bloat::halve_library(&mut lib);
     }
     if lib.name.trim().is_empty() {
         lib.name = name.into();
@@ -387,8 +434,8 @@ fn hand_drawn() -> Vec<GraphicStyle> {
             vec![F(fill("#bde0fe")), S(round("#3a5a9b", 1.5))],
             vec![fx("distort.zigZag", json!({"size": 3.0, "relative": false, "ridges": 5, "points": "smooth"}))],
         ),
-        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 25.0}))]),
-        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -40.0}))]),
+        style("Puffy", vec![F(fill("#ffc8dd")), S(round("#c9184a", 1.5))], vec![fx("distort.puckerBloat", json!({"amount": 12.5}))]),
+        style("Starburst", vec![F(fill("#ffbe0b")), S(stroke("#fb5607", 1.0))], vec![fx("distort.puckerBloat", json!({"amount": -20.0}))]),
     ]
 }
 
@@ -412,7 +459,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
                     "strokeDetail": 9.0,
                     "texture": "canvas",
                     "scaling": 100.0,
-                    "relief": 5.0,
+                    "relief": 45.0,
                     "lightDirection": "topLeft",
                     "invert": false
                 }),

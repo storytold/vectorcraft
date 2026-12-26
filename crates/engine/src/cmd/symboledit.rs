@@ -214,10 +214,32 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     Ok(layer)
 }
 
+/// Whether `a` and `b` have the same ruler guides in the same stacking order, which
+/// [`Document::ruler_guides`], a list by id, does not tell.
+fn same_guides(a: &Document, b: &Document) -> bool {
+    fn visit(layers: &[Arc<Node>], out: &mut Vec<NodeId>) {
+        for n in layers {
+            if n.is_ruler_guide() {
+                out.push(n.id);
+            } else if n.is_layer() {
+                visit(n.children().map_or(&[], Vec::as_slice), out);
+            }
+        }
+    }
+    let order = |d: &Document| {
+        let mut out = vec![];
+        visit(&d.layers, &mut out);
+        out
+    };
+    a.ruler_guides() == b.ruler_guides() && order(a) == order(b)
+}
+
 /// Leave symbol editing mode (`symbol.exitEditing`); a no-op outside it. `object.exitIsolation` runs
 /// it too while a symbol is edited. Isolation and the current layer go back to what they were
-/// before. When nothing changed the art since editing was entered, the entering step is taken back
-/// instead of a step being added, so the document and its redo steps are as they were.
+/// before. When nothing changed since editing was entered, the entering step is taken back instead of
+/// a step being added, so the document and its redo steps are as they were. Ruler guides changed
+/// meanwhile are not the symbol's art but stay in the document, so leaving is then an edit: a step of
+/// its own, or part of the step of an open undo group or batch.
 pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     let Some(se) = s.doc()?.doc.symbol_edit.clone() else { return ok() };
     super::settle_interaction(s)?;
@@ -232,7 +254,8 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // (taking the entering step back would undo what the save changed). The last step is the
     // entering step only when it starts from the document entering started from: a batch step
     // that entered after other edits starts from before them. Palette identity edits joined to
-    // that step must stay even when the symbol's art did not change.
+    // that step must stay even when the symbol's art did not change, and so must ruler guides changed
+    // or reordered in the undo group or batch that entered.
     let mut outer = Return::default();
     if unchanged
         && !saved_here
@@ -240,6 +263,7 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         && let Some(entry) = st.history.undo.last()
         && entry.swatch_edits.is_empty()
         && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
+        && same_guides(&entry.doc, &st.doc)
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);
@@ -656,6 +680,7 @@ pub(crate) fn sync_text_layout(
                 });
             }
         }
+        // The ruler guides of a sublayer lie above its art, past the last stored child.
         if let (Some(stored_children), Some(old_children), Some(edited_children)) = (stored.children(), old.children(), edited.children()) {
             for (i, ((child, old), edited)) in stored_children.iter().zip(old_children).zip(edited_children).enumerate() {
                 if let Some(child) = updated(child, old, edited, inv)
@@ -782,29 +807,61 @@ fn replace_thread_frames(art: &Arc<Node>, updates: &mut HashMap<NodeId, TextObje
     copy.map(Arc::new)
 }
 
+/// Whether `a` and `b`, an editing layer's art before and after an edit
+/// ([`Document::edit_layer_art`]), are the same objects. A sublayer that holds ruler guides is a
+/// new copy without them each time, so sublayers are compared by what they are and hold.
+fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+    let emptied = |n: &Node| {
+        let mut n = n.clone();
+        if let Some(ch) = n.children_mut() {
+            ch.clear();
+        }
+        n
+    };
+    let same = |a: &Arc<Node>, b: &Arc<Node>| {
+        Arc::ptr_eq(a, b)
+            || a.is_layer()
+                && b.is_layer()
+                && same_art(a.children().map_or(&[], Vec::as_slice), b.children().map_or(&[], Vec::as_slice))
+                && emptied(a) == emptied(b)
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+}
+
+/// Put the ruler guides on sublayer `from` and on its sublayers back above the art of `to`, the
+/// same sublayer after its art was replaced by art without guides. Does nothing when there are none.
+fn put_guides_back(from: &Node, to: &mut Arc<Node>) {
+    if !from.holds_ruler_guides() {
+        return;
+    }
+    let (Some(held), Some(ch)) = (from.children(), Arc::make_mut(to).children_mut()) else { return };
+    for (from, to) in held.iter().filter(|c| !c.is_ruler_guide()).zip(ch.iter_mut()) {
+        put_guides_back(from, to);
+    }
+    ch.extend(held.iter().filter(|c| c.is_ruler_guide()).cloned());
+}
+
 /// Write the editing layer's art back into the symbol (called after every edit, with the document
 /// as it was before); each instance of a dynamic symbol keeps its appearance changes to the objects
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
 pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
     let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
-    // The layer's art: ruler guides on it are not part of the symbol.
-    let art_of = |d: &Document| -> Option<Vec<Arc<Node>>> {
-        d.node(se.layer).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect())
-    };
-    let art = art_of(d);
+    // The layer's art: ruler guides on it and on its sublayers are not part of the symbol.
+    let art = d.edit_layer_art(se.layer);
     let (Some(art), Some(index)) = (art, d.symbols.iter().position(|x| x.name == se.symbol)) else {
         d.symbol_edit = None;
         let _ = d.remove_edit_layer(se.layer);
         return Ok(false);
     };
     // Entering, and edits that left the layer's art alone, write nothing.
-    let same = |b: &[Arc<Node>]| b.len() == art.len() && b.iter().zip(&art).all(|(a, b)| Arc::ptr_eq(a, b));
     let (old, old_group) = match before.symbol_edit.as_ref().filter(|b| b.layer == se.layer) {
         None => return Ok(false),
-        Some(b) => match art_of(before) {
+        Some(b) => match before.edit_layer_art(se.layer) {
             // Turning on Align to Pixel Grid writes the art back too, so the layer shows it snapped.
-            Some(old) if same(&old) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => return Ok(false),
+            Some(old) if same_art(&old, &art) && (before.symbol_pixel_aligned(&se.symbol) || !d.symbol_pixel_aligned(&se.symbol)) => {
+                return Ok(false);
+            }
             old => (old.unwrap_or_default(), b.group),
         },
     };
@@ -851,7 +908,8 @@ pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwr
         });
         if let Some(ch) = d.node_mut(se.layer).and_then(Node::children_mut) {
             for c in ch.iter_mut().filter(|c| !c.is_ruler_guide()) {
-                if let Some(n) = snapped.next() {
+                if let Some(mut n) = snapped.next() {
+                    put_guides_back(c, &mut n);
                     *c = n;
                 }
             }

@@ -3790,6 +3790,7 @@ fn a_pixel_aligned_cut_keeps_its_place_against_its_artwork_in_every_copy() {
         let mut rects = vec![];
         d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
             if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                assert!(c.appearance.has_drawn_fill() && c.appearance.has_drawn_stroke(), "a copy keeps its paint: {id}");
                 rects.push(c.geometric_bounds().unwrap());
             }
         });
@@ -3817,6 +3818,7 @@ fn pixel_aligned_art_stays_registered_in_turned_cells_and_gaps_never_shrink() {
         let mut rects = vec![];
         d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
             if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                assert!(c.appearance.has_drawn_fill() && c.appearance.has_drawn_stroke(), "a copy keeps its paint: {id}");
                 rects.push(c.geometric_bounds().unwrap());
             }
         });
@@ -3948,6 +3950,7 @@ fn turned_columns_keep_the_vertical_pitch_without_turn_clearance() {
         let mut rects = vec![];
         d.node(NodeId(id.as_u64().unwrap())).unwrap().walk(&mut |c| {
             if matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. }) {
+                assert!(c.appearance.has_drawn_fill() && c.appearance.has_drawn_stroke(), "a copy keeps its paint: {id}");
                 rects.push(c.geometric_bounds().unwrap());
             }
         });

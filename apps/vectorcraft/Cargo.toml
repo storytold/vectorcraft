@@ -17,6 +17,7 @@ accessibility = ["eframe/accesskit"]
 [dependencies]
 vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif"] }
 vectorcraft-ui-egui = { workspace = true }
+vectorcraft-format = { workspace = true }
 vectorcraft-overlay-gpu = { workspace = true, optional = true }
 vectorcraft-text = { workspace = true }
 # Shared across the Craft suite: the UI runtime and its eframe hooks, settings, control server, file dialogs, the window
@@ -76,6 +77,11 @@ windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Founda
 # The renderer's worker count follows those cores (src/windows_cores.rs).
 vectorcraft-render = { workspace = true }
 
+# `tablet-wintab`: a pen's pressure, tilt, rotation, wheel and eraser end where the tablet driver has
+# Windows Ink turned off (src/windows_tablet.rs). It loads the driver's own `Wintab32.dll` at run time.
+[target.'cfg(all(windows, not(target_vendor = "win7")))'.dependencies]
+craft = { workspace = true, features = ["tablet-wintab"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 # NSPasteboard: the pasteboard's change count, checked around a paste of a picture beside its
@@ -114,7 +120,8 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xinput"] }
 # `tablet-egui` and `tablet-wayland`: a pen's pressure, tilt, rotation, wheel, eraser end, moves and presses on a
 # native Wayland window, through the compositor's tablet v2 protocol (src/tablet.rs).
-craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland"] }
+# `window-wayland`: Caps Lock on a native Wayland window (src/caps_lock.rs).
+craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland", "window-wayland"] }
 
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
 # so Automatic draws on that one. Both are already in the build through winit.
@@ -133,7 +140,6 @@ x11rb = { version = "0.13", default-features = false }
 winresource = "0.1"
 
 [dev-dependencies]
-vectorcraft-format = { workspace = true }
 tempfile = "3"
 # `ui-testing` has the framework's test frames (`craft::ui::testing`), for the Alt-code hook's tests.
 # vectorcraft-ui-egui's tests turn on `screen-testing`; it is here for the reason given below.
@@ -155,7 +161,7 @@ getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 krilla = { workspace = true, features = ["simple-text"] }
 toml = "1"
 vectorcraft-affinity = { workspace = true, features = ["synth"] }
-vectorcraft-doc = { workspace = true, features = ["locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
+vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
@@ -164,6 +170,10 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+
+# The compositor in the Caps Lock tests' process (src/caps_lock.rs). MIT, already in the build through xcap.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
 
 # The file of another crate that this crate compiles, for CI's test selection.
 [package.metadata.craft]

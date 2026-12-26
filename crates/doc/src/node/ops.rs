@@ -80,8 +80,9 @@ impl Node {
     }
 
     /// Separate drawable type-path artwork from the characters for export preparation.
-    /// The enclosing group owns the source identity, effects and transparency. Frame effects
-    /// enclose only the path.
+    /// The enclosing group owns the source identity, transparency and effects, but for a visible
+    /// Pathfinder effect, which does nothing on type ([`crate::Effect::goes_on_art`]). Frame
+    /// effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -98,7 +99,7 @@ impl Node {
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
         // The frame and characters still composite as one element inside a knockout group.
         group.knockout = Knockout::Off;
-        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        group.appearance = Appearance { effects: self.appearance.effects_on_art(), ..Default::default() }.into();
         Some(group)
     }
 
@@ -360,6 +361,31 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
 }
 
 impl Node {
+    /// How far the letters of the area type and type on a path in this object, at any depth, can
+    /// stand from their frames and paths ([`crate::TextObject::letters_past_bounds`]), stretched as
+    /// the cells of the Repeaters in it place them. With `symbols` the letters in the art of the
+    /// symbols its instances show count too, stretched as the instances place it. Type and symbols in
+    /// perspective are left out, as [`Self::reach_bounds`] measures them by their frame, path or art
+    /// box.
+    pub(crate) fn letters_past_bounds(&self, symbols: Option<&SymbolBoxes>) -> f64 {
+        match &self.kind {
+            NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
+            NodeKind::SymbolInstance { .. } => symbols.map_or(0.0, |s| s.instance_letters_past(self)),
+            NodeKind::Repeat(r) => {
+                let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
+                let most = past.iter().copied().fold(0.0, f64::max);
+                match symbols {
+                    Some(s) => r.reach_of_copies(s, &past),
+                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    }
+                    None => most,
+                }
+            }
+            _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
+        }
+    }
+
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -370,7 +396,9 @@ impl Node {
     /// own strokes. Symbol instances are measured as in [`Node::visual_bounds`], taking in the
     /// shapes their art paints with the geometry effects of their own fill or stroke
     /// ([`crate::hit::set_image_paint`]). A blend's box takes in where its spine can put its keys
-    /// and steps.
+    /// and steps. The box of area type or type on a path takes in the letters that stand out of the
+    /// frame or away from the path ([`crate::TextObject::letters_box`]), and so do those of a blend
+    /// and a Repeat of such type.
     pub fn reach_bounds(&self) -> Option<Rect> {
         self.reach(None)
     }
@@ -385,7 +413,10 @@ impl Node {
     /// instance whose art holds a clipping path with live geometry effects also takes in the region
     /// they give it ([`crate::hit::set_clip_region`]): moved with the instance when it only moves its
     /// art, otherwise placed by it and grown by as far as the region reaches past the art, times √2
-    /// and the larger of 1 and the Frobenius norm of the transform's linear part.
+    /// and the larger of 1 and the Frobenius norm of the transform's linear part. An instance whose
+    /// art holds area type or type on a path with letters that stand out of the frame or away from the
+    /// path ([`crate::TextObject::letters_box`]) grows by as far as they can stand from it, times the
+    /// most the instance stretches its art ([`SymbolBoxes::placed_stretch`]).
     pub fn reach_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
         symbols.quickly(|| self.reach(Some(symbols)))
     }
@@ -411,7 +442,16 @@ impl Node {
             NodeKind::Image(_) => self.with_own_paint(self.geometric(symbols), symbols),
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
-            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)),
+            NodeKind::Blend { children, spec } => {
+                let o = self.letters_past_bounds(symbols);
+                craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)).map(|b| b.inflate(o, o))
+            }
+            // The copies are measured by the frames and paths of the type in them. A Repeater can
+            // scale its copies, their letters with them.
+            NodeKind::Repeat(_) => {
+                let o = self.letters_past_bounds(symbols);
+                self.visual(symbols).map(|b| b.inflate(o, o))
+            }
             // The live geometry effects of a clipping path can move or grow the region it clips to
             // past its plain shape ([`crate::hit::set_clip_region`]).
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
@@ -419,13 +459,16 @@ impl Node {
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
-            // instance's own fill or stroke.
+            // instance's own fill or stroke. The visual box holds the frames and paths of the type in
+            // the art, and the letters can stand out of them.
             NodeKind::SymbolInstance { symbol, xf } => {
+                let letters = self.letters_past_bounds(symbols);
+                let drawn = self.visual(symbols).map(|b| b.inflate(letters, letters));
                 let Some((s, art, region)) = symbols.and_then(|s| {
                     let a = s.art(symbol)?;
                     Some((s, a, a.reshaped?))
                 }) else {
-                    return self.with_own_paint(self.visual(symbols), symbols);
+                    return self.with_own_paint(drawn, symbols);
                 };
                 let map = s.document().symbol_slice_map_of(symbol, art.frame, *xf);
                 let placed = if moves_only(*xf) && map.is_none() {
@@ -441,7 +484,15 @@ impl Node {
                     map.map_or_else(|| xf.transform_rect_bbox(all), |m| m.placement_bounds(all)).inflate(grow, grow)
                 };
                 let o = self.appearance.outset();
-                self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+                self.with_own_paint(craft_geom::union_opt(drawn, self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+            }
+            // The letters can stand out of area type's frame or away from the path of type on a
+            // path, with inline graphics among them whose strokes paint past their room. Type in
+            // perspective is measured by its projected frame or path alone.
+            NodeKind::Text(t) if self.projection().is_none() => {
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let o = self.appearance.outset().max(t.char_paint_reach()).max(inline_outset);
+                craft_geom::union_opt(self.visual(symbols), t.letters_box().map(|b| t.xf.transform_rect_bbox(b).inflate(o, o)))
             }
             _ => self.visual(symbols),
         }
@@ -1369,8 +1420,8 @@ impl Node {
     /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
     /// a clip group, [`crate::NodeExtras::clip_paint_bounds`] off a node that has no matching direct clipping child,
     /// [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`] off one that is
-    /// not an image, and [`crate::NodeExtras::art_stroke_scale`] off one that is
-    /// not a symbol instance. The native reader clears the same marks by kind, and also
+    /// not an image, [`crate::NodeExtras::instance_art`] off one that is not a group, and
+    /// [`crate::NodeExtras::art_stroke_scale`] off one that is not a symbol instance. The native reader clears the same marks by kind, and also
     /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
     pub fn drop_marks_of_other_kinds(&mut self) {
         let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
@@ -1383,11 +1434,13 @@ impl Node {
             || (e.clip_wrapper && !clip_group)
             || (e.clip_paint_bounds.is_some() && !valid_clip_bounds)
             || (!image && (e.image_quad.is_some() || e.embedded_profile))
+            || (e.instance_art && !(plain_group || clip_group))
             || (!instance && e.art_stroke_scale.is_some());
         if stray {
             let mut e = self.extras_mut();
             e.clip_intersect &= plain_group;
             e.clip_wrapper &= clip_group;
+            e.instance_art &= plain_group || clip_group;
             if !valid_clip_bounds {
                 e.clip_paint_bounds = None;
             }

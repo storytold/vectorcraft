@@ -537,7 +537,8 @@ fn active_swatch(app: &VectorcraftApp) -> Option<String> {
 pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
     match paint {
         Paint::Solid { swatch: Some(n), tint, .. } => {
-            let tint_swatch = d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), *tint)));
+            // At 100% the color is the global swatch itself, whatever tint swatch also holds it.
+            let tint_swatch = (*tint < 1.0).then(|| d.swatches_iter().find(|w| w.tint_of() == Some((n.as_str(), *tint)))).flatten();
             Some(tint_swatch.map_or(n.clone(), |w| w.name.clone()))
         }
         // A process colour isn't linked: the swatch of that very colour.

@@ -46,15 +46,17 @@ pub fn poll(app: &mut VectorcraftApp) {
     let guard = crate::addons::dialogs::artboard_deletion_guard(app);
     let previous_guard = std::mem::replace(&mut app.session.artboard_deletion_guard, guard);
     // Between two queued runs, this pump starts the next one: it lists the printers listed when the
-    // runs were queued.
+    // runs were queued, and gets the workspaces as they are now.
     if app.session.script_name().is_none() {
         app.session.script_printers = app.queued_script_printers.clone();
+        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
     let pumped = app.session.script_pump();
     crate::menus::reveal_changed(app, covered);
     app.session.script_printers = None;
+    app.session.script_workspaces = None;
     app.session.artboard_deletion_guard = previous_guard;
     if !app.session.script_running() {
         app.queued_script_printers = None;
@@ -97,12 +99,20 @@ pub fn poll(app: &mut VectorcraftApp) {
                     app.ui.status_startup_note_text.clear();
                 }
             }
+            // In a startup round, the message of a later run does not hide a workspace change left out.
+            if let Some(error) = crate::workspaces::apply_script_changes(app)
+                && startup
+            {
+                startup_failure_note(app, &name, &error);
+                app.status(format!("{name}: {error}"));
+            }
             // The jobs it prepared for a printer wait for the person's answer.
             script_run::ask_print(app);
         }
         Err(e) => ended_with_error(app, startup, e.to_string()),
     }
     startup_failures(app);
+    app.note_clipboard_import();
     app.sync_views();
     show_artboards(app, &boards);
 }

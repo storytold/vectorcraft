@@ -624,8 +624,8 @@ fn text_on_path_effects_svg_cannot_express_are_outlined() {
 }
 
 /// Type that SVG text can't draw is outlined with its text as the group's accessible name: type on
-/// a path with an effect other than Rainbow, vertical type, right-to-left text, and type on a path
-/// with inline graphics. With Convert to Outlines the paths carry no name, and empty type gets none
+/// a path with an effect other than Rainbow, vertical type, right-to-left type on a path, and type on a
+/// path with inline graphics. With Convert to Outlines the paths carry no name, and empty type gets none
 /// either.
 #[test]
 fn text_outlined_for_svg_keeps_an_accessible_name() {
@@ -645,7 +645,8 @@ fn text_outlined_for_svg_keeps_an_accessible_name() {
     skewed.path_effect = PathEffect::Skew;
     let mut vertical = TextObject::point(Point::new(50.0, 20.0), "On a curve", style());
     vertical.vertical = true;
-    let mut rtl = TextObject::point(Point::new(20.0, 50.0), "On a curve", style());
+    let mut rtl = TextObject::point(Point::ZERO, "On a curve", style());
+    rtl.kind = TextKind::OnPath { path: PathData::from_bezpath(&curve), start: 0.1, end: None };
     rtl.runs[0].style.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
     for (name, t) in [("skew", skewed), ("vertical", vertical), ("rtl", rtl)] {
         let svg = svg_of(t.clone(), false);
@@ -1256,7 +1257,8 @@ fn outline_text_writes_glyph_paths() {
 
 #[test]
 fn bidirectional_svg_export_preserves_shaped_appearance_as_outlines() {
-    let t = TextObject::point(Point::new(10.0, 40.0), "שלום Rust 123 مرحبا", CharStyle::default());
+    // Tracked right-to-left characters: readers differ in the side their letter spacing goes to.
+    let t = TextObject::point(Point::new(10.0, 40.0), "שלום Rust 123 مرحبا", CharStyle { tracking: 50.0, ..CharStyle::default() });
     let expected =
         vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs.iter().filter(|g| !g.outline.elements().is_empty()).count();
     assert!(expected > 0);

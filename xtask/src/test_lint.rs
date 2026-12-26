@@ -204,6 +204,13 @@
 //!   to another object ([`written_id`]).
 //! - `empty-maximum`: an upper bound on the maximum of a collection that can be empty, which the start
 //!   value of the maximum passes ([`empty_maximum`]).
+//! - `fill-presence`: a check that some path of a list is filled, whatever its shape
+//!   ([`fill_presence`]).
+//! - `color-presence`: a check that some pixel of a picture has a color, wherever it is
+//!   ([`color_presence`]).
+//! - `unpainted-stroke`: an edit of the stroke of an object that has no stroke ([`unpainted_stroke`]).
+//! - `unpainted-bounds`: a list of the bounds of every path in some art, with the paths that draw
+//!   nothing ([`unpainted_bounds`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -234,6 +241,7 @@ use std::process::{Command, Stdio};
 
 mod cache_key;
 mod clock_step;
+mod color_presence;
 mod command_params;
 mod deep_stack;
 mod default_brush;
@@ -243,6 +251,7 @@ mod dropped_frame;
 mod dropped_parse;
 mod empty_maximum;
 mod export_date;
+mod fill_presence;
 mod fitted_bounds;
 mod fixed_bytes;
 mod flow;
@@ -268,6 +277,8 @@ mod shared_state;
 mod tag_count;
 mod timed_gate;
 mod unbounded_wait;
+mod unpainted_bounds;
+mod unpainted_stroke;
 mod value_skip;
 mod written_id;
 
@@ -371,10 +382,14 @@ pub enum Rule {
     HeldWait,
     WrittenId,
     EmptyMaximum,
+    FillPresence,
+    ColorPresence,
+    UnpaintedStroke,
+    UnpaintedBounds,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 54] = [
+    pub const ALL: [Rule; 58] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -429,6 +444,10 @@ impl Rule {
         Rule::HeldWait,
         Rule::WrittenId,
         Rule::EmptyMaximum,
+        Rule::FillPresence,
+        Rule::ColorPresence,
+        Rule::UnpaintedStroke,
+        Rule::UnpaintedBounds,
     ];
 
     pub fn id(self) -> &'static str {
@@ -487,6 +506,10 @@ impl Rule {
             Rule::HeldWait => "held-wait",
             Rule::WrittenId => "written-id",
             Rule::EmptyMaximum => "empty-maximum",
+            Rule::FillPresence => "fill-presence",
+            Rule::ColorPresence => "color-presence",
+            Rule::UnpaintedStroke => "unpainted-stroke",
+            Rule::UnpaintedBounds => "unpainted-bounds",
         }
     }
 
@@ -607,6 +630,18 @@ impl Rule {
             }
             Rule::EmptyMaximum => {
                 "also assert the number of entries, or that there are some: the maximum of an empty collection is the start value of the `fold`"
+            }
+            Rule::FillPresence => {
+                "also check the shape of the filled path: its bounds, its edges, or that its fill covers a point inside the shape and leaves out one outside it"
+            }
+            Rule::ColorPresence => {
+                "look at the pixels where the color belongs, such as `img.get_pixel(20, 30)`: the color can also be drawn in another place"
+            }
+            Rule::UnpaintedStroke => {
+                "edit the entry that has the paint: `items[0]` for the fill, or find it with `items.iter_mut().find(|item| item.is_fill())`; or give the object a stroke"
+            }
+            Rule::UnpaintedBounds => {
+                "take only the paths that draw, or assert that each path draws: `n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()`; for the members of a compound path, look at the compound"
             }
         }
     }
@@ -2992,6 +3027,10 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(held_wait::hits(&file));
     hits.extend(written_id::hits(&file));
     hits.extend(empty_maximum::hits(&file));
+    hits.extend(fill_presence::hits(&file));
+    hits.extend(color_presence::hits(&file));
+    hits.extend(unpainted_stroke::hits(&file));
+    hits.extend(unpainted_bounds::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

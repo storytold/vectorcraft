@@ -69,11 +69,6 @@ fn length_row(effect: &str, key: &str, label: &'static str, range: (f64, f64), l
     as_length(Param::new(key, label, ParamKind::range(range.0, range.1, default, SliderScale::Linear)).resettable(), lengths)
 }
 
-/// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
-fn place_of(fields: &DialogFields) -> Place {
-    if fields.bool("__panel") == Some(true) { Place::Panel } else { Place::Dialog }
-}
-
 /// The values of classic 3D effect `effect`'s `key` as the choice rows list them, (value, label).
 fn options_of(effect: &str, key: &str) -> Vec<(&'static str, &'static str)> {
     super::effect_params::own_choices(effect, key, false).unwrap_or_default().into_iter().map(|(label, value)| (value, label)).collect()
@@ -103,8 +98,8 @@ fn toggle_row(effect: &str, key: &str, label: &'static str) -> Param {
 }
 
 /// Map Art…, which shows the Map Art page. The 3D and Materials panel has no such button.
-fn map_art_button(fields: &DialogFields) -> Option<Param> {
-    (place_of(fields) == Place::Dialog).then(|| {
+fn map_art_button(place: Place) -> Option<Param> {
+    (place == Place::Dialog).then(|| {
         Param::custom("__mapArtOpen", "", |ui, fields, _| {
             let button = Button::new(tl!("Map Art…")).show(ui);
             if button.clicked() {
@@ -118,7 +113,7 @@ fn map_art_button(fields: &DialogFields) -> Option<Param> {
 
 /// Extrude & Bevel (Classic)'s Object page: depth and cap, then the bevel: its shape (a custom one included), its
 /// height and whether it is added around the shape or carved into it.
-pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn object_params(data: &Data, place: Place, effect: &str) -> Vec<Param> {
     let lengths = length_units(data.unit, data.bare_points);
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
@@ -126,16 +121,16 @@ pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) ->
         length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
         cap_row(),
         Param::section(c3("Bevel")),
-        bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
+        bevel_row(data, CLASSIC_EXTRUDE, place),
         length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
-    rows.extend(map_art_button(fields));
+    rows.extend(map_art_button(place));
     rows
 }
 
 /// Revolve (Classic)'s angle, cap and offset, and the edge of the profile's bounds the axis is at.
-pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn revolve_params(data: &Data, place: Place, effect: &str) -> Vec<Param> {
     let mut rows = vec![
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
@@ -143,7 +138,7 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
         length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
-    rows.extend(map_art_button(fields));
+    rows.extend(map_art_button(place));
     rows
 }
 
@@ -151,27 +146,20 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
 /// Rotate (Classic), which has no Plastic surface), Blend Steps, Shading Color and Preserve Spot Colors (unavailable
 /// while Shading Color is Custom); Draw Hidden Faces last, for Extrude & Bevel (Classic) (Revolve (Classic) draws
 /// every face, and Rotate (Classic)'s plane is seen from either side).
-pub(crate) fn surface_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn surface_params(data: &Data, fields: &DialogFields, place: Place, effect: &str) -> Vec<Param> {
     let options = if effect == CLASSIC_ROTATE { CLASSIC_ROTATE } else { CLASSIC_EXTRUDE };
     let lit = ["diffuse", "plastic"];
     let is_lit = fields.text("surface").is_some_and(|s| lit.contains(&s));
     let custom = fields.text("shadingColor") == Some("custom");
     let unlit_off = |row: Param| row.enabled_when_in("surface", lit);
-    let mut rows = vec![
-        choice_row(options, "surface", tl!("Surface")),
-        light_editor(data, place_of(fields), true),
-        unlit_off(range_row(effect, "ambient", tl!("Ambient Light"), (0.0, 100.0), Some(UnitKind::Percent), 1)),
-    ];
+    let percent = |key: &str, label: &'static str| place.lighting_row(range_row(effect, key, label, (0.0, 100.0), Some(UnitKind::Percent), 1));
+    let mut rows =
+        vec![choice_row(options, "surface", tl!("Surface")), light_editor(data, place, true), unlit_off(percent("ambient", tl!("Ambient Light")))];
     if effect != CLASSIC_ROTATE {
-        rows.push(
-            range_row(effect, "highlightIntensity", tl!("Highlight Intensity"), (0.0, 100.0), Some(UnitKind::Percent), 1)
-                .enabled_when("surface", "plastic"),
-        );
-        rows.push(
-            range_row(effect, "highlightSize", tl!("Highlight Size"), (0.0, 100.0), Some(UnitKind::Percent), 1).enabled_when("surface", "plastic"),
-        );
+        rows.push(percent("highlightIntensity", tl!("Highlight Intensity")).enabled_when("surface", "plastic"));
+        rows.push(percent("highlightSize", tl!("Highlight Size")).enabled_when("surface", "plastic"));
     }
-    rows.push(unlit_off(range_row(effect, "blendSteps", tl!("Blend Steps"), (1.0, 256.0), None, 0)));
+    rows.push(unlit_off(place.lighting_row(range_row(effect, "blendSteps", tl!("Blend Steps"), (1.0, 256.0), None, 0))));
     rows.push(unlit_off(choice_row(options, "shadingColor", tl!("Shading Color"))));
     if custom {
         rows.push(shading_custom());

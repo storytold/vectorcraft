@@ -377,6 +377,33 @@ fn the_profile_and_the_size_limit() {
     assert!(err.contains(&MAX_SIDE.to_string()), "{err}");
 }
 
+/// The XMP packet is image resource 1060 as UTF-8, its length without the padding of an odd one,
+/// layered or flat and in every color model. The rest of the file is what it is without the packet.
+#[test]
+fn an_xmp_packet_is_image_resource_1060() {
+    let doc = doc();
+    let packet = "<x>Zo\u{eb}</x>";
+    // 11 bytes and one of padding.
+    let padded = [&b"8BIM\x04\x24\0\0\0\0\0\x0b"[..], packet.as_bytes(), &[0]].concat();
+    for (color_model, layers) in [(ColorModel::Rgb, true), (ColorModel::Rgb, false), (ColorModel::Cmyk, true), (ColorModel::Gray, false)] {
+        let plain = opts(PsdOptions { color_model, layers, ..PsdOptions::default() });
+        let with = RasterExportOptions { xmp: Some(packet.into()), ..plain.clone() };
+        let (without, file) = (export(&doc, &plain), export(&doc, &with));
+        let (p, q) = (parse(&without), parse(&file));
+        assert_eq!(q.resources, [p.resources, &padded].concat(), "{color_model:?}, layers {layers}");
+        // The layers' section comes after the resources, and ends where the merged image starts.
+        assert_eq!(file.len(), without.len() + padded.len(), "{color_model:?}, layers {layers}");
+        assert_eq!(file[q.image..], without[p.image..], "{color_model:?}, layers {layers}");
+        let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
+        assert_eq!(psd.resource(1060).map(|r| r.data.as_slice()), Some(packet.as_bytes()), "{color_model:?}, layers {layers}");
+        assert_eq!(psd.layers().len(), p.records.len(), "{color_model:?}, layers {layers}");
+    }
+    // A flat file of a rendered image holds it too.
+    let o = RasterExportOptions { xmp: Some(packet.into()), ..opts(PsdOptions { layers: false, ..PsdOptions::default() }) };
+    let img = Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 1.0, &o.render_options(RasterFormat::Psd));
+    assert_eq!(o.encode(&img, RasterFormat::Psd).unwrap(), export(&doc, &o));
+}
+
 /// The limit is given, so the test needs no picture of 4 GB.
 #[test]
 fn layers_past_the_limit_are_an_error_when_they_are_added() {

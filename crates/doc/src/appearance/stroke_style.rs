@@ -3,6 +3,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, Rect};
 
 use super::{Deserialize, Serialize};
+use crate::MAX_COORD;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LineCap {
@@ -45,6 +46,40 @@ impl Dash {
     /// stroke is drawn solid.
     pub fn is_dashed(&self) -> bool {
         self.pattern.iter().all(|v| v.is_finite() && *v >= 0.0) && self.pattern.iter().any(|v| *v > 0.0)
+    }
+    /// The pattern with its dashes, gaps and offset within [`MAX_COORD`], the most a character's
+    /// stroke takes (a path's stroke can be given to type, too). A longer dash or gap is cut to it,
+    /// and the stroke starts as far from the end of the same dash or gap as before, at most the
+    /// cut length. An offset beyond the range becomes the equal one nearest 0. `None`, a solid
+    /// stroke, when that one is beyond the range too, which takes a pattern longer than twice
+    /// [`MAX_COORD`], when the offset is not finite, and for a pattern with a negative or
+    /// non-finite value, which draws solid ([`Self::is_dashed`]).
+    pub fn in_range(self) -> Option<Dash> {
+        let in_range = |v: &f64| v.abs() <= MAX_COORD;
+        if in_range(&self.offset) && self.pattern.iter().all(|v| (0.0..=MAX_COORD).contains(v)) {
+            return Some(self);
+        }
+        if !(self.offset.is_finite() && self.is_dashed()) {
+            return None;
+        }
+        // An odd number of entries repeats with dashes and gaps swapped.
+        let period = |pattern: &[f64]| pattern.iter().sum::<f64>() * if pattern.len().is_multiple_of(2) { 1.0 } else { 2.0 };
+        let pattern: Vec<f64> = self.pattern.iter().map(|v| v.min(MAX_COORD)).collect();
+        let mut rest = self.offset.rem_euclid(period(&self.pattern));
+        let mut offset = 0.0;
+        for (full, cut) in self.pattern.iter().zip(&pattern).cycle().take(2 * pattern.len()) {
+            if rest < *full {
+                offset += (cut - (full - rest)).max(0.0);
+                break;
+            }
+            rest -= full;
+            offset += cut;
+        }
+        let period = period(&pattern);
+        if offset > period / 2.0 {
+            offset -= period;
+        }
+        in_range(&offset).then_some(Dash { pattern, offset, ..self })
     }
     /// Scale the dash and gap lengths and the offset by `s`.
     pub fn scale(&mut self, s: f64) {

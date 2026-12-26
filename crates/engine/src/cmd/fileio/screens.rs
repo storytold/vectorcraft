@@ -570,9 +570,10 @@ fn rows_of(s: &Session, p: &Value, preset: Option<&str>) -> Result<Vec<Row>> {
 /// doesn't read (`{format: png, quality: 80}`), in the wording of a save's note and named as the
 /// request names it (`formats[0].quality`, `settings.png.quality`). The rows and settings the
 /// export writes with are those of `p` (`asked` with a preset or the remembered settings laid
-/// under it). A row's own keys (`scale`, `suffix`…), the keys the export reads for every format
+/// under it). A row's own keys (`ppi`, `scale`, `suffix`…) get none in a row and one in a format's
+/// settings, where the export doesn't use them. The keys the export reads for every format
 /// (`includeArtboardFill`, `richBlack`, `params`) and an artboard choice (the export picks the
-/// artboards) get none, and so does an exporter plug-in's format.
+/// artboards) get none, and neither do the other options of an exporter plug-in's format.
 pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
     let listed = |k: &str| super::FORMATS.iter().filter(|f| f.write).flat_map(|f| f.options).any(|o| o.name == k);
     let own = |k: &str| {
@@ -624,6 +625,13 @@ pub(crate) fn unused_option_notes(asked: &Value, p: &Value) -> Vec<String> {
         // A setting a row reads and doesn't give itself is used. One no row uses is noted when a
         // row doesn't read it, naming the first such row's file.
         for (k, v) in given {
+            // `Row::parse` leaves these out of every format's settings.
+            if ROW_KEYS.contains(&k.as_str()) {
+                if !v.is_null() {
+                    out.push(format!("`settings.{id}.{k}` was not used: only a row of `formats` sets it"));
+                }
+                continue;
+            }
             // A row's own key, null too, replaces the setting.
             let overridden = |row: Option<&Map<String, Value>>| row.is_some_and(|r| r.contains_key(k));
             let used = rows.iter().zip(&unread_by).any(|((_, row), u)| !u.contains(k) && !overridden(*row));
@@ -1012,7 +1020,18 @@ pub(super) fn presets_delete(s: &mut Session, p: &Value) -> Result<Value> {
     if s.prefs.screen_export_presets.len() == before {
         return Err(bad(DELETE, format!("no saved export preset `{name}`")));
     }
+    s.deleted_export_presets.insert(name.to_string());
     Ok(json!({ "deleted": name }))
+}
+
+impl Session {
+    /// Take the names of the saved export presets that `document.exportPresets.delete` (on its own or
+    /// as a step of a batch or an action; a script cannot run it) deleted since the last call. A name is
+    /// listed also when a preset was saved under it again. A frontend that shows which preset is applied
+    /// asks this.
+    pub fn take_deleted_export_presets(&mut self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut self.deleted_export_presets)
+    }
 }
 
 /// What `document.exportPresets.export` writes and `document.exportPresets.import` reads.
@@ -1214,12 +1233,14 @@ fn names_scripts(item: &Item, r: &Row, single: Option<&[usize]>) -> bool {
 
 /// The document the file of `item` that row `r` writes carries when it carries one
 /// ([`names_scripts`]): Full Document's PDF of every artboard, the item's artboard alone for a
-/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `grown`: Include Bleed
-/// grew the artboards by the document's bleed.
-fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown: bool) -> std::borrow::Cow<'a, Document> {
+/// native, `.ai` or EPS row ([`board_document`]), else the item's document. `ungrown`: the document
+/// with its artboards as they are, which a PDF row writes, when Include Bleed grew them by the
+/// document's bleed.
+fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, ungrown: Option<&'a Document>) -> std::borrow::Cow<'a, Document> {
     match (&item.every_artboard, r.format.id, single) {
+        (_, "pdf", _) if let Some(doc) = ungrown => std::borrow::Cow::Borrowed(doc),
         (Some(all), "pdf", None) => std::borrow::Cow::Borrowed(&**all),
-        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, item.region, grown)),
+        _ if r.whole_document() && item.artboard.is_some() => std::borrow::Cow::Owned(board_document(item, item.region, ungrown.is_some())),
         _ => std::borrow::Cow::Borrowed(&*item.doc),
     }
 }
@@ -1304,15 +1325,18 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     }
     // The native document the files of the other rows carry, each document looked through once.
     if crate::file_access::current().is_some() {
-        let mut looked: HashSet<(usize, bool, Option<usize>)> = HashSet::new();
+        let mut looked: HashSet<(usize, bool, Option<usize>, Option<&str>)> = HashSet::new();
         for r in rows.iter().filter(|r| !matches!(r.format.id, "svg" | "svgz")) {
+            let (id, copied) = (r.format.id, super::access::copies_art(C, r.format.id, &r.options));
             // A single-file PDF carries the first item's document alone, as the writer writes it.
             let carried = items.iter().enumerate().filter(|(index, _)| !(single.is_some() && r.format.id == "pdf" && *index > 0));
             for (_, item) in carried.filter(|(_, i)| names_scripts(i, r, single.as_deref())) {
                 let all = item.every_artboard.is_some() && r.format.id == "pdf" && single.is_none();
                 let board = item.artboard.filter(|_| !all && r.whole_document());
-                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board))
-                    && crate::cmd::links::names_hidden_file(&carried_document(item, r, single.as_deref(), ungrown.is_some()), base)
+                let doc = || carried_document(item, r, single.as_deref(), ungrown.as_deref());
+                // Formats that hold the art of placed documents hold it differently.
+                if looked.insert((Arc::as_ptr(&item.doc) as usize, all, board, copied.then_some(id)))
+                    && super::access::carried_names_hidden_file(id, copied, &doc(), base)
                 {
                     return Err(bad(C, super::access::IMAGE_OUTSIDE));
                 }

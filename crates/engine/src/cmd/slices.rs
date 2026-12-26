@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Slices",
             [],
             None,
-            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on (one in a group moves with its group) → {ids}",
+            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on (one in a group moves with its group); an object slice inside another one's object moves once, with that object → {ids}",
             has_doc,
             move_slices
         ),
@@ -764,8 +764,12 @@ fn set_rect(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing `id`"))?;
     let r = rect_param(p, C)?;
     let d = &s.doc()?.doc;
-    if d.slice(id).is_none() {
+    let Some(slice) = d.slice(id) else {
         return Err(bad(C, if d.is_slice(id) { format!("{id} is an object slice: it follows its object") } else { format!("{id} is not a slice") }));
+    };
+    // The rectangle it has already records no undo step.
+    if slice.rect == r {
+        return Ok(json!({ "id": id.0 }));
     }
     s.edit("Resize Slice", |d, _| {
         if let Some(sl) = d.slice_mut(id) {
@@ -782,6 +786,10 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     let v = craft_geom::Vec2::new(f64_req(p, "dx", C)?, f64_req(p, "dy", C)?);
     if !(v.x.is_finite() && v.y.is_finite()) {
         return Err(bad(C, "dx and dy must be numbers"));
+    }
+    // A move that ends where it began records no undo step.
+    if v == craft_geom::Vec2::ZERO {
+        return Ok(json!({ "ids": ids_json(&targets) }));
     }
     let d = &s.doc()?.doc;
     // A layer's slice moves the layer's art, as moving the targeted layer does. What is inside

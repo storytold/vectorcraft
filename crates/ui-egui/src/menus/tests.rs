@@ -1764,6 +1764,37 @@ fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
     assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
 }
 
+/// The File menu and the canvas menu list Export Selection as Multiple Assets… directly under Export Selection…. The
+/// canvas menu lists neither with nothing selected.
+#[test]
+fn export_selection_as_multiple_assets_follows_export_selection() {
+    let follows = |nodes: &[Node]| {
+        nodes.windows(2).any(|pair| {
+            command_rows(pair)
+                .iter()
+                .map(|(label, id, _)| (*label, *id))
+                .eq([("Export Selection…", "file.exportSelection"), ("Export Selection as Multiple Assets…", "file.exportSelectionMultiple")])
+        })
+    };
+    assert!(follows(&menu_nodes("File")));
+    let mut app = app_with_a_rectangle();
+    assert!(follows(&context_items(&app)));
+    app.run("select.none", json!({})).unwrap();
+    let nodes = context_items(&app);
+    assert!(command_rows(&nodes).iter().all(|(_, id, _)| !id.starts_with("file.exportSelection")));
+}
+
+/// `prefs.list` names the File menu's Export Selection as Multiple Assets… as the control of `exportSelectionPerObject`.
+#[test]
+fn the_control_of_the_per_object_preference_is_the_file_menus_item() {
+    let file = menu_nodes("File");
+    let label = command_rows(&file).into_iter().find(|(_, id, _)| *id == "file.exportSelectionMultiple").map(|(label, ..)| label);
+    let list = vectorcraft_engine::Session::new().execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|row| row["key"] == "exportSelectionPerObject").expect("listed");
+    assert_eq!(row["control"].as_str(), label.map(|label| format!("File › {label}")).as_deref());
+    assert!(label.is_some());
+}
+
 /// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
 #[test]
 fn the_context_menu_names_the_undo_and_redo_step() {
@@ -2343,8 +2374,7 @@ fn edit_selection_opens_its_dialog_on_the_saved_selections() {
 fn recent_fonts_and_corner_widget_toggle() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({})).unwrap();
-    let fams = vectorcraft_text::FontDb::global().families();
-    let (a, b) = (fams[0].clone(), fams[fams.len() - 1].clone());
+    let (a, b) = ("Inter".to_string(), "JetBrains Mono".to_string());
     app.run("text.create", json!({"x": 10, "y": 10, "text": "Hi"})).unwrap();
     app.run("text.setStyle", json!({"font": a})).unwrap();
     app.run("text.setStyle", json!({"font": b})).unwrap();

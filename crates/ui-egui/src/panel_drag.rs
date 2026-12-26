@@ -35,8 +35,8 @@ pub enum PanelDrag {
     /// A Libraries panel graphic (`item`: its id in `library`): the canvas places a copy centred
     /// where it is dropped (`library.use`); the panel moves it to where it is dropped.
     LibraryGraphic { library: String, item: String },
-    /// A Libraries panel text style (`item`: its name in `library`), which the panel moves to where
-    /// it is dropped.
+    /// Another Libraries panel item (`item`: its name in `library`), which the panel moves to where
+    /// it is dropped. Of a text item the canvas places a copy, as of a graphic.
     LibraryItem { library: String, kind: vectorcraft_engine::cmd::library::ItemKind, item: String },
 }
 

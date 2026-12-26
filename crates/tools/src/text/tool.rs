@@ -1,8 +1,8 @@
 use super::plain::{char_range_to_bytes, surrounding_byte_ranges};
 use super::ports::{ported, ports, ports_shown};
 use super::{
-    Action, BezPath, Cursor, DrawingSelection, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect,
-    Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, edit, json,
+    Action, BezPath, Cursor, DrawingSelection, HoverTarget, LoadedText, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit,
+    Range, Rect, Shape, SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeFragment, TypeTool, Value, double_click_port, edit, json,
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`].
@@ -26,7 +26,7 @@ impl Tool for TypeTool {
         }
     }
     fn busy(&self) -> bool {
-        self.press.is_some() || self.selecting
+        self.press.is_some() || self.selecting || self.loaded.is_some()
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         if !self.busy() {
@@ -34,17 +34,20 @@ impl Tool for TypeTool {
         }
     }
     fn edits_on_release(&self) -> bool {
-        self.press.is_some()
+        self.press.is_some() || self.loaded.is_some_and(LoadedText::pressed)
     }
     fn wants_text(&self) -> bool {
         self.editing.is_some()
     }
     /// Escape while editing is the tool's: it goes back to the tool whose double-click on type
-    /// chose this tool, or to the Selection tool when none did (#1686).
+    /// chose this tool, or to the Selection tool when none did (#1686). With the pointer loaded
+    /// with text, Escape drops the text.
     fn claims_key(&self, _: &ToolContext, key: ToolKey) -> bool {
-        key == ToolKey::Escape && self.editing.is_some()
+        key == ToolKey::Escape && (self.editing.is_some() || self.loaded.is_some())
     }
-    /// If the original text still exists, a dropped press restores its edit target, caret, and anchor.
+    /// If the original text still exists, a dropped press restores its edit target, caret, and anchor,
+    /// and the whole story when Select All had selected it. It loads no text from a port, and text
+    /// loaded before it stays loaded.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         let mut out = vec![];
         if let Some(before) = self.before_press.take() {
@@ -58,6 +61,8 @@ impl Tool for TypeTool {
             self.fresh = before.fresh.filter(|id| self.editing == Some(*id));
             self.before_new = before.before_new.filter(|_| self.editing == before.editing);
             (self.caret, self.anchor) = (before.caret, before.anchor);
+            self.story = if self.editing == before.editing { before.story } else { vec![] };
+            self.loaded = before.loaded;
         }
         self.selecting = false;
         self.clicks = (None, 0);
@@ -76,7 +81,22 @@ impl Tool for TypeTool {
                     before_new: self.before_new.clone(),
                     caret: self.caret,
                     anchor: self.anchor,
+                    story: self.story.clone(),
+                    loaded: self.loaded.map(LoadedText::unpressed),
                 };
+                let edit = std::mem::take(&mut self.edit_at_press);
+                if let Some(text) = self.loaded {
+                    let (text, out) = text.pointer(cx, ev);
+                    self.loaded = text;
+                    if let Some(out) = out {
+                        self.before_press = Some(before);
+                        return out;
+                    }
+                }
+                if !edit && let Some(out) = self.load_at(cx, ev.pos) {
+                    self.before_press = Some(before);
+                    return out;
+                }
                 if let Some(byte) = self.hit_edited(cx, ev.pos) {
                     let same = self.clicks.0.is_some_and(|q| (q - ev.pos).hypot() <= cx.tol(4.0));
                     let n = if same { self.clicks.1 + 1 } else { 1 };
@@ -110,22 +130,29 @@ impl Tool for TypeTool {
                 vec![]
             }
             PointerKind::Drag => {
+                let out = self.select_from_port(cx, ev.pos).unwrap_or_default();
+                if let Some(out) = self.move_loaded(cx, ev) {
+                    return out;
+                }
                 if self.selecting {
                     if let Some(id) = self.editing
                         && let Some(t) = self.current(cx)
                         && let Some(local) = Self::layout_point(cx, id, &t, ev.pos)
                     {
                         let lay = self.layout(&t);
-                        self.caret = vectorcraft_text::hit_byte(&lay, local);
+                        self.caret = vectorcraft_text::hit_byte_of(&t, &lay, local);
                         self.clicks = (None, 0);
                     }
                 } else if self.press.is_some() {
                     self.drag = Some(self.snap.drag(cx, ev.pos, None));
                 }
-                vec![]
+                out
             }
             PointerKind::Up => {
                 self.before_press = None;
+                if let Some(out) = self.move_loaded(cx, ev) {
+                    return out;
+                }
                 if self.selecting {
                     self.selecting = false;
                     return vec![];
@@ -135,16 +162,32 @@ impl Tool for TypeTool {
                 self.on_up(cx, start, at)
             }
             PointerKind::DoubleClick => {
+                if let Some(out) = self.select_over_port(cx, ev.pos, false) {
+                    return out;
+                }
+                // The first press on the port loaded the text and the second put it down.
+                if self.loaded.is_none()
+                    && self.editing.is_none()
+                    && self.port_text(cx, ev.pos).is_some()
+                    && let Some(out) = double_click_port(cx, ev.pos)
+                {
+                    return out;
+                }
                 if self.editing.is_some() && self.hit_edited(cx, ev.pos).is_some() {
                     self.select_word_or_para(cx, false);
                     self.clicks = (Some(ev.pos), 2);
                 }
                 vec![]
             }
-            PointerKind::TripleClick => vec![],
+            PointerKind::TripleClick => self.select_over_port(cx, ev.pos, true).unwrap_or_default(),
             PointerKind::Move => {
-                // The type being edited is no target: its guides would only point at itself.
-                self.snap.hover(cx, ev.pos, self.editing.as_slice(), None);
+                if self.loaded.is_some() || self.port_text(cx, ev.pos).is_some() {
+                    // A press here makes no new type to snap.
+                    self.snap.clear();
+                } else {
+                    // The type being edited is no target: its guides would only point at itself.
+                    self.snap.hover(cx, ev.pos, self.editing.as_slice(), None);
+                }
                 vec![]
             }
         }
@@ -193,12 +236,7 @@ impl Tool for TypeTool {
         if self.preedit.is_some() {
             return vec![];
         }
-        // Escape during a press that would make type cancels it: the release makes none, and type
-        // being edited stays in editing.
-        if key == ToolKey::Escape && self.press.is_some() {
-            (self.press, self.held, self.drag) = (None, None, None);
-            self.before_press = None;
-            self.snap.clear();
+        if key == ToolKey::Escape && self.cancel_press() {
             return vec![];
         }
         let Some(t) = self.current(cx) else {
@@ -420,6 +458,8 @@ impl Tool for TypeTool {
     fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.prev_tool = None;
         self.pending_edit = None;
+        self.loaded = None;
+        self.edit_at_press = false;
         self.frames.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.finish(cx)
     }
@@ -546,6 +586,9 @@ impl Tool for TypeTool {
             "prevTool" | "previousTool" => {
                 self.prev_tool = v.as_str().map(String::from);
             }
+            // The canvas sets it before the press that puts the caret where a double-click with
+            // another tool chose this one; never a saved setting.
+            "editAtPress" => self.edit_at_press = v.as_bool().unwrap_or(false),
             "commitTyping" | "endTyping" => {
                 self.typing = None;
                 self.preedit = None;
@@ -655,6 +698,7 @@ impl Tool for TypeTool {
                 o.push(Overlay::Measure { p: d, text: cx.size_label(size.width, size.height) });
             }
         }
+        o.extend(self.loaded.and_then(LoadedText::outline));
         // The other frames this call draws keep their layouts for the next call; the rest are dropped.
         let fonts = vectorcraft_text::layout_inputs();
         let mut now = self.frames.lock().unwrap_or_else(|e| e.into_inner());
@@ -755,8 +799,15 @@ impl Tool for TypeTool {
         o
     }
     /// The pointer of the Type tool that a press would act as with the keys held, or, while a
-    /// press is held, of the one it acts as ([`TypeTool::acting`]).
+    /// press is held, of the one it acts as ([`TypeTool::acting`]). Loaded with text it is the
+    /// loaded text's, and over a port, which a press takes, the arrow.
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
+        if let Some(text) = self.loaded {
+            return text.cursor(cx, p);
+        }
+        if !self.busy() && self.port_text(cx, p).is_some() {
+            return Cursor::Arrow;
+        }
         let (mode, vertical) = match (self.press, self.held) {
             (Some(_), Some(held)) => held,
             _ => self.acting(m),
@@ -771,8 +822,12 @@ impl Tool for TypeTool {
         }
     }
     /// The path a click there would set type in or along, with an arrow to the side the type takes
-    /// when it goes along the path ([`PathSide::arrow`]).
+    /// when it goes along the path ([`PathSide::arrow`]). None with the pointer loaded with text
+    /// and over a port.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        if self.loaded.is_some() || self.port_text(cx, p).is_some() {
+            return None;
+        }
         let (id, on_path) = self.click_path(cx, p, self.acting(mods).0)?;
         let arrow = if on_path { Self::side_of(cx, id, p).map(|s| s.arrow(cx.zoom)) } else { None };
         Some(HoverTarget { id, arrow })

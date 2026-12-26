@@ -67,6 +67,48 @@ fn marks_and_separations_are_written() {
 }
 
 #[test]
+fn in_rip_separations_write_one_page_that_the_device_separates() {
+    let mut s = session(1);
+    let settings = json!({"output": {"mode": "inRipSeparations", "inks": [{"name": "Cyan", "frequency": 120, "angle": 30}]}});
+    let (ps, v) = print_ps(&mut s, json!({"settings": settings}));
+    assert_eq!(v["pages"], 1);
+    assert!(dsc(&ps, "PlateColor").is_empty(), "{ps}");
+    assert!(ps.contains("/Separations true") && ps.contains("/SeparationOrder [/Cyan\n/Magenta\n/Yellow\n/Black]"), "{ps}");
+    assert!(ps.contains("/Cyan << /HalftoneType 1 /Frequency 120 /Angle 30 "), "{ps}");
+    // The new document is RGB: its colors are written in CMYK.
+    assert!(ps.lines().any(|l| l.ends_with(" k")) && !ps.lines().any(|l| l.ends_with(" rg") || l.ends_with(" g")), "{ps}");
+    // The file reads back with the rectangle.
+    let back = vectorcraft_eps::import(ps.as_bytes()).unwrap();
+    assert!(!back.document.layers[0].children().unwrap().is_empty());
+    // PDF output has no request to the device and says so.
+    let v = s.execute("file.print", &json!({"settings": settings})).unwrap();
+    assert_eq!((v["pages"].clone(), v["format"].clone()), (json!(1), json!("pdf")));
+    assert!(v["warnings"].to_string().contains("only PostScript output asks"), "{v}");
+    // A job with every ink off prints nothing.
+    let off: Vec<Value> = ["Cyan", "Magenta", "Yellow", "Black"].iter().map(|n| json!({"name": n, "print": false})).collect();
+    let none = json!({"format": "postscript", "settings": {"output": {"mode": "inRipSeparations", "inks": off}}});
+    assert!(s.execute("file.print", &none).unwrap_err().to_string().contains("no ink is set to print"));
+}
+
+#[test]
+fn the_inks_of_refused_settings_are_still_listed() {
+    use crate::cmd::print::{PreviewArtCache, document_inks, preview_with_art};
+
+    let s = session(1);
+    let mut cache = PreviewArtCache::default();
+    for mode in ["separations", "inRipSeparations"] {
+        let bad = json!({"settings": {"output": {"mode": mode, "inks": [{"name": "Cyan", "print": false, "frequency": 0}]}}});
+        assert!(preview_with_art(&s, &bad, &mut cache).unwrap_err().to_string().contains("output.inks[Cyan].frequency"), "{mode}");
+        let inks = document_inks(&s, &bad, &mut cache).unwrap();
+        let names: Vec<_> = inks.as_array().unwrap().iter().map(|ink| ink["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black"], "{mode}");
+        assert_eq!((inks[0]["print"].clone(), inks[0]["frequency"].clone()), (json!(false), json!(0.0)), "{mode}");
+    }
+    let composite = json!({"settings": {"output": {"mode": "composite"}}});
+    assert_eq!(document_inks(&s, &composite, &mut cache).unwrap(), Value::Null);
+}
+
+#[test]
 fn a_ps_path_prints_postscript_and_pdf_stays_the_default() {
     let mut s = session(1);
     let v = s.execute("file.print", &json!({})).unwrap();

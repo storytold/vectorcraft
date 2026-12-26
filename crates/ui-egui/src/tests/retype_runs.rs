@@ -198,6 +198,26 @@ fn reset_retype_panel_stops_the_panel_s_search() {
 }
 
 #[test]
+fn choosing_another_script_stops_the_panel_s_search() {
+    let (mut app, _) = outlined();
+    retype_runs::start(&mut app, "type.retypeFonts", json!({"count": 96}), true).unwrap();
+    // The script it searches, or a value that is an error, leaves it running.
+    app.run("retype.setScript", json!({"script": "all"})).unwrap();
+    assert!(app.run("retype.setScript", json!({"script": "latin"})).is_err());
+    assert!(app.retype_runs.running.is_some(), "the search goes on");
+    app.run("retype.setScript", json!({"script": "roman"})).unwrap();
+    assert!(app.retype_runs.running.is_none(), "the search is stopped");
+    retype_runs::wait(&mut app);
+    assert!(!app.ui.retype.searched, "the stopped search lists nothing");
+    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    // Retype's own search goes on.
+    crate::menus::invoke(&mut app, "type.retype", json!({}));
+    app.run("retype.setScript", json!({"script": "japanese"})).unwrap();
+    assert!(app.retype_runs.running.is_some());
+    retype_runs::wait(&mut app);
+}
+
+#[test]
 fn without_a_thread_or_with_the_installed_fonts_left_out_the_command_runs_at_once() {
     let (mut app, _) = outlined();
     let r = retype_runs::start(&mut app, "type.retype", json!({"installed": false}), false).unwrap();

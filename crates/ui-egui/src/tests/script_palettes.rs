@@ -74,6 +74,38 @@ fn a_shown_palette_opens_on_the_dialog_host_and_closes_when_hidden() {
     assert!(with_palette(&app, id, |_| ()).is_some(), "showing it again opens it");
 }
 
+/// Closes the palette `id` as a panic of its dialog does.
+fn fail(app: &mut VectorcraftApp, id: u64) {
+    let dialog = script_palettes::palette_id(id);
+    let ctx = app.ui_ctx.clone().unwrap();
+    assert!(app.close_failed_dialog(&ctx, dialog), "the palette was open");
+}
+
+/// A palette closed because it panicked stays closed while the session shows it, and opens when its script shows it
+/// anew: in a run after the one that hid it, or in the same run.
+#[test]
+fn a_palette_that_panicked_opens_only_when_its_script_shows_it_anew() {
+    let mut app = app();
+    let id = shown(&mut app, TOOLS);
+    for runs in [&[("p.hide();", false), ("p.show();", true)][..], &[("p.hide(); p.show();", true)]] {
+        fail(&mut app, id);
+        follow(&mut app);
+        assert!(with_palette(&app, id, |_| ()).is_none(), "the palette stays closed");
+        for (source, open) in runs {
+            start(&mut app, &format!("#targetengine tools\n{source}"));
+            run_to_end(&mut app);
+            follow(&mut app);
+            assert_eq!(with_palette(&app, id, |_| ()).is_some(), *open, "{source}");
+        }
+    }
+    // Shown anew while the dialog still draws the palette of the show before, which panics.
+    start(&mut app, "#targetengine tools\np.hide(); p.show();");
+    run_to_end(&mut app);
+    fail(&mut app, id);
+    follow(&mut app);
+    assert!(with_palette(&app, id, |_| ()).is_some(), "the later show opens it");
+}
+
 #[test]
 fn a_script_dialog_opens_while_a_palette_is_open() {
     let mut app = app();

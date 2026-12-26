@@ -1277,6 +1277,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
         crate::panels::actions::RENAME_ACTION => crate::panels::actions::rename_action(app, p),
         crate::panels::actions::INCLUDE_STEPS => crate::panels::actions::include_steps(app, p),
+        crate::panels::actions::STEP_DIALOGS => crate::panels::actions::set_step_dialogs(app, p),
         crate::panels::actions::NEW_ACTION => crate::panels::actions::new_action(app, p),
         crate::panels::actions::ACTION_OPTIONS => crate::panels::actions::action_options(app, p),
         crate::panels::actions::PLAY_ACTION => crate::panels::actions::play_action(app, p),
@@ -1307,6 +1308,16 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         _ => return None,
     };
     Some(r)
+}
+
+/// Collects the selected objects as assets (`assets.add`), one per object when `multiple` or else one of them all, and
+/// opens Export for Screens on its Assets tab with them checked → `{assets: [asset id…]}`. An error, with no dialog,
+/// when nothing is selected.
+fn export_selection_as_assets(app: &mut VectorcraftApp, multiple: bool) -> Result<Value, String> {
+    let r = app.run("assets.add", json!({ "multiple": multiple }))?;
+    let ids: Vec<u64> = r["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    crate::dialogs::open_export_for_screens_assets(app, Some(&ids));
+    Ok(json!({ "assets": ids }))
 }
 
 /// UI commands, part 12.
@@ -1341,12 +1352,13 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
                 Ok(None) => p.get("multiple").is_none() && app.session.prefs.export_selection_per_object,
                 Err(e) => return Some(Err(e)),
             };
-            app.run("assets.add", json!({ "multiple": multiple })).map(|r| {
-                let ids: Vec<u64> = r["assets"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-                crate::dialogs::open_export_for_screens_assets(app, Some(&ids));
-                json!({ "assets": ids })
-            })
+            export_selection_as_assets(app, multiple)
         }
+        // File → Export Selection as Multiple Assets…: one asset per object, whatever the preference says.
+        "file.exportSelectionMultiple" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => {
+            Err("file.exportSelectionMultiple takes no parameters".into())
+        }
+        "file.exportSelectionMultiple" => export_selection_as_assets(app, true),
         // Object › Collect for Export and the Layers panel's entries: the new assets shown in Asset Export.
         "ui.collectForExport" => crate::panels::asset_export::collect_and_show(app, p),
         "css.copy" => crate::panels::css_properties::copy(app, p),

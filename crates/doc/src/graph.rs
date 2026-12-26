@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
+use crate::{Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer};
+
 /// Most categories (rows) and series (columns) a graph's data grid holds: the grid is built in full for drawing and
 /// for the data window, so a file can't make it allocate without bound.
 pub const MAX_GRAPH_CATEGORIES: usize = 10_000;
@@ -374,6 +376,78 @@ impl TickLength {
     }
 }
 
+/// The caps, joins, miter limit and dashes of a series' stroke ([`SeriesPaint::stroke_style`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SeriesStrokeStyle {
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub cap: LineCap,
+    #[serde(skip_serializing_if = "crate::skip::is_default")]
+    pub join: LineJoin,
+    #[serde(skip_serializing_if = "is_default_miter_limit")]
+    pub miter_limit: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dash: Option<Dash>,
+}
+
+/// The miter limit of a new stroke.
+const DEFAULT_MITER_LIMIT: f64 = 10.0;
+
+fn is_default_miter_limit(limit: &f64) -> bool {
+    *limit == DEFAULT_MITER_LIMIT
+}
+
+impl Default for SeriesStrokeStyle {
+    fn default() -> Self {
+        SeriesStrokeStyle { cap: LineCap::default(), join: LineJoin::default(), miter_limit: DEFAULT_MITER_LIMIT, dash: None }
+    }
+}
+
+/// Most dash and gap lengths a series keeps. Every mark of the series gets a copy of them, so a file can't make the marks
+/// allocate without bound.
+const MAX_SERIES_DASHES: usize = 64;
+
+/// Whether a series keeps `dash`: at most [`MAX_SERIES_DASHES`] lengths that draw ([`Dash::is_dashed`]) and a finite offset.
+fn keeps_dash(dash: &Dash) -> bool {
+    dash.pattern.len() <= MAX_SERIES_DASHES && dash.offset.is_finite() && dash.is_dashed()
+}
+
+/// `dash` when a series keeps it ([`keeps_dash`]).
+fn series_dash(dash: Option<&Dash>) -> Option<Dash> {
+    dash.filter(|d| keeps_dash(d)).cloned()
+}
+
+impl SeriesStrokeStyle {
+    /// The style of `stroke`, or `None` for the default one. Dashes a series doesn't keep ([`keeps_dash`]) count as none.
+    pub fn of(stroke: &StrokeLayer) -> Option<Self> {
+        let style =
+            SeriesStrokeStyle { cap: stroke.cap, join: stroke.join, miter_limit: stroke.miter_limit, dash: series_dash(stroke.dash.as_ref()) };
+        (style != SeriesStrokeStyle::default()).then_some(style)
+    }
+
+    /// Give `stroke` this style. A miter limit read from a file is held to 1 or more, and one that is not finite is the
+    /// default. Dashes a series doesn't keep ([`keeps_dash`]) are left out.
+    pub fn apply(&self, stroke: &mut StrokeLayer) {
+        (stroke.cap, stroke.join) = (self.cap, self.join);
+        stroke.miter_limit = if self.miter_limit.is_finite() { self.miter_limit.max(1.0) } else { DEFAULT_MITER_LIMIT };
+        stroke.dash = series_dash(self.dash.as_ref());
+    }
+
+    /// Whether a series can draw the line of `stroke` again: it is centered on its path and does not overprint, has no
+    /// arrowheads, width profile, brush or gradient along or across it, and draws no dashes a series doesn't keep
+    /// ([`keeps_dash`]). The stroke's opacity, blend mode and effects are not looked at.
+    pub fn holds(stroke: &StrokeLayer) -> bool {
+        stroke.align == StrokeAlign::Center
+            && !stroke.overprint
+            && stroke.start_arrow.is_none()
+            && stroke.end_arrow.is_none()
+            && stroke.profile.is_none()
+            && stroke.brush.is_none()
+            && stroke.path_gradient().is_none()
+            && stroke.dash.as_ref().is_none_or(|d| !d.is_dashed() || keeps_dash(d))
+    }
+}
+
 /// The fill and stroke captured from one series' generated marks. An absent paint keeps whatever
 /// the generator draws for that part (greyscale for a series fill, the part's own stroke otherwise).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -386,6 +460,10 @@ pub struct SeriesPaint {
     /// Stroke weight in points, kept with [`Self::stroke`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stroke_width: Option<f64>,
+    /// Caps, joins, miter limit and dashes, kept with [`Self::stroke`]. Absent: butt caps, miter joins, a miter limit of
+    /// 10 and no dashes. Graph labels and lines keep none here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_style: Option<SeriesStrokeStyle>,
     /// Opacity (0..1) of the topmost fill of each path directly in the series group (graph designs keep their own),
     /// taken from the topmost fill row edited on one of them. Absent: fully opaque.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -431,6 +509,14 @@ pub struct SeriesPaint {
     /// it on its stroke's box (the geometric bounds grown by half the weight).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stroke_unit_box: bool,
+    /// The series is drawn with lines and had an empty stroke as columns, areas or wedges: a change of the graph's type
+    /// back to those gives it the empty stroke again, unless [`Self::stroke`] is set by then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_outline: bool,
+    /// The series is drawn as columns, areas or wedges and its line had the empty stroke in [`Self::stroke`]: a change of
+    /// the graph's type back to one with lines leaves the line empty.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_line: bool,
 }
 
 /// The object rows one kind of graph label keeps ([`LabelStyles::values_rows`]): the paint, weight, opacity and blend mode

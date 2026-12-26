@@ -13,6 +13,7 @@
 //!   per-format options (`file.formatOptions`); [`save_with`] is the one save path of every frontend.
 //! - `pdf`: PDF settings and presets for every PDF export, `document.exportPdf`.
 //! - `pdfimport`: the PDF pages, box and password `document.open` and Place read, `document.pdfInfo`.
+//! - `outlines`: type as outlines in all the art of a document read from an editor's own copy.
 //! - `dxf`: DXF and DWG export options, `document.exportDxf`, and the formats that can't be written (PageMaker).
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
@@ -45,6 +46,8 @@ pub fn freehand_input_limit() -> usize {
     vectorcraft_freehand::Limits::default().max_input
 }
 pub(crate) mod imagemap;
+mod imagepolicy;
+pub use imagepolicy::ImagePolicies;
 pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
@@ -63,6 +66,7 @@ mod jp2read;
 mod metafile;
 mod naming;
 mod native;
+mod outlines;
 mod pcraftread;
 pub(crate) use pcraftread::is_pcraft;
 mod pcxread;
@@ -75,6 +79,7 @@ mod psdcomps;
 mod psdlayers;
 pub mod psdread;
 mod psdslices;
+mod psdvector;
 mod pxrread;
 mod save;
 mod screens;
@@ -100,6 +105,7 @@ pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
+pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
 use load::err;
 pub(crate) use load::import_svg;
@@ -117,7 +123,9 @@ pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
-pub(crate) use mesh3d::{TEXTURE_SIZE, TEXTURE_SIZES, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures};
+pub(crate) use mesh3d::{
+    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures,
+};
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;
@@ -183,8 +191,8 @@ pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, ch
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{
-    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, read_document_stream, read_document_stream_for,
-    write_file_with, write_save_file, write_save_file_with,
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, past_importer_limit,
+    read_document_stream, read_document_stream_for, write_file_with, write_save_file, write_save_file_with,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -341,6 +349,9 @@ mod tests_epsimport;
 
 #[cfg(test)]
 mod tests_aiimport;
+
+#[cfg(test)]
+mod tests_outlines;
 
 #[cfg(test)]
 mod tests_pdflayers;

@@ -1196,6 +1196,7 @@ fn shape_edits_take_a_linked_mask_and_placed_gradient_along() {
     let (was, _) = local(&s, star);
     run(&mut s, json!({"ids": [star.0, star.0], "polygonRadius": 80}));
     let (now, _) = local(&s, star);
+    // test-lint: allow all-unguarded `local` gives the corners as a `[Point; 4]`, never empty
     assert!(now.iter().zip(&was).all(|(now, then)| now.distance(*then) < 1e-9), "moved once: {now:?} from {was:?}");
     let n = s.doc().unwrap().doc.node(star).unwrap();
     let art = &n.extras().mask.as_deref().unwrap().art;
@@ -1340,6 +1341,7 @@ fn arrows_while_dragging_a_corner_widget_change_the_corner_kind() {
     ptr(&mut s, PointerKind::Up, at.x + 8.0, at.y + 8.0);
     let (radii, kinds, _) = corners(&s, id);
     assert_eq!(kinds, [CornerKind::Chamfer; 4], "every shown corner takes the kind");
+    // test-lint: allow all-unguarded `corners` gives an array of four radii
     assert!(radii.iter().all(|r| *r > 0.0), "and the radius: {radii:?}");
     assert_eq!(steps(&s), n + 1, "one undo step");
     // A press and Down without a drag: the previous kind, the radius kept, one more step. A
@@ -1379,6 +1381,7 @@ fn an_arrow_press_without_a_drag_keeps_mixed_radii() {
     s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(Mods::default()), v).unwrap();
     let (radii, kinds, _) = corners(&s, id);
     assert_eq!(radii, before, "each corner keeps its radius");
+    // test-lint: allow all-unguarded `corners` gives an array of four kinds
     assert!(kinds.iter().all(|k| *k == CornerKind::InvertedRound), "{kinds:?}");
 }
 
