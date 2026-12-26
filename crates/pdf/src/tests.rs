@@ -40,6 +40,7 @@ mod measuring;
 mod mesh_export;
 mod nested_patterns;
 mod output;
+mod pattern_overprint;
 mod pdf13;
 mod pdfx;
 mod print;
