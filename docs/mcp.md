@@ -12812,8 +12812,9 @@ full". This covers a live-effect plug-in that is missing, fails or is off in Saf
 pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
 a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
 art does not count when it paints nothing and everything it clips is hidden, unpainted or at 0% opacity, unless a
-knockout group or page or a fill, stroke or effect of a group around it uses its shape. Art whose fills and strokes are
-all at 0% opacity counts as unpainted, unless an effect on it can paint there, as Rasterize's white background does.
+knockout group or page or a fill, stroke or effect of a group around it uses its shape. Art whose own fills and
+strokes are all at 0% opacity counts as unpainted, unless an effect on it can paint there, as Rasterize's white
+background does. A group or layer counts as unpainted only when its visible members are unpainted too.
 `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
 for one on a path whose strokes it outlines. When such type or such a path is hidden, the command leaves it as it is:
