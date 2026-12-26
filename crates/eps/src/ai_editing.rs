@@ -26,7 +26,8 @@
 //!   (§14: `%AI5_Begin_NonPrinting`, `Np`, `%AI5_End_NonPrinting--`); the patterns the same way
 //!   (§3.4: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury`, the tile's art on `%_` lines, `E`,
 //!   `%AI3_EndPattern`); the swatches (`%AI5_BeginPalette`, `0 0 Pb`, the Registration swatch, each
-//!   swatch's color operator, gradient instance or pattern operator and `(name) Pc`, a color group as
+//!   swatch's color operator, gradient instance or pattern operator (its matrix is where the swatch
+//!   itself places the pattern, in the tile's space) and `(name) Pc`, a color group as
 //!   `0 (name) count Pg` before its swatches, `PB`), then in the `/Document` dictionary's `/Recorded`
 //!   part, on `%_` lines, Document Raster Effects Settings (`AI Auto Rasterize`), the artboards as the
 //!   `ArtboardArray` and the canvas size as `AIDocumentCanvasSize`.
@@ -174,7 +175,9 @@
 //!   their order), where it draws as its drawn look, by the comparison the reader makes.
 //!   So is an image whose appearance is one Warp, its bent pieces as the drawn look, or Drop Shadow,
 //!   Inner Glow, Outer Glow, Feather and Gaussian Blur effects alone, the image without them as the
-//!   drawn look; the image itself follows with its pixels, or as a placed file with its link.
+//!   drawn look, or Transforms alone or with those, or one Warp with those, the images it makes or its
+//!   bent pieces as the drawn look, where the image draws with them as that look; the image itself
+//!   follows with its pixels, or as a placed file with its link.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
 //!   lines. Type under a Warp, outside threads, is written so where it draws as those outlines, by
@@ -286,9 +289,9 @@
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
 //! gradient swatches, gradient swatches of more than 256 stops, swatches of patterns written as
-//! tiles and the placement of pattern swatches that move, turn or scale their pattern, opacity masks on
-//! layers and opacity masks nested too deep, and, on objects written without an art style, live
-//! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
+//! tiles and the placement of pattern swatches that flatten their pattern or whose numbers are too
+//! large or too small, opacity masks on layers and opacity masks nested too deep, and, on
+//! objects written without an art style, live effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and every
 //! art style and brush on a large canvas, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
@@ -514,7 +517,8 @@ fn export_held(
 ) -> Result<AiEditingOutput, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, (keep_wraps, true, true), eps_page));
+    let live = (keep_wraps, true, writer::ImageEffects::All);
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page));
     let mut out = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
@@ -523,16 +527,16 @@ fn export_held(
 }
 
 /// Bake and write the editing data, retrying with the graphs that use designs as their art, or with
-/// type outlined, if needed, and without the shadows, glows, feathers and blurs of images
-/// (`image_effects`) where an image was left out for the limit on image data
-/// ([`Writer::image_effects_cut`]), or other art or a panel's symbol, pattern or brush for the object
-/// limit ([`Writer::image_effects_crowd`], [`Writer::image_effects_crowd_panels`]). At the object limit
-/// the graphs are written as their art first, which looks the same.
+/// type outlined, if needed, and with the effects of fewer images (`image_effects`) where an image was
+/// left out for the limit on image data ([`Writer::image_effects_cut`]), or other art or a panel's
+/// symbol, pattern or brush for the object limit ([`Writer::image_effects_crowd`],
+/// [`Writer::image_effects_crowd_panels`]). At the object limit the graphs are written as their art
+/// first, which looks the same.
 fn export_held_inner(
     source: &Document,
     o: &AiEditingOptions,
     max_objects: usize,
-    (keep_wraps, designs_live, image_effects): (bool, bool, bool),
+    (keep_wraps, designs_live, image_effects): (bool, bool, writer::ImageEffects),
     eps_page: Option<Rect>,
 ) -> Result<AiEditingOutput, String> {
     let drawn = source.with_open_fills_hidden();
@@ -686,17 +690,17 @@ fn export_held_inner(
     }
     w.mask_canvas_scale = 1.0;
     // Each retry lets go of this pass's image data before it writes its own.
-    if w.image_effects_cut() {
+    if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
     if w.designs_cut_art() {
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
     }
-    if w.image_effects_crowd() {
+    if let Some(fewer) = w.image_effects_crowd() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
     if w.wrapped_type_cut() {
         drop(w);
@@ -709,17 +713,17 @@ fn export_held_inner(
     // The palette first: its gradient and pattern swatches add definitions.
     let mut palette = String::new();
     w.palette(&mut palette);
-    if w.image_effects_cut() {
+    if let Some(fewer) = w.image_effects_cut() {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
     if w.designs_cut_art() {
         drop(w);
         return export_held_inner(source, o, max_objects, (keep_wraps, false, image_effects), eps_page);
     }
-    if w.image_effects_crowd() || w.image_effects_crowd_panels() {
+    if let Some(fewer) = w.image_effects_crowd().or_else(|| w.image_effects_crowd_panels()) {
         drop(w);
-        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, false), eps_page);
+        return export_held_inner(source, o, max_objects, (keep_wraps, designs_live, fewer), eps_page);
     }
     w.warn_warped_patterns();
     // Once every definition is written: their opacity masks' art keeps links too.

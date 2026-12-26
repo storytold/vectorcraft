@@ -1364,6 +1364,33 @@ fn a_palette_pattern_swatch_takes_its_patterns_shown_name() {
     assert!(matches!(&doc.swatch("Dots").unwrap().paint, Paint::Pattern { pattern, .. } if pattern == "Dots"));
 }
 
+/// In data VectorCraft wrote, a pattern swatch's matrix places its pattern by the tile the file
+/// defines (8 high): twice as large from the tile's upper left corner. That goes for a palette read
+/// for a document that has another pattern of that name, with a higher tile, too. In other data the
+/// swatch is unplaced, as it is when the matrix flattens the pattern.
+#[test]
+fn a_pattern_swatchs_matrix_places_it_in_vectorcrafts_data() {
+    let body = |matrix: &str| {
+        let palette = format!("%AI5_BeginPalette\n0 0 Pb\n(Dots) 0 0 1 1 0 0 0 0 0 {matrix} p\n(Big)\nPc\nPB\n%AI5_EndPalette\n");
+        format!("{DOTS}{palette}{}", layer(""))
+    };
+    let own = |data: String| data.replacen("%%Creator: test", &format!("%%Creator: {}", crate::ai_editing::CREATOR_TEXT), 1);
+    let placement = |swatch: Option<&vectorcraft_color::swatch::Swatch>| match swatch.map(|s| &s.paint) {
+        Some(Paint::Pattern { pattern, xf }) => (pattern.clone(), *xf),
+        other => panic!("{other:?}"),
+    };
+    let big = "[2 0 0 2 0 -8]";
+    let read_as = |data: &str| placement(read(data.as_bytes()).unwrap().doc.swatch("Big"));
+    assert_eq!(read_as(&own(stream(&body(big)))), ("Dots".to_string(), Affine::scale(2.0)));
+    assert_eq!(read_as(&stream(&body(big))), ("Dots".to_string(), Affine::IDENTITY));
+    assert_eq!(read_as(&own(stream(&body("[1 0 0 0 0 0]")))), ("Dots".to_string(), Affine::IDENTITY));
+
+    let taller = PatternDef { tile: Rect::new(0.0, 0.0, 8.0, 20.0), ..PatternDef::new("Dots", vec![]) };
+    let data = own(stream(&body(big)));
+    let palette = super::palette(data.as_bytes(), &[taller], ColorMode::Cmyk, &mut Names::default()).unwrap();
+    assert_eq!(placement(palette.swatches.iter().find(|s| s.name == "Big")), ("Dots 2".to_string(), Affine::scale(2.0)));
+}
+
 /// Where a definition draws its tile doesn't move the fill: the tile's lower left is the pattern's
 /// origin, so the same dots drawn at 30..38 × 40..48 tile as they do at 0..8 × 0..8.
 #[test]
@@ -8448,6 +8475,22 @@ fn an_overflow_break_keeps_the_paragraph_attributes_it_was_read_with() {
         assert_eq!(empty.plain_text(), "a\n\nb", "{op}");
         assert_eq!((empty.para_at(1).justify, empty.para_at(2).justify), (Center, Right), "{op}");
     }
+}
+
+/// The empty paragraph after a story's last paragraph break takes the attributes in force where the
+/// text object ends, or at an overflow break that ends the story there; without a paragraph break
+/// at its end, the story has no such paragraph.
+#[test]
+fn an_empty_last_paragraph_takes_the_attributes_it_ends_with() {
+    use vectorcraft_doc::Justify::{Center, Right};
+    let justified = |text: &str, end: &str| -> (String, Vec<vectorcraft_doc::Justify>) {
+        let t = &legacy_texts(&point_type("1 Ta", text).replace("TO\n", &format!("{end}\nTO\n")))[0];
+        (t.plain_text(), t.paragraph_styles().iter().map(|p| p.justify).collect())
+    };
+    assert_eq!(justified("a\\r", "2 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a\\r", ""), ("a\n".to_string(), vec![Center, Center]));
+    assert_eq!(justified("a\\r", "2 Ta\n(\\r) TX\n1 Ta"), ("a\n".to_string(), vec![Center, Right]));
+    assert_eq!(justified("a", "2 Ta"), ("a".to_string(), vec![Center]));
 }
 
 /// The glyph origins of a legacy-format text object.
