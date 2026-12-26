@@ -2506,7 +2506,7 @@ mod tests {
             shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 8.0)),
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0),
         );
-        let look = Node::group(doc.alloc_id(), vec![Arc::new(art.clone()); 4]);
+        let look = Node::group(doc.alloc_id(), std::iter::repeat_n(Arc::new(art.clone()), 4).collect());
         let brush = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, ..ArtBrush::default() }) };
         vectorcraft_brush::store(&mut doc, &[brush]);
         let mut orig = Node::path(
