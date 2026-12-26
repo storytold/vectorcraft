@@ -154,7 +154,8 @@ pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
         };
         return Some(app.run("prefs.set", json!({"key": "interfaceLanguage", "value": value})).map(|_| json!(value)));
     }
-    if let Some(r) = crate::panels::character::intercept_text_command(app, id) {
+    if let Some(r) = crate::panels::character::intercept_text_paste(app, id, p).or_else(|| crate::panels::character::intercept_text_command(app, id))
+    {
         return Some(r);
     }
     if let Some(r) = crate::shortcut_editor::run_command(app, id, p)

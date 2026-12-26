@@ -329,6 +329,11 @@ pub trait Tool: Send {
     fn text_input(&mut self, _cx: &ToolContext, _s: &str) -> Vec<Action> {
         vec![]
     }
+    /// The text [`Self::text_input`] would insert for `s` now, such as a document's own quote for a
+    /// straight one; `None` when it would insert nothing.
+    fn text_as_inserted(&self, _cx: &ToolContext, _s: &str) -> Option<String> {
+        None
+    }
     /// Is the tool's on-canvas value box ([`value_box::ValueBox`]) open? Digits, Backspace and Tab
     /// then go to it, ahead of the shortcuts, while every other key keeps its meaning.
     fn value_box_open(&self) -> bool {

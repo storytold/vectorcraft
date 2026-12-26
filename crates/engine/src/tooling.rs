@@ -2135,6 +2135,15 @@ impl Session {
         result
     }
 
+    /// Would [`Session::tool_text`] insert `copied`, the characters copied last, for `text` now? The
+    /// Type tool pastes them with their formatting only then. While a dialog's preview shows, the
+    /// caret can be at another place of the document without it, so the answer is yes there.
+    pub fn tool_text_inserts(&mut self, text: &str, copied: &str, view: ViewInfo) -> bool {
+        let previewed = self.active().and_then(|st| Some((&st.doc, st.interaction.as_ref()?)));
+        previewed.is_some_and(|(doc, it)| it.dialog_preview && !std::sync::Arc::ptr_eq(doc, &it.doc))
+            || self.with_tool_cx(view, |t, cx| t.text_as_inserted(cx, text)).as_deref() == Some(copied)
+    }
+
     /// Text typed on the keyboard (a key or an IME commit) for the active tool: as
     /// [`Session::tool_text`], and Typographer's Quotes may also set a lone typed `”` as an opening
     /// quote ([`vectorcraft_tools::ToolContext::typed_from_keyboard`]). The Glyphs panel and pastes

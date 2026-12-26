@@ -42,9 +42,10 @@ impl Clipboard {
             || swatches()
     }
 
-    /// The copied characters `f` as the one object of a clipboard with this one's resources, to
-    /// paste into type where the paragraphs that `joined` is true for take the attributes of the
-    /// paragraph they join: their own paragraph style and Kinsoku set are not used.
+    /// The copied characters `f` as the one object of a clipboard with those of this one's
+    /// resources they use, to paste into type where the paragraphs that `joined` is true for take
+    /// the attributes of the paragraph they join: their own paragraph style and Kinsoku set are not
+    /// used.
     pub(crate) fn for_type(&self, f: &TypeFragment, joined: &[bool]) -> Self {
         let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
         t.runs = f.runs.clone();
@@ -59,7 +60,7 @@ impl Clipboard {
         if f.paras.len() == joined.len() {
             t.set_paragraph_styles(f.paras.iter().zip(joined).map(own).collect());
         }
-        Self { nodes: vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))], type_range: None, ..self.clone() }
+        Self { nodes: vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))], type_range: None, ..self.clone() }.only_used()
     }
 
     /// Add the resources of [`Self::for_type`]'s characters to `d` as `edit.paste` adds those of

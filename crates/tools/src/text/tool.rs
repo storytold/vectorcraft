@@ -7,9 +7,10 @@ use super::{
 };
 
 /// The `copy` option's copied type: a list of text runs, or a [`TypeFragment`], with
-/// `clipboard: true` beside its keys when `text.paste` is to paste it ([`TypeTool::from_clipboard`]).
+/// `clipboard` beside its keys when `text.paste` is to paste it ([`from_clipboard`]).
 fn copy_option(v: &Value) -> Option<TypeFragment> {
-    if v.get("clipboard").is_some_and(|c| !c.is_boolean()) {
+    let answers = |c: &Value| c.as_object().is_some_and(|o| o.iter().all(|(k, a)| paste_answer(k, a)));
+    if v.get("clipboard").is_some_and(|c| !c.is_boolean() && !answers(c)) {
         return None;
     }
     if v.is_array() {
@@ -17,6 +18,35 @@ fn copy_option(v: &Value) -> Option<TypeFragment> {
         return Some(TypeFragment { runs, ..Default::default() });
     }
     serde_json::from_value(v.clone()).ok()
+}
+
+/// Whether `text.paste` takes `value` as its answer `key`: one choice for everything the question is
+/// about, or an object with a choice for each swatch or color model; null is no answer.
+fn paste_answer(key: &str, value: &Value) -> bool {
+    let one = |v: &Value| match key {
+        "swatchConflict" => matches!(v.as_str(), Some("merge" | "add")),
+        "profileMismatch" => matches!(v.as_str(), Some("preserveNumbers" | "convert")),
+        _ => false,
+    };
+    match value {
+        Value::Null => matches!(key, "swatchConflict" | "profileMismatch"),
+        Value::Object(each) => match key {
+            "swatchConflict" => each.values().all(one),
+            "profileMismatch" => each.iter().all(|(model, v)| matches!(model.as_str(), "rgb" | "cmyk") && one(v)),
+            _ => false,
+        },
+        v => one(v),
+    }
+}
+
+/// The `clipboard` key of a `copy` option as [`TypeTool::from_clipboard`] keeps it: `true`, or the
+/// answers `{swatchConflict?, profileMismatch?}` that `text.paste` takes.
+fn from_clipboard(v: &Value) -> Option<serde_json::Map<String, Value>> {
+    match v.get("clipboard")? {
+        Value::Bool(true) => Some(serde_json::Map::new()),
+        Value::Object(answers) => Some(answers.clone()),
+        _ => None,
+    }
 }
 
 impl Tool for TypeTool {
@@ -226,7 +256,7 @@ impl Tool for TypeTool {
         }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         if !committing && !s.is_empty() && s == self.clipboard.text() && !cx.paste_plain_text {
-            if self.from_clipboard {
+            if self.from_clipboard.is_some() {
                 return self.paste_with_resources(cx);
             }
             let copied = self.copied_type(cx);
@@ -237,6 +267,9 @@ impl Tool for TypeTool {
             out.extend(self.start_typed_list(cx));
         }
         out
+    }
+    fn text_as_inserted(&self, cx: &ToolContext, s: &str) -> Option<String> {
+        self.input_text(cx, s)
     }
     /// Handle an editing key: ignore keys while an IME composes, remap arrows in vertical text, step
     /// type attributes with Alt, and otherwise edit, navigate or end the session.
@@ -655,7 +688,7 @@ impl Tool for TypeTool {
             "copy" => {
                 if let Some(copied) = copy_option(v) {
                     self.clipboard = copied;
-                    self.from_clipboard = v.get("clipboard") == Some(&Value::Bool(true));
+                    self.from_clipboard = from_clipboard(v);
                     self.pasting = None;
                 }
             }
@@ -692,7 +725,7 @@ impl Tool for TypeTool {
             "textSelection" => "{editing, anchor, caret} with whole numbers",
             "select" => "{start, end} with whole numbers",
             "missingFontEdit" => "{token, ok} with a whole number and true or false",
-            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true or false",
+            _ => "a list of text runs, or {runs, paras, ruby, clipboard?} with `clipboard` true, false or {swatchConflict?, profileMismatch?}",
         };
         if ok { Ok(()) } else { Err(format!("`{key}` must be {shape}")) }
     }
