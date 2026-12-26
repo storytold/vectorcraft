@@ -14,7 +14,7 @@ use std::rc::Rc;
 use craft_svg::tree::usvg::roxmltree;
 
 use super::scan::find_any;
-use super::variables;
+use super::{DEFAULT_FONT_SIZE, text, variables};
 
 pub(super) type XNode<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -86,15 +86,54 @@ pub(super) fn split_decls(s: &str) -> Vec<&str> {
 }
 
 /// The properties [`font_longhands`] gives.
-const FONT: [&str; 6] = ["font-style", "font-variant", "font-weight", "font-stretch", "font-size", "font-family"];
+const FONT: [&str; 9] = [
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "font-stretch",
+    "font-size",
+    "font-family",
+    "font-feature-settings",
+    "font-optical-sizing",
+    "font-variation-settings",
+];
 
 /// What the value of each of [`FONT`] starts with when it is a whole `font` shorthand with a `var()`: a
 /// private use character.
 pub(super) const UNSPLIT_FONT: char = '\u{F8FF}';
 
-/// The longhands of a `font` shorthand: those it leaves out back to their initial values. None
-/// when it doesn't parse (it is then ignored, as in CSS).
+/// The initial `font-size` as a length: usvg takes `medium` for the size of the element around.
+pub(super) fn initial_font_size() -> String {
+    format!("{DEFAULT_FONT_SIZE}px")
+}
+
+/// The `font-size` of the element around, as usvg reads it: it takes `inherit` for that size as it is
+/// written, so that one in `em` counts twice.
+pub(super) const INHERITED_FONT_SIZE: &str = "1em";
+
+/// Whether `v` is a keyword that sets every longhand of `font`
+/// (<https://www.w3.org/TR/css-cascade-4/#defaulting-keywords>). `revert-layer` isn't one: in a `style`
+/// attribute it brings back what the style sheets set.
+pub(super) fn is_font_keyword(v: &str) -> bool {
+    ["initial", "inherit", "unset", "revert"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
+}
+
+/// The longhands of a `font` shorthand: those it leaves out back to their initial values, among them
+/// the settings it can't give (<https://www.w3.org/TR/css-fonts-4/#font-prop>). A keyword
+/// ([`is_font_keyword`]) sets each of them, with `initial` the family to the one inherited, as its
+/// initial value depends on the viewer. None when it doesn't parse: it is then ignored, as in CSS.
 pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
+    if is_font_keyword(v) {
+        let initial = v.trim().eq_ignore_ascii_case("initial");
+        let value = |k: &str| match k {
+            _ if !initial => "inherit".to_string(),
+            "font-family" => "inherit".to_string(),
+            "font-size" => initial_font_size(),
+            "font-optical-sizing" => "auto".to_string(),
+            _ => "normal".to_string(),
+        };
+        return FONT.map(|k| (k, value(k))).to_vec();
+    }
     let Ok(f) = svgtypes::FontShorthand::from_str(v) else { return Vec::new() };
     let or = |o: Option<&str>| o.unwrap_or("normal").to_string();
     vec![
@@ -104,6 +143,9 @@ pub(super) fn font_longhands(v: &str) -> Vec<(&'static str, String)> {
         ("font-stretch", or(f.font_stretch)),
         ("font-size", f.font_size.to_string()),
         ("font-family", f.font_family.to_string()),
+        ("font-feature-settings", or(None)),
+        ("font-optical-sizing", "auto".to_string()),
+        ("font-variation-settings", or(None)),
     ]
 }
 
@@ -605,7 +647,8 @@ impl Styles {
         !self.rules.is_empty()
     }
 
-    /// Properties set on `n` by rules and its `style` attribute, after the cascade.
+    /// Properties set on `n` by rules and its `style` attribute, after the cascade. A value that CSS
+    /// ignores ([`text::is_value`]) overrides none.
     pub(super) fn declared(&self, n: XNode) -> Rc<HashMap<String, String>> {
         if let Some(m) = self.cache.borrow().get(&n.id()) {
             return m.clone();
@@ -615,6 +658,11 @@ impl Styles {
         let mut best: HashMap<String, (Key, String)> = HashMap::new();
         let mut put = |name: &str, value: &str, key: Key| {
             if !self.unsplit_fonts && value.starts_with(UNSPLIT_FONT) {
+                return;
+            }
+            // Whether one with a `var()` is a value is known once the variable is, and a longhand of a
+            // whole `font` once that is split.
+            if !text::is_value(name, value) && !value.starts_with(UNSPLIT_FONT) && !variables::has_reference(value) {
                 return;
             }
             if best.get(name).is_none_or(|(k, _)| key >= *k) {
@@ -656,6 +704,22 @@ impl Styles {
     /// Does one of the rules that `picked` picks by number match `n`, whether or not another wins?
     pub(super) fn matches_any(&self, n: XNode, picked: impl Fn(usize) -> bool) -> bool {
         self.index.candidates(n).into_iter().filter(|i| picked(*i)).filter_map(|i| self.rules.get(i)).any(|r| r.selector.matches(n))
+    }
+
+    /// The numbers of the rules that `picked` picks by number and that match `n`. `steps` counts as in
+    /// [`Styles::matched_bytes`]; `None` once it passes `most`.
+    pub(super) fn matching(&self, n: XNode, picked: impl Fn(usize) -> bool, steps: &mut u64, most: u64) -> Option<Vec<usize>> {
+        let mut found = vec![];
+        for (i, r) in self.index.candidates(n).into_iter().filter_map(|i| Some((i, self.rules.get(i)?))) {
+            *steps = steps.saturating_add(1);
+            if picked(i) && r.selector.matches_within(n, steps, most) {
+                found.push(i);
+            }
+            if *steps > most {
+                return None;
+            }
+        }
+        Some(found)
     }
 
     /// The bytes the declarations of the rules that match `n` take, names and values, each with
@@ -707,6 +771,15 @@ impl Styles {
     /// A property specified on this element (rules and `style` beat the presentation attribute).
     pub(super) fn own(&self, n: XNode, name: &str) -> Option<String> {
         self.declared(n).get(name).cloned().or_else(|| n.attribute(name).map(|v| v.trim().to_string()))
+    }
+
+    /// What `read` makes of a property specified on this element ([`Self::own`]). The value is not
+    /// copied, as a long one that `read` turns down would be for each element that inherits it.
+    pub(super) fn own_as<T>(&self, n: XNode, name: &str, read: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+        match self.declared(n).get(name) {
+            Some(v) => read(v),
+            None => read(n.attribute(name)?),
+        }
     }
 
     /// An inherited property: the nearest specified value other than `inherit`.

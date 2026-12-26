@@ -3,7 +3,7 @@
 
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{GradientKind, Paint};
-use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_doc::{CharStyle, Document, GlyphForm, Justify, Node, NodeKind, TextKind, TextObject};
 use vectorcraft_svg::{import, import_with_report};
 use vectorcraft_text::{FontDb, layout, spacing_scale};
 
@@ -1607,6 +1607,110 @@ fn font_variation_settings_become_variable_font_settings() {
     for c in ['c', 'f'] {
         assert!(axes(c).is_empty(), "{c}: {:?}", axes(c));
     }
+}
+
+/// `font-feature-settings` becomes the characters' OpenType settings, inherited as CSS inherits it.
+/// Capital forms (`case`) are those of All Caps, which would turn other letters to capitals, so they
+/// are read where an element's characters are all capitals.
+#[test]
+fn font_feature_settings_become_opentype_settings() {
+    let d = open(
+        r#"<text y="20" style="font-feature-settings: 'case', &quot;dlig&quot; 2, 'salt' 2, 'zzzz' 1">A<tspan>b</tspan><tspan style="font-feature-settings: normal">C</tspan><tspan style="font-feature-settings: 'dlig' maybe">D</tspan><tspan style="font-feature-settings: unset">E</tspan><tspan style="font-feature-settings: 'liga' 0, 'calt' off, 'fwid', 'palt'">F</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    let settings = |c: char| {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        (st.features.join(" "), st.all_caps, st.glyph_form, st.proportional_metrics)
+    };
+    let default = GlyphForm::Default;
+    for c in ['A', 'D', 'E'] {
+        assert_eq!(settings(c), ("dlig salt=2".to_string(), true, default, false), "{c}");
+    }
+    assert_eq!(settings('b'), ("dlig salt=2".to_string(), false, default, false));
+    assert_eq!(settings('C'), (String::new(), false, default, false));
+    assert_eq!(settings('F'), ("-calt -liga".to_string(), false, GlyphForm::FullWidth, true));
+}
+
+/// A declaration of font settings that CSS ignores leaves the ones it follows, on the element, in a rule
+/// or in an attribute. One that a variable makes invalid counts as not set: the inherited settings
+/// apply, and not those it follows.
+#[test]
+fn ignored_font_settings_leave_the_ones_they_follow() {
+    // Longer than the values that are read.
+    let long = format!("{}1", " ".repeat(5000));
+    let d = open(&format!(
+        r#"<style>.r {{ font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300 }} .s {{ font-feature-settings: 'dlig' maybe; font-variation-settings: 'wght' }}</style>
+        <text y="20" style="--bad: nope; font-feature-settings: 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'liga' nope; font-variation-settings: 'wght' 300; font-variation-settings: 'wght' heavy">b</tspan><tspan class="r s">c</tspan><tspan class="r" style="font-feature-settings: {long}; font-variation-settings: 'wdth' 80{long}">d</tspan><tspan class="r" style="font-feature-settings: var(--bad); font-variation-settings: var(--bad)">e</tspan><tspan class="r" style="font-feature-settings: unset; font-variation-settings: inherit">f</tspan><tspan font-feature-settings="{long}" font-variation-settings="{long}">g</tspan><tspan style="font-feature-settings: 'dlig'; font-feature-settings: 'var(' -1; font-variation-settings: 'wght' 300; font-variation-settings: 'var(' heavy">h</tspan></text>"#
+    ));
+    let t = only_text(&d);
+    for (c, features, weight) in [
+        ('a', "-liga", 650.0),
+        ('b', "dlig", 300.0),
+        ('c', "dlig", 300.0),
+        ('d', "dlig", 300.0),
+        ('e', "-liga", 650.0),
+        ('f', "-liga", 650.0),
+        ('g', "-liga", 650.0),
+        // A `var(` in quotes is no variable.
+        ('h', "dlig", 300.0),
+    ] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.get("wght")), (features, Some(&weight)), "{c}");
+    }
+}
+
+/// The `font` shorthand sets the font features and variation settings back to none, with a variable
+/// in it too, and settings after it are kept.
+#[test]
+fn the_font_shorthand_clears_inherited_font_settings() {
+    let d = open(
+        r#"<text y="20" style="--size: 12px; font-feature-settings: 'smcp', 'liga' 0; font-variation-settings: 'wght' 650">a<tspan style="font: 12px Inter">b</tspan><tspan style="font: var(--size) Inter">c</tspan><tspan style="font: 12px Inter; font-feature-settings: 'dlig'">d</tspan><tspan style="font-feature-settings: 'dlig'; font: 12px 'var(x'">e</tspan></text>"#,
+    );
+    let t = only_text(&d);
+    for (c, features, axes) in [('a', "-liga smcp", 1), ('b', "", 0), ('c', "", 0), ('d', "dlig", 0), ('e', "", 0)] {
+        let st = &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        assert_eq!((st.features.join(" ").as_str(), st.font_axes.len()), (features, axes), "{c}");
+    }
+}
+
+/// A `font` that is a keyword sets the size and the settings too: `initial` to the ones type starts
+/// with, and the others to the ones around the element, over those that the element sets before.
+#[test]
+fn a_font_keyword_sets_the_size_and_the_font_settings() {
+    for (font, inherits) in [
+        ("initial", false),
+        ("Initial", false),
+        ("var(--missing, initial)", false),
+        ("inherit", true),
+        ("unset", true),
+        ("revert", true),
+        ("var(--missing, inherit)", true),
+    ] {
+        let d = open(&format!(
+            r#"<text y="20" style="font-size: 30px; font-feature-settings: 'smcp'; font-variation-settings: 'wght' 650">a<tspan style="font-size: 20px; font-feature-settings: 'dlig'; font-variation-settings: 'wght' 300; font: {font}">b</tspan></text>"#
+        ));
+        let t = only_text(&d);
+        let style = |c: char| &t.runs.iter().find(|r| r.text.contains(c)).unwrap().style;
+        let (around, st) = (style('a'), style('b'));
+        assert_eq!((around.features.join(" ").as_str(), around.font_axes.get("wght")), ("smcp", Some(&650.0)), "{font}");
+        if inherits {
+            assert_eq!((&st.features, &st.font_axes, st.size), (&around.features, &around.font_axes, around.size), "{font}");
+        } else {
+            assert!(st.features.is_empty() && st.font_axes.is_empty(), "{font}: {:?} {:?}", st.features, st.font_axes);
+            assert!((st.size - 12.0).abs() < 1e-9, "{font}: {}", st.size);
+        }
+    }
+}
+
+/// Flowed text takes one style, that of its first paragraph, so its capitals there aren't All Caps.
+#[test]
+fn flowed_text_with_capital_forms_keeps_its_letters() {
+    let d = open(
+        r#"<flowRoot style="font-feature-settings: 'case', 'dlig'"><flowRegion><rect width="200" height="100"/></flowRegion><flowPara>TITLE</flowPara><flowPara>body</flowPara></flowRoot>"#,
+    );
+    let t = only_text(&d);
+    assert_eq!(t.plain_text(), "TITLE\nbody");
+    assert!(t.runs.iter().map(|r| (r.style.all_caps, r.style.features.join(" "))).eq([(false, "dlig".to_string())]), "{:?}", t.runs);
 }
 
 #[test]
