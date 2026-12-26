@@ -1651,6 +1651,8 @@ mod tests {
 
     use crate::Session;
 
+    include!("../tests/support/cmd/rasterfx/tests.rs");
+
     /// Named frames keep their source identity only on the wrapper after raster preparation.
     fn named_raster_type_ids(stage: bool) {
         use craft_geom::{Point, Rect, shapes};
@@ -1796,106 +1798,6 @@ mod tests {
         }
     }
 
-    fn type_clip_fixture(layer: bool, mask: bool, stage: bool, clipping: bool) -> vectorcraft_doc::Document {
-        use craft_geom::{Rect, shapes};
-        use std::sync::Arc;
-        use vectorcraft_color::{Color, Paint};
-        use vectorcraft_doc::{Appearance, Effect, Node, NodeId, OpacityMask};
-
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-        let id = s.execute("text.create", &json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"})).unwrap()["id"]
-            .as_u64()
-            .unwrap();
-        let mut doc = (*s.doc().unwrap().doc).clone();
-        let mut text = doc.node(NodeId(id)).unwrap().clone();
-        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
-        for run in &mut t.runs {
-            run.style.stroke = Paint::solid(Color::BLACK);
-            run.style.stroke_width = 1.0;
-        }
-        let mut frame = Appearance::default_art();
-        frame.set_fill(Paint::solid(Color::from_hex("#ff0000").unwrap()));
-        frame.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 3}), visible: true });
-        if stage {
-            frame.effects.push(Effect { id: "rasterize".into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true });
-            frame.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
-        }
-        t.type_path_paint = Some(Box::new(frame));
-        let mut blue = Appearance::default_art();
-        blue.set_fill(Paint::solid(Color::from_hex("#0000ff").unwrap()));
-        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), blue);
-        let mut group = if layer { (*doc.layers[0]).clone() } else { Node::group(doc.alloc_id(), vec![]) };
-        *group.children_mut().unwrap() = vec![Arc::new(text), Arc::new(art)];
-        match &mut group.kind {
-            NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } => *clip = clipping,
-            _ => panic!("container fixture"),
-        }
-        let root = if mask {
-            let mut host = Node::path(
-                doc.alloc_id(),
-                shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)),
-                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
-            );
-            host.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
-            host
-        } else {
-            group
-        };
-        doc.layers = if layer && !mask {
-            vec![Arc::new(root)]
-        } else {
-            let mut top = Node::layer(doc.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(0));
-            *top.children_mut().unwrap() = vec![Arc::new(root)];
-            vec![Arc::new(top)]
-        };
-        doc
-    }
-
-    fn type_clip_pixels(doc: &vectorcraft_doc::Document) -> vectorcraft_render::Rendered {
-        vectorcraft_render::Renderer::new().render(
-            doc,
-            200,
-            200,
-            craft_geom::Affine::IDENTITY,
-            &vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() },
-        )
-    }
-
-    fn assert_type_clip_art(before: &vectorcraft_doc::Document, after: &vectorcraft_doc::Document) {
-        let mut ids = std::collections::HashSet::new();
-        for layer in &after.layers {
-            vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| assert!(ids.insert(n.id), "duplicate clipping artwork ID {}", n.id));
-        }
-        let canvas = type_clip_pixels(before);
-        let prepared = type_clip_pixels(after);
-        for (x, y) in [(100, 100), (190, 180)] {
-            let a = canvas.pixel(x, y);
-            let b = prepared.pixel(x, y);
-            assert!(a.iter().zip(b.iter()).all(|(a, b)| a.abs_diff(*b) <= 4), "outside glyphs at {x},{y}: canvas {a:?}, prepared {b:?}");
-        }
-        // The staged image has a different sampling grid at its halo. Compare coverage and hue
-        // there, while the interior comparison above detects clipped art leaking over the frame.
-        let halo = [(19, 100), (186, 100)].into_iter().max_by_key(|(x, y)| 255 - canvas.pixel(*x, *y)[1]).unwrap();
-        assert!(canvas.pixel(halo.0, halo.1)[1] < 255, "the canvas draws the blurred frame outside its edge");
-        let edge = prepared.pixel(halo.0, halo.1);
-        assert!(edge[1] < 255 && edge[2] <= edge[0], "prepared artwork retains the frame halo: {edge:?}");
-        let blue = |pixels: &vectorcraft_render::Rendered| {
-            (0..200).flat_map(|y| (0..200).map(move |x| pixels.pixel(x, y))).filter(|p| p[2] > 150 && p[0] < 80 && p[1] < 80).count()
-        };
-        if blue(&canvas) > 0 {
-            assert!(blue(&prepared) > 0, "clipped art still paints inside the glyphs");
-        }
-        let count = |doc: &vectorcraft_doc::Document| {
-            let mut images = 0;
-            for layer in &doc.layers {
-                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| images += usize::from(matches!(n.kind, NodeKind::Image(_))));
-            }
-            images
-        };
-        assert!(count(after) > 0, "frame effects become images");
-    }
-
     #[test]
     fn raster_type_clip_walk_preserves_glyphs_and_frame() {
         for (layer, mask) in [(false, false), (true, false), (false, true)] {
@@ -1922,41 +1824,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn raster_type_clip_ordinary_type_keeps_paint_order() {
-        for stage in [false, true] {
-            let mut doc = type_clip_fixture(false, false, stage, false);
-            let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
-            let group = std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]);
-            group.children_mut().unwrap().truncate(1);
-            let out = super::flatten_raster_effects(&doc).unwrap();
-            assert_type_clip_art(&doc, &out);
-            let mut characters = 0;
-            for layer in &out.layers {
-                layer.walk(&mut |n| characters += usize::from(matches!(n.kind, NodeKind::Text(_))));
-            }
-            assert!(characters > 0, "ordinary characters stay vector type");
-        }
-    }
-
-    #[test]
-    fn raster_type_clip_expand_preserves_glyphs_and_frame() {
-        for layer in [false, true] {
-            let doc = type_clip_fixture(layer, false, false, true);
-            let id = if layer { doc.layers[0].id } else { doc.layers[0].children().unwrap()[0].id };
-            let mut s = Session::new();
-            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-            s.edit("Set clipping fixture", |d, _| {
-                *d = doc.clone();
-                Ok(())
-            })
-            .unwrap();
-            s.execute("layer.target", &json!({"id": id.0})).unwrap();
-            s.execute("effect.expandAppearance", &json!({})).unwrap();
-            assert_type_clip_art(&doc, &s.doc().unwrap().doc);
-        }
-    }
-
     /// The groups that stand in for a symbol instance while its raster effects become images and
     /// while transparency is flattened take its effects without its Pathfinder effect.
     #[test]
@@ -1976,33 +1843,5 @@ mod tests {
             assert!(matches!(group.kind, NodeKind::Group { .. }));
             assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);
         }
-    }
-
-    #[test]
-    fn settings_and_pdf_flattening() {
-        let mut s = Session::new();
-        s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
-        assert_eq!(s.execute("document.rasterEffectsSettings", &json!({})).unwrap()["resolution"], json!(72.0));
-        s.execute("document.rasterEffectsSettings", &json!({"resolution": "high"})).unwrap();
-        assert!(s.execute("document.rasterEffectsSettings", &json!({"resolution": 0})).is_err());
-        let r = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-        let b = s.execute("shape.ellipse", &json!({"x": 180, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
-        s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [r]})).unwrap();
-        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 4}, "ids": [b]})).unwrap();
-        let doc = s.doc().unwrap().doc.clone();
-        let flat = super::flatten_raster_effects(&doc).unwrap();
-        let kids = flat.layers[0].children().unwrap();
-        // Shadow: an image (300 ppi) under the vector rectangle, which keeps no raster effect.
-        let NodeKind::Group { children, .. } = &kids[0].kind else { panic!("shadow becomes a group: {:?}", kids[0].kind_label()) };
-        let NodeKind::Image(im) = &children[0].kind else { panic!() };
-        assert!(im.width as f64 > 100.0 * 300.0 / 72.0);
-        assert!(children[1].path_data().is_some() && children[1].appearance.effects.is_empty());
-        // Blur changes the object itself: an image alone.
-        assert!(matches!(kids[1].kind, NodeKind::Image(_)));
-        let pdf = super::export_pdf(&doc, &Default::default()).unwrap();
-        let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("/Image"), "the PDF embeds the effect images");
-        // The source document is untouched.
-        assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(r)).unwrap().appearance.effects.len() == 1);
     }
 }

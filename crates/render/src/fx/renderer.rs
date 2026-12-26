@@ -1585,7 +1585,11 @@ impl Renderer {
     fn make_fx_art_with_inks(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, ink_links: bool) -> Arc<Node> {
         #[cfg(test)]
         FX_ARTS_MADE.set(FX_ARTS_MADE.get() + 1);
-        effects::drawing_three_d_members(self.three_d_draft, || self.built_fx_art(symbols, a, ink_links))
+        let draft = self.three_d_draft;
+        let (art, solids) =
+            effects::counting_three_d_members(|| effects::drawing_three_d_members(draft, || self.built_fx_art(symbols, a, ink_links)));
+        self.stats.three_d_built += solids;
+        art
     }
 
     /// [`Self::make_fx_art`], with the 3D art of a group's members as it is drawn.

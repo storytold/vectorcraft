@@ -21,6 +21,8 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
 
 /// The clipping region before live geometry effects are applied.
 pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
@@ -391,6 +393,8 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// visited in an inline graphic makes that graphic incomplete
 /// ([`crate::reshape::note_inline_art_left`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     // A Pathfinder operation takes the members with their own effects, before the effects around them.
     // Each member, at every depth, is visited for it, and the shapes it leaves are then visited as members.
     // The operation also takes the visible art that a nested clip group clips.

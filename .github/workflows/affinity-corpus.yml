@@ -17,7 +17,7 @@ on:
       - "crates/engine/src/cmd/fileio/affinity/**"
       - "crates/engine/src/cmd/fileio/formats.rs"
       - "crates/engine/src/cmd/fileio/load.rs"
-      - "crates/engine/src/cmd/fileio/tests_affinity.rs"
+      - "crates/engine-tests-files/src/cmd/fileio/tests_affinity.rs"
       - "crates/engine/tests/affinity_*.rs"
       - "crates/engine/tests/it/affinity_*.rs"
       - "crates/engine/tests/support/affinity_docs.rs"

@@ -532,14 +532,18 @@ fn each_copy_of_solids_is_measured_with_its_own_shadow() {
         let mut alone = d.clone();
         let id = insert(&mut alone, n.clone());
         let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
+        // Each shadow falls toward the other copy, so the painted box is that of the solids. What a
+        // change draws again leaves the shadow's 40 pt on every side of them, as around any object, once.
         let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
-        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        assert!(near(reach, exported.inflate(40.0, 40.0), 1.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
         let measured = assert_measured_as_painted(d, n, 1.5, what);
         assert!(near(measured, exported, 1.5), "{what}: measured {measured:?}, and the export paints {exported:?}");
     }
 }
 
-/// The outline of an image on white around copied solids holds the shadow of each copy once.
+/// The outline of an image on white around copied solids is the box of the image the canvas paints:
+/// it holds the shadow of each copy once, and as for any other object the shadow's 40 pt give the
+/// image room on every side.
 #[test]
 fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
     let mut d = doc();
@@ -554,7 +558,10 @@ fn an_image_on_white_around_copied_solids_holds_each_shadow_once() {
     );
     let (outline, _) = crate::fx::drawn_outline(&d.symbol_boxes(), &n).unwrap();
     let area = outline.bounding_box();
-    assert!(near(area, Rect::new(100.0, 100.0, 180.0, 260.0), 2.5), "{area:?}");
+    assert!(near(area, Rect::new(60.0, 60.0, 180.0, 300.0), 2.5), "{area:?}");
+    insert(&mut d, n);
+    let image = painted(&d).unwrap();
+    assert!(near(area, image, 1.5), "the outline {area:?}, and the canvas paints {image:?}");
 }
 
 /// Crop Marks draw an Intertwine group with its shadow, and it is measured with its shadow. The marks
