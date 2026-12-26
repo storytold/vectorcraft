@@ -13786,9 +13786,10 @@ type that is a clipping path clips by all its letters. Past the limits of a live
 and `type.createOutlines` returns an error and changes nothing.
 On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
 
-On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
-its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
-Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
+On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible
+Pathfinder effect of its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the
+limits of a live Pathfinder, its members take part with their own shapes instead, which count toward the limits of the
+effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take
 part with their own shapes, unclipped. A Shaper group, with the effect itself or inside a group that has it, takes part
 as the faces and strokes it draws, without the original shapes it keeps. A member's own geometry effects

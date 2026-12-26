@@ -107,6 +107,43 @@ fn a_pathfinder_effect_on_type_draws_the_same_everywhere() {
     }
 }
 
+/// Vector Bevel on type with Add shades the one shape that the letters leave, with either effect listed
+/// first: the page is red where the blue wedge and the edge of the red one were, and files, Expand
+/// Appearance and Create Outlines show the same page. The outlines keep the bevel as their live effect.
+#[test]
+fn a_vector_bevel_on_combined_type_draws_the_same_everywhere() {
+    let beveled = |first: bool| {
+        let mut n = wedges("pathfinder.add");
+        let at = if first { 0 } else { 1 };
+        n.appearance.effects.insert(at, Effect { id: "stylize.vectorBevel".into(), params: json!({"size": 2}), visible: true });
+        n
+    };
+    for first in [true, false] {
+        let s = session_with(beveled(first));
+        let canvas = page(&s.doc().unwrap().doc);
+        assert_eq!([at(&canvas, 20, 90), at(&canvas, 31, 90), at(&canvas, 60, 90)], [RED; 3], "bevel first: {first}");
+        for (what, file) in exported(&s) {
+            let differ = differing(&canvas, &file);
+            assert!(differ < 100, "bevel first: {first}, {what}: {differ} pixels");
+        }
+        for (command, effects_left) in [("effect.expandAppearance", 0), ("type.createOutlines", 1)] {
+            let mut s = session_with(beveled(first));
+            s.execute(command, &json!({})).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let (mut type_objects, mut effects) = (0, 0);
+            for layer in &doc.layers {
+                layer.walk(&mut |n| {
+                    type_objects += usize::from(matches!(n.kind, NodeKind::Text(_)));
+                    effects += n.appearance.effects.len();
+                });
+            }
+            assert_eq!((type_objects, effects), (0, effects_left), "bevel first: {first}, {command}");
+            let differ = differing(&canvas, &page(doc));
+            assert!(differ < 100, "bevel first: {first}, {command}: {differ} pixels");
+        }
+    }
+}
+
 /// The Pathfinder panel takes type as the shapes its effect leaves: Intersect with a square around it
 /// gives the area that both wedges cover, 2500 / 7 square points, and letters that the effect removed
 /// do not come back.
@@ -164,7 +201,7 @@ fn create_outlines_refuses_type_past_the_limits_of_its_pathfinder_effect() {
     let before = s.doc().unwrap().doc.clone();
     let steps = s.doc().unwrap().history.undo.len();
     let error = s.execute("type.createOutlines", &json!({})).unwrap_err().to_string();
-    assert!(error.contains("too many letters overlap for the Pathfinder effect"), "{error}");
+    assert!(error.contains("too many or too complex for the Pathfinder effect"), "{error}");
     assert!(*s.doc().unwrap().doc == *before);
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step");
 }

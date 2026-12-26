@@ -622,7 +622,7 @@ const INCOMPLETE_PLANE_OUTLINES: &str = "Create Outlines: Perspective geometry e
 const INCOMPLETE_CLIPPING_OUTLINES: &str = "Create Outlines could not apply all clipping text effects. The text remains editable.";
 const TOO_MANY_CLIPPING_OBJECTS: &str = "Create Outlines: the clipping path makes too many objects; text was left editable";
 const INCOMPLETE_COMBINED_OUTLINES: &str =
-    "Create Outlines: too many letters overlap for the Pathfinder effect on the text; the text was left editable. Hide or remove the effect first.";
+    "Create Outlines: the letters are too many or too complex for the Pathfinder effect; text was left editable. Hide or remove the effect first.";
 
 /// Expand propagates refusals when bounded layout or geometry would leave incomplete outlines.
 pub(super) fn is_incomplete_outline_refusal(error: &EngineError) -> bool {

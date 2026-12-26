@@ -52,6 +52,11 @@ fn with_effects(mut n: Node, effects: &[Effect]) -> Node {
     n
 }
 
+/// A group that holds only `n`.
+fn around(n: &Node) -> Node {
+    Node::group(NodeId(30), vec![Arc::new(n.clone())])
+}
+
 /// The painted paths in `art`: the area, the bounds and the fill of each.
 fn shapes(art: &Node) -> Vec<(f64, Rect, Option<Color>)> {
     let mut out = vec![];
@@ -112,7 +117,7 @@ fn the_letters_that_add_unites_are_one_path() {
     let b = united[0].1;
     let edges = [b.x0 - 10.0, b.y0 - 80.0, b.x1 - 100.0, b.y1 - 100.0];
     assert!(edges.iter().all(|e| e.abs() < 0.05), "{b:?}");
-    let members = member_shapes(None, &n);
+    let members = member_shapes(None, &around(&n));
     assert_eq!(members.len(), 1);
     assert!((craft_pathops::area(&members[0].0, members[0].1).abs() - united[0].0).abs() < 1.0);
 
@@ -233,6 +238,37 @@ fn each_copy_of_combined_type_carries_its_own_shadow() {
     }
 }
 
+/// Vector Bevel shades the combined letters, with the Pathfinder effect listed before or after it: the
+/// canvas and an export have the facets that the bevel gives the outlines of the type, none of them of
+/// the blue letter, and the group of the facets does not combine them.
+#[test]
+fn a_vector_bevel_shades_the_combined_letters() {
+    let doc = Document::new(400.0, 400.0);
+    let add = fx("pathfinder.add", json!({}));
+    let bevel = fx("stylize.vectorBevel", json!({"size": 2.0}));
+    let bevel_shapes = |n: &Node| shapes(&crate::vector_bevel_art(&doc, n).expect("a bevel"));
+    let blue_flats = |shapes: &[(f64, Rect, Option<Color>)]| shapes.iter().filter(|(.., fill)| *fill == Some(blue())).count();
+
+    let hidden = Effect { visible: false, ..add.clone() };
+    let apart = bevel_shapes(&with_effects(wedges(Affine::IDENTITY, 0.0), &[hidden, bevel.clone()]));
+    assert!(blue_flats(&apart) > 0, "the blue letter has a bevel of its own: {apart:?}");
+
+    for effects in [[add.clone(), bevel.clone()], [bevel.clone(), add]] {
+        let first = effects[0].id.clone();
+        let n = with_effects(wedges(Affine::IDENTITY, 0.0), &effects);
+        let outlined = bevel_shapes(&with_effects(outline_text(&n).unwrap(), std::slice::from_ref(&bevel)));
+        assert!(outlined.len() > 2, "{first} first: {outlined:?}");
+        assert_eq!(blue_flats(&outlined), 0, "{first} first: {outlined:?}");
+
+        let art = crate::vector_bevel_art(&doc, &n).expect("a bevel");
+        assert!(art.appearance.effects.is_empty(), "{first} first: {:?}", art.appearance.effects);
+        assert_eq!(shapes(&art), outlined, "{first} first, drawn");
+        let exported = shapes(&baked(&n));
+        assert_eq!((exported.len(), blue_flats(&exported)), (outlined.len(), 0), "{first} first, exported");
+        assert!((total(&exported) - total(&outlined)).abs() < 1.0, "{first} first, exported: {exported:?}");
+    }
+}
+
 /// Past the limit on overlapping shapes the letters stay as they are. Ten letters on one another are
 /// combined, and 200, which overlap in 19,900 pairs, are not.
 #[test]
@@ -271,7 +307,9 @@ fn letters_that_the_effect_removes_take_part_as_an_empty_shape() {
     let NodeKind::Text(t) = &mut apart.kind else { panic!("type") };
     t.runs[0].style.tracking = 500.0;
     assert_eq!(shapes(&reshape(None, &apart, None).expect("drawn as what is left")).len(), 0);
-    assert_eq!(member_shapes(None, &apart).len(), 0);
+    assert_eq!(member_shapes(None, &around(&apart)).len(), 0);
+    let plain = with_effects(apart.clone(), &[]);
+    assert_eq!(member_shapes(None, &around(&plain)).len(), 1, "the letters without the effect");
 
     let square = |id: u64, x: f64| {
         let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
@@ -395,6 +433,6 @@ fn a_clipping_path_of_type_keeps_all_its_letters() {
     let square = Node::path(NodeId(21), geom::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
     let clip = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(n), Arc::new(square)], clip: true });
     let clipping = crate::clip_outline(&clip.children().unwrap()[0]).expect("a region").0;
-    let b =clipping.bounding_box();
+    let b = clipping.bounding_box();
     assert!((b.x0 - 10.0).abs() < 0.05 && (b.x1 - 100.0).abs() < 0.05, "{b:?}");
 }
