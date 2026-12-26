@@ -1347,9 +1347,8 @@ fn a_preview_omits_a_group_fill_over_blank_type_and_a_line() {
     let _settings = settings_lock();
     for round_corners in [false, true] {
         let mut s = session();
-        let blank = (!round_corners).then(|| {
-            NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": " ", "size": 24}))["id"].as_u64().unwrap())
-        });
+        let blank =
+            (!round_corners).then(|| NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": " ", "size": 24}))["id"].as_u64().unwrap()));
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let mut children: Vec<_> = blank.map(|id| doc.remove(id).unwrap()).into_iter().collect();
         let path = craft_geom::shapes::line(Point::new(20.0, 40.0), Point::new(80.0, 40.0));

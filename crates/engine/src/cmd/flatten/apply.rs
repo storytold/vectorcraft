@@ -1035,9 +1035,7 @@ impl Kept {
             }
             knockout = parent.knocks_out(knockout);
             let children = report.children.entry(parent.id).or_insert_with(|| {
-                if finite(&around.clip)
-                    && reshapes_clip_bounds(parent)
-                    && !around.reaches_clip(&report.symbols, &d.with_open_fills_hidden_in(parent))
+                if finite(&around.clip) && reshapes_clip_bounds(parent) && !around.reaches_clip(&report.symbols, &d.with_open_fills_hidden_in(parent))
                 {
                     return None;
                 }
@@ -5019,8 +5017,8 @@ fn overprint_row_has_shape(n: &Node, row: &AppearanceItem, reshaped: bool) -> bo
         return row_has_shape(n, row, reshaped, &|_| true);
     }
     let has_open = |path: &PathData| path.subpaths.iter().any(|sp| !sp.closed);
-    let omit_open = fills_only_closed(row)
-        && n.path_data().into_iter().chain(n.children().into_iter().flatten().filter_map(|c| c.path_data())).any(has_open);
+    let omit_open =
+        fills_only_closed(row) && n.path_data().into_iter().chain(n.children().into_iter().flatten().filter_map(|c| c.path_data())).any(has_open);
     let keeps_shape = |e: &Effect| e.visible && !changes_shape(e);
     let mut shape = Cow::Borrowed(n);
     let mut item = Cow::Borrowed(row);
