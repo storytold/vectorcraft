@@ -2,7 +2,7 @@
 //! identical gradients share a def named after their swatch, and midpoints survive re-import.
 
 use craft_geom::{Point, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import};
 
@@ -124,6 +124,130 @@ fn imported_gradients(svg: &str) -> Vec<Gradient> {
         walk(l, &mut out);
     }
     out
+}
+
+/// A file with a gradient, pattern or filter that links into a circle of links it isn't part of opens,
+/// with the stops and content the links lead to.
+#[test]
+fn links_into_a_circle_of_links_end() {
+    let circle = |tag: &str, attrs: &str, content: &str| {
+        format!("<{tag} id='a' href='#b'/><{tag} id='b' href='#c' {attrs}>{content}</{tag}><{tag} id='c' href='#b'/>")
+    };
+    let svg = |defs: &str, paint: &str| {
+        format!("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'>{defs}<rect width='10' height='10' {paint}/></svg>")
+    };
+    // None of them has a `gradientUnits`, which is looked for along the whole circle.
+    for tag in ["linearGradient", "radialGradient"] {
+        let stops = "<stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/>";
+        for id in ["a", "b", "c"] {
+            let read = imported_gradients(&svg(&circle(tag, "", stops), &format!("fill='url(#{id})'")));
+            assert_eq!(read.len(), 1, "{tag} {id}");
+            let offsets: Vec<f32> = read[0].stops.iter().map(|s| s.offset).collect();
+            assert_eq!(offsets, [0.0, 1.0], "{tag} {id}");
+        }
+    }
+    let fill = |svg: &str| {
+        let d = import(svg).unwrap();
+        d.layers[0].children().unwrap()[0].appearance.fill_paint().clone()
+    };
+    let tile = circle("pattern", "width='5' height='5' patternUnits='userSpaceOnUse'", "<rect width='2' height='2' fill='#0f0'/>");
+    let pattern = fill(&svg(&tile, "fill='url(#a)'"));
+    assert!(matches!(pattern, Paint::Pattern { .. }), "{pattern:?}");
+    let blur = circle("filter", "", "<feGaussianBlur stdDeviation='2'/>");
+    let d = import(&svg(&blur, "fill='#0f0' filter='url(#a)'")).unwrap();
+    assert_eq!(d.layers[0].children().unwrap().len(), 1);
+}
+
+/// A circle of links that only an element import doesn't read links into keeps its links: `b` takes
+/// its spread from `c`, and `c` its stops from `b`, which has its id written twice.
+#[test]
+fn circles_nothing_read_links_into_keep_their_links() {
+    for holder in ["foreignObject", "text", "use"] {
+        for id in ["b", "c"] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs>\
+                 <{holder}><linearGradient id='a' href='#b'/></{holder}>\
+                 <linearGradient id='b' xml:id='b' href='#c'><stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient>\
+                 <linearGradient id='c' href='#b' spreadMethod='reflect'/></defs><rect width='10' height='10' fill='url(#{id})'/></svg>"
+            );
+            let read = imported_gradients(&svg);
+            assert_eq!(read.len(), 1, "{holder} {id}");
+            assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect), "{holder} {id}");
+        }
+    }
+}
+
+/// An id given twice refers to the last element that has it. The link of the first `x` closes no
+/// circle, so `y` keeps its own, and takes its stops and spread from `q` through the second `x`.
+#[test]
+fn links_to_an_id_given_twice_lead_to_the_last() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='x' href='#y'/>\
+               <linearGradient id='x' href='#q'/><linearGradient id='y' href='#x'/><linearGradient id='q' spreadMethod='reflect'>\
+               <stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient></defs><rect width='10' height='10' fill='url(#y)'/></svg>";
+    let read = imported_gradients(svg);
+    assert_eq!(read.len(), 1);
+    assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect));
+}
+
+/// A pattern on a circle of links that `a` links into: `b` has the tile and takes its size from `c`, also
+/// once the link between them is left out.
+#[test]
+fn a_pattern_on_an_opened_circle_keeps_the_size_it_takes_from_the_others() {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><pattern id='a' href='#b'/>\
+               <pattern id='b' href='#c'><rect width='2' height='2' fill='#0f0'/></pattern>\
+               <pattern id='c' href='#b' width='5' height='5' patternUnits='userSpaceOnUse'/></defs>\
+               <rect width='10' height='10' fill='url(#a)'/><rect width='10' height='10' fill='url(#b)'/></svg>";
+    let d = import(svg).unwrap();
+    let paints: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.appearance.fill_paint().clone()).collect();
+    assert!(matches!(paints[..], [Paint::Pattern { .. }, Paint::Pattern { .. }]), "{paints:?}");
+}
+
+/// A circle of links stays while nothing drawn leads into it, so a rule that selects by the link still
+/// matches, also when another circle in the file is opened.
+#[test]
+fn a_circle_nothing_drawn_leads_into_keeps_its_links() {
+    let gradient = |defs: &str| {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><style>linearGradient[href='#c'] &gt; stop {{ stop-color: #f00 }}</style>\
+             <defs>{defs}<linearGradient id='b' href='#c'><stop/><stop offset='1'/></linearGradient><linearGradient id='c' href='#b'/></defs>\
+             <rect width='10' height='10' fill='url(#b)'/><rect width='5' height='5' fill='url(#t)'/></svg>"
+        );
+        imported_gradients(&svg)
+    };
+    let nothing_leads = gradient("");
+    assert_eq!(nothing_leads.len(), 1);
+    assert_eq!(nothing_leads[0].stops[0].color, Color::rgb8(255, 0, 0));
+    let leads = "<linearGradient id='a' href='#b'/>";
+    assert_eq!(gradient(leads), nothing_leads);
+    let drawn = "<pattern id='t' href='#u'/><pattern id='u' href='#v' width='2' height='2' patternUnits='userSpaceOnUse'>\
+                 <rect width='1' height='1'/></pattern><pattern id='v' href='#u'/>";
+    assert_eq!(gradient(&format!("{leads}{drawn}")), nothing_leads);
+}
+
+/// Whether or not a later element with the id that a gradient has ends the links to that id, `a` takes
+/// its stops from `y` and its spread from `z`. What stands for a `<text>` when usvg reads the file has its id, but not those
+/// inside it. An object with an empty `id` in another namespace before its `xml:id` gets another id.
+/// Without the id the gradients link in a circle that `a` links into: the link of `y`, which has the
+/// stops, is left out, and the spread is written on `y`.
+#[test]
+fn a_gradient_keeps_its_spread_whether_or_not_a_later_element_ends_the_links() {
+    for last in [
+        "<rect xml:id='x'/>",
+        "<circle xml:id='x' r='1'/>",
+        "<text id='x'>t</text>",
+        "<use id='x'/>",
+        "<text><tspan id='x'>t</tspan></text>",
+        "<circle q:id='' xml:id='x' r='1' xmlns:q='urn:test'/>",
+    ] {
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><defs><linearGradient id='a' href='#y'/><linearGradient id='x' href='#y'/>\
+             <linearGradient id='y' href='#z'><stop stop-color='#f00'/><stop offset='1' stop-color='#00f'/></linearGradient>\
+             <linearGradient id='z' href='#x' spreadMethod='reflect'/>{last}</defs><rect width='10' height='10' fill='url(#a)'/></svg>"
+        );
+        let read = imported_gradients(&svg);
+        assert_eq!(read.len(), 1, "{last}");
+        assert_eq!((read[0].stops.len(), read[0].spread), (2, GradientSpread::Reflect), "{last}");
+    }
 }
 
 /// SVG 1.1 §11.7.1 (https://www.w3.org/TR/SVG11/painting.html#ColorInterpolationProperty):

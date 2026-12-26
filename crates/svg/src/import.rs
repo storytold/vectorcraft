@@ -63,6 +63,7 @@ mod files;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
+mod links;
 mod nesting;
 mod scan;
 mod server_transform;
@@ -272,16 +273,37 @@ pub(crate) fn import_finding(
     warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
-    // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
     let prepared = match &src {
         Cow::Borrowed(_) => None,
         Cow::Owned(prepared) => Some(parse(prepared)?),
     };
+    // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
     let read = prepared.as_ref().unwrap_or(&xml);
     let spent = if rewritten || prepared.is_some() { budget::check(read, budget::Cost::limits(), usize::MAX)? } else { spent };
-    let spent = spent.add(budget::moves_left_out(moves, read));
+    // Found in this text, where each element has the id usvg gives it: a made-up one, or that of the
+    // `<text>` it stands for.
+    let mut circles_opened = Edits::default();
     // Before usvg converts them by recursion, each as many times as the SVG makes it.
-    let reuse = circles::measure(read).ok_or(SvgError::EndlessLinks)?;
+    let reuse = circles::measure(read);
+    if let Err(lost) = &reuse
+        && links::open_circles(&src, read, lost, &mut circles_opened)
+    {
+        warnings.push(links::OPENED.into());
+    }
+    let src = circles_opened.apply(&src);
+    let opened = match &src {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(opened) => Some(parse(opened)?),
+    };
+    let (read, spent, reuse) = match &opened {
+        Some(opened) => {
+            let spent = budget::check(opened, budget::Cost::limits(), usize::MAX)?;
+            (opened, spent, circles::measure(opened))
+        }
+        None => (read, spent, reuse),
+    };
+    let spent = spent.add(budget::moves_left_out(moves, read));
+    let reuse = reuse.map_err(|_| SvgError::EndlessLinks)?;
     let once = circles::Usage::ONCE;
     let spent = spent.add(reuse.cost(spent.elements, once)).conversions_within(vectorcraft_render::installed_memory())?;
     let files = found.files;

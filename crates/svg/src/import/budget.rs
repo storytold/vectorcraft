@@ -208,15 +208,21 @@ pub(super) fn is_part(n: &XNode) -> bool {
     svg_name(*n).is_some_and(|name| name != "style")
 }
 
-/// The link of `n`, as usvg reads it: its `href`, else its `xlink:href`, whichever comes first.
-pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`,
+/// whichever comes first.
+pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
-    given(None).or_else(|| given(Some(XLINK_NS))).map(|a| a.value())
+    given(None).or_else(|| given(Some(XLINK_NS)))
 }
 
-/// The id `<use>` `u` refers to, as usvg reads it.
-pub(super) fn shown_id<'a>(u: XNode<'a, '_>) -> Option<&'a str> {
-    Some(svgtypes::IRI::from_str(link_of(u)?).ok()?.0)
+/// The link of `n`, as usvg reads it.
+pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    link(n).map(|a| a.value())
+}
+
+/// The id the link of `n` refers to, as usvg reads it.
+pub(super) fn shown_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    Some(svgtypes::IRI::from_str(link_of(n)?).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
