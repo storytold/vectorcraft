@@ -9079,7 +9079,8 @@ not included.
 `help.whatsNew {}` opens What's New, a list of the main new features of the version that runs, and
 returns `{open: true}`. Help › What's New…, the bell in the application bar and the button on the
 Home screen run it. Each entry has a picture, a name and one line about the feature. Show Me closes
-the list and opens the feature: its panel, its dialog, or Preferences at its setting. The entry of a
+the list and opens the feature: its panel, its dialog, or Preferences at its setting. It ends
+Presentation Mode first, and opens a panel that is minimized to its title bar. The entry of a
 setting that is off by default has a Turn On switch, which sets it as `prefs.set` does, and an Off or
 On mark.
 

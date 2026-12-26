@@ -69,6 +69,18 @@ fn show_me_opens_a_minimized_panel() {
     }
 }
 
+/// Presentation Mode shows no panels, so Show Me ends it.
+#[test]
+fn show_me_ends_presentation_mode() {
+    for (shows, id) in [(Shows::Panel(panels::path_length::ID), panels::path_length::ID), (Shows::Command("ui.threeDMaterials"), panels::three_d::ID)]
+    {
+        let mut app = app();
+        app.ui.screen_mode = 3;
+        assert!(show_me(&mut app, shows).is_ok(), "{id}");
+        assert!(panel_docking::panel_body_shown(&app, id), "{id}");
+    }
+}
+
 #[test]
 fn show_me_opens_preferences_at_the_settings_page() {
     let mut panel = list_of(app());

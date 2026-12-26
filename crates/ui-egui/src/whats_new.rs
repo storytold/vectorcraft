@@ -63,7 +63,12 @@ const FEATURES: &[Feature] = &[
     Feature {
         id: "0.28.fontsPanel",
         name: tl_later!("Fonts Panel"),
-        line: tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app."),
+        // The web build installs no fonts.
+        line: if cfg!(target_arch = "wasm32") {
+            tl_later!("Browse free fonts with your own text as the sample.")
+        } else {
+            tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app.")
+        },
         light: include_bytes!("../../../assets/whats-new/fonts-panel-light.png"),
         dark: include_bytes!("../../../assets/whats-new/fonts-panel-dark.png"),
         shows: Shows::Panel(panels::FONTS_ID),
@@ -160,8 +165,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Opens what `shows` names.
+/// Opens what `shows` names. Presentation Mode, which shows no panels and no status bar, ends first.
 fn show_me(app: &mut VectorcraftApp, shows: Shows) -> Result<Value, String> {
+    if app.ui.screen_mode >= 3 {
+        app.run("view.screenMode", json!({"mode": 0}))?;
+    }
     match shows {
         Shows::Command(id) => app.run(id, json!({})),
         Shows::Panel(id) => panel_docking::reveal_tool_panel(app, id),
