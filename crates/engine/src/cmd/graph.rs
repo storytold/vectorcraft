@@ -51,6 +51,8 @@ pub use generate::calculated_axes;
 use generate::generate;
 pub(crate) use labels::each_kept_paint;
 pub(crate) use labels::{kept_line_rows, line_slot};
+#[cfg(test)]
+pub(crate) use series::SERIES_COUNT_SCANS;
 pub(crate) use series::{
     LabelTextChange, RowWrites, SeriesBands, SeriesCounts, capture_fold_angle, capture_label_anti_alias, capture_label_changes,
     capture_label_kind_rows, capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes, capture_label_paragraphs,
@@ -62,8 +64,6 @@ pub(crate) use series::{
     recolor_with_wedge_labels, rows_showing_series_paint, series_group_marks, series_group_marks_where, series_groups_among, series_marks_in,
     series_object_opacity_differs, shown_paint, shown_stroke_style, wedge_shades, without_bands,
 };
-#[cfg(test)]
-pub(crate) use series::SERIES_COUNT_SCANS;
 #[cfg(test)]
 use series::{WEDGE_BUDGET, default_series_color, legend_on_dark};
 

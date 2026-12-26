@@ -1165,11 +1165,9 @@ fn removing_roles_reports_no_storage_change_when_the_final_stroke_matches() {
 /// one for a scatter or radar series.
 #[test]
 fn each_band_of_a_filled_lines_series_is_told_from_its_markers() {
-    for (ty, csv, bands, parts) in [
-        ("line", ",a\nQ1,1\nQ2,2\nQ3,\nQ4,3\nQ5,4", 2, 7),
-        ("radar", ",a\nQ1,1\nQ2,2\nQ3,3", 1, 5),
-        ("scatter", "y,x\n1,1\n2,2\n3,3", 1, 5),
-    ] {
+    for (ty, csv, bands, parts) in
+        [("line", ",a\nQ1,1\nQ2,2\nQ3,\nQ4,3\nQ5,4", 2, 7), ("radar", ",a\nQ1,1\nQ2,2\nQ3,3", 1, 5), ("scatter", "y,x\n1,1\n2,2\n3,3", 1, 5)]
+    {
         let mut s = session("cmyk");
         let p = json!({"type": ty, "x": 100, "y": 50, "width": 300, "height": 200, "csv": csv});
         let id = id_of(&s.execute("graph.create", &p).unwrap());

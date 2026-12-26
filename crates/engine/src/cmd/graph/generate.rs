@@ -9,8 +9,8 @@ use super::labels::{
 };
 use super::markers::{MARKER_BUDGET, marker_cost, marker_designs};
 use super::series::{
-    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_fold_angle, with_series_gradients, with_series_group_opacity,
-    with_series_opacity, with_series_overprint,
+    picks_legend_fill, series_marks, series_stroke_style, style_series_path, with_series_fold_angle, with_series_gradients,
+    with_series_group_opacity, with_series_opacity, with_series_overprint,
 };
 use super::{
     Arc, BezPath, Document, GraphKind, GraphSpec, Justify, Node, NodeKind, Paint, PathData, Point, Rect, TickLength, ValueAxisSide, default_white,
