@@ -774,8 +774,9 @@ impl Writer<'_> {
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's type and its masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
-            // The styles that hold its type's patterns place them in this art's space.
-            std::mem::take(&mut self.texts.links),
+            // The styles that hold its type's patterns place them in this art's space, and its type is at
+            // its own size on a large canvas too.
+            (std::mem::take(&mut self.texts.links), std::mem::replace(&mut self.texts.canvas_scale, 1.0)),
         );
         // The matrices of gradients, instances and type's patterns are written about the canvas point
         // of art space's origin, y up; `Bg` places a gradient on the art as it lies in the symbol's space.
@@ -861,7 +862,7 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
-            self.texts.links,
+            (self.texts.links, self.texts.canvas_scale),
         ) = saved;
         self.doc = page_doc;
         (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;

@@ -1550,8 +1550,9 @@ pub(in crate::ai_editing) struct TextDoc {
     para_sheets: ParaSheets,
     /// The character styles type is written in ([`Self::set_char_styles`]).
     char_sheets: CharSheets,
-    /// Points of the document to a point of the canvas: 10 on a large canvas, else 1.
-    canvas_scale: f64,
+    /// Points of the document to a point of the space type is written in: 10 on a large canvas, else
+    /// 1, as in a symbol's art ([`super::Writer::define_symbol`]).
+    pub(super) canvas_scale: f64,
 }
 
 /// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.

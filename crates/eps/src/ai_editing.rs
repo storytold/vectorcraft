@@ -183,8 +183,9 @@
 //!   Type on the layers, or in a symbol's art outside its opacity masks, with fills, strokes or live
 //!   effects of its own, or linked to a graphic style, is written the same way: its outlines as the
 //!   drawn look, then its text object on `%_` lines. On a large canvas the objects on the layers and in
-//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, but the
-//!   objects in the definitions of symbols and patterns have none. The styles are written in a
+//!   their opacity masks have art styles, their strokes and effects at the canvas's scale, and type
+//!   in a symbol's definition has one at the symbol's own size, but the objects in the opacity masks of
+//!   the definitions of symbols and patterns have none. The styles are written in a
 //!   non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
@@ -242,8 +243,8 @@
 //! artboards together are centered; each artboard's `RulerOrigin` is its top-left corner there, and
 //! `%AI3_TemplateBox` holds the canvas's center in art space. What the form above can't hold is written as plain filled and stroked paths, each such
 //! loss a warning: type the text document can't hold (threaded in opacity masks or there with
-//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles,
-//! large-canvas symbols and art cut to a clipping object, mirrored, turned or unevenly scaled area type
+//! attributes the text document doesn't hold, in the opacity masks of symbols' art, in pattern tiles
+//! and in art cut to a clipping object, mirrored, turned or unevenly scaled area type
 //! and type on a path, inline graphics, ruby, gradient paint, paint of a pattern that can't be written
 //! as a pattern, an appearance of its own that no art style holds or
 //! that is on type in perspective, a graph, an envelope, an opacity mask or an instance written as its symbol's art, a thread with
@@ -293,7 +294,7 @@
 //! large or too small, opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and, on
-//! a large canvas, every brush and the art styles in symbols and patterns, are left out; art past
+//! a large canvas, every brush and the art styles in the opacity masks of symbols and patterns, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -560,16 +561,12 @@ fn export_held_inner(
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     // The objects that may keep their effects in an art style, as they are before baking. On a large
-    // canvas those of the layers and of their opacity masks do, at the canvas's scale; those in the
-    // definitions of symbols and patterns don't.
+    // canvas those of the layers and of their opacity masks do, at the canvas's scale, and the type of
+    // symbols, at its own size; those in the opacity masks of symbols and patterns don't.
     let applied_groups = writer::applied_groups(doc, scale == 1.0);
     let mut styled = writer::styled_objects(doc);
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
-    let definition_styles = !symbol_styled.is_empty() || !pattern_styled.is_empty();
-    if scale != 1.0 {
-        symbol_styled.clear();
-        pattern_styled.clear();
-    }
+    let styles_left_out = scale != 1.0 && writer::leave_out_masks(doc, &mut symbol_styled, &mut pattern_styled);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -668,7 +665,7 @@ fn export_held_inner(
     w.styled = styled.clone();
     (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
     w.panel_styles(own_styles);
-    if scale != 1.0 && definition_styles {
+    if styles_left_out {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
     if keep_wraps {

@@ -9,8 +9,8 @@ use super::slots::{
     TEXT_LEFT_OUT, TYPE_LEFT_OUT, box_with_line, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
 };
 use super::symbol_type::{
-    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type, take_symbol_type,
-    without_instance_type,
+    InstanceType, SYMBOL_TYPE_SHARED_PAGE, SymbolSpace, SymbolType, shows_instance_type, symbol_objects, symbol_type_made, symbols_hold_type,
+    take_symbol_type, without_instance_type,
 };
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
@@ -306,7 +306,8 @@ fn type_all_made(structure: &Structure, data: &[u8], text: &mut ReadText) -> boo
     let mut read = StoryReads::of(Some(texts));
     let template = structure.template.map(|t| ((t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0));
     // The symbols' type is made too: the page isn't there to draw it.
-    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, &structure.slot_frames, template) else { return false };
+    let space = SymbolSpace { frames: &structure.slot_frames, template, scale: structure.symbol_scale };
+    let Some(symbol_text) = symbol_type_made(&structure.doc, &mut read, space) else { return false };
     let places = MaskPlaces { own: &structure.slot_frames, scanned: &scanned, template, to_doc: structure.to_doc };
     // Each slot needs its story, and the layers, symbols and masks share the text limit.
     let Some(text_left) = MAX_TEXT.checked_sub(read.size_of_all(&infos).saturating_add(symbol_text)) else { return false };
@@ -545,6 +546,7 @@ pub(super) fn build_weighing(
         page_widths,
         canvas_scale,
         symbols_own_size,
+        symbol_scale,
         symbol_guides,
         template_layers_flagged: _,
         xml_ids,
@@ -722,7 +724,7 @@ pub(super) fn build_weighing(
     let SymbolType { size: symbol_text, instances, removed: symbol_shown, made: symbol_made, filled: symbol_filled } = take_symbol_type(
         &mut doc,
         &mut read,
-        (&slot_frames, center),
+        SymbolSpace { frames: &slot_frames, template: center, scale: symbol_scale },
         &slot_names,
         [(&mut shown, none_shown), (&mut hidden, no_slots)],
         &mut page_fonts,
@@ -971,12 +973,15 @@ pub(super) fn build_weighing(
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
         let kept = kept.chain(in_masks.iter().copied());
-        // The symbols' type is made without the art's scale, which the styles are defined at.
+        // The symbols' type is made at their own scale, and the styles are defined at the art's. On a
+        // large canvas VectorCraft wrote, whose symbols are at their own size, the styles are in the
+        // units of the canvas whatever type in a symbol they set.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| {
+        let styles_of_symbols = !(symbols_own_size && canvas_scale != 1.0);
+        let in_symbols = symbol_made.iter().filter(|_| styles_of_symbols).filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &in_symbols.get(id)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)? / scale, &**t))
+            Some((read.own_scale(*story, *frame)? * symbol_scale / scale, &**t))
         });
         let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);

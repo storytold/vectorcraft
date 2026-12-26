@@ -305,6 +305,9 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// How many times its size in the data the symbols' art is, which the importer makes the type in
+    /// it at: a Large Canvas copy's scale, else 1.
+    pub symbol_scale: f64,
     /// The symbols whose 9-slice guides are on, by name, with their grids: the importer gives them
     /// their guides once the type in their art is made ([`crate::symbol_guides::settle`]).
     pub symbol_guides: Vec<(String, Option<crate::symbol_guides::Grid>)>,

@@ -135,7 +135,9 @@ pub(super) fn resource(name: &str, own: &Attributes, attributes: u32, based_on: 
 /// a large canvas file has type in the canvas's units, drawn larger by its matrix, and the named
 /// styles that type is in are in those units too. Such type has the canvas's scale in its matrix and
 /// type made at the document's size has none, so type scaled by neither (scaled by its matrix since)
-/// doesn't say which of the two its styles are.
+/// doesn't say which of the two its styles are. Type in a symbol's art is written at its own size, and
+/// keeps the lengths in which that differs from its styles: it doesn't change their scale, neither here
+/// nor in the reader.
 pub(super) struct StyleScales {
     canvas: f64,
     /// The name of the Normal style of these styles.

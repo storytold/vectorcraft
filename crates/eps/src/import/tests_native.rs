@@ -2334,6 +2334,82 @@ fn type_in_a_symbols_art_comes_in_in_the_symbol() {
     assert!(!read && w.iter().any(|w| w.contains("outlines")), "{w:?}");
 }
 
+/// The type in the symbols of a Large Canvas copy is made at its art's scale, as the layers' type is,
+/// whether the file gives that scale before the symbols' definitions or after them: ten times the
+/// size, place and frame it has in the data.
+#[test]
+fn type_in_a_large_canvas_symbol_is_made_at_the_arts_scale() {
+    let spare = layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let layers = layer("Back", true, &square(10, 10)) + &spare;
+    let defs = typed_symbol_defs();
+    let scale = "%AI24_LargeCanvasScale: 10\n";
+    let text = symbol_text_document(false);
+    for (what, art) in [
+        ("before the definitions", native_with_text(&format!("{scale}{defs}{layers}"), &text)),
+        ("after the definitions", native_with_text(&format!("{defs}{scale}{layers}"), &text)),
+    ] {
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{what}: {notes:?}");
+        let mut texts = vec![];
+        symbol_texts(&d.symbols[0].art, &mut texts);
+        let [point, area] = &texts[..] else { panic!("{what}: {notes:?}") };
+        assert_eq!((point.plain_text(), area.plain_text()), ("Point".into(), "Area type".into()), "{what}");
+        assert_eq!([point, area].map(|t| t.runs[0].style.size), [80.0, 80.0], "{what}");
+        let [a, .., e, f] = point.xf.as_coeffs();
+        assert!((a - 1.0).abs() < 1e-6 && (e - 50.0).abs() < 1e-6 && (f - 120.0).abs() < 1e-6, "{what}: {:?}", point.xf);
+        let vectorcraft_doc::TextKind::Area { frame } = &area.kind else { panic!("{what}: {:?}", area.kind) };
+        let b = area.xf.transform_rect_bbox(frame.bounds().unwrap());
+        assert!(
+            (b.x0 - 100.0).abs() < 1e-6 && (b.y0 - 200.0).abs() < 1e-6 && (b.x1 - 500.0).abs() < 1e-6 && (b.y1 - 400.0).abs() < 1e-6,
+            "{what}: {b:?}"
+        );
+        // The square beside them is as much larger.
+        let square = d.symbols[0].art.children().unwrap()[0].geometric_bounds().unwrap();
+        assert!((square.width() - 40.0).abs() < 1e-6, "{what}: {square:?}");
+    }
+}
+
+/// Type in a symbol that the large canvas scale takes past the coordinates or the longest gutter a
+/// document has leaves the file's layers unread. The same type is read where the data is at its own
+/// size.
+#[test]
+fn type_in_a_large_canvas_symbol_past_the_ranges_is_not_read() {
+    let spare = layer("Spare", false, "/SymbolInstance :\n(Outer) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10)) + &spare;
+    for (from, to) in [("1 0 0 1 5 12 ]", "1 0 0 1 800000 12 ]"), ("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>")] {
+        let plain = symbol_text_document(false);
+        let text = plain.replacen(from, to, 1);
+        assert_ne!(text, plain, "{to}");
+        let (d, notes) = crate::ai_alone(&private(&native_with_text(&body, &text))).unwrap();
+        assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{to}: {notes:?}");
+        let e = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).err().unwrap_or_default();
+        assert!(e.contains("large canvas scale"), "{to}: {e}");
+    }
+}
+
+/// A gutter that reaches the document's limit at the canvas scale is kept.
+#[test]
+fn a_large_canvas_symbols_gutter_at_the_limit_is_read() {
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10));
+    let text = symbol_text_document(false).replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1000 >>", 1);
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+    assert_eq!(symbol_names(&d), ["Tag", "Outer", "Dot"], "{notes:?}");
+    let mut texts = vec![];
+    symbol_texts(&d.symbols[0].art, &mut texts);
+    assert!(texts.iter().any(|t| t.plain_text() == "Area type" && t.area.gutter == 10_000.0), "{notes:?}");
+}
+
+/// The layers and other definitions stay when they place neither the unread symbol nor its users.
+#[test]
+fn unused_large_canvas_symbol_type_past_the_ranges_is_left_out() {
+    let body = typed_symbol_defs() + &layer("Back", true, &square(10, 10));
+    let text = symbol_text_document(false).replacen("/2 << /0 1 >>", "/2 << /0 1 /4 2 /8 1200 >>", 1);
+    let (d, notes) = crate::ai_alone(&private(&native_with_text(&format!("%AI24_LargeCanvasScale: 10\n{body}"), &text))).unwrap();
+    assert_eq!(names(&d), ["Back"], "{notes:?}");
+    assert_eq!(symbol_names(&d), ["Dot"], "{notes:?}");
+    assert!(notes.iter().any(|n| n == "symbols that couldn't be read were left out"), "{notes:?}");
+}
+
 /// The name of a text slot in a symbol's art goes on the text made for that slot.
 #[test]
 fn named_text_in_a_symbols_art_keeps_its_name() {
@@ -4951,29 +5027,30 @@ fn heading_type_at_scales(stories: &[(f64, &str)]) -> (Vec<vectorcraft_doc::Text
 
 /// A paragraph style that only type in a symbol's art links is defined at the scale that type has in
 /// the symbol, so the linked paragraph has no overrides. In a large canvas file VectorCraft wrote,
-/// whose symbols are at their own size, the canvas's scale isn't part of it.
+/// whose symbols are at their own size, the style is in the units of the canvas, ten times as large,
+/// and the paragraph keeps its own values.
 #[test]
 fn paragraph_styles_follow_the_scale_of_a_symbols_type() {
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Typed", &text_object(0), 5));
     let layers = layer("Back", true, &square(10, 10))
         + &layer("Spare", false, "/SymbolInstance :\n(Typed) /SymbolRef ,\n1 0 0 -1 20 50 /RTransformMatrix\n;\n9 () XW\n");
-    let check = |d: &Document, space: (f64, f64), what: &str| {
+    let check = |d: &Document, defined: f64, what: &str| {
         let mut texts = vec![];
         symbol_texts(&d.symbols[0].art, &mut texts);
         assert_eq!(texts.len(), 1, "{what}");
         let para = &texts[0].para;
-        assert_eq!((para.left_indent, para.space_before), space, "{what}");
+        assert_eq!((para.left_indent, para.space_before), (16.0, 6.0), "{what}");
         let heading = d.para_styles.iter().find(|s| s.name == "Heading").expect("Heading is in the catalog");
-        assert_eq!(heading.attrs, set_by_heading(para.left_indent), "{what}");
+        assert_eq!(heading.attrs, set_by_heading(defined), "{what}");
     };
     let art = native_with_text(&format!("{defs}{layers}"), &heading_document(&[(2.0, "Styled\r")]));
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
-    check(&r.document, (16.0, 6.0), "a frame at twice its size");
+    check(&r.document, 16.0, "a frame at twice its size");
     let head = format!("%%Creator: {}\n%AI24_LargeCanvasScale: 10\n%%BoundingBox", crate::ai_editing::CREATOR_TEXT);
     let large = art.replacen("%%BoundingBox", &head, 1);
     let (d, notes) = crate::ai_alone(&private(&large)).unwrap();
     assert!(d.artboards[0].rect.width() > 900.0, "the art is at the large canvas scale: {notes:?}");
-    check(&d, (16.0, 6.0), "a large canvas file");
+    check(&d, 80.0, "a large canvas file");
 }
 
 /// A paragraph style that only type in an opacity mask links is defined at that type's scale, so the

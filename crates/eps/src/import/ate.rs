@@ -484,6 +484,11 @@ struct AreaFrame {
 /// the text document, and again in document points once scaled.
 const MAX_AREA_LENGTH: f64 = 10_000.0;
 
+/// Whether an area length fits the document at its current scale.
+pub(super) fn area_length_fits(length: f64) -> bool {
+    length <= MAX_AREA_LENGTH
+}
+
 impl AreaFrame {
     /// The options frame data `carries` keeps.
     fn read(carries: &Val) -> AreaFrame {
@@ -2386,6 +2391,17 @@ impl Story {
     /// when no text object is made from that frame.
     pub(super) fn own_scale(&self, frame: usize) -> Option<f64> {
         frame_turn(self.frames.get(frame)?, frame > 0).map(|(scale, _)| scale)
+    }
+
+    /// Do the area's gutters and first baseline minimum fit at the frame's scale in the document?
+    pub(super) fn area_lengths_fit(&self, frame: usize, to_doc: Affine) -> bool {
+        let Some(FrameKind::Area(_, options, _)) = self.frames.get(frame) else { return true };
+        let Some(scale) = self.own_scale(frame) else { return true };
+        let scale = scale * art_scale(to_doc);
+        [options.column_gutter, options.row_gutter, options.first_baseline.map(|(_, min)| min)]
+            .into_iter()
+            .flatten()
+            .all(|length| area_length_fits(length * scale))
     }
 
     /// [`Self::node`]; with `blank_frame`, a blank story in an area frame or on a path is made too.

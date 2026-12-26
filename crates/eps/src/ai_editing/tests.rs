@@ -13138,17 +13138,145 @@ fn type_on_a_large_canvas_keeps_its_appearance_at_its_size() {
     }
 }
 
-/// On a large canvas, type with a stroke of its own in a symbol's art, and in the instance written as
-/// that art, is still written as its outlines, with the warnings about type and about styles there.
+/// `doc` with a square in place of the objects on its first layer, on an ordinary canvas and on a
+/// large one: its symbols are written without an instance of them.
+fn unplaced_on_both_canvases(mut doc: Document) -> [(&'static str, Document); 2] {
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
+    let one = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), LEAF);
+    put(&mut doc, one);
+    [("ordinary canvas", doc.clone()), ("large canvas", on_large_canvas(doc))]
+}
+
+/// `doc` written, then read back from the editing data alone and beside a page that draws it.
+fn read_back_both_ways(doc: &Document) -> [(&'static str, Document); 2] {
+    let (p, _) = private_data(doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, doc.clone(), vec![], false, false, 1.0).unwrap();
+    assert!(layers, "{notes:?}");
+    [("alone", read_back(doc)), ("beside its page", beside)]
+}
+
+/// Type with fills, strokes and live effects of its own in a symbol's art is written as type with an
+/// art style on a large canvas as on an ordinary one, without a warning, and comes back at its size
+/// with its strokes and effects at theirs.
 #[test]
-fn type_in_a_symbol_of_a_large_canvas_is_written_as_its_outlines() {
+fn type_in_a_symbol_of_a_large_canvas_keeps_its_appearance_at_its_size() {
+    for (canvas, doc) in unplaced_on_both_canvases(layer_as_symbol(type_with_appearances(), true)) {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{canvas}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert_eq!(text.contains("%AI24_LargeCanvasScale: 10\n"), canvas == "large canvas", "{text}");
+        assert_eq!(text.matches("/AI11Text :").count(), 5, "{canvas}: {text}");
+        assert_eq!(text.matches("\n1 (Anon ").count(), 5, "{canvas}: {text}");
+        for (how, back) in read_back_both_ways(&doc) {
+            assert_eq!(back.symbols.len(), 1, "{canvas}, {how}");
+            same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), &format!("{canvas}, {how}"));
+        }
+    }
+}
+
+/// An instance on the layers of a large canvas is written as its symbol's art, where type with an
+/// appearance of its own is outlined with a warning. The symbol's own type is still type, and there is
+/// no warning about art styles.
+#[test]
+fn an_instance_on_a_large_canvas_leaves_its_symbols_type_as_type() {
     let doc = on_large_canvas(layer_as_symbol(type_with_appearances(), true));
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    for warning in [writer::TYPE, writer::LARGE_CANVAS_STYLES] {
-        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    same_styled_type(&symbol_as_layer(&back), &symbol_as_layer(&doc), "the symbol");
+}
+
+/// Point type, area type and type on a path in a symbol's art keep their sizes, spacing, frames and
+/// places on a large canvas as on an ordinary one, in a named character style, which keeps its size,
+/// also when type on the layers is in it.
+#[test]
+fn a_symbols_type_keeps_its_lengths_on_a_large_canvas() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject};
+    let set = CharStyle {
+        style_name: Some("Small".into()),
+        leading: Some(20.0),
+        tracking: 50.0,
+        baseline_shift: 2.0,
+        ..style(16.0, Color::BLACK)
+    };
+    let mut doc = one_swatch_document(300.0, 200.0);
+    doc.char_styles = in_character_styles((300.0, 200.0), &[("Small", json!({"size": 16.0}))], vec![]).char_styles;
+    let kinds = [
+        TextKind::Point,
+        TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 60.0, 140.0, 100.0)) },
+        TextKind::OnPath { path: shapes::line((160.0, 100.0).into(), (280.0, 80.0).into()), start: 0.0, end: None },
+    ];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 30.0), "Sized", set.clone());
+        if !matches!(kind, TextKind::Point) {
+            t.xf = Affine::IDENTITY;
+        }
+        t.kind = kind;
+        t.set_paragraph_styles(vec![ParaStyle { left_indent: 6.0, first_line_indent: 3.0, space_after: 5.0, ..ParaStyle::default() }]);
+        let n = named(text_node(&mut doc, t), &format!("Sized {i}"));
+        put(&mut doc, n);
     }
-    let text = program(&doc);
-    assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "{text}");
+    for (canvas, mut doc) in unplaced_on_both_canvases(layer_as_symbol(doc, true)) {
+        for shared in [false, true] {
+            if shared {
+                let n = text_node(&mut doc, TextObject::point(craft_geom::Point::new(50.0, 90.0), "Beside", set.clone()));
+                put(&mut doc, n);
+            }
+            let what = format!("{canvas}, the style shared: {shared}");
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.is_empty(), "{what}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            assert_eq!(back.symbols.len(), 1, "{what}");
+            let got = symbol_as_layer(&back);
+            same_lines(&type_lines(&got), &type_lines(&symbol_as_layer(&doc)));
+            assert_eq!(character_style_number(&back, "Small", "size"), r3(16.0), "{what}");
+            let mut linked = 0;
+            got.walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    linked += usize::from(t.runs[0].style.style_name.as_deref() == Some("Small"));
+                }
+            });
+            assert_eq!(linked, 3, "{what}");
+        }
+    }
+}
+
+/// A dynamic symbol that holds type, placed in another symbol's art by an instance that changes the
+/// fill of the type, is written with its type and that change on a large canvas as on an ordinary
+/// one.
+#[test]
+fn a_nested_dynamic_symbols_type_and_its_changes_are_kept_on_a_large_canvas() {
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let word = label(&mut doc, 5.0, 40.0, "Word");
+    let base = square(&mut doc, Rect::new(0.0, 45.0, 40.0, 50.0), LEAF);
+    let art = group(&mut doc, vec![word, base], false);
+    doc.symbols.push(Symbol { dynamic: true, name: "Leaf".into(), art: Arc::new(art) });
+    let mut placed = instance(&mut doc, "Leaf", Affine::translate((10.0, 10.0)));
+    placed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![0], fill: Some(red.clone()), ..Default::default() }];
+    let bar = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 5.0), LEAF);
+    let art = group(&mut doc, vec![bar, placed], false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    for (canvas, doc) in unplaced_on_both_canvases(doc) {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::SYMBOL_CHANGES], "{canvas}");
+        let back = read_back(&doc);
+        let find = |name: &str| back.symbols.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{canvas}: {name}"));
+        assert!(find("Leaf").dynamic, "{canvas}");
+        let mut leaf = back.clone();
+        leaf.layers = vec![find("Leaf").art.clone()];
+        assert_eq!(first_type(&leaf).plain_text(), "Word", "{canvas}");
+        assert_eq!(r3(first_type(&leaf).runs[0].style.size), r3(18.0), "{canvas}");
+        let outer = find("Outer").art.children().unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &outer[1].kind else { panic!("{canvas}: {:?}", outer[1]) };
+        assert_eq!(symbol, "Leaf", "{canvas}");
+        let [change] = &outer[1].extras().symbol_overrides[..] else { panic!("{canvas}: {:?}", outer[1]) };
+        assert_eq!(change.path, [0], "{canvas}");
+        assert_eq!(change.fill, Some(red.clone()), "{canvas}");
+    }
 }
 
 /// Type linked to a graphic style names it and comes back linked. Type whose appearance is no

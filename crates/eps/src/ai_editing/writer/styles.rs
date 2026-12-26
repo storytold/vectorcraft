@@ -27,7 +27,7 @@ use super::{ImageEffects, Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::ps;
 
-pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, type in symbols, objects in the opacity masks of symbols and patterns, and objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
+pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, objects in the opacity masks of symbols and patterns, and objects whose appearance the editing data can't hold at the canvas's scale are written without an art style: their geometry effects are applied to the artwork, where they can no longer be edited, and their other effects are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
@@ -80,6 +80,29 @@ pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<Str
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, |_| false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();
     (symbols.filter(kept).collect(), patterns.filter(kept).collect())
+}
+
+/// Takes the objects of the opacity masks' art out of the [`styled_definitions`] `symbols` and
+/// `patterns` of `doc`, which leaves the type in the symbols' own art. Whether there were any.
+pub(in crate::ai_editing) fn leave_out_masks(
+    doc: &Document,
+    symbols: &mut BTreeMap<String, StyledMap>,
+    patterns: &mut BTreeMap<String, StyledMap>,
+) -> bool {
+    let mut left_out = !patterns.is_empty();
+    patterns.clear();
+    for s in &doc.symbols {
+        let Some(styled) = symbols.get_mut(&s.name) else { continue };
+        let mut own = HashSet::new();
+        crate::symbol_guides::definition_art(doc, s).walk(&mut |n| {
+            own.insert(n.id);
+        });
+        let all = styled.len();
+        styled.retain(|id, _| own.contains(id));
+        left_out |= styled.len() < all;
+    }
+    symbols.retain(|_, styled| !styled.is_empty());
+    left_out
 }
 
 /// `n`, shown.
@@ -1606,10 +1629,9 @@ impl Writer<'_> {
     }
 
     /// Is the art being written that of a symbol's definition itself: not an opacity mask's in it, nor
-    /// art drawn for a live object or an instance in it, nor on a large canvas, whose symbols the reader
-    /// doesn't open with type in them?
+    /// art drawn for a live object or an instance in it?
     fn in_symbols_own_art(&self) -> bool {
-        self.in_symbol && self.symbols_live && self.hidden == 0 && self.nest == 1
+        self.in_symbol && self.hidden == 0 && self.nest == 1
     }
 
     /// Write `n` as type with its art style ([`Self::with_style`]) when it is type of its own in the art

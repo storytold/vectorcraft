@@ -10,6 +10,8 @@ pub(super) const TEXT_LEFT_OUT: &str = "text objects whose type couldn't be read
 /// The same for a file without a page to take shown type from.
 pub(super) const TYPE_LEFT_OUT: &str = "text objects of kinds VectorCraft doesn't read from the file's text document yet are left out";
 
+pub(super) const SYMBOLS_LEFT_OUT: &str = "symbols that couldn't be read were left out";
+
 pub(super) const ART_LEFT_OUT: &str = "hidden layers have art this can't read";
 
 /// The page's type that no text object takes, left out.
@@ -36,6 +38,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.starts_with(ai::WARPED_TYPE_DRAWN)
         || note.starts_with(ai::WARPED_TYPE_KEPT)
         || crate::import::is_graphic_style_tile_loss(note)
+        || note.ends_with(SYMBOLS_LEFT_OUT)
         || note == ai::TYPE_STYLE_UNREAD
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
