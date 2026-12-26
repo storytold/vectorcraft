@@ -121,9 +121,13 @@ pub(super) fn is_font_keyword(v: &str) -> bool {
 /// Whether a family of the list `families` is a keyword that CSS keeps for itself, without quotes: CSS then
 /// ignores the declaration (<https://www.w3.org/TR/css-fonts-4/#family-name-syntax>).
 fn names_css_wide_family(families: &str) -> bool {
-    let mut quote = None;
+    let (mut quote, mut escaped) = (None, false);
     let mut names = families.split(|c: char| {
+        if std::mem::take(&mut escaped) {
+            return false;
+        }
         match quote {
+            _ if c == '\\' => escaped = true,
             Some(q) if c == q => quote = None,
             None if matches!(c, '\'' | '"') => quote = Some(c),
             _ => {}
