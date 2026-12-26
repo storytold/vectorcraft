@@ -6488,7 +6488,8 @@ fn a_nested_compound_shapes_outline_takes_part_with_its_hole_filled() {
 
 /// The area a compound shape takes part as is the one its own effects leave: with a fill that paints
 /// only closed paths, the open outlines of Outline stay unfilled and the hole open, and a part of the
-/// area thinner than the precision of its Divide effect is gone.
+/// area thinner than the precision of its Divide effect is gone. Add after Outline closes the outlines,
+/// so the hole is filled.
 #[test]
 fn a_nested_compound_shape_takes_part_as_the_area_its_effects_leave() {
     let mut closed_only = framed_shape("pathfinder.outline", serde_json::json!({}));
@@ -6499,7 +6500,8 @@ fn a_nested_compound_shape_takes_part_as_the_area_its_effects_leave() {
     let mut thin =
         with_effect(Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), bar]), effect("pathfinder.divide", serde_json::json!({"precision": 1.0})));
     thin.extras_mut().compound_shape = true;
-    for (what, shape, want) in [("a fill of closed paths", closed_only, 800.0), ("a thin part", thin, 100.0)] {
+    let united = with_effect(closed_only.clone(), effect("pathfinder.add", serde_json::json!({})));
+    for (what, shape, want) in [("a fill of closed paths", closed_only, 800.0), ("closed outlines", united, 900.0), ("a thin part", thin, 100.0)] {
         let out = member_leaves(None, &shape, None);
         let [one] = &out[..] else { panic!("{what}: one path: {out:?}") };
         assert!((area(one) - want).abs() < 0.01, "{what}: {}, not {want}", area(one));

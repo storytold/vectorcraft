@@ -1448,16 +1448,20 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     if left.is_empty() {
         return false;
     }
-    // An area of one subpath has no hole to fill and no other part to lose.
-    let fills_open = |i: &AppearanceItem| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i);
-    let outlined = own_operations(n).any(|op| op == PathfinderOp::Outline);
-    if path.subpaths.len() > 1 && (!outlined || n.appearance.items.iter().any(fills_open)) {
-        let parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).collect();
-        let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-        let drawn = po::unite_all(&refs);
-        if !drawn.is_empty() {
-            *path = drawn;
-        }
+    let fills_open = n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i));
+    let closed = |p: &PathData| p.subpaths.iter().all(|sp| sp.closed);
+    let mut parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).filter(|(p, _)| fills_open || closed(p)).collect();
+    if let [(part, FillRule::NonZero)] = parts.as_mut_slice()
+        && closed(part)
+    {
+        *path = std::mem::take(part);
+        return true;
+    }
+    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
+    match po::try_unite_all(&refs) {
+        Ok(drawn) if !drawn.is_empty() => *path = drawn,
+        Ok(_) => {}
+        Err(_) => crate::note_incomplete_effect(),
     }
     true
 }
