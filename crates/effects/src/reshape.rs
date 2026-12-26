@@ -2540,10 +2540,12 @@ fn outline_text_art<E>(
         }
     }
     let mut g = Node::group(n.id, children);
-    let extras = g.extras_mut();
-    extras.type_outlines = true;
-    if row_raster {
-        extras.type_rows_below = frame_count..frame_count + below_count;
+    {
+        let mut extras = g.extras_mut();
+        extras.type_outlines = true;
+        if row_raster {
+            extras.type_rows_below = frame_count..frame_count + below_count;
+        }
     }
     Ok(Some(g))
 }
