@@ -145,7 +145,9 @@ impl TextDoc {
                 let (style, set, held) = self.char_defined(&base, &d.char_attrs, scales.scale(name));
                 let characters = || (CHARACTERS, dict(set.iter().map(copy).collect()));
                 let room = self.style_room(&dict(vec![characters()]), fonts);
-                lost |= !held || !room;
+                // A font record sets both the family and the style, so one given alone also sets the inherited other.
+                let fixes_font = d.char_attrs.contains_key("font_style") != d.char_attrs.contains_key("font_family");
+                lost |= !held || !room || fixes_font;
                 if room && !set.is_empty() {
                     self.para_sheets.0.give(at, characters());
                     own = set;

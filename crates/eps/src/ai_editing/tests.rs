@@ -11154,6 +11154,24 @@ fn paragraph_styles_come_back_with_the_character_attributes_they_give_type() {
     }
 }
 
+/// A paragraph style with a font family or a font style alone comes back with the inherited other set too, which the
+/// export reports.
+#[test]
+fn a_paragraph_style_with_half_a_font_reports_the_lost_inheritance() {
+    use serde_json::json;
+    let normal = vectorcraft_doc::CharStyle::default();
+    for (set, font) in [
+        (json!({"font_style": "Bold"}), [normal.font_family.as_str(), "Bold"]),
+        (json!({"font_family": normal.font_family}), [normal.font_family.as_str(), normal.font_style.as_str()]),
+    ] {
+        let line = vectorcraft_doc::TextRun::new("Line", style(12.0, Color::BLACK));
+        let doc = in_type_styles((200.0, 100.0), &[("Body", set.clone())], &[None], vec![line]);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::PARAGRAPH_STYLES], "{set}");
+        let attrs = type_attributes(&read_back(&doc), "Body");
+        assert_eq!([&attrs["font_family"], &attrs["font_style"]], font, "{set}");
+    }
+}
+
 /// A character style's attributes lie over those of the paragraph style, which come back under them,
 /// and a run over paragraphs in two styles keeps its look in both.
 #[test]
