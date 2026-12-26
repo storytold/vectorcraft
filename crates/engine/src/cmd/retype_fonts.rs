@@ -268,9 +268,8 @@ pub(super) fn rank_fonts(
             }
         }
         if reused && !letters.is_empty() {
-            let ordinary = more.iter().filter(|f| {
-                !found.covers_letters(f.id(), tolerance) && !index.faces().iter().any(|indexed| indexed.id() == f.id())
-            });
+            let indexed: BTreeSet<u32> = index.faces().iter().map(|f| f.id()).collect();
+            let ordinary = more.iter().filter(|f| !found.covers_letters(f.id(), tolerance) && !indexed.contains(&f.id()));
             let index = RetypeIndex::build_near_in(db, ordinary.cloned(), &wanted, &near, script);
             let _ = rank(letters, &mut ranked, |shape| super::traced_candidates(&[&index], shape, tolerance));
         }

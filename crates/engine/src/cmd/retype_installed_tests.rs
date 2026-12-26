@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Shape};
 use serde_json::json;
-use vectorcraft_text::retype::{Script, shape_key};
+use vectorcraft_text::retype::{RetypeIndex, Script, shape_key};
 use vectorcraft_text::{FontDb, FontFace};
 
 use super::{Limits, search, search_within};
@@ -1962,7 +1962,6 @@ fn a_partial_sample_counts_once_until_the_refit_finishes() {
 #[test]
 fn an_image_line_can_continue_in_a_face_with_cached_fits() {
     use super::super::{lookup_keys, near_in_face};
-    use vectorcraft_text::retype::RetypeIndex;
 
     if !crate::tests::in_own_process("cmd::retype::installed::tests::an_image_line_can_continue_in_a_face_with_cached_fits") {
         return;
@@ -2018,7 +2017,6 @@ fn an_image_line_can_continue_in_a_face_with_cached_fits() {
 #[test]
 fn a_letter_missed_by_an_installed_face_can_still_match_on_retry() {
     use super::super::{complete_installed_letters, match_installed_letters, matched_in_shared_faces};
-    use vectorcraft_text::retype::RetypeIndex;
 
     let pieces = slanted_letters("TT");
     let paths = paths(&pieces);
@@ -2094,9 +2092,8 @@ fn conversion_reuses_the_worker_scan_for_image_letters() {
     let found = run.run_in(db).unwrap();
     assert!(found.installed.scanned.contains(&face.id()));
     assert!(found.installed.faces.iter().any(|f| f.id() == face.id()));
-    assert!(found.installed.scanned.iter().any(|id| {
-        !cands.iter().any(|f| f.id() == *id) && !found.installed.faces.iter().any(|f| f.id() == *id)
-    }));
+    let known: BTreeSet<u32> = cands.iter().chain(&found.installed.faces).map(|f| f.id()).collect();
+    assert!(found.installed.scanned.iter().any(|id| !known.contains(id)));
     found.hand_in(&mut s);
 
     // Each additional loaded-font batch checks cancellation before it compares glyphs.

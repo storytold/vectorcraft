@@ -25142,7 +25142,7 @@ the pointer pans and zooms the view as before.
 match the group. `picked.group` is null for a marquee, and `picked` is null when no word was found.
 `retype.pick {at: [x, y]}` does what a click does, and `retype.pick {area: [x0, y0, x1, y1], installed?}` what a drag
 does; the control channel and scripts run the search at once. `retype.pick {area}` searches
-the installed fonts for the outlined shapes in the area, and not for the lettering of an image,
+the installed fonts for the outlined shapes and the image lettering in the area,
 unless `installed` is false, whatever the search that opened the mode had. `at` picks the smallest area around the point. Both or neither, a
 point outside every area, `installed` with `at`, and a pick outside the scan mode are errors that leave the list as it
 was. `retype.exitScan {}`, the panel's Exit button and Escape end the mode, and a search
