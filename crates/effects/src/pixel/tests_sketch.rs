@@ -242,6 +242,7 @@ fn conte_crayon_draws_the_shadows_black_and_the_highlights_white() {
     // The relief shades the paper but keeps it grey.
     let lit = run("sketch.conteCrayon", json!({}), &src, w, h);
     assert_ne!(lit, out);
+    assert_eq!(lit.as_chunks::<4>().0.len(), w * h);
     assert!(lit.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
 }
 

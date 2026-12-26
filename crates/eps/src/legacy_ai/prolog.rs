@@ -43,10 +43,11 @@ pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
 /// compound paths painted as one path, clipping groups, guides that don't print, layers that are
 /// hidden or don't print marking nothing, and images drawn from the samples on the comment lines
 /// that follow `XI` (an image mask's 0 bits in the fill color). Gradients fill with the colour set before them (the writer sets the first
-/// stop's), and type marks nothing: apps that read the format draw both. The page trailer's
+/// stop's), and type marks nothing: apps that read the format draw both. Pattern definitions, a graph's
+/// designs, are skipped. The page trailer's
 /// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
 pub(super) const PROLOG: &str = "%%BeginResource: procset VectorCraft_Legacy 1 0
-/VCLegacy 96 dict def
+/VCLegacy 128 dict def
 VCLegacy begin
 /bd {bind def} bind def
 % State: the fill and stroke colours (procedures that set them), their overprints, the fill rule,
@@ -77,8 +78,8 @@ VCLegacy begin
 /H {} bd /h {closepath} bd /W {/_w true def} bd
 /A {pop} bd
 /* {pop _g {newpath /_g false def} {/_g true def} ifelse} bd
-% Colours (5.4): fill and stroke colours, overprints; a custom colour as its CMYK equivalent at
-% its tint (tint 0 is the full colour).
+% Colours (5.4): fill and stroke colours, overprints; a CMYK custom colour as its CMYK equivalent
+% at its tint (tint 0 is the full colour).
 /g {/setgray load 2 array astore cvx /_fc exch def} bd
 /G {/setgray load 2 array astore cvx /_sc exch def} bd
 /k {/setcmykcolor load 5 array astore cvx /_fc exch def} bd
@@ -87,6 +88,9 @@ VCLegacy begin
 /XA {/setrgbcolor load 4 array astore cvx /_sc exch def} bd
 /_tint {1 exch sub /_t exch def pop 4 {_t mul 4 1 roll} repeat} bd
 /x {_tint k} bd /X {_tint K} bd
+% An RGB custom colour (type 1) at its tint, mixed toward white.
+/_rgbtint {pop 1 exch sub /_t exch def pop 3 {1 exch sub _t mul 1 exch sub 3 1 roll} repeat} bd
+/Xx {_rgbtint Xa} bd /XX {_rgbtint XA} bd
 /O {1 eq /_fo exch def} bd /R {1 eq /_so exch def} bd
 /w {setlinewidth} bd /J {setlinecap} bd /j {setlinejoin} bd /M {setmiterlimit} bd /d {setdash} bd
 % Gradients (3.5): definitions are skipped; an instance fills with the colour set before it
@@ -95,6 +99,8 @@ VCLegacy begin
 /Bb {gsave} bd /Bg {12 {pop} repeat} bd /Bh {pop pop pop pop} bd
 /BB {grestore _cp {0 gt {/_rs true def} if}
  {dup 2 eq {closepath} if 0 gt _on and {_stroke} if newpath} ifelse} bd
+% Patterns (3.4): a definition, whose layers are strings, is skipped.
+/@ {pop} bd /& {pop} bd /E {6 {pop} repeat} bd
 % Layers (9): a layer that is hidden or doesn't print marks nothing.
 /Lb {6 {pop} repeat exch pop exch pop 1 eq exch 1 eq and /_on exch def} bd
 /Ln {pop} bd /LB {/_on true def} bd
@@ -113,7 +119,7 @@ VCLegacy begin
 /To {pop} bd /Tp {7 {pop} repeat} bd /TP {} bd /TO {} bd
 /Tr {pop} bd /Tf {pop pop pop pop} bd /Ts {pop} bd /Tz {pop pop} bd /Tt {pop} bd /TA {pop} bd
 /Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /Tv {pop} bd /TY {pop} bd
-/Tk {pop pop} bd /T+ {} bd
+/Tk {pop pop} bd /T+ {} bd /Tg {pop} bd
 % The page trailer (3): annotatepage marks nothing.
 /annotatepage {} bd
 end

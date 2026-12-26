@@ -67,7 +67,7 @@ impl<'a, 'i> Links<'a, 'i> {
         }
         let mut links = Links::default();
         for n in elements(root) {
-            let (Some(kind), Some(id), Some((at, target))) = (kind(n), id(n), budget::link(n)) else { continue };
+            let (Some(kind), Some(id), Some(at), Some(target)) = (kind(n), id(n), budget::link(n), budget::shown_id(n)) else { continue };
             // usvg stops at a link of an element to itself.
             if id == target || named.get(id) != Some(&n) {
                 continue;

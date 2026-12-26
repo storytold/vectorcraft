@@ -23,7 +23,7 @@ use super::{Writer, Xy};
 use crate::ai_ops;
 use crate::ps;
 
-pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Tints and Shades or Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
+pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
 
 /// Most brushes written (the reader's limit).
 const MAX_BRUSHES: usize = 4096;
@@ -58,11 +58,28 @@ pub(super) struct Brushes {
     sections: usize,
     /// A brush of the document was left out.
     left_out: bool,
+    /// The art of one of them held more objects than there was room for.
+    pub lacked_objects: bool,
     /// How many objects were written with a brush on their stroke.
     pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
+}
+
+impl Brushes {
+    /// The reader's work comparing the colors of the paths checked so far
+    /// ([`crate::import::BrushesRead::compared`]).
+    pub fn compared(&self) -> usize {
+        self.read.as_ref().map_or(0, crate::import::BrushesRead::compared)
+    }
+
+    /// Give back that work past `compared` ([`crate::import::BrushesRead::compare_back`]).
+    pub fn compare_back(&mut self, compared: usize) {
+        if let Some(read) = &mut self.read {
+            read.compare_back(compared);
+        }
+    }
 }
 
 /// A number with at most six decimals, as brush parameters hold factors.
@@ -108,7 +125,8 @@ fn colorization_code(c: Colorization) -> Option<f64> {
     match c {
         Colorization::None => Some(0.0),
         Colorization::Tints => Some(1.0),
-        Colorization::TintsAndShades | Colorization::HueShift { .. } => None,
+        Colorization::TintsAndShades => Some(2.0),
+        Colorization::HueShift { .. } => None,
     }
 }
 
@@ -148,9 +166,9 @@ fn scatter_params(s: &Scatter, art: &str) -> Option<String> {
 
 /// An Art brush's settings as its parameters' numbers 2 to 15 give them and a brushed stroke's filter
 /// holds them ([`ART_SETTINGS`]): `None` for options the reader doesn't read (it reads an Art brush
-/// that runs its art from left to right without overlap, at a fixed width, in Tints or keeping its
-/// colors). The guides of Stretch Between Guides are the lengths of the art before the first and
-/// after the second, measured before the art is flipped along the path.
+/// that runs its art from left to right without overlap, at a fixed width, in Tints, in Tints and
+/// Shades or keeping its colors). The guides of Stretch Between Guides are the lengths of the art
+/// before the first and after the second, measured before the art is flipped along the path.
 fn art_settings(a: &ArtBrush) -> Option<[f64; 14]> {
     if a.direction != Direction::LeftToRight || a.width_mode.is_some() || a.overlap {
         return None;
@@ -206,12 +224,13 @@ const ART_SETTINGS: [(&str, &str); 14] = [
 ];
 
 /// An Art brush's parameters, its art the section `art`: `None` for options the reader doesn't read
-/// ([`art_settings`]).
-fn art_params(a: &ArtBrush, art: &str) -> Option<String> {
+/// ([`art_settings`]). The `newest` files have a field, `0 0`, that older versions' don't.
+fn art_params(a: &ArtBrush, art: &str, newest: bool) -> Option<String> {
     let settings = art_settings(a)?;
     let mut numbers = vec![1.0];
     numbers.extend(settings);
-    Some(format!("2 / {art}/ / / / / 0 0/ 5 0 0 0 /  {}", nums6(&numbers)))
+    let field = if newest { " 0 0/" } else { "" };
+    Some(format!("2 / {art}/ / / / /{field} 5 0 0 0 /  {}", nums6(&numbers)))
 }
 
 /// Most opacity masks in one another's art in a brush's art: a brush's art section writes its art
@@ -409,8 +428,8 @@ impl Writer<'_> {
         let (params, art) = match &b.kind {
             BrushKind::Calligraphic(c) => (calligraphic_params(c), None),
             BrushKind::Scatter(s) => (scatter_params(s, &section)?, Some((s.art.clone(), Affine::IDENTITY))),
-            BrushKind::Art(_) if self.v14 => return None,
-            BrushKind::Art(a) => (art_params(a, &section)?, Some((a.art.clone(), Affine::IDENTITY))),
+            BrushKind::Art(_) if !self.version.holds(15) => return None,
+            BrushKind::Art(a) => (art_params(a, &section, self.version.number().is_none())?, Some((a.art.clone(), Affine::IDENTITY))),
             BrushKind::Pattern(_) | BrushKind::Bristle(_) => return None,
         };
         let read_art = match &art {
@@ -457,9 +476,9 @@ impl Writer<'_> {
             // The art is the brush's own: not on `%_` lines, in a drawn look or in a symbol that
             // first uses the brush.
             (std::mem::take(&mut self.hidden), std::mem::take(&mut self.in_look), std::mem::take(&mut self.in_symbol)),
-            // The layers' objects written with art styles, by id: none of them is the brush's art,
-            // which may hold objects with the same ids.
-            std::mem::take(&mut self.styled),
+            // The document's objects written with art styles, and those warned about for their hidden
+            // members, by id: none of them is the brush's art, which may hold objects with the same ids.
+            (std::mem::take(&mut self.styled), std::mem::take(&mut self.applied_groups), std::mem::take(&mut self.hidden_moved)),
         );
         (self.to_art, self.grad_space, self.canvas, self.block_end) = (to_section, to_section, to_section, usize::MAX);
         self.state(false, false);
@@ -495,11 +514,13 @@ impl Writer<'_> {
             (self.clip, self.shown),
             (self.block_start, self.block_end),
             (self.hidden, self.in_look, self.in_symbol),
-            self.styled,
+            (self.styled, self.applied_groups, self.hidden_moved),
         ) = saved;
         let text = std::mem::replace(&mut self.body, body);
         if !std::mem::replace(&mut self.warnings, warnings).is_empty() {
             self.give_back(before, &text);
+            self.replaced_since(before);
+            self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
                 self.warn(super::OBJECT_LIMIT);
             }
@@ -516,7 +537,7 @@ impl Writer<'_> {
 
     /// The basic filter of stroke `st` with the brush it names: the brush's plug-in as the filter,
     /// its settings for the object, the stroke's style and the brush by name. `None` when the brush
-    /// isn't written live.
+    /// isn't written live, and for a Calligraphic stroke that follows its width points.
     pub(super) fn brush_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
         let name = st.brush.as_deref()?;
         self.brush_set();
@@ -526,7 +547,11 @@ impl Writer<'_> {
         }
         let ops = self.color_ops(&st.paint, true);
         let mut d = String::new();
-        let title = match &kind {
+        let filter = super::styles::plugin_filter(plugin, visible)?;
+        match &kind {
+            // The reader gives a Calligraphic stroke no width points, so one that follows them is
+            // written as it is drawn.
+            BrushKind::Calligraphic(_) if st.brush_uses_width_profile && st.profile.is_some() => return None,
             BrushKind::Calligraphic(c) => {
                 let modes = c.modes().map(code);
                 for (key, value, variation, mode) in [
@@ -539,19 +564,16 @@ impl Writer<'_> {
                     let _ = writeln!(d, "{} /Int ({key}DependsOn) ,", mode as i64);
                 }
                 d.push_str("0 /Int (AngleRelativeTo) ,\n");
-                "(Calligraphic Brush) /Title ,\n"
             }
             BrushKind::Art(a) => {
                 d.push_str("15 /Int (Adobe Effect Expand Before Version) ,\n"); // brand-ok: the entry's name in the files
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
-                "(Art Brush) /Title ,\n"
             }
             _ => return None,
-        };
-        super::styles::basic(s, plugin, true, visible);
-        s.push_str(title);
+        }
+        s.push_str(&filter);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n");
         s.push_str(&d);
         s.push_str("/StrokeStyle : 0 R\n");
@@ -566,8 +588,9 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Does the reader read the brushed strokes of style text `text` with their brushes on them?
-    pub(super) fn brushed_style_reads(&mut self, text: &str) -> bool {
+    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, on an
+    /// object of `parts` subpaths ([`crate::import::BrushesRead::style_reads`])?
+    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
         let written = &self.brush_set.written;
@@ -576,7 +599,7 @@ impl Writer<'_> {
                 written.iter().map(|b| (b.plugin, b.brush.name.as_str(), b.params.as_str(), b.art.as_ref())).collect();
             crate::import::BrushesRead::new(&brushes)
         });
-        read.style_reads(parsed)
+        read.style_reads(parsed, parts)
     }
 
     /// The brushes' art in a non-printing block, then the brush manager's order and the brushes in

@@ -52,7 +52,7 @@ use vectorcraft_doc::hit::{
     selected_hidden_at,
 };
 use vectorcraft_doc::objects_on_path::is_objects_on_path;
-use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling};
+use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox, Scaling, Selection};
 use vectorcraft_effects::preview::{Measure, bounds_in_with, bounds_of_with, oriented_bounds_with};
 
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
@@ -61,13 +61,17 @@ use crate::corners::{self, CornerDrag, over_widget};
 use crate::drawn::{shown_selection, transform_on_canvas};
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
-use crate::guides::{ArtWithoutGuides, Landing, MovedArt, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path};
+use crate::guides::{
+    ArtWithoutGuides, Landing, MovedArt, PIXEL_ALIGNED, PointSnap, RotationEdges, Search, ShownTargets, Targets, distance_guides, hold_on_path,
+    is_whole,
+};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
 use crate::rulerguide::GuideEdit;
 
 use crate::sidewidget::{self, SideDrag};
+use crate::text::{LoadedText, double_click_port};
 use crate::typewidget;
 use crate::xform::{shear_angle, shear_cursor, shear_for_side};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, PressCmd, Tool, ToolContext, ToolKey, json_ids};
@@ -167,12 +171,16 @@ enum State {
     Scaling {
         handle: Handle,
         bx: OrientedBox,
+        /// How far the handle lies from where the press found it ([`Tool::press_shown`]): the drag keeps that offset.
+        offset: Vec2,
         /// Area type is selected: its frame resizes (`typeAreas`), its type keeps its size.
         areas: bool,
     },
     Rotating {
         center: Point,
         start: Point,
+        /// How far the corner pressed by lies from where the press found it ([`Tool::press_shown`]); `start` counts it.
+        offset: Vec2,
     },
     Shearing {
         handle: Handle,
@@ -210,14 +218,8 @@ enum State {
     Member(MemberDrag),
     /// Dragging a bracket of type on a path.
     Bracket(BracketDrag),
-    /// Loaded with the text of area type or type on a path `from` by a click on its out port, or
-    /// on its in port (`before`: the frame it goes into comes before `from` in its thread);
-    /// `press`: where the next press went down and where the pointer is now.
-    Loaded {
-        from: NodeId,
-        before: bool,
-        press: Option<(Point, Point)>,
-    },
+    /// Loaded with the text of area type or type on a path by a click on one of its ports.
+    Loaded(LoadedText),
 }
 
 /// Temporary pattern transformation mode for a Selection gesture.
@@ -274,13 +276,22 @@ pub struct SelectionTool {
     last_move: Option<Value>,
     /// How far the move's last preview carried the selection ([`Tool::readout`]).
     moved: Option<Vec2>,
+    /// The move's last preview showed a copy ([`ToolContext::drag_copies`]).
+    move_copies: bool,
     /// Pattern mode used for the most recent bounding-box preview.
     last_pattern_mode: PatternMode,
-    /// Whether Alt was held for the most recent rotation or shear preview.
+    /// Whether the most recent rotation preview showed a copy ([`ToolContext::drag_copies`]), or
+    /// Alt was held for the most recent shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
     /// `None` until the pointer crosses the drag threshold, so small movements remain clicks.
     last_box_pos: Option<Point>,
+    /// What a press beside the box's edge does released as a click, found when the press was made on art shown before
+    /// an edit it entered ([`Tool::press_shown`]).
+    edge_click: Option<(State, Vec<Action>)>,
+    /// How far the widget of an Objects on Path group being dragged lies from where the press found it
+    /// ([`Tool::press_shown`]).
+    path_widget_offset: Vec2,
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
     guide: GuideEdit,
@@ -293,7 +304,7 @@ pub struct SelectionTool {
     alt_hover: bool,
     /// The text the pointer was loaded with when the button went down: a dropped press loads it
     /// again.
-    loaded_at_press: Option<(NodeId, bool)>,
+    loaded_at_press: Option<LoadedText>,
     /// Where the pointer last hovered: the type on a path bracket under it draws thicker.
     bracket_hover: Option<Point>,
     /// Where the pointer was at the last press or drag: a widget drag released anywhere else is
@@ -345,14 +356,18 @@ fn distance_overlays(cx: &ToolContext, to: DistanceTo) -> Vec<Overlay> {
 /// Snap to Grid lands its edges on the grid (#740), taking over from the rest; otherwise Smart
 /// Guides line its bounds up with the other art, and with them off, View → Snap to Point lands the
 /// point it was grabbed by (an anchor pressed near, else the pressed point) on an anchor or a ruler
-/// guide. Snap to Pixel puts its top-left on whole pixels while its While Moving option is on. A
-/// copy (Alt, which can go down or up at any time during the drag) leaves the original behind, so
-/// it snaps to the original too.
+/// guide. Snap to Pixel puts its top-left on whole pixels while its While Moving option is on, and
+/// Smart Guides then show what its bounds line up with there. A copy (Alt, which can go down or up
+/// at any time during the drag) leaves the original behind, so it snaps to the original too.
 pub(crate) struct MoveSnap {
     bounds: Option<Rect>,
     /// The selection's geometric bounds, which Smart Guides line up with the other art's geometric
     /// bounds and space evenly between them, whether Use Preview Bounds is on or off (#6436).
     edges: Option<Rect>,
+    /// The geometric bounds whose guides show once Snap to Pixel has put the move on whole pixels
+    /// ([`pixel_guides`]): as `edges`, but with Measure Type by Glyph Bounds on, point type by its ink,
+    /// which is what goes to whole pixels ([`ToolContext::edges_measure`]). They pull nothing.
+    pixel_edges: Option<Rect>,
     targets: Option<ShownTargets>,
     points: Option<ShownTargets>,
     /// The targets and points for a copy, gathered with the others before the previews move the
@@ -369,6 +384,15 @@ pub(crate) struct MoveSnap {
     /// › Snap Moved Objects by Nearest Point and Snap Moved Objects Tangent to Paths did not apply as
     /// the move began.
     moved: Option<MovedArt>,
+    /// The state all of this was gathered from ([`gathered_from`]); None for [`Self::grid_only`].
+    gathered_from: Option<(u64, bool)>,
+}
+
+/// What the art a move snaps by and to is gathered from: the revision its previews start from
+/// ([`ToolContext::interaction_base`]; before the first of them, the document's), and whether Outline
+/// view shows what clipping masks hide.
+fn gathered_from(cx: &ToolContext) -> (u64, bool) {
+    (cx.interaction_base.map_or(cx.revision.1, |(_, revision)| revision), cx.outline)
 }
 
 /// What the point a selection was grabbed by sits on once the move is in line ([`MoveSnap::line_up`]).
@@ -418,29 +442,94 @@ impl MoveSnap {
         Self::gather(cx, Grip::Edge)
     }
 
+    /// [`Self::new`] for the slices `ids` dragged by the Slice Selection tool, which snap by the box
+    /// around their rectangles, an object slice's being its object's geometric bounds, where the
+    /// object is stored: `object.slice.move` moves it there. Neither those slices nor the objects of
+    /// the object slices among them are targets. The tool makes no copies, so none are gathered.
+    pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
+        // What moves, for Spacing Guides. A user slice's id names no object.
+        let moving = Selection { objects: ids.to_vec(), ..Default::default() };
+        let cx = &ToolContext { selection: &moving, ..*cx };
+        let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
+        let objects: Vec<NodeId> = ids.iter().copied().filter(|id| cx.doc.slice(*id).is_none()).collect();
+        let art = bounds_of_with(cx.doc, &objects, Measure::default());
+        let bounds = ids.iter().filter_map(|id| Some(cx.doc.slice(*id)?.rect)).chain(art).reduce(|a, b| a.union(b));
+        Self {
+            edges: bounds.filter(|_| guides),
+            targets: guides.then(|| ShownTargets::new(Targets::for_move(cx, ids).with_slices(cx, ids))),
+            points: if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, ids).map(ShownTargets::new) },
+            rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
+            ..Self::grid_only(bounds, bounds.filter(|_| guides))
+        }
+    }
+
     fn gather(cx: &ToolContext, grip: Grip) -> Self {
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let lands = guides && ((grip == Grip::Point && cx.snap_moved_nearest) || moves_touch(cx));
         let for_move = if grip == Grip::Point && !lands { Targets::for_move } else { Targets::for_move_by_anchor };
         let points =
             |exclude: &[NodeId]| if cx.grid_overrides_snap_targets() { None } else { Targets::snap_to_point(cx, exclude).map(ShownTargets::new) };
+        let measured = |by: Measure| guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, by)).flatten();
+        let edges = measured(Measure::default());
         Self {
             bounds: selection_bounds(cx),
-            edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
+            edges,
+            pixel_edges: if cx.glyph_bounds && cx.snaps_to_pixel(PixelOp::Moving) { measured(cx.edges_measure()) } else { edges },
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, &[]))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, &[]))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             grip,
             moved: lands.then(|| MovedArt::of(cx, moves_touch(cx))),
+            gathered_from: Some(gathered_from(cx)),
         }
     }
 
-    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds`: the grid lands an
-    /// edge of the box on a gridline, and pixels put its top-left on whole pixels.
-    pub(crate) fn grid_only(bounds: Option<Rect>) -> Self {
-        Self { bounds, edges: None, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, grip: Grip::Point, moved: None }
+    /// Gather again when a command run during the move changed the document or the selection its previews
+    /// start from, such as one that deletes, hides or locks an object, and when Outline view was turned
+    /// on or off.
+    fn refresh(&mut self, cx: &ToolContext) {
+        if self.gathered_from.is_none_or(|from| from == gathered_from(cx)) {
+            return;
+        }
+        if let (Some(doc), Some((selection, _))) = (cx.interaction_doc, cx.interaction_base) {
+            // The measurements kept for `cx` are those of the preview on show.
+            *self = Self::gather(&ToolContext { doc, selection, preview_memo: None, ..*cx }, self.grip);
+        }
+    }
+
+    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds` and whose geometric
+    /// box is `edges`: the grid lands an edge of the box on a gridline, and pixels put its top-left
+    /// on whole pixels.
+    pub(crate) fn grid_only(bounds: Option<Rect>, edges: Option<Rect>) -> Self {
+        Self {
+            bounds,
+            edges: None,
+            pixel_edges: edges,
+            targets: None,
+            points: None,
+            copy_targets: None,
+            copy_points: None,
+            rulers: None,
+            grip: Grip::Point,
+            moved: None,
+            gathered_from: None,
+        }
+    }
+
+    /// A [`Self::grid_only`] move by `d` held at `start`, snapped (with `shift` along its line), and
+    /// its guides: on whole pixels, those of the targets and ruler guides `points` gathered
+    /// ([`pixel_guides`]).
+    pub(crate) fn snap_grid_only(&mut self, cx: &ToolContext, points: &PointSnap, start: Point, d: Vec2, shift: bool) -> (Vec2, Vec<Overlay>) {
+        let (d, guides) = if shift { self.snap_along(cx, start, d, false) } else { self.snap(cx, start, d, false) };
+        match self.bounds.filter(|_| cx.snaps_to_pixel(PixelOp::Moving)) {
+            Some(b) => {
+                let targets = points.pixel_targets(cx);
+                (d, pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), targets, b + d, start + d))
+            }
+            None => (d, guides),
+        }
     }
 
     /// The moved art and how it lands on other art: by its nearest anchor or edge when it was grabbed
@@ -584,6 +673,7 @@ impl MoveSnap {
     /// ([`Self::land_art`]). With Smart Guides › Snap to Last Location, a move within Snapping
     /// Tolerance of where it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
+        self.refresh(cx);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
         let smart = cx.smart_guides && !cx.grid_overrides_snap_targets();
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
@@ -629,7 +719,7 @@ impl MoveSnap {
             && let Some(b) = self.bounds
         {
             d = Vec2::new((b.x0 + d.x).round() - b.x0, (b.y0 + d.y).round() - b.y0);
-            guides.clear();
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
@@ -653,6 +743,7 @@ impl MoveSnap {
         if !len.is_finite() || len <= 1e-9 {
             return (d, vec![]);
         }
+        self.refresh(cx);
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
@@ -746,12 +837,37 @@ impl MoveSnap {
         {
             let at = Point::new(b.x0, b.y0) + d;
             d += u * along(Vec2::new(at.x.round() - at.x, at.y.round() - at.y));
-            guides.clear();
+            guides = pixel_guides(targets.zip(self.pixel_edges.map(|e| e + d)), rulers, b + d, start + d);
         } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid && guides.is_empty()) {
             guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)
     }
+}
+
+/// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the label of the anchor,
+/// corner or center among `targets` that the point `at` it was grabbed by lies on. Without one, or
+/// with those labels off, the lines on whole pixels that its geometric bounds line up with among
+/// `targets`, and those its `bounds`, or `at`, line up with among the ruler guides. A geometric edge
+/// between pixels lines up as well where the edge of `bounds` beside it (Use Preview Bounds) is on
+/// one. They move nothing.
+fn pixel_guides(targets: Option<(&Targets, Rect)>, rulers: Option<&Targets>, bounds: Rect, at: Point) -> Vec<Overlay> {
+    let (mut guides, mut taken) = (vec![], [false; 2]);
+    if let Some((t, g)) = targets {
+        let beside = |v: f64, sides: [(f64, f64); 2]| sides.iter().any(|(g, b)| (g - v).abs() <= PIXEL_ALIGNED && is_whole(*b));
+        let t = t.on_pixels_or(|v| beside(v, [(g.x0, bounds.x0), (g.x1, bounds.x1)]), |v| beside(v, [(g.y0, bounds.y0), (g.y1, bounds.y1)]));
+        if t.has_point_near(at, PIXEL_ALIGNED) {
+            let label = t.snap_point(at, PIXEL_ALIGNED).1;
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
+    }
+    if let Some(t) = rulers {
+        guides.extend(t.on_pixels().snap_moved_to_rulers(at, Some(bounds), PIXEL_ALIGNED, taken).1);
+    }
+    guides
 }
 
 /// The shift that lands `r` on the grid (a gridline every `step`), on each axis by whichever of its
@@ -885,9 +1001,12 @@ type ScopedAnchorBoxes = (Option<NodeId>, std::sync::Arc<[(NodeId, Rect)]>);
 
 /// Whether each anchor checked so far has no art above it covering it, by its path and its
 /// position. The answers hold for one set of hit-test options and for the [`Measured`] they are kept
-/// in: one document state and the placed files read so far, whose art can cover an anchor.
+/// in: one document state and the placed files read so far, whose art can cover an anchor. Also for
+/// the images found not to decode so far, which cover none.
 struct AnchorCoverage {
     options: vectorcraft_doc::hit::HitOptions,
+    /// [`vectorcraft_doc::hit::image_decodes_revision`] before the first answer.
+    images: u64,
     uncovered: HashMap<(NodeId, u64, u64), bool>,
 }
 
@@ -897,7 +1016,7 @@ impl AnchorCoverage {
     const KEPT: usize = 4 * ANCHOR_BUDGET;
 
     fn new(options: vectorcraft_doc::hit::HitOptions) -> Self {
-        Self { options, uncovered: HashMap::new() }
+        Self { options, images: vectorcraft_doc::hit::image_decodes_revision(), uncovered: HashMap::new() }
     }
 
     /// The kept answer for the anchor of `owner` at `at`, else `check`'s, which is then kept. Once
@@ -1456,6 +1575,13 @@ pub(crate) fn rotate_zone(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option
         .then(|| rotate_pivot(cx, b))
 }
 
+/// How far the corner of box `old` nearest `p` lies from the same corner of `new`: a press by it that also resized the box
+/// turns the box there is now from as near its corner.
+pub(crate) fn corner_travel(old: &OrientedBox, new: &OrientedBox, p: Point) -> Vec2 {
+    let near = old.corners().into_iter().zip(new.corners()).min_by(|(a, _), (b, _)| a.distance(p).total_cmp(&b.distance(p)));
+    near.map_or(Vec2::ZERO, |(from, to)| to - from)
+}
+
 /// The point a drag in the rotate zone of the selection's box `b` turns the selection about: the
 /// center a single selected live shape was drawn about ([`vectorcraft_doc::LiveShape::center`],
 /// where its center point is drawn), else the centre of `b`.
@@ -1494,6 +1620,36 @@ pub(crate) fn screen_offset(cx: &ToolContext, d: Vec2) -> (f64, f64) {
         Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => (d.dot(s.right) / s.right.hypot2(), d.dot(s.down) / s.down.hypot2()),
         _ => (d.x * cx.zoom, d.y * cx.zoom),
     }
+}
+
+/// How far a drag's label moves right and down on screen to clear the mark beside the crosshair.
+const PAST_MARK_PX: f64 = 12.0;
+
+/// Where the label beside `p` goes: [`PAST_MARK_PX`] right and down on screen, also in a turned view.
+/// For a label that belongs to the pointer, `p` is where the pointer is, not the point that snapping
+/// or Shift moved it to, so that the pointer and the mark beside its crosshair do not cover the label.
+pub(crate) fn past_mark(cx: &ToolContext, p: Point) -> Point {
+    match cx.screen {
+        Some(s) if s.right.hypot2() > 0.0 && s.down.hypot2() > 0.0 => p + (s.right + s.down) * PAST_MARK_PX,
+        _ => p + Vec2::new(cx.tol(PAST_MARK_PX), cx.tol(PAST_MARK_PX)),
+    }
+}
+
+/// Where the label of box `r` goes: [`past_mark`] of the corner that shows farthest right and down on
+/// screen, so the label stays outside the box in a turned view too. In a view that is not turned
+/// that is the box's bottom-right corner. The view alone picks the corner, so the label keeps to it
+/// while the box changes size, also where two corners show equally far, in a view turned 135°.
+pub(crate) fn past_box(cx: &ToolContext, r: Rect) -> Point {
+    /// How far right and down a side must lead, as a part of its screen length, to count: more than
+    /// the rounding of a side that leads neither way.
+    const LEADS: f64 = 1e-9;
+    let leads = |side: Vec2| {
+        let (x, y) = screen_offset(cx, side);
+        (x + y) / x.hypot(y)
+    };
+    let x = if leads(Vec2::new(1.0, 0.0)) > LEADS { r.max_x() } else { r.min_x() };
+    let y = if leads(Vec2::new(0.0, 1.0)) < -LEADS { r.min_y() } else { r.max_y() };
+    past_mark(cx, Point::new(x, y))
 }
 
 /// The handle of box `b` whose centre is within `reach` screen points of `p` along each screen
@@ -1991,6 +2147,23 @@ pub(crate) fn held_on_path(cx: &ToolContext, h: &Hit, p: Point) -> Option<Point>
     hold_on_path(pd, crate::direct::to_stored(cx, h.leaf) * p, reach).map(|q| drawn_transform(cx.doc, h.leaf) * q)
 }
 
+/// Does a press at `p` hold the same object's shown centre point ([`hit_center`]), in the same place, on the art `shown`
+/// and on the art there is `now`?
+pub(crate) fn center_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool {
+    let held = |cx: &ToolContext| hit_center(cx, p, cx.point_tol());
+    held(shown).zip(held(now)).is_some_and(|((was, a), (is, b))| was == is && a.distance(b) <= now.tol(0.01))
+}
+
+/// Does a press at `p` hold the same point of the same path's stroke, outline or edge ([`held_on_path`]) on the art
+/// `shown` and on the art there is `now`?
+pub(crate) fn edge_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool {
+    let held = |cx: &ToolContext| {
+        let h = hit_test(cx.doc, p, cx.selection_hit_options())?;
+        Some((h.leaf, held_on_path(cx, &h, p)?))
+    };
+    held(shown).zip(held(now)).is_some_and(|((was, a), (is, b))| was == is && a.distance(b) <= now.tol(0.01))
+}
+
 /// While an opacity mask or a pattern is edited, a Shaper double-click selects a Shaper Group's
 /// original shape without isolating the group's original shapes. A press at `p` on a selected
 /// original shape holds it for a move: the hit inside its Shaper Group's original shapes, and that
@@ -2171,7 +2344,7 @@ impl SelectionTool {
         let mut coverage = cx
             .preview_memo
             .and_then(|memo| PreviewMemo::current(&mut *memo.0.try_borrow_mut().ok()?, cx).anchor_coverage.take())
-            .filter(|kept| kept.options == cover)
+            .filter(|kept| kept.options == cover && kept.images == vectorcraft_doc::hit::image_decodes_revision())
             .unwrap_or_else(|| AnchorCoverage::new(cover));
         let mut found = None;
         for &(id, _) in nearby {
@@ -2217,7 +2390,7 @@ impl SelectionTool {
         match kind {
             PointerKind::Down => {
                 self.loaded_at_press = match self.state {
-                    State::Loaded { from, before, .. } => Some((from, before)),
+                    State::Loaded(text) => Some(text.unpressed()),
                     _ => None,
                 }
             }
@@ -2253,80 +2426,6 @@ impl SelectionTool {
             self.held_at = Some(ev.pos);
         }
         released_away
-    }
-
-    /// The pointer loaded with the text of area type or type on a path `from` ([`State::Loaded`]):
-    /// a press starts placing it, and its release threads it (`text.thread.add`), into a frame put
-    /// `before` `from` or after it. None when `from` can no longer thread: the press is an
-    /// ordinary one.
-    fn loaded(&mut self, cx: &ToolContext, ev: &PointerEvent, from: NodeId, before: bool, press: Option<(Point, Point)>) -> Option<Vec<Action>> {
-        let p = ev.pos;
-        match (ev.kind, press) {
-            // The second press of a double-click on the port that loaded the text: the text is
-            // put down, and the double-click breaks the thread there.
-            (PointerKind::Down, _)
-                if crate::text::port_at(cx, p) == Some((from, if before { crate::text::Port::In } else { crate::text::Port::Out })) =>
-            {
-                self.state = State::Idle;
-                return Some(vec![]);
-            }
-            (PointerKind::Down, _) if !cx.doc.node(from).is_some_and(is_threadable) => {
-                self.state = State::Idle;
-                return None;
-            }
-            (PointerKind::Down, _) => self.state = State::Loaded { from, before, press: Some((p, p)) },
-            (PointerKind::Drag, Some((start, _))) => self.state = State::Loaded { from, before, press: Some((start, p)) },
-            (PointerKind::Up, Some((start, _))) => {
-                self.state = State::Idle;
-                let mut params = thread_params(cx, from, start, p);
-                if before {
-                    params["before"] = json!(true);
-                }
-                return Some(vec![Action::Exec("text.thread.add".into(), params)]);
-            }
-            _ => {}
-        }
-        Some(vec![])
-    }
-}
-
-/// The rectangle a press at `start` dragged to `end` draws for a new frame, None when the drag
-/// is too small to be one (a click).
-fn new_frame_rect(cx: &ToolContext, start: Point, end: Point) -> Option<Rect> {
-    let r = Rect::from_points(start, end);
-    (r.width() > cx.tol(6.0) && r.height() > cx.tol(6.0)).then_some(r)
-}
-
-/// The object a click at `p` threads the text of `from` into: the closed path, area type or type
-/// on a path drawn there, other than `from`, not inside a compound path and in no thread yet, as
-/// `text.thread.add` takes for `to`. None elsewhere, where the click makes a new frame, and when
-/// `from` can no longer thread.
-fn thread_target(cx: &ToolContext, from: NodeId, p: Point) -> Option<NodeId> {
-    use vectorcraft_doc::NodeKind;
-    let d = cx.doc;
-    let frame = |n: &vectorcraft_doc::Node| {
-        is_threadable(n) || matches!(&n.kind, NodeKind::Path { path, .. } if path.subpaths.first().is_some_and(|s| s.closed))
-    };
-    // The art the text flows into: what is drawn, not a clipping path's outline.
-    let id = hit_test(d, p, cx.hit_options()).map(|h| h.top_object(cx.isolation))?;
-    let ok = id != from
-        && d.node(from).is_some_and(is_threadable)
-        && d.node(id).is_some_and(frame)
-        && !d.parent_of(id).and_then(|i| d.node(i)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))
-        && !d.text_threads.iter().any(|t| t.contains(&id));
-    ok.then_some(id)
-}
-
-/// Where the text of `from` goes for a press at `start` released at `end`: a dragged rectangle,
-/// else the object pressed on that can take it ([`thread_target`]), else a new frame with its
-/// top-left at `start`.
-fn thread_params(cx: &ToolContext, from: NodeId, start: Point, end: Point) -> Value {
-    if let Some(r) = new_frame_rect(cx, start, end) {
-        return json!({ "from": from.0, "rect": [r.x0, r.y0, r.width(), r.height()] });
-    }
-    match thread_target(cx, from, start) {
-        Some(to) => json!({ "from": from.0, "to": to.0 }),
-        None => json!({ "from": from.0, "at": [start.x, start.y] }),
     }
 }
 
@@ -2382,7 +2481,7 @@ impl Tool for SelectionTool {
             return d.cancel();
         }
 
-        if key == ToolKey::Escape && matches!(self.state, State::Loaded { .. }) {
+        if key == ToolKey::Escape && matches!(self.state, State::Loaded(_)) {
             self.state = State::Idle;
             return vec![];
         }
@@ -2403,9 +2502,10 @@ impl Tool for SelectionTool {
     /// next click, a press on the port that loaded it included.
     fn drop_press(&mut self, cx: &ToolContext) -> Vec<Action> {
         let loaded = self.loaded_at_press.take();
-        let out = if matches!(self.state, State::Loaded { press: Some(_), .. }) { vec![] } else { self.key(cx, ToolKey::Escape, Mods::default()) };
-        if let Some((from, before)) = loaded {
-            self.state = State::Loaded { from, before, press: None };
+        let placing = matches!(self.state, State::Loaded(text) if text.pressed());
+        let out = if placing { vec![] } else { self.key(cx, ToolKey::Escape, Mods::default()) };
+        if let Some(text) = loaded {
+            self.state = State::Loaded(text);
         }
         out
     }
@@ -2443,7 +2543,7 @@ impl Tool for SelectionTool {
             State::Marquee { .. } => key == ToolKey::Letter('e'),
             State::Corner(_) => matches!(key, ToolKey::Up | ToolKey::Down),
             State::BlendWidget(_) => matches!(key, ToolKey::Up | ToolKey::Down | ToolKey::Left | ToolKey::Right),
-            State::Loaded { .. } => key == ToolKey::Escape,
+            State::Loaded(_) => key == ToolKey::Escape,
             _ => false,
         }
     }
@@ -2498,6 +2598,12 @@ impl Tool for SelectionTool {
         self.cmd.release();
     }
 
+    fn press_shown(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let out = self.pointer(shown, ev);
+        self.settle_press(shown, now, ev, &out);
+        out
+    }
+
     /// A press takes the selection's widgets, a ruler guide, a selected object's centre point or
     /// the art; the drags then move, scale, rotate, shear, marquee or drag what it took.
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -2519,15 +2625,18 @@ impl Tool for SelectionTool {
         self.bracket_hover = hovering.then_some(ev.pos);
         self.alt_hover = hovering && ev.mods.alt;
         self.distance = hovering.then(|| distance_target(cx, ev.pos, ev.mods)).flatten();
-        if let State::Loaded { from, before, press } = self.state
-            && let Some(out) = self.loaded(cx, ev, from, before, press)
-        {
-            return out;
+        if let State::Loaded(text) = self.state {
+            let (text, out) = text.pointer(cx, ev);
+            self.state = text.map_or(State::Idle, State::Loaded);
+            if let Some(out) = out {
+                return out;
+            }
         }
         if let Some(out) = self.guide.pointer(cx, ev) {
             return out;
         }
-        let p = ev.pos;
+        let on_path_widget = matches!(self.state, State::RotateAll(_) | State::Space(_) | State::MoveAll(_) | State::Member(_));
+        let p = if on_path_widget && ev.kind != PointerKind::Down { ev.pos + self.path_widget_offset } else { ev.pos };
         let m = ev.mods;
         self.hover = None;
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
@@ -2552,11 +2661,11 @@ impl Tool for SelectionTool {
             (PointerKind::Drag, State::Moving { start, press, hold, grip, began, exclude, .. }) => {
                 self.drag_moving(cx, p, m, PatternMode::of(ev), (start, press, hold, grip, began), exclude)
             }
-            (PointerKind::Drag, State::Scaling { handle, bx, areas }) => {
+            (PointerKind::Drag, State::Scaling { handle, bx, offset, areas }) => {
                 self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 // Scale in the box's own frame: along the objects' axes when it is rotated.
-                let mut a = scale_for_drag(bx.rect, handle, bx.to_local(p), m.shift, m.alt);
+                let mut a = scale_for_drag(bx.rect, handle, bx.to_local(p + offset), m.shift, m.alt);
                 self.guides.clear();
                 if !self.cmd.suspends_snapping(m)
                     && let Some(t) = &self.targets
@@ -2583,23 +2692,25 @@ impl Tool for SelectionTool {
                 self.last_pattern_mode.apply(&mut params);
                 vec![Action::Preview(cmd.into(), transform_on_canvas(cx, params))]
             }
-            (PointerKind::Drag, State::Rotating { center, start, .. }) => {
+            (PointerKind::Drag, State::Rotating { center, start, offset }) => {
+                let to = p + offset;
                 self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
-                self.last_box_alt = m.alt;
+                let copy = cx.drag_copies(m.alt, self.last_box_alt);
+                self.last_box_alt = copy;
                 let suspended = self.cmd.suspends_snapping(m);
                 let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
                 // A backquote drag turns only pattern tiles, which have no anchors to level.
                 let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
-                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks, level.and_then(|l| l.at(cx)));
+                let (a, deg) = rotate_for_drag_ticked(center, start, to, m.shift, ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                self.guides = rotation_ticks(cx, center, start, p);
+                self.guides = rotation_ticks(cx, center, start, to);
                 self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
-                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
+                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, copy));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
-                let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
-                if m.alt {
+                let mut params = json!({ "matrix": matrix_json(a), "copy": copy });
+                if copy {
                     params["drawBehind"] = json!(true);
                 }
                 self.last_pattern_mode.apply(&mut params);
@@ -2759,10 +2870,10 @@ impl Tool for SelectionTool {
             State::Pie(d) => o.extend(d.overlays(cx)),
             State::Sides(d) => o.extend(d.overlays(cx)),
             State::BlendWidget(d) => o.extend(d.overlays(cx)),
-            State::RotateAll(d) => o.extend(d.overlays(cx)),
-            State::Space(d) => o.extend(d.overlays(cx)),
-            State::MoveAll(d) => o.extend(d.overlays(cx)),
-            State::Loaded { press: Some((start, cur)), .. } => o.push(Overlay::Marquee(Rect::from_points(*start, *cur))),
+            State::RotateAll(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
+            State::Space(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
+            State::MoveAll(d) => o.extend(self.by_the_pointer(d.overlays(cx))),
+            State::Loaded(text) => o.extend(text.outline()),
             _ => {}
         }
         if let (Some(p), State::Idle) = (self.bracket_hover, &self.state) {
@@ -2794,7 +2905,7 @@ impl Tool for SelectionTool {
             State::Shearing { handle, bx, .. } => return shear_cursor(handle, bx.angle - cx.view_angle()),
             // Alt-dragging leaves a copy behind; otherwise the filled arrow, hollow while the move
             // snaps to a point or a guide.
-            State::Moving { began: true, .. } if m.alt => return Cursor::SelectionCopy,
+            State::Moving { began: true, .. } if cx.drag_copies(m.alt, self.move_copies) => return Cursor::SelectionCopy,
             State::Moving { began: true, .. } => return if self.snapped { Cursor::ArrowHollow } else { Cursor::Arrow },
             State::Corner(_) => return Cursor::CornerRadius,
             State::Pie(_) | State::Sides(_) | State::BlendWidget(_) => return Cursor::ArrowHollow,
@@ -2802,15 +2913,7 @@ impl Tool for SelectionTool {
             State::Space(_) => return Cursor::ArrowHollow,
             State::MoveAll(_) | State::Member(_) => return Cursor::Move,
             State::Bracket(_) => return Cursor::PathBracket,
-            // Loaded text: the link cursor where a click threads it into the object there (for a
-            // press held down, the object pressed on until the drag draws a new frame).
-            State::Loaded { from, press, .. } => {
-                let at = match press {
-                    Some((start, cur)) => new_frame_rect(cx, start, cur).is_none().then_some(start),
-                    None => Some(p),
-                };
-                return if at.and_then(|q| thread_target(cx, from, q)).is_some() { Cursor::LoadedTextLink } else { Cursor::LoadedText };
-            }
+            State::Loaded(text) => return text.cursor(cx, p),
             _ => {}
         }
         if self.guide.busy() {
@@ -2974,8 +3077,98 @@ impl SelectionTool {
         self.last_pattern_mode = PatternMode::Preference;
         self.last_box_alt = false;
         self.last_box_pos = None;
+        self.edge_click = None;
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
         Some(vec![])
+    }
+
+    /// The readouts of an Objects on Path widget's drag next to the pointer: the drag counts the pointer's positions
+    /// [`Self::path_widget_offset`] away from where they are.
+    fn by_the_pointer(&self, readouts: Vec<Overlay>) -> impl Iterator<Item = Overlay> {
+        let offset = self.path_widget_offset;
+        readouts.into_iter().map(move |readout| match readout {
+            Overlay::Measure { p, text } => Overlay::Measure { p: p - offset, text },
+            other => other,
+        })
+    }
+
+    /// Holds the widget of an Objects on Path group that `d` drags, `offset` from where the pointer is.
+    fn hold_path_widget(&mut self, d: WidgetDrag, offset: Vec2) {
+        self.path_widget_offset = offset;
+        self.state = match d {
+            WidgetDrag::RotateAll(d) => State::RotateAll(d),
+            WidgetDrag::Space(d) => State::Space(d),
+            WidgetDrag::MoveAll(d) => State::MoveAll(d),
+            WidgetDrag::Member(d) => State::Member(d),
+        };
+    }
+
+    /// Moves what the press `ev` took on `shown` to the art as it is `now`: a box drag works on the box there is now, and
+    /// a move of selected art, which can lie elsewhere now, snaps by the pointer. `out`: what the press asked for.
+    fn settle_press(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent, out: &[Action]) {
+        self.guide.on_moved(now);
+        let path_widget = match &self.state {
+            State::RotateAll(d) => Some(WidgetDrag::RotateAll(d.clone())),
+            State::Space(d) => Some(WidgetDrag::Space(d.clone())),
+            State::MoveAll(d) => Some(WidgetDrag::MoveAll(d.clone())),
+            State::Member(d) => Some(WidgetDrag::Member(d.clone())),
+            _ => None,
+        };
+        if let Some(d) = path_widget {
+            let (d, offset) = d.on_resized(now, ev);
+            return self.hold_path_widget(d, offset);
+        }
+        match &mut self.state {
+            // The press picked no other art, so it holds the selection, by the same point where that has stayed in place.
+            State::Moving { start, hold, grip, .. } if out.is_empty() => {
+                let still = match grip {
+                    Grip::Edge => edge_still_held(shown, now, ev.pos),
+                    Grip::Anchor => crate::direct::anchor_still_at(shown, now, *hold),
+                    Grip::Point => {
+                        // A center point, or the center Smart Guides mark on the object pressed.
+                        let leaf = |cx: &ToolContext| hit_test(cx.doc, ev.pos, cx.selection_hit_options()).map(|h| h.leaf);
+                        let marked = |cx: &ToolContext| Self::hover_point(cx, ev.pos).is_some_and(|(at, _)| at.distance(*hold) <= now.tol(0.01));
+                        center_still_held(shown, now, ev.pos) || (marked(shown) && marked(now) && leaf(shown) == leaf(now))
+                    }
+                };
+                if still {
+                    return;
+                }
+                (*start, *hold, *grip) = (ev.pos, ev.pos, Grip::Point);
+            }
+            State::Scaling { handle, bx, offset, .. } => {
+                if let Some(new) = shown_box(now) {
+                    *offset = new.to_doc() * handle.pos(new.rect) - bx.to_doc() * handle.pos(bx.rect);
+                    *bx = new;
+                }
+                let snap = PointSnap::scaling_selection(now);
+                self.targets = Some(if now.selection.anchors.is_empty() { snap } else { snap.by_matrix() });
+            }
+            State::Rotating { center, start, offset } => {
+                if let (Some(old), Some(new)) = (shown_box(shown), shown_box(now)) {
+                    *center = rotate_pivot(now, &new);
+                    *offset = corner_travel(&old, &new, ev.pos);
+                    *start += *offset;
+                }
+                self.rotation_edges = RotationEdges::begin(now);
+                self.rotation_level = LevelSnap::begin(now, false);
+            }
+            State::Shearing { bx, start, revision, .. } => {
+                if let Some(new) = shown_box(now) {
+                    (*bx, *start) = (new, new.to_local(ev.pos));
+                }
+                *revision = now.revision;
+                let shear = self.state.clone();
+                let click = self.press_art(shown, ev);
+                self.settle_press(shown, now, ev, &click);
+                self.edge_click = Some((std::mem::replace(&mut self.state, shear), click));
+            }
+            State::Corner(c) => *c = c.on_resized(now, ev, false),
+            State::Bracket(b) => *b = b.clone().on_resized(now),
+            State::Pie(d) => *d = d.clone().on_resized(now),
+            State::Loaded(text) => *text = text.pressed_on(shown),
+            _ => {}
+        }
     }
 
     fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
@@ -2986,7 +3179,13 @@ impl SelectionTool {
             && ev.pos.distance(press.pos) < Self::drag_threshold(cx)
         {
             self.state = State::Idle;
-            let mut out = self.press_art(cx, &press);
+            let mut out = match self.edge_click.take() {
+                Some((state, out)) => {
+                    self.state = state;
+                    out
+                }
+                None => self.press_art(cx, &press),
+            };
             out.extend(self.pointer(cx, ev));
             return out;
         }
@@ -2997,7 +3196,11 @@ impl SelectionTool {
         }
         // Direct callers can release without a final drag. Shear uses the release position
         // and modifiers; the other box transforms retain their existing modifier replay.
-        let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
+        let alt_changed = match self.state {
+            State::Rotating { .. } => cx.drag_copies(ev.mods.alt, self.last_box_alt) != self.last_box_alt,
+            State::Shearing { .. } => ev.mods.alt != self.last_box_alt,
+            _ => false,
+        };
         let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
             Some(ev.pos)
         } else if PatternMode::of(ev) != PatternMode::Preference || self.last_pattern_mode != PatternMode::Preference || alt_changed {
@@ -3340,13 +3543,8 @@ impl SelectionTool {
         }
         // A threaded port: the thread breaks there. Any other port takes the double-click
         // too, so it neither edits the type nor isolates.
-        if let Some((id, port)) = crate::text::port_at(cx, p) {
-            let (input, output) = crate::text::port_states(cx.doc, id, false);
-            let (state, name) = if port == crate::text::Port::In { (input, "in") } else { (output, "out") };
-            if state == crate::text::PortState::Threaded {
-                return vec![Action::Exec("text.thread.break".into(), json!({ "id": id.0, "port": name }))];
-            }
-            return vec![];
+        if let Some(out) = double_click_port(cx, p) {
+            return out;
         }
         // A corner widget of a selected live shape shows the Transform panel, as with the shape
         // tools; the tool and the selection stay as they are. Direct Selection opens Corners.
@@ -3409,8 +3607,8 @@ impl SelectionTool {
     fn press_widgets(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Vec<Action>> {
         // 0. A port of selected area type or type on a path: the pointer takes its text,
         // to thread on from the out port or back from the in port.
-        if let Some((from, port)) = crate::text::port_at(cx, p).filter(|_| !over_bracket(cx, p)) {
-            self.state = State::Loaded { from, before: port == crate::text::Port::In, press: None };
+        if let Some(text) = LoadedText::at_port(cx, p).filter(|_| !over_bracket(cx, p)) {
+            self.state = State::Loaded(text);
             return Some(vec![]);
         }
         // 1. Live Corners widgets, pie widgets, a polygon's side widget, blend widgets, the Rotate All, Space, Move All and Select/Move widgets and type on a path's brackets, then the
@@ -3432,12 +3630,7 @@ impl SelectionTool {
             return Some(vec![]);
         }
         if let Some(d) = WidgetDrag::hit(cx, ev) {
-            self.state = match d {
-                WidgetDrag::RotateAll(d) => State::RotateAll(d),
-                WidgetDrag::Space(d) => State::Space(d),
-                WidgetDrag::MoveAll(d) => State::MoveAll(d),
-                WidgetDrag::Member(d) => State::Member(d),
-            };
+            self.hold_path_widget(d, Vec2::ZERO);
             return Some(vec![]);
         }
         if let Some(b) = BracketDrag::hit(cx, ev) {
@@ -3464,7 +3657,7 @@ impl SelectionTool {
                     self.targets = Some(if cx.selection.anchors.is_empty() { snap } else { snap.by_matrix() });
                     self.last_pattern_mode = PatternMode::Preference;
                     self.last_box_pos = None;
-                    self.state = State::Scaling { handle, bx, areas };
+                    self.state = State::Scaling { handle, bx, offset: Vec2::ZERO, areas };
                     return Some(vec![Action::Begin(label.into())]);
                 }
                 Some(BoxHit::Rotate) => {
@@ -3473,7 +3666,7 @@ impl SelectionTool {
                     self.last_box_pos = None;
                     self.rotation_edges = RotationEdges::begin(cx);
                     self.rotation_level = LevelSnap::begin(cx, false);
-                    self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
+                    self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p, offset: Vec2::ZERO };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }
                 None => {}
@@ -3515,6 +3708,7 @@ impl SelectionTool {
         exclude: Option<(NodeId, NodeId)>,
     ) -> Vec<Action> {
         let mut out = vec![];
+        let copy = cx.drag_copies(m.alt, began && self.move_copies);
         if !began {
             if p.distance(press) < Self::drag_threshold(cx) {
                 return out;
@@ -3535,23 +3729,24 @@ impl SelectionTool {
                 }
                 None => gather(cx),
             });
-            out.push(Action::Begin(if m.alt { "Copy".into() } else { "Move".into() }));
+            out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
         }
+        self.move_copies = copy;
         let mut d = move_delta(start, p, m.shift, cx.constrain_angle);
         let unsnapped = d;
         // A Cmd/Ctrl pressed during the move suspends snapping until it is let go.
         if self.cmd.suspends_snapping(m) {
             self.guides.clear();
         } else if let Some(snap) = &mut self.moving {
-            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, m.alt) } else { snap.snap(cx, hold, d, m.alt) };
+            (d, self.guides) = if m.shift { snap.snap_along(cx, hold, d, copy) } else { snap.snap(cx, hold, d, copy) };
         }
         // Shift has already constrained `d`: any change is a snap.
         self.snapped = (d - unsnapped).hypot() > 1e-9;
         self.state = State::Moving { start, press, hold, grip, began: true, deselect: None, key: None, exclude: None };
         self.measure = cx.measurement_labels.then(|| (p, cx.offset_label(d.x, d.y)));
-        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": m.alt });
+        let mut params = json!({ "matrix": matrix_json(Affine::translate(d)), "copy": copy });
         // An Alt-drag copy follows Draw Behind.
-        if m.alt {
+        if copy {
             params["drawBehind"] = json!(true);
         }
         pattern_mode.apply(&mut params);
