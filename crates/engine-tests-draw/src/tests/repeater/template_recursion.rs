@@ -512,6 +512,37 @@ fn a_group_whose_unwrapping_changes_a_templates_copies_is_not_needless() {
     assert_eq!(total(&mut s, group, "needlessGroups"), 0);
 }
 
+/// Outside a Repeater the unpainted compound path of one path is needless. As the boundary of one it is
+/// left out, since the document refuses to remove or replace a boundary.
+#[test]
+fn cleanup_leaves_out_the_boundary_of_a_repeater() {
+    let mut s = session();
+    let path = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let compound = s
+        .edit("t", |d, _| {
+            let id = d.alloc_id();
+            let compound = |children| NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero };
+            Ok(d.wrap(&[path], |children| vectorcraft_doc::Node::new(id, compound(children)))?)
+        })
+        .unwrap();
+    let total = |s: &mut Session, command: &str, kind: &str| {
+        select(s, &[compound]);
+        s.execute(command, &json!({"kinds": [kind], "scope": "selection"})).unwrap()["total"].clone()
+    };
+    for kind in ["unpainted", "needlessCompounds"] {
+        assert_eq!(total(&mut s, "addon.cleanup.check", kind), 1, "{kind} outside a Repeater");
+    }
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let params = json!({"ids": [compound.0, art.0], "boundary": compound.0});
+    let repeater = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    for kind in ["unpainted", "needlessCompounds"] {
+        for command in ["addon.cleanup.check", "addon.cleanup.fix"] {
+            assert_eq!(total(&mut s, command, kind), 0, "{command} {kind}");
+        }
+    }
+    assert_eq!(spec(&s, repeater).boundary().unwrap().id, compound);
+}
+
 #[test]
 fn cleanup_deletes_a_templates_only_source_after_an_ungroup_beside_it() {
     let mut s = session();
