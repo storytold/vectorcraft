@@ -70,8 +70,9 @@ const MIN_STEP: f64 = 1.0 / 64.0;
 /// the stroke trimming setting in effect.
 type BitmapKey = (String, u64, Images, u64, bool);
 
-/// How a bitmap's images are drawn: (marked when undecoded, smoothed, image masks kept hard).
-type Images = (bool, bool, bool);
+/// How a bitmap's images are drawn: (marked when undecoded, smoothed
+/// ([`crate::RenderOptions::image_smoothing`]), image masks kept hard).
+type Images = (bool, (bool, bool), bool);
 
 /// What a bitmap's art was drawn with from outside its file: the plug-in revision
 /// ([`crate::effects::plugin_revision`]) when the file draws a plug-in effect, and the fonts and
@@ -266,7 +267,9 @@ pub(crate) fn mark_unkept(key: &str, step: f64) {
     for mark in [false, true] {
         for (smooth, hard) in [(false, false), (false, true), (true, false), (true, true)] {
             let colors = crate::color_settings_key(&vectorcraft_color::cms::active());
-            lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, smooth, hard), colors, trims_inner_lobes()));
+            for shrunk in [false, true] {
+                lock(&UNKEPT).insert((key.to_string(), step.to_bits(), (mark, (smooth, shrunk), hard), colors, trims_inner_lobes()));
+            }
         }
     }
 }
@@ -280,7 +283,7 @@ pub(crate) fn mark_draft_sensitive(key: &str) {
 /// `object`'s file (`blob`) as a bitmap of `step` device pixels per point, made here and now.
 #[cfg(test)]
 pub(crate) fn bitmap(object: &PlacedDocument, blob: &ImageBlob, step: f64, mark_undecoded_images: bool) -> Option<Pixmap> {
-    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, true, true)).map(|(pm, _)| pm)
+    make(&mut Renderer::new(), object, blob, step, (mark_undecoded_images, (true, false), true)).map(|(pm, _)| pm)
 }
 
 /// The zoom step for `scale` device pixels per point: the power of two at or above it.
@@ -539,12 +542,12 @@ pub(crate) fn enter_layer(n: &Node) -> Option<InMode> {
 /// display-color pixels through `view`, matching exact placement in a display frame, with the
 /// placed documents inside it one level deeper.
 pub fn render_inside(r: &mut Renderer, doc: &vectorcraft_doc::Document, art: &Arc<Node>, w: u16, h: u16, view: Affine) -> Option<crate::Rendered> {
-    render_inside_marked(r, doc, art, w, h, view, (false, true, true))
+    render_inside_marked(r, doc, art, w, h, view, (false, (true, false), true))
 }
 
 /// [`render_inside`], drawing images whose pixels can't be decoded as crossed boxes when
 /// `mark_undecoded_images` is set ([`crate::RenderOptions::mark_undecoded_images`]), and images
-/// smoothed when `smooth_images` is set ([`crate::RenderOptions::smooth_images`]), and
+/// smoothed as `smooth_images` and `smooth_shrunk_images` say ([`crate::RenderOptions::image_smoothing`]), and
 /// black-and-white colorized images drawn magnified kept hard when `hard_image_masks` is set
 /// ([`crate::RenderOptions::hard_image_masks`]).
 fn render_inside_marked(
@@ -554,14 +557,14 @@ fn render_inside_marked(
     w: u16,
     h: u16,
     view: Affine,
-    (mark_undecoded_images, smooth_images, hard_image_masks): Images,
+    (mark_undecoded_images, (smooth_images, smooth_shrunk_images), hard_image_masks): Images,
 ) -> Option<crate::Rendered> {
     let _inside = Inside::enter();
     let _reads = doc.use_prepared_placed_reads();
     // The file's own composite fonts, and none of a document drawn on this thread meanwhile.
     let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
     read_reshaped_files(&doc.symbol_boxes(), art);
-    let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, hard_image_masks, ..Default::default() };
+    let opts = crate::RenderOptions { mark_undecoded_images, smooth_images, smooth_shrunk_images, hard_image_masks, ..Default::default() };
     // Cached placements are used only in display frames. Keep the source document's mode for
     // effects, and use the display ink inherited by an exact placement in that frame.
     r.render_placed_node(doc, art, w, h, view, &opts)
@@ -757,7 +760,7 @@ fn run_here(job: Job) {
 #[cfg(test)]
 pub(crate) fn make_here(object: &PlacedDocument, blob: ImageBlob, step: f64, scope: Scoped) {
     let cms = vectorcraft_color::cms::active();
-    let key = (object.key.clone(), step.to_bits(), (false, true, true), crate::color_settings_key(&cms), trims_inner_lobes());
+    let key = (object.key.clone(), step.to_bits(), (false, (true, false), true), crate::color_settings_key(&cms), trims_inner_lobes());
     lock(&PENDING).insert(key.clone());
     run_here(Job { key, object: object.clone(), blob, step, keep: 0, scope: Some(scope), cms });
 }
@@ -950,7 +953,7 @@ struct FileReads {
 
 /// The [`PENDING`] entry of the read of `p`'s file: no bitmap has a zoom step of 0.
 fn read_key(p: &PlacedDocument) -> BitmapKey {
-    (p.key.clone(), 0, (false, false, false), 0, false)
+    (p.key.clone(), 0, (false, (false, false), false), 0, false)
 }
 
 /// `p`'s file as read already, but not its saved preview.
@@ -1554,7 +1557,7 @@ impl Renderer {
             return false;
         }
         let Some(blob) = f.doc.images.get(&p.key).cloned() else { return true };
-        let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks);
+        let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks);
         let cms = vectorcraft_color::cms::active();
         let colors = crate::color_settings_key(&cms);
         let trim = trims_inner_lobes();
@@ -1600,7 +1603,8 @@ impl Renderer {
                 let (sx, sy) = (p.width / pm.width().max(1) as f64, p.height / pm.height().max(1) as f64);
                 // With image smoothing off a bitmap (or a saved preview standing in for the file)
                 // keeps hard pixel edges when it is scaled.
-                let quality = if f.opts.smooth_images { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
+                let smooth = f.opts.smooths_image(m * Affine::scale_non_uniform(sx, sy));
+                let quality = if smooth { peniko::ImageQuality::Medium } else { peniko::ImageQuality::Low };
                 let sampler = peniko::ImageSampler { quality, ..Default::default() };
                 ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pm), sampler });
                 ctx.set_transform(m);
@@ -1649,7 +1653,7 @@ mod tests {
         let mut b = Bitmaps::default();
         // 400 bytes each: a budget of 1,000 bytes and at most 2,000.
         let limits = (1000, 2000);
-        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, true, true), 0, false);
+        let key = |name: &str| (name.to_string(), 1f64.to_bits(), (false, (true, false), true), 0, false);
         let pm = || (Pixmap::new(10, 10), Inputs::default());
         for name in ["a", "b", "c"] {
             assert!(b.insert(key(name), pm(), 1.0, 0, limits));
@@ -1676,25 +1680,37 @@ mod tests {
     fn a_stand_in_bitmap_has_the_same_marks() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        assert!(b.insert(("a".into(), 1f64.to_bits(), (false, true, true), 0, false), (Pixmap::new(10, 10), Inputs::default()), 1.0, 0, limits));
-        assert!(b.insert(("a".into(), 4f64.to_bits(), (true, true, true), 0, false), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
-        let other = ("a".into(), 4f64.to_bits(), (false, true, true), 1, false);
+        assert!(b.insert(
+            ("a".into(), 1f64.to_bits(), (false, (true, false), true), 0, false),
+            (Pixmap::new(10, 10), Inputs::default()),
+            1.0,
+            0,
+            limits
+        ));
+        assert!(b.insert(
+            ("a".into(), 4f64.to_bits(), (true, (true, false), true), 0, false),
+            (Pixmap::new(40, 40), Inputs::default()),
+            4.0,
+            0,
+            limits
+        ));
+        let other = ("a".into(), 4f64.to_bits(), (false, (true, false), true), 1, false);
         assert!(b.insert(other.clone(), (Pixmap::new(40, 40), Inputs::default()), 4.0, 0, limits));
         let own = b.get(&other).unwrap().0;
         let mut nearest = |name: &str, images, colors| b.nearest(&(name.into(), 2f64.to_bits(), images, colors, false), false);
-        assert_eq!(nearest("a", (false, true, true), 0).map(|n| n.1), Some(1.0));
-        assert_eq!(nearest("a", (true, true, true), 0).map(|n| n.1), Some(4.0));
-        assert!(nearest("b", (false, true, true), 0).is_none());
-        assert!(nearest("a", (false, false, true), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
-        assert!(Arc::ptr_eq(&own, &nearest("a", (false, true, true), 1).unwrap().0), "the matching context supplies the stand-in");
-        assert!(nearest("a", (false, true, true), 2).is_none(), "another color context cannot supply a stand-in");
+        assert_eq!(nearest("a", (false, (true, false), true), 0).map(|n| n.1), Some(1.0));
+        assert_eq!(nearest("a", (true, (true, false), true), 0).map(|n| n.1), Some(4.0));
+        assert!(nearest("b", (false, (true, false), true), 0).is_none());
+        assert!(nearest("a", (false, (false, false), true), 0).is_none(), "smoothed bitmaps don't stand in for hard-edged ones");
+        assert!(Arc::ptr_eq(&own, &nearest("a", (false, (true, false), true), 1).unwrap().0), "the matching context supplies the stand-in");
+        assert!(nearest("a", (false, (true, false), true), 2).is_none(), "another color context cannot supply a stand-in");
     }
 
     #[test]
     fn displayed_stand_ins_survive_insertions_in_the_same_frame() {
         for exact_preview in [false, true] {
             let mut b = Bitmaps::default();
-            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, true, true), 0, trim);
+            let key = |name: &str, zoom: f64, trim| (name.to_string(), zoom.to_bits(), (false, (true, false), true), 0, trim);
             let current = key("linked", 1.0, true);
             let other = key("linked", 2.0, !exact_preview);
             let inputs = Inputs { trim: Some(trim_key()), ..Inputs::default() };
@@ -1726,7 +1742,7 @@ mod tests {
     fn an_unread_file_keeps_its_render_across_a_trim_change() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, true, true), 0, trim);
+        let key = |step: f64, trim| ("a".into(), step.to_bits(), (false, (true, false), true), 0, trim);
         let current = key(1.0, true);
         let old = Inputs { trim: Some(with_trim_inner_lobes(false, trim_key)), ..Inputs::default() };
         assert!(b.insert(key(1.0, false), (Pixmap::new(10, 10), old), 1.0, 0, limits));
@@ -1743,7 +1759,7 @@ mod tests {
         assert!(b.insert(current.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         assert!(b.insert(key(2.0, true), (Pixmap::new(20, 20), unread), 2.0, 0, limits));
         assert!(Arc::ptr_eq(&other, &b.for_display(&current).unwrap().0));
-        let preview_only = ("preview".into(), 1f64.to_bits(), (false, true, true), 0, true);
+        let preview_only = ("preview".into(), 1f64.to_bits(), (false, (true, false), true), 0, true);
         assert!(b.insert(preview_only.clone(), (Pixmap::new(10, 10), unread), 1.0, 0, limits));
         let preview = b.get(&preview_only).unwrap().0;
         assert!(Arc::ptr_eq(&preview, &b.for_display(&preview_only).unwrap().0));
@@ -1779,7 +1795,7 @@ mod tests {
     fn an_unread_file_keeps_its_bitmap_but_a_preview_used_on_purpose_replaces_it() {
         let mut b = Bitmaps::default();
         let limits = (BUDGET, MAX_BYTES);
-        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, true, true), 0, false);
+        let k: BitmapKey = ("a".into(), 1f64.to_bits(), (false, (true, false), true), 0, false);
         assert!(b.keep_drawn(&k, (7, 9, 3)).is_none(), "there is no bitmap to keep");
         let then = 8;
         let out_of_date = Inputs { fonts: Some(then), trim: Some(2), ..Inputs::default() };

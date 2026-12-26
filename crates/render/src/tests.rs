@@ -2582,6 +2582,41 @@ fn a_gray_image_draws_its_gray_levels() {
     assert_eq!((r.pixel(5, 10), r.pixel(35, 10)), ([40, 40, 40, 255], [200, 200, 200, 255]));
 }
 
+/// With smoothing off and `smooth_shrunk_images` on, an enlarged checker keeps its two grays, and
+/// one drawn smaller than its pixels is the same as with smoothing on.
+#[test]
+fn only_enlarged_images_keep_hard_pixels_with_smooth_shrunk_images() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let img = image::GrayImage::from_fn(32, 32, |x, y| image::Luma([if (x + y) % 2 == 0 { 40 } else { 200 }]));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let draw = |scale: f64, smooth_images: bool, smooth_shrunk_images: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("checker".into(), ImageBlob::new("image/png", png.clone()));
+        let id = d.alloc_id();
+        let im = ImageObject {
+            key: "checker".into(),
+            width: 32,
+            height: 32,
+            xf: Affine::scale(scale),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+        let opts = RenderOptions { smooth_images, smooth_shrunk_images, ..Default::default() };
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let side = (32.0 * scale) as u32 - 1;
+        (1..side).flat_map(|y| (1..side).map(move |x| (x, y))).map(|(x, y)| r.pixel(x, y)[0]).collect::<Vec<u8>>()
+    };
+    let hard = |pixels: &[u8]| pixels.iter().all(|v| [40, 200].contains(v));
+    assert!(hard(&draw(3.0, false, true)), "enlarged");
+    assert!(!hard(&draw(3.0, true, true)), "enlarged, smoothing on");
+    assert!(hard(&draw(0.75, false, false)), "shrunk, without smooth_shrunk_images");
+    assert_eq!(draw(0.75, false, true), draw(0.75, true, false), "shrunk");
+    assert!(!hard(&draw(0.75, false, true)), "shrunk");
+}
+
 /// Runs `f` with the decode allowance of one image on this thread set to `bytes`.
 fn with_allowance<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     paint::TEST_ALLOWANCE.with(|c| c.set(Some(bytes)));

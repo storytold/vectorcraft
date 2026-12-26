@@ -58,7 +58,7 @@ type TileKey = (
     u64,
     Ink,
     std::mem::Discriminant<ColorMode>,
-    (bool, bool, bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
+    (bool, (bool, bool), bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
@@ -459,7 +459,7 @@ fn rasterize(
     def: &PatternDef,
     region: Rect,
     size: (u16, u16),
-    images: (bool, bool, bool, bool),
+    images: TileImages,
     band_pixels: Option<BandPixels>,
 ) -> (Pixmap, bool, bool, usize, BandPixels, BTreeSet<u64>) {
     let marks = std::cell::Cell::new(false);
@@ -579,6 +579,10 @@ fn view_can_change(doc: &Document, art: &[Arc<Node>]) -> bool {
     false
 }
 
+/// How a tile's images are drawn: (marked when undecoded, smoothed ([`RenderOptions::image_smoothing`]),
+/// image masks kept hard, Low-quality 3D).
+type TileImages = (bool, (bool, bool), bool, bool);
+
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
 /// `finish`. Returns them, whether an image is left out, the band pixels the tile plans and its repeated draws.
 fn rasterize_as<T>(
@@ -587,7 +591,7 @@ fn rasterize_as<T>(
     def: &PatternDef,
     (region, size, exact_pans): (Rect, (u16, u16), bool),
     tile: TileDraw<'_>,
-    (mark_undecoded_images, smooth_images, hard_image_masks, three_d_draft): (bool, bool, bool, bool),
+    (mark_undecoded_images, (smooth_images, smooth_shrunk_images), hard_image_masks, three_d_draft): TileImages,
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
 ) -> (T, bool, BandPixels, BTreeSet<u64>) {
     #[cfg(test)]
@@ -600,6 +604,7 @@ fn rasterize_as<T>(
     let opts = RenderOptions {
         mark_undecoded_images,
         smooth_images,
+        smooth_shrunk_images,
         hard_image_masks,
         three_d_draft,
         rasterize_bands: tile.band_pixels.is_some(),
@@ -680,7 +685,7 @@ fn rasterize_as<T>(
 #[cfg(test)]
 pub(crate) fn draw_blank_tile(r: &mut Renderer, doc: &Document) {
     let at = (Rect::new(0.0, 0.0, 8.0, 8.0), (8, 8), true);
-    rasterize_as(r, doc, &PatternDef::new("Blank", Vec::new()), at, TileDraw::default(), (false, false, false, false), |_, _| ());
+    rasterize_as(r, doc, &PatternDef::new("Blank", Vec::new()), at, TileDraw::default(), (false, (false, false), false, false), |_, _| ());
 }
 
 /// How many pattern tiles this thread is drawing, one inside another.
@@ -821,7 +826,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             std::mem::discriminant(&doc.color_mode),
             (
                 f.opts.mark_undecoded_images,
-                f.opts.smooth_images,
+                f.opts.image_smoothing(),
                 f.opts.hard_image_masks,
                 draft,
                 rasterize_bands,
@@ -954,7 +959,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         Some(hit) => kept(r, hit),
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
-            let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
+            let images = (f.opts.mark_undecoded_images, f.opts.image_smoothing(), f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
@@ -1055,7 +1060,8 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
         }
     };
     let xf = near_placement(*ctx.transform(), xf, (pw, ph), (sx, sy));
-    let Some(sized_by_frame) = set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images) else { return false };
+    let smooth = f.opts.smooth_images || f.opts.smooth_shrunk_images;
+    let Some(sized_by_frame) = set_tile_paint(ctx, pm, xf, (sx, sy), smooth) else { return false };
     r.stats.view_sized += usize::from(sized_by_frame);
     true
 }
@@ -1077,12 +1083,12 @@ fn near_placement(view: Affine, xf: Affine, (w, h): (f64, f64), (sx, sy): (f64, 
 }
 
 /// Set tile `pm` as `ctx`'s repeating paint at `scale` pixels per pattern unit with transform `xf`.
+/// Without `smooth`, the tile's own pixels are drawn with hard edges.
 /// Return whether fitting the tile can depend on frame size, or `None` if the placement has no inverse in the frame.
-fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (f64, f64), smooth_images: bool) -> Option<bool> {
+fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (f64, f64), smooth: bool) -> Option<bool> {
     let repeat::Fitted { pixmap, xf, x_extend, y_extend, sized_by_frame } =
         repeat::fit(*ctx.transform(), pm, xf, scale, (ctx.width(), ctx.height()))?;
-    // With image smoothing off the tile is drawn with hard pixel edges, as its images were.
-    let quality = if smooth_images { ImageQuality::Medium } else { ImageQuality::Low };
+    let quality = if smooth { ImageQuality::Medium } else { ImageQuality::Low };
     let sampler = ImageSampler { x_extend, y_extend, quality, alpha: 1.0 };
     ctx.set_paint(vello_cpu::Image { image: vello_cpu::ImageSource::Pixmap(pixmap), sampler });
     ctx.set_paint_transform(xf);
@@ -1112,7 +1118,7 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let region = Rect::from_center_size((w / 2.0, h / 2.0), (side, side));
     let px = size.clamp(1, 1024) as u16;
     let at = (region, (px, px), true);
-    let images = (false, true, true, false);
+    let images = (false, (true, false), true, false);
     let opts = RenderOptions::default();
     let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its

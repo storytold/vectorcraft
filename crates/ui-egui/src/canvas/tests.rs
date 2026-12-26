@@ -4465,12 +4465,13 @@ fn a_frame_drawn_again_at_a_new_placed_value_draws_where_the_bitmaps_since_the_l
 }
 
 /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview (#394): off, Pixel
-/// Preview draws images with each pixel taking its nearest image pixel; on, smoothly, as the
-/// canvas always does out of Pixel Preview.
+/// Preview draws images with each pixel taking its nearest image pixel; on, smoothly. Smoothing
+/// turned on for the canvas out of Pixel Preview does not change that.
 #[test]
 fn pixel_preview_smooths_bitmaps_only_when_asked() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
     app.canvas.worker_started = true; // render on this thread
     let ctx = crate::testing::ui_context();
     let smooth = |app: &mut VectorcraftApp| {
@@ -4486,11 +4487,11 @@ fn pixel_preview_smooths_bitmaps_only_when_asked() {
     assert!(smooth(&mut app), "Pixel Preview, on");
 }
 
-/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): on by default, the canvas
-/// smooths images out of Pixel Preview as it always has; off, it draws them with each pixel taking
-/// its nearest image pixel. Pixel Preview keeps following its own preference.
+/// File Handling › Display Bitmaps as Anti-aliased Images (#10712): off by default, the canvas
+/// draws images with each pixel taking its nearest image pixel; on, it smooths them out of Pixel
+/// Preview. Pixel Preview keeps following its own preference.
 #[test]
-fn every_view_smooths_bitmaps_unless_turned_off() {
+fn every_view_shows_hard_bitmap_pixels_unless_smoothing_is_on() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     app.canvas.worker_started = true; // render on this thread
@@ -4500,16 +4501,14 @@ fn every_view_smooths_bitmaps_unless_turned_off() {
         delta.clear();
         app.canvas.key.as_ref().map(|k| k.smooth_images).unwrap()
     };
-    assert!(smooth(&mut app), "on by default");
-    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
-    assert!(!smooth(&mut app), "off: nearest sampling in Preview");
+    assert!(!smooth(&mut app), "off by default: nearest sampling in Preview");
     app.run("prefs.set", json!({"key": "antiAliasedBitmaps", "value": true})).unwrap();
     app.ui.view.pixel_preview = true;
     app.view_mut().unwrap().zoom = 8.0;
     assert!(smooth(&mut app), "Pixel Preview follows its own preference");
     app.ui.view.pixel_preview = false;
     app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
-    assert!(smooth(&mut app), "on again");
+    assert!(smooth(&mut app), "on: smoothed in Preview");
 }
 
 /// File Handling › Display Bitmaps as Anti-aliased Images (#10712), in the canvas's pixels: a 2×2
@@ -4552,9 +4551,9 @@ fn a_zoomed_in_bitmap_shows_hard_pixels_with_smoothing_off() {
     frame_output(&mut app, &ctx).1.clear(); // the first frame fits the view to the artboard
     let view = app.view_mut().unwrap();
     (view.zoom, view.center) = (32.0, Point::new(200.0, 150.0));
-    assert!(greys(&mut app) >= 8, "on by default: a ramp from black to white");
-    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": false})).unwrap();
-    assert_eq!(greys(&mut app), 0, "off: each pixel is black or white");
+    assert_eq!(greys(&mut app), 0, "off by default: each pixel is black or white");
+    app.run("prefs.set", json!({"key": "smoothBitmaps", "value": true})).unwrap();
+    assert!(greys(&mut app) >= 8, "on: a ramp from black to white");
 }
 
 /// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows

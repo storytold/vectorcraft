@@ -1077,8 +1077,8 @@ pub(super) fn snapped_rect(min: egui::Pos2, size: egui::Vec2, device_ppp: f32) -
 /// Whether a view smooths the bitmaps it draws larger than their pixels. While Pixel Preview draws
 /// its own pixel raster, it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images in Pixel Preview.
 /// This requires a document pixel larger than a screen pixel and a region within the display's texture limit.
-/// Otherwise it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images. Off, each image pixel shows as
-/// a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
+/// Otherwise it follows User Interface › Canvas › Display Bitmaps as Anti-aliased Images. Off, each pixel of an enlarged
+/// image shows as a hard-edged square, in pattern tiles and placed documents too. An image marked pixelated is never smoothed (the renderer checks it).
 pub(super) fn smooth_images(prefs: &vectorcraft_engine::Prefs, pixel_preview: bool) -> bool {
     if pixel_preview { prefs.anti_aliased_bitmaps } else { prefs.smooth_bitmaps }
 }
@@ -1514,6 +1514,8 @@ pub(super) fn frame_options(
         // Image Trace › the eye button held: the source image of the selected objects.
         trace_source: key.trace_source.clone(),
         smooth_images,
+        // Out of Pixel Preview only enlarged images show their pixels.
+        smooth_shrunk_images: key.pixel.is_none(),
         // Isolation mode: the art around the isolated group or layer is dimmed (#833).
         isolated: key.isolated.map(vectorcraft_doc::NodeId),
         // Images far smaller on screen than they are sample their mip levels (#1244).
