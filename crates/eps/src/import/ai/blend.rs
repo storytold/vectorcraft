@@ -582,11 +582,12 @@ fn overrides_work(n: &Node) -> usize {
     n.extras().symbol_overrides.iter().map(|o| paints(o).saturating_add(o.path.len())).fold(0, usize::saturating_add)
 }
 
-/// The work of the points of the grid or outline that an envelope of `kind` bends its art to.
+/// The work of the points and handles of the grid or outline that an envelope of `kind` bends its
+/// art to.
 fn envelope_work(kind: &EnvelopeKind) -> usize {
     match kind {
         EnvelopeKind::Warp { .. } => 0,
-        EnvelopeKind::Mesh { points, .. } => points.len().saturating_mul(ANCHOR_WORK),
+        EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()).saturating_mul(ANCHOR_WORK),
         EnvelopeKind::TopObject { path, .. } => path_work(path),
     }
 }
@@ -3413,8 +3414,9 @@ mod tests {
             };
             object_work(&Node::new(NodeId(1), kind))
         };
-        let grid = EnvelopeKind::Mesh { rows: 9, cols: 9, points: vec![Point::ZERO; 100], handles: vec![] };
-        assert_eq!(envelope(grid), MEMBER_WORK + 100 * ANCHOR_WORK);
+        let grid = |handles| EnvelopeKind::Mesh { rows: 9, cols: 9, points: vec![Point::ZERO; 100], handles };
+        assert_eq!(envelope(grid(vec![])), MEMBER_WORK + 100 * ANCHOR_WORK);
+        assert_eq!(envelope(grid(vec![[kurbo::Vec2::ZERO; 4]; 100])), MEMBER_WORK + 200 * ANCHOR_WORK);
         assert_eq!(envelope(EnvelopeKind::TopObject { path: lines(30), corners: None }), MEMBER_WORK + 60 * ANCHOR_WORK);
         let spec = Box::new(BlendSpec { spine: Some(lines(30)), ..BlendSpec::default() });
         let blend = Node::new(NodeId(1), NodeKind::Blend { children: vec![], spec });
