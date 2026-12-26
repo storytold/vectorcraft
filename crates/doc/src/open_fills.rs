@@ -973,7 +973,7 @@ mod tests {
         }
         let mut n = d.with_open_fills_hidden_in(&path(10, &[false], filled())).into_owned();
         for (fill, colored) in [(&clear, false), (&red(), true)] {
-            set_instance_fill(&mut n, fill);
+            set_instance_fill(&mut n, fill, fill);
             assert_eq!(n.appearance.lost_colored_fill(), colored);
         }
     }

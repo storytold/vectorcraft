@@ -296,7 +296,7 @@ mod tests {
             let before = vectorcraft_render::decode_failures();
             super::super::render(
                 &mut doc,
-                vec![source.clone()],
+                source.clone(),
                 craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0),
                 1.0,
                 vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() },

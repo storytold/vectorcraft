@@ -2481,7 +2481,7 @@ pub(crate) fn see_through_images(doc: &Document) -> BTreeSet<String> {
     let mut glyphs: HashSet<*const Node> = HashSet::new();
     let drawn =
         |n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool| mask.map_or(n.visible || symbol_root, |mask| !mask.disabled);
-    doc.visit_stored_where(drawn, |n| {
+    doc.visit_stored_where(drawn, |n, _| {
         if n.extras().type_outlines {
             let mut pieces = vec![n];
             while let Some(piece) = pieces.pop() {
