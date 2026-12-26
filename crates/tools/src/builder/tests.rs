@@ -3649,6 +3649,48 @@ fn live_paint_selection_triple_click_selects_every_part_of_the_same_paint() {
     // On the other group, a triple-click selects that group's parts alone.
     assert_eq!(tri(&d, &mut t, 250.0, 50.0, Mods::default()), set(&[other_face]));
     assert_eq!(tri(&d, &mut t, 250.0, 1.0, Mods::default()), set(&[other_top]));
+    // Where a gradient lies on each face is not compared, and its aspect is.
+    let glow = |b: Rect, aspect: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.pin(b);
+        g.geom.as_mut().unwrap().aspect = aspect;
+        g
+    };
+    for (id, x, aspect) in [(a, 0.0, 0.5), (b, 50.0, 0.5), (c, 100.0, 0.25)] {
+        let n = d.node_mut(id).unwrap();
+        n.visible = true;
+        n.appearance.set_fill(Paint::Gradient(Box::new(glow(Rect::new(x, 0.0, x + 50.0, 50.0), aspect))));
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
+    assert_eq!(tri(&d, &mut t, 125.0, 25.0, Mods::default()), set(&[c]));
+    // A gradient turned with its face runs in another direction, so it is another paint.
+    let mut turned = glow(Rect::new(50.0, 0.0, 100.0, 50.0), 0.5);
+    turned.transform(craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_2));
+    d.node_mut(b).unwrap().appearance.set_fill(Paint::Gradient(Box::new(turned)));
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a]));
+    // Focal points at the same place in ellipses of different sizes match, at another place not.
+    let focal = |x: f64, size: f64, at: f64| {
+        let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        g.gradient.kind = vectorcraft_color::GradientKind::Radial;
+        g.pin(Rect::new(x, 0.0, x + size, size));
+        let geom = g.geom.as_mut().unwrap();
+        geom.focal = Some(geom.start.lerp(geom.end, at));
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.5)));
+    assert!(!same_lp_paint(&focal(0.0, 50.0, 0.5), &focal(1e6, 5.0, 0.25)));
+    let conic = |aspect| {
+        let mut g = glow(Rect::new(0.0, 0.0, 50.0, 50.0), aspect);
+        g.gradient.kind = vectorcraft_color::GradientKind::Conic;
+        Paint::Gradient(Box::new(g))
+    };
+    assert!(!same_lp_paint(&conic(0.0), &conic(-0.0)));
+    // Where a pattern lies is not compared either.
+    for (id, x) in [(a, 0.0), (b, 50.0)] {
+        let xf = craft_geom::Affine::translate((x, 0.0));
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf });
+    }
+    assert_eq!(tri(&d, &mut t, 25.0, 25.0, Mods::default()), set(&[a, b]));
     // Select Fills off: the triple-click picks the edge nearest the pointer; both off: nothing.
     t.set_option("selectFills", &json!(false));
     assert_eq!(tri(&d, &mut t, 25.0, 1.0, Mods::default()), set(&[top_a, top_b, bottom]));

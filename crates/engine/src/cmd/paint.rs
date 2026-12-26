@@ -1269,21 +1269,32 @@ pub(crate) fn swatch_solid(d: &Document, name: &str, tint: Option<f32>) -> std::
     }
 }
 
-fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
-    let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+/// An error when `p` gives a `tint` without a `swatch`, or either is of the wrong kind.
+pub(super) fn check_tint(p: &Value, cmd: &str) -> Result<()> {
     let swatch = swatch_name(p, cmd)?;
     if tint_param(p, cmd)?.is_some() && swatch.is_none() {
         return Err(bad(cmd, "`tint` goes with a global or spot `swatch`"));
     }
+    Ok(())
+}
+
+/// Whether `paint`, which the params `p` give, is a gradient with a `dither` of its own, which a
+/// stroke refuses. As `paint.editGradient`: a `dither` given applies to gradient fills only. A
+/// gradient swatch (named) keeps its own dither; `"swatch": null` names none.
+pub(super) fn gives_dither(paint: Option<&Paint>, p: &Value) -> bool {
+    matches!(paint, Some(Paint::Gradient(g)) if g.gradient.dither) && !names_swatch(p)
+}
+
+fn set_paint(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
+    let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
+    check_tint(p, cmd)?;
     check_keep_model(p, cmd)?;
     let opacity = opacity_param(p, cmd)?;
     let paint = paint_from(s, p)?;
     if paint.is_none() && opacity.is_none() {
         return Err(bad(cmd, "give color, none, swatch, gradient or opacity"));
     }
-    // As `paint.editGradient`: a `dither` given applies to gradient fills only. A gradient swatch
-    // (named) keeps its own dither; `"swatch": null` names none.
-    if !fill && matches!(&paint, Some(Paint::Gradient(g)) if g.gradient.dither) && swatch.is_none() {
+    if !fill && gives_dither(paint.as_ref(), p) {
         return Err(bad(cmd, "`dither` applies to gradient fills (paint.setFill)"));
     }
     apply_paint_opacity(s, p, paint, opacity, fill)

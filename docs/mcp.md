@@ -1778,9 +1778,9 @@ coordinates there too, so the next object drawn shows the pattern where the docu
 `appearance.setItem`, and the `fill` and `stroke` of `symbol.instance.setAppearance`, `shapeBuilder.merge` (`fill` only)
 and `shapeBuilder.copyRegion`, also refuse a `pattern` next to one of those five. `swatch.new` and `swatch.edit` refuse
 a `tint` next to a `pattern` (inside `paint` for `swatch.edit`), but use the `pattern` before a `color`, `swatch`, `gradient` or `none`. They also refuse
-`patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke` and
-`appearance.setItem`, a pattern `swatch` keeps the placement of a pattern paint it replaces. In `livePaint.fill` and `livePaint.strokeEdge` it
-takes the placement the swatch holds, the identity for a pattern's own swatch.
+`patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke`,
+`appearance.setItem`, `livePaint.fill` and `livePaint.strokeEdge`, a pattern `swatch` keeps the placement of a pattern
+paint it replaces.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store
@@ -10740,8 +10740,14 @@ already walks Image Trace. Short agent entry points:
   they are. An edge that it strokes has all its strokes replaced the same way by one stroke with the paint and weight,
   which keeps the dashes, caps, joins and arrowheads of the edge's topmost shown stroke (of its topmost stroke when every
   stroke is hidden), and its fills stay as they are. A part with no fill or stroke gets a fill below its strokes or a stroke
-  above its fills. A fill or stroke of none leaves one row of none, so no fill or stroke of the part draws. These rules
-  for what faces and edges join and what paints match are VectorCraft's own. The help page describes the gestures:
+  above its fills. A fill or stroke of none leaves one row of none, so no fill or stroke of the part draws; a part with no
+  row of that kind gets none. A gradient or a swatch is placed on each face or edge as `paint.setFill` and `paint.setStroke`
+  place it on an object: a gradient with an `aspect` and no `start` and `end`, and a gradient `swatch`, fit its own bounds
+  (an edge's grown by half the stroke's width). As in `paint.setStroke`, a `gradient` with `dither` given for an edge is an
+  error, and so is a `tint` without a `swatch` in either command. Paints match wherever a gradient or a pattern lies on
+  its part: a gradient matches one with the same gradient settings, contour, angle, aspect, focal point in its ellipse
+  and swatch, a pattern the same pattern, and a freeform gradient with placed points only an equal one. These rules for
+  what faces and edges join, how a paint is placed and what paints match are VectorCraft's own. The help page describes the gestures:
   https://helpx.adobe.com/illustrator/desktop/paint-and-fill/learn-painting-basics/paint-with-the-live-paint-bucket-tool.html.
   `livePaint.fill {scope}` and `livePaint.strokeEdge {scope}` take `scope` as `"one"` (the default), `"connected"` or
   `"samePaint"`; any other value is an error and changes nothing. `match` is a paint in the model JSON that

@@ -763,8 +763,6 @@ pub const UNCHECKED: &[&str] = &[
     "library.renameGroup",
     "library.use",
     "links.placementOptions",
-    "livePaint.fill",
-    "livePaint.strokeEdge",
     "magicWand.set",
     "object.align",
     "object.blend.make",
