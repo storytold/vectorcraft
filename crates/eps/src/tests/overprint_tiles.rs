@@ -321,6 +321,58 @@ fn a_brush_stroke_overprints_unless_it_covers_another_color() {
     assert!(warned(&over), "{:?}", over.warnings);
 }
 
+/// A colorized image marked to overprint mixes with the cyan below it unless it is discarded white
+/// or drawn in its own colors. Those images have no outline to cut the cyan by.
+#[test]
+fn a_colorized_image_over_another_color_overprints_as_it_is_drawn() {
+    let gray = image::DynamicImage::ImageLuma8(image::GrayImage::new(1, 1));
+    let rgb = image::DynamicImage::ImageRgb8(image::RgbImage::new(1, 1));
+    let white = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let doc = |pixels: &image::DynamicImage, color: Paint, blend: BlendMode| {
+        let mut png = vec![];
+        pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let xf = Affine::translate((2.0, 2.0)) * Affine::scale(4.0);
+        let im = ImageObject { key: "dot".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(0), NodeKind::Image(Box::new(im)));
+        n.blend = blend;
+        n.extras_mut().colorize = Some(Box::new(color));
+        n.extras_mut().colorize_overprint = true;
+        let mut d = tiled(vec![square(0.0, 8.0, cyan()), n], one(), true);
+        d.images.insert("dot".into(), ImageBlob::png(png));
+        d
+    };
+    let cases = [
+        ("a gray image", &gray, magenta(), BlendMode::Normal, true),
+        ("a white one", &gray, white(), BlendMode::Normal, false),
+        ("one that blends", &gray, magenta(), BlendMode::Multiply, true),
+        ("one in its own colors", &rgb, magenta(), BlendMode::Normal, false),
+    ];
+    for (case, pixels, color, blend, overprints) in cases {
+        let written = page(&doc(pixels, color, blend));
+        let beside = if overprints { vec![YELLOW, CYAN] } else { vec![CYAN] };
+        assert_eq!(inks_at(&written.body, 21.0, 21.0), beside, "{case}: {}", written.body);
+        assert_eq!(warned(&written), !overprints, "{case}: {:?}", written.warnings);
+        assert!(written.body.contains("image"), "{case}: {}", written.body);
+        if blend == BlendMode::Multiply {
+            assert!(written.warnings.iter().any(|w| w.starts_with("transparency")), "{case}: {:?}", written.warnings);
+        }
+        if !overprints {
+            let (_, after_cyan) = written.body.split_once("\n1 0 0 0 k\n").unwrap();
+            let image_or_overprint = after_cyan.lines().find_map(|line| {
+                line.split_whitespace().find(|op| matches!(*op, "image" | "imagemask")).or_else(|| (line == "true op").then_some(line))
+            });
+            assert!(matches!(image_or_overprint, Some("image" | "imagemask")), "{case}: {}", written.body);
+        }
+    }
+    let mut kept = doc(&gray, white(), BlendMode::Normal);
+    kept.setup.discard_white_overprint = false;
+    assert!(!warned(&page(&kept)), "white that overprints puts no ink down");
+    // On a page that the output device separates, white knocks out on its own.
+    let d = doc(&gray, white(), BlendMode::Normal);
+    let separated = Scene::new(&d, &opts(&d)).in_rip(true).run();
+    assert!(!warned(&separated), "{:?}", separated.warnings);
+}
+
 #[test]
 fn a_cut_tile_draws_a_plain_stroke_at_the_symbol_nesting_limit() {
     let line = shapes::line(Point::new(2.0, 5.0), Point::new(8.0, 5.0));

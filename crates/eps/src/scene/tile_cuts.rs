@@ -16,7 +16,7 @@ use kurbo::Shape;
 use vectorcraft_color::{BlendMode, GradientKind, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::pattern::{MAX_COMPARED_TILE_OBJECTS, MAX_SEARCHED_TILE_LEVELS, MAX_SEARCHED_TILE_OBJECTS, touching_tile_objects};
-use vectorcraft_doc::{AppearanceItem, Dash, Node, NodeKind, PatternDef, StrokeLayer, TextObject};
+use vectorcraft_doc::{AppearanceItem, Dash, ImageObject, Node, NodeKind, PatternDef, StrokeLayer, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
 use super::{MAX_NEST, Scene, TOO_LARGE, clip_op, outside_clip, push_dash};
@@ -256,9 +256,10 @@ impl Scene<'_> {
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, (clips, depth), found),
             NodeKind::Text(t) => self.find_type(n, t, (clips, depth), found),
-            NodeKind::Image(_) if !n.is_distorted_image() => {
+            NodeKind::Image(im) if !n.is_distorted_image() => {
                 let Some(area) = n.visual_bounds_with(&self.symbols) else { return Some(()) };
-                found.add(Piece { node: shown(n), nest: depth.nest, clips: clips.to_vec(), area, settled: n.colorize_overprints(), solid: None })
+                let settled = self.settles_image(n, im);
+                found.add(Piece { node: shown(n), nest: depth.nest, clips: clips.to_vec(), area, settled, solid: None })
             }
             // Live art, distorted images included.
             _ => {
@@ -395,6 +396,17 @@ impl Scene<'_> {
     fn settles(&self, overprint: bool, paint: &Paint) -> bool {
         let knocks_out = self.in_rip && matches!(paint, Paint::Solid { .. }) && !self.overprints(true, paint);
         knocks_out || self.overprints(overprint, paint)
+    }
+
+    /// [`Piece::settled`] of image `im` of `n`: it draws in its colorize paint and either overprints
+    /// or is discarded white that knocks out on its own on an in-RIP page.
+    fn settles_image(&self, n: &Node, im: &ImageObject) -> bool {
+        let Some(paint @ Paint::Solid { .. }) = n.extras().colorize.as_deref() else { return false };
+        if !self.draws_colorized(self.doc.image_blob(&self.doc.shown_image(n, im))) {
+            return false;
+        }
+        let discarded = self.discards_image_white(paint);
+        if discarded { self.in_rip } else { n.colorize_overprints() }
     }
 
     /// The cuts of the objects `found` in the tiles of `def` at `offsets`, which are in paint order.

@@ -12,6 +12,7 @@ use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::DiscardWhite;
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
@@ -498,6 +499,7 @@ pub(crate) fn colorant_name(doc: &Document, name: &str, in_rip: bool) -> String 
 
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
+    discard_white: OnceCell<DiscardWhite>,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
     /// leaves out objects outside the region ([`SymbolBoxes::quick`]). The box of an instance whose
     /// art holds brushed strokes grows by as far as their brush art can paint
@@ -601,6 +603,7 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a EpsOptions) -> Self {
         Self {
             doc,
+            discard_white: OnceCell::new(),
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
             region: o.region,
@@ -965,6 +968,20 @@ impl<'a> Scene<'a> {
         matches!(paint, Paint::Solid { swatch: Some(name), tint, .. } if *tint > 0.0 && self.doc.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()))
     }
 
+    /// Whether an image with pixels `blob` and a solid colorize paint is drawn in that paint, not in its
+    /// own colors. Separated colorized artwork retains the original coverage samples, which can be RGB.
+    /// The encoder derives their darkness in the plate ink.
+    fn draws_colorized(&self, blob: Option<&ImageBlob>) -> bool {
+        blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() })
+    }
+
+    /// Whether an image colorized with `paint` knocks out with Discard White Overprint. Off a plate, a white
+    /// process color does (a plate's colors come from the separator, which has applied it already); a
+    /// spot ink with a white color still overprints, as it is written as that ink.
+    fn discards_image_white(&self, paint: &Paint) -> bool {
+        !self.plate && vectorcraft_doc::overprint::is_white(paint) && self.discard_white.get_or_init(|| DiscardWhite::of(self.doc)).discards(paint)
+    }
+
     /// Turn overprinting on for one paint (when overprints are preserved); `false` when it stays off
     /// or is already on (a pattern's tiles inside an overprinting pattern fill).
     fn overprint_on(&mut self, overprint: bool) -> bool {
@@ -1043,15 +1060,8 @@ impl<'a> Scene<'a> {
                             && self.o.overprint == Overprint::Preserve
                             && n.colorize_overprints()
                             && vectorcraft_doc::overprint::is_white(p) => {}
-                    // Off a plate, a white process color knocks out with Discard White Overprint
-                    // (a plate's colors come from the separator, which has applied it already); a
-                    // spot ink with a white color still overprints, as it is written as that ink.
-                    // Separated colorized artwork retains the original coverage samples,
-                    // which can be RGB. The encoder derives their darkness in the plate ink.
-                    Some(p @ Paint::Solid { .. }) if blob.is_none_or(|b| if self.plate { b.takes_colorize() } else { b.gray_source().is_some() }) => {
-                        let discarded = !self.plate
-                            && vectorcraft_doc::overprint::is_white(p)
-                            && vectorcraft_doc::overprint::DiscardWhite::of(self.doc).discards(p);
+                    Some(p @ Paint::Solid { .. }) if self.draws_colorized(blob) => {
+                        let discarded = self.discards_image_white(p);
                         let pixelated = n.extras().pixelated;
                         if self.in_rip && self.overprinting && discarded {
                             self.knocked_out(|s| s.colorized_image(im, blob, p, false, n.colorize_opaque(), pixelated));
