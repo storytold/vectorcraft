@@ -1,7 +1,9 @@
-//! Scale Strokes & Effects on effects: the catalogue's distance parameters and `scale_effect`.
+//! Scale Strokes & Effects on effects: the catalogue's distance parameters and `scale_effect`, and
+//! the strokes in symbol art under `place_from_file`.
 
+use craft_geom::Affine;
 use serde_json::json;
-use vectorcraft_doc::Effect;
+use vectorcraft_doc::{Effect, Node, NodeId, NodeKind};
 
 use crate::*;
 
@@ -46,4 +48,19 @@ fn scale_effect_scales_distances_only() {
     assert_eq!(p.params["squareSize"], json!(8.5));
     scale_effect(&mut p, 1.0 / 1.5);
     assert_eq!(p.params["squareSize"], json!(4.0));
+}
+
+/// Placing a symbol instance from its file scales the strokes in its symbol's art, and placing it
+/// back by the inverse gives them their width in the file.
+#[test]
+fn placing_from_a_file_scales_the_strokes_in_symbol_art_and_back() {
+    let start = Affine::translate((3.0, 4.0));
+    let mut n = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Art".into(), xf: start });
+    for xf in [Affine::translate((10.0, 5.0)) * Affine::scale(1.6), Affine::scale_non_uniform(4.0, 1.0)] {
+        let k = xf.determinant().sqrt();
+        place_from_file(&mut n, xf, effect_reach(xf));
+        assert!((n.art_stroke_scale() - k).abs() < 1e-9, "{} for {k}", n.art_stroke_scale());
+        place_from_file(&mut n, xf.inverse(), 1.0 / effect_reach(xf));
+        assert!((n.art_stroke_scale() - 1.0).abs() < 1e-9, "{} back from {k}", n.art_stroke_scale());
+    }
 }

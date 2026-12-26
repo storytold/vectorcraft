@@ -26,15 +26,14 @@ pub(super) fn warning(zip: &Archive, (main, doc): (&str, &El), room: &mut Room, 
 
 /// Is the background `n` something other than plain white?
 fn shows(n: &El) -> bool {
+    // A theme color goes before `w:color`. A shade below FF makes the theme's white darker.
     let theme = attr(n, "themeColor").filter(|color| *color != "none");
-    let color = match attr(n, "color").filter(|v| !v.trim().eq_ignore_ascii_case("auto")) {
-        // The color that the theme's was when the document was saved.
-        Some(color) => !white(color),
-        // A shade below FF makes the theme's white darker.
-        None => theme.is_some_and(|color| !matches!(color, "background1" | "light1") || shaded(n)),
-    };
+    let themed = theme.is_some_and(|color| !matches!(color, "background1" | "light1") || shaded(n));
+    // Beside a theme color it is what that color was when the document was saved: the one that is
+    // usually white isn't in every theme.
+    let colored = attr(n, "color").is_some_and(|v| !v.trim().eq_ignore_ascii_case("auto") && !white(v));
     // A drawing, and the VML element, can be in alternate content.
-    color || n.descendants().any(|c| local(c) == Some("drawing") || (c.name == "v:background" && filled(c)))
+    themed || colored || n.descendants().any(|c| local(c) == Some("drawing") || (c.name == "v:background" && filled(c)))
 }
 
 /// Is the theme color of the background `n` darker than the theme's own (`w:themeShade`, a byte in

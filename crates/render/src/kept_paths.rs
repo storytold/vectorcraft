@@ -220,11 +220,12 @@ impl Sub {
         }
     }
 
-    /// The segment with length that follows segment `i` (round to the start when closed), or
-    /// `None` when there is none other than `i`.
+    /// The segment with length that follows segment `i`, or `None` when there is none. A closed
+    /// subpath goes on round its start up to `i` itself, which follows itself when no other segment
+    /// has length.
     fn next_drawn(&self, els: &[PathEl], i: usize) -> Option<PathSeg> {
         let after = i + 1..self.segs;
-        let round = if self.closed { 0..i } else { 0..0 };
+        let round = if self.closed { 0..i + 1 } else { 0..0 };
         after.chain(round).filter_map(|j| self.seg(els, j)).find(has_length)
     }
 

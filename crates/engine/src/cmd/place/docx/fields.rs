@@ -7,9 +7,10 @@
 //!   field's characters did not exist, without the codes in `w:instrText`, which is never placed. A story is
 //!   the main text, a text box, a note, a header or a footer.
 //! - The field characters of a table cell that is left out ([`super::merged`]) count for the fields around
-//!   it: a field can go from its codes to its result there, or end there. A field that begins in such a cell
-//!   hides no text after it. Its other characters after the cell are still its own, unless a field that
-//!   begins in no such cell would then have no end in the story. These are VectorCraft's own rules.
+//!   it: a field can go from its codes to its result there, or end there. The codes of a field that begins in
+//!   a cell merged into another go on after the cell. One that begins in a deleted cell or row hides no text
+//!   after it. Either has its other characters after the cell too, unless a field that begins in no cell
+//!   that is left out would then have no end in the story. These are VectorCraft's own rules.
 //! - Field characters in deleted text (`w:del`, `w:moveFrom`) and in what is nested too deep to be read do
 //!   not count.
 //!
@@ -19,71 +20,81 @@ use super::merged::{Content, word_rows};
 use super::{El, MAX_DEPTH, Reader, attr, child, items, local};
 
 /// What a story has, as its fields see it.
+#[derive(Clone, Copy)]
 enum Step<'a> {
-    /// A field character.
-    Char(&'a El),
+    /// A field character. true: it is in a deleted row or cell.
+    Char(&'a El, bool),
     /// The start and the end of a row or a cell that is left out.
     Out,
     In,
 }
 
 /// Adds the field characters that [`Reader::block`] comes to in `n`, and those of the cells it leaves out.
-fn blocks<'a>(n: &'a El, depth: usize, steps: &mut Vec<Step<'a>>) {
+/// `deleted`: `n` is in a deleted row or cell.
+fn blocks<'a>(n: &'a El, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>) {
     if depth > MAX_DEPTH {
         return;
     }
     for c in n.elements() {
         match local(c) {
-            Some("p") => inline(c, depth + 1, steps),
+            Some("p") => inline(c, depth + 1, deleted, steps),
             Some("tbl") => {
                 for content in word_rows(c, depth).into_iter().flatten() {
-                    match content {
-                        Content::Placed(cell) => blocks(cell, depth + 1, steps),
-                        Content::Covered(n) | Content::LeftOut(n) => {
-                            steps.push(Step::Out);
-                            left_out(n, depth, steps);
-                            steps.push(Step::In);
-                        }
+                    if let Content::Placed(cell) = content {
+                        blocks(cell, depth + 1, deleted, steps);
+                    } else {
+                        steps.push(Step::Out);
+                        left_out(content, depth, deleted, steps);
+                        steps.push(Step::In);
                     }
                 }
             }
             Some("sdt") => {
                 if let Some(content) = child(c, "sdtContent") {
-                    blocks(content, depth + 1, steps);
+                    blocks(content, depth + 1, deleted, steps);
                 }
             }
-            Some("customXml" | "ins" | "moveTo") => blocks(c, depth + 1, steps),
+            Some("customXml" | "ins" | "moveTo") => blocks(c, depth + 1, deleted, steps),
             _ => {}
         }
     }
 }
 
-/// Adds the field characters of the row or the cell `n` of a table at `depth`, which is left out.
-fn left_out<'a>(n: &'a El, depth: usize, steps: &mut Vec<Step<'a>>) {
+/// Adds the field characters of the `content` of a table at `depth` that is left out: none of a cell that is
+/// placed.
+fn left_out<'a>(content: Content<'a>, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>) {
+    let (n, deleted) = match content {
+        Content::Placed(_) => return,
+        Content::Covered(n) | Content::Across(n) => (n, deleted),
+        Content::Deleted(n) => (n, true),
+    };
     match local(n) {
         Some("tr") => {
             for cell in items(n, "tc", depth) {
-                blocks(cell, depth + 1, steps);
+                blocks(cell, depth + 1, deleted, steps);
             }
         }
-        Some("tc") => blocks(n, depth + 1, steps),
+        Some("tc") => blocks(n, depth + 1, deleted, steps),
         // DrawingML has no field characters.
         _ => {}
     }
 }
 
-/// Adds the field characters that [`Reader::inline`] comes to in `n`.
-fn inline<'a>(n: &'a El, depth: usize, steps: &mut Vec<Step<'a>>) {
+/// Adds the field characters that [`Reader::inline`] comes to in `n`. `deleted`: it is in a deleted row or
+/// cell.
+fn inline<'a>(n: &'a El, depth: usize, deleted: bool, steps: &mut Vec<Step<'a>>) {
     if depth > MAX_DEPTH {
         return;
     }
     for c in n.elements() {
         match local(c) {
-            Some("r") => steps.extend(c.elements().filter(|n| local(n) == Some("fldChar")).map(Step::Char)),
-            Some("hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => inline(c, depth + 1, steps),
+            Some("r") => steps.extend(c.elements().filter(|n| local(n) == Some("fldChar")).map(|n| Step::Char(n, deleted))),
+            Some("hyperlink" | "ins" | "moveTo" | "smartTag" | "customXml" | "fldSimple" | "dir" | "bdo") => {
+                inline(c, depth + 1, deleted, steps);
+            }
             Some("sdt") => {
                 if let Some(content) = child(c, "sdtContent") {
-                    inline(content, depth + 1, steps);
+                    inline(content, depth + 1, deleted, steps);
                 }
             }
             _ => {}
@@ -98,7 +109,7 @@ fn open_fields<'a>(steps: &[Step<'a>], forget: bool) -> Vec<(&'a El, bool)> {
     // How many rows and cells left out are around the step, and how many of the fields open before them
     // still are.
     let (mut out, mut before) = (0_usize, 0);
-    for step in steps {
+    for &step in steps {
         match step {
             Step::Out => {
                 if out == 0 {
@@ -112,8 +123,8 @@ fn open_fields<'a>(steps: &[Step<'a>], forget: bool) -> Vec<(&'a El, bool)> {
                     open.truncate(before);
                 }
             }
-            Step::Char(c) => match attr(c, "fldCharType") {
-                Some("begin") => open.push((*c, out > 0)),
+            Step::Char(c, _) => match attr(c, "fldCharType") {
+                Some("begin") => open.push((c, out > 0)),
                 Some("end") => {
                     open.pop();
                     before = before.min(open.len());
@@ -129,7 +140,7 @@ impl<'a> Reader<'a> {
     /// Reads the paragraphs and tables of the story `n`.
     pub(super) fn read_story(&mut self, n: &'a El) {
         let mut steps = vec![];
-        blocks(n, 0, &mut steps);
+        blocks(n, 0, false, &mut steps);
         let mut open = open_fields(&steps, false);
         // A field that is not left out is short of an end, which one that is left out may have taken.
         self.forget_left_out = open.iter().any(|(_, left_out)| !left_out);
@@ -140,8 +151,8 @@ impl<'a> Reader<'a> {
         self.block(n, 0);
     }
 
-    /// The field character `c`.
-    pub(super) fn field_char(&mut self, c: &El) {
+    /// The field character `c`, which is in a deleted row or cell or not.
+    pub(super) fn field_char(&mut self, c: &El, deleted: bool) {
         match attr(c, "fldCharType") {
             Some("begin") => {
                 // The fields without an end are met in the order of the text.
@@ -149,7 +160,8 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 if self.fields.len() < MAX_DEPTH {
-                    self.fields.push(true);
+                    // The text after a deleted row or cell isn't in the codes of a field that begins in it.
+                    self.fields.push(!deleted);
                 } else {
                     self.field_overflow += 1;
                 }
@@ -167,15 +179,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The field characters of the row or the cell `n` of a table at `depth`, which is left out.
-    pub(super) fn left_out(&mut self, n: &El, depth: usize) {
+    /// The field characters of the `content` of a table at `depth` that is left out. A cell that is placed is
+    /// not read here.
+    pub(super) fn left_out(&mut self, content: Content<'_>, depth: usize) {
         let mut steps = vec![];
-        left_out(n, depth, &mut steps);
+        left_out(content, depth, false, &mut steps);
         // How many of the fields open before it still are.
         let (mut before, mut overflow) = (self.fields.len(), self.field_overflow);
         for step in steps {
-            if let Step::Char(c) = step {
-                self.field_char(c);
+            if let Step::Char(c, deleted) = step {
+                self.field_char(c, deleted);
                 before = before.min(self.fields.len());
                 overflow = overflow.min(self.field_overflow);
             }
@@ -183,9 +196,8 @@ impl<'a> Reader<'a> {
         if self.forget_left_out {
             self.fields.truncate(before);
         }
-        for instructions in self.fields.iter_mut().skip(before) {
-            *instructions = false;
+        if self.forget_left_out || matches!(content, Content::Deleted(_)) {
+            self.field_overflow = overflow;
         }
-        self.field_overflow = overflow;
     }
 }

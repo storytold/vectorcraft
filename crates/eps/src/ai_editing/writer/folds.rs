@@ -2,7 +2,7 @@
 //! reaches past the tile. The tiling repeats on its period ([`PatternDef::period`]), so the art of
 //! one period, cut at its edge, is a grid tile that draws the same pattern.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, Point, Rect, Vec2};
@@ -10,7 +10,7 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeExtras, NodeId, NodeKind, PatternDef, Scaling};
 
 use super::paints::art_within;
-use super::{MAX_NEST, Writer};
+use super::{MAX_NEST, Writer, copies};
 
 /// The most objects the copies of a pattern's art in one period may hold, the art of their symbols
 /// included.
@@ -46,6 +46,10 @@ pub(super) enum TileForm {
     /// One period of the tiling, with the art that reaches into it ([`Fold`]).
     Period,
 }
+
+/// What a pattern's definition holds and how deep its tiles nest ([`super::paints::tile_levels`]);
+/// `None` when it can't be defined.
+pub(super) type NestedForm = Option<(TileForm, u32)>;
 
 /// One period of a pattern's tiling.
 pub(super) struct Fold {
@@ -97,6 +101,17 @@ impl Fold {
             }
         }
         (!copies.is_empty()).then_some(Self { cell, copies, slack })
+    }
+
+    /// The anchors and mesh points that the copies of the art of `def` in the period hold in all, when
+    /// they hold an object of the art more than once.
+    pub(super) fn repeated_anchors(&self, def: &PatternDef) -> Option<usize> {
+        let mut seen = HashSet::new();
+        if self.copies.iter().all(|(_, i)| seen.insert(*i)) {
+            return None;
+        }
+        let each: Vec<usize> = def.art.iter().map(|n| copies::anchors_held(n)).collect();
+        Some(self.copies.iter().filter_map(|(_, i)| each.get(*i)).fold(0, |all, n| all.saturating_add(*n)))
     }
 }
 
