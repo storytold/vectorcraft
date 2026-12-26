@@ -35,7 +35,12 @@ pub struct Message {
 
 /// The paths of the `files` that can hold such a constant.
 pub(super) fn holders(files: &[(String, String)]) -> Vec<String> {
-    files.iter().filter(|(_, src)| src.contains("str =")).map(|(path, _)| path.clone()).collect()
+    files.iter().filter(|(_, src)| can_hold(src)).map(|(path, _)| path.clone()).collect()
+}
+
+/// Whether a `str` stands before a `=`, or before a comment that can stand between the two.
+fn can_hold(src: &str) -> bool {
+    src.match_indices("str").any(|(at, word)| src[at + word.len()..].trim_start().starts_with(['=', '/']))
 }
 
 /// The messages of the crates that `files` belong to. `module_cfgs` are the predicates that the modules
@@ -43,7 +48,7 @@ pub(super) fn holders(files: &[(String, String)]) -> Vec<String> {
 pub(super) fn messages(files: &[(String, String)], module_cfgs: &HashMap<String, Vec<String>>) -> Messages {
     let read = parallel::map(files, |(path, src)| {
         let inherited = module_cfgs.get(path).map_or(&[][..], Vec::as_slice);
-        if src.contains("str =") { constants(path, src, inherited) } else { vec![] }
+        if can_hold(src) { constants(path, src, inherited) } else { vec![] }
     });
     let mut found = Messages::new();
     for ((path, _), own) in files.iter().zip(read) {
@@ -166,7 +171,11 @@ mod tests {
             "static CUT: &'static str = \"the rest was left out at the limit\";",
             "impl Reader {\n    const CUT: &str = \"the rest was left out at the limit\";\n}",
             "const CUT: &str = \"the rest was \\\n    left out\";",
+            "const CUT: &str /* The note. */ = \"the rest was left out\";",
+            "const CUT: &str\n    // The note.\n    = \"the rest was left out\";",
+            "const CUT: &str= \"the rest was left out\";",
         ] {
+            assert_eq!(super::holders(&[("crates/x/src/load.rs".to_owned(), code.to_owned())]).len(), 1, "{code}");
             assert_eq!(count(code, line), 1, "{code}");
         }
         for code in [

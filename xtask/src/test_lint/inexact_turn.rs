@@ -51,8 +51,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let mut hit =
             file.hit(at, Rule::InexactTurn, "", format!("`Affine::{name}` takes an angle in radians, which is not exact at a quarter turn"));
         hit.last = file.lines.of(angle.1);
-        // The value of a local can be on a line above.
-        hit.gates.push(file.lines.of(value.0));
+        // The value of a local can be on the lines above.
+        hit.gates.extend(file.lines.of(value.0)..=file.lines.of(value.1));
         hits.push(hit);
     }
     hits
@@ -172,6 +172,9 @@ mod tests {
         assert_eq!(found.iter().map(|h| (h.line, h.last)).collect::<Vec<_>>(), [(4, 5)]);
         assert!(touches(&found[0], Some(&[2].into())), "the value of the local");
         assert!(!touches(&found[0], Some(&[3].into())), "another line of the function");
+        let long = hits_in("crates/x/src/lib.rs", &src.replace("g.angle.to_radians()", "g\n.angle\n.to_radians()"));
+        let changed: Vec<usize> = (1..=6).filter(|line| touches(&long[0], Some(&[*line].into()))).collect();
+        assert_eq!(changed, [2, 3, 4, 6], "all lines of the value, and the rotation");
         let failed = finish(&found, 0, 1, "main").unwrap_err();
         assert!(failed.contains("inexact-turn") && failed.contains("rotate_deg"), "{failed}");
         let allowed = src.replace("Affine::rotate_about", "// test-lint: allow inexact-turn the angle is never a quarter turn\nAffine::rotate_about");

@@ -124,7 +124,7 @@ fn is_condition(m: &[u8], at: usize, open: usize) -> bool {
     true
 }
 
-/// The closing `)` of `collect` or the opening `{` of the `for` body, and the limit passed to `take`.
+/// The closing `)` of `collect` or the closing `}` of the `for` body, and the limit passed to `take`.
 fn takes(m: &[u8], all: &[Loop], at: usize) -> Option<(usize, String)> {
     let [(from, to)] = arguments(m, at)[..] else { return None };
     let limit = m[from..to].trim_ascii();
@@ -146,7 +146,7 @@ fn takes(m: &[u8], all: &[Loop], at: usize) -> Option<(usize, String)> {
         }
         next = skip_ws(m, close + 1);
     }
-    all.iter().any(|l| l.open == next).then_some((next, limit))
+    all.iter().find(|l| l.open == next).map(|l| (l.close, limit))
 }
 
 /// Whether the path names a constant for the most of something: `MAX_ROWS`, `brush::MAX_BRUSHES`.
@@ -161,9 +161,10 @@ fn compared(m: &[u8], c: &Callable, limit: &str) -> bool {
     words(m, limit.as_bytes(), c.body.0, c.body.1).into_iter().any(|at| {
         let before = m[..path_start(m, at)].trim_ascii_end();
         let after = &m[skip_ws(m, at + limit.len())..];
-        let operator = [&b"<"[..], b">", b"<=", b">=", b"==", b"!="].iter().any(|op| before.ends_with(op) || after.starts_with(op));
-        // `read::<MAX_ROWS>(…)` compares nothing.
-        operator && !before.ends_with(b"::<")
+        let operators = [&b"<"[..], b">", b"<=", b">=", b"==", b"!="];
+        // The `=>` of a match arm compares nothing, and neither does `read::<MAX_ROWS>(…)`.
+        let is_right = !before.ends_with(b"=>") && operators.iter().any(|op| before.ends_with(op));
+        (is_right || operators.iter().any(|op| after.starts_with(op))) && !before.ends_with(b"::<")
     })
 }
 
@@ -228,6 +229,11 @@ mod tests {
         // A name that only holds the letters of such a word says nothing.
         assert_eq!(count("self.execute(footnotes);\nif self.rows.len() >= MAX_ROWS { return; }"), 1);
         assert_eq!(count("if self.rows.len() >= MAX_NOTES { return; }"), 1);
+        // The `=>` of a match arm compares nothing.
+        let arm = |value: &str| {
+            count(&format!("let cap = match kind {{ Full => {value}, _ => 4 }};\nself.rows = list.iter().take(MAX_ROWS).cloned().collect();"))
+        };
+        assert_eq!((arm("MAX_ROWS"), arm("MAX_ROWS > list.len()")), (1, 0));
     }
 
     #[test]
@@ -285,5 +291,9 @@ mod tests {
         let src = "fn rows(list: Vec<Row>) -> Vec<Row> {\n    list.into_iter().take(MAX_ROWS)\n        .collect()\n}\n";
         let found = hits_in("crates/x/src/import.rs", src);
         assert_eq!(found.iter().map(|h| (h.line, h.last)).collect::<Vec<_>>(), [(2, 3)]);
+
+        let src = "fn rows(list: &[Row], out: &mut Vec<Row>) {\n    for row in list.iter().take(MAX_ROWS) {\n        out.push(row);\n    }\n    out.sort();\n}\n";
+        let found = hits_in("crates/x/src/import.rs", src);
+        assert!(touches(&found[0], Some(&[3].into())) && !touches(&found[0], Some(&[5].into())), "the body of the loop");
     }
 }
