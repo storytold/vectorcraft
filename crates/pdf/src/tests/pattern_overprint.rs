@@ -436,10 +436,13 @@ fn tiles_drawn_one_by_one_that_cannot_overprint_with_their_colors_knock_out() {
     glass.appearance.fill_mut().unwrap().opacity = 0.5;
     let mut blended = inline(covered(), true);
     far_fill(&mut blended).blend = BlendMode::Multiply;
+    let mut apart = inline(vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)], true);
+    far_fill(&mut apart).blend = BlendMode::Multiply;
     let cases = [
         ("no groups", inline(covered(), true), old, true),
         ("translucent art", inline(vec![square(0.0, 10.0, CYAN), glass], true), options(), true),
         ("a blending fill", blended, options(), false),
+        ("a blending fill without overlaps", apart, options(), false),
     ];
     for (case, d, o, warns) in cases {
         let r = written_inline(&d, &o);
@@ -456,6 +459,54 @@ fn the_opacity_of_covered_tiles_drawn_one_by_one_is_a_mask() {
     let r = written_inline(&d, &options());
     assert!(text(&r).contains("/SMask") && text(&r).contains("/Ktrue"));
     assert!(!knocks_out(&r), "{:?}", r.warnings);
+}
+
+/// How many isolated groups the file holds. A page with a see-through object is one.
+fn isolated_groups(r: &ExportReport) -> usize {
+    text(r).matches("/Itrue").count()
+}
+
+#[test]
+fn see_through_tiles_drawn_one_by_one_that_lie_apart_overprint_without_an_isolated_group() {
+    let apart = || vec![square(0.0, 5.0, CYAN), square(5.0, 10.0, MAGENTA)];
+    for (overprint, groups) in [(true, 1), (false, 2)] {
+        let mut filled = inline(apart(), overprint);
+        far_fill(&mut filled).opacity = 0.5;
+        let mut stroked = tiled(apart());
+        let id = add_painted(&mut stroked, true, overprint);
+        let stroke = stroked.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::translate((2e9, 0.0)) };
+        stroke.opacity = 0.5;
+        for (case, d) in [("a fill", filled), ("a stroke", stroked)] {
+            let r = written_inline(&d, &options());
+            let pdf = text(&r);
+            assert_eq!((pdf.contains("/VCopgs"), pdf.contains("/SMask")), (overprint, overprint), "{case}, overprint {overprint}");
+            assert_eq!(isolated_groups(&r), groups, "{case}, overprint {overprint}");
+            assert!(!pdf.contains("/VCkogs") && !pdf.contains("/Ktrue") && !knocks_out(&r), "{case}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A pattern in the tiles that blends would blend with the art below a see-through fill that no group
+/// isolates.
+#[test]
+fn see_through_tiles_drawn_one_by_one_with_a_blending_pattern_knock_out_in_a_group() {
+    let mut outer = square(0.0, 8.0, CYAN);
+    outer.appearance.fill_mut().unwrap().paint = pattern_paint("Inner");
+    let mut blending = square(0.0, 1.0, CYAN);
+    blending.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    let mut d = inline(vec![outer], true);
+    let tile = Rect::new(0.0, 0.0, 2.0, 10.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(blending)]) });
+    far_fill(&mut d).opacity = 0.5;
+
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("written as their tiles")) && knocks_out(&r), "{:?}", r.warnings);
+    let xref = Xref::read(&r.bytes).unwrap();
+    let objects = crate::forms::objects(&r.bytes, &xref);
+    let mut forms = objects.values().filter(|o| o.dict.name(b"Subtype") == Some(b"Form")).filter_map(|o| o.data(&r.bytes, u64::MAX));
+    assert!(forms.any(|data| data.starts_with(RESET.as_bytes())), "the tiles knock out");
+    assert_eq!((isolated_groups(&r), text(&r).contains("/SMask")), (2, false));
 }
 
 #[test]

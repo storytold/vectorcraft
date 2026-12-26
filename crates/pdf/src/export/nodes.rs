@@ -1381,10 +1381,8 @@ impl Exporter<'_> {
         if def.exceeds_tile_limit(at, area) {
             return self.one_paint_pattern(s, clip, (def, PATTERN_TILES), (opacity, mode), area, page);
         }
-        let inks = self.instance_inks(def, at, mode, area);
-        // A group at the fill's opacity is isolated, and nothing is left to overprint in it: the opacity
-        // is a mask around the fill, as in [`Self::pattern_fill`].
-        let masked = inks == Some(TileInks::Covered) && opacity < 1.0;
+        let inks = self.instance_inks(def, at, (opacity, mode), area);
+        let masked = self.masks_instances(inks, opacity);
         let opacity = if masked {
             let mask = constant_mask(s, page, opacity);
             s.push_mask(mask);

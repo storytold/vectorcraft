@@ -191,6 +191,9 @@ pub(crate) struct Exporter<'a> {
     tile_inks: tile_inks::KnownTiles,
     /// Which patterns nested too deep in such tiles are written as one paint with a blend mode.
     blending_stand_ins: tile_inks::BlendingStandIns,
+    /// Which patterns in see-through overprinting fills, drawn tile by tile, have tiles that blend with
+    /// the art below them.
+    blending_tiles: tile_inks::BlendingTiles,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
     /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
     pub darken_overprints: bool,

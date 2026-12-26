@@ -7,7 +7,8 @@
 //! overprint would mix their inks where they overlap in the tile. A non-isolated knockout group around
 //! them gives the canvas's result: each object overprints what is below the fill, and the topmost one
 //! shows. Tiles that can't be a tiling pattern are drawn one by one in the content that holds the fill,
-//! in a group of the same kind.
+//! in a group of the same kind. The opacity of an overprinting fill is a mask, since a group at that
+//! opacity is isolated and holds nothing to overprint (ISO 32000-1, 11.4.5).
 
 use vectorcraft_doc::PatternDef;
 // Objects are compared over the tile instances that reach into one cell. Tiles with more knock out.
@@ -167,30 +168,57 @@ impl Exporter<'_> {
     }
 
     /// How the instances of `def`'s tile, placed by `at` and drawn one by one in the content that holds
-    /// the fill, are written in a fill at `mode`. [`TileInks::Apart`] draws them in the graphics state of
-    /// the fill, as those of a fill that knocks out are drawn. `None` when they knock out: their objects
-    /// overlap in a fill that blends, or the file can't hold what they need.
-    pub(super) fn instance_inks(&mut self, def: &PatternDef, at: Affine, mode: BlendMode, area: Rect) -> Option<TileInks> {
+    /// the fill, are written in a fill at `opacity` and `mode`. [`TileInks::Apart`] draws them in the
+    /// graphics state of the fill, as those of a fill that knocks out are drawn. `None` when they knock
+    /// out: the overprinting fill blends, the file or the tiles' own objects can't hold the overprint, or
+    /// blending in the tiles of a see-through fill would reach the art below it.
+    pub(super) fn instance_inks(&mut self, def: &PatternDef, at: Affine, (opacity, mode): (f32, BlendMode), area: Rect) -> Option<TileInks> {
         if !(self.tiles_overprint && self.overprint) {
             return Some(TileInks::Apart);
-        }
-        let place = TilePlace::content(at);
-        let inks = self.known_inks(def, place);
-        if inks == TileInks::Apart {
-            return Some(inks);
         }
         if mode != BlendMode::Normal {
             return None;
         }
-        let held = inks == TileInks::Covered && self.holds_groups();
-        if !held {
+        let place = TilePlace::content(at);
+        let mut inks = self.known_inks(def, place);
+        let groups = self.holds_groups();
+        if inks == TileInks::Mixed || (inks == TileInks::Covered && !groups) {
             let area = at.inverse().transform_rect_bbox(area);
             if self.inks_of_tiles(def, place, Some(area)) == TileInks::Apart {
-                return Some(TileInks::Apart);
+                inks = TileInks::Apart;
             }
+        }
+        let see_through = opacity < 1.0;
+        let held = match inks {
+            TileInks::Apart => groups || !see_through,
+            TileInks::Covered => groups,
+            TileInks::Mixed => false,
+        };
+        let held = held && !(see_through && self.tiles_blend(def, place));
+        if !held {
             self.warn(TILES_KNOCK_OUT);
         }
         held.then_some(inks)
+    }
+
+    /// Whether tiles drawn one by one as `inks` says ([`Self::instance_inks`]), in a fill at `opacity`,
+    /// need that opacity as a mask around them: a group at the fill's opacity is isolated, and nothing is
+    /// left to overprint in it.
+    pub(super) fn masks_instances(&self, inks: Option<TileInks>, opacity: f32) -> bool {
+        self.tiles_overprint && self.overprint && inks.is_some() && opacity < 1.0
+    }
+
+    /// Whether blending in the instances of `def`'s tile reaches the art below a fill that doesn't
+    /// isolate them, found once for each key of [`BlendingTiles`]. The patterns in the tiles can blend.
+    fn tiles_blend(&mut self, def: &PatternDef, place: TilePlace) -> bool {
+        let moved = matches!(place, TilePlace::Content { moved: true, .. });
+        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, self.inline_depth, moved);
+        if let Some(blends) = self.blending_tiles.get(&key) {
+            return *blends;
+        }
+        let blends = self.instances_blend(def, moved);
+        self.blending_tiles.insert(key, blends);
+        blends
     }
 
     /// Whether the file can hold transparency groups.
@@ -386,6 +414,53 @@ impl Exporter<'_> {
 /// they are drawn: the patterns in them are written as one paint past the deepest level.
 pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace), TileInks>;
 
+/// Whether blending in the tiles of patterns drawn one by one reaches the art below them, by the address of
+/// the pattern, the levels of patterns and of inline graphics its tiles are nested at and whether they may
+/// be drawn already placed.
+pub(super) type BlendingTiles = HashMap<(usize, u32, u32, bool), bool>;
+
 /// Whether the one paint of a pattern nested too deep has a blend mode, by the address of the pattern and
 /// whether it is written on a plate. Many patterns can be painted with the same one.
 pub(super) type BlendingStandIns = HashMap<(usize, bool), bool>;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::shapes;
+    use vectorcraft_doc::{Appearance, Document, NodeId};
+
+    use super::*;
+
+    /// A file without groups holds no mask for the opacity of a see-through fill, so its tiles knock out.
+    #[test]
+    fn see_through_tiles_that_lie_apart_knock_out_where_there_are_no_masks() {
+        let square = Rect::new(0.0, 0.0, 5.0, 10.0);
+        let look = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+        let art = vec![Arc::new(Node::path(NodeId(0), shapes::rectangle(square), look))];
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        let settings = crate::PdfSettings::default();
+        let (half, whole) = ((0.5, BlendMode::Normal), (1.0, BlendMode::Normal));
+        let cases = [
+            ("a file with groups", (false, false), true, half, true, true),
+            ("PDF 1.3", (true, false), true, half, false, false),
+            ("a flattened page", (false, true), true, half, false, false),
+            ("an opaque fill in PDF 1.3", (true, false), true, whole, true, false),
+            ("a fill that does not overprint in PDF 1.3", (true, false), false, half, true, false),
+            ("a blending fill", (false, false), true, (0.5, BlendMode::Multiply), false, false),
+        ];
+        for (case, (pdf13, flattened), overprints, style, held, masked) in cases {
+            let mut ex = Exporter::new(&d, &settings);
+            (ex.pdf13, ex.flattened, ex.overprint, ex.tiles_overprint) = (pdf13, flattened, true, overprints);
+            for _ in 0..2 {
+                let inks = ex.instance_inks(&d.patterns[0], Affine::translate((2e9, 0.0)), style, Rect::new(20.0, 20.0, 80.0, 80.0));
+                assert_eq!(inks, held.then_some(TileInks::Apart), "{case}");
+                assert_eq!(ex.masks_instances(inks, style.0), masked, "{case}");
+            }
+            // The canvas draws a blending fill without its overprint too.
+            let warnings: &[&str] = if held || style.1 != BlendMode::Normal { &[] } else { &[TILES_KNOCK_OUT] };
+            assert_eq!(ex.warnings, warnings, "{case}");
+        }
+    }
+}
