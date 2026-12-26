@@ -621,7 +621,7 @@ impl Builder {
         art.symbol = drawn
             .symbol
             .get_or_init(|| {
-                let name = format!("Text shape {}", self.doc.symbols.len() + 1);
+                let name = format!("{SHAPE_SYMBOL}{}", self.doc.symbols.len() + 1);
                 self.doc.symbols.push(Symbol { name: name.clone(), art: drawn.node.clone(), dynamic: false });
                 name
             })
@@ -687,10 +687,14 @@ fn seat(art: &mut InlineArt, style: &CharStyle) {
     art.baseline_shift = -bounds.center().y * art.scale * style.size / bounds.height() - cap / 2.0;
 }
 
+/// Starts the names of the symbols of shapes in text. A copy placed in another document can get a
+/// number after its name.
+const SHAPE_SYMBOL: &str = "Text shape ";
+
 /// Put the shape that `run` of a FreeHand drawing holds, if any, back on the baseline after the run
-/// got another font.
+/// got another font. Other inline graphics, such as a picture placed with a text, keep their place.
 pub fn seat_shape(run: &mut TextRun) {
-    if let Some(art) = &mut run.inline {
+    if let Some(art) = run.inline.as_mut().filter(|art| art.symbol.starts_with(SHAPE_SYMBOL)) {
         seat(art, &run.style);
     }
 }
