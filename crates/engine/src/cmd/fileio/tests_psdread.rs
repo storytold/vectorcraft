@@ -862,22 +862,37 @@ fn an_async_spot_psd_place_uses_the_destination_cmyk_profile() {
 }
 
 #[test]
-fn an_async_cmyk_psd_with_alpha_retries_if_the_profile_changed() {
-    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::an_async_cmyk_psd_with_alpha_retries_if_the_profile_changed") {
+fn an_async_cmyk_psd_with_alpha_follows_a_changed_profile() {
+    if !crate::tests::in_own_process("cmd::fileio::tests_psdread::an_async_cmyk_psd_with_alpha_follows_a_changed_profile") {
         return;
     }
     use vectorcraft_color::cms;
     let file = psd(1, 5, (1, 1), 8, 4, &[], &[], &layer_count(-1, false), &raw(&[&[0], &[255], &[255], &[255], &[128]]));
     let mut s = Session::new();
     s.execute("edit.colorSettings", &json!({"cmyk": cms::GENERIC_CMYK})).unwrap();
-    s.execute("file.new", &json!({"width": 24, "height": 24, "colorMode": "cmyk"})).unwrap();
+    let new = json!({"width": 24, "height": 24, "colorMode": "cmyk"});
     let params = json!({"name": "alpha.psd", "dataBase64": vectorcraft_format::base64_encode(&file)});
+    let images = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let mut images = vec![];
+        d.visit_images(|_, im| images.push(d.image_blob(im).unwrap().bytes.clone()));
+        images
+    };
+    s.execute("file.new", &new).unwrap();
+    s.execute("file.place", &params).unwrap();
+    let generic = images(&s);
+    s.execute("file.new", &new).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    s.execute("file.place", &params).unwrap();
+    let assigned = images(&s);
+    assert_eq!(assigned.len(), 1);
+    assert_ne!(assigned, generic, "the profile changes the pixels");
+
+    s.execute("file.new", &new).unwrap();
     let read = s.prepare_place(&params).unwrap().read().unwrap();
     s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
-    let error = s.place_read(read).unwrap_err().to_string();
-    assert!(error.contains("color settings changed"), "{error}");
-    assert!(s.doc().unwrap().selection.objects.is_empty());
-    s.execute("file.place", &params).unwrap();
+    s.place_read(read).unwrap();
+    assert_eq!(images(&s), assigned, "the pixels of a place under the new profile");
 }
 
 #[test]
