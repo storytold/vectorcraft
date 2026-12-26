@@ -572,10 +572,38 @@ fn gold_to(mode: ColorMode, other: Color, perceptual: bool, settings: Value) -> 
 
 /// Does an array under `key` (`/C0` or `/C1`) of a function in `text` hold the numbers `want`?
 fn has_tints(text: &str, key: &str, want: &[f32]) -> bool {
-    text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).any(|array| {
-        let got: Vec<f32> = array.split_whitespace().map(|v| v.parse().unwrap()).collect();
-        got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4)
-    })
+    // Every array is read before one is compared, so a value that isn't a number always fails.
+    let numbers = |array: &str| array.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    let arrays: Vec<Vec<f32>> = text.split(&format!("{key}[")).skip(1).filter_map(|rest| rest.split(']').next()).map(numbers).collect();
+    arrays.iter().any(|got| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4))
+}
+
+/// A Gold stop at a tint of 0 whose process plates are all 0 adds no ink: beside an RGB stop the
+/// gradient keeps the RGB colors its stops store. One at a tint above 0 is that tint of Gold alone.
+#[test]
+fn a_spot_stop_with_empty_process_plates_prints_only_its_tint() {
+    let bare = |offset: f32, tint: f32, color: Color| GradientStop { color, plates: Some([0.0; 4]), ..gold_stop(offset, tint) };
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual] {
+        let written = |stops: Vec<GradientStop>| {
+            let mut d = doc(ColorMode::Rgb, &[]);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+            let g = Gradient { method, ..Gradient::new(GradientKind::Linear, stops) };
+            let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+            let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let r = pdf(&d, json!({}));
+            (String::from_utf8_lossy(&r.bytes).into_owned(), r.warnings)
+        };
+        let (text, warnings) = written(vec![bare(0.0, 0.0, Color::WHITE), GradientStop::new(1.0, Color::rgb(0.2, 0.4, 0.8))]);
+        assert!(!text.contains("/Gold") && !text.contains("/DeviceN"), "{method:?}: {text}");
+        if method == GradientMethod::Classic {
+            assert!(has_tints(&text, "/C0", &[1.0, 1.0, 1.0]) && has_tints(&text, "/C1", &[0.2, 0.4, 0.8]), "{text}");
+        }
+        assert!(!warnings.iter().any(|w| w.contains("spot")), "{method:?}: {warnings:?}");
+        let (text, _) = written(vec![bare(0.0, 1.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)]);
+        assert!(text.contains("[/Separation/Gold") && !text.contains("/DeviceN"), "{method:?}: {text}");
+    }
 }
 
 const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
