@@ -12958,7 +12958,8 @@ it. When that layer prints, shows or is a template where the clipping layer diff
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
-The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill.
+The same happens when the clipping path of another clip group or clipping layer that holds art between the two has a fill
+and the topmost art overlaps that fill or art over it. Topmost art apart from them is flattened with the art below.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
 as it is, except when it paints a fill, stroke or type frame with transparency, or an opaque one that the flat art of a

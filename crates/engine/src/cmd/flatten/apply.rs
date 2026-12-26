@@ -485,13 +485,15 @@ fn plan_keeping(
         // replaces only the objects inside them, over the others, which are flattened on their own.
         // What is left of the group can still hold art that keeps apart, so it is split until it does not.
         let (mut g, mut under) = (g, vec![]);
-        while let Some((inside, below)) = inside_and_under(src, roots, &g)
+        while let Some((inside, below)) = inside_and_under(src, roots, &reaches, &g)
             .or_else(|| opaque_and_under(src, roots, &g, &layered, opaque_apart?).filter(|_| !crossed(&g)))
             .or_else(|| in_layer_and_under(src, roots, &g, &layered))
         {
             under.extend(below);
             g = inside;
         }
+        // In paint order.
+        under.sort_unstable();
         if !under.is_empty() {
             queue.push((under.clone(), keep_layer_alpha));
         }
@@ -766,11 +768,8 @@ fn reads_backdrop(n: &Node) -> bool {
             || (!n.isolate && (n.blends_through_with(&mut |_| false) || members.into_iter().any(|c| reads_backdrop(c)))))
 }
 
-/// Whether art in group or layer `n` and art outside it can flatten together: `n` draws the art in it as
-/// it is, clipping aside, and the flat art would not cover what the clipping path of `n` paints. A clip
-/// group whose path paints keeps the two apart. A clipping layer does so for a path with a stroke or a
-/// type frame, unless the path is a target too (`target_clip_layers`): the layer can then flatten with
-/// it ([`flattened_clip_layers`]).
+/// Whether art inside and outside group or layer `n` can flatten together. A clipping path that
+/// paints keeps the art separate unless it belongs to a clipping layer in `target_clip_layers`.
 fn composites_through(n: &Node, target_clip_layers: &HashSet<NodeId>) -> bool {
     if !n.clips() {
         return n.passes_knockout_through();
@@ -778,11 +777,7 @@ fn composites_through(n: &Node, target_clip_layers: &HashSet<NodeId>) -> bool {
     if n.is_template() || !n.has_default_transparency() || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() {
         return false;
     }
-    if !n.is_layer() {
-        return !clip_paints(n);
-    }
-    let paint = n.children().and_then(|children| children.first()).map(|path| path.clip_paint()).unwrap_or_default();
-    (paint.stroke.is_none() && paint.background.is_none()) || target_clip_layers.contains(&n.id)
+    !clip_paints(n) || (n.is_layer() && target_clip_layers.contains(&n.id))
 }
 
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
@@ -1454,6 +1449,11 @@ fn clip_paints(n: &Node) -> bool {
         })
 }
 
+/// Whether `n` is a clip group or clipping layer whose clipping path has a fill.
+fn clip_fills(n: &Node) -> bool {
+    n.clips() && n.children().and_then(|children| children.first()).is_some_and(|c| c.clip_paint().fill.is_some())
+}
+
 /// The part of `shown` inside the bounds of the clipping path of clip group or clipping layer `n`;
 /// all of `shown` for other art. `None` when the clipping path has no outline, which hides the art
 /// it clips.
@@ -1508,9 +1508,10 @@ fn layer_state(d: &Document, id: NodeId) -> (bool, bool, bool) {
 
 /// For group `g` (indices of `roots` of `src`, in paint order) whose flattened group can't leave
 /// the clip groups and clipping layers of its topmost object ([`place_of`]): the objects inside
-/// them and the objects under them. `None` when the group can leave them, or every object is
-/// inside them.
-fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
+/// them and the objects under them, or those over the fills of other clipping paths and the others
+/// ([`over_fills_and_apart`]). `None` when the group can leave them, or every object is inside them.
+/// `reaches`: where each of `roots` can paint.
+fn inside_and_under(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
     if !clips_count() || g.len() < 2 {
         return None;
     }
@@ -1526,8 +1527,44 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
     if !inside(place_of(src, &ids)?) {
         return None;
     }
+    if let Some(split) = over_fills_and_apart(src, roots, reaches, g) {
+        return Some(split);
+    }
     let (inside, under): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| inside(roots[i]));
     (!under.is_empty()).then_some((inside, under))
+}
+
+/// For group `g` (indices of `roots` of `src`, in paint order): the objects in clip groups and clipping
+/// layers that have a fill and don't hold every object, with the objects drawn over them or that fill,
+/// and the objects apart from those. The latter can go under the fills, and flatten together with the
+/// topmost object. `None` when that one is not among them, or no object is in such a group or layer.
+fn over_fills_and_apart(src: &Document, roots: &[NodeId], reaches: &[Option<Rect>], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let all: Vec<Vec<NodeId>> = g.iter().map(|&i| clip_ancestors(src, roots[i])).collect();
+    let common: Vec<NodeId> = all.last()?.iter().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
+    let anywhere = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+    // Where the fill of each clipping path is, `None` for a path without one. Effects can move it.
+    let mut fills: HashMap<NodeId, Option<Rect>> = HashMap::new();
+    let mut fill_of = |id: NodeId| {
+        *fills.entry(id).or_insert_with(|| {
+            let n = src.node(id).filter(|n| clip_fills(n))?;
+            let shown = if has_effects(n) { anywhere } else { bounds_in_clip(n, anywhere).unwrap_or_default() };
+            // 1 pt for antialiasing.
+            Some(shown.inflate(1.0, 1.0))
+        })
+    };
+    let mut covered: Option<Rect> = None;
+    let (mut over, mut apart) = (vec![], vec![]);
+    for (&i, mine) in g.iter().zip(&all) {
+        let fill = mine.iter().filter(|c| !common.contains(c)).filter_map(|c| fill_of(*c)).reduce(|a, b| a.union(b));
+        let touches = covered.zip(reaches[i]).is_some_and(|(c, reach)| !finite(&reach) || c.intersect(reach).area() > 0.0);
+        if fill.is_some() || touches {
+            covered = [covered, fill, reaches[i]].into_iter().flatten().reduce(|a, b| a.union(b));
+            over.push(i);
+        } else {
+            apart.push(i);
+        }
+    }
+    (!over.is_empty() && over.last() != g.last()).then_some((over, apart))
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
@@ -4926,13 +4963,12 @@ fn place_of(d: &Document, roots: &[NodeId]) -> Option<NodeId> {
     if !clips_count() || roots.len() < 2 {
         return Some(top);
     }
-    let fills = |clip: &NodeId| d.node(*clip).and_then(|n| n.children()?.first().map(|c| c.clip_paint().fill.is_some())).unwrap_or(false);
     let all: Vec<Vec<NodeId>> = roots.iter().map(|r| clip_ancestors(d, *r)).collect();
     // The clip groups and clipping layers around every object. The fill of any other one would cover the
     // group in a place below an object that it holds.
     let common: Vec<NodeId> = all.last().into_iter().flatten().copied().filter(|c| all.iter().all(|theirs| theirs.contains(c))).collect();
     let shared = |mine: &[NodeId]| mine.iter().all(|c| common.contains(c));
-    let in_fill = |mine: &[NodeId]| mine.iter().any(|c| !common.contains(c) && fills(c));
+    let in_fill = |mine: &[NodeId]| mine.iter().any(|c| !common.contains(c) && d.node(*c).is_some_and(clip_fills));
     // Out of a layer or group with opacity, a blend mode or isolation, the group would lose it.
     let leaves_compositing = |r: NodeId| own_layers(d, top, Some(r)).iter().any(|a| !draws_as_is(a));
     let state = layer_state(d, top);

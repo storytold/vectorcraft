@@ -2529,27 +2529,36 @@ fn flat_art_stays_over_the_fill_of_a_clip_that_holds_art_between() {
 }
 
 /// Clipped and unclipped objects away from a filled clip group or clipping layer flatten together in
-/// the place of the unclipped one, also when art of the filled one is flattened with them.
+/// the place of the unclipped one, also when art of the filled one is flattened with them. When only
+/// the unclipped object goes under the fill, the clipped one still multiplies with it.
 #[test]
-fn a_filled_clip_away_from_the_flat_art_does_not_split_it() {
+fn a_filled_clip_away_from_the_topmost_art_does_not_split_the_flat_art() {
     let _settings = settings_lock();
-    for groups in [true, false] {
-        for preserve_alpha in [false, true] {
-            let case = format!("clip groups {groups}, preserveAlpha {preserve_alpha}");
-            let (green, violet) = (Rect::new(130.0, 60.0, 180.0, 100.0), Rect::new(150.0, 60.0, 190.0, 100.0));
-            let (mut s, ids, holder) = filled_clip_with_clipped_art_above(groups, green, violet);
-            let clip = node(&s, holder.0);
-            let before = picture(&s);
-            let (flat, vector, _) = flatten(&mut s, json!({"ids": ids.map(|id| id.0), "preserveAlpha": preserve_alpha}));
-            assert!(vector > 0, "{case}");
-            assert_eq!(node(&s, holder.0), clip, "{case}");
-            assert!(!exists(&s, ids[0].0) && !exists(&s, ids[2].0), "{case}");
-            let bottom = &s.doc().unwrap().doc.layers[0];
-            let held: Vec<u64> = bottom.children().unwrap().iter().map(|c| c.id.0).collect();
-            assert_eq!(held.len(), 1, "{case}: one piece of flat art");
-            assert!(flat.contains(&held[0]), "{case}: {held:?} in {flat:?}");
-            assert!(changed(&before, &picture(&s)) < 0.01, "{case}: the picture changed");
-        }
+    let violet = Rect::new(150.0, 60.0, 190.0, 100.0);
+    for (groups, preserve_alpha, left, blend) in [
+        (true, false, 130.0, "Normal"),
+        (true, true, 130.0, "Normal"),
+        (false, false, 130.0, "Normal"),
+        (false, true, 130.0, "Normal"),
+        (true, false, 50.0, "Multiply"),
+        (true, true, 50.0, "Multiply"),
+        (false, false, 50.0, "Multiply"),
+        (false, true, 50.0, "Multiply"),
+    ] {
+        let case = format!("clip groups {groups}, preserveAlpha {preserve_alpha}, green from {left}, {blend}");
+        let (mut s, ids, holder) = filled_clip_with_clipped_art_above(groups, Rect::new(left, 60.0, 180.0, 100.0), violet);
+        run(&mut s, "transparency.set", json!({"ids": [ids[2].0], "blend": blend}));
+        let clip = node(&s, holder.0);
+        let before = picture(&s);
+        let (flat, vector, _) = flatten(&mut s, json!({"ids": ids.map(|id| id.0), "preserveAlpha": preserve_alpha}));
+        assert!(vector > 0, "{case}");
+        assert_eq!(node(&s, holder.0), clip, "{case}");
+        assert!(!exists(&s, ids[0].0) && !exists(&s, ids[2].0), "{case}");
+        let bottom = &s.doc().unwrap().doc.layers[0];
+        let held: Vec<u64> = bottom.children().unwrap().iter().map(|c| c.id.0).collect();
+        assert_eq!(held.len(), 1, "{case}: one piece of flat art");
+        assert!(flat.contains(&held[0]), "{case}: {held:?} in {flat:?}");
+        assert!(changed(&before, &picture(&s)) < 0.01, "{case}: the picture changed");
     }
 }
 
