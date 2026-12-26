@@ -38,6 +38,7 @@
 pub mod addons;
 mod adjust;
 mod bake;
+mod brush_box;
 mod clip;
 pub mod contour;
 mod distort;
@@ -87,6 +88,7 @@ pub use bake::{
     holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
     settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
+pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
     expanded_clip, geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent,

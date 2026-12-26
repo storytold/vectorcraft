@@ -79,6 +79,7 @@ pub use expand::{
     with_placement_work, without_second_charge, work_left,
 };
 pub use expand::{PlacementCharges, RepeaterCharges, RepeatersInMask, shows_hidden_members, with_distorted_repeater_work};
+pub(crate) use expand::{blend_step_room, max_outset_reshaped};
 pub(crate) use expand::{
     blend_as_group, budget_running, expanded_clip_group, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset,
     max_outset_enveloped, max_outset_turned, note_generation_refusal, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
