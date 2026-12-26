@@ -815,6 +815,11 @@ impl<'a> Device<'a> for Builder<'_> {
         // A span's glyphs are stroked within it: a stroke after it goes over none of them.
         if self.actual.end() {
             self.end_fills();
+            // Strokes that come in as outlines over the span's line are under what is drawn after it.
+            if self.text.as_ref().is_some_and(|line| !line.outlined.is_empty()) {
+                self.end_text();
+                self.glyphs.close();
+            }
         }
     }
 

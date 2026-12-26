@@ -604,8 +604,8 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
 /// as outlines; none for a glyph set upright or one of an ActualText span), whether it is one of
-/// an ActualText span, and the first glyph filled so it may go over, as its line's place among
-/// the parked lines and the open one and its index in the line's filled glyphs.
+/// an ActualText span, what draws it then, and the first glyph filled so it may go over, as its
+/// line's place among the parked lines and the open one and its index in the line's filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -615,7 +615,19 @@ pub(super) struct HeldStroke {
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
     pub(super) actual: bool,
+    pub(super) over: StrokeOver,
     pub(super) first: (usize, usize),
+}
+
+/// What draws a held stroke ([`HeldStroke`]).
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum StrokeOver {
+    /// The type of the filled glyph it goes over.
+    Fill,
+    /// The type of the glyph filled there that took a part of the replacement text.
+    Replacement,
+    /// An outline over the type of its line ([`TextLine::outlined`]).
+    Apart,
 }
 
 /// A swatch made for a tiling pattern: the art its reading drew (as its paints), its name, and the

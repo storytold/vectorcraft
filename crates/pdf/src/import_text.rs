@@ -344,6 +344,9 @@ pub(crate) struct TextLine {
     /// The strokes of its glyphs' outlines drawn between them, one per glyph with ink so far
     /// (written right after the line).
     pub held: Vec<Node>,
+    /// The strokes over its glyphs that its type doesn't draw, which come in as outlines right after it:
+    /// their places among the outlines the line may come in as, in order.
+    pub outlined: Vec<usize>,
     /// A glyph of the line is drawn in a font the file carries for a family that isn't available
     /// ([`keep_file_fonts`]).
     pub file_font: bool,
@@ -363,8 +366,8 @@ pub(crate) struct TextLine {
     /// strokes see-through ([`FillPass::stroke`]). The caller adds only such glyphs to it, and none
     /// to another line, so that the line has the text of the type it goes over.
     pub over_fill: bool,
-    /// Its glyphs are strokes over glyphs of an ActualText span whose text no stroke has: it comes in
-    /// as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
+    /// Its glyphs are fills and strokes over glyphs of an ActualText span whose text is on another line:
+    /// it comes in as their outlines. The caller adds only such glyphs to it, and it takes no text, which would
     /// be drawn in their place.
     pub textless: bool,
 }
@@ -645,6 +648,7 @@ impl TextLine {
             drawn_spaces: vec![],
             drawn_space: None,
             held: vec![],
+            outlined: vec![],
             file_font: false,
             end_spaces: 0,
             visible_spaces: 0,
@@ -1352,13 +1356,11 @@ impl TextLine {
         if let Some(g) = self.filled.get(index).copied()
             && let Some(owner) = g.actual
         {
-            self.flush_stroke();
-            let own = (!same_opacity(opacity, self.opacity)).then_some(opacity);
-            if let Some((look, ..)) = self.runs.get_mut(g.run).filter(|_| owner) {
-                (look.stroke, look.overprint_stroke) = (Some(TypeStroke { opacity: own, ..stroke }), overprint);
+            if owner {
+                return self.stroke_replacement(index, index, opacity, stroke, overprint);
             }
-            self.stroked = index.saturating_add(1);
-            return true;
+            self.flush_stroke();
+            return self.pass_fill(index);
         }
         let continues = self
             .pending
@@ -1379,6 +1381,36 @@ impl TextLine {
         }
         self.stroked = index.saturating_add(1);
         true
+    }
+
+    /// Stroke the replacement text that the glyph filled at `index` in [`filled`](Self::filled) took:
+    /// the stroke keeps an opacity that isn't the line's. No later stroke goes over the glyphs filled
+    /// up to the one at `passed`. `false`: there is no such glyph.
+    pub fn stroke_replacement(&mut self, index: usize, passed: usize, opacity: f32, stroke: TypeStroke, overprint: bool) -> bool {
+        self.flush_stroke();
+        let Some(run) = self.filled.get(index).map(|g| g.run) else { return false };
+        let own = (!same_opacity(opacity, self.opacity)).then_some(opacity);
+        if let Some((look, ..)) = self.runs.get_mut(run) {
+            (look.stroke, look.overprint_stroke) = (Some(TypeStroke { opacity: own, ..stroke }), overprint);
+        }
+        self.pass_fill(passed)
+    }
+
+    /// No later stroke goes over the glyphs filled up to the one at `index` in [`filled`](Self::filled).
+    /// `false`: there is no such glyph.
+    pub fn pass_fill(&mut self, index: usize) -> bool {
+        if index >= self.filled.len() {
+            return false;
+        }
+        self.stroked = self.stroked.max(index.saturating_add(1));
+        true
+    }
+
+    /// The last glyph up to index `last` of [`filled`](Self::filled), stroked or not, that was filled
+    /// in `font` at `at` and took a part of a span's replacement text.
+    pub fn replacement_at(&self, last: usize, font: u128, at: Placement) -> Option<usize> {
+        let rest = self.filled.get(..last.saturating_add(1).min(self.filled.len()))?;
+        rest.iter().rposition(|g| g.actual == Some(true) && may_stroke((g.font, g.at, true, None), true, font, at, 1.0, "", true))
     }
 
     /// The first glyph from index `from` of [`filled`](Self::filled) on, not stroked yet, that a

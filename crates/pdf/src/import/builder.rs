@@ -5,11 +5,13 @@ use super::entry::{
     OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT,
     TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
+use super::overlap::{
+    MAX_OVERLAP_WORK, outlined_strokes_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs,
+};
 use super::reshaped;
 use super::state::{
-    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
-    bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
+    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, StrokeOver,
+    TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, round3, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
@@ -1331,7 +1333,7 @@ impl<'p> Builder<'p> {
     }
 
     /// Is art drawn now at `opacity` see-through, blended, or under any soft mask?
-    fn composites(&self, opacity: f32) -> bool {
+    pub(super) fn composites(&self, opacity: f32) -> bool {
         opacity < 0.999 || self.mask.is_some() || self.blend != BlendMode::Normal
     }
 
@@ -1642,7 +1644,12 @@ impl<'p> Builder<'p> {
         // The slots of the parked lines finished so far, which the later places count in.
         let mut finished = 0usize;
         for (h, (slot, index)) in held.into_iter().zip(places) {
-            let slot = slot.saturating_sub(finished);
+            let mut slot = slot.saturating_sub(finished);
+            let owner = if h.over == StrokeOver::Replacement { self.replacement_fill((slot, index), &h) } else { None };
+            let mut passed = index;
+            if let Some((s, i)) = owner.filter(|(s, _)| *s != slot) {
+                (slot, passed) = (s, i);
+            }
             let parked = self.parked.len();
             // The lines before the one stroked are past the stroke pass: they are finished.
             self.release_parked(slot);
@@ -1651,19 +1658,38 @@ impl<'p> Builder<'p> {
                 Some((line, glyphs)) if slot < parked => Some((line, glyphs)),
                 _ => self.text.as_mut().map(|line| (line, &mut self.text_glyphs)),
             };
-            if let Some((line, glyphs)) = target
-                && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
-            {
+            let Some((line, glyphs)) = target else { continue };
+            let stroked = match (owner, h.over) {
+                (Some((_, i)), _) => line.stroke_replacement(i, passed, h.opacity, h.stroke, h.overprint),
+                (None, StrokeOver::Fill) => line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint),
+                (None, _) => {
+                    if h.glyph.is_some() {
+                        line.outlined.push(glyphs.len());
+                    }
+                    line.pass_fill(index)
+                }
+            };
+            if stroked {
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
         }
     }
 
+    /// The last glyph, up to the one at `at` (as [`Self::next_fill`]), that was filled where stroke `h`
+    /// is and took a part of the replacement text.
+    fn replacement_fill(&self, (slot, i): (usize, usize), h: &HeldStroke) -> Option<(usize, usize)> {
+        (0..=slot).rev().find_map(|s| {
+            let last = if s == slot { i } else { usize::MAX };
+            self.line_at(s)?.replacement_at(last, h.font, h.at).map(|i| (s, i))
+        })
+    }
+
     /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
     /// be kept as ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
         let held = std::mem::take(&mut line.held);
+        let outlined = std::mem::take(&mut line.outlined);
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
@@ -1696,7 +1722,15 @@ impl<'p> Builder<'p> {
             } else {
                 None
             };
-            let note = note.or_else(|| if can_outline { self.overlaps_note(&glyphs, over_fill, opacity, &strokes) } else { None });
+            let note = note.or_else(|| {
+                if !can_outline {
+                    None
+                } else if outlined_strokes_cover_later_glyphs(&glyphs, &outlined, &mut self.overlap_work_left) != Some(false) {
+                    Some(OUTLINED_TEXT_NOTE)
+                } else {
+                    self.overlaps_note(&glyphs, over_fill, opacity, &strokes)
+                }
+            });
             if let Some(note) = note {
                 self.outline_line(glyphs, note);
             } else {
@@ -1706,6 +1740,11 @@ impl<'p> Builder<'p> {
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
                 self.push_line(t, opacity, facts, strokes);
+                // The strokes its type doesn't draw, over it.
+                if !outlined.is_empty() {
+                    let over = glyphs.into_iter().enumerate().filter(|(i, _)| outlined.binary_search(i).is_ok());
+                    self.outline_line(over.map(|(_, g)| g).collect(), OUTLINED_TEXT_NOTE);
+                }
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
@@ -2997,7 +3036,8 @@ impl<'p> Builder<'p> {
             && stroking
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text());
-            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
+            let (text, stroke) = (text.clone(), s.clone());
+            let h = HeldStroke { font: key, at, opacity, text, stroke, overprint, glyph, actual: false, over: StrokeOver::Fill, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }

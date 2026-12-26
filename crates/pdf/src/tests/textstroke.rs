@@ -700,7 +700,8 @@ fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
 /// Each further stroke over a filled glyph of a span stays on the page as an outline over the ones before
 /// it, with its own color and blend mode, and the replacement text is not repeated: after a change of
 /// blend mode before each stroke, in its text object or in others, with two strokes and with three; with
-/// no such change; and where the glyph is filled twice.
+/// no such change; and where the glyph is filled twice, with such a change before the first stroke, before
+/// the second one or none. A stroke that repeats the one before it adds none.
 #[test]
 fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
     const PLACE: &str = "/F1 48 Tf 1 0 0 1 100 80 Tm";
@@ -718,6 +719,11 @@ fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
         ("", vec!["2 Tr (i) Tj", second], vec![look((true, true))], vec![red]),
         ("", vec!["2 Tr (i) Tj", "1 0 0 RG 1 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
         ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", first, second], apart.to_vec(), vec![red]),
+        ("", vec!["2 Tr (i) Tj", "1 0 0 RG 2 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
+        ("", vec!["2 Tr (i) Tj", "2 Tr (i) Tj"], vec![look((true, true))], vec![]),
+        ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj"], vec![look((true, true))], vec![]),
+        ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj", "1 0 0 RG 1 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
+        ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", "1 Tr (i) Tj", second], vec![look((true, true))], vec![red]),
     ] {
         let shown: String = shown.iter().map(|show| format!("{between} {PLACE} {show} ")).collect();
         let content = format!("BT /Span << /ActualText (one) >> BDC {shown} EMC 0 Tr ET");
@@ -730,6 +736,79 @@ fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
             }
         });
         assert_eq!(strokes, outlines, "{content}");
+    }
+}
+
+/// A glyph of a span filled again after a change of blend mode, or after other art, comes in as an outline
+/// with the stroke over it, and the replacement text is not repeated.
+#[test]
+fn a_glyph_of_an_actual_text_span_filled_again_on_its_own_is_an_outline() {
+    const PLACE: &str = "/F1 48 Tf 1 0 0 1 100 80 Tm";
+    for (between, blend) in [("/S gs", BlendMode::Screen), ("ET 100 20 m 150 20 l S BT", BlendMode::Normal)] {
+        let again = format!("{between} 1 0 0 rg 0 1 0 RG {PLACE} 2 Tr (i) Tj");
+        let content = format!("BT /Span << /ActualText (one) >> BDC {PLACE} 2 Tr (i) Tj {again} EMC 0 Tr ET");
+        let d = with_states("/S << /BM /Screen >>", &content);
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{content}");
+        let (mut colors, mut blended) = (vec![], false);
+        d.walk(|n| {
+            blended |= n.blend == blend && !matches!(n.kind, NodeKind::Text(_));
+            if n.path_data().is_some() {
+                colors.extend(n.appearance.items.iter().filter_map(|i| i.paint().color()));
+            }
+        });
+        let shown = |color| colors.iter().filter(|c| **c == color).count();
+        assert_eq!((shown(Color::rgb(1.0, 0.0, 0.0)), shown(Color::rgb(0.0, 1.0, 0.0))), (1, 1), "{content}");
+        assert!(blended, "{content}");
+    }
+}
+
+/// The type of a span draws one stroke over all its text. A stroke over a glyph after the one that took
+/// the text comes in as an outline when it is drawn unlike that one, on the line of the fills or, after a
+/// change of blend mode, as type of its own.
+#[test]
+fn a_stroke_unlike_the_one_on_the_text_of_its_actual_text_span_is_an_outline() {
+    let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
+    let look = |characters| -> TypeLook { ("AB".to_string(), 1.0, characters, vec![]) };
+    let red = |blend| (blend, Some(Color::rgb(1.0, 0.0, 0.0)));
+    for (shown, types, outlines) in [
+        (format!("2 Tr {a} {b}"), vec![look((true, true))], vec![]),
+        (format!("2 Tr {a} 1 0 0 RG {b}"), vec![look((true, true))], vec![red(BlendMode::Normal)]),
+        (format!("0 Tr {a} 1 0 0 RG 2 Tr {b}"), vec![look((true, false))], vec![red(BlendMode::Normal)]),
+        (format!("0 Tr {a} {b} /M gs 1 Tr {a} {b}"), vec![look((true, false)), look((false, true))], vec![]),
+        (format!("0 Tr {a} {b} /M gs 1 Tr {a} 1 0 0 RG {b}"), vec![look((true, false)), look((false, true))], vec![red(BlendMode::Multiply)]),
+    ] {
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (AB) >> BDC {shown} EMC 0 Tr ET");
+        let d = with_states("/M << /BM /Multiply >>", &content);
+        assert_eq!(type_looks(&d), types, "{content}");
+        let mut strokes = vec![];
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                strokes.push((n.blend, n.appearance.items.first().and_then(|i| i.paint().color())));
+            }
+        });
+        assert_eq!(strokes, outlines, "{content}");
+    }
+}
+
+/// Where a later glyph of the span is over a stroke that comes in as an outline, the whole line is
+/// outlines in the file's order: over the type, the stroke would cover that glyph. With the glyph clear
+/// of the stroke, the line stays type under it.
+#[test]
+fn an_outlined_stroke_overlapped_by_a_later_glyph_keeps_the_line_in_paint_order() {
+    let (yellow, black, red) = (Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let kept = vec![("iii".to_string(), 1.0, (true, true), vec![])];
+    for (x, types, want) in [(46, vec![], vec![yellow, black, yellow, red, yellow, black]), (70, kept, vec![red])] {
+        let strokes = format!("2 Tr 1 0 0 1 20 80 Tm (i) Tj 1 0 0 RG 1 0 0 1 40 80 Tm (i) Tj 0 0 0 RG 1 0 0 1 {x} 80 Tm (i) Tj");
+        let content = format!("1 1 0 rg BT /F1 48 Tf /Span << /ActualText (iii) >> BDC {strokes} EMC 0 Tr ET");
+        let d = with_states("", &content);
+        assert_eq!(type_looks(&d), types, "{content}");
+        let mut colors = vec![];
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                colors.extend(n.appearance.items.iter().filter_map(|i| i.paint().color()));
+            }
+        });
+        assert_eq!(colors, want, "{content}");
     }
 }
 

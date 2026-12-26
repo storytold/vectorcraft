@@ -105,6 +105,21 @@ pub(super) fn strokes_cover_later_glyphs(glyphs: &[GlyphRun], line: f32, opaciti
     any_overlap(inks.collect(), |a, b| if a.at < b.at { hidden(a, b) } else { hidden(b, a) }, work)
 }
 
+/// Does moving the strokes at `outlined` over the whole line put one over a later glyph that stays on it?
+/// Later in `glyphs`, whose order the outlines of the whole line would have: the strokes of one operator
+/// are after all its fills there. `work` and `None`: as for [`paint_over_each_other`].
+pub(super) fn outlined_strokes_cover_later_glyphs(glyphs: &[GlyphRun], outlined: &[usize], work: &mut usize) -> Option<bool> {
+    let Some(&first) = outlined.first() else { return Some(false) };
+    let stays = |at| outlined.binary_search(&at).is_err();
+    if !(first..glyphs.len()).any(stays) {
+        return Some(false);
+    }
+    let painted = glyphs.iter().enumerate().skip(first).filter(|(_, g)| g.opacity != 0.0);
+    let inks = painted.map(|(at, g)| Ink { at, ..Ink::of(g) }).filter(|i| i.bounds.is_finite());
+    let covers = |earlier: &Ink<'_>, later: &Ink<'_>| !stays(earlier.at) && stays(later.at);
+    any_overlap(inks.collect(), |a, b| if a.at < b.at { covers(a, b) } else { covers(b, a) }, work)
+}
+
 /// The place of each of `glyphs` in the order the file paints them. The reader draws all the glyphs that
 /// an operator fills before those it strokes, and the file fills and strokes them one at a time
 /// (ISO 32000-1, 9.3.6): such a stroke is right after the fill of its outline.
