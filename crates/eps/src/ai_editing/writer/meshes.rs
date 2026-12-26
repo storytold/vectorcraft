@@ -19,10 +19,10 @@
 //! would read otherwise is written as its drawn look, as are meshes in a pattern's tiles. A mesh in
 //! art cut to a clipping object is written whole, in a clipping group of the region it is cut to, as
 //! an image there is. On a large canvas a mesh is written at the canvas's scale, as paths are. A
-//! point in a Lab color is written in RGB, as a Lab fill is, and points are written without their
-//! swatches; a mesh with a Lab point whose
+//! point in a Lab color is written in RGB, as a Lab fill is (in a CMYK document a point in an RGB or
+//! Lab color is written in CMYK), and points are written without their swatches; a mesh whose
 //! colors then mix to clearly other ones ([`same_between`]), or with a point in a Lab spot color or
-//! in a Lab swatch's color that RGB can't show, is written as its drawn look. A reflected mesh, whose
+//! in a Lab swatch's color that the written color can't show, is written as its drawn look. A reflected mesh, whose
 //! patches all turn the negative way, is written with its columns in reverse order: it draws the
 //! same patches, and reads back with each row's points in reverse order. A folded mesh, whose
 //! corners turn different ways, is written as it is: where it covers itself, the patches and the
@@ -39,7 +39,7 @@ use vectorcraft_color::Color;
 use vectorcraft_color::cms::delta_e76;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, NodeId, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, NodeId, NodeKind};
 
 use super::copies::anchor_count;
 use super::{Writer, Xy};
@@ -75,6 +75,11 @@ const SETTLE_POINT: f64 = 1e-4;
 const SETTLE_COLOR: f32 = 1e-4;
 /// How far a color shown between two points may move: three 8-bit steps.
 const SETTLE_SHOWN: f32 = 3.0 / 255.0;
+/// How far apart (a display channel) the corners of a patch without CMYK points may show for their mix
+/// in RGB and in CMYK to show nearly the same ([`same_between`]). A channel shows (1 − ink) × (1 − black) with the device
+/// formulas, so the two mixes differ by at most a quarter of what the corners' black does, which is
+/// no more than the corners show: [`SETTLE_SHOWN`] at most.
+const CLOSE_CORNERS: f32 = 4.0 * SETTLE_SHOWN;
 /// How far (a CIE76 difference) a Lab swatch's color may move when it is written in RGB.
 const SETTLE_LAB: f32 = 2.0;
 
@@ -137,11 +142,17 @@ impl Writer<'_> {
             return None;
         }
         // A point is written without its swatch. The drawn look keeps the ink of a Lab spot color, and
-        // the Lab values of a Lab swatch that RGB can't show.
+        // the Lab values of a Lab swatch that RGB (CMYK in a CMYK document) can't show.
         let lost = |p: &MeshPoint| {
             p.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|sw| {
-                let [r, g, b] = ai_ops::rgb_values(p.color);
-                sw.spot || delta_e76(Color::rgb(r, g, b).to_lab(), p.color.to_lab()) > SETTLE_LAB
+                let written = match ai_ops::in_mode(p.color, self.doc.color_mode) {
+                    c @ Color::Cmyk { .. } => c,
+                    c => {
+                        let [r, g, b] = ai_ops::rgb_values(c);
+                        Color::rgb(r, g, b)
+                    }
+                };
+                sw.spot || delta_e76(written.to_lab(), p.color.to_lab()) > SETTLE_LAB
             })
         };
         if m.points.iter().any(|p| matches!(p.color, Color::Lab { .. }) && lost(p)) {
@@ -193,8 +204,13 @@ impl Writer<'_> {
                 &reversed
             }
         };
+        // The points in the document's color model ([`ai_ops::in_mode`]).
+        let mut held = m.clone();
+        for p in &mut held.points {
+            p.color = ai_ops::in_mode(p.color, self.doc.color_mode);
+        }
         let (rows, cols) = (m.rows as usize, m.cols as usize);
-        let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
+        let at = |r: usize, c: usize| held.points.get(r * (cols + 1) + c);
         // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
         let opacities = self.version.holds(15);
         let version = if opacities { 2 } else { 1 };
@@ -217,7 +233,7 @@ impl Writer<'_> {
         s.push_str("/End X!\n");
         let read = mesh_reads(s.as_bytes(), to_art.inverse())?;
         let tol = SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0);
-        (same_mesh(&read, m, tol) && same_between(&read, m)).then_some(s)
+        (same_mesh(&read, &held, tol) && same_between(&read, m, self.doc.color_mode)).then_some(s)
     }
 
     /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its
@@ -463,12 +479,17 @@ fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
     })
 }
 
-/// Whether `read`, whose points are `m`'s as written ([`same_mesh`]), shows the colors of `m`'s
-/// patches with both a swatch-linked point and a Lab point between their points, within
-/// [`SETTLE_SHOWN`] a channel at every eighth of the way along and across each patch. Points linked
+/// Whether `read`, whose points are `m`'s as written in color mode `mode` ([`same_mesh`]), shows the
+/// colors of `m`'s patches between their points, as `mode` has them ([`ai_ops::in_mode`]), within
+/// [`SETTLE_SHOWN`] a channel at every eighth of the way along and across each patch. Two kinds of
+/// patches can mix otherwise. In one with both a swatch-linked point and a Lab point, points linked
 /// to one swatch, and white ones beside them, mix in the swatch's color model, and as written they
 /// mix in RGB: a dark, saturated Lab swatch beside a light tint of it mixes to other colors there.
-fn same_between(read: &GradientMesh, m: &GradientMesh) -> bool {
+/// In a CMYK document, one with an RGB or Lab point mixes in RGB, and as written in CMYK; where its
+/// corners show colors within [`CLOSE_CORNERS`] a channel, the two mixes show nearly the same, and it isn't
+/// looked at, as each color in between takes a separation of its own. One that also has a CMYK point
+/// is always looked at: black in C, M and Y shows as black ink does, and halfway they mix to a gray.
+fn same_between(read: &GradientMesh, m: &GradientMesh, mode: ColorMode) -> bool {
     let (rows, cols) = (m.rows as usize, m.cols as usize);
     let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
     (0..rows).all(|r| {
@@ -476,12 +497,23 @@ fn same_between(read: &GradientMesh, m: &GradientMesh) -> bool {
             let corners = [at(r, c), at(r, c + 1), at(r + 1, c), at(r + 1, c + 1)];
             let any = |is: fn(&MeshPoint) -> bool| corners.iter().any(|p| p.is_some_and(is));
             let one_color = corners.windows(2).all(|w| w[0].map(|p| p.color) == w[1].map(|p| p.color));
-            if one_color || !any(|p| p.swatch.is_some()) || !any(|p| matches!(p.color, Color::Lab { .. })) {
+            let lab = any(|p| matches!(p.color, Color::Lab { .. }));
+            let linked_lab = lab && any(|p| p.swatch.is_some());
+            let converted = mode == ColorMode::Cmyk && (lab || any(|p| matches!(p.color, Color::Rgb { .. })));
+            if one_color || !(converted || linked_lab) {
                 return true;
+            }
+            if !linked_lab && !any(|p| matches!(p.color, Color::Cmyk { .. })) {
+                let shown = corners.map(|p| p.map_or([0.0; 3], |p| p.color.to_rgb()));
+                let spread = |i: usize| shown.iter().map(|c| c[i]).fold(0.0, f32::max) - shown.iter().map(|c| c[i]).fold(1.0, f32::min);
+                if (0..3).all(|i| spread(i) <= CLOSE_CORNERS) {
+                    return true;
+                }
             }
             (0..81u8).all(|i| {
                 let (u, v) = (f64::from(i % 9) / 8.0, f64::from(i / 9) / 8.0);
-                let (shown, want) = (read.color_at(r, c, u, v).0.to_rgb(), m.color_at(r, c, u, v).0.to_rgb());
+                let want = ai_ops::in_mode(m.color_at(r, c, u, v).0, mode).to_rgb();
+                let shown = read.color_at(r, c, u, v).0.to_rgb();
                 shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= SETTLE_SHOWN)
             })
         })

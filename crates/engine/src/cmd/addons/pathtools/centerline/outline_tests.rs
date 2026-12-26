@@ -1,4 +1,5 @@
 //! Strokes that follow the source outline, and the mask they are measured on.
+
 use super::{COMMAND, GREEDY_PROFILE_ROUNDS, mask, sparse_profile, sparse_profile_with_rounds};
 use crate::Session;
 use craft_geom::kurbo::{BezPath, ParamCurve, ParamCurveDeriv, ParamCurveNearest};
