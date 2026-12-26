@@ -29356,10 +29356,14 @@ dashes, as it does for `paint.setStroke`. On an axis line, tick mark or radar ri
 every line of that kind, and a role given stores the line's stroke weight when the graph kept a weight of 0 for the kind.
 A role given or taken away is then there when the graph is drawn again. A role taken from a hidden stroke changes that
 object alone, as the graph stores the strokes that show. A series that draws
-Filled Lines bands stores no stroke, so its marks lose the role when the graph is drawn again. The graph does not store a
+Filled Lines bands stores no stroke, so its marks lose the role when the graph is drawn again. When giving a role to
+these marks, the result includes their IDs in `notKept` and a `warning`, which the interface shows in the status bar.
+Removing a role from a visible stroke also checks the role stored for its series or line kind, so a mark that still
+shows its earlier stroke can clear the stored role before the graph is drawn again. The graph does not store a
 mark's own fold angle. Text, images, symbol instances, the art of graph designs in a graph and other objects are skipped
 and counted. The command fails with an unknown role and when the objects hold no path it can change. One undo step, none
-when nothing changes. Result: `{ids, changed, skipped}`.
+when nothing changes. Result: `{ids, changed, storedChanged, skipped, notKept?, warning?}`. `changed` counts target nodes
+whose appearance changes; `storedChanged` reports whether stored graph strokes change, including when `changed` is 0.
 
 `addon.packaging.roles` (`{ids?}`) returns `{roles: [{role, name, swatch, exists, count}], scope, selected, foldLines,
 foldAngle, ownAngles, storedAngles}`: each role's swatch, whether the document has it, and how many of the objects have

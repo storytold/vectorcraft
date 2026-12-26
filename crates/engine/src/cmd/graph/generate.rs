@@ -347,7 +347,7 @@ fn draws_legend(g: &GraphSpec) -> bool {
 
 /// Whether the legend of graph `g`, whose table has `nser` columns of values, has a swatch for series `s`: a scatter
 /// graph has a series for two columns, named by the first, and a series with a blank label has none.
-pub(super) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
+pub(crate) fn has_swatch(g: &GraphSpec, nser: usize, s: usize) -> bool {
     let (series, column) = if g.kind == GraphKind::Scatter { (nser.div_ceil(2), s * 2) } else { (nser, s) };
     draws_legend(g) && s < series && g.series.get(column).is_some_and(|label| !blank_label(label))
 }

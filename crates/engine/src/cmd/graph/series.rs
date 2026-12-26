@@ -1581,7 +1581,7 @@ pub(crate) fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
 
 /// The graph and kind of graph line `id`: a path directly in a graph's Axes group. Looked up through its parents, with no
 /// pass over the document.
-fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
+pub(crate) fn graph_line(doc: &Document, id: NodeId) -> Option<(NodeId, Line)> {
     let line = doc.node(id)?;
     if !matches!(line.kind, NodeKind::Path { .. }) {
         return None;
@@ -1773,42 +1773,6 @@ pub(crate) fn capture_line_changes(before: &Document, doc: &mut Document, ids: &
         if old.paint.stroke != new.paint.stroke {
             keep_painted_stroke_weight(&mut rows, was_unpainted, &new.paint);
         }
-        let kept = (!line.shows_default(&rows)).then_some(rows);
-        changed |= *slot != kept;
-        *slot = kept;
-    }
-    changed
-}
-
-/// Preserve each line kind's finite positive weight from `before` when giving a role to the graph lines in `written`,
-/// using the kind's default weight if it kept no rows.
-/// When the kind kept a weight of 0, take the frontmost written line's positive stroke weight so the role shows on
-/// every line of that kind. Called inside the same edit, so they undo together. Returns whether kept rows changed.
-pub(crate) fn capture_line_role_weights(before: &Document, doc: &mut Document, written: &[(NodeId, usize)]) -> bool {
-    use vectorcraft_doc::AppearanceItem;
-    let weights: Vec<(NodeId, usize)> = written
-        .iter()
-        .copied()
-        .filter_map(|(id, at)| {
-            let (graph, line) = graph_line(doc, id)?;
-            let spec = before.node(graph)?.extras().graph.as_deref()?;
-            let weight = kept_line_rows(&spec.label_styles, line)?.paint.stroke_width?;
-            let AppearanceItem::Stroke(stroke) = doc.node(id)?.appearance.items.get(at)? else { return None };
-            (weight <= 0.0 && stroke.width > 0.0).then_some((id, at))
-        })
-        .collect();
-    let mut changed = capture_line_row_writes(doc, &weights, RowWrites::NONE, RowWrites { weight: true, ..RowWrites::NONE });
-    let ids: Vec<NodeId> = written.iter().map(|(id, _)| *id).collect();
-    let mode = doc.color_mode;
-    for (_, graph, line) in lines_of(doc, &ids) {
-        let Some(spec) = before.node(graph).and_then(|n| n.extras().graph.as_deref()) else { continue };
-        let weight = kept_line_rows(&spec.label_styles, line)
-            .map_or_else(|| line.default_rows(mode).paint.stroke_width, |rows| rows.paint.stroke_width);
-        let Some(weight) = weight.filter(|w| w.is_finite() && *w > 0.0) else { continue };
-        let Some(spec) = doc.node_mut(graph).and_then(|n| n.extras_if_any().and_then(|e| e.graph.as_deref_mut())) else { continue };
-        let slot = line_slot(&mut spec.label_styles, line);
-        let mut rows = slot.clone().unwrap_or_else(|| line.default_rows(mode));
-        rows.paint.stroke_width = Some(weight);
         let kept = (!line.shows_default(&rows)).then_some(rows);
         changed |= *slot != kept;
         *slot = kept;
@@ -2178,6 +2142,22 @@ pub(crate) fn without_banded_series(doc: &Document, mut marks: Vec<NodeId>) -> V
         !*bands.entry((r.graph, r.index)).or_insert_with(drawn)
     });
     marks
+}
+
+/// The stroke paint stored for a graph mark's series or a graph line's kind.
+pub(crate) fn kept_graph_stroke<'a>(doc: &'a Document, id: NodeId, bands: &mut HashMap<(NodeId, usize), bool>) -> Option<&'a Paint> {
+    if let Some((graph, line)) = graph_line(doc, id) {
+        let spec = doc.node(graph)?.extras().graph.as_deref()?;
+        return kept_line_rows(&spec.label_styles, line)?.paint.stroke.as_ref();
+    }
+    let group = doc.parent_of(id)?;
+    let index = usize::try_from(doc.node(group)?.extras().series_index?).ok()?;
+    let graph = doc.parent_of(group)?;
+    let spec = doc.node(graph)?.extras().graph.as_deref()?;
+    if *bands.entry((graph, index)).or_insert_with(|| series_draws_bands(spec, index)) {
+        return None;
+    }
+    spec.series_paints.get(index)?.stroke.as_ref()
 }
 
 /// The paints of a graph label or graph line that are not the ones its kind keeps ([`stale_paints`]), the fill and then the

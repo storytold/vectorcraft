@@ -176,7 +176,7 @@ fn kept_rows(styles: &vectorcraft_doc::LabelStyles, role: Role) -> Option<&vecto
 }
 
 /// What a graph line is, for the rows it keeps: an axis line or tick mark, or a ring of a radar graph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Line {
     Axis,
     Ring,
@@ -217,7 +217,7 @@ impl Line {
 }
 
 /// The rows lines of kind `line` keep, if any.
-pub(super) fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) -> Option<&vectorcraft_doc::LabelRows> {
+pub(crate) fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) -> Option<&vectorcraft_doc::LabelRows> {
     match line {
         Line::Axis => styles.axis_rows.as_ref(),
         Line::Ring => styles.ring_rows.as_ref(),
@@ -225,7 +225,7 @@ pub(super) fn kept_line_rows(styles: &vectorcraft_doc::LabelStyles, line: Line) 
 }
 
 /// The slot of `styles` that holds the rows lines of kind `line` keep.
-pub(super) fn line_slot(styles: &mut vectorcraft_doc::LabelStyles, line: Line) -> &mut Option<vectorcraft_doc::LabelRows> {
+pub(crate) fn line_slot(styles: &mut vectorcraft_doc::LabelStyles, line: Line) -> &mut Option<vectorcraft_doc::LabelRows> {
     match line {
         Line::Axis => &mut styles.axis_rows,
         Line::Ring => &mut styles.ring_rows,
