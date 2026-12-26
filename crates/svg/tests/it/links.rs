@@ -172,6 +172,38 @@ fn a_linked_group_without_other_links_has_one_link() {
     }
 }
 
+#[test]
+fn a_linked_empty_path_does_not_split_the_group_link() {
+    let mut d = Document::new(100.0, 40.0);
+    let mut empty = Node::path(d.alloc_id(), Default::default(), Appearance::default_art());
+    link(&mut empty, INNER);
+    let members = vec![square(&mut d, 5.0, ""), Arc::new(empty), square(&mut d, 45.0, "")];
+    let mut g = Node::group(d.alloc_id(), members);
+    link(&mut g, OUTER);
+    add(&mut d, g);
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("<a ").count(), 1, "{svg}");
+    assert_eq!(leads(&svg), [[OUTER], [OUTER]], "{svg}");
+}
+
+#[test]
+fn a_linked_empty_path_with_an_svg_filter_keeps_its_link() {
+    let mut d = Document::new(100.0, 40.0);
+    let mut empty = Node::path(d.alloc_id(), Default::default(), Appearance::default_art());
+    let xml = r##"<filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+        <feFlood flood-color="#ff0000"/>
+    </filter>"##;
+    empty.appearance.effects.push(Effect { id: "svg.filter".into(), params: json!({ "xml": xml }), visible: true });
+    link(&mut empty, INNER);
+    add(&mut d, empty);
+
+    let svg = export(&d, &ExportOptions::default());
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let filtered = xml.descendants().find(|n| n.attribute("filter").is_some()).expect("filtered object");
+    let anchor = filtered.ancestors().find(|n| n.has_tag_name("a"));
+    assert_eq!(anchor.and_then(href), Some(INNER), "{svg}");
+}
+
 /// Guides and objects that write nothing leave no `<a>` for their own or inherited links.
 #[test]
 fn objects_that_write_nothing_leave_no_empty_link() {

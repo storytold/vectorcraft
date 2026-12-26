@@ -804,6 +804,20 @@ pub(super) fn paints_nothing(n: &Node) -> bool {
         }
 }
 
+/// Whether `n` has no SVG output of its own, even when hidden objects are kept.
+/// Empty geometry qualifies only without an enabled opacity mask or visible raster effect.
+fn writes_nothing(n: &Node) -> bool {
+    n.is_guide()
+        || n.is_template()
+        || (n.extras().mask.as_deref().is_none_or(|m| m.disabled)
+            && !has_raster(&n.appearance.effects)
+            && match &n.kind {
+                NodeKind::Path { path, .. } => path.is_empty(),
+                NodeKind::Compound { children, .. } => !children.iter().any(|c| c.visible && c.path_data().is_some_and(|p| !p.is_empty())),
+                _ => false,
+            })
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -2391,7 +2405,7 @@ impl Writer<'_> {
             for c in children.iter().filter(|c| !c.is_ruler_guide()) {
                 match c.children() {
                     _ if !c.visible => {
-                        let url = around.filter(|_| !c.is_guide() && !c.is_template());
+                        let url = around.filter(|_| !writes_nothing(c));
                         out.push_back((*elements, c, url));
                     }
                     Some(ch) if c.passes_knockout_through() => push(ch, c.url().or(around), elements, out),
@@ -2760,7 +2774,7 @@ impl Writer<'_> {
         self.layer_nest += layer;
         // A link of the object's own wins over the one passed on by the group or layer around it.
         let passed = self.links.passed.take();
-        let linkable = (n.visible || self.opts.hidden_layers) && !n.is_guide() && !n.is_template() && !self.anonymous;
+        let linkable = (n.visible || self.opts.hidden_layers) && !writes_nothing(n) && !self.anonymous;
         let own = self.own_link(n);
         if let Some(url) = own {
             self.links.find(url);
@@ -2780,7 +2794,7 @@ impl Writer<'_> {
     /// The URL of `n` when it is written as a link. A hidden object that the options keep is written
     /// without its own, inside the link of the group or layer around it.
     fn own_link<'n>(&self, n: &'n Node) -> Option<&'n str> {
-        n.url().filter(|_| n.visible && !n.is_guide() && !n.is_template() && !self.anonymous)
+        n.url().filter(|_| n.visible && !writes_nothing(n) && !self.anonymous)
     }
 
     /// Object `n`, which links to `url`: its own link (`own`) or that of a group or layer around it.
@@ -2821,10 +2835,10 @@ impl Writer<'_> {
         self.line("</a>");
     }
 
-    /// Whether an object written in `n` links to something other than `url`. This skips template
-    /// layers, art inside symbols and placed files, members of compound paths, and unpainted clips.
+    /// Whether an object written in `n` links to something other than `url`. This skips objects that
+    /// write nothing, art inside symbols and placed files, members of compound paths, and unpainted clips.
     fn holds_other_link(&self, n: &Node, url: &str) -> bool {
-        if n.is_template() || matches!(n.kind, NodeKind::Compound { .. }) {
+        if matches!(n.kind, NodeKind::Compound { .. }) || writes_nothing(n) {
             return false;
         }
         let painted = |clip: &Node| {
@@ -2835,7 +2849,7 @@ impl Writer<'_> {
             .into_iter()
             .flatten()
             .enumerate()
-            .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !c.is_guide() && !c.is_template())
+            .filter(|(_, c)| (c.visible || self.opts.hidden_layers) && !writes_nothing(c))
             .any(|(i, c)| {
                 let other = self.own_link(c).is_some_and(|u| u != url);
                 (other || self.holds_other_link(c, url)) && (i > 0 || !n.clips() || painted(c))
@@ -2850,7 +2864,7 @@ impl Writer<'_> {
             for c in children.iter().filter(|c| c.visible && !c.is_ruler_guide()) {
                 match c.children() {
                     Some(ch) if c.passes_knockout_through() => push(ch, c.url().or(around), out),
-                    _ => out.push(around.filter(|_| !c.is_guide() && !c.is_template() && c.url().is_none())),
+                    _ => out.push(around.filter(|_| !writes_nothing(c) && c.url().is_none())),
                 }
             }
         }
