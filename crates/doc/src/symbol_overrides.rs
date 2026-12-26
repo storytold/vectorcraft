@@ -639,12 +639,16 @@ pub fn keeps_plate_paints(n: &Node) -> bool {
         || extras.plate_repeater_color.is_some()
 }
 
-/// Instance `n` with the source stain, fill and stroke overrides, and Repeater color restored
-/// from [`keep_plate_paints`].
+/// Instance `n` with the fill and stroke overrides and Repeater color restored from
+/// [`keep_plate_paints`]. Restore the source stain only if the visible fill has its own color.
+/// A blend step can carry a kept stain alongside a gradient fill, which does not stain the art.
 pub fn with_kept_paints(n: &Node) -> Node {
     let mut own = n.clone();
     let extras = n.extras();
-    if let (Some(stain), Some(fill)) = (extras.plate_stain.as_deref(), own.appearance.fill_mut()) {
+    if let (Some(stain), Some(fill)) = (extras.plate_stain.as_deref(), own.appearance.fill_mut())
+        && fill.visible
+        && fill.paint.color().is_some()
+    {
         fill.paint = stain.clone();
     }
     if extras.plate_override_fills.is_some() || extras.plate_override_strokes.is_some() || extras.plate_repeater_color.is_some() {
@@ -712,6 +716,7 @@ mod tests {
     use super::*;
     use crate::{Appearance, NodeId};
     use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Gradient, GradientPaint};
 
     /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
     /// the art of any other object takes all of them.
@@ -725,6 +730,20 @@ mod tests {
         let mut group = Node::group(NodeId(2), vec![]);
         group.appearance.effects = effects.clone();
         assert_eq!(art_effects(&group), effects);
+    }
+
+    #[test]
+    fn kept_plate_stain_replaces_a_solid_fill_but_preserves_a_gradient() {
+        let mut inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let kept_stain = Paint::solid(Color::BLACK);
+        inst.extras_mut().plate_stain = Some(Box::new(kept_stain.clone()));
+
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        inst.appearance.set_fill(gradient.clone());
+        assert_eq!(with_kept_paints(&inst).appearance.fill_paint(), gradient);
+
+        inst.appearance.set_fill(Paint::solid(Color::WHITE));
+        assert_eq!(with_kept_paints(&inst).appearance.fill_paint(), kept_stain);
     }
 
     #[test]

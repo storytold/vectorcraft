@@ -53,7 +53,8 @@ impl Reach {
 /// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
 /// color mask. This also recolors the separation source paints on appearance rows and text runs,
 /// and the retained instance stain. Members that change are replaced by copies, and the others
-/// stay shared. Returns the number of paints, meshes and images that changed.
+/// stay shared. Returns the number of paints, meshes and images that changed. A paint on an
+/// appearance row or text run and its kept source count as one if either changes.
 pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
     let mut changed = 0;
     let colorized = matches!(&n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some();
