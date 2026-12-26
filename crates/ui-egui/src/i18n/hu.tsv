@@ -1977,6 +1977,15 @@ file-filter	Templates	Sablonok
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Egy, a betűtípustáron kívül telepített betűtípusnak ugyanez a neve. Ennek a telepítéséhez távolítsa el azt a rendszer betűtípuskezelőjével.
 	Sample Text	Mintaszöveg
 @id	fontsBrowse.script	Írásrendszer
+	Browse	Tallózás
+	Category	Kategória
+	Install	Telepítés
+	Installed	Telepítve
+	Source	Forrás
+	Sample	Minta
+@id	fontsPanel.display	Címbetű
+@id	fontPicker.scriptFilter	Írásrendszer
+@id	fontPicker.classScript	Írott
 	Search fonts	Betűtípusok keresése
 	Search installed fonts	Telepített betűtípusok keresése
 	Selected text	Kijelölt szöveg

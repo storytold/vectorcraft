@@ -245,9 +245,10 @@ pub(crate) struct Saves {
     /// another document: [`after_ui`] asks for a frame once it no longer has to.
     #[cfg(not(target_arch = "wasm32"))]
     held: bool,
-    /// Tests: when set, the next save in place whose start returned an answer waits in `ready`
-    /// for the next pass, so the test sees the save pending even when it answers synchronously.
-    /// Each save in place clears it.
+    /// Tests: when set, the next save in place whose start returned an answer, or the next save
+    /// whose pick names the document's own file and returned one, waits in `ready` for the next
+    /// pass, so the test sees the save pending even when it answers synchronously. Each such save
+    /// clears it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) hold_answers: bool,
     /// Tests: with `hold_answers`, require the next in-place comparison to answer on a worker.
@@ -384,6 +385,25 @@ impl Saves {
         };
         self.answers += u64::from(woke);
         woke
+    }
+
+    /// The first `step` of a save over document `uid`'s own file, from its start or from the pick that named the file. With
+    /// `hold_answers`, an answer that came with it waits in `ready` as one that comes later does, and the step is
+    /// [`SaveStep::Picking`].
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn hold_answer(&mut self, uid: u64, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
+        let hold = std::mem::take(&mut self.hold_answers);
+        let claimed = std::mem::take(&mut self.held_from_thread);
+        if matches!(step, SaveStep::Picking) {
+            return step;
+        }
+        let woke = self.take_comparison_wake(&step);
+        assert!(!hold || !claimed || woke, "held_from_thread is set, but the save answered without a comparison thread's wake");
+        if !hold {
+            return step;
+        }
+        self.ready.insert(uid, step);
+        SaveStep::Picking
     }
 
     /// Document `uid`'s flow compares its file at `path` before it writes or asks, since `started`.
@@ -883,14 +903,25 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
             }
         };
     }
-    let Saves { flows, watch, checks, done, .. } = &mut app.saves;
+    let Saves { flows, watch, .. } = &mut app.saves;
     let step = flows.get_mut(&uid)?.take_pick(app.host.files(), watch)?;
+    let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
+    #[cfg(test)]
+    let step = {
+        // A pick of another file compares nothing.
+        let names_own = match &step {
+            SaveStep::Picking | SaveStep::AskChangedOnDisk { .. } => true,
+            SaveStep::Write { path, .. } => own.map(Path::new) == Some(path.as_path()),
+            _ => false,
+        };
+        if names_own && !app.saves.checks.contains_key(&uid) { app.saves.hold_answer(uid, step) } else { step }
+    };
+    let Saves { checks, done, .. } = &mut app.saves;
     if !checks.contains_key(&uid)
         && matches!(step, SaveStep::Picking | SaveStep::AskChangedOnDisk { .. })
         && let Some(done) = done.get_mut(&uid)
     {
         // The pick named the document's own file, whose comparison starts or answers with this pick.
-        let own = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
         done.compared_stamp = own.and_then(|p| FileStamp::at(Path::new(p)));
     }
     if matches!(step, SaveStep::Picking) {
@@ -902,9 +933,8 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
     } else {
         let checking = app.saves.checks.remove(&uid).is_some();
         #[cfg(test)]
-        {
-            let woke = app.saves.take_comparison_wake(&step);
-            assert!(!checking || woke, "the save comparison stopped without waking the window");
+        if checking {
+            assert!(app.saves.take_comparison_wake(&step), "the save comparison stopped without waking the window");
         }
         #[cfg(not(test))]
         let _ = checking;
@@ -1124,15 +1154,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     }
     #[cfg(test)]
     if compares {
-        let hold = std::mem::take(&mut app.saves.hold_answers);
-        let claimed = std::mem::take(&mut app.saves.held_from_thread);
-        if !matches!(step, SaveStep::Picking) {
-            let woke = app.saves.take_comparison_wake(&step);
-            assert!(!hold || !claimed || woke, "held_from_thread is set, but the save answered without a comparison thread's wake");
-            if hold {
-                app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
-            }
-        }
+        step = app.saves.hold_answer(uid, step);
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
@@ -1286,7 +1308,7 @@ pub(crate) fn write_named_over(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, WriteContext { owner: Owner::Document, over: Some(parent) }, path, name, file_types(&fileio::extension(name)), bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::MadeFile, over: Some(parent) }, path, name, file_types(&fileio::extension(name)), bytes, then)
 }
 
 /// [`write_named`] with a save panel that shows `filters`, for a file whose extension names no one
@@ -1299,7 +1321,7 @@ pub(crate) fn write_named_as(
     bytes: Vec<u8>,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
-    write_named_in(app, WriteContext { owner: Owner::Document, over: None }, path, name, filters, bytes, then)
+    write_named_in(app, WriteContext { owner: Owner::MadeFile, over: None }, path, name, filters, bytes, then)
 }
 
 /// The picker lifetime and the dialog over which a failed write is reported.
@@ -1370,6 +1392,9 @@ fn ask_path(
 
 /// Asks for a save path, settles its extension and confirms replacement if the settled path exists.
 /// `on_failure` sees picker, path-name and continuation errors before they go to the status bar.
+/// With [`Owner::Document`], `then` runs on the document that was active when asked, also when another
+/// one was made active while the replace question was open; when that document was closed or reverted
+/// meanwhile, `then` does not run.
 pub(crate) fn ask_save_path(
     app: &mut VectorcraftApp,
     request: PickRequest,
@@ -1381,6 +1406,7 @@ pub(crate) fn ask_save_path(
 ) -> Value {
     let report_picker_failure = on_failure.is_some();
     let pick_request = request.clone();
+    let source = app.session.active().filter(|_| owner == Owner::Document).map(|d| (d.uid, d.reverts));
     let on_pick = move |app: &mut VectorcraftApp, picked| {
         let picked = match picked {
             Picked::Saved { path, .. } => path_name(&path),
@@ -1403,6 +1429,14 @@ pub(crate) fn ask_save_path(
             return Ok(ask_save_path(app, request, owner, (ext, keeps), path_name, on_failure, then));
         }
         replaces_unasked(app, &picked, &path, move |app, path| {
+            // A control request can make another document active, or close this one, while the question is open.
+            if let Some(why) = source.and_then(|source| file_asks::return_to(app, source).err()) {
+                // The requester gets the English text and translates it where it draws it.
+                if let Some(on_failure) = on_failure {
+                    on_failure(app, &why);
+                }
+                return Err(tl!(&why).into());
+            }
             let result = then(app, path);
             if let Err(error) = &result
                 && let Some(on_failure) = on_failure
@@ -1530,6 +1564,8 @@ fn file_types(ext: &str) -> Vec<FileFilter> {
 /// active document with extension `ext`, filtered to its file type when it has one
 /// ([`file_types`]). A name typed with another format's extension gets `ext` instead
 /// ([`with_written_extension`]). While the panel is open the reply is `{pending: "fileDialog"}`.
+/// `then` runs with that document active, for example to ask what replacing its own file loses, and
+/// does not run once it was closed or reverted ([`Owner::Document`]).
 pub(crate) fn target_path(
     app: &mut VectorcraftApp,
     path: Option<String>,
@@ -1537,6 +1573,17 @@ pub(crate) fn target_path(
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
     target_path_keeping(app, path, ext, |_| false, then)
+}
+
+/// [`target_path`] for a file whose bytes are made already ([`Owner::MadeFile`]): `then` does not
+/// read the active document, which can be another one after the replace question.
+pub(crate) fn made_file_path(
+    app: &mut VectorcraftApp,
+    ext: &str,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    let (name, folder) = suggested(app, ext);
+    ask_path(app, Owner::MadeFile, None, name, folder, file_types(ext), ext.to_string(), |_| false, then)
 }
 
 /// [`target_path`] for an export in format `f` (Export As's OK and [`export`]): a name typed with
@@ -1839,7 +1886,7 @@ pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, _folder: Opti
 
 /// File → Save, Save As…, Save a Copy…, Save as Template… and the options dialogs' OK. `p` is the
 /// engine command's `{path?, format?, options?, svg?}`. Save in a document opened from a library
-/// graphic puts the art back into the library ([`fileio::saves_library_graphic`]).
+/// graphic or text item puts it back into the library ([`fileio::saves_library_graphic`]).
 ///
 /// When no path is known, desktop asks with a save panel (one file type per save format, or one
 /// per template format for Save as Template) and the web opens the Save As dialog (file name and
@@ -1855,8 +1902,8 @@ pub fn save(app: &mut VectorcraftApp, mode: SaveMode, p: &Value, ask_options: bo
     save_suggesting(app, mode, p, ask_options, None)
 }
 
-/// Puts the active document's art back into the library graphic it was opened from, without a file
-/// or a dialog.
+/// Puts the active document's art or text back into the library item it was opened from, without a
+/// file or a dialog.
 fn save_library_graphic(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let r = app.run("document.save", p.clone())?;
     let name = r["name"].as_str().unwrap_or_default();

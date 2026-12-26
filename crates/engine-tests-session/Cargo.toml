@@ -1,0 +1,62 @@
+[package]
+name = "vectorcraft-engine-tests-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "VectorCraft engine tests that use only the engine's public API: commands, selection, history, plug-ins and scripts"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["bundled-fonts"]
+# Runs the tests that need the bundled fonts, as vectorcraft-engine's feature of this name does.
+# vectorcraft-testkit turns the engine's feature on, so the fonts are always there.
+bundled-fonts = []
+
+# The crate holds only tests, so everything it links is a dev-dependency.
+[dev-dependencies]
+# The features of these crates are the ones vectorcraft-engine's own tests build with. Every
+# vectorcraft-engine-tests crate has the same list, also of the crates only another one uses, so
+# that the engine builds once for all of them, tested alone or together.
+vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-affinity = { workspace = true, features = ["synth"] }
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room"] }
+vectorcraft-eps = { workspace = true, features = ["work-count"] }
+vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
+vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+craft-cdr = { workspace = true, features = ["synth"] }
+craft-zip = { workspace = true, features = ["lenient"] }
+
+vectorcraft-engine-test-support = { workspace = true }
+vectorcraft-brush = { workspace = true }
+vectorcraft-cad = { workspace = true }
+vectorcraft-color = { workspace = true }
+vectorcraft-format = { workspace = true }
+vectorcraft-js = { workspace = true }
+vectorcraft-render = { workspace = true }
+vectorcraft-scriptcheck = { workspace = true }
+vectorcraft-svg = { workspace = true }
+vectorcraft-testkit = { workspace = true }
+vectorcraft-tools = { workspace = true }
+vectorcraft-trace = { workspace = true }
+craft-geom = { workspace = true }
+craft-image-codecs = { workspace = true }
+image = { workspace = true }
+kurbo = { workspace = true }
+proptest = { workspace = true }
+serde_json = { workspace = true }
+wat = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["std", "process", "fs"] }
+
+# The files of other crates that this crate compiles or its tests read, for CI's test selection.
+[package.metadata.craft]
+reads = ["crates/engine/src/tests/support", "crates/plugins/tests/fixtures/desaturate.wasm"]

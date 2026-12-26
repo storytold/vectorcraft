@@ -218,6 +218,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
+    empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(rest);
     let pieces = m.children_mut()?;
@@ -304,7 +305,10 @@ fn members_cut(n: &Node) -> Option<Node> {
     if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
         m = framed;
     }
+    // With underlined type a shape can be past the budget that is within it by its glyphs.
+    let refused = crate::group::RefusedScope::with_own_hook();
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
+    drop(refused);
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
@@ -439,8 +443,9 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                     *r = rule;
                 }
                 if crate::has_transform_art(&whole)
-                    && let Some(art) = crate::reshape(None, &whole, None)
+                    && let Some(mut art) = crate::reshape(None, &whole, None)
                 {
+                    crate::reshape::keep_outlined_stroke(&p.appearance, &mut art);
                     return std::sync::Arc::new(art);
                 }
                 let (ig, mut it) = crate::bake::apply_item(item, carried, &g, &ctx);
@@ -449,6 +454,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
                 if let NodeKind::Path { rule: r, .. } = &mut piece.kind {
                     *r = rule;
                 }
+                crate::reshape::keep_outlined_stroke(&p.appearance, &mut piece);
                 std::sync::Arc::new(piece)
             })
             .collect();
@@ -537,24 +543,28 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
         return Some(p);
     }
     let part = |fill: bool| {
-        let mut p = plain.clone();
-        for i in (0..p.appearance.items.len()).rev() {
-            if p.appearance.items[i].is_fill() != fill {
-                p.appearance.remove_item(i);
-            }
+        if !plain.appearance.items.iter().any(|i| i.is_fill() == fill) {
+            return None;
         }
+        let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
         // The group has the name, the visibility and the attributes.
         (p.name, p.visible, p.locked) = (None, true, false);
         let mut extras = p.extras_mut();
         (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
         drop(extras);
-        (!p.appearance.items.is_empty()).then_some(p)
+        // The effects below scale a hidden stroke as they do the path's own.
+        crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);
+        Some(p)
     };
     let mut children = vec![];
-    for p in [part(true), part(false)].into_iter().flatten() {
+    for (fill, p) in [true, false].into_iter().filter_map(|fill| Some((fill, part(fill)?))) {
         let art = if crate::has_transform_art(&p) { crate::reshape(None, &p, None)? } else { p };
         // The art keeps the other geometry effects of the fills and strokes live.
-        let art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        let mut art = clip_effects_applied(&art, true, || true).unwrap_or(art);
+        // The effects have taken the settings of the hidden strokes, which are no part of the region.
+        if fill {
+            keep_fill_pieces(&mut art);
+        }
         children.push(std::sync::Arc::new(art));
     }
     let mut group = n.clone();
@@ -565,6 +575,27 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
     group.kind = NodeKind::Group { children, clip: false };
     group.set_clipping_path(n.is_clipping_path());
     Some(group)
+}
+
+/// Take the strokes out of the paths and compound paths in `n`, and out of its groups the paths left
+/// without a fill. The hidden strokes beside a fill stay while an Outline Stroke effect around the
+/// clipping path takes its settings from them ([`crate::reshape::OutlinedMembers`]). Returns whether
+/// `n` holds anything else.
+fn keep_fill_pieces(n: &mut Node) -> bool {
+    match &mut n.kind {
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| keep_fill_pieces(std::sync::Arc::make_mut(c)));
+            !children.is_empty()
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let filled = n.appearance.items.iter().any(vectorcraft_doc::AppearanceItem::is_fill);
+            if !filled || !crate::reshape::OutlinedMembers::on() {
+                n.appearance.items.retain(vectorcraft_doc::AppearanceItem::is_fill);
+            }
+            filled
+        }
+        _ => true,
+    }
 }
 
 /// The path or compound path that `n`'s own geometry effects make of it, with its fills and strokes

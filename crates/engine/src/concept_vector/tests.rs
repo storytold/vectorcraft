@@ -111,6 +111,7 @@ fn squares(r: &Request, _: Steps) -> Result<Vec<Variation>, ProviderError> {
         .map(|st| Variation {
             style: st.clone(),
             paths: vec![VectorPath { path: sq.clone(), fill: Some([9, 9, 9]), stroke: None, square_caps: false }],
+            working_rgb: false,
             warnings: vec![],
         })
         .collect())
@@ -211,6 +212,7 @@ fn results_are_checked_whatever_provider_made_them() {
     let v = |style: &str, path: PathData, fill: Option<[u8; 3]>, stroke: Option<([u8; 3], f64)>| Variation {
         style: style.into(),
         paths: vec![VectorPath { path, fill, stroke, square_caps: false }],
+        working_rgb: false,
         warnings: vec![],
     };
     let ok = vec![v("a", sq(0.0), Some([1, 2, 3]), None), v("b", sq(0.0), None, Some(([0, 0, 0], 2.0)))];
@@ -510,7 +512,7 @@ fn seam_fills_fit_in_what_every_styles_paths_leave() {
     let made = || {
         ["a", "b"]
             .map(|style| offline::Made {
-                variation: Variation { style: style.into(), paths: vec![line(3, Some([9, 9, 9]), None)], warnings: vec![] },
+                variation: Variation { style: style.into(), paths: vec![line(3, Some([9, 9, 9]), None)], working_rgb: false, warnings: vec![] },
                 seams: vec![line(2, None, Some(([9, 9, 9], 1.0)))],
             })
             .into_iter()
@@ -627,6 +629,27 @@ fn seam_fills_stay_inside_a_nonuniformly_scaled_down_image() {
     }
 }
 
+/// An image in an embedded RGB profile is traced with the colors it shows, as one that has them
+/// without a profile is.
+#[test]
+fn an_image_with_a_profile_is_traced_in_the_colors_it_shows() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let art = art();
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let tagged = Image::from_u8(art.width, art.height, ChannelLayout::Rgba, art.rgba.clone()).unwrap().with_icc(Some(icc));
+    let shown = Raster { rgba: vectorcraft_doc::source_icc::shown_rgba8(&tagged), ..art.clone() };
+    assert_ne!(shown.rgba, art.rgba);
+    let made = |image: Vec<u8>| {
+        let (width, height, styles) = (art.width, art.height, vec!["flatColor".into()]);
+        let req = Request { image: Arc::new(image), width, height, prompt: None, styles, detail: 50, output: Output::Vector };
+        offline::TraceStyles.generate(&req, &|_, _| true).unwrap()
+    };
+    let tagged = craft_image_codecs::encode(&tagged, Format::Png, &EncodeOptions::default()).unwrap();
+    assert_eq!(made(tagged), made(shown.encode_png()));
+    assert_ne!(made(shown.encode_png()), made(art.encode_png()));
+}
+
 /// A part at a time (the web build's way): the built-in provider decodes the image in one part,
 /// finds a style's color layers in another and traces one layer a part (all of them in one part
 /// for a style that stacks them), and makes the variations
@@ -671,6 +694,7 @@ fn styles_made_one_at_a_time_match_one_call_and_are_checked_as_they_come() {
             .map(|st| Variation {
                 style: st.clone(),
                 paths: vec![VectorPath { path: path.clone(), fill: Some([0; 3]), stroke: None, square_caps: false }],
+                working_rgb: false,
                 warnings: vec![],
             })
             .collect())
@@ -792,7 +816,8 @@ fn insert_keeps_the_stroke_caps_of_each_path() {
     fn lines(r: &Request, _: Steps) -> Result<Vec<Variation>, ProviderError> {
         let line = |y: f64| PathData::single(SubPath::polyline(&[Point::new(10.0, y), Point::new(60.0, y)], false));
         let path = |y: f64, square_caps: bool| VectorPath { path: line(y), fill: None, stroke: Some(([0, 0, 0], 4.0)), square_caps };
-        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: vec![path(20.0, true), path(40.0, false)], warnings: vec![] }).collect())
+        let paths = vec![path(20.0, true), path(40.0, false)];
+        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: paths.clone(), working_rgb: false, warnings: vec![] }).collect())
     }
     let (mut s, img) = doc_with(&art());
     with_fake(&mut s, fake(lines));
@@ -816,7 +841,7 @@ fn insert_paints_in_the_documents_color_mode() {
     fn red_on_blue(r: &Request, _: Steps) -> Result<Vec<Variation>, ProviderError> {
         let sq = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(20.0, 0.0), Point::new(20.0, 20.0)], true));
         let path = VectorPath { path: sq, fill: Some([220, 30, 30]), stroke: Some(([30, 60, 200], 2.0)), square_caps: false };
-        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: vec![path.clone()], warnings: vec![] }).collect())
+        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: vec![path.clone()], working_rgb: false, warnings: vec![] }).collect())
     }
     let solid = |p: &Paint| match p {
         Paint::Solid { color, .. } => *color,
@@ -1174,6 +1199,7 @@ fn insert_moves_the_row_past_art_that_a_variation_reaches_beyond_the_image_box()
             .map(|st| Variation {
                 style: st.clone(),
                 paths: vec![VectorPath { path: bar.clone(), fill: Some([9, 9, 9]), stroke: None, square_caps: false }],
+                working_rgb: false,
                 warnings: vec![],
             })
             .collect())
@@ -1207,6 +1233,7 @@ fn insert_keeps_the_gap_when_a_variation_reaches_left_of_the_image_box() {
             .map(|st| Variation {
                 style: st.clone(),
                 paths: vec![VectorPath { path: bar.clone(), fill: Some([9, 9, 9]), stroke: None, square_caps: false }],
+                working_rgb: false,
                 warnings: vec![],
             })
             .collect())
@@ -1712,7 +1739,7 @@ fn insert_keeps_the_gap_past_the_square_caps_of_slanted_lines() {
             square_caps: true,
         };
         let paths = vec![line(Point::new(0.0, 0.0), Point::new(90.0, 90.0)), line(Point::new(30.0, 0.0), Point::new(120.0, 90.0))];
-        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: paths.clone(), warnings: vec![] }).collect())
+        Ok(r.styles.iter().map(|st| Variation { style: st.clone(), paths: paths.clone(), working_rgb: false, warnings: vec![] }).collect())
     }
     let (mut s, img) = doc_with(&art());
     with_fake(&mut s, fake(slants));

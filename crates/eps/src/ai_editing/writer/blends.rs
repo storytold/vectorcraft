@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in an older version's data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
@@ -67,6 +67,8 @@ pub(super) struct LiveBlend {
     spine: Option<PathData>,
     record: Vec<u8>,
     steps: Vec<Arc<Node>>,
+    /// The anchors of the steps between the keys.
+    copies: usize,
 }
 
 impl Writer<'_> {
@@ -179,7 +181,11 @@ impl Writer<'_> {
         }
         let ids: Vec<String> = IDS.iter().take(keys.len()).map(|c| char::from(*c).to_string()).collect();
         let record = self.record(keys, &written)?;
-        let mut steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
+        // Without room for the anchors of its steps, the blend is written as its keys.
+        let doc = self.doc;
+        let (art, copies) = self.expanded_in_room(|| vectorcraft_effects::expand_live_deep(Some(doc), n), |art| art);
+        let copies = copies.ok()?;
+        let mut steps: Vec<Arc<Node>> = art.children().cloned().unwrap_or_default();
         // Between a group and an object it doesn't blend with member by member (a clipping group and
         // a path), a step can be a copy of the group painted with fills and strokes of its own. They
         // are written as art among the members of the group, so the reader compares the steps with
@@ -209,7 +215,7 @@ impl Writer<'_> {
             return None;
         }
         self.blend_budget = budget;
-        Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps })
+        Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies })
     }
 
     /// Has an object of the document text wrap options?
@@ -309,6 +315,7 @@ impl Writer<'_> {
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
         let assets = self.asset_order.len();
         let (outlined, texts, typed) = (self.outlined, self.texts.written(), self.typed_definitions);
+        self.take_made_copies(Ok(b.copies));
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
         let flat = std::mem::replace(&mut self.flat_gradients, true);
@@ -360,7 +367,7 @@ impl Writer<'_> {
             self.texts_back(texts, typed);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
             return false;
