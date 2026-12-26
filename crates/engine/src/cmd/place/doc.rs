@@ -1877,9 +1877,15 @@ impl<'a> Reader<'a> {
                 let picture = self.floating.show(self.at, &mut self.pictures);
                 self.put_picture(picture, chars);
             }
-            '\u{1E}' => self.put('\u{2011}', chars),
-            '\u{1F}' => self.put('\u{AD}', chars),
-            '\t' => self.put('\t', chars),
+            '\u{1E}' | '\u{1F}' | '\t' => {
+                self.seen.unmarked_symbols |= symbol.is_some();
+                let placed = match c {
+                    '\u{1E}' => '\u{2011}',
+                    '\u{1F}' => '\u{AD}',
+                    c => c,
+                };
+                self.put(placed, chars);
+            }
             // A symbol (`sprmCSymbol`).
             '(' if chars.special => match symbol.and_then(|s| self.symbol(s)) {
                 // Capitals would draw another character of the font.
