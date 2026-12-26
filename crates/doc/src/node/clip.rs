@@ -413,6 +413,8 @@ impl Node {
     /// strokes draw ([`crate::NodeExtras::clip_pieces`]), even after effects around it split or copy
     /// those pieces into groups: each part is then that group keeping only the pieces of those fills
     /// or strokes. No part has the object's text wrap options, which go with the region it clips to.
+    /// The parts of type leave out a Pathfinder effect that would combine their letters
+    /// ([`Self::combines_letters`]).
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -456,6 +458,10 @@ impl Node {
                 }
                 if n.extras().wrap.is_some() {
                     n.extras_mut().wrap = None;
+                }
+                // Type clips by all its letters, so its paint is not combined either.
+                if n.combines_letters() {
+                    n.appearance.effects = n.appearance.effects_on_art();
                 }
                 n
             })

@@ -1928,8 +1928,9 @@ fn the_fills_of_a_clipping_object_keep_the_strokes_that_outline_stroke_takes() {
 }
 
 /// The groups made of type's frame, as a clipping path's background and apart from the characters,
-/// carry the type's effects but for its visible Pathfinder effects, which do nothing on type without
-/// 3D faces.
+/// carry the type's effects but for its visible Pathfinder effects, which would combine the frame with
+/// the characters. The characters keep those, and no other effect, so that they are combined, except in
+/// type with 3D faces, whose effects are all on the group.
 #[test]
 fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let effect = |id: &str, visible| crate::Effect { id: id.into(), params: serde_json::json!({}), visible };
@@ -1941,7 +1942,10 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     n.appearance.effects = vec![add.clone(), hidden.clone(), shadow.clone()];
     let kept = [hidden, shadow];
     assert_eq!(n.appearance.effects_on_art(), kept);
+    let characters = |n: &Node| n.separate_type_path().unwrap().children().unwrap()[1].appearance.effects.clone();
+    assert!(n.combines_letters());
     assert_eq!(n.separate_type_path().unwrap().appearance.effects, kept);
+    assert_eq!(characters(&n), std::slice::from_ref(&add));
     assert_eq!(n.clip_paint().background.unwrap().appearance.effects, kept);
 
     n.appearance.effects = vec![add.clone()];
@@ -1954,6 +1958,8 @@ fn groups_of_a_type_path_leave_out_the_types_pathfinder_effects() {
     let extrude = effect("threeD.extrude", true);
     for faces in [[extrude.clone(), add.clone()], [add.clone(), extrude.clone()]] {
         n.appearance.effects = faces.to_vec();
+        assert!(!n.combines_letters());
+        assert!(characters(&n).is_empty());
         for group in [n.separate_type_path().unwrap(), n.clip_paint().background.unwrap()] {
             assert_eq!(group.appearance.effects, faces);
             assert!(group.awaits_faces());

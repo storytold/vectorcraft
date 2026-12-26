@@ -276,9 +276,10 @@ fn laid_out(paint: &Paint, bounds: Rect, xf: Affine) -> Paint {
 
 /// Type `n` (`t`) as the outlines that a writer with `strokes` writes. The strokes of characters that the
 /// type's transform stretches or slants are [`TypePieces::in_type`] for one that writes them at the size
-/// they are drawn at.
+/// they are drawn at. Those of type whose letters a Pathfinder effect combines ([`Node::combines_letters`])
+/// are filled paths.
 pub fn type_as_outlines(n: &Node, t: &TextObject, strokes: TypeStrokes) -> Option<TypePieces> {
-    if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) {
+    if strokes == TypeStrokes::Filled || crate::reshape::is_similarity(t.xf) || n.combines_letters() {
         return crate::outline_text(n).map(TypePieces::from);
     }
     let layout = vectorcraft_text::layout(FontDb::global(), t);

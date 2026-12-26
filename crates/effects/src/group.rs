@@ -75,6 +75,15 @@ pub fn takes_pathfinder_options(id: &str) -> bool {
     op_of(id).is_some()
 }
 
+/// The effect list without Trap overlays that no visible Pathfinder operation takes as operands.
+/// Returns `None` when there are no such Trap effects to remove.
+pub(crate) fn without_trailing_traps(effects: &[Effect]) -> Option<Vec<Effect>> {
+    let start = effects.iter().rposition(|e| e.visible && takes_pathfinder_options(&e.id)).map_or(0, |i| i + 1);
+    let (operated, trailing) = effects.split_at(start);
+    let trap = |e: &Effect| e.id == crate::trap::TRAP;
+    trailing.iter().any(trap).then(|| operated.iter().chain(trailing.iter().filter(|e| !trap(e))).cloned().collect())
+}
+
 /// The parameters holding a Pathfinder effect's Pathfinder Options.
 pub const PATHFINDER_OPTION_KEYS: [&str; 3] = ["precision", "removeRedundantPoints", "removeUnpainted"];
 
@@ -94,7 +103,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves)"
+        " (type: live Pathfinder over its letters, underlines and strikethroughs; groups and layers: over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group with a Pathfinder effect, unless it is a clip group, as the shapes that effect leaves)"
     };
 }
 
@@ -548,6 +557,8 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
     match &n.kind {
         NodeKind::Path { guide: false, path, .. } => !path.is_empty(),
         NodeKind::Compound { children, .. } => children.iter().any(|c| c.path_data().is_some_and(|p| !p.is_empty())),
+        // The letters before a Pathfinder effect of the type, which can leave nothing of them.
+        NodeKind::Text(t) if (hook.is_some() || outlined) && n.combines_letters() && crate::type_combine::has_letters(t) => true,
         NodeKind::Text(_) => {
             let art = match hook {
                 Some(h) => h(n),
@@ -620,6 +631,7 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
             // One that a limit leaves as it is has no operations to find.
             !matches!(art.kind, NodeKind::PlacedDocument(_)) && holds_operation(doc, &art, None, &own)
         }
+        NodeKind::Text(_) => n.combines_letters() && has_visible_geometry(doc, n, hook, nodes, false),
         _ => false,
     }
 }
@@ -833,9 +845,17 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
     if !fx.is_empty() && n.extras().shaper.is_some() {
         drop_shaper_sources(shown.to_mut());
     }
+    let combines_letters = n.combines_letters();
+    if combines_letters
+        && let Some(effects) = without_trailing_traps(&n.appearance.effects)
+    {
+        shown.to_mut().appearance.effects = effects;
+    }
     let n: &Node = &shown;
     let outline = hook.unwrap_or(&crate::outline_text);
     match &n.kind {
+        // The outline supplies the operand even when the effect removes every letter.
+        NodeKind::Text(_) if fx.is_empty() && combines_letters => hook?(n),
         // A path with a live-effect plug-in that paints its pieces: the group of its pieces, each
         // with its own paints, as the renderer draws it.
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } if !fx.is_empty() => {
@@ -1755,6 +1775,13 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     }))
 }
 
+/// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
+/// past the budget of [`pathfinder_children`].
+pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
+    let _refused = RefusedScope::enter(None);
+    pathfinder_pieces(None, group, None, None).ok()
+}
+
 /// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
 /// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
 /// work them out again. With `shared`, the symbol art is counted there instead of afresh for each
@@ -2187,11 +2214,9 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
                     None => members(doc, n, out, live),
                 }
             }
-            NodeKind::Text(t) => {
-                let (_, all) = crate::reshape::glyph_outlines(t);
-                if !all.elements().is_empty() {
-                    out.push((PathData::from_bezpath(&all).transformed(t.xf), FillRule::NonZero));
-                }
+            NodeKind::Text(_) => {
+                let letters = crate::type_combine::letters_outline(doc, n).filter(|path| !path.is_empty());
+                out.extend(letters.map(|path| (path, FillRule::NonZero)));
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } => members(doc, n, out, live),
             _ if vectorcraft_doc::live::is_live(n) => {
@@ -3138,7 +3163,7 @@ fn has_undrawn_mask(n: &Node) -> bool {
         || crate::has_revolve(n)
         || (!is_container(n)
             && !crate::reshape::has_own_effects_art(n)
-            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n)));
+            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n) || n.combines_letters()));
     !keeps && (holds_live(&mask.art) || is_undrawn_shown(&mask.art))
 }
 

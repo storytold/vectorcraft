@@ -86,8 +86,9 @@ impl Node {
 
     /// Separate drawable type-path artwork from the characters for export preparation.
     /// The enclosing group owns the source identity, transparency and effects, but for a visible
-    /// Pathfinder effect with no 3D faces to combine, which does nothing on type
-    /// ([`Self::take_effects_on_pieces`]). Frame effects enclose only the path.
+    /// Pathfinder effect with no 3D faces to combine ([`Self::take_effects_on_pieces`]). The
+    /// characters keep that one, which combines them and not the frame
+    /// ([`Self::combines_letters`]). Frame effects enclose only the path.
     pub fn separate_type_path(&self) -> Option<Node> {
         let frame = self.type_path_shape()?;
         let mut text = self.clone();
@@ -97,7 +98,8 @@ impl Node {
         text.opacity = 1.0;
         text.blend = BlendMode::Normal;
         text.isolate = false;
-        text.appearance.effects.clear();
+        let combines = self.combines_letters();
+        text.appearance.effects.retain(|e| combines && !e.goes_on_art());
         text.extras_mut().mask = None;
         text.extras_mut().attrs = None;
         let mut group = self.clone();
@@ -164,9 +166,22 @@ impl Node {
         self.extras().object_pieces && three_d(&self.appearance.effects)
     }
 
-    /// Would a visible Pathfinder effect on this object combine anything? On a group or layer that
-    /// is no clip group it combines the members. A clip group gives it faces to combine only with a
-    /// visible 3D effect of its own, and any other object when it has 3D faces ([`Node::has_faces`]).
+    /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
+    /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
+    /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    pub fn combines_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_))
+            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
+            && !self.is_clipping_path()
+            && !self.has_faces()
+    }
+
+    /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
+    /// place? On a group or layer that is no clip group it combines the members. A clip group gives it
+    /// faces to combine only with a visible 3D effect of its own, and any other object when it has 3D
+    /// faces ([`Node::has_faces`]). The letters of type are combined before that group is made
+    /// ([`Node::combines_letters`]).
     pub(crate) fn runs_pathfinder(&self) -> bool {
         match self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { .. } => true,

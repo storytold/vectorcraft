@@ -86,6 +86,7 @@ fn needs_own_reshaping(n: &Node) -> bool {
         || has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || has_pathfinder(n)
+        || n.combines_letters()
         || has_own_paint(n)
         || has_geometry(&n.appearance.effects)
         || is_distorted_repeater(n)
@@ -1391,9 +1392,12 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // type whose own fills or strokes have geometry effects and images whose own fills or strokes
     // paint a shape ([`has_item_geometry`]), and symbol instances whose active fill or stroke has a
     // raster effect, which the fills and strokes of their art then carry
-    // ([`has_instance_row_raster`]). Type that Transform effects only move and copy stays type,
-    // moved to each place.
-    if needs_outline(n) && (has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n)) {
+    // ([`has_instance_row_raster`]). So is type whose letters a Pathfinder effect combines. Type that
+    // Transform effects only move and copy stays type, moved to each place.
+    let through_outlines = || {
+        has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n) || n.combines_letters()
+    };
+    if needs_outline(n) && through_outlines() {
         if let Some(m) = moved_type_group(n) {
             return Some(bake_pieces(d, m));
         }
@@ -2065,9 +2069,10 @@ fn apart(offsets: &[Vec2], b: Rect) -> bool {
 /// type ([`moved_type`]). The group keeps `n`'s id, name, visibility, transparency, opacity mask and
 /// remaining (raster) effects, and the type in it has none of them. `None` otherwise, and for type
 /// whose copies each carry the raster effects listed before their Transform effect
-/// ([`crate::outer_effects`]), which is baked through its outlines as the canvas draws it.
+/// ([`crate::outer_effects`]) or whose letters a Pathfinder effect combines, which is baked through its
+/// outlines as the canvas draws it.
 fn moved_type_group(n: &Node) -> Option<Node> {
-    if !matches!(n.kind, NodeKind::Text(_)) || crate::reshape::copied_raster_at(n).is_some() {
+    if !matches!(n.kind, NodeKind::Text(_)) || n.combines_letters() || crate::reshape::copied_raster_at(n).is_some() {
         return None;
     }
     let moves = transform_moves(&geometry_effects(n))?;

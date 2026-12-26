@@ -26,9 +26,10 @@ impl Effect {
 
     /// Whether the group of an object's art carries this effect of the object, for an object that is
     /// no group or layer (type, a symbol instance, a path drawn as pieces). A visible Pathfinder
-    /// effect does nothing on such an object, but would combine the pieces of its art in the group,
-    /// so it stays off it. With a 3D effect it combines the faces of any object but a symbol instance,
-    /// and the group carries it ([`crate::Node::effects_as_group`]).
+    /// effect would combine the pieces of the art in the group, so it stays off it: it does nothing on
+    /// such an object, and the outlines of type are already what it makes of the letters
+    /// ([`crate::Node::combines_letters`]). With a 3D effect it combines the faces of any object but a
+    /// symbol instance, and the group carries it ([`crate::Node::effects_as_group`]).
     pub fn goes_on_art(&self) -> bool {
         !(self.visible && self.id.starts_with("pathfinder."))
     }

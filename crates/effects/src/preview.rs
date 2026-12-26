@@ -667,7 +667,7 @@ fn clear_type_rows(n: &mut Node) {
     let own = &n.appearance.effects;
     let outlined = match &n.kind {
         // Revolve builds no art from type.
-        NodeKind::Text(_) => has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n),
+        NodeKind::Text(_) => has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n) || n.combines_letters(),
         NodeKind::Intertwine { .. } => outlines_type(n),
         // A 3D effect on a group's own fill or stroke leaves its members as they are, and so does Trap.
         _ => {
@@ -1959,13 +1959,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         Some(art)
     }
 
-    /// The art that blend, envelope or repeat `n`, or type that geometry effects reshape, is drawn as
+    /// The art that blend, envelope or repeat `n`, or type that geometry or Pathfinder effects reshape, is drawn as
     /// before its own raster stack, with the raster effects in it. `None` for other type and past
     /// [`MAX_LIVE_OBJECTS`].
     fn live_art(&self, n: &Node) -> Option<Node> {
         let mut art = if self.projects(n) {
             self.own_art(n)?.0
-        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || n.projection().is_some() {
+        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || n.projection().is_some() || n.combines_letters() {
             reshape(Some(self.symbols.document()), n, None)?
         } else {
             // A distorted Repeater's group carries the geometry effects of its boundary.
@@ -3191,7 +3191,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 }
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
-/// fill's or stroke's (a group or layer: also a Pathfinder effect).
+/// fill's or stroke's (a group, layer or type: also a Pathfinder effect).
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
@@ -3200,7 +3200,7 @@ fn reshapes(n: &Node) -> bool {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
         }
-        _ => needs_outline(n) && (!geometry_effects(n).is_empty() || has_item_geometry(n)),
+        _ => needs_outline(n) && (!geometry_effects(n).is_empty() || has_item_geometry(n) || n.combines_letters()),
     }
 }
 

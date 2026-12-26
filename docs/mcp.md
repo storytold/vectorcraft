@@ -13769,7 +13769,15 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
-A Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
+On type, a Pathfinder effect combines the letters, with the underlines and strikethroughs, each in the paint of its
+run: the canvas, exports, `effect.expandAppearance` and `type.createOutlines` have the shapes it leaves, and the type
+stays editable. The art of color glyphs, inline graphics and the painted frame or path of the type take no part. The
+fills and strokes that the type itself has paint the combined shapes. With a 3D effect it combines the faces instead, and
+type that is a clipping path clips by all its letters. Past the limits of a live Pathfinder the letters stay as they are,
+and `type.createOutlines` returns an error and changes nothing.
+On a path, an image, a symbol instance or a live object without a 3D effect, a Pathfinder effect draws nothing.
+
+On a group or layer, a Pathfinder effect combines its members as they draw. A group or layer inside it with a visible Pathfinder effect of
 its own takes part as the shapes that effect leaves, before the group's geometry effects. Past the limits of a live
 Pathfinder, its members take part with their own shapes instead, which count toward the limits of the effect around it.
 A clip group is the exception: its own Pathfinder effect does not run, and its clipping path and the art it clips take

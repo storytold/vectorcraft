@@ -32,6 +32,7 @@ use vectorcraft_doc::{
 };
 
 use crate::live::separate_type_paint;
+use crate::type_combine::combined_letters;
 use crate::{Budget, GeomContext, OutlineHook, RasterFx, apply_one, is_geometry, merged_params};
 
 /// Can object-level effects apply to `n` only through [`outline_art`] / an offscreen layer (it is
@@ -188,7 +189,8 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// ([`copied_raster_art`]): the index of the last visible Transform effect that makes copies, when
 /// they carry the raster effects listed before it or those of a fill or stroke that type or a symbol
 /// instance draws them for ([`has_followed_rows`], [`crate::raster::carried_by_copies`]). The
-/// Pathfinder effects of a symbol instance do not count: they do nothing on it.
+/// Pathfinder effects do not count on a symbol instance or on type whose letters they combine
+/// before copying.
 /// `None` otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
 /// Halftone, a live-effect plug-in that paints what it returns, or a fill or stroke that paints with
 /// geometry effects of its own. Type and symbol instances in perspective are copied flat, and the
@@ -216,7 +218,10 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
         e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
     })?;
     let before = effects.get(..t)?;
-    let unused = |e: &Effect| matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::is_pathfinder(&e.id);
+    let combines_letters = n.combines_letters();
+    let unused = |e: &Effect| {
+        (combines_letters && !e.goes_on_art()) || (matches!(n.kind, NodeKind::SymbolInstance { .. }) && crate::is_pathfinder(&e.id))
+    };
     let carried = crate::raster::carried_by_copies(before.iter().filter(|e| !unused(e)), rows);
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)
@@ -1598,7 +1603,7 @@ fn placed_stroke_region(path: &PathData, st: &vectorcraft_doc::StrokeLayer, xf: 
 /// and returns the area it paints there as a path filled with its paint, opacity, blend mode,
 /// effects and overprint, with `piece`'s id. The area is as precise as the size `xf` places it at
 /// needs ([`placed_stroke_region`]). `None` when `ap` has no stroke or it paints nothing.
-fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
+pub(crate) fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &impl Fn(usize) -> Result<(), E>) -> Result<Option<Node>, E> {
     let Some(i) = ap.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(_))) else { return Ok(None) };
     let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return Ok(None) };
     let Some(path) = piece.stroke_path() else { return Ok(None) };
@@ -1628,7 +1633,9 @@ fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, xf: Affine, reserve: &imp
 /// the run's stroke on a filled path over it, [`paint_type_piece`]); its unplaced gradients are first fixed to
 /// the layout's bounds in text space. The object's own unplaced gradients are fixed to the
 /// bounding box of those bounds in the document. The group is marked as type's outlines
-/// ([`vectorcraft_doc::NodeExtras::type_outlines`]).
+/// ([`vectorcraft_doc::NodeExtras::type_outlines`]). The visible Pathfinder effects of type
+/// combine its letters first, so its outlines are the shapes they leave and the group does not carry
+/// them ([`Node::combines_letters`]).
 pub fn outline_text(n: &Node) -> Option<Node> {
     outline_text_with_frame(n, true)
 }
@@ -2384,9 +2391,33 @@ pub fn outline_text_with_inlines<E>(
     outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, placement| place_inline(&symbol.art, placement))
 }
 
+/// Add `piece`, a shape of type in the paint of its run, and `stroke`, the area that the run's stroke
+/// paints when it is a path of its own, to `children`, with the effects that `rows` give fills and
+/// strokes. `print`: [`outline_text_art`].
+fn push_run_piece(children: &mut Vec<Arc<Node>>, mut piece: Node, mut stroke: Option<Node>, rows: &InstanceRowEffects, print: bool) {
+    for item in piece.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
+        let row = if matches!(item, AppearanceItem::Fill(_)) { &rows.fill } else { &rows.stroke };
+        item.effects_mut().extend_from_slice(row);
+    }
+    // A stroke outlined for a nonuniform placement is now a filled path, but it still
+    // receives the effects of the original stroke row.
+    if let Some(stroke) = &mut stroke {
+        keep_source(stroke, None, true);
+        if print || marks_strokes() {
+            stroke.extras_mut().outlined_text_stroke = true;
+        }
+        for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
+            item.effects_mut().extend_from_slice(&rows.stroke);
+        }
+    }
+    children.push(Arc::new(piece));
+    children.extend(stroke.map(Arc::new));
+}
+
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
 /// their symbols are looked up in `symbols`. `drawn` adds what type draws beside its glyph outlines
-/// and does not clip by, its painted frame and the art of its colour glyphs. `print` (or a
+/// and does not clip by, its painted frame and the art of its colour glyphs, and lets the Pathfinder
+/// effects of the type combine its letters ([`combined_letters`]), above that art. `print` (or a
 /// [`MarkedStrokes`] held) marks the character strokes that became filled paths
 /// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]). While a [`ShapeSources`] is held,
 /// every piece is marked with its type object.
@@ -2403,13 +2434,17 @@ fn outline_text_art<E>(
     let doc = symbols.map(SymbolBoxes::document);
     let db = vectorcraft_text::FontDb::global();
     let layout = vectorcraft_text::layout(db, t);
-    let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
+    let combined = if drawn { combined_letters(n, t, &layout, db) } else { None };
+    let combined_outline = combined.as_ref().and_then(|letters| letters.outline.as_ref());
+    let (runs, all) = if combined_outline.is_none() { collect_glyph_outlines(t, db, &layout, &reserve)? } else { Default::default() };
     let bounds = layout.bounds;
     let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
     let object = ShapeSources::next_object();
-    let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
+    // What the type's own fills and strokes paint.
+    let whole = || combined_outline.cloned().unwrap_or_else(|| PathData::from_bezpath(&all).transformed(t.xf));
+    let nothing = combined_outline.map_or(all.elements().is_empty(), PathData::is_empty);
     let mut children: Vec<Arc<Node>> = vec![];
-    for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
+    for (i, run) in t.runs.iter().enumerate() {
         children.extend(colours.remove(&i).into_iter().flatten().map(|mut piece| {
             set_outline_id(&mut piece, n.id);
             if let Some(doc) = doc {
@@ -2417,38 +2452,28 @@ fn outline_text_art<E>(
             }
             Arc::new(piece)
         }));
-        if bp.elements().is_empty() {
+        let Some(bp) = runs.get(i).filter(|bp| !bp.elements().is_empty()) else {
             continue;
-        }
+        };
         let mut piece = Node::path(n.id, PathData::from_bezpath(bp), Appearance::default());
-        let mut stroke = try_paint_run_piece(n, &mut piece, &run.style, bounds, t.xf, &reserve)?;
-        for item in piece.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
-            let row = if matches!(item, AppearanceItem::Fill(_)) { &rows.fill } else { &rows.stroke };
-            item.effects_mut().extend_from_slice(row);
+        let stroke = try_paint_run_piece(n, &mut piece, &run.style, bounds, t.xf, &reserve)?;
+        push_run_piece(&mut children, piece, stroke, rows, print);
+    }
+    if let Some(letters) = &combined {
+        reserve(letters.count())?;
+        for (piece, stroke) in &letters.pieces {
+            push_run_piece(&mut children, piece.clone(), stroke.clone(), rows, print);
         }
-        // A stroke outlined for a nonuniform placement is now a filled path, but it still
-        // receives the effects of the original stroke row.
-        if let Some(stroke) = &mut stroke {
-            keep_source(stroke, None, true);
-            if print || marks_strokes() {
-                stroke.extras_mut().outlined_text_stroke = true;
-            }
-            for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
-                item.effects_mut().extend_from_slice(&rows.stroke);
-            }
-        }
-        children.push(Arc::new(piece));
-        children.extend(stroke.map(Arc::new));
     }
     let (below, above) = n.appearance.split_contents();
     let glyphs = |items: &[AppearanceItem]| {
         let mut ap = Appearance { items: items.to_vec(), ..Default::default() };
         ap.pin_gradients(t.xf.transform_rect_bbox(bounds));
-        let mut piece = Node::path(n.id, path(&all), ap);
+        let mut piece = Node::path(n.id, whole(), ap);
         keep_source(&mut piece, None, !paints_a_fill(items));
         Arc::new(piece)
     };
-    if !all.elements().is_empty() && !below.is_empty() {
+    if !nothing && !below.is_empty() {
         reserve(1)?;
         children.insert(0, glyphs(below));
     }
@@ -2463,7 +2488,7 @@ fn outline_text_art<E>(
             children.extend(place_inline(symbol, placement)?);
         }
     }
-    if !all.elements().is_empty() && !above.is_empty() {
+    if !nothing && !above.is_empty() {
         reserve(1)?;
         children.push(glyphs(above));
     }
@@ -3779,13 +3804,18 @@ fn drop_clip_group_pathfinder(n: &mut Node) {
 /// symbol instances among them (type's inline graphics) take its Transform effects using the
 /// letters' bounds when available, and are drawn through its projection. Their presence can
 /// change how the other pieces are reshaped. `None` when `n` has no visible geometry effect, no
-/// perspective and is not type or an image with a fill or stroke of its own that [`has_item_geometry`] counts
+/// perspective and is not type whose letters a Pathfinder effect combines ([`Node::combines_letters`])
+/// or type or an image with a fill or stroke of its own that [`has_item_geometry`] counts
 /// or a symbol instance whose active fill or stroke has a raster effect
 /// ([`has_instance_row_raster`]), or has no art (a symbol instance without `symbol_art`). A path
 /// with [`has_transform_art`] is always reshaped. The fills and strokes in the art whose own
 /// Transform effects reach their appearance become objects of their own ([`transform_items`]).
 pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
-    let own = !geometry_effects(n).is_empty() || n.projection().is_some() || has_item_geometry(n) || has_instance_row_raster(n);
+    let own = !geometry_effects(n).is_empty()
+        || n.projection().is_some()
+        || has_item_geometry(n)
+        || has_instance_row_raster(n)
+        || n.combines_letters();
     if !has_transform_art(n) && (!own || !needs_outline(n)) {
         return None;
     }
@@ -3877,10 +3907,11 @@ fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>)
 
 /// `n` (see [`needs_outline`], or a path with [`has_transform_art`]) as plain art for Expand
 /// Appearance: [`reshape`]d when it has
-/// geometry effects, else type with fills or strokes of its own outlined, an image with fills or
+/// geometry effects, else type with fills or strokes of its own, or with a Pathfinder effect that
+/// combines its letters ([`Node::combines_letters`]), outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
 /// effects of its active fill or stroke ([`has_item_geometry`]), in the same form, without the
-/// visible Pathfinder effects of `n`, which draw nothing. `None` when it has none of these or when inline
+/// visible Pathfinder effects of `n`. `None` when it has none of these or when inline
 /// artwork or its geometry effects are incomplete ([`INLINES_DROPPED`]): the object then stays as
 /// it is.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
@@ -3910,7 +3941,7 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
         as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (true, None))?
     } else {
         let own_paint = match n.kind {
-            NodeKind::Text(_) => !n.appearance.items.is_empty(),
+            NodeKind::Text(_) => !n.appearance.items.is_empty() || n.combines_letters(),
             _ => has_item_geometry(n),
         };
         if !needs_outline(n) || (geometry_effects(n).is_empty() && !own_paint) {
@@ -3918,8 +3949,9 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
         }
         as_art(doc, n, symbol_art)?
     };
-    // A Pathfinder effect does nothing on an object that isn't a group or layer, but would combine
-    // the pieces of the group that takes its place.
+    // A Pathfinder effect does nothing on an object that isn't a group, a layer or type, whose outlines
+    // are what it made of the letters. Here it would combine the pieces of the group that takes the
+    // place of the object.
     art.appearance.effects.retain(|e| !(e.visible && crate::is_pathfinder(&e.id)));
     // The art becomes objects of the document, which does not save the mark.
     unmark_inlines(&mut art);
@@ -4249,6 +4281,10 @@ fn copied_raster_art(
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
     let mut source = n.clone();
     source.appearance.effects.truncate(t);
+    if n.combines_letters() {
+        // Those listed after the Transform effect combine the letters before it copies them, too.
+        source.appearance.effects.extend(n.appearance.effects.iter().skip(t).filter(|e| !e.goes_on_art()).cloned());
+    }
     // The Transform effects before `t` that were left out, by their index in `n`'s list too.
     let (piece, mut left) = match copied_raster_at(&source) {
         Some(at) => copied_raster_art(doc, &source, at, (apart, items), outlined, check.as_mut().map(|(b, c)| (*b, &mut **c)))?,
@@ -4450,6 +4486,9 @@ fn push_measured_paths(n: &Node, out: &mut PathData) {
 fn measured_art(doc: Option<&Document>, n: &Node, fx: &[Effect]) -> (PathData, crate::Carry) {
     let mut one = n.clone();
     one.appearance.effects = fx.to_vec();
+    if n.combines_letters() && !one.combines_letters() {
+        one.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.goes_on_art()).cloned());
+    }
     let within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>) = (&SymbolNodes::default(), &[], None);
     let Some((art, carry)) = as_art_carrying(doc, doc, &one, None, &outline_text, within, (false, false, None)) else {
         return Default::default();

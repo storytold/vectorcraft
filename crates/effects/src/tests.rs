@@ -17,6 +17,7 @@ mod scale;
 mod solidcontext;
 mod tilework;
 mod transformfx;
+mod typecombine;
 mod typereach;
 mod typestroke;
 

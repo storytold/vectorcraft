@@ -595,15 +595,33 @@ fn in_moved_group(doc: &Document, art: Node) -> Node {
     evaluate_container(Some(doc), &group).unwrap()
 }
 
-/// A Pathfinder effect on type, a symbol instance or a path does nothing, in an envelope as outside
+/// A Pathfinder effect on type in an envelope combines the letters before the envelope bends them, with
+/// a geometry effect beside it and without: Add makes one shape of the two runs.
+#[test]
+fn a_pathfinder_effect_on_type_in_an_envelope_combines_its_letters() {
+    let doc = Document::new(400.0, 400.0);
+    for options in [EnvelopeOptions::default(), bending()] {
+        for geometry in [vec![], vec![fx("path.offsetPath", json!({ "offset": 1 }))]] {
+            let what = format!("Distort Appearance {}, {} geometry effects", options.distort_appearance, geometry.len());
+            let without = with_effects(&two_run_type(102), &geometry);
+            let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+            let drawn = |n: Node| in_moved_group(&doc, expand_live_deep(Some(&doc), &squeezed(n, options)));
+            let (united, apart) = (painted(&drawn(with)), painted(&drawn(without)));
+            assert_eq!((united.len(), apart.len()), (1, 2), "{what}: {united:?} and {apart:?}");
+            let around = apart[0].0.union(apart[1].0);
+            let edges = [united[0].0.x0 - around.x0, united[0].0.x1 - around.x1, united[0].0.y0 - around.y0, united[0].0.y1 - around.y1];
+            assert!(edges.iter().all(|e| e.abs() < 0.2), "{what}: {united:?} and {around:?}");
+        }
+    }
+}
+
+/// A Pathfinder effect on a symbol instance or a path does nothing, in an envelope as outside
 /// one: the pieces of the object's art stay apart, with a geometry effect beside it and without.
 #[test]
 fn a_pathfinder_effect_on_one_object_in_an_envelope_combines_nothing() {
     let (doc, instance) = with_instance();
     let plain_options = EnvelopeOptions::default();
     for (what, object, options, pieces) in [
-        ("type", two_run_type(102), plain_options, 2),
-        ("type, Distort Appearance", two_run_type(102), bending(), 2),
         ("a symbol instance", instance.clone(), plain_options, 2),
         ("a symbol instance, Distort Appearance", instance, bending(), 2),
         ("a path, Distort Appearance", stroked(), bending(), 2),
@@ -691,21 +709,16 @@ fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {
     assert_eq!(painted(&in_moved_group(&doc, art)).len(), 1, "one shape is left of the two squares");
 }
 
-/// Outside an envelope too, the art that geometry effects make of one object is not combined by its
-/// Pathfinder effect: in a group with an effect, and in an export. A hidden Pathfinder effect stays
-/// listed on that art.
+/// Outside an envelope too, the art that geometry effects make of an object other than type is not
+/// combined by its Pathfinder effect: in a group with an effect, and in an export. A hidden Pathfinder
+/// effect stays listed on the art of type.
 #[test]
 fn a_pathfinder_effect_on_one_object_with_a_geometry_effect_combines_nothing() {
     let (doc, instance) = with_instance();
     let offset = || fx("path.offsetPath", json!({ "offset": 1 }));
     let mut own_row = stroked();
     own_row.appearance.items[0].effects_mut().push(offset());
-    for (what, object, geometry) in [
-        ("type", two_run_type(102), vec![offset()]),
-        ("moved type", two_run_type(102), vec![moved(30.0)]),
-        ("a symbol instance", instance, vec![offset()]),
-        ("a path whose fill has an effect", own_row, vec![]),
-    ] {
+    for (what, object, geometry) in [("a symbol instance", instance, vec![offset()]), ("a path whose fill has an effect", own_row, vec![])] {
         let without = with_effects(&object, &geometry);
         let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
         assert_moved(&in_moved_group(&doc, with.clone()), &in_moved_group(&doc, without.clone()), 0.0, &format!("{what}, in a group"));
