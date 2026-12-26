@@ -62,9 +62,10 @@ struct CarriedLine {
 /// What [`MAX_CARRIED`] counts of the line.
 fn carried_size(text: &TextObject, spacing: &Spacing, ink: &[Rect]) -> usize {
     let size = text.runs.iter().fold(ink.len(), |size, run| size.saturating_add(CARRIED_RUN).saturating_add(run.text.len()));
-    text.runs.iter().chain(&spacing.runs).fold(size, |size, run| {
-        size.saturating_add(paint_stops(&run.style.fill)).saturating_add(paint_stops(&run.style.stroke))
-    })
+    text.runs
+        .iter()
+        .chain(&spacing.runs)
+        .fold(size, |size, run| size.saturating_add(paint_stops(&run.style.fill)).saturating_add(paint_stops(&run.style.stroke)))
 }
 
 impl KeptFonts {

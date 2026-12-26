@@ -807,15 +807,7 @@ fn read_pages(
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
     let native = crate::editing::editing_in(pdf);
     report_page(total, total)?;
-    Ok(Reading::Done(Box::new(ImportReport {
-        document: doc,
-        warnings,
-        native,
-        only_text,
-        bounding_source,
-        graphic_style_trim_transform,
-        user_unit,
-    })))
+    Ok(Reading::Done(Box::new(ImportReport { document: doc, warnings, native, only_text, bounding_source, graphic_style_trim_transform, user_unit })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque
