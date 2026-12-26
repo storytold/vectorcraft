@@ -41,7 +41,8 @@ const LIMIT: usize = 14;
 const DEFAULT: usize = 3;
 
 /// What the test harness of a crate made only of another crate's tests reserves, such as
-/// `vectorcraft_engine_tests_draw`: `_tests_` in its name tells it, so a new one needs no edit here.
+/// `vectorcraft_engine_tests_draw` or `vectorcraft_ui_egui_tests`: `_tests_` in its name, or `_tests`
+/// at its end, tells it, so a new one needs no edit here.
 const TEST_CRATE: usize = 4;
 
 /// The file whose lock a compile holds while it reserves its memory.
@@ -98,7 +99,7 @@ fn weight(args: &[OsString]) -> Option<usize> {
     if let Some((_, _, gib)) = LARGE.iter().find(|(n, u, _)| name == OsStr::new(n) && *u == unit) {
         return Some(*gib);
     }
-    let test_crate = unit == Unit::Tests && name.to_str().is_some_and(|n| n.contains("_tests_"));
+    let test_crate = unit == Unit::Tests && name.to_str().is_some_and(|n| n.contains("_tests_") || n.ends_with("_tests"));
     Some(if test_crate { TEST_CRATE } else { DEFAULT })
 }
 
@@ -327,6 +328,7 @@ mod tests {
         // A crate of tests that no list names, as a harness and as a library.
         assert_eq!(weight(&args(&["--crate-name", "vectorcraft_ui_egui_tests_new", "--test", "src/lib.rs"])), Some(TEST_CRATE));
         assert_eq!(weight(&args(&["--crate-name", "vectorcraft_ui_egui_tests_new", "src/lib.rs"])), Some(DEFAULT));
+        assert_eq!(weight(&args(&["--crate-name", "vectorcraft_ui_egui_tests", "--test", "src/lib.rs"])), Some(TEST_CRATE));
         assert_eq!(weight(&args(&["-vV"])), None);
     }
 
