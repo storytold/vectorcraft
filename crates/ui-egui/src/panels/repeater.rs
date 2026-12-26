@@ -36,7 +36,7 @@ use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
+use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
 
 use super::attributes::side_name;
 use super::selection_len;
@@ -97,8 +97,7 @@ const FLIP_DISTORTED_NOTE: &str =
 /// quarter turn too. It adds "tilted with the grid" when the turn the layout applies
 /// ([`craft_geom::rotate_deg`]) is more than a rounding tolerance away from a multiple of 90 degrees.
 fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'static str, &'static str) {
-    // The layout reduces a whole number of quarter turns before it converts the angle to radians, and only that.
-    let angle = if angle % 90.0 == 0.0 { craft_geom::normalize_deg(angle) } else { angle };
+    let angle = applied_turn(angle);
     let turned = nearer_quarter_turn(angle);
     let icon = if staggered {
         let [h, v] = turned_flip_icons(angle);

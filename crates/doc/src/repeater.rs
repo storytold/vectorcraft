@@ -369,7 +369,7 @@ impl RepeaterGrid {
         self.transform_hex(across, down);
         let angle = across.y.atan2(across.x).to_degrees();
         let reflected = a.determinant() < 0.0;
-        let relative = self.guide_art_angle - self.angle;
+        let relative = applied_turn(self.guide_art_angle) - applied_turn(self.angle);
         self.guide_art_angle = (angle + if reflected { -relative } else { relative }).rem_euclid(360.0);
         let scale = sx.sqrt() * sy.sqrt();
         if self.geometry == RepeaterGeometry::Shapes {
@@ -1244,6 +1244,16 @@ fn template_instances(
     Some(result)
 }
 
+/// The turn in degrees that [`rotate_deg`] applies for `degrees`. An angle within one whole turn comes
+/// back as it is, and a larger one comes back in [-180, 180], so that a small turn added to it counts.
+pub fn applied_turn(degrees: f64) -> f64 {
+    if degrees.abs() <= 360.0 {
+        return degrees;
+    }
+    let [cos, sin, ..] = rotate_deg(degrees).as_coeffs();
+    sin.atan2(cos).to_degrees()
+}
+
 fn guide_instances(
     grid: &RepeaterGrid,
     source: Rect,
@@ -1274,6 +1284,8 @@ fn guide_instances(
     let handedness = if grid.reverse_rows { -1.0 } else { 1.0 };
     let local_to_guide = Affine::scale_non_uniform(1.0, handedness);
     let grid_axes = rotate_deg(grid.angle);
+    // Added to a huge angle, the path's direction would round away.
+    let art_turn = applied_turn(grid.angle) - applied_turn(grid.guide_art_angle);
     let aspect = grid.backdrop.tone_aspect;
     let copy_turn = grid.copy_turn();
     let mut work = LayoutWork::new(MAX_REPEATER_WORK, shared);
@@ -1289,7 +1301,7 @@ fn guide_instances(
         let center = frame * at;
         let (scale, tone_turn, color) = backdrop_at(grid, center);
         let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() {
-            grid.angle - grid.guide_art_angle + handedness * place.angle.to_degrees()
+            art_turn + handedness * place.angle.to_degrees()
         } else {
             0.0
         };
@@ -2936,6 +2948,37 @@ mod tests {
                     assert!(on_axes, "{geometry:?} {angle} {copy_rotation} tone={tone}: {:?}", copy.transform);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_grid_with_huge_angles_keeps_its_copies_along_the_path() {
+        let source = Rect::new(0.0, 0.0, 12.0, 4.0);
+        let mut boundary = BezPath::new();
+        boundary.move_to((0.0, 0.0));
+        boundary.line_to((50.0, 80.0));
+        let whole = 90.0 * 2f64.powi(55);
+        for (angle, guide_art_angle) in [(whole, 0.0), (whole, whole.next_up())] {
+            let mut huge =
+                RepeaterGrid { geometry: RepeaterGeometry::AlongPath, clipped: false, angle, guide_art_angle, ..RepeaterGrid::for_source(source) };
+            huge.path_options.fixed_count = 4;
+            huge.path_options.rotate_by_path = true;
+            // The same turns, as angles within one whole turn.
+            let mut grid = huge.clone();
+            (grid.angle, grid.guide_art_angle) = (0.0, applied_turn(guide_art_angle));
+            assert!(grid.guide_art_angle.abs() <= 180.0);
+            let copies = repeater_transforms(&grid, source, &boundary, FillRule::NonZero);
+            assert_eq!(copies.len(), 4);
+            assert_eq!(repeater_transforms(&huge, source, &boundary, FillRule::NonZero), copies, "{angle} {guide_art_angle}");
+
+            // Turning the whole Repeater keeps them along the turned path.
+            let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+            grid.transform(turn);
+            huge.transform(turn);
+            assert_eq!(huge.guide_art_angle, grid.guide_art_angle, "{angle} {guide_art_angle}");
+            let turned = turn * boundary.clone();
+            let copies = repeater_transforms(&grid, source, &turned, FillRule::NonZero);
+            assert_eq!(repeater_transforms(&huge, source, &turned, FillRule::NonZero), copies, "{angle} {guide_art_angle}");
         }
     }
 
