@@ -222,16 +222,16 @@ fn selected(app: &mut VectorcraftApp) -> (std::sync::Arc<Target>, Value) {
     let target = target(app);
     let stored = target.stored.as_ref().filter(|_| target.is_trace).map(|stored| stored["params"].clone());
     let mut params = stored.or_else(|| presets(app).presets.first().map(|preset| preset.1.clone())).unwrap_or_default();
-    // While the object is traced again, the box is as that trace has it.
+    // While a trace runs, the box is as that trace has it.
     if let Some(on) = running(app, &target) {
         params["enlarge"] = json!(on);
     }
     (target, params)
 }
 
-/// The setting that a person's trace of the Image Trace object `target` runs with, when one runs.
+/// The setting that a person's trace of the picture or Image Trace object `target` runs with, when one runs.
 fn running(app: &VectorcraftApp, target: &Target) -> Option<bool> {
-    let (doc, id) = target.object.filter(|_| target.is_trace)?;
+    let (doc, id) = target.object?;
     crate::trace_runs::asked_enlarge(app, doc, id)
 }
 

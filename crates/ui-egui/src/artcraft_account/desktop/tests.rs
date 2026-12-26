@@ -939,6 +939,18 @@ fn an_account_left_in_the_list_does_not_count_after_a_sign_out() {
     assert!(signed_in(&rig));
 }
 
+/// Another app can sign somebody in between the end of a sign-out and its news.
+#[test]
+fn a_sign_in_just_after_a_sign_out_counts() {
+    let mut rig = Rig::signed_in();
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+    rig.settle();
+    assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+    let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
+    assert!(ask());
+}
+
 #[test]
 fn a_sign_out_without_the_service_offers_to_remove_the_sign_in_here() {
     let mut rig = Rig::signed_in();
