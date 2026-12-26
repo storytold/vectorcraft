@@ -1576,12 +1576,8 @@ fn lone_pieces(lines: &[Line], united: &std::collections::HashSet<NodeId>, slack
         if ids.is_empty() {
             continue;
         }
-        let neighbors: Vec<_> = lettering
-            .iter()
-            .filter(|u| u.beside(line, slack))
-            .flat_map(|u| u.pieces.iter().copied())
-            .filter(|id| united.contains(id))
-            .collect();
+        let neighbors: Vec<_> =
+            lettering.iter().filter(|u| u.beside(line, slack)).flat_map(|u| u.pieces.iter().copied()).filter(|id| united.contains(id)).collect();
         for id in ids {
             lone.entry(id).or_default().push(neighbors.clone());
         }

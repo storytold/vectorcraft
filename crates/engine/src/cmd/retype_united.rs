@@ -61,11 +61,8 @@ impl United {
     fn font(&self, votes: &[(u32, usize, f64)]) -> Option<u32> {
         let rank = |face: u32| {
             let (count, distance) = votes.iter().find(|(f, ..)| *f == face).map_or((0, f64::INFINITY), |v| (v.1, v.2));
-            let own: f64 = self
-                .letters
-                .iter()
-                .map(|(_, ms)| ms.iter().filter(|m| m.face.id() == face).map(|m| m.residual).fold(f64::INFINITY, f64::min))
-                .sum();
+            let own: f64 =
+                self.letters.iter().map(|(_, ms)| ms.iter().filter(|m| m.face.id() == face).map(|m| m.residual).fold(f64::INFINITY, f64::min)).sum();
             (count, distance, own)
         };
         let faces = self.letters.first()?.1.iter().map(|m| (rank(m.face.id()), m.face.id()));
