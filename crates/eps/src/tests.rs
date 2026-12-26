@@ -1272,6 +1272,104 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
     }
 }
 
+/// The two inks of a gradient run on the curve of a Smooth midpoint, in more parts than the two of a
+/// Straight one, halfway at the midpoint.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+    let straight = Gradient::new(GradientKind::Linear, vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+    let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+    let [two, many] = [straight, smooth].map(|g| {
+        let d = spot_gradient_doc_of(g);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains("/C1 [0.5 0.5]"), "{page}");
+        page.matches("/FunctionType 2").count()
+    });
+    assert!(two == 2 && many > 6, "{two} and {many} parts");
+}
+
+/// The curve of a Smooth midpoint between two stops close together has stops closer than the seven
+/// decimals of a shading's bounds: the bounds still rise from one to the next, as a stitching
+/// function needs.
+#[test]
+fn a_smooth_midpoint_between_close_stops_keeps_the_bounds_rising() {
+    let stops = vec![
+        GradientStop::new(0.0, Color::BLACK),
+        GradientStop { midpoint: 0.8, ..GradientStop::new(0.25, Color::BLACK) },
+        GradientStop::new(0.250_001_5, Color::WHITE),
+        GradientStop::new(1.0, Color::BLACK),
+    ];
+    let d = spot_gradient_doc_of(Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..Gradient::new(GradientKind::Linear, stops) });
+    let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+    let bounds: Vec<f64> =
+        page.split("/Bounds [").nth(1).and_then(|s| s.split(']').next()).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert!(bounds.len() > 4, "stops along the curve: {bounds:?}");
+    assert_eq!((bounds.first(), bounds.last()), (Some(&0.25), Some(&0.250_001_5)));
+    assert!(bounds.windows(2).all(|w| w[0] < w[1]), "{bounds:?}");
+}
+
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is written with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let (name, color) = if i.is_multiple_of(2) { ("Gold Ink", GOLD) } else { ("Leaf Ink", LEAF) };
+        GradientStop { midpoint: 0.8, ..spot_stop(f32::from(i) / 3.0, name, color, 1.0) }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{what} {repeats}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is written with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    let cases =
+        [(GradientMethod::Classic, even, 3, false), (GradientMethod::Classic, even, 100, true), (GradientMethod::HueClockwise, mirrored, 100, true)];
+    for (method, spread, repeats, reported) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = spot_gradient_doc_of(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut n = path(&mut along, shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 120.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(spot_gradient_doc_of(g), "fill"), (along, "stroke")] {
+            let out = export(&d, &opts(&d), None, None).unwrap();
+            let warned = out.warnings.iter().any(|w| w == crate::scene::SPREAD_SIMPLIFIED);
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", out.warnings);
+        }
+    }
+}
+
 #[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.

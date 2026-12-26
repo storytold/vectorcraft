@@ -960,6 +960,66 @@ fn a_midpoint_location_typed_key_by_key_commits_when_a_stop_is_clicked() {
     assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo);
 }
 
+/// Midpoints shows Straight for a gradient without a curve of its own, and picking Smooth sets it in one undo step,
+/// leaving the stops and their midpoints as they are.
+#[test]
+fn the_midpoints_menu_sets_the_curve() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let stops = json!([{"offset": 0, "color": "#ffffff", "midpoint": 0.3}, {"offset": 1, "color": "#000000"}]);
+    let mut panel = Panel::new(app(json!({"gradient": {"stops": stops}})), show);
+    let before = fill(&panel.app()).gradient;
+    let undo = panel.app().session.doc().unwrap().history.undo.len();
+    assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Straight"));
+    panel.click_role("Midpoints", Role::COMBO_BOX);
+    panel.key(Key::ArrowDown, Modifiers::NONE);
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.value_role("Midpoints", Role::COMBO_BOX).as_deref(), Some("Smooth"));
+    assert_eq!(fill(&panel.app()).gradient, Gradient { midpoints: MidpointCurve::Smooth, ..before });
+    assert_eq!(panel.app().session.doc().unwrap().history.undo.len(), undo + 1);
+}
+
+/// Method, Midpoints and Spread show no single setting while the selected gradients differ in it, and a pick of the one
+/// the shown gradient already has sets it on the others too.
+#[test]
+fn a_pick_reaches_every_gradient_where_the_settings_differ() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    let mut setup = app(json!({"gradient": {}}));
+    let first = setup.session.active().unwrap().selection.objects[0].0;
+    let set = json!({"method": "perceptual", "midpoints": "smooth", "spread": "reflect"});
+    setup.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    setup.run("paint.setFill", json!({"gradient": {}})).unwrap();
+    setup.run("paint.editGradient", set).unwrap();
+    let second = setup.session.active().unwrap().selection.objects[0].0;
+    setup.run("select.set", json!({"ids": [first, second]})).unwrap();
+    let shown = fill(&setup).gradient;
+    let mut panel = Panel::new(setup, show);
+    let settings = |panel: &Panel| -> Vec<(GradientMethod, MidpointCurve, GradientSpread)> {
+        let app = panel.app();
+        let doc = &app.session.doc().unwrap().doc;
+        [first, second]
+            .iter()
+            .map(|id| match doc.node(NodeId(*id)).unwrap().appearance.fill_paint() {
+                Paint::Gradient(g) => (g.gradient.method, g.gradient.midpoints, g.gradient.spread),
+                p => panic!("expected a gradient fill, got {p:?}"),
+            })
+            .collect()
+    };
+    for (menu, pick) in [("Method", shown.method.label()), ("Midpoints", shown.midpoints.label()), ("Spread", shown.spread.label())] {
+        assert_eq!(panel.value_role(menu, Role::COMBO_BOX).as_deref(), Some("Mixed"), "{menu} before the pick");
+        panel.click_role(menu, Role::COMBO_BOX);
+        panel.click_role(pick, Role::LIST_BOX_OPTION);
+        assert_eq!(panel.value_role(menu, Role::COMBO_BOX).as_deref(), Some(pick), "{menu} after the pick");
+    }
+    let want = (shown.method, shown.midpoints, shown.spread);
+    assert_eq!(settings(&panel), [want, want]);
+}
+
 /// A Location typed for a diamond and left unfinished by a click on a stop of the ramp keeps its value on that
 /// diamond's midpoint (a value outside the midpoint range at its nearer end), one Undo puts it back, and the stop takes
 /// the selection. Escape instead puts the midpoint back and records nothing.
@@ -4629,6 +4689,7 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
         "Diamond Gradient",
         "Edit Gradient",
         "Method",
+        "Midpoints",
         "Spread",
         "Repeats",
         "Opacity",
@@ -4650,8 +4711,12 @@ fn the_gradient_rows_wrap_in_a_narrow_panel() {
 /// In a wide panel the rows stay on one line each, and the thumbnail stays level with the top of the type buttons.
 #[test]
 fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
-    let rows: [&[&str]; 3] =
-        [&["Method:", "Method"], &["Spread:", "Spread", "Repeats"], &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"]];
+    let rows: [&[&str]; 4] = [
+        &["Method:", "Method"],
+        &["Midpoints:", "Midpoints"],
+        &["Spread:", "Spread", "Repeats"],
+        &["Opacity:", "Opacity", "Location:", "Location", "Delete Stop"],
+    ];
     let names: Vec<&'static str> = rows.iter().flat_map(|row| row.iter().copied()).chain(["Gradient Fill", "Linear Gradient"]).collect();
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {

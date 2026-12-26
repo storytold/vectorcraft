@@ -64,6 +64,9 @@ const CONIC_WEDGES: &str = "conic gradients are written as solid wedges (EPS has
 const DIAMOND_QUADRANTS: &str = "diamond gradients are written as four linear gradients (EPS has no diamond shading)";
 const SPREAD_CAPPED: &str =
     "gradients that repeat or reflect are written with at most 256 runs of their stops (at most 16384 stops); they pad past those";
+pub(crate) const SPREAD_STRAIGHTENED: &str =
+    "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
+pub(crate) const SPREAD_SIMPLIFIED: &str = "gradients that repeat or reflect are written with fewer stops along the curves of their Smooth midpoints when all their runs would need more than 16384";
 const IMAGE_GRADIENTS_KNOCK_OUT: &str =
     "overprinting freeform and contour gradients knock out the process inks below them when the output device separates the page";
 const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
@@ -1465,6 +1468,12 @@ impl<'a> Scene<'a> {
             WrittenShape::Fill(outlines) if st.path_gradient().is_some() => {
                 // A gradient along or across the stroke: slices clipped to its outlines.
                 if let Some(ws) = stroke::written_slices_placed(bp, rule, st, outlines, self.placed) {
+                    if ws.straightened {
+                        self.warn(SPREAD_STRAIGHTENED);
+                    }
+                    if ws.simplified {
+                        self.warn(SPREAD_SIMPLIFIED);
+                    }
                     self.line("q");
                     self.push_path(&ws.clip);
                     self.body.push_str(clip_op(FillRule::NonZero));
@@ -1750,7 +1759,8 @@ impl<'a> Scene<'a> {
     // ---------- gradients ----------
 
     /// The colour space a gradient's stops are written in, and its stops in it from offset 0 to 1
-    /// (midpoints as stops of their own).
+    /// (midpoints as stops of their own). Offsets are rounded to the seven decimals a shading's
+    /// bounds are written with, so two stops written at one offset leave no part between them.
     fn gradient_stops(&mut self, g: &vectorcraft_color::Gradient) -> (GradientSpace, Stops) {
         if g.stops.iter().any(|s| s.opacity < 1.0) {
             self.warn(TRANSPARENCY);
@@ -1765,7 +1775,7 @@ impl<'a> Scene<'a> {
         let mut out: Stops = vec![];
         let mut last = 0.0f64;
         for (o, c) in raw {
-            let o = if o.is_finite() { f64::from(o).clamp(last, 1.0) } else { last };
+            let o = if o.is_finite() { ((f64::from(o) * 1e7).round() / 1e7).clamp(last, 1.0) } else { last };
             last = o;
             out.push((o, c));
         }
@@ -1789,8 +1799,8 @@ impl<'a> Scene<'a> {
     /// them. Paper white adds no ink, a gray stop is black ink, and a spot stop's process plates
     /// print with its ink. A stop whose color is otherwise written in RGB is separated into the
     /// process inks, with a warning, except where such mixes are written in process colors
-    /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
-    /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
+    /// ([`Self::process_rgb_mixes`]). An off-center midpoint adds stops
+    /// with the inks mixed between its two stops ([`vectorcraft_color::MidpointCurve::stops_between`]). Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
     /// only above a tint of 0 or with process plates; the others are written with no ink. `None` for a gradient without a
     /// spot ink, and, with a warning, for one whose inks can't be kept or that is mixed by the
@@ -1902,14 +1912,14 @@ impl<'a> Scene<'a> {
             self.warn(SPOT_GRADIENTS_CMYK);
         }
         let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, pick(&inks[i])));
-            if let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1))
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.half_mix_offset(n), pick(&half)));
+            let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1)) else { continue };
+            for (t, v) in curve.stops_between(s, n) {
+                let mixed: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| a + (b - a) * v).collect();
+                out.push((t, pick(&mixed)));
             }
         }
         Some((space, out))
@@ -2042,20 +2052,29 @@ impl<'a> Scene<'a> {
         let geom = g.resolve(bounds);
         // One mixed around the hue wheel that reflects is repeated from its curve's stops, which
         // keep no swatch links: the warning [`Self::ink_stops`] gives the others.
-        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect {
-            let doc = self.doc;
-            let spot = |s: &vectorcraft_color::GradientStop| {
-                (s.tint > 0.0 || s.plates.is_some()) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
-            };
-            if g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot(s)) {
-                self.warn(SPOT_GRADIENTS_HUE);
-            }
+        let doc = self.doc;
+        let spot = |s: &vectorcraft_color::GradientStop| {
+            (s.tint > 0.0 || s.plates.is_some()) && s.swatch.as_deref().is_some_and(|n| doc.swatch(n).is_some_and(|w| w.spot))
+        };
+        let prints_spot = || g.gradient.stops.iter().zip(g.gradient.reached_stops()).any(|(s, r)| r && spot(s));
+        if g.gradient.method.is_hue() && g.gradient.is_spread() && g.gradient.spread == vectorcraft_color::GradientSpread::Reflect && prints_spot() {
+            self.warn(SPOT_GRADIENTS_HUE);
         }
         // A linear, radial or diamond gradient that repeats or reflects: PostScript's shadings
-        // pad past their ends, so its stops are repeated as many times as the area needs.
-        if let Some(padded) = g.gradient.padded_over(&geom, area) {
+        // pad past their ends, so its stops are repeated as many times as the area needs. The
+        // stops on the curves of its midpoints keep the amounts of ink of its CMYK and gray stops.
+        let in_inks = g.gradient.has_ink_colors();
+        let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
+        let padded = if in_inks { g.gradient.padded_within(&geom, area, most) } else { g.gradient.padded_over(&geom, area) };
+        if let Some(padded) = padded {
             if padded.capped {
                 self.warn(SPREAD_CAPPED);
+            }
+            if padded.gradient.straightens(&g.gradient) {
+                self.warn(SPREAD_STRAIGHTENED);
+            }
+            if padded.simplified {
+                self.warn(SPREAD_SIMPLIFIED);
             }
             let geom = padded.geom;
             let paint = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), ..g.clone() };
@@ -2065,7 +2084,14 @@ impl<'a> Scene<'a> {
         // repeated along the vector, padding past it.
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
-            let paint = GradientPaint { gradient: g.gradient.unrolled().into_owned(), ..g.clone() };
+            let (unrolled, simplified) = g.gradient.unrolled_simplified(in_inks);
+            let paint = GradientPaint { gradient: unrolled.into_owned(), ..g.clone() };
+            if paint.gradient.straightens(&g.gradient) {
+                self.warn(SPREAD_STRAIGHTENED);
+            }
+            if simplified {
+                self.warn(SPREAD_SIMPLIFIED);
+            }
             return self.gradient(&paint, bounds, area);
         }
         let (space, stops) = self.gradient_stops(&g.gradient);

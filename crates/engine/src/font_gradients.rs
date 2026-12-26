@@ -67,6 +67,8 @@ pub(crate) fn collect(doc: &Document, boards: &[(char, Rect, Affine)], wanted: &
         paint.transform(matrix);
         paint.swatch = None;
         paint.gradient.dither = false;
+        // No midpoint is off center, so their curve draws nothing: it must not tell two paints apart.
+        paint.gradient.midpoints = vectorcraft_color::MidpointCurve::Straight;
         for stop in &mut paint.gradient.stops {
             let [r, g, b, _] = vectorcraft_color::cms::with_active(cms.clone(), || stop.color.to_rgba8(1.));
             stop.set_color(Color::rgb8(r, g, b), None);

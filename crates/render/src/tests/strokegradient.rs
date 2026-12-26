@@ -2,7 +2,7 @@
 //! between the slices, translucent stops painted once.
 
 use craft_geom::PathData;
-use vectorcraft_color::{Gradient, GradientPaint, Paint};
+use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, StrokeGradientMode, StrokeLayer};
 
 use crate::*;
@@ -11,14 +11,19 @@ const SIZE: u32 = 200;
 
 /// `bp` stroked 20 pt with `g` laid `mode`, on a 200×200 page (white, or transparent).
 fn render(bp: &BezPath, g: Gradient, mode: StrokeGradientMode, white: bool) -> Rendered {
+    let background = white.then_some([255, 255, 255, 255]);
+    render_with(bp, g, mode, &RenderOptions { background, ..Default::default() })
+}
+
+/// [`render`] with the options `opts`.
+fn render_with(bp: &BezPath, g: Gradient, mode: StrokeGradientMode, opts: &RenderOptions) -> Rendered {
     let mut st = StrokeLayer::new(Paint::Gradient(Box::new(GradientPaint::new(g))), 20.0);
     st.gradient_mode = mode;
     let mut d = Document::new(SIZE as f64, SIZE as f64);
     let n = Node::path(d.alloc_id(), PathData::from_bezpath(bp), Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() });
     let l = d.layers[0].id;
     d.insert(Some(l), 0, n).unwrap();
-    let background = white.then_some([255, 255, 255, 255]);
-    Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, &RenderOptions { background, ..Default::default() })
+    Renderer::new().render(&d, SIZE, SIZE, Affine::IDENTITY, opts)
 }
 
 fn line(a: (f64, f64), b: (f64, f64)) -> BezPath {
@@ -56,6 +61,33 @@ fn along_a_reflecting_gradient_runs_its_stops_that_many_times() {
     for (f, want) in [(0.125, 0.75), (0.375, 0.25), (0.625, 0.25), (0.875, 0.75)] {
         let x = 20.0 + 160.0 * f;
         assert!((grey(&img, x, 100.0) - want).abs() < 0.03, "at {f}: {} vs {want}", grey(&img, x, 100.0));
+    }
+}
+
+/// Runs with more Smooth midpoints between two process swatches than one gradient draws Smooth
+/// still show their curves along a stroke, drawn as on the canvas or with rich black.
+#[test]
+fn along_a_repeating_gradient_keeps_smooth_midpoints_between_swatches() {
+    // 129 short spans up to 0.2, then one from black to white, twice along the stroke.
+    let stops = (0..=130u8).map(|i| {
+        let (name, color) = if i.is_multiple_of(2) { ("Snow", Color::WHITE) } else { ("Coal", Color::BLACK) };
+        let offset = if i == 130 { 1.0 } else { 0.2 * f32::from(i) / 129.0 };
+        GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(offset, color) }
+    });
+    let g = Gradient {
+        spread: vectorcraft_color::GradientSpread::Repeat,
+        repeats: 2,
+        midpoints: vectorcraft_color::MidpointCurve::Smooth,
+        ..Gradient::new(vectorcraft_color::GradientKind::Linear, stops.collect())
+    };
+    for rich_black in [false, true] {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), rich_black, ..Default::default() };
+        let img = render_with(&line((20.0, 100.0), (180.0, 100.0)), g.clone(), StrokeGradientMode::Along, &opts);
+        for run in [0.0, 80.0] {
+            // Halfway from black to white the curve shows 0.116, where straight lines show 0.31.
+            let x = 20.0 + run + 80.0 * 0.6;
+            assert!((grey(&img, x, 100.0) - 0.116).abs() < 0.03, "rich black {rich_black}, at {x}: {}", grey(&img, x, 100.0));
+        }
     }
 }
 

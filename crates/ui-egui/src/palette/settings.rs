@@ -47,6 +47,7 @@ const PANELS: &[(&str, &[&str])] = &[
             "Direction",
             "Distance",
             "Method:",
+            "Midpoints:",
             "Spread:",
             "Repeats",
             "Dither",

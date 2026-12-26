@@ -547,14 +547,24 @@ impl Renderer {
         // frame and swatch kinds can change the colors of the slices.
         let mixed = f.spot_mixes(g);
         let in_inks = mixed.is_some() && f.ink.is_plane();
-        let mixes = mixed.as_ref().map_or(0, |g| stops_key(g, in_inks));
+        // Runs written along the curves of Smooth midpoints keep the amounts of ink on a plane.
+        let keeps_inks = f.ink.is_plane() && g.is_spread() && !g.painted_midpoints().is_straight() && g.has_ink_colors();
+        let on_screen = matches!(f.ink.base(), Ink::Display | Ink::RichBlack) && f.opts.proof.is_none();
+        let own = u64::from(keeps_inks) + 2 * u64::from(on_screen);
+        let mixes = mixed.as_ref().map_or(own, |g| stops_key(g, in_inks).wrapping_add(own));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
             let tol = 2f64.powi(level);
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
-            let unrolled = mixed.as_ref().unwrap_or(g).unrolled();
+            let run = mixed.as_ref().unwrap_or(g);
+            let mut unrolled =
+                if in_inks || keeps_inks { run.unrolled_within(vectorcraft_color::gradient::MAX_SPREAD_STOPS) } else { run.unrolled() };
+            // On screen no slice needs its inks, so the curve between two swatches stays.
+            if on_screen && unrolled.straightens(run) {
+                unrolled = std::borrow::Cow::Owned(run.without_links().unrolled().into_owned());
+            }
             Arc::new(
                 slices
                     .into_iter()
@@ -840,7 +850,7 @@ impl Renderer {
 fn stops_key(g: &vectorcraft_color::Gradient, in_inks: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    in_inks.hash(&mut h);
+    (in_inks, g.painted_midpoints()).hash(&mut h);
     for s in &g.stops {
         (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut h);
     }

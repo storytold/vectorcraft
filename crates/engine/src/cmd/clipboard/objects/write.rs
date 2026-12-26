@@ -41,6 +41,7 @@ pub(super) mod needs {
     pub const DIAMOND_GRADIENT: &str = "vectorcraft_diamond_gradient";
     pub const GRADIENT_SPREAD: &str = "vectorcraft_gradient_spread";
     pub const GRADIENT_METHOD: &str = "vectorcraft_gradient_method";
+    pub const GRADIENT_MIDPOINTS: &str = "vectorcraft_gradient_midpoints";
     pub const STROKE_GRADIENT: &str = "vectorcraft_stroke_gradient";
     pub const BRUSH: &str = "vectorcraft_brush";
     pub const WIDTH_PROFILE: &str = "vectorcraft_width_profile";
@@ -596,6 +597,9 @@ impl<'a> Writer<'a> {
         }
         if !gr.method.is_classic() {
             own.push(needs::GRADIENT_METHOD);
+        }
+        if !gr.painted_midpoints().is_straight() {
+            own.push(needs::GRADIENT_MIDPOINTS);
         }
         // The stops of one gradient share a colour space: the first stop's.
         let model = gr.stops.first().map(|s| s.color.model());

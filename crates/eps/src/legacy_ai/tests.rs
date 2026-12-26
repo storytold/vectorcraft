@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, MidpointCurve, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
 
 use super::*;
@@ -1529,6 +1529,25 @@ fn radial_gradients_have_their_highlight() {
     assert!(near(off.end, 320.0, 240.0) && off.focal.is_some_and(|f| near(f, 300.0, 220.0)), "{off:?}");
 }
 
+/// The format mixes on a smooth curve through a midpoint, so a Straight one off center is written as
+/// a stop of its own and opens with the colors it had.
+#[test]
+fn a_straight_midpoint_is_written_as_a_stop() {
+    let first = GradientStop { midpoint: 0.7, ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let want = Gradient::new(GradientKind::Linear, vec![first, GradientStop::new(1.0, Color::rgb(0.0, 0.0, 0.0))]);
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(want.clone())));
+    let n = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), paint, Paint::None);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = crate::import(&write(&doc).bytes).unwrap().document;
+    let Paint::Gradient(g) = children(&back.layers[0])[0].appearance.fill_paint() else { panic!("no gradient") };
+    let got: Vec<_> = g.gradient.stops.iter().map(|s| ((s.offset * 100.0).round() as i32, s.midpoint)).collect();
+    assert_eq!((g.gradient.midpoints, got), (MidpointCurve::Straight, vec![(0, 0.5), (70, 0.5), (100, 0.5)]));
+    let (a, b) = (want.sample(0.35).0.to_rgb()[0], g.gradient.sample(0.35).0.to_rgb()[0]);
+    assert!((a - b).abs() < 0.01, "{a} is not {b}");
+}
+
 /// A radial gradient's stops are listed from the first to the last, as §3.5.2's radial definition
 /// lists them (10, then 100), and a linear gradient's stops are listed from the last to the first
 /// (§1.4.3). Each stop keeps its color and its midpoint to the next stop. The reference app read a
@@ -1544,7 +1563,9 @@ fn radial_gradient_stops_are_listed_from_the_first() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
     for (kind, x) in [(GradientKind::Radial, 10.0), (GradientKind::Linear, 110.0)] {
-        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops.clone()))));
+        // Smooth, as the format draws a midpoint.
+        let gradient = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::new(kind, stops.clone()) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
         let n = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 80.0, 90.0)), paint, Paint::None);
         doc.insert(Some(layer), usize::MAX, n).unwrap();
     }

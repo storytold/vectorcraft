@@ -374,8 +374,8 @@ impl Exporter<'_> {
     }
 
     /// The stops of a gradient whose every stop is a tint of one spot ink (or paper white, 0% of
-    /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops (the
-    /// tint and opacity there are halfway). A gradient that mixes a spot ink with other colors
+    /// it) as tints of that ink — a Separation shading — with midpoints as explicit stops
+    /// ([`vectorcraft_color::MidpointCurve::stops_between`]). A gradient that mixes a spot ink with other colors
     /// gets [`Self::device_n_stops`]. `None` for gradients without a spot ink that prints
     /// ([`Self::printed_spot`]).
     fn spot_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
@@ -398,14 +398,14 @@ impl Exporter<'_> {
         };
         let space = self.separation(ink)?;
         let tint = |t: f32| -> krilla::color::Color { SepColor::new_f32(t, space.clone()).into() };
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, tint(tints[i]), s.opacity));
-            if let Some(n) = g.stops.get(i + 1)
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let at = s.half_mix_offset(n);
-                out.push((at, tint((tints[i] + tints[i + 1]) / 2.0), (s.opacity + n.opacity) / 2.0));
+            if let Some(n) = g.stops.get(i + 1) {
+                for (at, v) in curve.stops_between(s, n) {
+                    out.push((at, tint(tints[i] + (tints[i + 1] - tints[i]) * v), s.opacity + (n.opacity - s.opacity) * v));
+                }
             }
         }
         Some(out)
@@ -413,8 +413,8 @@ impl Exporter<'_> {
 
     /// The stops of a gradient that mixes spot inks with process colors or with each other, in
     /// a DeviceN space of the process inks the stops use (in CMYK order) and the spot inks (in
-    /// the order the stops name them), with midpoints as explicit stops (the tints and opacity
-    /// there are halfway), or for a Perceptual gradient the stops on its curve
+    /// the order the stops name them), with midpoints as explicit stops
+    /// ([`vectorcraft_color::MidpointCurve::stops_between`]), or for a Perceptual gradient the stops on its curve
     /// ([`vectorcraft_color::Gradient::ink_mixes`]). Paper white adds no ink; a spot stop with
     /// process plates ([`vectorcraft_color::GradientStop::plates`]) prints them too. Only the stops
     /// that color something that draws ([`vectorcraft_color::Gradient::drawn_stops`]) name inks:
@@ -496,15 +496,14 @@ impl Exporter<'_> {
                 })
                 .collect();
         }
+        let curve = g.painted_midpoints();
         let mut out = vec![];
         for (i, s) in g.stops.iter().enumerate() {
             out.push((s.offset, color(coverage(i))?, s.opacity));
-            if let Some(n) = g.stops.get(i + 1)
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let at = s.half_mix_offset(n);
-                let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
+            let Some(n) = g.stops.get(i + 1) else { continue };
+            for (at, v) in curve.stops_between(s, n) {
+                let mixed = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| a + (b - a) * v).collect();
+                out.push((at, color(mixed)?, s.opacity + (n.opacity - s.opacity) * v));
             }
         }
         Some(out)
@@ -543,16 +542,21 @@ impl Exporter<'_> {
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
                 if matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) && g.gradient.is_spread() {
-                    let paint = match g.gradient.padded_over(&geom, bounds) {
+                    let paint = match self.repeated(&g.gradient, &geom, bounds) {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
+                            self.warn_straightened(padded.gradient.straightens(&g.gradient));
+                            self.warn_simplified(padded.simplified);
                             padded_paint(g, padded)
                         }
                         // Levels over `bounds` that are not finite (a vector of no length): the
                         // stops repeated along the vector, padding past it.
                         None => {
                             self.warn_capped(true);
-                            let gradient = g.gradient.unrolled().into_owned();
+                            let (gradient, simplified) = g.gradient.unrolled_simplified(self.repeats_in_inks(&g.gradient));
+                            let gradient = gradient.into_owned();
+                            self.warn_straightened(gradient.straightens(&g.gradient));
+                            self.warn_simplified(simplified);
                             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
                         }
                     };
@@ -865,6 +869,39 @@ impl Exporter<'_> {
         g.stops.iter().zip(g.drawn_stops()).any(|(s, d)| self.printed_spot(s, d).is_some())
     }
 
+    /// Is `g` written with more than [`MAX_SWEEP_STOPS`] stops? One written in spot inks has the
+    /// stops its tints take between two stops of one color too.
+    pub(super) fn overfills_sweep(&self, g: &vectorcraft_color::Gradient) -> bool {
+        if g.expanded().nth(MAX_SWEEP_STOPS).is_some() {
+            return true;
+        }
+        if !g.method.is_classic() || !(self.one_spot_ink(g).is_some() || self.device_n_inks_only(g)) {
+            return false;
+        }
+        let curve = g.painted_midpoints();
+        g.stops.len() + g.stops.windows(2).map(|w| curve.stops_between(&w[0], &w[1]).len()).sum::<usize>() > MAX_SWEEP_STOPS
+    }
+
+    /// Do the stops written on the curves of repeating gradient `g`'s midpoints keep its amounts of
+    /// ink: does it have CMYK or gray stops? Not in mask art, which has the colors on screen.
+    fn repeats_in_inks(&self, g: &vectorcraft_color::Gradient) -> bool {
+        self.image_left_out.is_none() && g.has_ink_colors()
+    }
+
+    /// Gradient `g`, placed at `geom`, with its stops repeated over `area`
+    /// ([`vectorcraft_color::Gradient::padded_over`]), in its inks where [`Self::repeats_in_inks`].
+    fn repeated(
+        &self,
+        g: &vectorcraft_color::Gradient,
+        geom: &vectorcraft_color::GradientGeom,
+        area: Rect,
+    ) -> Option<vectorcraft_color::gradient::Padded> {
+        if self.repeats_in_inks(g) {
+            return g.padded_within(geom, area, vectorcraft_color::gradient::MAX_SPREAD_STOPS);
+        }
+        g.padded_over(geom, area)
+    }
+
     /// Draw diamond gradient `g`, placed on `bounds`, over `area` (inside the current clip) as four
     /// linear gradients, one for each quadrant of its frame, each equal to the diamond there (PDF
     /// has no diamond shading; [`vectorcraft_color::GradientGeom::diamond_quadrants`]). The
@@ -879,15 +916,16 @@ impl Exporter<'_> {
         }
         // A diamond that repeats or reflects: its stops repeated over the levels the area reaches
         // from the center, then split into quadrants, each of which runs those levels.
-        let (diamond, geom, capped) = match g.gradient.padded_over(&g.resolve(bounds), area.abs()) {
-            Some(padded) => (padded.gradient, padded.geom, padded.capped),
-            None => (g.gradient.clone(), g.resolve(bounds), false),
+        let (diamond, geom, capped, simplified) = match self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) {
+            Some(padded) => (padded.gradient, padded.geom, padded.capped, padded.simplified),
+            None => (g.gradient.clone(), g.resolve(bounds), false, false),
         };
         // A Perceptual one of spot inks whose ink curve no longer fits with its stops repeated.
         if !diamond.method.is_classic() && !diamond.fits_ink_tints() {
             return false;
         }
         let Some(quadrants) = geom.diamond_quadrants(area.abs()) else { return false };
+        let straightened = diamond.straightens(&g.gradient);
         let gradient = vectorcraft_color::Gradient { kind: GradientKind::Linear, ..diamond };
         let mut drawn = Vec::with_capacity(4);
         for (outline, geom) in quadrants {
@@ -905,6 +943,8 @@ impl Exporter<'_> {
         }
         self.warn("diamond gradients are exported as four linear gradients");
         self.warn_capped(capped);
+        self.warn_straightened(straightened);
+        self.warn_simplified(simplified);
         for (paint, path) in drawn {
             s.set_stroke(None);
             s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
@@ -924,18 +964,20 @@ impl Exporter<'_> {
         if !matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) {
             return false;
         }
-        let Some(padded) = g.gradient.padded_over(&g.resolve(bounds), area.abs()) else { return false };
+        let Some(padded) = self.repeated(&g.gradient, &g.resolve(bounds), area.abs()) else { return false };
         // A Perceptual gradient of spot inks whose ink curve no longer fits once its stops are
         // repeated is an image, as one with too many stops is.
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {
             return false;
         }
-        let capped = padded.capped;
+        let (capped, straightened, simplified) = (padded.capped, padded.gradient.straightens(&g.gradient), padded.simplified);
         let paint = padded_paint(g, padded);
         let (Some(paint), Some(path)) = (self.paint(s, &paint, bounds), to_path(s, &kurbo::Shape::to_path(&area.abs(), 0.1))) else {
             return false;
         };
         self.warn_capped(capped);
+        self.warn_straightened(straightened);
+        self.warn_simplified(simplified);
         s.set_stroke(None);
         s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
         s.draw_path(&path);
@@ -950,6 +992,28 @@ impl Exporter<'_> {
             self.warn(format!(
                 "gradients that repeat or reflect are exported with at most {} runs of their stops (at most {} stops); they pad past those",
                 vectorcraft_color::gradient::MAX_SPREAD_RUNS,
+                vectorcraft_color::gradient::MAX_SPREAD_STOPS
+            ));
+        }
+    }
+
+    /// Warn when the runs written of a gradient that repeats or reflects mix Smooth midpoints
+    /// Straight ([`vectorcraft_color::Gradient::straightens`]).
+    pub(super) fn warn_straightened(&mut self, straightened: bool) {
+        if straightened {
+            self.warn(format!(
+                "gradients that repeat or reflect with more than {} Smooth midpoints in all are exported with those between a swatch and another color Straight",
+                vectorcraft_color::gradient::MAX_SMOOTH_MIDPOINTS
+            ));
+        }
+    }
+
+    /// Warn when the runs written of a gradient that repeats or reflects left out stops along the
+    /// curves of its Smooth midpoints ([`vectorcraft_color::gradient::Padded::simplified`]).
+    pub(super) fn warn_simplified(&mut self, simplified: bool) {
+        if simplified {
+            self.warn(format!(
+                "gradients that repeat or reflect are exported with fewer stops along the curves of their Smooth midpoints when all their runs would need more than {}",
                 vectorcraft_color::gradient::MAX_SPREAD_STOPS
             ));
         }

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
@@ -1965,8 +1965,8 @@ type Runs = Option<(f64, usize)>;
 
 /// `g` placed on box `bounds` as a gradient that pads past its ends: a linear, radial or diamond
 /// gradient that repeats or reflects with its stops repeated as many times as the box needs
-/// ([`vectorcraft_color::Gradient::padded_over`]), a conic one with its stops repeated around the
-/// turn ([`vectorcraft_color::Gradient::unrolled`]); others as they are. With it, for the repeated
+/// ([`vectorcraft_color::Gradient::padded_within`]), a conic one with its stops repeated around the
+/// turn ([`vectorcraft_color::Gradient::unrolled_within`]); others as they are. With it, for the repeated
 /// stops, where along the vector (0 to 1) their first run starts and how many runs lie evenly from
 /// there to 1. `None` when the box needs more runs than are written
 /// ([`vectorcraft_color::Padded::capped`]): the gradient stays.
@@ -1976,7 +1976,13 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         return Some((Cow::Borrowed(g), None));
     }
     let geom = g.resolve(bounds);
-    match g.gradient.padded_over(&geom, bounds) {
+    // Expand paints the colors alone. Without links to swatches, any two stops mix as one stop, so
+    // the runs keep the curve of Smooth midpoints between two swatches.
+    let stops = g.gradient.stops.iter().map(|s| GradientStop { swatch: None, ..s.clone() }).collect();
+    let colors = Gradient { stops, ..g.gradient.clone() };
+    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too.
+    let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
+    match colors.padded_within(&geom, bounds, most) {
         Some(p) if p.capped => None,
         Some(p) => {
             let runs = Some((p.first, p.runs));
@@ -1984,7 +1990,7 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         }
         None => {
             let runs = Some((0.0, g.gradient.repeat_count() as usize));
-            Some((Cow::Owned(GradientPaint { gradient: g.gradient.unrolled().into_owned(), geom: Some(geom), ..g.clone() }), runs))
+            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_within(most).into_owned(), geom: Some(geom), ..g.clone() }), runs))
         }
     }
 }
@@ -2022,10 +2028,10 @@ fn band_edges(lo: f64, hi: f64, n: usize, runs: Option<(f64, usize)>) -> Vec<f64
 }
 
 /// Where the colour changes along a gradient between parameters `t0` and `t1`: both ends, every
-/// stop between them (in its own colour, so coincident stops keep a sharp edge) and every midpoint
-/// off the centre, as (parameter, colour, opacity) in order, with more between them where they
-/// are over `max_gap` apart. The colour is linear in display RGB between neighbours, as the
-/// canvas draws it.
+/// stop between them (in its own colour, so coincident stops keep a sharp edge) and the stops every
+/// midpoint off the centre adds ([`vectorcraft_color::MidpointCurve::stops_between`]), as
+/// (parameter, colour, opacity) in order, with more between them where they are over `max_gap`
+/// apart. The colour is linear in display RGB between neighbours, as the canvas draws it.
 fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32))> {
     let at = |t: f64| (t, g.sample_keep_model(t as f32));
     let mut v = vec![at(t0)];
@@ -2040,19 +2046,14 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
         let between = |o: &f32| own.binary_search_by(|s| s.total_cmp(o)).is_err();
         v.extend(g.expanded().map(|(o, ..)| o).filter(between).map(f64::from).filter(|o| *o > t0 && *o < t1).map(at));
     }
+    let curve = g.painted_midpoints();
     for (i, s) in g.stops.iter().enumerate() {
         let o = s.offset as f64;
         if o > t0 && o < t1 {
             v.push((o, (s.color, s.opacity)));
         }
-        if let Some(n) = g.stops.get(i + 1)
-            && classic
-            && (s.midpoint - 0.5).abs() > 1e-3
-        {
-            let m = f64::from(s.half_mix_offset(n));
-            if m > t0 && m < t1 {
-                v.push(at(m));
-            }
+        if let Some(n) = g.stops.get(i + 1).filter(|_| classic) {
+            v.extend(curve.stops_between(s, n).into_iter().map(|(t, _)| f64::from(t)).filter(|t| *t > t0 && *t < t1).map(at));
         }
     }
     v.push(at(t1));

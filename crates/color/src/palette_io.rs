@@ -240,7 +240,8 @@ fn write_css(lib: &SwatchLibrary, keep: impl Fn(&&Swatch) -> bool) -> String {
                     // midpoint and the curve of a Perceptual or hue gradient are written as stops
                     // of their own, each with its color and opacity. A gradient that would need
                     // more than `MAX_SPREAD_STOPS` stops that way is written with its own stops.
-                    let unrolled = g.gradient.unrolled();
+                    let shown = g.gradient.without_links();
+                    let unrolled = shown.unrolled();
                     let expanded: Vec<(f32, Color, f32)> = if unrolled.expanded().nth(crate::gradient::MAX_SPREAD_STOPS).is_none() {
                         unrolled.expanded_stops()
                     } else {

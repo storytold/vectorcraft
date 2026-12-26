@@ -14,7 +14,7 @@ pub(crate) fn gradient_key(g: &Gradient) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     std::mem::discriminant(&g.kind).hash(&mut h);
     std::mem::discriminant(&g.method).hash(&mut h);
-    (g.dither, g.spread, g.repeats, g.stops.len()).hash(&mut h);
+    (g.dither, g.spread, g.repeats, g.midpoints, g.stops.len()).hash(&mut h);
     for s in &g.stops {
         let (model, c) = match s.color {
             Color::Rgb { r, g, b } => (0u8, [r, g, b, 0.0]),

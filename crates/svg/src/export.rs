@@ -38,6 +38,7 @@ use nodes::{BlendSearch, BlendsInside, MaskLog, SharedMasks, ShownArt, SymbolDef
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
+pub(crate) use paint::{one_place, smooth_offset_decimals};
 use text::{FaceKey, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
