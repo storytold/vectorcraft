@@ -1174,6 +1174,9 @@ struct Reader<'a> {
     linked_clips: HashMap<NodeId, NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
     layer_marks: HashMap<NodeId, LayerMark>,
+    /// The groups with an XML id, and those that an asset lists or may list: they stay in the document
+    /// ([`Self::layer_mask`]).
+    referred_groups: HashSet<NodeId>,
     /// What the type and paths of the clipping paths made of a compound path with type paint, by the
     /// id of the group that clips ([`Self::type_compound`]). For a compound clipping path with type that
     /// doesn't clip, the type and the path's fill.
@@ -1555,6 +1558,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             layer_marks: HashMap::new(),
+            referred_groups: HashSet::new(),
             type_paints: HashMap::new(),
             paths_beside_type: HashMap::new(),
             paths_undo: None,

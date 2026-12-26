@@ -1869,6 +1869,7 @@ impl<'a> Reader<'a> {
         let [group] = children.as_slice() else { return None };
         if *clip
             || !matches!(self.layer_marks.get(&group.id), Some(LayerMark::Art))
+            || self.referred_groups.contains(&group.id)
             || !only_masked(group)
             || (self.hidden_ids.contains(&group.id) && !self.in_mask())
             || self.type_clips.contains_key(&group.id)
