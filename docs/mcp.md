@@ -8888,7 +8888,10 @@ whose art holds one there, with `parent` or `replace` too, and places a linked d
 holds. A member moved out of the group (also by
 `object.arrange.sendToCurrentLayer`) drops its arranged areas. A group left with one member is replaced by that member, or
 becomes a plain group of that member when the group has an opacity, blending, appearance, opacity mask, lock or hidden
-state of its own. A group left with none is removed. Each of these happens in the move's undo step.
+state of its own, or a text wrap that the member cannot take because it is hidden or its outline is over the limit
+under "Text Wrap around groups". When the outlines of such plain groups are too much work for the area type
+below them, the largest ones lose their text wrap, and the member replaces a group that has nothing else of its own. A
+group left with none is removed. Each of these happens in the move's undo step.
 
 Commands that would put other art in an Intertwine group, or in a group inside it, refuse the same objects with the same
 error, and leave the document and its undo history as they were:
@@ -23583,7 +23586,9 @@ Link to Symbol and Expand give the shown objects of the art that share options t
 when the instance has none. These commands also look in groups that have no text wrap of their own. There the clipping path of a clip group
 does not count, so the result can have the options of the clipped objects when the clipping path has none or different
 ones, and Break Link to Symbol and Expand leave the clipping path its own. Make Compound Path looks in such groups too, and counts
-the clipping path like the other paths.
+the clipping path like the other paths. It drops the options of a hidden group and of the plain groups in it. The paths there
+count with their own options, those of a shown compound path or live object they are in, or those of a shown group around
+the hidden one.
 
 The limit of 20,000 anchors and subpaths applies here too. When the outline of the new live object or compound path, or
 those of the objects in it together, is over the limit and larger than the other, the options stay on the objects in it.

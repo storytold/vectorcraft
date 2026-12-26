@@ -429,7 +429,7 @@ fn without_areas(n: &mut Node) {
 
 /// Whether Intertwine group `g` has nothing of its own that changes how its members are drawn:
 /// it is visible and unlocked, with full opacity, normal blending, no appearance and no extras
-/// (an opacity mask among them) but text wrap options, which its members can take.
+/// (an opacity mask among them) but text wrap options ([`gives_way`]).
 fn bare(g: &Node) -> bool {
     let plain = Node::new(g.id, NodeKind::Intertwine { children: vec![] });
     let mut extras = g.extras().clone();
@@ -438,6 +438,14 @@ fn bare(g: &Node) -> bool {
         == (plain.visible, plain.locked, plain.opacity, plain.blend, plain.isolate, plain.knockout, plain.knockout_shape)
         && g.appearance == plain.appearance
         && extras == *plain.extras()
+}
+
+/// Whether the one member of Intertwine group `g` can go in its place with nothing lost: the group is
+/// [`bare`], and the member takes the text wrap options it has. A hidden member takes none, and neither
+/// does one whose outline is too large for them ([`Node::text_wrap_to_give`]).
+fn gives_way(g: &Node) -> bool {
+    let member = g.children().and_then(|c| c.first());
+    bare(g) && (g.extras().wrap.is_none() || member.is_some_and(|m| m.visible && g.text_wrap_to_give([m.as_ref()]).is_some()))
 }
 
 /// An object that a command puts in another place, as [`settle_members`] takes it.
@@ -476,11 +484,14 @@ impl Placed {
 /// layer or a group has its look ([`super::object::take_compound_look`]). Then each of `left` (the
 /// Intertwine groups objects came from) that has fewer than two members is taken apart: its one member
 /// goes in its place without areas and with the group's text wrap options, and an empty one is removed.
-/// A group with one member and something of its own ([`bare`]) becomes a plain group of that member
-/// instead, keeping its id and all it has but its visible Pathfinder effects, which do nothing on an
-/// Intertwine group. The other members keep their areas. An error, before anything is settled, when
-/// the opacity masks for the paths that left compound paths would hold too many objects.
-pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId]) -> Result<()> {
+/// A group with one member and something of its own, or text wrap options that the member does not take
+/// ([`gives_way`]), becomes a plain group of that member instead, keeping its id and all it has but its
+/// visible Pathfinder effects, which do nothing on an Intertwine group. The other members keep their
+/// areas. `before` is the document before the edit, needed when `left` is not empty: plain groups whose
+/// outlines are too much work for the type below them lose their text wrap options
+/// ([`fit_plain_wraps`]). An error, before anything is settled, when the opacity masks for the paths
+/// that left compound paths would hold too many objects.
+pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId], before: Option<&Document>) -> Result<()> {
     let taken_out = placed.iter().filter_map(|p| p.from.filter(|_| !super::object::in_compound(d, p.id)));
     super::object::check_mask_copies(d, taken_out)?;
     for Placed { id, from, wrap } in placed {
@@ -499,24 +510,29 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId
     let lone: Vec<NodeId> =
         left.iter().copied().filter(|g| d.node(*g).is_some_and(|n| is_intertwine(n) && n.children().is_none_or(|c| c.len() < 2))).collect();
     let (kept, lone): (Vec<NodeId>, Vec<NodeId>) =
-        lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !bare(n)));
-    for g in &kept {
-        let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-        if let NodeKind::Intertwine { children } = &mut n.kind {
-            let children = std::mem::take(children)
-                .into_iter()
-                .map(|c| {
-                    let mut c = (*c).clone();
-                    without_areas(&mut c);
-                    Arc::new(c)
-                })
-                .collect();
-            n.appearance.effects = n.effects_as_group();
-            n.kind = NodeKind::Group { children, clip: false };
+        lone.into_iter().partition(|g| d.node(*g).is_some_and(|n| n.children().is_some_and(|c| c.len() == 1) && !gives_way(n)));
+    let mut wrapped = Vec::new();
+    for g in kept {
+        let n = d.node_mut(g).ok_or(EngineError::NoNode(g))?;
+        if n.extras().wrap.is_some() {
+            wrapped.push((g, bare(n)));
         }
+        make_plain(n);
     }
-    let mut apart = Beside::replacing(d, &lone);
-    for g in &lone {
+    replace_groups(d, &lone)?;
+    if let Some(before) = before
+        && !wrapped.is_empty()
+    {
+        fit_plain_wraps(before, d, wrapped)?;
+    }
+    Ok(())
+}
+
+/// Put the member of each of `groups`, which have one or none, in the group's place without areas and
+/// with the group's text wrap options when it takes them. An empty group is removed.
+fn replace_groups(d: &mut Document, groups: &[NodeId]) -> Result<()> {
+    let mut apart = Beside::replacing(d, groups);
+    for g in groups {
         let Some(n) = d.node(*g) else { continue };
         let mut members: Vec<Node> = n
             .children()
@@ -532,6 +548,77 @@ pub(crate) fn settle_members(d: &mut Document, placed: &[Placed], left: &[NodeId
         apart.put(d, *g, members)?;
     }
     apart.finish(d)
+}
+
+/// Turn Intertwine group `n` into a plain group with no member areas or visible Pathfinder effects.
+fn make_plain(n: &mut Node) {
+    if let NodeKind::Intertwine { children } = &mut n.kind {
+        let children = std::mem::take(children)
+            .into_iter()
+            .map(|c| {
+                let mut c = (*c).clone();
+                without_areas(&mut c);
+                Arc::new(c)
+            })
+            .collect();
+        n.appearance.effects = n.effects_as_group();
+        n.kind = NodeKind::Group { children, clip: false };
+    }
+}
+
+/// Drop wraps from plain groups in `wrapped` with area type below them in their layer, largest
+/// outlines first, until the refresh from `before` to `d` fits in one budget. Leave all wraps in
+/// place if dropping every eligible wrap still exceeds the budget. A group marked true has nothing
+/// else of its own.
+fn fit_plain_wraps(before: &Document, d: &mut Document, wrapped: Vec<(NodeId, bool)>) -> Result<()> {
+    use super::textwrap::WrapRefreshBudget;
+    use vectorcraft_doc::text::{wrap_ids_with_area_type_below, wrap_outline_units};
+
+    if WrapRefreshBudget::fits(before, d) {
+        return Ok(());
+    }
+    let with_text_below: HashSet<_> = wrap_ids_with_area_type_below(d).collect();
+    let mut ranked: Vec<_> = wrapped
+        .into_iter()
+        .filter(|(g, _)| with_text_below.contains(g))
+        .filter_map(|(g, bare)| {
+            let units = wrap_outline_units(d.node(g)?);
+            (units > 0).then_some((units, g, bare))
+        })
+        .collect();
+    ranked.sort_by_key(|&(units, _, _)| std::cmp::Reverse(units));
+    let fits_without = |count: usize| -> Result<bool> {
+        let mut trial = d.clone();
+        drop_plain_wraps(&mut trial, &ranked[..count])?;
+        Ok(WrapRefreshBudget::fits(before, &trial))
+    };
+    let mut high = ranked.len();
+    if high == 0 || !fits_without(high)? {
+        return Ok(());
+    }
+    let mut low = 1usize;
+    while low < high {
+        let mid = low.midpoint(high);
+        if fits_without(mid)? {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    drop_plain_wraps(d, &ranked[..low])
+}
+
+/// Take the text wrap options off the groups `ranked` (each with the size of its outline). The member
+/// of one marked true goes in its place.
+fn drop_plain_wraps(d: &mut Document, ranked: &[(usize, NodeId, bool)]) -> Result<()> {
+    let mut replace = Vec::new();
+    for &(_, g, bare) in ranked {
+        d.node_mut(g).ok_or(EngineError::NoNode(g))?.extras_mut().wrap = None;
+        if bare {
+            replace.push(g);
+        }
+    }
+    replace_groups(d, &replace)
 }
 
 // ---------- Expand ----------
@@ -900,7 +987,8 @@ mod tests {
             group.appearance.effects = vec![effect("pathfinder.add", true), hidden.clone()];
             d.insert(d.default_layer(), 0, group).unwrap();
             if members == 1 {
-                settle_members(&mut d, &[], &[id]).unwrap();
+                let before = d.clone();
+                settle_members(&mut d, &[], &[id], Some(&before)).unwrap();
             } else {
                 assert_eq!(expand_intertwines(&mut d, &[id], &HashSet::new(), &mut 100).unwrap(), 1);
             }

@@ -20,7 +20,7 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
                 return Err(EngineError::Other("compound paths can only contain paths".into()));
             }
             n.walk(&mut |c| aligned |= c.extras().pixel_aligned);
-            compound_members(&n, &mut backmost, &mut units);
+            compound_members(&n, true, &mut backmost, &mut units);
         }
         let cid = d.alloc_id();
         // Under the even-odd rule the paths cut holes where they overlap whichever way they run.
@@ -95,8 +95,12 @@ struct Unit {
 /// nothing. A group's transparency applies to all of its members, so the backmost found in it
 /// takes that transparency too (see [`take_group_transparency`]). A shown path has the text wrap
 /// options of the outermost object it is in that has some to give it ([`Node::text_wrap_to_give`]),
-/// else its own.
-fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+/// else its own. `around` tells whether all the objects searched around `n` are shown: type does not
+/// wrap around what a hidden object holds, so neither that object nor a plain group in it gives its
+/// options. A shown compound path or live object there does, since its options stand in for those of the
+/// objects it is made of.
+fn compound_members(n: &Node, around: bool, backmost: &mut Option<Node>, out: &mut Vec<Unit>) {
+    let shown = around && n.visible;
     let first = out.len();
     let found = backmost.is_some();
     match (&n.kind, n.children()) {
@@ -110,11 +114,15 @@ fn compound_members(n: &Node, backmost: &mut Option<Node>, out: &mut Vec<Unit>) 
             backmost.get_or_insert_with(|| n.clone());
         }
         (_, children) => {
-            children.into_iter().flatten().for_each(|c| compound_members(c, backmost, out));
+            children.into_iter().flatten().for_each(|c| compound_members(c, shown, backmost, out));
             if !found && let Some(b) = backmost {
                 take_group_transparency(b, n);
             }
         }
+    }
+    let live = || crate::cmd::textwrap::stands_in_for_children(n) || n.is_compound_shape() || vectorcraft_tools::builder::is_live_paint(n);
+    if !shown && !(n.visible && live()) {
+        return;
     }
     let taken = &mut out[first..];
     if let Some(wrap) = n.text_wrap_to_give(taken.iter().flat_map(|u| &u.paths).map(Arc::as_ref)) {

@@ -148,7 +148,7 @@ fn image_holds_wrap(n: &Node) -> bool {
 
 /// Is `n` a compound path or a live object whose text wrap stands in for that of the objects it is
 /// made of, its children? A Live Paint group's are in its sources group.
-fn stands_in_for_children(n: &Node) -> bool {
+pub(crate) fn stands_in_for_children(n: &Node) -> bool {
     matches!(
         n.kind,
         NodeKind::Compound { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }

@@ -695,19 +695,22 @@ pub fn wrap_source_objects<'a>(doc: &'a Document, ids: &[NodeId], mut f: impl Fn
     }
 }
 
+/// The IDs of wrap objects with area type below them in their layer, regardless of their outlines.
+pub fn wrap_ids_with_area_type_below(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
+    doc.layers.iter().flat_map(|layer| {
+        items_of([layer.as_ref()])
+            .into_iter()
+            .skip_while(|item| !matches!(item, Item::Text(_)))
+            .filter_map(|item| match item {
+                Item::Wrap(source) => Some(source.node.id),
+                Item::Text(_) => None,
+            })
+    })
+}
+
 /// Whether any of the wrap objects in `ids` has area type below it in its layer, regardless of its outline.
 pub fn has_area_type_below(doc: &Document, ids: &[NodeId]) -> bool {
-    doc.layers.iter().any(|layer| {
-        let mut text_below = false;
-        for item in items_of([layer.as_ref()]) {
-            match item {
-                Item::Text(_) => text_below = true,
-                Item::Wrap(source) if text_below && ids.contains(&source.node.id) => return true,
-                _ => {}
-            }
-        }
-        false
-    })
+    wrap_ids_with_area_type_below(doc).any(|id| ids.contains(&id))
 }
 
 fn same_layer(before: &Document, index: usize, layer: &Arc<Node>) -> bool {

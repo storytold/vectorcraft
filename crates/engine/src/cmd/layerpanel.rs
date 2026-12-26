@@ -279,6 +279,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     }
     let placed = super::intertwine::Placed::leaving(d, &rows, Some(into));
     let left = super::intertwine::groups_of(d, others);
+    let before = (!left.is_empty()).then(|| d.clone());
     // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
     // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
     let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
@@ -297,7 +298,7 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
     all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
-    super::intertwine::settle_members(d, &placed, &left)
+    super::intertwine::settle_members(d, &placed, &left, before.as_ref())
 }
 
 /// The layer the rows `ids` merge into, the other rows, none inside another, and what the merge does
