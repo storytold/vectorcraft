@@ -126,7 +126,10 @@ fn add_swatches_pastes_the_characters_with_their_color_at_the_selection() {
     let mut panel = Panel::showing(app, dialogs);
     paste_asks(&mut panel.app());
     panel.frame();
-    assert_eq!((text_at(&panel.app(), into), undo_steps(&panel.app())), ("abcd".into(), steps), "nothing is pasted before the answer");
+    {
+        let app = panel.app();
+        assert_eq!((text_at(&app, into), undo_steps(&app)), ("abcd".into(), steps), "nothing is pasted before the answer");
+    }
     panel.click_role("Add Swatches", Role::RADIO_BUTTON);
     panel.click("OK");
     let mut app = panel.app();
