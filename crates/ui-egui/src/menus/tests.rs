@@ -3116,10 +3116,10 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     app.session.pointer(&PointerEvent::new(PointerKind::Down, 50.0, 50.0), view).unwrap();
     app.session.pointer(&PointerEvent::new(PointerKind::Up, 50.0, 50.0), view).unwrap();
     assert!(app.session.tool_ends_on_escape(view), "there is an unfinished Pen path to protect");
+    let path = app.session.active().unwrap().selection.objects[0];
     let shift_hold = egui::Modifiers { shift: true, ..hold };
     let key = |pressed| egui::Event::Key { key: egui::Key::F7, physical_key: Some(egui::Key::F7), pressed, repeat: false, modifiers: shift_hold };
-    frame(&mut app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
-    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    check_borrowed_selection_during_pan(&mut app, &ctx, hold, cmd, os, &frame, &key);
     frame(&mut app, egui::Modifiers::NONE, vec![key(false), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
     frame(
         &mut app,
@@ -3135,6 +3135,7 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     assert_eq!(app.session.tool_id(), "pen", "a key dispatched after the modifier release cannot make a permanent switch");
     assert_eq!(app.session.lent_tool_id(&cmd), Some("directSelection"), "the expired shortcut cannot alter the new hold");
     assert!(app.session.tool_ends_on_escape(view), "the same Pen path remains open");
+    check_ordinary_borrowed_click_can_deselect_the_open_path(&mut app, hold, cmd, path, &frame, &toggle);
 
     app.run("tool.select", json!({"tool": "groupSelection"})).unwrap();
     app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
@@ -3144,6 +3145,70 @@ fn check_selection_tools_toggle_during_hold(os: egui::os::OperatingSystem) {
     frame(&mut app, egui::Modifiers::NONE, vec![]);
     frame(&mut app, hold, vec![]);
     assert_eq!(app.session.lent_tool_id(&cmd), Some("groupSelection"), "the new hold again borrows the user's normal choice");
+}
+
+fn check_borrowed_selection_during_pan(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    hold: egui::Modifiers,
+    cmd: vectorcraft_tools::Mods,
+    os: egui::os::OperatingSystem,
+    frame: &impl Fn(&mut VectorcraftApp, egui::Modifiers, Vec<egui::Event>),
+    key: &impl Fn(bool) -> egui::Event,
+) {
+    let shift_hold = egui::Modifiers { shift: true, ..hold };
+    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
+    frame(app, hold, vec![egui::Event::PointerMoved(canvas_pointer)]);
+    let prior_motion = app.canvas.view_moved.expect("the canvas records its initial view");
+    app.view_mut().expect("the active view").center.x += 10.0;
+    frame(app, hold, vec![]);
+    let motion = app.canvas.view_moved.expect("the canvas records the pan");
+    assert_ne!(motion.0, prior_motion.0, "the view motion starts the hover cache wait");
+
+    frame(app, shift_hold, vec![egui::Event::ModifiersChanged(shift_hold), key(true)]);
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"), "{os:?}: the assigned shortcut switches the loan between Pen clicks");
+    frame(app, hold, vec![]);
+    assert_eq!(app.canvas.view_moved, Some(motion), "the shortcut leaves the same view-motion wait active");
+    assert!((0.0..crate::canvas::HOVER_STILL_SECS).contains(&(craft::ui::runtime::frame::clock(ctx) - motion.1)));
+    let held = crate::canvas::held_mods(ctx);
+    assert_eq!(held, vectorcraft_tools::Mods { ctrl: hold.ctrl, ..cmd }, "the drawing modifier remains held");
+    assert_eq!(app.session.hover_tool_id(&held), "selection", "hover reports the borrowed tool while hit-testing is throttled");
+    let cursor = app.canvas.hover_cursor.map(|(_, _, cursor)| cursor);
+    assert_eq!(cursor, Some(vectorcraft_tools::Cursor::Arrow), "the visible cursor follows the same borrowed tool during the wait");
+    // A Shift-click on the empty canvas leaves the Pen path selected.
+    let selected = app.session.active().unwrap().selection.clone();
+    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: shift_hold };
+    frame(app, shift_hold, vec![button(true)]);
+    assert_eq!(app.session.tool_id(), "selection", "the canvas press borrows the same tool as hover");
+    frame(app, shift_hold, vec![button(false)]);
+    assert_eq!(app.session.tool_id(), "pen", "releasing the canvas press returns to Pen");
+    assert_eq!(app.session.active().unwrap().selection, selected, "the empty Shift-click keeps the Pen selection");
+    assert!(app.session.tool_ends_on_escape(app.view_info()), "Pen can still continue the selected path");
+}
+
+fn check_ordinary_borrowed_click_can_deselect_the_open_path(
+    app: &mut VectorcraftApp,
+    hold: egui::Modifiers,
+    cmd: vectorcraft_tools::Mods,
+    path: vectorcraft_doc::NodeId,
+    frame: &impl Fn(&mut VectorcraftApp, egui::Modifiers, Vec<egui::Event>),
+    toggle: &impl Fn(&mut VectorcraftApp) -> serde_json::Value,
+) {
+    assert_eq!(toggle(app), json!({"tool": "pen"}), "switching the borrowed arrow keeps Pen active");
+    assert_eq!(app.session.lent_tool_id(&cmd), Some("selection"));
+    let canvas_pointer = app.canvas_view().expect("the canvas is drawn").rect.center();
+    let before = app.session.active().unwrap().history.undo.len();
+    let button = |pressed| egui::Event::PointerButton { pos: canvas_pointer, button: egui::PointerButton::Primary, pressed, modifiers: hold };
+    frame(app, hold, vec![button(true)]);
+    assert_eq!(app.session.tool_id(), "selection", "an ordinary Cmd/Ctrl press still uses the borrowed arrow");
+    frame(app, hold, vec![button(false)]);
+    assert_eq!(app.session.tool_id(), "pen");
+    let state = app.session.active().unwrap();
+    assert!(!state.selection.objects.contains(&path), "the ordinary click can deselect the path");
+    let drawing = state.doc.node(path).and_then(|node| node.path_data()).expect("selection does not delete the path");
+    assert!(!drawing.subpaths.last().expect("the path has a subpath").closed, "selection does not close the geometry");
+    assert_eq!(state.history.undo.len(), before, "selection does not commit artwork");
+    assert!(!app.session.tool_ends_on_escape(app.view_info()), "the deselected path is no longer active");
 }
 
 #[test]
