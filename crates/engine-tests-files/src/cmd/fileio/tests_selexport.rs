@@ -240,13 +240,16 @@ fn a_selection_of_the_arts_bounds_carries_no_editing_data() {
         let p = selection_page_params("document.exportSelection", ai, &json!({"useArtboards": false, "aiVersion": version})).unwrap();
         assert_eq!(p.get("useArtboards").is_some(), kept, "{version}: {p}");
     }
-    // A selected layer that the PDF leaves out has nothing to show.
+    // A layer that the PDF leaves out has nothing to show. A selected layer is no object to export, so the
+    // selection is refused before that.
     let layer = s.doc().unwrap().doc.layers[0].id;
     run(&mut s, "layer.setProps", json!({"id": layer, "printable": false}));
     run(&mut s, "select.set", json!({"ids": [layer]}));
     let p = json!({"format": "pdf", "useArtboards": false, "createLayers": false, "includeNonPrinting": false});
-    let e = s.execute("document.exportSelection", &p).unwrap_err().to_string();
-    assert!(e.contains("nothing to export"), "{e}");
+    for (command, refusal) in [("document.export", "nothing to export"), ("document.exportSelection", "select something to export")] {
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains(refusal), "{command}: {e}");
+    }
 }
 
 /// DXF, DWG, WMF, PICT and CMX write clipped art whole, so they are measured without the clips, also

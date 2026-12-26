@@ -615,13 +615,16 @@ fn art_clipped_by_a_distorted_repeater_is_kept() {
             let group = wrap_all(&mut s, &[mask, art], |children| NodeKind::Group { children, clip: true });
             s.edit("t", |d, _| {
                 let shape = d.node(mask).unwrap().clone();
-                let boundary = Node { id: d.alloc_id(), ..shape.clone() };
+                let mut boundary = Node { id: d.alloc_id(), ..shape.clone() };
                 let shape = Node { id: d.alloc_id(), ..shape };
                 let beside = Arc::new(Node { id: d.alloc_id(), ..shape.clone() });
+                // The effect is on the boundary, from which an edit makes the distortion again.
+                let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true };
+                let effects = if distorted { vec![moved] } else { vec![] };
+                boundary.appearance.effects.clone_from(&effects);
                 let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
                 let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
                 (grid.clipped, grid.distorted) = (true, distorted);
-                let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true }];
                 grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
                 let clip = if hidden {
                     let repeater = Node { visible: false, ..Node::new(d.alloc_id(), NodeKind::Repeat(spec)) };

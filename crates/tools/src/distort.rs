@@ -538,8 +538,10 @@ mod tests {
         assert!(project_node(&mut n, &h));
         let Paint::Gradient(g) = n.appearance.fill_paint() else { panic!("a gradient") };
         let geom = g.geom.expect("pinned before the projection");
+        // The lines of one color stay upright on the page, so the gradient stays level: its end is
+        // where the line that goes through (650, 3750), the place of its old end, crosses it.
         near(geom.start, (150.0, 1250.0));
-        near(geom.end, (650.0, 3750.0));
+        near(geom.end, (650.0, 1250.0));
     }
 
     /// A blend with a single key object left is measured by that object, so its stored spine does not

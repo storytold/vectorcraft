@@ -379,6 +379,9 @@ pub(crate) struct TextLine {
     /// How many characters of a line whose strokes come off it, or of such strokes, end in a space its
     /// font draws, which isn't trimmed off the end ([`drawn_end`](Self::drawn_end)); 0 for others.
     drawn_to: usize,
+    /// The opacities, other than the line's, of strokes over glyphs of an ActualText span that show
+    /// nothing in the font of the line and hold none of its text: the line has none of these strokes.
+    blank_strokes: Vec<f32>,
     /// The [`letter_spacing`] of that line, so that the same gaps read as spaces here.
     letter_spacing: Option<f64>,
     /// The first of [`filled`](Self::filled) a stroke may still be drawn over: a stroke matches
@@ -500,7 +503,7 @@ struct Slot {
 /// runs (the run's index, the text's byte offset in it and its length). A glyph of an ActualText
 /// span has `actual`: `Some(true)` for a glyph whose run holds a part of the replacement text,
 /// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both), and which `glyph` of
-/// the font it is.
+/// the font it is. `blank`: that glyph is one that shows nothing in the font of the line.
 #[derive(Clone, Copy, Debug)]
 struct Filled {
     font: u128,
@@ -510,6 +513,7 @@ struct Filled {
     len: usize,
     actual: Option<bool>,
     glyph: SpanGlyphId,
+    blank: bool,
 }
 
 impl Filled {
@@ -838,6 +842,9 @@ pub(crate) struct LineFacts {
 pub(crate) struct LineStrokes {
     /// The strokes, each at the opacity of its line, and the layer they are on, the lowest first.
     lines: Vec<(usize, TextLine)>,
+    /// The opacities of the strokes that are off the line: of each layer taken off, and of the strokes
+    /// over glyphs that show nothing ([`TextLine::blank_strokes`]).
+    opacities: Vec<f32>,
     /// They are over some characters of the line alone: the line with its strokes.
     of: Option<Box<(TextLine, StrokeLayers)>>,
 }
@@ -852,9 +859,10 @@ struct StrokeLayers {
 }
 
 impl LineStrokes {
-    /// The opacity of each line of strokes.
-    pub fn opacities(&self) -> Vec<f32> {
-        self.lines.iter().map(|(_, line)| line.opacity).collect()
+    /// The opacities of the strokes that are off the line. A stroke over spaces that show nothing has
+    /// no line here, but is off the line too.
+    pub fn opacities(&self) -> &[f32] {
+        &self.opacities
     }
 
     /// The strokes, finished ([`TextLine::finish`]), over the line that came in as `t` and told
@@ -1048,6 +1056,7 @@ impl TextLine {
             laid_over: None,
             over_from: None,
             drawn_to: 0,
+            blank_strokes: vec![],
             letter_spacing: None,
             stroked: 0,
             pending: None,
@@ -1486,13 +1495,14 @@ impl TextLine {
             TextContent::Actual(_) | TextContent::Divided(_) => (0, 0, Some(true)),
             TextContent::Pen => (0, 0, Some(false)),
         };
-        self.filled.push(Filled { font: look.font, at, run, start, len, actual, glyph: SpanGlyphId::default() });
+        self.filled.push(Filled { font: look.font, at, run, start, len, actual, glyph: SpanGlyphId::default(), blank: false });
     }
 
-    /// The glyph of an ActualText span just added, filled without a stroke, is `glyph` of its font.
-    pub fn note_filled_glyph(&mut self, glyph: SpanGlyphId) {
+    /// The glyph of an ActualText span just added, filled without a stroke, is `glyph` of its font, and
+    /// is `blank` when it shows nothing.
+    pub fn note_filled_glyph(&mut self, glyph: SpanGlyphId, blank: bool) {
         if let Some(filled) = self.filled.last_mut().filter(|filled| filled.actual.is_some()) {
-            filled.glyph = glyph;
+            (filled.glyph, filled.blank) = (glyph, blank);
         }
     }
 
@@ -1605,9 +1615,16 @@ impl TextLine {
         let runs = self.runs.iter().zip(&inks).zip(&layers.runs);
         let mut shown_on = runs.filter(|(((.., text), ink), _)| shows_stroke(text, **ink)).map(|(_, on)| *on);
         let first = shown_on.next().flatten();
+        // A stroke that stays on the line shows at its opacity, also where one over a blank glyph has it.
+        let stays = |opacity: f32| self.runs.iter().zip(&layers.runs).any(|(run, on)| on.is_none() && own(run) == Some(opacity));
+        let blank = self.blank_strokes.iter().copied().filter(|&opacity| !stays(opacity));
+        let opacities = layers.opacities.iter().copied().chain(blank).collect();
         let strokes = match first.filter(|_| shown_on.all(|on| on == first)) {
-            Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], of: None },
-            None => LineStrokes { lines: self.stroked_pieces(&layers, &inks), of: Some(Box::new((self.clone(), layers.clone()))) },
+            Some(layer) => LineStrokes { lines: vec![(layer, self.stroked_whole(&layers, layer))], opacities, of: None },
+            None => {
+                let lines = self.stroked_pieces(&layers, &inks);
+                LineStrokes { lines, opacities, of: Some(Box::new((self.clone(), layers.clone()))) }
+            }
         };
         for ((look, ..), on) in self.runs.iter_mut().zip(&layers.runs) {
             if on.is_some() {
@@ -2099,6 +2116,12 @@ impl TextLine {
             if let Some((look, ..)) = self.runs.get_mut(g.run).filter(|_| owner) {
                 (look.stroke, look.overprint_stroke) = (Some(TypeStroke { opacity: own, ..stroke }), overprint);
                 self.laid_over = None;
+            }
+            if let Some(opacity) = own.filter(|_| !owner && g.blank)
+                && self.blank_strokes.len() < Self::MAX_SPLIT_STROKES
+                && !self.blank_strokes.contains(&opacity)
+            {
+                self.blank_strokes.push(opacity);
             }
             self.stroked = index.saturating_add(1);
             return true;

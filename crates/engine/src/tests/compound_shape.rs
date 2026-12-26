@@ -152,10 +152,11 @@ fn a_compound_shape_in_a_symbol_gives_the_paint_it_gives_outside() {
     use vectorcraft_doc::{AppearanceItem, Effect, FillLayer};
     let gradient = AppearanceItem::Fill(FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))));
     let paint = |items: &[AppearanceItem], effect: &str, in_operation: bool, in_symbol: bool| {
-        // Two squares apart, so that the effect leaves several shapes.
+        // Two squares apart, so that the effect leaves several shapes. Their box is a square: a new symbol
+        // stretches its art to one, and an uneven stretch gives a gradient a place.
         let mut s = Session::new();
         run(&mut s, "file.new", json!({"width": 400, "height": 300}));
-        let squares = [square(&mut s, 0.0, "#ff0000"), square(&mut s, 150.0, "#0000ff")];
+        let squares = [square(&mut s, 0.0, "#ff0000"), rect(&mut s, 150.0, 150.0, 100.0, 100.0)];
         run(&mut s, "select.set", json!({"ids": squares.map(|id| id.0)}));
         let add_effect = |s: &mut Session, id: NodeId, effect: &str| {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);

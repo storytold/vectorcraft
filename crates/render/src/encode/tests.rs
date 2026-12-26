@@ -1183,8 +1183,9 @@ fn output_bounds_share_the_placement_budget_between_layers() {
         children.push(far);
     }
     apart.layers.push(Arc::new(second));
-    // An estimate adds the nib's 50 pt reach to the art.
-    assert!(together.x1 >= alone.x1 + 40.0, "{together:?} is estimated, {alone:?} is not");
+    // The brush art reaches the nib's 50 pt past the line. An estimate adds that to the box the
+    // instance is culled by: the line, half its 1 pt stroke and the 24 pt left for its brush art.
+    assert!(together.x1 >= alone.x1 + 24.0, "{together:?} is estimated, {alone:?} is not");
     assert_eq!(output_bounds(&apart).unwrap(), together);
 }
 

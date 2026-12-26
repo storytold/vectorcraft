@@ -5,7 +5,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_svg::{CssOptions, CssSheet, css_rules_with};
+use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
     Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, default_name, encode_with_notes, lossy_source, note_texts, write_export_file,
@@ -142,23 +142,43 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (mut sheet, output) = sheet(s, p, ids, C)?;
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
-    // error when no other object has one. A path that paints nothing has a box, so it keeps its rule.
+    // error when no other object has one. A path that paints nothing has a box, so it keeps its rule, and
+    // so does art that its clips hide.
     let mut pictures = Vec::new();
     let mut paints_nothing = None;
+    let mut without_picture = false;
+    let unpictured: Vec<NodeId> = sheet.rules.iter().filter(|r| r.image.is_none() && r.unsupported.is_some()).map(|r| r.id).collect();
+    let boxes = output.as_ref().map(|output| output.with_boxes(&unpictured)).unwrap_or_default();
     let mut rules = Vec::with_capacity(sheet.rules.len());
     for r in std::mem::take(&mut sheet.rules) {
-        if let (Some(name), Some(output)) = (&r.image, &output) {
-            match output.isolated(&[r.id], name) {
-                Some((d, _)) => pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?)),
-                None => {
-                    paints_nothing.get_or_insert(r.selector);
-                    continue;
+        if let Some(output) = &output {
+            let kept = match &r.image {
+                Some(name) => match output.isolated(&[r.id], name) {
+                    Some((d, _)) => {
+                        pictures.push((name.clone(), encode_with_notes(&d, "png", &json!({}))?));
+                        true
+                    }
+                    None => false,
+                },
+                None if r.unsupported.is_some() => {
+                    let kept = boxes.contains(&r.id);
+                    without_picture |= kept;
+                    kept
                 }
+                None => true,
+            };
+            if !kept {
+                paints_nothing.get_or_insert(r.selector);
+                continue;
             }
         }
         rules.push(r);
     }
     sheet.rules = rules;
+    if !without_picture {
+        // It was about objects that have no rule.
+        sheet.warnings.retain(|w| w != WITHOUT_PICTURE);
+    }
     if sheet.rules.is_empty() {
         if let Some(selector) = paints_nothing {
             return Err(bad(C, format!("{selector} paints nothing to rasterize")));
