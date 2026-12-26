@@ -176,6 +176,8 @@ impl Converter {
             let text_width = stored_width(&g, 41).or_else(|| refs.text_width(l.annotation?));
             if let Some(text_width) = text_width {
                 let along = g.point_opt(211).map_or(Vec2::new(1.0, 0.0), |p| point(p).to_vec2());
+                // Files use 1 for against the direction, the reverse of the group's description
+                // (https://atlight.github.io/formats/dxf-leader.html).
                 let along = if g.i(74) == Some(1) { -along } else { along };
                 hook = Some(last + along * (dim.scaled(dim.gap).abs() + text_width));
             } else {

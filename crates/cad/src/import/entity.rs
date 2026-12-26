@@ -125,7 +125,7 @@ impl Props {
     }
 }
 
-/// A line of text.
+/// Text, of one line or several.
 #[derive(Clone, Debug)]
 pub(crate) struct TextItem {
     pub text: String,

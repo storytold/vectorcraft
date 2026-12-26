@@ -1231,6 +1231,15 @@ fn multiline_text_wider_than_its_column_is_reported() {
 }
 
 #[test]
+fn multiline_text_with_a_tab_is_measured_at_its_own_size() {
+    // At 5 pt (3.5 / 0.7), the 36 pt tab stop alone exceeds 30 units. At 10 pt scaled
+    // back by half, the stop would be at 18 units and leave room for the b.
+    let e = [(0, "MTEXT"), (10, "0"), (20, "0"), (40, "3.5"), (41, "30"), (1, "a^Ib")];
+    let r = open(&entities(&e), &points());
+    assert!(r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
+}
+
+#[test]
 fn multiline_text_past_the_measuring_limit_is_reported() {
     // Texts of 1,000 bytes that fit their column: the fifth goes past the 4 KB that tests allow.
     let words = "word ".repeat(200);
@@ -1238,7 +1247,7 @@ fn multiline_text_past_the_measuring_limit_is_reported() {
     for (texts, over) in [(4, false), (5, true)] {
         let r = open(&entities(&one.repeat(texts)), &points());
         assert_eq!(leaves(&r.document).len(), texts);
-        assert_eq!(r.warnings.iter().any(|w| w.contains("only the first 1 MB")), over, "{:?}", r.warnings);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("only 1 MB in all")), over, "{:?}", r.warnings);
         assert!(!r.warnings.iter().any(|w| w.contains("its own line breaks")), "{:?}", r.warnings);
     }
 }

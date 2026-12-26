@@ -68,7 +68,7 @@ const TOO_MANY_DASHES: &str = "the drawing has more dashed lines than can be kep
 const TOO_SMALL: &str = "block copies drawn too small to place are left out";
 const TOO_MUCH_TEXT: &str = "the drawing has more than 64 MB of text and block names: the rest are left out";
 const UNWRAPPED: &str = "some multiline text comes in wider than the width its drawing wraps it to: only its own line breaks are kept";
-const UNCHECKED_COLUMNS: &str = "only the first 1 MB of multiline text is compared with the width it wraps to";
+const UNCHECKED_COLUMNS: &str = "some multiline text is not compared with the width its drawing wraps it to: only 1 MB in all is";
 const NO_IMAGE_FILE: &str = "images that name no image file are left out";
 const FAR_CLIPS: &str = "images whose clip boundaries reach out of range are left out";
 const IMAGE_SIZE: &str = "images with no size in pixels, or more than 1,048,576 pixels a side, are left out";
@@ -1175,20 +1175,20 @@ impl<'d, 'a> Build<'d, 'a> {
         if !self.charge_text(t.text.len().saturating_add(family.map_or(0, str::len))) {
             return None;
         }
-        self.check_column(t, family);
         let style = CharStyle { fill: Paint::solid(rgb_color(self.rgb(p, inh))), ..char_style(t, family, s) };
         let mut obj = TextObject::point(Point::ZERO, &t.text, style);
         obj.xf = m * Affine::scale(1.0 / s);
         obj.para.justify = t.justify;
+        self.check_column(t, &obj, s);
         if let Some(span) = t.span {
             fill_span(&mut obj, span, s);
         }
         Some(Node::new(self.doc.alloc_id(), NodeKind::Text(Box::new(obj))))
     }
 
-    /// Warn when an imported line of `t`, set in the font `family`, is wider than the column the
+    /// Warn when an imported line of `t`, laid out as `obj`, is wider than the column the
     /// drawing wraps it to. One warning stands for every text, so nothing is measured after the first.
-    fn check_column(&mut self, t: &TextItem, family: Option<&str>) {
+    fn check_column(&mut self, t: &TextItem, obj: &TextObject, s: f64) {
         let Some(column) = t.column.filter(|_| !self.warnings.iter().any(|w| w == UNWRAPPED)) else { return };
         let bytes = self.column_bytes.saturating_add(t.text.len());
         if bytes > MAX_COLUMN_BYTES {
@@ -1197,7 +1197,7 @@ impl<'d, 'a> Build<'d, 'a> {
         }
         self.column_bytes = bytes;
         // A line that just fits can measure a little more than the width stored.
-        if text_width(t, family) > column * 1.001 {
+        if longest_line(obj) / s > column * 1.001 {
             self.warn(UNWRAPPED);
         }
     }

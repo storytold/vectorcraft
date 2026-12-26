@@ -941,6 +941,17 @@ fn multiline_attributes_keep_their_lines() {
     assert_eq!(words(&texts), ["LINE A\nLINE B"]);
     let NodeKind::Text(t) = &texts[0].kind else { panic!() };
     assert_eq!(t.first_style().font_family, "DejaVuSans");
+    for (width, over) in [("1", true), ("500", false)] {
+        let mut insert = insert.clone();
+        insert.insert(insert.len() - 1, (41, width.to_string()));
+        let r = owned_drawing(&tables, &blocks, &insert);
+        assert_eq!(warned(&r, "its own line breaks"), over, "insert at width {width}: {:?}", r.warnings);
+
+        let mut lines = lines.clone();
+        lines.insert(lines.len() - 1, (41, width.to_string()));
+        let r = owned_drawing(&tables, &lines, &note);
+        assert_eq!(warned(&r, "its own line breaks"), over, "multileader at width {width}: {:?}", r.warnings);
+    }
 }
 
 #[test]
@@ -1021,16 +1032,18 @@ fn cuts_in_a_multilines_lines_stay_open() {
 #[test]
 fn cuts_in_a_tilted_multiline_are_measured_along_it() {
     // The first segment climbs 75 over its 100, 125 in all: 30 and 60 along it are 24 and 48 from
-    // above. The second is level.
-    let mut e = wall(true, "1");
-    let climbs: Vec<usize> = e.iter().enumerate().filter(|(_, t)| t.0 == 11 && t.1 != "0").map(|(i, _)| i).collect();
-    climbs.into_iter().rev().for_each(|i| e.insert(i + 2, (31, "75")));
-    let r = Parts::entities(&e).open();
-    let rails = parts(&r.document);
-    let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
-    let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
-    assert_extent(&r.document, before, (0.0, 24.0), (5.0, 5.0));
-    assert_extent(&r.document, after, (48.0, 200.0), (5.0, 5.0));
+    // above. The second is level. The first line lies 5 along the miter, so a miter height of 15 also adds 75.
+    for (offset, height) in [(2, (31, "75")), (6, (33, "15"))] {
+        let mut e = wall(true, "1");
+        let climbs: Vec<usize> = e.iter().enumerate().filter(|(_, t)| t.0 == 11 && t.1 != "0").map(|(i, _)| i).collect();
+        climbs.into_iter().rev().for_each(|i| e.insert(i + offset, height));
+        let r = Parts::entities(&e).open();
+        let rails = parts(&r.document);
+        let NodeKind::Compound { children, .. } = &rails[0].kind else { panic!("{:?}", rails[0].kind) };
+        let [before, after] = &children[..] else { panic!("{} pieces", children.len()) };
+        assert_extent(&r.document, before, (0.0, 24.0), (5.0, 5.0));
+        assert_extent(&r.document, after, (48.0, 200.0), (5.0, 5.0));
+    }
 }
 
 #[test]
