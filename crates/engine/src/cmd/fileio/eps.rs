@@ -455,7 +455,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         &shown,
         super::export::HiddenArtwork::Omitted,
         || flatten_expanded_noting_in(source, &set.flatten, &regions),
-        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
     let (flat, flat_notes) = flat?;

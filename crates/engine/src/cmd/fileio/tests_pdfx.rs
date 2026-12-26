@@ -1245,8 +1245,10 @@ fn pdfx_flattens_layer_and_sublayer_transparency() {
     }
 }
 
+/// A PDF 1.4 file, whose type is outlined, keeps the opacity of a layer at the top of the document.
+/// The flattener, which outlines type for files without transparency, leaves none on the layer.
 #[test]
-fn pdf_outlining_does_not_wrap_layer_transparency_into_groups() {
+fn pdf_1_4_keeps_the_opacity_of_a_top_layer_that_the_flattener_flattens() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     run(&mut s, "file.new", json!({"width": 200, "height": 200}));
@@ -1254,12 +1256,15 @@ fn pdf_outlining_does_not_wrap_layer_transparency_into_groups() {
     run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80}));
     run(&mut s, "transparency.set", json!({"ids": [layer1], "opacity": 60}));
 
+    let (text, warnings) = pdf(&mut s, json!({"compatibility": "1.4", "preserveEditing": false, "advanced": {"outlineText": true}}));
+    assert!(text.replace(' ', "").contains("/ca0.6"), "the file keeps the opacity");
+    assert!(!warnings.iter().any(|w| w.contains("flattened")), "{warnings:?}");
+
     let o = crate::cmd::FlattenOptions { text_to_outlines: true, ..Default::default() };
-    let doc = s.doc().unwrap().doc.clone();
-    let flattened = crate::cmd::flatten::flatten_expanded(&doc, &o).unwrap();
-    let resulting_doc = flattened.as_ref().unwrap_or(&doc);
-    assert_eq!(resulting_doc.layers.len(), 1);
-    let l = &resulting_doc.layers[0];
-    assert_eq!(l.opacity, 0.6);
-    assert!(!matches!(l.children().unwrap()[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
+    let doc = &s.doc().unwrap().doc;
+    let flat = crate::cmd::flatten::flatten_expanded(doc, &o).unwrap().expect("the layer is flattened");
+    assert_eq!(flat.layers.len(), 1);
+    assert_eq!(flat.layers[0].opacity, 1.0);
+    assert!(!flat.layers[0].shows_transparency());
+    assert_eq!(doc.layers[0].opacity, 0.6);
 }

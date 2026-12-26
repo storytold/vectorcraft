@@ -3102,12 +3102,7 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
         BrushKind::Bristle(_) => true,
         BrushKind::Scatter(_) | BrushKind::Art(_) | BrushKind::Pattern(_) => brush.art().into_iter().any(|art| {
             let mut named = false;
-            art.walk(&mut |n| {
-                named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
-                    || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
-                    || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
-                    || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));
-            });
+            art.walk(&mut |n| named |= draws_other_art(n));
             // The canvas draws the art of a brush even when its root is hidden.
             let shown = Node { visible: true, ..art.clone() };
             named || o.shows_transparency(doc, &shown) || o.draws_see_through_image(&shown)
@@ -3543,6 +3538,17 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let mut changed = false;
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
+        if o.no_transparency.is_none() {
+            // A layer at 0% opacity stays as it is, fills and clipping paint too: its art is not flattened.
+            if l.opacity <= 0.0 {
+                continue;
+            }
+            // Knockout Group that does not change the art of the layer is turned off: art that is
+            // flattened over a knockout group is drawn without the art of that group.
+            if l.knockout == Knockout::On && !setting_changes_art(l) {
+                Arc::make_mut(l).knockout = Knockout::Off;
+            }
+        }
         changed |= normalize_node_transparency(d, Arc::make_mut(l), o, &brushes, true);
     }
     d.layers = layers;
@@ -3564,26 +3570,30 @@ fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
 }
 
 /// Whether Isolate Blending or Knockout Group of layer `n` can change how its art looks: something in
-/// the layer blends with the art below, or shows transparency. Art drawn from a symbol, a placed
-/// file, a pattern or a brush, and for a knockout group an image's pixels, can do so unseen.
+/// the layer blends with the art below, or shows transparency. Art kept elsewhere
+/// ([`draws_other_art`]) can do so unseen. The see-through pixels of an image show the objects below
+/// it in a knockout group too, so an image alone does not count, but a piece of a warped image removes
+/// what is below all of its outline ([`Node::knockout_outline`]).
 fn setting_changes_art(n: &Node) -> bool {
     let members = || n.children().into_iter().flatten();
-    let holds = |images: bool| {
+    let holds = |counts: &dyn Fn(&Node) -> bool| {
         let mut found = false;
-        members().for_each(|c| c.walk(&mut |m| found = found || draws_other_art(m) || (images && matches!(m.kind, NodeKind::Image(_)))));
+        members().for_each(|c| c.walk(&mut |m| found = found || counts(m)));
         found
     };
-    (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(false)))
-        || (n.knockout == Knockout::On && (members().any(|c| c.shows_transparency()) || holds(true)))
+    (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
+        || (n.knockout == Knockout::On
+            && (members().any(|c| c.shows_transparency()) || holds(&|m| m.knockout_outline().is_some() || draws_other_art(m))))
 }
 
-/// Whether object `n` draws art kept elsewhere: that of a symbol, a placed file, a pattern or a brush.
+/// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
+/// placed file, a brush or a pattern. The fills and strokes of characters and of the frame or path
+/// of type count.
 fn draws_other_art(n: &Node) -> bool {
-    let elsewhere = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) if s.brush.is_some() => true,
-        _ => matches!(i.paint(), Paint::Pattern { .. }),
-    };
-    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) || n.appearance.items.iter().any(elsewhere)
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        || stored_items(n).any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
+        || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
 }
 
 /// Whether `n` is an object or holds one: an empty layer or group draws nothing.
@@ -4611,6 +4621,60 @@ mod tests {
             let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
             let brush = Brush { name: "Outer".into(), kind };
             assert_eq!(can_paint_see_through(&d, &FlattenOptions::default(), &brush), brushed, "brushed {brushed}, on the frame {on_frame}");
+        }
+    }
+
+    /// Isolate Blending and Knockout Group of a layer count when an object in it draws art kept
+    /// elsewhere, which can be see-through or blend. An opaque object and an image do not count. A
+    /// piece of a warped image counts for Knockout Group.
+    #[test]
+    fn a_layers_settings_count_with_art_from_a_symbol_pattern_or_brush() {
+        let pattern = || Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
+        let square = |look| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        let text = |change: &dyn Fn(&mut vectorcraft_doc::TextObject)| {
+            let mut t = vectorcraft_doc::TextObject::point((0.0, 0.0).into(), "H", Default::default());
+            change(&mut t);
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        brushed.stroke_mut().unwrap().brush = Some("Dots".into());
+        let image = ImageObject {
+            key: "photo".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
+        let clip = square(Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut piece = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(image.clone())]);
+        piece.set_clips(true);
+        piece.extras_mut().warp_piece = true;
+        // Whether Isolate Blending and Knockout Group count.
+        let cases = [
+            ("a plain square", square(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)), (false, false)),
+            ("plain type", text(&|_| ()), (false, false)),
+            ("an image", image, (false, false)),
+            ("a piece of a warped image", piece, (false, true)),
+            ("a symbol", Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }), (true, true)),
+            ("a pattern", square(Appearance::basic(pattern(), Paint::None, 0.0)), (true, true)),
+            ("a brush", square(brushed.clone()), (true, true)),
+            ("a brush on a type path", text(&|t| t.type_path_paint = Some(Box::new(brushed.clone()))), (true, true)),
+            ("characters with a pattern", text(&|t| t.runs[0].style.fill = pattern()), (true, true)),
+            ("an inline graphic", text(&|t| t.runs[0].inline = Some(vectorcraft_doc::InlineArt::new("Dot"))), (true, true)),
+        ];
+        for (what, art, (isolated, knocked_out)) in cases {
+            // Art in a group counts too.
+            let group = Node::group(NodeId(2), vec![Arc::new(art)]);
+            let mut layer = Node::layer(NodeId(3), "Art", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().push(Arc::new(group));
+            assert!(!setting_changes_art(&layer), "{what} in a layer without settings");
+            layer.isolate = true;
+            assert_eq!(setting_changes_art(&layer), isolated, "{what} in a layer with Isolate Blending");
+            (layer.isolate, layer.knockout) = (false, Knockout::On);
+            assert_eq!(setting_changes_art(&layer), knocked_out, "{what} in a layer with Knockout Group");
         }
     }
 

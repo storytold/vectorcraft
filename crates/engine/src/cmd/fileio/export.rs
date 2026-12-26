@@ -563,9 +563,9 @@ pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
 /// `written` is the art before preparation that the files can show and `regions` the areas they
 /// show. When there is no region and that art is all of `prepared`, `check` does not run. When
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
-/// into one image, with one work allowance), `check` is given the art over
-/// [`with_overlapping_art`]'s areas instead (the whole document if that list is empty), and its
-/// prepared images are checked over `regions`.
+/// into one image, with one work allowance) and whether it leaves out the layers at 0% opacity,
+/// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
+/// that list is empty), and its prepared images are checked over `regions`.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -574,7 +574,7 @@ pub(super) fn with_band_warning_over<R>(
     regions: &[craft_geom::Rect],
     hidden: HiddenArtwork,
     prepare: impl FnOnce() -> R,
-    shared: impl FnOnce(&R) -> Option<f64>,
+    shared: impl FnOnce(&R) -> Option<(f64, bool)>,
     check: impl FnOnce(&Document) -> Option<Document>,
 ) -> (R, Option<&'static str>) {
     let (out, drew) = vectorcraft_render::without_rasterize_band_fallbacks(|| {
@@ -583,7 +583,7 @@ pub(super) fn with_band_warning_over<R>(
         (out, vectorcraft_render::rasterize_band_fallbacks() != before)
     });
     let written_drew = drew && {
-        let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
+        let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |(ppi, omits)| with_overlapping_art(written, regions, ppi, omits));
         band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), check)
     };
     (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
@@ -591,10 +591,11 @@ pub(super) fn with_band_warning_over<R>(
 
 /// `regions` followed by one box per region, grown until the art reaching that region and its
 /// box draws nothing outside the box. Measures whole objects with a 1 pt antialiasing margin;
-/// groups, and layers with their own appearance or transparency, count whole. Each area reaches one
-/// flattener pixel further at `ppi`, as the flattener's images do. An empty list means the whole
-/// document when any region does not settle after 16 rounds, or when `regions` is empty.
-fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) -> Vec<craft_geom::Rect> {
+/// groups, and layers with their own appearance or transparency, count whole. Layers at the top of
+/// the document at 0% opacity are left out with `omits_clear`. Each area reaches one flattener pixel
+/// further at `ppi`, as the flattener's images do. An empty list means the whole document when any
+/// region does not settle after 16 rounds, or when `regions` is empty.
+fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, omits_clear: bool) -> Vec<craft_geom::Rect> {
     // Matches the flattener's antialiasing margin.
     const ANTIALIASING_MARGIN: f64 = 1.0;
     let mut areas = regions.to_vec();
@@ -602,7 +603,7 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64) 
     let bounds = doc.layers.iter().filter(|l| l.visible).filter_map(|l| vectorcraft_render::drawn_bounds_with(&symbols, l)).reduce(|a, b| a.union(b));
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
-    let mut objects: Vec<_> = doc.layers.iter().map(AsRef::as_ref).collect();
+    let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
     let mut boxes = vec![];
     while let Some(node) = objects.pop() {
         if !node.visible {
@@ -665,12 +666,12 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     doc.insert(Some(layer), 1, unrelated).unwrap();
 
     let region = Rect::new(0.0, 0.0, 10.0, 10.0);
-    let areas = with_overlapping_art(&doc, &[region], 72.0);
+    let areas = with_overlapping_art(&doc, &[region], 72.0, true);
     assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, 44.0, 10.0)]);
 
     // At 144 ppi the smaller flattener pixel reaches only 0.5 pt beyond the artboard. The group
     // does not overlap (its antialiasing box starts at 10.75 pt).
-    let areas = with_overlapping_art(&doc, &[region], 144.0);
+    let areas = with_overlapping_art(&doc, &[region], 144.0, true);
     assert_eq!(areas, vec![region, region.inflate(0.5, 0.5)]);
 
     // The flattener draws the art of a layer with its own opacity as one object too.
@@ -682,8 +683,23 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     *dimmed.children_mut().unwrap() = members[0].children().unwrap().clone();
     dimmed.opacity = 0.5;
     Arc::make_mut(&mut doc.layers[1]).children_mut().unwrap().push(unrelated);
-    let areas = with_overlapping_art(&doc, &[region], 72.0);
+    let areas = with_overlapping_art(&doc, &[region], 72.0, true);
     assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, 44.0, 10.0)]);
+
+    // A layer at 0% opacity beside that art widens the area only when the flattener takes it in.
+    let bar = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(43.0, 2.0, 60.0, 8.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let mut clear = Node::layer(doc.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(2));
+    clear.children_mut().unwrap().push(Arc::new(bar));
+    clear.opacity = 0.0;
+    doc.layers.push(Arc::new(clear));
+    for (omits_clear, right) in [(true, 44.0), (false, 62.0)] {
+        let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
+        assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");
+    }
 }
 
 /// The source for a cropped export's preparation. When trimming can report a fallback, avoid

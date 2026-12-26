@@ -889,7 +889,7 @@ fn move_to_layer_above(s: &mut Session, ids: &[u64]) -> NodeId {
 fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
     use vectorcraft_doc::{Appearance, Effect, Knockout, OpacityMask};
     let _settings = settings_lock();
-    for kind in ["opacity", "blend", "mask", "isolate", "knockout", "effect", "fill", "clip", "sublayer"] {
+    for kind in ["opacity", "blend", "mask", "isolate", "isolated symbol", "knockout", "effect", "fill", "clip", "sublayer"] {
         let mut s = session();
         rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
         let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
@@ -900,6 +900,15 @@ fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
         let mut window = std::sync::Arc::unwrap_or_clone(doc.remove(NodeId(white)).unwrap());
         match kind {
             "isolate" => doc.node_mut(NodeId(red)).unwrap().blend = BlendMode::Multiply,
+            // The blend mode is in the symbol's art, not on the instance.
+            "isolated symbol" => {
+                let mut art = doc.node(NodeId(red)).unwrap().clone();
+                art.id = doc.alloc_id();
+                art.blend = BlendMode::Multiply;
+                doc.symbols.push(vectorcraft_doc::Symbol { name: "Shade".into(), art: std::sync::Arc::new(art), dynamic: false });
+                *doc.node_mut(NodeId(red)).unwrap() =
+                    Node::new(NodeId(red), NodeKind::SymbolInstance { symbol: "Shade".into(), xf: Default::default() });
+            }
             "knockout" => [red, green].into_iter().for_each(|id| doc.node_mut(NodeId(id)).unwrap().opacity = 0.5),
             _ => {}
         }
@@ -908,7 +917,7 @@ fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
         match kind {
             "blend" => above.blend = BlendMode::Multiply,
             "mask" => above.extras_mut().mask = Some(Box::new(OpacityMask::new(window, true))),
-            "isolate" => above.isolate = true,
+            "isolate" | "isolated symbol" => above.isolate = true,
             "knockout" => above.knockout = Knockout::On,
             "effect" => {
                 let params = json!({"x": 20, "y": 20, "blur": 0});
@@ -943,6 +952,40 @@ fn a_flattened_document_shows_a_top_layer_with_its_own_transparency() {
             let (want, got) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
             for (a, b) in want.into_iter().zip(got) {
                 assert!(a.abs_diff(b) <= 3, "{kind}: at {x}, {y} the art shows {want:?}, flattened {got:?}");
+            }
+        }
+    }
+}
+
+/// See-through art that stays in an isolated layer with a clipping mask shows the opaque art of the layer
+/// below it, also when Knockout Group of that layer is on.
+#[test]
+fn see_through_art_in_a_clipping_layer_shows_the_art_of_a_knockout_layer_below() {
+    use vectorcraft_doc::{Appearance, Knockout};
+    let _settings = settings_lock();
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
+        let window = rect(&mut s, 60.0, 60.0, 90.0, 90.0, "#ffffff");
+        let black = rect(&mut s, 40.0, 40.0, 120.0, 120.0, "#000000");
+        let layer = move_to_layer_above(&mut s, &[window, black]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = knockout;
+        let clip = doc.node_mut(NodeId(window)).unwrap();
+        clip.appearance = Appearance::default().into();
+        clip.set_clipping_path(true);
+        doc.node_mut(NodeId(black)).unwrap().opacity = 0.5;
+        let above = doc.node_mut(layer).unwrap();
+        above.set_clips(true);
+        above.isolate = true;
+        let flat = crate::cmd::flatten::flatten_document(doc, &Default::default()).unwrap().expect("the black square is flattened");
+        let before = picture(&s);
+        let after = Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        // The blue alone, outside the window, and the black over the blue.
+        for (x, y) in [(25.0, 25.0), (50.0, 50.0), (100.0, 100.0)] {
+            let (want, got) = (pixel(&before, Point::new(x, y)), pixel(&after, Point::new(x, y)));
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 3, "{knockout:?}: at {x}, {y} the art shows {want:?}, flattened {got:?}");
             }
         }
     }
@@ -985,18 +1028,33 @@ fn only_a_top_layer_that_shows_its_own_transparency_flattens_as_one_object() {
     }
 }
 
-/// A hidden layer, a template layer or a layer at 0% opacity over opaque art leaves nothing to flatten.
+/// A hidden layer, a template layer or a layer at 0% opacity over opaque art leaves nothing to flatten,
+/// the last also when an object in it is see-through or the layer has a fill of its own.
 #[test]
 fn the_opacity_of_a_layer_that_does_not_draw_flattens_nothing() {
     let _settings = settings_lock();
-    for (kind, flattens) in [("shown", true), ("hidden", false), ("template", false), ("clear", false)] {
+    let cases = [
+        ("shown", true),
+        ("hidden", false),
+        ("template", false),
+        ("clear", false),
+        ("clear with see-through art", false),
+        ("clear with a fill", false),
+    ];
+    for (kind, flattens) in cases {
         let mut s = session();
         rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
         let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
         let layer = move_to_layer_above(&mut s, &[red]);
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if kind == "clear with see-through art" {
+            doc.node_mut(NodeId(red)).unwrap().opacity = 0.5;
+        }
         let above = doc.node_mut(layer).unwrap();
-        above.opacity = if kind == "clear" { 0.0 } else { 0.5 };
+        if kind == "clear with a fill" {
+            above.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0).into();
+        }
+        above.opacity = if kind.starts_with("clear") { 0.0 } else { 0.5 };
         above.visible = kind != "hidden";
         let NodeKind::Layer { template, .. } = &mut above.kind else { panic!("a layer") };
         *template = kind == "template";
