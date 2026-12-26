@@ -54,11 +54,7 @@ fn has_wrapped_lines(n: &Node) -> bool {
         return false;
     }
     let lines = |t: &TextObject| {
-        vectorcraft_text::layout(FontDb::global(), t)
-            .lines
-            .iter()
-            .map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region))
-            .collect::<Vec<_>>()
+        vectorcraft_text::layout(FontDb::global(), t).lines.iter().map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region)).collect::<Vec<_>>()
     };
     let wrapped = lines(t);
     let mut plain = (**t).clone();
@@ -108,9 +104,13 @@ fn loss_warning(doc: &Document, nodes: &[&Node]) -> Option<String> {
     let lost = listed(&parts);
     Some(if parts.contains(&"flow around wrap objects") {
         if nodes.len() == 1 {
-            format!("The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings.")
+            format!(
+                "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings."
+            )
         } else {
-            format!("The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings.")
+            format!(
+                "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings."
+            )
         }
     } else if nodes.len() == 1 {
         format!("The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.")

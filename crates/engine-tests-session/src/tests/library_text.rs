@@ -770,10 +770,8 @@ fn an_edited_text_item_holds_one_text() {
     retype(&mut s, id, 0, 4, "Deal");
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
 
-    let notes = [
-        "the text item does not keep the transparency of its object, groups and layers",
-        "the text item does not keep the variables and data sets",
-    ];
+    let notes =
+        ["the text item does not keep the transparency of its object, groups and layers", "the text item does not keep the variables and data sets"];
     run(&mut s, "select.set", json!({"ids": [id.0]}));
     run(&mut s, "transparency.set", json!({"knockout": "on"}));
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes[..1]));
