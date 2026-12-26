@@ -10,14 +10,16 @@
 //! - the larger file takes more than [`MOST_GROWTH`] times as long, what a file of one part takes
 //!   left out: in proportion is 4, a square 16;
 //! - a read is stopped or its process ends without a result;
-//! - the larger file's reader holds more memory for each byte of the file than the case allows;
-//! - the file of one part or the smallest file isn't read, so the case measures nothing.
+//! - the larger file's reader asks for more than [`MOST_GROWTH`] times the memory in all, counted
+//!   the same way, or holds more at once for each byte of the file than the case allows;
+//! - the file of one part or the smallest file isn't read, so the case measures nothing;
+//! - a larger file is refused for another reason than the limit the case names.
 //!
 //! A larger file that takes less than [`FLOOR_MS`] is too quick for its growth to count: only its
 //! memory is compared, and the table says so.
 //!
-//! A reader may refuse the larger file, or read the start of it, at a limit of its own. The time it
-//! takes to do that is compared the same way, and so are the sizes read on the way there. Cases run
+//! A reader may refuse the larger file at the limit its case names, or read the start of it. The time
+//! it takes to do that is compared the same way, and so are the sizes read on the way there. Cases run
 //! side by side, and one that fails runs again by itself before it counts. Times depend on the
 //! machine, so this isn't part of `cargo xtask ci`; `.github/workflows/reader-growth.yml` runs it on
 //! a schedule.
@@ -33,7 +35,7 @@ use serde_json::Value;
 
 use crate::cargo;
 
-/// How many times as long four times the parts may take.
+/// How many times the time, and the memory asked for, four times the parts may take.
 const MOST_GROWTH: f64 = 8.0;
 /// The shortest time of the larger file whose growth counts.
 const FLOOR_MS: f64 = 100.0;
@@ -60,6 +62,16 @@ struct Case {
     most: u64,
     /// The most bytes held for each byte of the file.
     memory: u64,
+    /// Words of the error a larger file is refused with at the reader's own limit.
+    limit: Option<String>,
+}
+
+impl Case {
+    /// Whether no larger pair is read after `pair`.
+    fn ends_at(&self, pair: &Pair) -> bool {
+        let Pair { parts, large, .. } = pair;
+        large.ms >= ENOUGH_MS || parts * 16 > self.most || large.bytes > MOST_BYTES || large.error.is_some()
+    }
 }
 
 /// One read of a file.
@@ -70,6 +82,8 @@ struct Read {
     bytes: u64,
     /// The most bytes held at once.
     peak: u64,
+    /// All the bytes asked for.
+    total: u64,
     /// Why the reader refused the file.
     error: Option<String>,
 }
@@ -97,6 +111,12 @@ impl Pair {
         self.large.peak.saturating_sub(self.once.peak) as f64 / self.large.bytes.max(1) as f64
     }
 
+    /// How many times the bytes the larger file asks for.
+    fn asked(&self) -> f64 {
+        let small = self.small.total.saturating_sub(self.once.total).max(1);
+        self.large.total.saturating_sub(self.once.total) as f64 / small as f64
+    }
+
     /// Whether the larger file takes too little time for its growth to count.
     fn too_quick(&self) -> bool {
         self.large.ms < FLOOR_MS
@@ -114,6 +134,14 @@ impl Pair {
     /// Why `case` fails with these reads, if it does.
     fn problem(&self, case: &Case) -> Option<String> {
         let Self { small, large, .. } = self;
+        if let Some(e) = &large.error
+            && case.limit.as_ref().is_none_or(|limit| !e.contains(limit.as_str()))
+        {
+            return Some(format!("{} bytes were refused, not at a limit the case names: {e}", large.bytes));
+        }
+        if self.asked() > MOST_GROWTH {
+            return Some(format!("{} bytes asked for {:.1} times the memory that {} bytes did", large.bytes, self.asked(), small.bytes));
+        }
         if !self.too_quick() && self.growth() > MOST_GROWTH {
             let growth = self.growth();
             return Some(format!(
@@ -184,20 +212,20 @@ fn check(case: &Case, read: &mut dyn FnMut(u64) -> Result<Read, String>) -> Resu
         return Err(format!("the smallest file isn't read: {e}"));
     }
     loop {
-        let pair = Pair { parts, once: once.clone(), small, large: read(parts * 4)? };
-        let last = pair.large.ms >= ENOUGH_MS || parts * 16 > case.most || pair.large.bytes > MOST_BYTES || pair.large.error.is_some();
+        let mut pair = Pair { parts, once: once.clone(), small, large: read(parts * 4)? };
         // A pair on the way that fails is read again too: a reader that stops at a limit of its own
         // would hide it at the next size.
-        let next = pair.large.clone();
-        if last || pair.problem(case).is_some() {
-            let pair = settle(pair, read)?;
-            match pair.problem(case) {
-                Some(why) => return Err(why),
-                None if last => return Ok(pair),
-                None => {}
+        if case.ends_at(&pair) || pair.problem(case).is_some() {
+            pair = settle(pair, read)?;
+            if let Some(why) = pair.problem(case) {
+                return Err(why);
+            }
+            // One slow read doesn't end the sizes: the best times decide.
+            if case.ends_at(&pair) {
+                return Ok(pair);
             }
         }
-        (parts, small) = (parts * 4, next);
+        (parts, small) = (parts * 4, pair.large);
     }
 }
 
@@ -257,8 +285,13 @@ fn build() -> Result<PathBuf, String> {
 /// The table the test lists.
 fn cases(list: &Value) -> Result<Vec<Case>, String> {
     let case = |v: &Value| {
-        let case =
-            Case { name: v["name"].as_str()?.to_owned(), start: v["start"].as_u64()?, most: v["most"].as_u64()?, memory: v["memory"].as_u64()? };
+        let case = Case {
+            name: v["name"].as_str()?.to_owned(),
+            start: v["start"].as_u64()?,
+            most: v["most"].as_u64()?,
+            memory: v["memory"].as_u64()?,
+            limit: v["limit"].as_str().map(str::to_owned),
+        };
         // Two sizes must fit under the most parts, or there is nothing to compare.
         (case.start > 0 && case.start * 4 <= case.most).then_some(case)
     };
@@ -271,10 +304,10 @@ fn read(exe: &Path, case: &Case, parts: u64) -> Result<Read, String> {
     let count = parts.to_string();
     let env = [("VECTORCRAFT_READER_GROWTH_CASE", case.name.as_str()), ("VECTORCRAFT_READER_GROWTH_PARTS", &count)];
     let v = row(exe, &env)?.ok_or_else(|| format!("stopped after {} seconds with {parts} parts", STOP.as_secs()))?;
-    let (Some(ms), Some(bytes), Some(peak)) = (v["ms"].as_f64(), v["bytes"].as_u64(), v["peak"].as_u64()) else {
+    let (Some(ms), Some(bytes), Some(peak), Some(total)) = (v["ms"].as_f64(), v["bytes"].as_u64(), v["peak"].as_u64(), v["total"].as_u64()) else {
         return Err(format!("not a result: {v}"));
     };
-    Ok(Read { ms, bytes, peak, error: v["error"].as_str().map(str::to_owned) })
+    Ok(Read { ms, bytes, peak, total, error: v["error"].as_str().map(str::to_owned) })
 }
 
 /// Runs the test's `row` with `env` and gives its JSON; `None` when it was stopped after [`STOP`].
@@ -323,12 +356,12 @@ mod tests {
     use super::*;
 
     fn case() -> Case {
-        Case { name: "svg: paths".into(), start: 10, most: 10 << 20, memory: 50 }
+        Case { name: "svg: paths".into(), start: 10, most: 10 << 20, memory: 50, limit: Some("too many parts".into()) }
     }
 
     /// A reader of files of 100 bytes a part that takes `ms(parts)` and holds `held` bytes a byte.
     fn reader(ms: impl Fn(f64) -> f64, held: u64) -> impl FnMut(u64) -> Result<Read, String> {
-        move |parts| Ok(Read { ms: ms(parts as f64), bytes: parts * 100, peak: parts * 100 * held, error: None })
+        move |parts| Ok(Read { ms: ms(parts as f64), bytes: parts * 100, peak: parts * 100 * held, total: parts * 100 * held, error: None })
     }
 
     #[test]
@@ -356,10 +389,23 @@ mod tests {
             larger += usize::from(parts == 160);
             // The first read of the larger size is slowed by something else on the machine.
             let ms = if parts == 160 && larger == 1 { 50_000.0 } else { parts as f64 * 10.0 };
-            Ok(Read { ms, bytes: parts, peak: 1, error: None })
+            Ok(Read { ms, bytes: parts, peak: 1, total: 1, error: None })
         };
         assert_eq!(check(&case(), &mut slow_once).unwrap().large.ms, 1600.0);
         assert_eq!(larger, 3);
+    }
+
+    #[test]
+    fn a_slow_first_read_does_not_end_the_sizes() {
+        // 2560 parts take 7 ms, too quick to compare; their first read takes a second longer.
+        let mut reads = 0;
+        let mut slow_once = |parts: u64| {
+            reads += usize::from(parts == 2560);
+            let late = if parts == 2560 && reads == 1 { 1000.0 } else { 0.0 };
+            reader(|n| n * n / 1_000_000.0 + late, 1)(parts)
+        };
+        let e = check(&case(), &mut slow_once).unwrap_err();
+        assert!(e.contains("256000 bytes took 7 ms and 1024000 bytes 105 ms, 16.0 times as long"), "{e}");
     }
 
     #[test]
@@ -367,14 +413,36 @@ mod tests {
         let e = check(&case(), &mut reader(|n| n, 51)).unwrap_err();
         assert!(e.contains("times their size in memory; 50 is the most"), "{e}");
         // What a file of one part holds isn't counted for the others.
-        let steady = |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 9_000_000 + parts * 50, error: None });
+        let steady = |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 9_000_000 + parts * 50, total: 1, error: None });
         assert_eq!(check(&case(), &mut { steady }).unwrap().memory().round(), 50.0);
     }
 
     #[test]
+    fn a_reader_that_asks_for_a_square_of_memory_fails_past_the_smallest_sizes() {
+        // It holds little at once, and up to 640 parts the total grows in proportion.
+        let copies = |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 1, total: 9000 + parts.max(parts * parts / 640), error: None });
+        let e = check(&case(), &mut { copies }).unwrap_err();
+        assert!(e.contains("2560 bytes asked for 16.0 times the memory that 640 bytes did"), "{e}");
+        let steady = |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 1, total: 9000 + parts * 50, error: None });
+        assert_eq!(check(&case(), &mut { steady }).unwrap().asked().round(), 4.0);
+    }
+
+    #[test]
+    fn a_larger_file_refused_for_another_reason_than_the_limit_fails() {
+        let refuses =
+            |why: &'static str| move |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 1, total: 1, error: (parts > 40).then(|| why.to_owned()) });
+        assert!(check(&case(), &mut refuses("too many parts (at most 40)")).is_ok());
+        let e = check(&case(), &mut refuses("damaged file")).unwrap_err();
+        assert_eq!(e, "160 bytes were refused, not at a limit the case names: damaged file");
+        let e = check(&Case { limit: None, ..case() }, &mut refuses("too many parts")).unwrap_err();
+        assert!(e.ends_with("too many parts"), "{e}");
+    }
+
+    #[test]
     fn a_smallest_file_that_is_refused_fails() {
-        let refuse =
-            |refused: u64| move |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 1, error: (parts == refused).then(|| "not a drawing".into()) });
+        let refuse = |refused: u64| {
+            move |parts: u64| Ok(Read { ms: 1.0, bytes: parts, peak: 1, total: 1, error: (parts == refused).then(|| "not a drawing".into()) })
+        };
         assert_eq!(check(&case(), &mut refuse(10)).unwrap_err(), "the smallest file isn't read: not a drawing");
         // What refusing a file takes says nothing about the steady cost of reading one.
         assert_eq!(check(&case(), &mut refuse(1)).unwrap_err(), "the file of one part isn't read: not a drawing");
@@ -395,7 +463,7 @@ mod tests {
             move |parts: u64| {
                 let past = parts > 40;
                 let ms = if past { ms } else { parts as f64 };
-                Ok(Read { ms, bytes: parts, peak: 1, error: past.then(|| "too many parts".into()) })
+                Ok(Read { ms, bytes: parts, peak: 1, total: 1, error: past.then(|| "too many parts".into()) })
             }
         };
         let p = check(&case(), &mut limited(90.0)).unwrap();
@@ -409,7 +477,7 @@ mod tests {
         let mut limited = |parts: u64| {
             let past = parts > 160;
             let ms = if past { 1.0 } else { (parts * parts) as f64 / 100.0 };
-            Ok(Read { ms, bytes: parts, peak: 1, error: past.then(|| "too many parts".into()) })
+            Ok(Read { ms, bytes: parts, peak: 1, total: 1, error: past.then(|| "too many parts".into()) })
         };
         assert!(check(&case(), &mut limited).unwrap_err().contains("160 bytes 256 ms, 16.0 times as long"));
     }
@@ -441,7 +509,7 @@ mod tests {
     #[test]
     fn cases_without_two_sizes_are_refused() {
         let list = |most: u64| serde_json::json!([{"name": "svg: paths", "start": 10, "most": most, "memory": 50}]);
-        assert_eq!(cases(&list(40)).unwrap()[0].most, 40);
+        assert_eq!(cases(&list(40)).unwrap(), [Case { most: 40, limit: None, ..case() }]);
         assert!(cases(&list(39)).unwrap_err().contains("svg: paths"));
         assert!(cases(&serde_json::json!({})).is_err());
     }

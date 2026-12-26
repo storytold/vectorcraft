@@ -726,13 +726,15 @@ long lists, many small records, one long value, nested groups, long names, one s
 
 - The engine's `reader_growth` test reads each file at two sizes and fails when a file with four times
   the parts asks for more than 8 times the memory, or holds more at once than its case allows.
-- `cargo xtask reader-growth [<words in a case's name>]` compares the times too, in release mode with a
-  process for each read. It fails when four times the parts take more than 8 times as long. A case whose
-  largest file is read in less than 100 ms is marked as too quick to compare: only its memory counts.
-  The `reader-growth.yml` workflow runs the command every week.
+- `cargo xtask reader-growth [<words in a case's name>]` compares the memory the same way at larger
+  sizes, and the times too, in release mode with a process for each read. It fails when four times the
+  parts take more than 8 times as long. A case whose largest file is read in less than 100 ms is marked
+  as too quick to compare: only its memory counts. The `reader-growth.yml` workflow runs the command
+  every week.
 
 For a new reader, or a new kind of repeated part, add a builder to `files.rs` and a row to `cases.rs`,
-and run the command with the case's name.
+and run the command with the case's name. When the reader refuses larger files at a limit of its own,
+the row names words of that error with `.refused(…)`; the command fails on any other refusal.
 
 ## Bidirectional type
 

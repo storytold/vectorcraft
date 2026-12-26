@@ -23,6 +23,16 @@ pub struct Case {
     pub most: usize,
     /// The most bytes the reader may hold at once for each byte of the file.
     pub memory: usize,
+    /// Words of the error the reader refuses a file of up to `most` parts with, at a limit of its
+    /// own. Any other refusal fails the case.
+    pub limit: Option<&'static str>,
+}
+
+impl Case {
+    /// The case, whose larger files are refused with an error that holds `words`.
+    const fn refused(self, words: &'static str) -> Self {
+        Self { limit: Some(words), ..self }
+    }
 }
 
 /// What reads the file.
@@ -42,9 +52,10 @@ pub enum Output {
 }
 
 impl Output {
-    /// How much was read: the bytes of the saved document and of the command's result.
+    /// How much was read: the bytes of the saved document and of the command's result. The document
+    /// is saved without indentation, which a saved file has only up to a number of objects.
     pub fn size(&self) -> usize {
-        let saved = |d: &Document| vectorcraft_format::save_file(d).len();
+        let saved = |d: &Document| vectorcraft_format::save(d, false).len();
         match self {
             Self::Document(d) => saved(d),
             Self::Result(s, v) => v.to_string().len() + s.doc().map_or(0, |d| saved(&d.doc)),
@@ -75,15 +86,24 @@ impl Reader {
 type File = fn(usize) -> Vec<u8>;
 
 const fn open(name: &'static str, as_file: &'static str, file: File, parts: (usize, usize), memory: usize) -> Case {
-    Case { name, reader: Reader::Open(as_file), file, start: parts.0, most: parts.1, memory }
+    Case { name, reader: Reader::Open(as_file), file, start: parts.0, most: parts.1, memory, limit: None }
 }
 
 const fn run(name: &'static str, command: (&'static str, &'static str), file: File, parts: (usize, usize), memory: usize) -> Case {
-    Case { name, reader: Reader::Command(command.0, command.1), file, start: parts.0, most: parts.1, memory }
+    Case { name, reader: Reader::Command(command.0, command.1), file, start: parts.0, most: parts.1, memory, limit: None }
 }
 
 const PLACE: &str = "file.place";
 const SWATCHES: &str = "swatch.library.load";
+
+/// The words of the errors at the readers' own limits.
+const SVG_LIMIT: &str = "the SVG expands to more than";
+const CDR_LIMIT: &str = "past the chunk count limit";
+const AFFINITY_LIMIT: &str = "too many layers";
+const TXT_LIMIT: &str = "the text file is too large";
+const RTF_LIMIT: &str = "too many paragraphs or formatting changes";
+const DOCX_LIMIT: &str = "too much text or formatting";
+const ASE_LIMIT: &str = "colors and groups";
 
 /// Many small parts.
 const SMALL: (usize, usize) = (500, 512_000);
@@ -100,9 +120,9 @@ pub static CASES: &[Case] = &[
     open("svg: paths", "a.svg", files::svg_paths, SMALL, 250),
     open("svg: one long path", "a.svg", files::svg_long_path, SMALL, 250),
     open("svg: nested groups", "a.svg", files::svg_nested_groups, (8, 8192), 250),
-    open("svg: one shape used many times", "a.svg", files::svg_uses, SMALL, 250),
+    open("svg: one shape used many times", "a.svg", files::svg_uses, SMALL, 250).refused(SVG_LIMIT),
     open("svg: text spans", "a.svg", files::svg_text_spans, SMALL, 250),
-    open("svg: long names", "a.svg", files::svg_long_names, SMALL, 250),
+    open("svg: long names", "a.svg", files::svg_long_names, SMALL, 250).refused(SVG_LIMIT),
     open("svgz: paths", "a.svgz", files::svgz_paths, SMALL, 700),
     open("pdf: paths", "a.pdf", files::pdf_paths, SMALL, 200),
     open("pdf: one long path", "a.pdf", files::pdf_long_path, SMALL, 200),
@@ -126,14 +146,14 @@ pub static CASES: &[Case] = &[
     open("wmf: brushes", "a.wmf", files::wmf_brushes, SMALL, 350),
     open("pict: rectangles", "a.pict", files::pict_rects, SMALL, 250),
     open("cgm: lines", "a.cgm", files::cgm_lines, SMALL, 450),
-    open("cdr: rectangles", "a.cdr", files::cdr_rects, SMALL, 60),
-    open("cdr: nested groups", "a.cdr", files::cdr_nested_groups, LONG, 60),
+    open("cdr: rectangles", "a.cdr", files::cdr_rects, SMALL, 60).refused(CDR_LIMIT),
+    open("cdr: nested groups", "a.cdr", files::cdr_nested_groups, LONG, 60).refused(CDR_LIMIT),
     open("cmx: squares", "a.cmx", files::cmx_squares, SMALL, 80),
     // The file is compressed, and its parts are alike.
     open("freehand: paths", "a.fh10", files::freehand_paths, (200, 12_800), 200),
     open("freehand: one path named many times", "a.fh10", files::freehand_shared_path, (200, 12_800), 150_000),
     open("freehand: long text", "a.fh8", files::freehand_long_text, (200, 12_800), 40),
-    open("affinity: rectangles", "a.afdesign", files::affinity_rects, SMALL, 60),
+    open("affinity: rectangles", "a.afdesign", files::affinity_rects, SMALL, 60).refused(AFFINITY_LIMIT),
     open("affinity: long text", "a.afdesign", files::affinity_long_text, SMALL, 60),
     open("dxf: lines", "a.dxf", files::dxf_lines, SMALL, 150),
     open("dxf: one long polyline", "a.dxf", files::dxf_long_polyline, SMALL, 150),
@@ -155,14 +175,14 @@ pub static CASES: &[Case] = &[
     open("bmp: rows", "a.bmp", files::bmp_rows, ROWS, 20),
     open("gif: rows", "a.gif", files::gif_rows, ROWS, 20),
     open("webp: rows", "a.webp", files::webp_rows, ROWS, 20),
-    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60),
-    run("rtf: paragraphs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_paragraphs, SMALL, 200),
-    run("rtf: runs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_runs, SMALL, 400),
-    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60),
-    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60),
+    run("txt: paragraphs", (PLACE, r#"{"name": "a.txt"}"#), files::plain_text, SMALL, 60).refused(TXT_LIMIT),
+    run("rtf: paragraphs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_paragraphs, SMALL, 200).refused(RTF_LIMIT),
+    run("rtf: runs", (PLACE, r#"{"name": "a.rtf"}"#), files::rtf_runs, SMALL, 400).refused(RTF_LIMIT),
+    run("docx: paragraphs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_paragraphs, SMALL, 60).refused(DOCX_LIMIT),
+    run("docx: runs", (PLACE, r#"{"name": "a.docx"}"#), files::docx_runs, SMALL, 60).refused(DOCX_LIMIT),
     run("docx: styles", (PLACE, r#"{"name": "a.docx"}"#), files::docx_styles, LONG, 60),
-    run("ase: colors", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_colors, SMALL, 60),
-    run("ase: groups", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_groups, SMALL, 60),
+    run("ase: colors", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_colors, SMALL, 60).refused(ASE_LIMIT),
+    run("ase: groups", (SWATCHES, r#"{"name": "a.ase"}"#), files::ase_groups, SMALL, 60).refused(ASE_LIMIT),
     run("gpl: colors", (SWATCHES, r#"{"name": "a.gpl"}"#), files::gpl_colors, SMALL, 60),
     run("acb: colors", (SWATCHES, r#"{"name": "a.acb"}"#), files::acb_colors, (500, 32_000), 60),
     run("brush library: brushes", ("brush.loadLibrary", r#"{"name": "a.vectorcraft"}"#), files::native_brushes, SMALL, 120),

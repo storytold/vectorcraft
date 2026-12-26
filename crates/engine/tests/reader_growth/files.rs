@@ -81,6 +81,12 @@ pub fn svg_filter(n: usize) -> Vec<u8> {
 
 // ---------- VectorCraft documents and the files it exports ----------
 
+/// `doc` as a file without indentation, which a saved file has only up to a number of objects: files
+/// of all sizes have one layout.
+fn native(doc: &Document) -> Vec<u8> {
+    vectorcraft_format::save(doc, false)
+}
+
 /// A 200 × 200 pt document with a rectangle for each part.
 fn rects(n: usize) -> DocBuilder {
     let mut b = DocBuilder::new(200.0, 200.0);
@@ -92,7 +98,7 @@ fn rects(n: usize) -> DocBuilder {
 }
 
 pub fn native_rects(n: usize) -> Vec<u8> {
-    vectorcraft_format::save_file(&rects(n).build())
+    native(&rects(n).build())
 }
 
 /// A layer for each part, with a rectangle.
@@ -107,7 +113,7 @@ fn layered(n: usize) -> Document {
 }
 
 pub fn native_layers(n: usize) -> Vec<u8> {
-    vectorcraft_format::save_file(&layered(n))
+    native(&layered(n))
 }
 
 /// `n` stacks of groups, each holding a rectangle as deep as a document goes: under the layer and
@@ -122,14 +128,14 @@ pub fn native_nested_groups(n: usize) -> Vec<u8> {
         }
         b.group(vec![node], false);
     }
-    vectorcraft_format::save_file(&b.build())
+    native(&b.build())
 }
 
 /// A document with `n` more swatches or graphic styles: copies of its first one under other names.
 fn copies(n: usize, add: impl Fn(&mut Document, usize)) -> Vec<u8> {
     let mut doc = Document::new(100.0, 100.0);
     (0..n).for_each(|i| add(&mut doc, i));
-    vectorcraft_format::save_file(&doc)
+    native(&doc)
 }
 
 pub fn native_swatches(n: usize) -> Vec<u8> {
@@ -148,7 +154,7 @@ pub fn native_brushes(n: usize) -> Vec<u8> {
         brush.clone()
     });
     doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), brushes.collect());
-    vectorcraft_format::save_file(&doc)
+    native(&doc)
 }
 
 pub fn native_styles(n: usize) -> Vec<u8> {

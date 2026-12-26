@@ -87,8 +87,9 @@ commands:
                   pack PNGs into a Windows .ico (used by packaging/icons.sh)
   reader-growth [<words in a case's name>]
                   read files of repeated parts with every file reader in release mode, each at two
-                  sizes; fails when a file four times as large takes more than 8 times as long or
-                  holds more memory than its case allows; a time under 100 ms isn't compared
+                  sizes; fails when a file four times as large takes more than 8 times as long,
+                  asks for more than 8 times the memory, holds more than its case allows or is
+                  refused for a reason the case doesn't name; a time under 100 ms isn't compared
                   (not part of ci: it compares times)
   scripts --pass-rate [--report <path>]
                   run each script in corpus/scripts headless in a process of its own and report how

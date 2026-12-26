@@ -138,7 +138,7 @@ fn set_up() {
 fn row() {
     // test-lint: allow env-gate-unset cargo xtask reader-growth sets it for each read it starts
     let Ok(name) = std::env::var("VECTORCRAFT_READER_GROWTH_CASE") else {
-        let cases = CASES.iter().map(|c| json!({"name": c.name, "start": c.start, "most": c.most, "memory": c.memory}));
+        let cases = CASES.iter().map(|c| json!({"name": c.name, "start": c.start, "most": c.most, "memory": c.memory, "limit": c.limit}));
         println!("reader-growth-row {}", cases.collect::<serde_json::Value>());
         return;
     };
@@ -150,7 +150,7 @@ fn row() {
     // compared has two parts, so nothing kept from this file serves the next one.
     drop(read(case, 2));
     let r = read(case, parts);
-    let line = json!({"ms": r.ms, "bytes": r.file_bytes, "peak": r.peak, "error": r.output.err()});
+    let line = json!({"ms": r.ms, "bytes": r.file_bytes, "peak": r.peak, "total": r.total, "error": r.output.err()});
     println!("reader-growth-row {line}");
 }
 
