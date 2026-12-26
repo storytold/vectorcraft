@@ -26,8 +26,11 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 /// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
     // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
-    let types = || !(fired.mods.cmd || fired.mods.ctrl) || fired.mods.alt && alt_gr(ctx, fired);
-    if app.canvas.typed_first_text && fired.source == FireSource::Key && fired.phase != FirePhase::Release && types() {
+    if let Some(right_alt) = &app.canvas.typed_first_text
+        && fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && (!(fired.mods.cmd || fired.mods.ctrl) || fired.mods.alt && right_alt.as_ctrl_alt && right_alt.held_at(fired.place))
+    {
         return;
     }
     // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
@@ -235,29 +238,45 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
 }
 
-/// Whether the Alt of `fired`'s chord may be AltGr. A browser on Windows reports AltGr as Ctrl and Alt held, with the
-/// right Alt key down. A desktop window reports AltGr as no modifier.
-fn alt_gr(ctx: &egui::Context, fired: &Fired) -> bool {
-    if !cfg!(target_arch = "wasm32") || crate::keymap::platform().is_mac() {
-        return false;
-    }
-    right_alt_held(&keys::pass_events(ctx), fired.place, ctx.input(|i| i.key_down(egui::Key::AltRight)))
+/// The right Alt key during one pass.
+#[derive(Clone, Debug)]
+pub(crate) struct RightAlt {
+    /// Whether a chord with Ctrl and Alt may be AltGr's. A browser on Windows reports AltGr as Ctrl and Alt held, with
+    /// the right Alt key down. A desktop window reports AltGr as no modifier.
+    pub(crate) as_ctrl_alt: bool,
+    /// Its presses (`true`) and releases, each with its place among the pass's events.
+    pub(crate) changes: Vec<(usize, bool)>,
+    /// Whether it was down after them.
+    pub(crate) down_after: bool,
 }
 
-/// Whether the right Alt key was down at `chord_place` among a pass's `events`, or at the pass's end without a place.
-/// `down_now` tells whether it is down after them.
-fn right_alt_held(events: &[(usize, egui::Event)], chord_place: Option<usize>, down_now: bool) -> bool {
-    let mut held = None;
-    for (place, event) in events {
-        let egui::Event::Key { physical_key: Some(egui::Key::AltRight), pressed, .. } = event else { continue };
-        if chord_place.is_none_or(|at| *place < at) {
-            held = Some(*pressed);
-        } else {
-            // The first press or release after the chord tells what the key was before it.
-            return held.unwrap_or(!*pressed);
+impl RightAlt {
+    /// The key during the running pass.
+    pub(crate) fn in_pass(ctx: &egui::Context) -> RightAlt {
+        let change = |(place, event): (usize, egui::Event)| match event {
+            egui::Event::Key { physical_key: Some(egui::Key::AltRight), pressed, .. } => Some((place, pressed)),
+            _ => None,
+        };
+        RightAlt {
+            as_ctrl_alt: cfg!(target_arch = "wasm32") && !crate::keymap::platform().is_mac(),
+            changes: keys::pass_events(ctx).into_iter().filter_map(change).collect(),
+            down_after: ctx.input(|i| i.key_down(egui::Key::AltRight)),
         }
     }
-    held.unwrap_or(down_now)
+
+    /// Whether the key was down at `chord_place` among the pass's events, or at the pass's end without a place.
+    pub(crate) fn held_at(&self, chord_place: Option<usize>) -> bool {
+        let mut held = None;
+        for (place, pressed) in &self.changes {
+            if chord_place.is_none_or(|at| *place < at) {
+                held = Some(*pressed);
+            } else {
+                // The first press or release after the chord tells what the key was before it.
+                return held.unwrap_or(!*pressed);
+            }
+        }
+        held.unwrap_or(self.down_after)
+    }
 }
 
 /// A physical release or loss of focus ends the current temporary selection-tool choice.

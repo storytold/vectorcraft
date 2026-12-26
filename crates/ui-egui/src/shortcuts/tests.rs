@@ -10,23 +10,16 @@ use crate::tests_synthetic::key_frame;
 /// The right Alt key counts for a chord by its state at the chord's place, whatever it does later in the pass.
 #[test]
 fn right_alt_state_at_the_chord() {
-    let right_alt = |pressed| egui::Event::Key {
-        key: Key::AltRight,
-        physical_key: Some(Key::AltRight),
-        pressed,
-        repeat: false,
-        modifiers: Modifiers::ALT,
-    };
     let chord = Some(2);
-    for (name, events, place, down_now, expected) in [
+    for (name, changes, place, down_after, expected) in [
         ("held from before the pass", vec![], chord, true, true),
-        ("pressed before the chord", vec![(0, right_alt(true))], chord, true, true),
-        ("pressed and released before the chord", vec![(0, right_alt(true)), (1, right_alt(false))], chord, false, false),
-        ("pressed after the chord", vec![(3, right_alt(true))], chord, true, false),
-        ("released after the chord", vec![(3, right_alt(false))], chord, false, true),
-        ("no chord place", vec![(0, right_alt(true))], None, true, true),
+        ("pressed before the chord", vec![(0, true)], chord, true, true),
+        ("pressed and released before the chord", vec![(0, true), (1, false)], chord, false, false),
+        ("pressed after the chord", vec![(3, true)], chord, true, false),
+        ("released after the chord", vec![(3, false)], chord, false, true),
+        ("no chord place", vec![(0, true)], None, true, true),
     ] {
-        assert_eq!(super::right_alt_held(&events, place, down_now), expected, "{name}");
+        assert_eq!(super::RightAlt { as_ctrl_alt: true, changes, down_after }.held_at(place), expected, "{name}");
     }
 }
 

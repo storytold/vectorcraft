@@ -277,8 +277,9 @@ pub struct CanvasCache {
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
     /// Text was typed in the first pass of an edit a script's run left ([`crate::type_editing::show`]): until the next
-    /// frame's input, a key that can type (no Cmd or Ctrl held, or AltGr held) runs no command.
-    pub(crate) typed_first_text: bool,
+    /// frame's input, a key that can type (no Cmd or Ctrl held, or AltGr held) runs no command. It holds the right Alt
+    /// key's state during that pass: a chord can run after the pass ran again, which has none of its events.
+    pub(crate) typed_first_text: Option<crate::shortcuts::RightAlt>,
     /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
     pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the

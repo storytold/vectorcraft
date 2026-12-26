@@ -807,12 +807,12 @@ fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo
     for event in ctx.input(|i| i.events.clone()) {
         match event {
             Event::Text(text) => {
-                app.canvas.typed_first_text = true;
+                app.canvas.typed_first_text.get_or_insert_with(|| crate::shortcuts::RightAlt::in_pass(ctx));
                 let r = app.session.tool_typed_text(&text, view);
                 crate::canvas::apply_requests(app, r);
             }
             Event::Key { key: key @ (egui::Key::Backspace | egui::Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => {
-                app.canvas.typed_first_text = true;
+                app.canvas.typed_first_text.get_or_insert_with(|| crate::shortcuts::RightAlt::in_pass(ctx));
                 text_key(app, if key == egui::Key::Delete { ToolKey::Delete } else { ToolKey::Backspace }, Mods::default());
             }
             _ => {}
