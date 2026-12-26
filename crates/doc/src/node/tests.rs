@@ -1768,6 +1768,33 @@ fn a_marked_group_keeps_path_paint_in_its_own_pass() {
     assert!(!stroke_members[1].appearance.has_drawn_fill(), "a paintless stroke row does not bring a fill into the stroke pass");
 }
 
+/// In a document separated for one plate, an overprinting row without a paint counts as one that
+/// draws, so a path in a marked group has it in the part for its own kind of row only.
+#[test]
+fn a_marked_group_on_a_plate_keeps_paintless_overprinting_rows_in_their_own_pass() {
+    use crate::text::{CharStyle, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let black = Paint::solid(Color::BLACK);
+    let style = CharStyle { fill: black.clone(), stroke: black.clone(), stroke_width: 1.0, ..Default::default() };
+    let text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "Ab", style))));
+    let rect = shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0));
+    let mut filled = Node::path(NodeId(3), rect.clone(), Appearance::basic(black.clone(), Paint::None, 1.0));
+    filled.appearance.stroke_mut().unwrap().overprint = true;
+    let mut stroked = Node::path(NodeId(4), rect, Appearance::basic(Paint::None, black, 1.0));
+    stroked.appearance.fill_mut().unwrap().overprint = true;
+    let mut group = Node::group(NodeId(1), vec![Arc::new(text), Arc::new(filled), Arc::new(stroked)]);
+    group.extras_mut().clip_pieces = true;
+
+    // Each path of a part, with whether each of its rows is a fill.
+    let rows = |part: &Node| -> Vec<(u64, Vec<bool>)> {
+        part.children().unwrap()[1..].iter().map(|n| (n.id.0, n.appearance.items.iter().map(|i| i.is_fill()).collect())).collect()
+    };
+    let paint = group.clip_paint_on(true);
+    assert_eq!(rows(&paint.fill.unwrap()), [(3, vec![true]), (4, vec![true])], "the fill part holds no stroke row");
+    assert_eq!(rows(&paint.stroke.unwrap()), [(3, vec![false]), (4, vec![false])], "the stroke part holds no fill row");
+}
+
 /// The ids of `n` and the objects in it that have text wrap options, with those options.
 fn text_wraps(n: &Node) -> Vec<(u64, crate::TextWrap)> {
     let mut found = vec![];
