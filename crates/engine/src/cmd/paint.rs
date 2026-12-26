@@ -478,7 +478,7 @@ impl Session {
 }
 
 /// The character styles in a byte range, with both ends rounded down as in a paint edit.
-fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = (usize, &CharStyle)> {
+pub(super) fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = (usize, &CharStyle)> {
     let mut offset = 0;
     runs.iter().filter_map(move |run| {
         let at = |byte: usize| vectorcraft_text::edit::floor_char(&run.text, byte.saturating_sub(offset));
@@ -487,15 +487,6 @@ fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator
         offset += run.text.len();
         selected
     })
-}
-
-/// The fill (or stroke, `stroke`) of each run of type object `n` with characters in a byte range.
-pub(super) fn character_paints(n: &Node, start: usize, end: usize, stroke: bool) -> impl Iterator<Item = &Paint> {
-    let runs = match &n.kind {
-        NodeKind::Text(text) => text.runs.as_slice(),
-        _ => &[],
-    };
-    character_styles(runs, start, end).map(move |(_, style)| if stroke { &style.stroke } else { &style.fill })
 }
 
 /// The styles of the characters `scope` ([`Session::proxy_text_selection`]) selects, in text order,

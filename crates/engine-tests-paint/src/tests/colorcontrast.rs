@@ -2461,3 +2461,39 @@ fn contrast_excludes_selected_wireframe_sources() {
     assert!(e.contains("art above the selection"), "{e}");
     assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
 }
+
+#[test]
+fn contrast_measures_the_selected_automatic_point_on_type() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let id = NodeId(
+        s.execute(
+            "text.create",
+            &json!({
+                "x": 10, "y": 10, "text": "AB", "area": {"width": 240, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Freeform, stops))));
+    s.edit("Text fixture", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+        text.runs[0].style.fill = gradient;
+        Ok(())
+    })
+    .unwrap();
+    s.select_tool("type", Default::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 2}));
+    let (freeform, _) = s.proxy_freeform(false).unwrap();
+    let last = freeform.points.len() - 1;
+    assert!(last >= 4);
+    s.execute("paint.freeform.selectPoint", &json!({"index": last})).unwrap();
+
+    let measured = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+
+    assert!((ratio(&measured) - 1.0).abs() < 1e-3, "{measured}");
+}

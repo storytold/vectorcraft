@@ -518,10 +518,8 @@ impl Session {
     /// A character selection reads the selected ranges, including Select All across threaded
     /// frames. A caret keeps whole-object scope.
     pub fn gradient_fill_paints(&self) -> Result<(Paint, GradientEditPaints)> {
-        if let Some((id, start, end, _)) = self.proxy_text_selection() {
-            let story = super::textedit::editing_story(self);
-            let ranges = if story.is_empty() { vec![(id, start, end)] } else { story.into_iter().map(|id| (id, 0, usize::MAX)).collect() };
-            let out = self.character_edit_paints(false, ranges)?;
+        if self.proxy_text_selection().is_some() {
+            let out = self.character_edit_paints(false, character_ranges(self))?;
             let first = out.iter().flat_map(|target| &target.paints).next().cloned().unwrap_or(Paint::None);
             return Ok((first, GradientEditPaints(out)));
         }
@@ -1431,12 +1429,12 @@ pub(super) fn edit_characters(
     weigh: bool,
     mut f: impl FnMut(&mut Paint, Rect, Affine) -> Result<bool>,
 ) -> Result<(Vec<NodeId>, bool)> {
+    super::textedit::editing_range(s)?;
     let mut ranges = character_ranges(s);
     ranges.retain(|(id, _, _)| s.active().is_none_or(|st| !st.doc.is_graph_design_art(*id)));
     if ranges.is_empty() {
         return Ok((vec![], false));
     }
-    super::textedit::editing_range(s)?;
     let ids: Vec<NodeId> = ranges.iter().map(|(id, _, _)| *id).collect();
     let before = s.doc()?.doc.clone();
     let whole = wholly_selected(&before, &ranges);

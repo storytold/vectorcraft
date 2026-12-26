@@ -861,6 +861,8 @@ fn select_all_leaves_out_a_frame_without_text() {
     assert!(empty.plain_text().is_empty());
     select_characters(&mut s, a, 0, 2);
     s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": a.0}));
+    let (_, fills) = s.gradient_fill_paints().unwrap();
+    assert!(fills.all_paints_match(|paint| matches!(paint, Paint::Gradient(_))));
     s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#00ff00"})).unwrap();
     assert_eq!(Some(s.proxy_freeform(false).unwrap().0.points[0].color), Color::from_hex("#00ff00"));
     assert_eq!(s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap()["ids"], json!([a.0]));
@@ -1066,23 +1068,35 @@ fn a_discarded_character_paint_batch_restores_art_and_new_art_paints() {
 
 #[test]
 fn a_skipped_standalone_selection_restoration_keeps_paints_after_a_character_edit() {
-    let mut s = session();
-    let t = gradient_text(&mut s);
-    select_characters(&mut s, t, 0, 2);
-    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
-    s.execute("paint.setFill", &json!({"defaultsOnly": true, "color": "#ff0000"})).unwrap();
-    let paint = s.paint.clone();
-    let steps = json!([
-        {"command": "paint.setFill", "params": {"color": "#0000ff"}},
-        {"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true, "standalonePaints": true, "keepNewArtPaints": true},
-        {"command": "artboard.rename", "params": {"index": 0, "name": "Renamed"}},
-    ]);
+    for keep_paints in [false, true] {
+        let mut s = session();
+        let t = gradient_text(&mut s);
+        s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        let defaults = json!({"defaultsOnly": true, "color": "#ff0000"});
+        s.execute("paint.setFill", &defaults).unwrap();
+        let paint = s.paint.clone();
+        let mut restore = json!({
+            "command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true, "standalonePaints": true
+        });
+        if keep_paints {
+            restore["keepNewArtPaints"] = json!(true);
+        }
+        let steps = json!([
+            {"command": "paint.setFill", "params": defaults},
+            {"command": "paint.setFill", "params": {"color": "#0000ff"}},
+            restore,
+            {"command": "artboard.rename", "params": {"index": 0, "name": "Renamed"}},
+            {"command": "paint.setFill", "params": {"color": "#00ff00"}},
+            restore,
+        ]);
 
-    let result = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let result = s.execute("command.batch", &json!({"commands": steps})).unwrap();
 
-    assert_eq!(result["results"][1]["skipped"], true);
-    assert_eq!(run_paints(&s, t, false)[0].1.color(), Color::from_hex("#0000ff"));
-    assert_eq!(s.paint, paint);
+        assert_eq!(result["results"][2]["skipped"], true);
+        assert_eq!(result["results"][5]["skipped"], true);
+        assert_eq!(run_paints(&s, t, false)[1].1.color(), Color::from_hex("#00ff00"));
+        assert_eq!(s.paint, paint, "keepNewArtPaints: {keep_paints}");
+    }
 }
 
 #[test]

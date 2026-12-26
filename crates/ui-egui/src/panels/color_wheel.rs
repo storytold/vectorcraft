@@ -1869,7 +1869,7 @@ fn shown_opacity(app: &VectorcraftApp, tgt: &Target) -> (f32, bool) {
     let selected =
         !app.session.tool_paints(stroke) && app.session.active().is_some_and(|d| !d.selection.is_empty() && d.selection.symbol_part.is_none());
     let point = |index: usize| match super::active_paint(app) {
-        Paint::Gradient(g) => super::gradient::shown_points(&g).points.get(index).map(|p| p.opacity),
+        Paint::Gradient(g) => super::gradient::shown_proxy_points(app, &g).points.get(index).map(|p| p.opacity),
         _ => None,
     };
     let found = match tgt {

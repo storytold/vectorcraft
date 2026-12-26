@@ -112,7 +112,7 @@ pub(super) fn characters_freeform(doc: &Document, scope: (NodeId, usize, usize, 
     character_freeform(text, style, stroke)
 }
 
-fn character_freeform(text: &TextObject, style: &CharStyle, stroke: bool) -> Option<(Freeform, f64)> {
+pub(super) fn character_freeform(text: &TextObject, style: &CharStyle, stroke: bool) -> Option<(Freeform, f64)> {
     let paint = if stroke { &style.stroke } else { &style.fill };
     let Paint::Gradient(g) = paint else { return None };
     if g.gradient.kind != GradientKind::Freeform {

@@ -538,8 +538,9 @@ impl Session {
     /// After each command: with New Art Has Basic Appearance off, new art takes the appearance of
     /// the first selected object (so the last selection's once nothing is selected). Not while the
     /// Live Paint Bucket is the active tool: the fill and stroke are the colors it paints with. Nor
-    /// after a command that changed only them (`defaultsOnly`), unless a later step of a batch
-    /// changed what new art would take ([`Session::new_art_source`]). While the Shape Builder is
+    /// after a command that changed only them (`defaultsOnly`) or edited selected characters,
+    /// unless a later step of a batch changed what new art would take
+    /// ([`Session::new_art_source`]). While the Shape Builder is
     /// active, the fill it paints with stays ([`Session::tool_paints`]).
     pub(crate) fn inherit_new_art(&mut self) {
         let (fill, stroke) = (self.tool_paints(false), self.tool_paints(true));

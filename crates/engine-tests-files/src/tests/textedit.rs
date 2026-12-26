@@ -3916,6 +3916,57 @@ fn a_gradient_edit_on_pending_characters_colors_only_the_selected_range() {
 }
 
 #[test]
+fn a_gradient_edit_after_select_all_includes_a_frame_filled_by_pending_typing() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    let a = NodeId(
+        s.execute(
+            "text.create",
+            &json!({
+                "x": 10, "y": 10, "text": "A", "area": {"width": 100, "height": 40}
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let b = NodeId(
+        s.execute(
+            "shape.rectangle",
+            &json!({
+                "x": 10, "y": 80, "width": 100, "height": 50
+            }),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": a.0, "anchor": 1, "caret": 1}));
+    s.tool_text(&" more words".repeat(20), v).unwrap();
+    assert!(!obj(&s, b).plain_text().is_empty());
+    let editing = s.tool_options()["editing"].clone();
+    s.set_tool_option("selectAll", &json!({"story": [a.0, b.0], "editing": editing}));
+    assert!(s.in_interaction());
+    super::unapply_typing(&mut s);
+    assert!(obj(&s, b).plain_text().is_empty());
+
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+
+    let frame = obj(&s, b);
+    assert!(!frame.plain_text().is_empty());
+    assert!(
+        frame
+            .runs
+            .iter()
+            .filter(|run| !run.text.is_empty())
+            .all(|run| { matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial) })
+    );
+}
+
+#[test]
 fn a_gradient_edit_uses_the_boundaries_of_pending_replacement_text() {
     let mut s = session();
     let id = text(&mut s, "AéZ");

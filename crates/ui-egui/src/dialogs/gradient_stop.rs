@@ -51,7 +51,7 @@ use vectorcraft_tools::params::color_json;
 
 use crate::VectorcraftApp;
 use crate::panels::color::indicator_color;
-use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
+use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points, shown_proxy_points};
 use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
@@ -241,7 +241,7 @@ impl Target {
 fn selected(app: &VectorcraftApp) -> Option<Target> {
     let Paint::Gradient(g) = active_paint(app) else { return None };
     if edits_points(app, &g) {
-        let f = shown_points(&g);
+        let f = shown_proxy_points(app, &g);
         let i = app.session.selected_freeform_point().filter(|i| *i < f.points.len())?;
         let point = f.points[i];
         return Some(Target::Point(g, point, i));
