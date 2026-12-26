@@ -48,8 +48,8 @@ const MAX_HELD: usize = 4096;
 /// the stroke before it goes over.
 const MAX_REPLAY_WORK: usize = 1 << 20;
 
-/// The most objects that the masks in a mask's own art hold for the mask to be copied for each element
-/// of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
+/// The most objects that the masks in a mask's own art hold for the mask to be copied, such as for each
+/// element of a knockout group ([`Builder::knockout_elements`]). The art of such masks is shared, so in a
 /// hostile file it can be read as many more objects than were made, a multiple at every level.
 const MAX_MASKS_IN_MASK: usize = 4096;
 
