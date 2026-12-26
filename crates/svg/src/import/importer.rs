@@ -16,6 +16,9 @@ use vectorcraft_color::GradientSpread;
 /// How many clip paths deep (`<clipPath clip-path>`) an object's clip is read.
 const MAX_CLIP_NEST: usize = 16;
 
+/// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
+const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+
 /// Points per inch.
 pub(crate) const PT_PER_IN: f64 = 72.0;
 
@@ -435,6 +438,7 @@ impl Importer {
         self.symbol_suffixes.clear();
         self.pattern_suffixes.clear();
         self.image_keys.clear();
+        self.hidden_images.clear();
         self.sublayer_groups.clear();
         self.found.clear();
         self.nested_svg_images = 0;
@@ -1205,10 +1209,9 @@ impl Importer {
     }
 
     fn image(&mut self, i: &usvg::Image, acc: Affine) -> Option<Node> {
-        if !i.is_visible() {
-            return None;
-        }
+        let visible = i.is_visible();
         let (bytes, mime) = match i.kind() {
+            usvg::ImageKind::SVG(_) if !visible => return None,
             usvg::ImageKind::JPEG(d) => (d, "image/jpeg"),
             usvg::ImageKind::PNG(d) => (d, "image/png"),
             usvg::ImageKind::GIF(d) => (d, "image/gif"),
@@ -1217,7 +1220,8 @@ impl Importer {
         };
         let source = bytes;
         let size = i.size();
-        let (pw, ph) = vectorcraft_doc::header_size(bytes).unwrap_or((size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32));
+        let pixel_size =
+            || vectorcraft_doc::header_size(source).unwrap_or((size.width().round().max(1.0) as u32, size.height().round().max(1.0) as u32));
         // A turned CMYK image is stored as the CMYK TIFF of its inks, the size of the PNG usvg got.
         let cmyk = self.files.stored(i.kind());
         let (bytes, mime) = match &cmyk {
@@ -1230,6 +1234,14 @@ impl Importer {
         let link = linked.map(|l| l.link.clone());
         let key = self.image_key(source, bytes, link.as_ref().map(|l| l.path.as_str()));
         let stored = self.doc.images.contains_key(&key);
+        if !visible {
+            if !stored && !missing && !self.files.converted(i.kind()) {
+                let blob = || ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+                self.hidden_images.entry(key).or_insert_with(|| (blob(), pixel_size()));
+            }
+            return None;
+        }
+        let (pw, ph) = pixel_size();
         if !stored {
             let blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: missing.then(|| bytes.clone()), file_font: Default::default() };
             let blob = match (missing, self.files.converted(i.kind()), link.is_some()) {
@@ -1255,22 +1267,47 @@ impl Importer {
         Some(node)
     }
 
+    /// Checks the pixels of the hidden images that no visible image shows, within what the visible
+    /// images left of the budget, and warns if they can't be read. Called once the art is imported.
+    pub(super) fn check_hidden_images(&mut self) {
+        // The one warning is all a check can give.
+        if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
+            return;
+        }
+        let warnings = self.warnings.len();
+        for (key, (blob, size)) in std::mem::take(&mut self.hidden_images) {
+            if !self.doc.images.contains_key(&key) {
+                self.with_pixels_checked(blob, false, size);
+            }
+            if self.warnings.len() > warnings {
+                return;
+            }
+        }
+    }
+
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
-    /// only linked images that need a preview are checked.
+    /// only linked images that need a preview are checked. An image too large to decode is neither
+    /// checked nor counted.
     fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
         let pixels = u64::from(width) * u64::from(height);
         let checked = self.checked.saturating_add(pixels.saturating_mul(4));
-        if checked <= vectorcraft_doc::MAX_RASTER_ALLOC {
-            self.checked = checked;
-        } else if !preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE {
+        let counted = checked <= vectorcraft_doc::MAX_RASTER_ALLOC;
+        if !counted && (!preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE) {
             return blob;
+        }
+        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
+        if pixels.saturating_mul(16) > vectorcraft_doc::MAX_RASTER_ALLOC && blob.exceeds_decode_limit() {
+            return blob;
+        }
+        if counted {
+            self.checked = checked;
         }
         #[cfg(test)]
         tests::PIXEL_CHECKS.set(tests::PIXEL_CHECKS.get() + 1);
         if let Some(read) = blob.clone().checked_with_proxy(preview) {
             return read;
         }
-        self.warn("images can't be shown: their pixels can't be read, and the files may be damaged".into());
+        self.warn(UNREADABLE_PIXELS.into());
         blob
     }
 
@@ -1355,7 +1392,7 @@ mod tests {
     use super::*;
     use crate::import::files::Files;
     use crate::import::text::TextSlots;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use vectorcraft_doc::Document;
 
     /// An importer that has imported nothing yet.
@@ -1380,6 +1417,7 @@ mod tests {
             filter_sources: HashMap::new(),
             files: Files::default(),
             image_keys: HashMap::new(),
+            hidden_images: BTreeMap::new(),
             non_scaling: HashSet::new(),
             non_scaling_lost: HashSet::new(),
             uneven: super::uneven_stroke::Uneven::default(),
@@ -1436,6 +1474,57 @@ mod tests {
             assert_eq!(im.checked, after, "{what}");
             assert_eq!(*blob.bytes, header, "{what}");
             assert!(blob.proxy.is_none(), "{what}");
+        }
+    }
+
+    /// An image whose samples are too large to decode uses up none of the allowance, though its
+    /// pixels fit it as RGBA: a small damaged image after it is still checked.
+    #[test]
+    fn an_image_too_large_to_decode_is_not_counted_as_checked() {
+        use vectorcraft_doc::MAX_RASTER_ALLOC;
+        // The header of a PNG of 16-bit RGBA, which takes 8 bytes a pixel decoded and 4 as RGBA.
+        let (w, h) = (16_384_u32, u32::try_from(MAX_RASTER_ALLOC / 4 / 16_384).unwrap());
+        let mut deep = png(1, 1, 1)[..33].to_vec();
+        deep[16..20].copy_from_slice(&w.to_be_bytes());
+        deep[20..24].copy_from_slice(&h.to_be_bytes());
+        deep[24..26].copy_from_slice(&[16, 6]);
+        let deep = ImageBlob::new("image/png", deep);
+        assert!(deep.exceeds_decode_limit());
+        for linked in [false, true] {
+            let mut im = importer();
+            let kept = im.with_pixels_checked(deep.clone(), linked, (w, h));
+            assert_eq!((kept.bytes, im.checked), (deep.bytes.clone(), 0), "linked {linked}");
+            assert!(im.warnings.is_empty(), "{:?}", im.warnings);
+            im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
+            assert_eq!((im.warnings.len(), im.checked), (1, 24), "linked {linked}");
+        }
+    }
+
+    /// Hidden images are checked once each, after the visible ones, which take the allowance first. One
+    /// that a visible image shows too is not checked again.
+    #[test]
+    fn hidden_images_are_checked_after_the_visible_ones() {
+        let (hidden, shown) = (data_url("image/png", &png(3, 3, 1)), data_url("image/png", &png(3, 3, 2)));
+        let hide = |href: &str| format!(r#"<image href="{href}" width="9" height="9" visibility="hidden"/>"#);
+        let show = format!(r#"<image href="{shown}" width="9" height="9"/>"#);
+        let opts = crate::ImportOptions::default();
+        for (what, body, checks) in [
+            ("hidden twice", format!("{0}{0}{show}", hide(&hidden)), 2),
+            ("hidden, then shown", format!("{}{show}", hide(&shown)), 1),
+            ("shown, then hidden", format!("{show}{}", hide(&shown)), 1),
+        ] {
+            let (doc, warnings, checked) = import_counting_pixel_checks(&svg_of(&body), &opts);
+            assert!(warnings.is_empty(), "{what}: {warnings:?}");
+            assert_eq!((doc.images.len(), checked), (1, checks), "{what}");
+        }
+
+        let cut = |w: u32| ImageBlob::new("image/png", png(w, 1, 1)[..33].to_vec());
+        for (left, warned) in [(7, 0), (8, 1)] {
+            let mut im = importer();
+            im.checked = vectorcraft_doc::MAX_RASTER_ALLOC - left;
+            im.hidden_images.insert("a".into(), (cut(2), (2, 1)));
+            im.check_hidden_images();
+            assert_eq!(im.warnings.len(), warned, "{left} bytes left");
         }
     }
 

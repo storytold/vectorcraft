@@ -1444,6 +1444,29 @@ fn images_whose_pixels_cannot_be_read_are_kept_with_a_warning() {
     }
 }
 
+/// An image with `visibility="hidden"` whose pixels can't be read gives the warning of a shown one,
+/// embedded or linked, and is not imported. One that is read gives none.
+#[test]
+fn hidden_images_whose_pixels_cannot_be_read_give_a_warning() {
+    let whole = png(2, 2);
+    let dir = folder("hiddenheadersalone");
+    std::fs::write(dir.join("img").join("cut.png"), &whole[..33]).unwrap();
+    std::fs::write(dir.join("img").join("whole.png"), &whole).unwrap();
+    let data = |png: &[u8]| format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(png));
+    for (what, href, read) in [
+        ("embedded", data(&whole[..33]), false),
+        ("linked", "img/cut.png".to_string(), false),
+        ("embedded and read", data(&whole), true),
+        ("linked and read", "img/whole.png".to_string(), true),
+    ] {
+        let image = format!(r#"<image href="{href}" width="9" height="9" visibility="hidden"/>"#);
+        let (d, w) = open_in(&dir, &format!(r#"{image}{image}<rect width="5" height="5"/>"#));
+        assert_eq!((images(&d).len(), d.images.len(), rects(&d)), (0, 0, 1), "{what}: {w:?}");
+        let expected: &[&str] = if read { &[] } else { &["images can't be shown: their pixels can't be read, and the files may be damaged"] };
+        assert_eq!(w, expected, "{what}");
+    }
+}
+
 /// Images that are read give no warning, nor does a broken one that isn't shown. A data URL whose
 /// scheme is in capitals is one too, not the name of a file.
 #[test]

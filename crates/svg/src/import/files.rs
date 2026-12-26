@@ -106,7 +106,8 @@ pub(in crate::import) struct Files {
     data_bytes: AtomicU64,
     /// Images were left out for their data URLs decoding past [`MAX_DATA_URL_BYTES`].
     too_much_data: AtomicBool,
-    /// Images were left out for want of the memory for their samples.
+    /// Images were left out for want of the memory for their samples, or for more pixels than may be
+    /// decoded.
     no_memory: AtomicBool,
     /// Data URLs were left out: not a whole data URL, or data that isn't an image VectorCraft reads.
     unreadable: AtomicBool,
@@ -1256,7 +1257,8 @@ fn raster(format: image::ImageFormat) -> Option<RasterKind> {
 /// ([`vectorcraft_doc::cmyk::oversized_tiff`]), before any decoder opens it, or when usvg finds no
 /// size in the bytes it would get as they are ([`has_size`]). An error when there isn't enough
 /// memory for the samples of a CMYK image, of a TIFF with extra samples or of a TIFF compressed
-/// with CCITT Group 3.
+/// with CCITT Group 3, or when the header gives more pixels than [`vectorcraft_doc::MAX_RASTER_ALLOC`]
+/// allows.
 fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown>, TooLarge> {
     use image::ImageFormat as F;
     if vectorcraft_doc::cmyk::oversized_tiff(&bytes).is_some() {
@@ -1270,7 +1272,7 @@ fn shown(bytes: Arc<Vec<u8>>, format: image::ImageFormat) -> Result<Option<Shown
         return Ok(has_size(kind, &bytes).then_some(Shown { kind, bytes, converted: false, cmyk: None }));
     }
     let tiff = image::guess_format(&bytes).ok() == Some(F::Tiff);
-    let pixels = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format) };
+    let pixels = if tiff { tiff_pixels(&bytes)? } else { decoded(&bytes, format)? };
     let Some((mut img, icc)) = pixels else { return Ok(None) };
     let ppi = vectorcraft_doc::ppi::resolution(&bytes);
     // The resolution describes the stored pixels; a quarter turn swaps its axes.
@@ -1316,7 +1318,8 @@ fn has_size(kind: RasterKind, bytes: &Bytes) -> bool {
         },
         ..usvg::Options::default()
     };
-    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image href="i" width="1" height="1" preserveAspectRatio="none"/></svg>"#;
+    let svg =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image href="i" width="1" height="1" preserveAspectRatio="none"/></svg>"#;
     usvg::Tree::from_str(svg, &opts).is_ok_and(|tree| tree.root().has_children())
 }
 
@@ -1334,19 +1337,30 @@ type Pixels = (image::DynamicImage, Option<Vec<u8>>);
 /// within [`vectorcraft_doc::MAX_RASTER_ALLOC`], counted as decoded and as RGBA, as Open and Place
 /// decode them, with the ICC profile their samples are in when the file carries one the decoder
 /// can read (a TIFF's read by [`vectorcraft_doc::cmyk::tiff_icc_profile`]); `None` when they
-/// can't be.
-fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
+/// can't be, and an error when they would take more than the allowance.
+fn decoded(bytes: &[u8], format: image::ImageFormat) -> Result<Option<Pixels>, TooLarge> {
     let max = vectorcraft_doc::MAX_RASTER_ALLOC;
-    let kind = craft_image_codecs::detect(bytes).or_else(|| format.extensions_str().iter().find_map(|e| craft_image_codecs::from_extension(e)))?;
-    let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind)?;
+    let kind = craft_image_codecs::detect(bytes).or_else(|| format.extensions_str().iter().find_map(|e| craft_image_codecs::from_extension(e)));
+    let Some(kind) = kind else { return Ok(None) };
+    let Some((w, h, per_pixel)) = vectorcraft_doc::decode::decoded_layout(bytes, kind) else { return Ok(None) };
     let pixels = u64::from(w) * u64::from(h);
-    if pixels.saturating_mul(per_pixel) > max || pixels * 4 > max {
-        return None;
+    if pixels.saturating_mul(per_pixel.max(4)) > max {
+        return Err(TooLarge);
     }
-    let (img, icc) = vectorcraft_doc::decode::decode_image(kind, bytes, max).ok()?;
+    let (img, icc) = match vectorcraft_doc::decode::decode_image(kind, bytes, max) {
+        Ok(read) => read,
+        // The count above takes samples as 16 bits at most. Deeper ones can be past the allowance too. The
+        // decoder gives this error for damaged data as well, so the header has to agree.
+        Err(craft_image_codecs::CodecError::LimitExceeded(_)) => {
+            let deep = craft_image_codecs::inspect_raster(bytes).ok().flatten();
+            let per_pixel = deep.map_or(0, |i| u64::from(i.channels) * u64::from(i.bits_per_sample).div_ceil(8));
+            return if pixels.saturating_mul(per_pixel) > max { Err(TooLarge) } else { Ok(None) };
+        }
+        Err(_) => return Ok(None),
+    };
     // A TIFF's profile is read by the TIFF reader, as before.
     let icc = if kind == craft_image_codecs::Format::Tiff { vectorcraft_doc::cmyk::tiff_icc_profile(bytes) } else { icc };
-    Some((img, icc))
+    Ok(Some((img, icc)))
 }
 
 /// The pixels of TIFF `bytes`, as stored, read as Open and Place read them: a TIFF with extra
@@ -1357,7 +1371,7 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 /// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
 /// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
 /// read, and an error when there isn't enough memory for extra samples, inks or a Group 3 image's
-/// pixels.
+/// pixels, or when the decoder's pixels would take more than the allowance.
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
     use vectorcraft_doc::cmyk::Group3Error;
@@ -1371,10 +1385,14 @@ fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
             Err(Group3Error::Damaged(_)) => Ok(None),
         };
     }
-    if let Some(read) = decoded(bytes, image::ImageFormat::Tiff) {
-        return Ok(Some(read));
+    let read = decoded(bytes, image::ImageFormat::Tiff);
+    if let Ok(Some(_)) = read {
+        return read;
     }
-    Ok(vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, None)?.and_then(|tiff| decoded(&tiff, image::ImageFormat::Tiff)))
+    match vectorcraft_doc::cmyk::stored_cmyk_tiff(bytes, None)? {
+        Some(tiff) => decoded(&tiff, image::ImageFormat::Tiff),
+        None => read,
+    }
 }
 
 /// No image: left out, noted in `why` when `noted`.
@@ -2369,7 +2387,7 @@ mod tests {
                 }
                 let what = format!("{f:?} {:?}", img.color());
                 let want = image::load_from_memory_with_format(&bytes, f).unwrap();
-                let (got, _) = super::decoded(&bytes, f).unwrap_or_else(|| panic!("{what}"));
+                let (got, _) = super::decoded(&bytes, f).unwrap().unwrap_or_else(|| panic!("{what}"));
                 let tolerance = if f == F::Jpeg { 2 * 257 } else { 0 };
                 if f != F::Jpeg {
                     assert_eq!(got.color(), want.color(), "{what}");
