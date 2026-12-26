@@ -3010,6 +3010,25 @@ fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
     }
 }
 
+/// A Repeater without a distortion takes its boundary only from a path or compound path, so what is
+/// in a group there leaves the allowance to the distorted Repeater after it.
+#[test]
+fn a_repeater_in_an_unused_boundary_leaves_the_allowance_to_the_next_one() {
+    let shown = distorted_repeater(960);
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &shown);
+    assert!(cost > 0);
+    let square = Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let boundary = Node::group(NodeId(902), vec![Arc::new(distorted_repeater(910))]);
+    let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square)], Arc::new(boundary));
+    let mut d = doc_with(Node::new(NodeId(900), NodeKind::Repeat(spec)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, shown).unwrap();
+    let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
+    let NodeKind::Repeat(kept) = &out.node(NodeId(900)).unwrap().kind else { panic!("a Repeater") };
+    assert!(kept.boundary().is_some_and(|b| holds_live(b)), "the boundary stays as it is");
+    assert!(!holds_live(out.node(NodeId(960)).unwrap()), "the Repeater after it is baked");
+}
+
 /// A blend from `key` to a square, whose one step copies the square when `key` is of another kind.
 fn blend(key: Node) -> Node {
     let square = Node::path(NodeId(815), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());

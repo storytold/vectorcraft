@@ -1563,6 +1563,12 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            // Repeater placement uses the boundary only as a path or compound path, so an object of another
+            // kind stays as it is, and what is in it takes nothing from the limits.
+            let unused = |n: &Node| boundary == Some(i) && !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            if unused(c) {
+                return c.clone();
+            }
             let baked = if i < clip {
                 with_clipping_path(true, || {
                     let applied = baked_with_lobes(|| {
@@ -1576,10 +1582,7 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
             } else {
                 one_deeper(|| bake_node(d, c))
             };
-            // Repeater placement uses the boundary only as a path or compound path.
-            baked
-                .filter(|b| boundary != Some(i) || matches!(b.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }))
-                .map_or_else(|| c.clone(), Arc::new)
+            baked.filter(|b| !unused(b)).map_or_else(|| c.clone(), Arc::new)
         })
         .collect();
     if let Some(ch) = m.children_mut() {
