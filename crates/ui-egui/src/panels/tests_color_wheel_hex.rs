@@ -414,6 +414,41 @@ fn a_ring_click_after_typing_on_no_fill_keeps_the_typed_brightness() {
     assert!(r.abs_diff(0x40) < 3 && g.abs_diff(0x80) < 3 && b.abs_diff(0x80) < 3, "the typed color turned to cyan: {r:02x}{g:02x}{b:02x}");
 }
 
+/// On an object with no fill the square is drawn at full saturation and brightness. A click on that corner in one
+/// frame that takes the focus from an edited field still picks both, at the hue of the typed text.
+#[test]
+fn a_corner_click_after_typing_on_no_fill_picks_full_saturation_and_brightness() {
+    let mut app = app();
+    let rect = selected(&app)[0];
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    let mut p = panel(app);
+    type_pending(&mut p, "#804040");
+    // So near the corner that both values round to 100%.
+    let corner = p.node("Saturation and brightness").rect.right_top() + vec2(-0.1, 0.1);
+    quick_click(&mut p, corner);
+    let [r, g, b] = rgb8(&fill_color(&p.app(), rect));
+    assert!(r > 0xfc && g < 3 && b < 3, "pure red: {r:02x}{g:02x}{b:02x}");
+}
+
+/// A pick after a typed text sets its own components, also where they stay as they were drawn.
+#[test]
+fn a_pick_after_typing_sets_the_components_of_the_part_clicked() {
+    use super::color_wheel::rebased_hsb;
+    let (drawn, typed) = ([0.0, 1.0, 1.0], [210.0, 0.5, 0.4]);
+    // The picked HSB, whether the pointer is in the square, and the color left.
+    for (picked, in_square, expected) in [
+        ([0.0, 1.0, 1.0], true, [210.0, 1.0, 1.0]),
+        ([0.0, 1.0, 1.0], false, [0.0, 0.5, 0.4]),
+        ([0.0, 0.3, 1.0], true, [210.0, 0.3, 1.0]),
+        ([0.0, 0.3, 1.0], false, [210.0, 0.3, 1.0]),
+        ([90.0, 1.0, 1.0], false, [90.0, 0.5, 0.4]),
+    ] {
+        let left = rebased_hsb(picked, in_square, drawn, typed);
+        let off = [0, 1, 2].map(|i: usize| (left[i] - expected[i]).abs());
+        assert!(off.iter().sum::<f32>() < 1e-3, "{picked:?} {in_square}: {left:?}");
+    }
+}
+
 /// A lightness typed in the OKLCH L field and committed by a click on the C row in one frame keeps
 /// both edits: the color takes the typed L and the clicked C, and the hue stays.
 #[test]
