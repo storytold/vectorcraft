@@ -1427,6 +1427,27 @@ fn an_isolating_overprinting_brushed_stroke_covers_the_inks_below_on_separations
     assert!(inked(true) > plain, "the cyan plate gets a group");
 }
 
+/// A brushed stroke that overprints in a half-opaque group leaves the ink below the group solid on a
+/// plate its color has no ink on. One that knocks out lightens it.
+#[test]
+fn an_overprinting_brushed_stroke_in_a_half_opaque_group_keeps_the_ink_below_on_separations() {
+    let gray = |opacity: f32, overprint: bool| {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)), 10.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity, stroke.overprint) = (Some("3 pt. Round".into()), opacity, overprint);
+        let line = Node::path(vectorcraft_doc::NodeId(902), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        let mut around = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(line)]);
+        around.opacity = 0.5;
+        let opts = PrintOptions { settings: settings(json!({"output": {"mode": "separations"}})), ..Default::default() };
+        let p = plan(&over_cyan(vec![around]), &opts).unwrap();
+        render_region(&p.plates[0], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).over_white(100, 50)[0]
+    };
+    for opacity in [1.0, 0.5] {
+        let [over, out] = [true, false].map(|overprint| gray(opacity, overprint));
+        assert!(over < 5 && out > 40, "opacity {opacity}: {over} overprinting, {out} knocking out");
+    }
+}
+
 /// The isolated groups in the PDF of `d` printed as the separation of `ink` alone.
 fn plate_groups(d: &Document, ink: &str) -> usize {
     let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"].map(|name| json!({"name": name, "print": name == ink}));

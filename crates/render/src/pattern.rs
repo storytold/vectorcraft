@@ -611,7 +611,7 @@ fn rasterize_as<T>(
     let pattern_images_left_out = images_left_out();
     r.check_plugins(doc);
     r.check_symbols(doc);
-    let symbols = doc.symbol_boxes().quick();
+    let symbols = doc.symbol_boxes().quick().with_darkened_files(proof.is_some());
     // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
     // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.contour_fallbacks = 0;

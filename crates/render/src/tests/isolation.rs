@@ -378,6 +378,53 @@ fn a_group_around_a_placed_document_blends_as_the_files_art_does() {
     }
 }
 
+/// Separations Preview blends what a placed file overprints with the ink below a half-opaque placed
+/// document, or a half-opaque group around it: 50% cyan leaves solid cyan solid on the cyan plate.
+#[test]
+fn an_overprint_in_a_half_opaque_file_leaves_the_solid_ink_below_solid_on_its_plate() {
+    use vectorcraft_doc::ColorMode;
+    let cyan = |ink: f32| Paint::solid(Color::cmyk(ink, 0.0, 0.0, 0.0));
+    let covered = |how: &str, grouped: bool, overprint: bool| {
+        let mut d = doc(|d| {
+            let mut file = Document::new(100.0, 100.0);
+            file.color_mode = ColorMode::Cmyk;
+            let mut tint = rect(&mut file, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+            tint.appearance.set_fill(cyan(0.5));
+            tint.appearance.fill_mut().unwrap().overprint = overprint;
+            let mut art = group(&mut file, vec![tint], 1.0, Blend::Normal, false);
+            let key = format!("isolation-plate {how}, {grouped}, {overprint}");
+            if how == "symbol in a file" {
+                art = instance_of(&mut file, "Mark", art);
+            } else if how == "file in a file" {
+                let mut outer = Document::new(100.0, 100.0);
+                outer.color_mode = ColorMode::Cmyk;
+                art = placed_as(&mut outer, &format!("inner {key}"), file, art);
+                file = outer;
+            }
+            let mut n = placed_as(d, &key, file, art);
+            if grouped {
+                return group(d, vec![n], 0.5, Blend::Normal, false);
+            }
+            n.opacity = 0.5;
+            n
+        });
+        d.color_mode = ColorMode::Cmyk;
+        let below = d.layers[0].children().unwrap()[0].id;
+        d.node_mut(below).unwrap().appearance.set_fill(cyan(1.0));
+        // The same objects drawn before in their own colors.
+        let mut r = Renderer::new();
+        render_with(&mut r, &d, &RenderOptions::default());
+        proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Cyan", craft_geom::Point::new(50.0, 50.0)).unwrap()
+    };
+    for how in ["file", "symbol in a file", "file in a file"] {
+        for grouped in [false, true] {
+            let [over, out] = [true, false].map(|overprint| covered(how, grouped, overprint));
+            assert!(over > 98.0, "{how}, grouped {grouped}: {over}% cyan");
+            assert!((60.0..90.0).contains(&out), "{how}, grouped {grouped}: {out}% cyan where it knocks out");
+        }
+    }
+}
+
 /// A line from x 20 to 80 with the brush "Brush" of `d`.
 fn brushed_line(d: &mut Document) -> Node {
     let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);

@@ -969,7 +969,7 @@ impl Renderer {
                 proof_mounted_resources(bitmap, base.document(), f.opts, &mut self.mounted_proof_source_art, true);
             }
         }
-        let symbols = doc.symbol_boxes().quick();
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(crate::proof::separates(f.opts));
         let [unseparated, bitmap_source, mask_source] = sources.each_ref().map(boxes);
         let frame = Frame {
             doc: &doc,
@@ -1036,7 +1036,8 @@ impl Renderer {
         let mut source = None;
         let mut bitmap_source_doc = None;
         let mut child_plates = None;
-        if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
+        let separates = crate::proof::separates(f.opts);
+        if separates {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
             kept.stamp = self.stamp;
             if kept.source.as_ref().is_none_or(|doc| !Arc::ptr_eq(&doc.layers[0], &e.art)) {
@@ -1058,7 +1059,7 @@ impl Renderer {
         }
         let doc = proof_doc.as_deref().unwrap_or(&e.doc);
         let art = proof_doc.as_ref().map_or(&e.art, |d| &d.layers[0]);
-        let symbols = doc.symbol_boxes().quick();
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(separates);
         let visible = m.inverse().transform_rect_bbox(f.visible);
         let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick());

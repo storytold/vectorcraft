@@ -2,6 +2,7 @@
 //! inline graphic, a placed document or a stroke with a brush ([`Node::blends_through_in`]). The tile
 //! of a pattern is drawn as a picture of its own, so blending in it reaches nothing below the paint.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -11,6 +12,7 @@ use serde_json::Value;
 use vectorcraft_color::BlendMode;
 
 use super::{Reads, SymbolBoxes};
+use crate::overprint::{DiscardWhite, darken_overprints};
 use crate::placed_document::{MAX_DEPTH, reads_revision};
 use crate::{AppearanceItem, Document, Node, NodeKind, PlacedDocument, StrokeLayer};
 
@@ -35,13 +37,17 @@ pub(super) enum Shown {
     /// The art of the brush of this name in the file placed under the key
     /// ([`StrokeLayer::brush_placement`]).
     FileBrush(Arc<str>, String),
+    /// The art of the file that a document prepared for output has mounted under this key
+    /// ([`Document::prepared_placement`]).
+    Mounted(String),
 }
 
 /// What [`SymbolBoxes::in_file`] found, by the address of the file's document, how many files it is
-/// placed in and the brush asked about (`None`: the file's art). Each answer comes with the document,
-/// held weakly so that no other one takes its address, and with the [`reads_revision`] it holds for
-/// when it depends on the files placed in that one.
-type FileAnswers = HashMap<(usize, usize, Option<String>), (Weak<Document>, Option<u64>, bool)>;
+/// placed in, the brush asked about (`None`: the file's art) and the overprints that count
+/// ([`SymbolBoxes::darkened_overprints`]). Each answer comes with the document, held weakly so that
+/// no other one takes its address, and with the [`reads_revision`] it holds for when it depends on
+/// the files placed in that one.
+type FileAnswers = HashMap<(usize, usize, Option<String>, (bool, bool)), (Weak<Document>, Option<u64>, bool)>;
 
 thread_local! {
     static FILE_ANSWERS: RefCell<FileAnswers> = RefCell::default();
@@ -56,15 +62,20 @@ impl Node {
             NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
             _ => false,
         };
-        by_kind || open_brushed_strokes(self).next().is_some()
+        by_kind || brushed_strokes(self).any(|s| s.opacity >= 1.0 || s.overprint)
     }
 }
 
 /// The strokes of `n`, those of its type path included, whose brush art is drawn straight onto the
 /// art below. A stroke that is translucent or has a blend mode draws its brush art in an isolated
-/// group, and counts by its own blend mode. The strokes of a group or layer are left out, as in
-/// [`Node::blends_through_with`].
+/// group, and counts by its own blend mode.
 fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
+    brushed_strokes(n).filter(|s| s.opacity >= 1.0)
+}
+
+/// The visible strokes of `n`, those of its type path included, with a brush and without a blend mode.
+/// The strokes of a group or layer are left out, as in [`Node::blends_through_with`].
+fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     let members = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
@@ -72,7 +83,7 @@ fn open_brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     };
     let items = n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items));
     items.filter(move |_| !members).filter_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
+        AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && s.blend == BlendMode::Normal => Some(s),
         _ => None,
     })
 }
@@ -104,21 +115,38 @@ fn brush_art(doc: &Document, name: &str) -> Vec<Node> {
 }
 
 impl SymbolBoxes<'_> {
+    /// Makes these boxes count the overprinting fills and strokes in the files placed in the document
+    /// as blending when `on`: Separations Preview draws them with Darken
+    /// ([`crate::overprint::darken_overprints`]) as it draws each file, while the art of these boxes'
+    /// own document is in the blend modes it is drawn with.
+    pub fn with_darkened_files(mut self, on: bool) -> Self {
+        self.darkens_files = on;
+        self
+    }
+
+    /// The overprints that [`Self::shown_art_blends`] counts as blending although the art is stored
+    /// without a blend mode: those in placed files ([`Self::with_darkened_files`]), and those of
+    /// brushed strokes, on a print plate.
+    pub fn darkened_overprints(&self) -> (bool, bool) {
+        (self.darkens_files, self.brush_plate)
+    }
+
     /// Whether blending in the art that `n` shows by name reaches the art below `n` unless `n`
     /// isolates it: the art of the symbol of an instance, with the instance's overrides, that of the
     /// symbols of type's inline graphics, that of a placed document, and that of the brushes `n`'s
-    /// strokes draw with. False for every other object. Art counts as blending when whether it is
-    /// drawn that way is not known here, which draws the same picture: that of an instance whose
-    /// overrides take the symbol's blend modes away, of a placed document whose file has not been read
-    /// (drawing it can read it), and of a brush whose stroke has no paint.
+    /// strokes draw with. The overprints of [`Self::darkened_overprints`] count too. False for every
+    /// other object. Art counts as blending when whether it is drawn that way is not known here, which
+    /// draws the same picture: that of an instance whose overrides take the symbol's blend modes away,
+    /// of a placed document whose file has not been read (drawing it can read it), of a brush whose
+    /// stroke has no paint, and of an overprinting brushed stroke that knocks out on the plate.
     pub fn shown_art_blends(&self, n: &Node) -> bool {
         let mut shows = HashSet::new();
         self.named_art_blends(n, &mut shows) || shows.iter().any(|shown| self.art_blends(shown))
     }
 
-    /// Whether the art that `n` shows by name blends, as far as the instance or the placed document
-    /// tells by itself. When it is false, `shows` gets the symbols and brushes whose art can make it
-    /// true.
+    /// Whether the art that `n` shows by name blends, as far as `n` or the file it places tells by
+    /// itself. When it is false, `shows` gets the symbols, brushes and mounted files whose art can make
+    /// it true.
     fn named_art_blends(&self, n: &Node, shows: &mut HashSet<Shown>) -> bool {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
@@ -128,8 +156,15 @@ impl SymbolBoxes<'_> {
                 shows.insert(Shown::Symbol(symbol.clone()));
             }
             NodeKind::Text(t) => shows.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|g| Shown::Symbol(g.symbol.clone()))),
+            NodeKind::PlacedDocument(p) if self.doc.prepared_placement(&p.key) => {
+                shows.insert(Shown::Mounted(p.key.clone()));
+            }
             NodeKind::PlacedDocument(p) => return self.placed_art_blends(p),
             _ => {}
+        }
+        // Such a stroke blends its brush art with the plate whatever its opacity.
+        if self.brush_plate && brushed_strokes(n).any(|s| s.overprint) {
+            return true;
         }
         shows.extend(open_brushed_strokes(n).filter_map(shown_brush));
         false
@@ -143,24 +178,34 @@ impl SymbolBoxes<'_> {
         painted.any(|s| shown_brush(s).is_some_and(|brush| self.art_blends(&brush)))
     }
 
-    /// Whether blending in the art of the file placed as `p` reaches the art below it. Exact drawing,
-    /// raster export's too, and the PDF and SVG writers draw that art straight onto the page. The
-    /// bitmap that shows a placed document on screen is a picture of its own, in which that art blends
-    /// with nothing below it: a group around it draws the same picture whatever the answer is.
+    /// Whether blending in the art of the file placed as `p`, which this document has not mounted,
+    /// reaches the art below it. Exact drawing, raster export's too, and the PDF and SVG writers draw
+    /// that art straight onto the page. The bitmap that shows a placed document on screen is a picture
+    /// of its own, in which that art blends with nothing below it: a group around it draws the same
+    /// picture whatever the answer is.
     fn placed_art_blends(&self, p: &PlacedDocument) -> bool {
         self.reads_files.set(true);
         let read = p.art_read(Some(self.doc)).0;
-        // A file that a document prepared for output could not read draws nothing.
-        let not_read = !self.doc.prepared_placement(&p.key)
-            && read.as_ref().is_none_or(|read| read.preview)
-            && self.doc.images.contains_key(&p.key);
+        let not_read = read.as_ref().is_none_or(|read| read.preview) && self.doc.images.contains_key(&p.key);
         not_read
             || read.is_some_and(|read| {
                 self.in_file(&read.doc, None, |file| {
                     let mut shows = HashSet::new();
-                    file.root_blends(&read.art, &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
+                    file.root_blends(&file.darkened(&read.art), &mut shows) || shows.iter().any(|shown| file.art_blends(shown))
                 })
             })
+    }
+
+    /// `art`, which this document holds, as it is drawn: in the boxes of a placed file that count
+    /// overprints ([`Self::with_darkened_files`]), with those that Discard White Overprint in the
+    /// file's Document Setup leaves drawn with Darken.
+    fn darkened<'n>(&self, art: &'n Arc<Node>) -> Cow<'n, Arc<Node>> {
+        if self.file_depth == 0 || !self.darkens_files || !art.has_overprint() {
+            return Cow::Borrowed(art);
+        }
+        let mut art = art.clone();
+        darken_overprints(&mut art, &DiscardWhite::of(self.doc), &self.doc.images);
+        Cow::Owned(art)
     }
 
     /// `answer` in the boxes of `doc`, the document of a file placed in this one, or false for a file
@@ -171,7 +216,7 @@ impl SymbolBoxes<'_> {
         if self.file_depth >= MAX_DEPTH {
             return false;
         }
-        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned));
+        let key = (Arc::as_ptr(doc) as usize, self.file_depth, brush.map(str::to_owned), self.darkened_overprints());
         let revision = reads_revision();
         let holds = |at: Option<u64>| at.is_none_or(|at| at == revision);
         let known = FILE_ANSWERS.with_borrow(|kept| kept.get(&key).filter(|(_, at, _)| holds(*at)).map(|(_, _, blends)| *blends));
@@ -179,7 +224,8 @@ impl SymbolBoxes<'_> {
             return blends;
         }
         let _reads = doc.use_prepared_placed_reads();
-        let mut file = doc.symbol_boxes();
+        let mut file = doc.symbol_boxes().with_darkened_files(self.darkens_files);
+        file.brush_plate |= self.brush_plate;
         file.file_depth = self.file_depth + 1;
         let blends = answer(&file);
         let at = file.reads_files.get().then_some(revision);
@@ -193,20 +239,20 @@ impl SymbolBoxes<'_> {
     /// Whether the overrides of instance `inst` of the symbol named `name` add a blend mode to its art.
     fn overrides_blend(&self, inst: &Node, name: &str) -> bool {
         let overrides = &inst.extras().symbol_overrides;
-        !overrides.is_empty() && self.symbol_art(name).is_some_and(|art| crate::symbol_overrides::adds_blend(art, overrides))
+        let Some(art) = self.symbol_art(name).filter(|_| !overrides.is_empty()) else { return false };
+        crate::symbol_overrides::adds_blend(&self.darkened(art), overrides)
     }
 
-    /// Whether blending in the art of `shown`, or in the art of the symbols and brushes that art shows
-    /// at any depth, reaches the art below an object that shows it, the overrides of an instance left
-    /// out. The art of each symbol and brush is searched once for these boxes, however much art shows
-    /// it and also when symbols hold each other or a brush draws itself.
+    /// Whether blending in the art of `shown`, or in the art of the symbols, brushes and mounted files
+    /// that art shows at any depth, reaches the art below an object that shows it, the overrides of an
+    /// instance left out. The art of each of them is searched once for these boxes, however much art
+    /// shows it and also when symbols hold each other or a brush draws itself.
     fn art_blends(&self, shown: &Shown) -> bool {
         self.note(Reads::Symbols);
         if let Some(known) = self.blending.borrow().get(shown) {
             return *known;
         }
-        // The symbols and brushes reached so far, those whose art shows each of them, and those that
-        // blend.
+        // What is reached so far, the ones whose art shows each of them, and those that blend.
         let mut found: HashMap<Shown, bool> = HashMap::new();
         let mut shown_in: HashMap<Shown, Vec<Shown>> = HashMap::new();
         let mut blending = Vec::new();
@@ -227,7 +273,7 @@ impl SymbolBoxes<'_> {
                 to_search.push(inner);
             }
         }
-        // A symbol or brush whose art shows one that blends does too.
+        // Art that shows one that blends does too.
         while let Some(shown) = blending.pop() {
             blending.extend(shown_in.remove(&shown).unwrap_or_default());
             found.insert(shown, true);
@@ -237,15 +283,17 @@ impl SymbolBoxes<'_> {
         blends
     }
 
-    /// Whether the art of `shown` blends by itself. When it is false, `shows` holds the symbols and
-    /// brushes whose art can make it true.
+    /// Whether the art of `shown` blends by itself. When it is false, `shows` holds the symbols,
+    /// brushes and mounted files whose art can make it true.
     fn search(&self, shown: &Shown, shows: &mut HashSet<Shown>) -> bool {
         match shown {
-            Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(art, shows)),
+            Shown::Symbol(name) => self.symbol_art(name).is_some_and(|art| self.root_blends(&self.darkened(art), shows)),
+            // A mounted file that could not be read draws nothing.
+            Shown::Mounted(key) => self.doc.mounted_file_art(key, self.darkens_files).is_some_and(|art| self.root_blends(&art, shows)),
             Shown::Brush(name) => {
                 let blends = brush_art(self.doc, name).iter().any(|art| self.root_blends(art, shows));
                 // The strokes in brush art are drawn without their own brushes.
-                shows.retain(|shown| matches!(shown, Shown::Symbol(_)));
+                shows.retain(|shown| matches!(shown, Shown::Symbol(_) | Shown::Mounted(_)));
                 blends
             }
             Shown::FileBrush(key, name) => {
@@ -267,8 +315,8 @@ impl SymbolBoxes<'_> {
     }
 
     /// [`Node::blends_through`] of `n`, an object of art shown by name, with the overrides of the
-    /// instances and the placed documents in it. When it is false, `shows` holds the symbols and
-    /// brushes whose art can make it true.
+    /// instances and the placed documents in it. When it is false, `shows` holds the symbols, brushes
+    /// and mounted files whose art can make it true.
     fn own_art_blends(&self, n: &Node, shows: &mut HashSet<Shown>) -> bool {
         #[cfg(test)]
         OBJECTS_SEARCHED.with(|c| c.set(c.get() + 1));
@@ -710,6 +758,99 @@ mod tests {
             let many = group(&mut d, vec![n; 200]);
             let boxes = d.symbol_boxes();
             assert_eq!(searched(|| assert!(!many.blends_through_in(&boxes))), 3, "the group and its squares");
+        }
+    }
+
+    /// The overprints in a file, those in its symbols included, count in boxes that draw them with
+    /// Darken, but for a white that the file's Discard White Overprint knocks out. The answers of
+    /// other boxes stay apart.
+    #[test]
+    fn overprints_in_a_file_count_in_boxes_that_darken_them() {
+        for (what, cyan, discards, blends) in [
+            ("cyan", 0.5, true, true),
+            ("cyan in a symbol", 0.5, true, true),
+            ("cyan from an override", 0.5, true, true),
+            ("white", 0.0, false, true),
+            ("discarded white", 0.0, true, false),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut file = Document::new(10.0, 10.0);
+            file.setup.discard_white_overprint = discards;
+            let mut art = square(&mut file, BlendMode::Normal);
+            let paint = Paint::solid(Color::cmyk(cyan, 0.0, 0.0, 0.0));
+            let from_override = what == "cyan from an override";
+            let fill = art.appearance.fill_mut().unwrap();
+            (fill.paint, fill.overprint) = (if from_override { Paint::None } else { paint.clone() }, true);
+            if from_override || what == "cyan in a symbol" {
+                symbol(&mut file, "Mark", vec![art]);
+                art = instance(&mut file, "Mark");
+            }
+            if from_override {
+                art.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![0], fill: Some(paint), ..Default::default() }];
+            }
+            let (p, n) = placed(&mut d, &format!("blending-overprint {what}"));
+            read_as(&p, file, art);
+            let found = [false, true, false].map(|on| n.blends_through_in(&d.symbol_boxes().with_darkened_files(on)));
+            assert_eq!(found, [false, blends, false], "{what}");
+        }
+    }
+
+    /// The art of a file that a document prepared for output has mounted is searched by the names it
+    /// has there, and its brushed strokes draw with the file's brushes.
+    #[test]
+    fn a_mounted_file_is_searched_by_the_names_of_the_document_that_holds_it() {
+        let mount = |key: &str, file: Document, art: Node| {
+            let mut d = Document::new(100.0, 100.0);
+            let (p, n) = placed(&mut d, key);
+            let blob = crate::ImageBlob::new("application/json", key.as_bytes().to_vec());
+            prime(&p, blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 10.0, 10.0)));
+            d.images.insert(p.key.clone(), blob);
+            d.insert(Some(d.layers[0].id), 0, n.clone()).unwrap();
+            let mounted = d.with_placed_art().into_owned();
+            assert!(mounted.mounted_placement(&p).is_some(), "{key}");
+            (mounted, n)
+        };
+
+        let mut file = Document::new(10.0, 10.0);
+        let art = square(&mut file, BlendMode::Multiply);
+        symbol(&mut file, "Mark", vec![art]);
+        let mark = instance(&mut file, "Mark");
+        let (mut mounted, n) = mount("blending-mounted-symbol", file, mark);
+        assert!(n.blends_through_in(&mounted.symbol_boxes()), "the symbol of the file");
+        let plain = square(&mut mounted, BlendMode::Normal);
+        let mark = mounted.symbols.iter_mut().find(|s| s.name.ends_with("/Mark")).unwrap();
+        mark.art = Arc::new(plain);
+        assert!(!n.blends_through_in(&mounted.symbol_boxes()), "the symbol as it is mounted");
+
+        let mut file = Document::new(10.0, 10.0);
+        let art = square(&mut file, BlendMode::Multiply);
+        brush(&mut file, "Brush", "art", &art);
+        let line = brushed(&mut file, "Brush");
+        let (mounted, n) = mount("blending-mounted-brush", file, line);
+        assert!(n.blends_through_in(&mounted.symbol_boxes()), "the brush of the file");
+    }
+
+    /// An overprinting stroke with a brush blends with the print plate it is drawn on, whatever its
+    /// opacity, also in a file placed there. PostScript plates are left out: those pages keep the
+    /// overprint of the stroke.
+    #[test]
+    fn overprinting_brushed_strokes_blend_through_on_a_plate() {
+        use crate::BrushPlate;
+        for (n, (opacity, overprint)) in [(1.0, true), (0.5, true), (1.0, false), (0.5, false)].into_iter().enumerate() {
+            let mut d = Document::new(100.0, 100.0);
+            let art = square(&mut d, BlendMode::Normal);
+            brush(&mut d, "Brush", "art", &art);
+            let mut line = brushed(&mut d, "Brush");
+            let stroke = line.appearance.stroke_mut().unwrap();
+            (stroke.opacity, stroke.overprint) = (opacity, overprint);
+            let (p, card) = placed(&mut d, &format!("blending-plate {n}"));
+            read_as(&p, d.clone(), line.clone());
+            let postscript = BrushPlate::postscript(|_| {}, DiscardWhite::new(false), Default::default());
+            for (plate, blends) in [(None, false), (Some(postscript), false), (Some(BrushPlate::new(|_| {}, None)), overprint)] {
+                d.brush_plate = plate;
+                let boxes = d.symbol_boxes();
+                assert_eq!([&line, &card].map(|n| n.blends_through_in(&boxes)), [blends; 2], "opacity {opacity}, overprint {overprint}");
+            }
         }
     }
 }

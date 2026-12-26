@@ -51,7 +51,14 @@ use crate::images::{self, ImageKey};
 
 /// Whether overprinting shows: Overprint Preview, or Separations Preview (which implies it).
 pub(crate) fn overprints(opts: &RenderOptions) -> bool {
-    opts.overprint_preview || opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
+    opts.overprint_preview || separates(opts)
+}
+
+/// Whether Separations Preview shows. It prepares each placed file as it prepares the document
+/// ([`prepare`]), so what a file overprints blends with the art below it
+/// ([`SymbolBoxes::with_darkened_files`](vectorcraft_doc::SymbolBoxes::with_darkened_files)).
+pub(crate) fn separates(opts: &RenderOptions) -> bool {
+    opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
 }
 
 /// Remove spot plates carried over from a document that defined them. The preview panel and the

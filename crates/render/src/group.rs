@@ -514,7 +514,8 @@ impl Renderer {
 
     /// [`Node::blends_through_in`] of `a`, and whether the answer depends on art shown by name. Kept
     /// for a container and for an object that shows such art ([`Self::sweep_blends`]): an answer that
-    /// depends on the art until the symbols, the brushes or the files read change.
+    /// depends on the art until the symbols, the brushes, the files read or the overprints that count
+    /// change.
     fn blends_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> (bool, bool) {
         let mut shows = a.shows_named_art();
         if !shows && !a.is_container() {
@@ -525,8 +526,10 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let kept = self.blends.get(&key).filter(|e| Arc::ptr_eq(&e.0, a)).map(|e| (e.1, e.3.clone()));
         if let Some((blends, inputs)) = kept
-            && inputs.as_ref().is_none_or(|(art, brushes, at)| {
-                *at == reads && std::ptr::eq(brushes.as_ptr(), &*doc.unknown) && art.same_symbols_and_images(&self.doc_inputs(doc))
+            && inputs.as_ref().is_none_or(|(art, brushes, at, overprints)| {
+                (*at, *overprints) == (reads, symbols.darkened_overprints())
+                    && std::ptr::eq(brushes.as_ptr(), &*doc.unknown)
+                    && art.same_symbols_and_images(&self.doc_inputs(doc))
             })
         {
             if let Some(e) = self.blends.get_mut(&key) {
@@ -539,7 +542,7 @@ impl Renderer {
             shows |= c_shows;
             blends
         }) || symbols.shown_art_blends(a);
-        let inputs = shows.then(|| (self.doc_inputs(doc), Shared::downgrade(&doc.unknown), reads));
+        let inputs = shows.then(|| (self.doc_inputs(doc), Shared::downgrade(&doc.unknown), reads, symbols.darkened_overprints()));
         self.blends.insert(key, (a.clone(), blends, self.stamp, inputs));
         (blends, shows)
     }
