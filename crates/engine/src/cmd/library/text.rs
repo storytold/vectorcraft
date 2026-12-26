@@ -7,7 +7,9 @@ use std::borrow::Cow;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{CharStyle, Document, Knockout, Node, NodeId, NodeKind, ParaStyle, TextObject, TextRun};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, Document, Knockout, Node, NodeId, NodeKind, ObjectAttributes, ParaStyle, TextObject, TextRun,
+};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::clipboard::SwatchChoices;
@@ -22,35 +24,179 @@ const NAME_CHARS: usize = 32;
 /// The undo step of text put into type.
 const INLINE_LABEL: &str = "Place Inline";
 
-/// What `library.add` answers when a text item leaves an object's look behind.
-pub(super) const LOSES_LOOK: &str =
-    "The text was added without its object's effects, transparency, fills and strokes. Add it as a graphic to keep them.";
-
-/// Whether type object `n`, or a group or layer around one, has a look that a text item does not keep.
-fn has_look(n: &Node) -> bool {
-    let type_path = matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|a| !a.items.is_empty()));
-    let look = &n.appearance;
-    let transparency = n.opacity != 1.0
+/// Whether `n` or any of its paint rows has transparency settings.
+fn has_transparency(n: &Node) -> bool {
+    n.opacity != 1.0
         || n.blend != BlendMode::Normal
         || n.isolate
         || n.knockout != Knockout::Neutral
         || n.knockout_shape
-        || n.extras().mask.is_some();
-    type_path || transparency || !look.items.is_empty() || !look.effects.is_empty()
+        || n.extras().mask.is_some()
+        || paint_rows(n).any(|i| i.opacity() != 1.0 || i.blend() != BlendMode::Normal)
 }
 
-/// Whether `n` is on a perspective plane or has attributes of its own (a URL, a note, an image map,
-/// SVG events), which a text item does not keep.
-fn has_attributes(n: &Node) -> bool {
-    n.extras().perspective.is_some() || n.extras().attrs.is_some()
+/// The appearances of `n` itself and of its type path or area frame.
+fn appearances(n: &Node) -> impl Iterator<Item = &Appearance> {
+    let path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(path)
 }
 
-/// The type `library.add` adds, and whether it leaves a look of its object behind ([`has_look`]):
+/// The fills and strokes in those appearances.
+fn paint_rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+    appearances(n).flat_map(|a| a.items.iter())
+}
+
+/// The type of `n` when it is area type with wrap shapes.
+fn wrapped_type(n: &Node) -> Option<&TextObject> {
+    match &n.kind {
+        NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::text::TextKind::Area { .. }) && !t.wrap.is_empty() => Some(t),
+        _ => None,
+    }
+}
+
+/// Whether wrap shapes move the lines of the text in `frames` (its type object, or the frames of the
+/// threaded text in order) in a frame, or its words from one frame to another.
+fn flows_around(doc: &Document, frames: &[&Node]) -> bool {
+    frames.iter().any(|n| has_wrapped_lines(n)) || moves_words_between(doc, frames)
+}
+
+/// Whether the wrap shapes of the frames of a threaded text push some of its words into other frames.
+/// The whole text flows again without the shapes, in the fonts reflow measures it in. When that moves
+/// words, it flows again with them, and only a split that comes out as the document has it counts: a
+/// file can bring a text split where no wrap shape splits it.
+fn moves_words_between(doc: &Document, frames: &[&Node]) -> bool {
+    if frames.len() < 2 || !frames.iter().any(|n| wrapped_type(n).is_some()) {
+        return false;
+    }
+    // Where each frame's part of the text ends in it.
+    let split = |d: &Document| -> Vec<usize> {
+        let mut end = 0;
+        let parts = frames.iter().filter_map(|n| text_in(d, n.id).ok().flatten());
+        parts
+            .map(|t| {
+                end += edit::runs_len(&t.runs);
+                end
+            })
+            .collect()
+    };
+    let flowed = |keep_wrap: bool| {
+        let mut again = doc.clone();
+        for n in frames {
+            // A frame reached for a change counts as changed, so its text flows again.
+            if let Some(NodeKind::Text(t)) = again.node_mut(n.id).map(|n| &mut n.kind)
+                && !keep_wrap
+            {
+                t.wrap.clear();
+            }
+        }
+        super::super::fileio::reflow_threads_keeping_file_fonts(doc, &mut again);
+        split(&again)
+    };
+    let (held, plain) = (split(doc), flowed(false));
+    held != plain && held.iter().zip(&plain).zip(flowed(true)).any(|((held, plain), wrapped)| *held == wrapped && held != plain)
+}
+
+/// Whether removing resolved wrap shapes moves the lines of area type.
+fn has_wrapped_lines(n: &Node) -> bool {
+    let Some(t) = wrapped_type(n) else { return false };
+    let lines = |t: &TextObject| {
+        vectorcraft_text::layout(FontDb::global(), t).lines.iter().map(|l| (l.start, l.end, l.x0, l.x1, l.baseline, l.region)).collect::<Vec<_>>()
+    };
+    let wrapped = lines(t);
+    let mut plain = t.clone();
+    plain.wrap.clear();
+    wrapped != lines(&plain)
+}
+
+/// How to tell whether a text has something a text item does not keep.
+enum Has {
+    /// From one of its type objects, or a group or layer around one.
+    Object(fn(&Node) -> bool),
+    /// From all of its frames in the document, in order.
+    Text(fn(&Document, &[&Node]) -> bool),
+}
+
+/// All that a text item does not keep, in the words of a message. Attributes are a URL, a note, an
+/// image map, SVG events and the like.
+const LOSSES: [(&str, Has); 9] = [
+    ("effects", Has::Object(|n| appearances(n).any(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())))),
+    ("transparency", Has::Object(has_transparency)),
+    ("fills", Has::Object(|n| paint_rows(n).any(AppearanceItem::is_fill))),
+    ("strokes", Has::Object(|n| paint_rows(n).any(|i| !i.is_fill()))),
+    ("perspective", Has::Object(|n| n.extras().perspective.is_some())),
+    ("flow around wrap objects", Has::Text(flows_around)),
+    ("text wrap", Has::Object(|n| n.extras().wrap.is_some())),
+    ("slice options", Has::Object(|n| n.extras().slice.is_some())),
+    ("attributes (such as a URL or note)", Has::Object(|n| n.extras().attrs.as_deref().is_some_and(|attrs| *attrs != ObjectAttributes::default()))),
+];
+
+/// The names of all that a text item does not keep, as `library.add` and Save list them.
+pub const TEXT_ITEM_LOSSES: [&str; LOSSES.len()] = {
+    let mut names = [""; LOSSES.len()];
+    let mut i = 0;
+    while i < names.len() {
+        names[i] = LOSSES[i].0;
+        i += 1;
+    }
+    names
+};
+
+/// Which of the [`LOSSES`] `nodes` have: the type objects of a text, in the order of its frames, with
+/// or without the groups and layers around them.
+fn left_behind(doc: &Document, nodes: &[&Node]) -> Vec<&'static str> {
+    let _fonts = (!doc.composite_fonts.is_empty()).then(|| FontDb::global().lend_document_composite_fonts(&doc.composite_fonts));
+    let frames: Vec<&Node> = nodes.iter().copied().filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+    let lost = |has: &Has| match has {
+        Has::Object(has) => nodes.iter().any(|n| has(n)),
+        Has::Text(has) => has(doc, &frames),
+    };
+    LOSSES.iter().filter(|(_, has)| lost(has)).map(|(name, _)| *name).collect()
+}
+
+/// `parts` as a list in a sentence: "a", "a and b", "a, b and c".
+fn listed(parts: &[&str]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What `library.add` answers when the text item leaves something of its type objects `nodes` behind
+/// ([`left_behind`]). For text in several frames, the warning advises adding all of them as a graphic.
+fn loss_warning(doc: &Document, nodes: &[&Node]) -> Option<String> {
+    let parts = left_behind(doc, nodes);
+    if parts.is_empty() {
+        return None;
+    }
+    let lost = listed(&parts);
+    Some(if parts.contains(&"flow around wrap objects") {
+        if nodes.len() == 1 {
+            format!(
+                "The text item does not keep its object's {lost}. Add it together with the wrap objects as a graphic to keep its look and settings."
+            )
+        } else {
+            format!(
+                "The text item does not keep its object's {lost}. Add all frames of the text together with the wrap objects as a graphic to keep its look and settings."
+            )
+        }
+    } else if nodes.len() == 1 {
+        format!("The text item does not keep its object's {lost}. Add it as a graphic to keep its look and settings.")
+    } else {
+        format!("The text item does not keep its object's {lost}. Add all frames of the text as a graphic to keep its look and settings.")
+    })
+}
+
+/// The type `library.add` adds, and a warning of what it leaves behind of its object ([`loss_warning`]):
 /// the characters the Type tool has selected, as point type, or the type object `ids` or the
 /// selection names (the one being edited at a caret, or with all its characters selected). Several
 /// frames of one threaded text add the whole text in the shape of its first frame. Effects, the
-/// object's own appearance and the paint of a type path stay behind.
-pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryText, bool)> {
+/// object's own appearance and the paint of a type path stay behind, and so do its perspective, text
+/// wrap, flow around wrap objects, slice options and attributes.
+pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryText, Option<String>)> {
     let given = ids_param(p, "ids", cmd)?;
     let editing = if given.is_none() { editing_range(s)? } else { None };
     let story = if editing.is_some() { editing_story(s) } else { vec![] };
@@ -78,7 +224,12 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
             return Err(one());
         }
     }
-    let loses_look = ids.iter().filter_map(|id| doc.node(*id)).any(has_look);
+    // Several frames add the whole text, those of its frames that are not named too.
+    let frames = if ids.len() > 1 { doc.story_of(first) } else { vec![first] };
+    if !ids.iter().all(|id| frames.contains(id)) {
+        return Err(one());
+    }
+    let warning = loss_warning(doc, &frames.iter().filter_map(|id| doc.node(*id)).collect::<Vec<_>>());
     let source = text_in(doc, first)?.ok_or_else(one)?;
     let empty = || bad(cmd, "the type has no characters");
     let picked = editing.filter(|_| story.is_empty()).map(|(_, a, b)| {
@@ -93,10 +244,6 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
             (t, None)
         }
         _ if ids.len() > 1 => {
-            let frames = doc.story_of(first);
-            if !ids.iter().all(|id| frames.contains(id)) {
-                return Err(one());
-            }
             let head = frames.first().copied().unwrap_or(first);
             (threaded_text(doc, head).ok_or_else(empty)?, doc.node(head).and_then(|n| n.name.clone()))
         }
@@ -106,7 +253,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
         return Err(empty());
     }
     let name = item_name(name.as_deref(), &t);
-    Ok((stored_text(doc, t, name, cmd)?, loses_look))
+    Ok((stored_text(doc, t, name, cmd)?, warning))
 }
 
 /// All the text of the thread that starts with frame `head` of `doc`, in the shape of that frame;
@@ -170,20 +317,17 @@ pub(super) fn edited_text(doc: &Document, name: String, warnings: &mut Vec<Strin
     if other || texts.iter().any(|id| !frames.contains(id)) {
         return Err(bad(cmd, "a text item holds one text: delete the other objects, or save the document to a file of its own"));
     }
-    // The text's own look and that of the groups and layers it is in.
+    // The frames of the text with the groups and layers they are in.
     let around: Vec<&Node> = frames.iter().filter_map(|id| doc.ancestry(*id)).flatten().filter_map(|id| doc.node(id)).collect();
-    let look = around.iter().any(|n| has_look(n));
-    let attributes = around.iter().any(|n| has_attributes(n));
+    let lost = left_behind(doc, &around);
     let shown = |n: &Node| n.visible && !matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Layer { printable: false, .. });
     let hidden = !around.iter().all(|n| shown(n));
     let head = frames.first().copied().unwrap_or(first);
     let t = if frames.len() > 1 { threaded_text(doc, head) } else { text_in(doc, head)?.cloned() };
     let t = t.ok_or_else(|| bad(cmd, "the text item has no characters: type some before saving it"))?;
-    if look {
-        warnings.push("the text item does not keep the effects, transparency, fills and strokes of its object, groups and layers".into());
-    }
-    if attributes {
-        warnings.push("the text item does not keep the perspective and attributes, such as a URL or note, of its object, groups and layers".into());
+    if !lost.is_empty() {
+        let lost = listed(&lost);
+        warnings.push(format!("the text item does not keep the {lost} of its object, groups and layers"));
     }
     if hidden {
         warnings.push("the text, which is hidden or does not print in the document, shows and prints as a text item".into());

@@ -12320,8 +12320,8 @@ size and a PNG `thumbnail` in base64; colours with `name`, `hex` and `color`; st
 the panel shows) is meant.
 
 `library.add {library?, kind, ids?, name?, color?, swatch?, group?, before? | after?}` adds from the selection:
-`graphic` (a copy of the objects with the images, symbols, patterns, swatches, styles and brushes they use, as Copy
-takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
+`graphic` (a copy of the objects, stacked as in the document whatever the order of `ids`, with the images, symbols,
+patterns, swatches, styles and brushes they use, as Copy takes them), `fillColor` / `strokeColor` (the first selected object's solid color, else the default one, or `color`;
 named after its swatch, else by its values: hex for RGB, `C=10 M=20 Y=30 K=0` for CMYK, `Gray K=40`, `L=52 a=70 b=-30`),
 `charStyle` / `paraStyle` (the selected text's attributes). For every kind, `name` is trimmed, an item's name is cut to
 256 characters, and a name another item of its kind has gets a number (`Label 2`): refer to the item by the `name` in
@@ -12445,7 +12445,12 @@ panel's + menu runs it, and so does dropping one type object on the panel's item
 the drop, the object is added as a graphic. Several frames of one threaded text add all of its text in the shape of its
 first frame. Anything else, and type without characters, is an error. The object's effects and its own appearance
 (opacity, blend mode, opacity mask, isolated blending and knockout settings, added fills and strokes, the paint of a type
-path) are not kept, and the reply's `warning` says when it had any: add it as a graphic to keep them.
+path), its perspective, flow around wrap objects, text wrap, slice options and attributes (URL, note, image map, SVG events and the like) are not
+kept, and the reply's `warning` names those it had (for several frames, those of every frame of the text). To keep them,
+add the object as a graphic, or add all frames of the text as a graphic if it spans several frames. Flow around wrap objects is named only when
+removing the resolved wrap moves the lines, or moves words from one frame of a threaded text to another; to keep that flow, add the wrap objects with the text as a graphic.
+When a file ends a frame of a threaded text early and a wrap object moves words out of a later frame, the `warning` can leave out this flow until the text is edited,
+so its absence does not show that the item keeps the flow of such a text.
 The item is named `name`; without it, after the object, else after the first line that shows something, up to 32 characters, else `Text`. A part of the object's characters is named after its own first line, also when the object has a name.
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
@@ -12472,8 +12477,8 @@ its thumbnail is drawn again (→ `{library, kind: "text", item, name, warnings}
 writes nothing. The document has to hold one text: one type object, or the frames of one threaded text. Guides, empty type
 objects, groups and layers around it are left out; any other object, a second text, and a document in which no type has
 characters, is an error that leaves
-the item as it was. `warnings` says when effects, transparency, fills, strokes, perspective or attributes (a URL, note, image map
-or SVG events) of the object, its groups or its layers, or Page Isolated Blending, Page Knockout Group, changed Document
+the item as it was. `warnings` says when effects, transparency, fills, strokes, perspective, flow around wrap objects, text wrap, slice options or attributes (a URL,
+note, image map, SVG events and the like) of the object, its groups or its layers, or Page Isolated Blending, Page Knockout Group, changed Document
 Raster Effects Settings, variables and data sets of the document, are not kept, and when hidden or non-printing text shows and prints as a text item. After a rename in the library, Save writes the item under its new name. When another
 program changed, renamed or deleted the item in the library's file, Save is an error: the library shows what the file has, and the
 document stays open with its changes as one that was never saved. As for a graphic, another program's change to only the item's
