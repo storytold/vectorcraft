@@ -1200,6 +1200,7 @@ fn the_moved_image_of_a_stroke_is_marked_when_an_effect_cuts_to_its_outline() {
         (vec![feather(), rasterize(json!({}))], true, true),
         (vec![rasterize(json!({})), turn(), hidden], true, false),
         (vec![rasterize(json!({})), turn(), feather()], false, false),
+        (vec![rasterize(json!({})), turn(), rasterize(json!({"clippingMask": true}))], false, false),
         (vec![rasterize(json!({"clippingMask": true})), turn(), feather()], false, false),
     ];
     for (own, moves, cuts) in cases {
