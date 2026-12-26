@@ -507,9 +507,9 @@ const INSIDE: &[(&str, &str)] = &[
     // The text classes and their enumerations.
     (
         "",
-        "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
-         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
-         TextFrames TextOrientation TextRange TextType Words",
+        "CaseChangeType CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
+         TextFrame TextFrames TextOrientation TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -518,25 +518,25 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints kind lines matrix matrix= nextFrame nextFrame= opticalAlignment \
+         flowLinksHorizontally flowLinksHorizontally= \
+         insertionPoints kind lines matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
-         rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textSelection \
-         textSelection= words",
+         rowGutter= spacing spacing= startTValue startTValue= story textPath textPath= textRange textRanges textSelection words",
     ),
     ("TextRange.", "prototype"),
     (
         "TextRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes characterOffset \
-         characterOffset= characterStyles characters constructor contents contents= deSelect deSelect= \
-         duplicate duplicate= end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes characterOffset \
+         characterOffset= characterStyles characters constructor contents contents= deSelect \
+         duplicate end end= fillColor fillColor= firstLineIndent firstLineIndent= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= \
          getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength horizontalScale \
          horizontalScale= insertionPoints justification justification= kerning kerning= leading leading= \
-         leftIndent leftIndent= length length= lines move move= paragraphAttributes paragraphStyles \
-         paragraphs parent remove rightIndent rightIndent= rotation rotation= select select= size size= spaceAfter spaceAfter= \
+         leftIndent leftIndent= length length= lines move paragraphAttributes paragraphStyles \
+         paragraphs parent remove rightIndent rightIndent= rotation rotation= select size size= spaceAfter spaceAfter= \
          spaceBefore spaceBefore= start start= story strikeThrough strikeThrough= strokeColor strokeColor= \
          strokeWeight strokeWeight= textFont textFont= textRanges \
-         textSelection textSelection= tracking tracking= typename underline underline= verticalScale \
+         textSelection tracking tracking= typename underline underline= verticalScale \
          verticalScale= words",
     ),
     ("Characters.", "prototype"),
@@ -592,7 +592,9 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFonts.prototype.", "constructor getByName index length parent typename"),
     ("TextFont.", "prototype"),
     ("TextFont.prototype.", "constructor family name parent style typename"),
+    ("CaseChangeType.", "LOWERCASE SENTENCECASE TITLECASE UPPERCASE"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextAntialias.", "CRISP NONE SHARP STRONG"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
     ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),
@@ -602,19 +604,19 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "Story.prototype.",
         "characters constructor insertionPoints length lines paragraphs parent textFrames textRange \
-         textRanges textSelection textSelection= typename words",
+         textRanges textSelection typename words",
     ),
     ("StoryRange.", "prototype"),
     (
         "StoryRange.prototype.",
-        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo changeCaseTo= characterAttributes \
+        "autoLeading autoLeading= baselineShift baselineShift= changeCaseTo characterAttributes \
          characterAttributes= characterOffset characterOffset= characterStyles characterStyles= characters constructor \
-         contents contents= deSelect deSelect= duplicate duplicate= end end= fillColor fillColor= getLocalCharOverridesJSON \
+         contents contents= deSelect duplicate end end= fillColor fillColor= getLocalCharOverridesJSON \
          getLocalCharOverridesJSON= getLocalParaOverridesJSON getLocalParaOverridesJSON= getParagraphLength getTextRunLength \
          getTextRunLength= horizontalScale horizontalScale= insertionPoints kerning kerning= leading leading= \
-         length length= lines move move= paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
-         paragraphs parent remove rotation rotation= select select= size size= start start= story strikeThrough \
-         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection textSelection= tracking tracking= typename \
+         length length= lines move paragraphAttributes paragraphAttributes= paragraphStyles paragraphStyles= \
+         paragraphs parent remove rotation rotation= select size size= start start= story strikeThrough \
+         strikeThrough= strokeColor strokeColor= strokeWeight strokeWeight= textFont textFont= textRanges textSelection tracking tracking= typename \
          underline underline= verticalScale verticalScale= words",
     ),
     ("StoryCharacters.", "prototype"),

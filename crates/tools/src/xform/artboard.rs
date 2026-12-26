@@ -45,6 +45,7 @@ use vectorcraft_doc::{ArtboardSide, NodeId, OrientedBox};
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
 use crate::guides::{DrawSnap, Leave, PIXEL_ALIGNED, PointSnap, ShownTargets, Targets};
+use crate::select::{past_box, past_mark};
 use crate::{Action, Cursor, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +75,8 @@ enum Drag {
     Create {
         start: Point,
         cur: Point,
+        /// The pointer before snapping: the size label shows beside it.
+        raw: Point,
         /// A Shift-press inside an artboard (its index and the pressed point): released without
         /// being dragged, it toggles that artboard.
         toggle: Option<(usize, Point)>,
@@ -708,7 +711,7 @@ impl Tool for ArtboardTool {
                     match cx.doc.artboard_at(p) {
                         Some(i) => {
                             let start = self.draw.press(cx, p, &[], None);
-                            self.drag = Some(Drag::Create { start, cur: start, toggle: Some((i, p)) });
+                            self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: Some((i, p)) });
                         }
                         None => self.drag = Some(Drag::Marquee { start: p, cur: p }),
                     }
@@ -727,8 +730,8 @@ impl Tool for ArtboardTool {
                     self.drag = Some(Drag::Move { index: i, many, start: p, rect: a.rect, began: false, copy: false });
                 } else {
                     self.others.clear();
-                    let p = self.draw.press(cx, p, &[], None);
-                    self.drag = Some(Drag::Create { start: p, cur: p, toggle: None });
+                    let start = self.draw.press(cx, p, &[], None);
+                    self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: None });
                 }
                 vec![]
             }
@@ -828,7 +831,7 @@ impl Tool for ArtboardTool {
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
                 let cur = self.draw.drag(cx, p, Some(&Leave::diagonal(start, false)));
-                self.drag = Some(Drag::Create { start, cur, toggle });
+                self.drag = Some(Drag::Create { start, cur, raw: p, toggle });
                 vec![]
             }
             (PointerKind::Drag, Some(Drag::Marquee { start, .. })) => {
@@ -983,12 +986,12 @@ impl Tool for ArtboardTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = vec![];
-        if let Some(Drag::Create { start, cur, .. }) = self.drag {
+        if let Some(Drag::Create { start, cur, raw, .. }) = self.drag {
             o.extend_from_slice(self.draw.guides());
             let r = Rect::from_points(start, cur);
             o.push(Overlay::Marquee(r));
             if cx.measurement_labels {
-                o.push(Overlay::Measure { p: cur + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: cx.size_label(r.width(), r.height()) });
+                o.push(Overlay::Measure { p: past_mark(cx, raw), text: cx.size_label(r.width(), r.height()) });
             }
             return o;
         }
@@ -1018,10 +1021,7 @@ impl Tool for ArtboardTool {
         let at = Point::new(r.x0 - cx.tol(8.0), r.y0 - cx.tol(4.0));
         o.push(Overlay::Label { p: at, text: format!("{:02} - {}", self.active + 1, ab.name), color: BLUE });
         if let (Some(Drag::Resize { began: true, .. }), true) = (self.drag, cx.transform_tools_guides) {
-            o.push(Overlay::Measure {
-                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: cx.size_label(r.width(), r.height()),
-            });
+            o.push(Overlay::Measure { p: past_box(cx, r), text: cx.size_label(r.width(), r.height()) });
         }
         if self.drag.is_some() {
             o.extend(self.guides.iter().cloned());

@@ -5162,6 +5162,15 @@ effect	Points	Titik
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Font yang dipasang di luar penyimpanan font sudah memakai nama ini. Hapus font tersebut dengan alat font sistem Anda untuk memasang yang ini.
 	Sample Text	Teks Contoh
 @id	fontsBrowse.script	Aksara
+	Browse	Telusuri
+	Category	Kategori
+	Install	Pasang
+	Installed	Terpasang
+	Source	Sumber
+	Sample	Contoh
+@id	fontsPanel.display	Untuk judul
+@id	fontPicker.scriptFilter	Aksara
+@id	fontPicker.classScript	Kaligrafis
 	Search fonts	Cari font
 	Search installed fonts	Cari font terpasang
 	Selected text	Teks terpilih
@@ -5368,7 +5377,7 @@ effect	Regular	Reguler
 	System	Sistem
 	  — substituted by {style}	  — digantikan oleh {style}
 	  — {n} characters from another font	  — {n} karakter dari font lain
-	All Scripts	Semua skrip
+	All Scripts	Semua aksara
 	Any Kind	Jenis apa pun
 	Font Technology	Teknologi font
 font-technology	Variable	Variabel

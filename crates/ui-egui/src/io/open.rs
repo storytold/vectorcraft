@@ -88,11 +88,7 @@ fn open_bytes_with(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Opt
     // drawing (DXF Import Options), a text file (Text Import Options, unless `p` gives `text`) and
     // a PSD file with several layers or with slices (PSD Import Options), unless `p` says how its
     // layers come in.
-    if crate::dialogs::import_pdf::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::dxf_import::offer(app, name, bytes, path.clone(), None)
-        || crate::dialogs::text_import::offer_open(app, name, bytes, path.clone(), p)
-        || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, name, bytes, path.clone(), None))
-    {
+    if dialogs::import_opens::offer(app, name, bytes, path.as_deref(), p) {
         return Ok(Value::Null);
     }
     open_document(app, name, bytes, path, p)
@@ -236,6 +232,15 @@ pub(crate) fn caller_notes_recent(name: &str) -> bool {
 /// before writing over it), else the first note, and keeps the notes in that order for its hover.
 /// A line about the document's linked files comes before the notes ([`show_opened`]).
 pub(crate) fn opened(app: &mut VectorcraftApp, r: &Value) {
+    report_opened(app, r);
+    // Last: a closed document read again moves from the tab `r` names to its old place.
+    if let Some(index) = r["index"].as_u64().and_then(|i| usize::try_from(i).ok()) {
+        crate::closed_docs::opened(app, index);
+    }
+}
+
+/// [`opened`] without the closed documents: one made from a template's file is not the template read again.
+pub(crate) fn report_opened(app: &mut VectorcraftApp, r: &Value) {
     follow_opened(app, r);
     let notes = open_notes(app, r);
     crate::dialogs::missing_links::after_open(app, r, notes);
@@ -264,13 +269,14 @@ fn follow_opened(app: &mut VectorcraftApp, r: &Value) {
 }
 
 /// Whether the file `path` (`canonical`: its resolved form) is being read to open. A file that waits
-/// for its profile question, asked or queued, is being read too. One read as a template is not: it
-/// opens as another document.
+/// for its profile question or its import options, asked or queued, is being read too. One read as a
+/// template is not: it opens as another document.
 fn being_read(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> bool {
     let same = |open: &str| same_file(Path::new(open), Path::new(path), canonical);
     app.opening.pending.iter().any(|p| !p.template && same(&p.path))
         || app.opening.converting.iter().any(|c| c.opens() && c.path.as_deref().is_some_and(same))
         || dialogs::profile_mismatch::waits_for(app, same)
+        || dialogs::import_opens::waits_for(app, same)
 }
 
 /// Opens the document at `path`, or shows it when it is open, for a program that answers no
@@ -981,7 +987,7 @@ fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: O
 
 /// The tab of the document opened from the file `path` (`canonical`: its resolved form, made once
 /// by the caller); of several, the active one if it is among them.
-fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
+pub(crate) fn document_index_for_path(app: &VectorcraftApp, path: &str, canonical: Option<&Path>) -> Option<usize> {
     app.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical))
 }
 
@@ -1048,6 +1054,11 @@ pub fn open_path_with(app: &mut VectorcraftApp, path: &str, params: &Value) -> R
 /// first) is decoded off the UI thread ([`crate::opening::start`]).
 pub(crate) fn open_file(app: &mut VectorcraftApp, path: &str, background: bool) -> Result<Value, String> {
     open_file_with(app, path, background, &Value::Null)
+}
+
+/// Whether the file at `path` is being read to open ([`being_read`]).
+pub(crate) fn being_opened(app: &VectorcraftApp, path: &str) -> bool {
+    being_read(app, path, std::fs::canonicalize(path).ok().as_deref())
 }
 
 /// [`open_file`], a document opening with `document.open`'s params `p`.
@@ -1127,11 +1138,7 @@ fn open_file_with(app: &mut VectorcraftApp, path: &str, background: bool, p: &Va
         // A PDF with several pages or a password, a DXF drawing, a text file, or a PSD file with
         // several layers or with slices asks first, as at once. It goes on the recent files once
         // its options are confirmed and it opens.
-        if crate::dialogs::import_pdf::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::dxf_import::offer(app, path, &bytes, Some(path.to_string()), None)
-            || crate::dialogs::text_import::offer_open(app, path, &bytes, Some(path.to_string()), p)
-            || (p.get("layers").is_none() && crate::dialogs::psd_import::offer(app, path, &bytes, Some(path.to_string()), None))
-        {
+        if dialogs::import_opens::offer(app, path, &bytes, Some(path), p) {
             return Ok(Value::Null);
         }
         let params = crate::dialogs::import_pdf::with_preferred_text_as(app, Value::Null);
@@ -1316,7 +1323,7 @@ fn new_from_path(app: &mut VectorcraftApp, path: &str, background: bool) -> Resu
 
 fn open_template(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<&str>) -> Result<Value, String> {
     let r = fileio::open_template(&mut app.session, name, bytes, path).map_err(|e| e.to_string())?;
-    opened(app, &r);
+    report_opened(app, &r);
     Ok(r)
 }
 

@@ -83,6 +83,9 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "window.control" => app.ui.control_bar,
         "window.helpBar" => app.ui.help_bar,
         "window.documentBar" => crate::workspaces::document_bar_on(&app.ui),
+        crate::application_frame::FRAME => app.ui.application_frame,
+        // With the frame on, the bar is part of the window.
+        crate::application_frame::BAR => app.ui.application_frame || app.ui.application_bar,
         "view.statusBarShow" => p.get("show").and_then(Value::as_str) == Some(app.ui.status_bar_show.param()),
         "window.control.dock" => p.get("edge").and_then(Value::as_str) == Some(crate::chrome::control_bar_placement(&app.ui)),
         "window.control.options" => p
@@ -160,12 +163,13 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     })
 }
 
-/// Menu slots that are left out while they have nothing to show (unused saved views, recent files,
+/// Menu slots that are left out while they have nothing to show (unused saved views, recent files, closed documents,
 /// User Defined swatch and graphic style libraries).
 pub(super) fn hidden_when_disabled(id: &str) -> bool {
     id.starts_with("view.goto")
         || saved_selection_slot(id).is_some()
         || id.starts_with("file.openRecent")
+        || crate::closed_docs::is_slot(id)
         || id.starts_with(crate::panels::swatches::USER_SLOT)
         || id.starts_with(crate::panels::graphic_styles::USER_SLOT)
         || id.starts_with(crate::panels::symbols::USER_SLOT)
@@ -415,6 +419,9 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
     }
+    if let Some(why) = crate::application_frame::off_reason(app, id) {
+        return Some(Some(why.to_string()));
+    }
     // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
     // selected or on the clipboard ([`crate::canvas::value_box::menu_takes`]).
     if crate::canvas::value_box::menu_takes(app, id) {
@@ -535,14 +542,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         | "view.lastArtboard"
         | "type.findFont"
         | "ui.bulletsAndNumbering" => document_shown() || app.session.active().is_none(),
-        "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
+        "view.rotateToSelection" | crate::addons::arrange::ZOOM | crate::font_studio::add_art::CMD => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
         }
         crate::dialogs::compare_fonts::CMD => {
             document_shown() && !app.ui.presenting() && vectorcraft_engine::cmd::comparefonts::selected_text(&app.session).is_some()
         }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
-        "file.clearRecent" => !app.ui.recent_files.is_empty(),
+        id if id == crate::closed_docs::LAST || crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).is_some(),
+        "file.clearRecent" => !app.ui.recent_files.is_empty() || !app.session.closed_documents().is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
         id if id.starts_with("type.recentFont") => {
             document_shown() && id["type.recentFont".len()..].parse::<usize>().is_ok_and(|n| n >= 1 && n <= app.recent_fonts().len())

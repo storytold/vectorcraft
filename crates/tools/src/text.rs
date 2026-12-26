@@ -43,7 +43,7 @@ use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::text::TypeStyles;
-use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::{NodeId, NodeKind, QuoteContext, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
@@ -215,9 +215,23 @@ struct HistoryState {
     anchor: usize,
     goal_x: Option<f64>,
     known: Option<(NodeId, String)>,
+    look: Option<SeenLook>,
     edits: Vec<OwnEdit>,
     stepped: bool,
     preedit: Option<Preedit>,
+}
+
+/// A story's look ([`TypeTool::story_look`]) and the document revision it was taken at.
+type SeenLook = ((u64, u64), u64);
+
+/// Hashes what is written to it, so that a value's `Debug` text is hashed without being kept.
+struct HashWriter(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.0, s.as_bytes());
+        Ok(())
+    }
 }
 
 /// How many undo steps [`TypeTool::edits`] keeps.
@@ -326,12 +340,26 @@ pub struct TypeTool {
     /// The copied type that a paste of its plain text brings with its formatting (the `copy`
     /// option).
     clipboard: TypeFragment,
+    /// The copied type is the clipboard's and uses resources the document may lack (`clipboard` in
+    /// the `copy` option): `text.paste` pastes it, which adds them.
+    from_clipboard: bool,
+    /// The `text.paste` the tool asked for, until it has run ([`Tool::notify`]).
+    pasting: Option<Pasting>,
+    /// Where the edit was before the `text.paste` that just ran, until the tool has been told where
+    /// the edit went ([`PASTE_FOLLOWED`]).
+    pasted_from: Option<EditPlace>,
+    /// The pastes whose caret followed the text into another frame of the story, oldest first: where
+    /// the edit was before each and where it went, so that Undo and Redo move it between the two.
+    followed: Vec<(EditPlace, EditPlace)>,
     /// The list typed characters last started (`text.startList`), so that after Undo puts them back
     /// the caret goes on after them, and after Redo it goes back.
     listed: Option<TypedList>,
     /// The edited object's plain text as the tool last left or saw it, so that after Undo or Redo
     /// the caret goes to the end of the span the step changed.
     known: Option<(NodeId, String)>,
+    /// How the edited story looked after the last Undo, Redo, command or paste into another frame, while
+    /// `followed` has a paste. `None` once the tool has edited the text after that.
+    look: Option<SeenLook>,
     /// The tool's own last undo steps, oldest first.
     edits: Vec<OwnEdit>,
     /// The command that ran was Undo or Redo ([`TypeTool::after_history_step`]).
@@ -345,6 +373,41 @@ pub struct TypeTool {
     /// The other frames' layouts the last overlays drew ([`FrameLayouts`]): each overlays call
     /// keeps only the frames it draws.
     frames: Mutex<FrameLayouts>,
+}
+
+/// The command that pastes the clipboard's characters with their resources, and what the tool is
+/// told once it has run.
+const PASTE: &str = "text.paste";
+
+/// What the tool is told after [`PASTE`], once the engine has moved the edit to the frame that the
+/// pasted text ends in.
+const PASTE_FOLLOWED: &str = "text.pasteFollowed";
+
+/// What the tool is told right before [`PASTE`] runs, with what was typed before it in the document.
+const PASTE_STARTS: &str = "text.pasteStarts";
+
+/// Copied type on its way into the edited object through `text.paste`.
+struct Pasting {
+    id: NodeId,
+    /// The object's plain text before the paste.
+    text: String,
+    /// The hash of the story's text and formatting before the paste ([`TypeTool::story_look`]).
+    look: u64,
+    /// Where the replaced text ends.
+    end: usize,
+    /// Where the pasted text ends.
+    caret: usize,
+}
+
+/// Where the tool edited: the object, the caret, and the object's text.
+#[derive(Clone, Copy)]
+struct EditPlace {
+    id: NodeId,
+    caret: usize,
+    /// The hash of the object's plain text then.
+    text: u64,
+    /// The hash of the whole story's text and formatting then ([`TypeTool::story_look`]).
+    look: u64,
 }
 
 /// How far (screen px) inside area type's frame, or on the characters' side of a path, a port still
@@ -504,23 +567,23 @@ impl TypeTool {
             return None;
         }
         // Use Typographer's Quotes (Document Setup): a typed straight quote becomes the document's
-        // opening or closing quote, by the character before it. A `”` typed alone (the macOS Serbian
-        // Cyrillic layout's only double quote) becomes the opening quote where one opens, and stays
-        // `”` where one closes.
+        // opening or closing quote, or an apostrophe, by the characters around it. A `”` typed alone
+        // (the macOS Serbian Cyrillic layout's only double quote) becomes the opening quote where one
+        // opens, and stays `”` where one closes.
         let setup = &cx.doc.setup;
         if setup.typographers_quotes {
             let mut chars = s.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 if matches!(c, '"' | '\'') {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    return Some(setup.quotes.apply(&s, &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    return Some(setup.quotes.apply(&s, &mut before, next));
                 }
                 if cx.typed_from_keyboard
                     && let Some(q) = Quotes::typed_as_straight(c)
                 {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    if setup.quotes.opens_after(prev) {
-                        return Some(setup.quotes.apply(&q.to_string(), &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    if before.opens {
+                        return Some(setup.quotes.apply(&q.to_string(), &mut before, next));
                     }
                 }
             }
@@ -528,24 +591,50 @@ impl TypeTool {
         Some(s)
     }
 
-    /// The character just before byte `at` in the edited plain text, walked run by run (the quote
-    /// direction needs one character, not a copy of the whole text).
-    fn char_before(&self, cx: &ToolContext, at: usize) -> Option<char> {
-        let segments = self.plain_segments(cx)?;
-        let mut acc = 0usize;
-        let mut prev = None;
-        for segment in &segments {
-            let end = acc + segment.len();
-            if at <= acc {
-                break;
-            }
-            let local = at.min(end).saturating_sub(acc);
-            if let Some((_, c)) = segment.char_indices().take_while(|(i, _)| *i < local).last() {
-                prev = Some(c);
-            }
-            acc = end;
+    /// Where the closing single quote before the selection starts, when `s`, typed over the
+    /// selection, begins with a letter that makes it an apostrophe
+    /// ([`Quotes::closed_as_apostrophe`]) and takes the quote's look.
+    fn apostrophe_before(&self, cx: &ToolContext, s: &str) -> Option<usize> {
+        let setup = &cx.doc.setup;
+        if !cx.typed_from_keyboard || !setup.typographers_quotes {
+            return None;
         }
-        prev
+        let (quotes, typed) = (&setup.quotes, s.chars().next());
+        // With these quotes and this character no letter before the quote makes an apostrophe, so the
+        // text is not read.
+        if !quotes.closed_as_apostrophe(Some('a'), quotes.single[1], typed) {
+            return None;
+        }
+        let [before, Some(quote)] = self.chars_around(cx).0.chars else { return None };
+        if !quotes.closed_as_apostrophe(before, quote, typed) {
+            return None;
+        }
+        let t = self.current(cx)?;
+        // An edit from elsewhere can leave the selection past the end of a text that is now shorter.
+        let len = edit::runs_len(&t.runs);
+        let (start, end) = self.sel();
+        let (start, end) = (start.min(len), end.min(len));
+        // A selection that starts inside the quote is edited from before it, so the quote stays.
+        let at = start.checked_sub(quote.len_utf8()).filter(|&at| t.plain_text().get(at..start).is_some_and(|c| c.starts_with(quote)))?;
+        let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
+        (look(at) == look(start)).then_some(at)
+    }
+
+    /// The edited plain text before the selection, as a quote typed there sees it, and the character
+    /// after the selection, read run by run without copying the text.
+    fn chars_around(&self, cx: &ToolContext) -> (QuoteContext, Option<char>) {
+        let (start, end) = self.sel();
+        let mut before = QuoteContext::default();
+        let mut at = 0usize;
+        for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
+            if at < start {
+                cx.doc.setup.quotes.read(c, &mut before);
+            } else if at >= end {
+                return (before, Some(c));
+            }
+            at += c.len_utf8();
+        }
+        (before, None)
     }
 
     /// The edited object as it currently is (with the typing session's runs). A session the
@@ -617,6 +706,13 @@ impl TypeTool {
     /// Replace the selection with `insert` (or with the copied type `styled`) inside the typing
     /// session.
     fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
+        self.replace_after(cx, None, insert, styled)
+    }
+
+    /// [`Self::replace`], where the quote from byte `quote` to the selection
+    /// ([`Self::apostrophe_before`]) first becomes `’`. That is an edit of its own, so ruby that
+    /// ends with the quote does not grow over the inserted text.
+    fn replace_after(&mut self, cx: &ToolContext, quote: Option<usize>, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
         let pending = cx.deferred_text_preview.then(|| self.current(cx)).flatten();
         let Some(t) = pending.as_ref().or_else(|| Self::text(cx, id)) else {
@@ -637,26 +733,31 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         let mut ty = self.typing.take().unwrap_or_else(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
-        let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
-        ty.touch(a, b, len);
+        let (mut a, mut b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
+        ty.touch(quote.map_or(a, |q| q.min(a)), b, len);
         // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let styles = TypeStyles::of(cx.doc);
+        if let Some(quote) = quote {
+            let selected = b - a;
+            a = edit::replace_plain(&mut after, quote, a, "’", &styles);
+            b = a + selected;
+        }
         let around = edit::ParagraphEdit::of(&after, a, b);
         let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
-                // The last paragraph goes on in the next frame of the story, unless the session
-                // removes that frame's text.
-                let next = if ty.clear.is_empty() { cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-                let continues = next.and_then(|f| Self::text(cx, f)).is_some_and(|n| n.first_para_continues);
+                // The last paragraph goes on in the later frames of the story whose text the
+                // session does not remove.
+                let later = cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter(|f| !ty.clear.contains(f));
+                let continues = vectorcraft_text::thread::joins_later(later.filter_map(|f| Self::text(cx, f)));
                 edit::paste_range(&mut after, a, b, &f, continues)
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
-        let styles = TypeStyles::of(cx.doc);
         around.follow(&mut after, caret, plain, &styles);
         self.caret = caret;
         self.anchor = caret;
@@ -676,6 +777,114 @@ impl TypeTool {
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
+    }
+
+    /// Replace the selection with the clipboard's characters and add the resources they use to the
+    /// document (`text.paste`), as an undo step of its own. The caret and the selection stay where
+    /// they are until the command has run ([`Self::pasted`]), so a paste that fails keeps them.
+    fn paste_with_resources(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return self.replace(cx, "", None) };
+        let text = t.plain_text();
+        let (start, end) = self.sel();
+        let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
+        let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
+        let mut out = self.commit();
+        // What was typed before goes into the document first, and [`PASTE_STARTS`] takes the look then.
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, look: 0, end });
+        out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
+        out.push(Action::Notify(PASTE.into()));
+        out
+    }
+
+    /// `text.paste` put copied type into the edited object: the caret goes after it.
+    fn pasted(&mut self, cx: &ToolContext) {
+        let Some(paste) = self.pasting.take().filter(|p| self.editing == Some(p.id)) else { return };
+        let id = paste.id;
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        self.caret = edit::floor_char(&text, paste.caret);
+        self.anchor = self.caret;
+        self.story.clear();
+        self.goal_x = None;
+        self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text), look: paste.look });
+        if text == paste.text {
+            (self.known, self.look) = (Some((id, text)), None);
+        } else {
+            self.note_edit(true, id, (&paste.text, paste.end), (&text, self.caret));
+        }
+    }
+
+    /// `text.paste` is about to run: the story looks now as Undo of it leaves it.
+    fn paste_starts(&mut self, cx: &ToolContext) {
+        if let Some(paste) = &mut self.pasting {
+            paste.look = Self::story_look(cx, paste.id);
+        }
+    }
+
+    /// The edit is in the frame that the text pasted last ends in: when that is another frame than
+    /// the one pasted into, note it. A paste that left the story as it was made no step to note.
+    fn paste_followed(&mut self, cx: &ToolContext) {
+        let (Some(from), Some(id)) = (self.pasted_from.take(), self.editing) else { return };
+        if id == from.id {
+            return self.note_look(cx);
+        }
+        let Some(text) = Self::text(cx, id).map(|t| text_hash(&t.plain_text())) else { return };
+        let look = Self::story_look(cx, id);
+        if look != from.look {
+            if self.followed.len() >= OWN_EDITS_MAX {
+                self.followed.remove(0);
+            }
+            self.followed.push((from, EditPlace { id, caret: self.caret, text, look }));
+        }
+        self.remember(cx);
+    }
+
+    /// After Undo of a paste whose caret followed the text into another frame, the edit goes back to
+    /// the frame pasted into, and after Redo to the other frame → whether it did. The text and the
+    /// formatting of the story before and after the step tell which paste it was, so another step, such
+    /// as a style given to the pasted text, leaves the edit where it is.
+    fn follow_step(&mut self, cx: &ToolContext, undo: bool) -> bool {
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else { return false };
+        let Some((_, was)) = self.look else { return false };
+        let now = Self::story_look(cx, id);
+        let step = self.followed.iter().rfind(|(from, to)| {
+            let (left, entered) = if undo { (to, from) } else { (from, to) };
+            left.id == id && left.look == was && entered.look == now
+        });
+        let Some((from, to)) = step.copied() else { return false };
+        let entered = if undo { from } else { to };
+        if !Self::is_selected(cx, entered.id) {
+            return false;
+        }
+        if let Some(e) = self.edits.iter_mut().rfind(|e| e.done == undo && e.id == from.id && e.before == from.text) {
+            e.done = !undo;
+        }
+        self.start_editing(entered.id, entered.caret);
+        self.remember(cx);
+        true
+    }
+
+    /// The hash of the text and formatting of the story `id` belongs to: each frame's runs, ruby and
+    /// paragraph styles.
+    fn story_look(cx: &ToolContext, id: NodeId) -> u64 {
+        use std::fmt::Write as _;
+        use std::hash::Hasher as _;
+        let frames: Vec<_> = cx.doc.story_of(id).into_iter().map(|f| Self::text(cx, f).map(|t| (&t.runs, &t.ruby, &t.para, &t.paras))).collect();
+        let mut out = HashWriter(Default::default());
+        // A `HashWriter` takes every write.
+        let _ = write!(out, "{frames:?}");
+        out.0.finish()
+    }
+
+    /// Whether `id` or a group or layer that holds it is selected.
+    fn is_selected(cx: &ToolContext, id: NodeId) -> bool {
+        let mut at = Some(id).filter(|i| cx.doc.node(*i).is_some());
+        while let Some(i) = at {
+            if cx.selection.contains(i) {
+                return true;
+            }
+            at = cx.doc.parent_of(i);
+        }
+        false
     }
 
     /// The copied type as the edited object stores it: at the object's scale, linked only to
@@ -781,7 +990,7 @@ impl TypeTool {
         self.editing = Some(id);
         self.fresh = None;
         self.listed = None;
-        self.known = None;
+        (self.known, self.look) = (None, None);
         self.caret = caret;
         self.anchor = caret;
         self.story.clear();
@@ -821,6 +1030,18 @@ impl TypeTool {
     /// Note the edited object's text as it is in the document now.
     fn remember(&mut self, cx: &ToolContext) {
         self.known = self.editing.and_then(|id| Some((id, Self::text(cx, id)?.plain_text())));
+        self.note_look(cx);
+    }
+
+    /// Note how the edited story looks in the document now, while a paste is there to follow.
+    fn note_look(&mut self, cx: &ToolContext) {
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else {
+            self.look = None;
+            return;
+        };
+        if self.look.is_none_or(|(revision, _)| revision != cx.revision) {
+            self.look = Some((cx.revision, Self::story_look(cx, id)));
+        }
     }
 
     /// After a command from outside the tool: unless it was Undo or Redo, a command that changed
@@ -859,6 +1080,7 @@ impl TypeTool {
             _ => self.push_edit(e),
         }
         self.known = Some((id, after.0.to_string()));
+        self.look = None;
     }
 
     fn push_edit(&mut self, e: OwnEdit) {
@@ -870,12 +1092,16 @@ impl TypeTool {
 
     /// After Undo or Redo, the caret goes to the end of the span the step changed in the edited
     /// text, with nothing selected. A step that leaves the text as it was (a formatting change)
-    /// leaves the caret and the selection where they are, within the text.
+    /// leaves the caret and the selection where they are, within the text. A paste that moved the
+    /// edit to another frame moves it back ([`Self::follow_step`]).
     fn after_history_step(&mut self, cx: &ToolContext, undo: bool) {
         self.stepped = true;
         self.story.clear();
         // The marked text of an IME was in the text before the step.
         self.preedit = None;
+        if self.follow_step(cx, undo) {
+            return;
+        }
         let Some(id) = self.editing else { return };
         let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
         match self.known.take() {
@@ -909,6 +1135,7 @@ impl TypeTool {
             }
         }
         self.known = Some((id, text));
+        self.note_look(cx);
     }
 
     /// The edited text was laid out again in the fonts now, which is no undo step (a threaded story
@@ -947,6 +1174,7 @@ impl TypeTool {
                 anchor: self.anchor,
                 goal_x: self.goal_x,
                 known: self.known.clone(),
+                look: self.look,
                 edits: self.edits.clone(),
                 stepped: self.stepped,
                 preedit: self.preedit.clone(),
@@ -965,7 +1193,7 @@ impl TypeTool {
                         self.start_editing(id, s.caret);
                     }
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
-                    (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
+                    (self.known, self.look, self.edits, self.stepped, self.preedit) = (s.known, s.look, s.edits, s.stepped, s.preedit);
                 }
             }
             _ => {}

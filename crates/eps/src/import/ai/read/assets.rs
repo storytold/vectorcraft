@@ -41,6 +41,8 @@ struct Record {
 #[derive(Debug, Default)]
 pub(super) struct Assets {
     records: Vec<Record>,
+    /// The ids that the records list, all together.
+    listed: HashSet<u64>,
     /// The objects with each `artId`.
     ids: HashMap<u64, Vec<NodeId>>,
     tagged: usize,
@@ -76,7 +78,7 @@ impl Reader<'_> {
             cut |= arts.entries.len() > MAX_ARTS;
             // An id listed twice is the same art: it is looked up once.
             let mut seen = HashSet::new();
-            let arts = arts
+            let arts: Vec<u64> = arts
                 .entries
                 .iter()
                 .take(MAX_ARTS)
@@ -84,11 +86,18 @@ impl Reader<'_> {
                 .filter_map(|(k, _)| k.as_deref()?.trim().parse::<f64>().ok().and_then(id_of))
                 .filter(|id| seen.insert(*id))
                 .collect();
+            self.assets.listed.extend(&arts);
             self.assets.records.push(Record { key: key.clone().unwrap_or_default(), name, arts });
         }
         if cut {
             self.warn(CUT);
         }
+    }
+
+    /// Whether an asset lists the `artId` that an object's dictionary `o` has, or may: no collection
+    /// has been read yet, and one can follow the art.
+    pub(super) fn asset_may_list(&self, o: &Obj) -> bool {
+        o.nums("artId").first().copied().and_then(id_of).is_some_and(|id| !self.assets.present || self.assets.listed.contains(&id))
     }
 
     /// The `artId` an object's dictionary `o` gives the last object (not a layer).
@@ -171,8 +180,13 @@ mod tests {
             })
             .collect();
         let record = |key: &str, name: &str| Record { key: key.into(), name: name.into(), arts: vec![7] };
-        let found =
-            Assets { records: vec![record("1", "A"), record("2", "B")], ids: HashMap::from([(7, objects.clone())]), tagged: 3, present: true };
+        let found = Assets {
+            records: vec![record("1", "A"), record("2", "B")],
+            listed: HashSet::from([7]),
+            ids: HashMap::from([(7, objects.clone())]),
+            tagged: 3,
+            present: true,
+        };
         let members = |doc: &Document| doc.assets.iter().map(|a| (a.name.clone(), a.nodes.clone())).collect::<Vec<_>>();
         let mut whole = doc.clone();
         assert!(!apply_within(&mut whole, &found, &HashSet::new(), 6));
@@ -199,6 +213,7 @@ mod tests {
         let record = |key: &str, arts: &[u64]| Record { key: key.into(), name: key.into(), arts: arts.to_vec() };
         let found = Assets {
             records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1])],
+            listed: HashSet::from([1, 2, 3]),
             ids: HashMap::from([(1, there.clone()), (2, gone), (3, vec![waiting])]),
             tagged: 24,
             present: true,

@@ -23,8 +23,16 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
 /// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
-/// through run.
+/// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Alt alone types characters (Option on macOS), so it counts with the plain keys. So does a chord with AltGr held.
+    if let Some(right_alt) = &app.canvas.typed_first_text
+        && fired.source == FireSource::Key
+        && fired.phase != FirePhase::Release
+        && (!(fired.mods.cmd || fired.mods.ctrl) || fired.mods.alt && right_alt.as_ctrl_alt && right_alt.held_at(fired.place))
+    {
+        return;
+    }
     // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
     // hold of its key.
     if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
@@ -230,6 +238,47 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
 }
 
+/// The right Alt key during one pass.
+#[derive(Clone, Debug)]
+pub(crate) struct RightAlt {
+    /// Whether a chord with Ctrl and Alt may be AltGr's. A browser on Windows reports AltGr as Ctrl and Alt held, with
+    /// the right Alt key down. A desktop window reports AltGr as no modifier.
+    pub(crate) as_ctrl_alt: bool,
+    /// Its presses (`true`) and releases, each with its place among the pass's events.
+    pub(crate) changes: Vec<(usize, bool)>,
+    /// Whether it was down after them.
+    pub(crate) down_after: bool,
+}
+
+impl RightAlt {
+    /// The key during the running pass.
+    pub(crate) fn in_pass(ctx: &egui::Context) -> RightAlt {
+        let change = |(place, event): (usize, egui::Event)| match event {
+            egui::Event::Key { physical_key: Some(egui::Key::AltRight), pressed, .. } => Some((place, pressed)),
+            _ => None,
+        };
+        RightAlt {
+            as_ctrl_alt: cfg!(target_arch = "wasm32") && !crate::keymap::platform().is_mac(),
+            changes: keys::pass_events(ctx).into_iter().filter_map(change).collect(),
+            down_after: ctx.input(|i| i.key_down(egui::Key::AltRight)),
+        }
+    }
+
+    /// Whether the key was down at `chord_place` among the pass's events, or at the pass's end without a place.
+    pub(crate) fn held_at(&self, chord_place: Option<usize>) -> bool {
+        let mut held = None;
+        for (place, pressed) in &self.changes {
+            if chord_place.is_none_or(|at| *place < at) {
+                held = Some(*pressed);
+            } else {
+                // The first press or release after the chord tells what the key was before it.
+                return held.unwrap_or(!*pressed);
+            }
+        }
+        held.unwrap_or(self.down_after)
+    }
+}
+
 /// A physical release or loss of focus ends the current temporary selection-tool choice.
 pub(crate) fn selection_hold_ended(event: &egui::Event) -> bool {
     match event {
@@ -294,16 +343,18 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     let chord = craft::keymap::Chord::new(Mods::CMD, craft::keymap::Key::Comma);
-    let bound = || {
-        craft::ui::runtime::commands::keymap(ctx)
-            .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
-    };
     if pressed
-        && !bound()
+        && !is_shortcut(ctx, chord)
         && let Err(e) = app.run("edit.preferences", json!({}))
     {
         app.status(e);
     }
+}
+
+/// Whether a command's shortcut has `chord` wherever the focus is, in the shortcut set in use.
+pub(crate) fn is_shortcut(ctx: &egui::Context, chord: craft::keymap::Chord) -> bool {
+    craft::ui::runtime::commands::keymap(ctx)
+        .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to

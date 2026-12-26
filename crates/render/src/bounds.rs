@@ -40,17 +40,19 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// [`effect_bounds`] of `n` for an export's crop: type in it, in the symbols and live objects it
 /// shows too, is measured by the outlines of its letters and their strokes. [`effect_bounds`] keeps
-/// the layout box of type with room for the longest miters its strokes can have. `None` when `n`
-/// draws only blank type.
+/// the layout box of type with room for the longest miters its strokes can have. The brush art of the
+/// objects in a blend, envelope or repeat is measured by what it paints, where [`effect_bounds`] leaves
+/// room for the farthest it could reach. `None` when `n` draws only blank type.
 pub fn export_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    if !fx::export_measures_letters(symbols, n) {
+    let _brushes = BrushOwners::name();
+    if !fx::export_measures_paint(symbols, n) {
         return effect_bounds(symbols, n);
     }
     match &n.kind {
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
             if !fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) && n.extras().shaper.is_none() =>
         {
-            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c)))
+            fx::sharing_live_brushes(|| children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, export_bounds(symbols, c))))
         }
         _ => fx::export_cull_bounds(symbols, n),
     }
@@ -255,7 +257,8 @@ pub(crate) fn painted_result_held(doc: &Document, n: &Arc<Node>, renderer: Optio
     {
         return art.clone();
     }
-    let art = painted_result_arc(doc, n);
+    let (art, solids) = crate::effects::counting_three_d_members(|| painted_result_arc(doc, n));
+    r.stats.three_d_built += solids;
     if !Arc::ptr_eq(n, &art) {
         r.pass_result_art.insert(key, (n.clone(), art.clone()));
     }
@@ -270,7 +273,7 @@ fn painted_result_arc(doc: &Document, n: &Arc<Node>) -> Arc<Node> {
     {
         return n.clone();
     }
-    let evaluated = crate::effects::evaluate_container(Some(doc), n);
+    let evaluated = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), n));
     let source = evaluated.as_ref().unwrap_or(n);
     let skip = usize::from(source.extras().shaper.is_some());
     let Some(children) = source.children() else { return n.clone() };
@@ -323,7 +326,7 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
         // Bake those effects while their reference geometry is intact, before pruning descendants.
         if (in_result || operations.contains(&art.id))
             && crate::effects::has_geometry(&art.appearance.effects)
-            && let Some(evaluated) = crate::effects::evaluate_container(Some(doc), art)
+            && let Some(evaluated) = crate::effects::measuring_three_d_members(|| crate::effects::evaluate_container(Some(doc), art))
         {
             *art = evaluated;
             if needs_result_source(art) {
@@ -357,8 +360,10 @@ pub(crate) fn retain_painted_results(doc: &Document, source: &Node, art: &mut No
 
 /// Bounds of what `n` draws with its own and its members' geometry effects applied and with the
 /// reach of its own and its members' raster effects, measured as [`Node::visual_bounds_with`]
-/// measures art without effects. The brush art of a clipping path, of a blend, envelope or repeat
-/// and of a placed document can reach past it ([`drawn_bounds_with_brush_art`]).
+/// measures art without effects, and type that can draw past that box (miter spikes, underline and
+/// strikethrough bars, letters outside its area or off its path) by its outlines. The brush art of a
+/// clipping path, of a blend, envelope or repeat and of a placed document can reach past it
+/// ([`drawn_bounds_with_brush_art`]).
 pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, drawn_bounds_with)
 }
@@ -415,10 +420,10 @@ pub fn drawn_bounds_with_brush_art(doc: &Document, n: &Node) -> Option<Rect> {
     as_drawn(doc, n, |symbols, n| craft_geom::union_opt(drawn_bounds_with(symbols, n), fx::brush_art_bounds(symbols, n)))
 }
 
-/// For a path or compound path whose own Rasterize effect is followed by Transform effects that
-/// move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform effects
-/// hidden, which the image is made of, and the maps they place the image by, the lowest first
-/// (one per copy, the original's last). The canvas draws the image on its own pixel grid and
+/// For a path, compound path, type or image whose own Rasterize effect is followed by Transform
+/// effects that move or copy the art ([`crate::effects::rasterize_stage`]): `n` with those Transform
+/// effects hidden, which the image is made of, and the maps they place the image by, the lowest
+/// first (one per copy, the original's last). The canvas draws the image on its own pixel grid and
 /// places it, and the room around the art, through each map. `None` for other objects.
 pub fn rasterize_stage(doc: &Document, n: &Node) -> Option<(Node, Vec<craft_geom::Affine>)> {
     fx::rasterize_stage(doc, n)

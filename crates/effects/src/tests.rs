@@ -15,12 +15,31 @@ mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
+mod tilework;
 mod transformfx;
 mod typereach;
 mod typestroke;
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
+}
+
+/// A path with the id `id` and the effects `effects`.
+fn listed(effects: &[Effect], id: u64) -> Node {
+    let mut n = Node::path(vectorcraft_doc::NodeId(id), square(), vectorcraft_doc::Appearance::default_art());
+    n.appearance.effects = effects.to_vec();
+    n
+}
+
+/// [`crate::rasterize_stage`] of an object with the id `id` and the effects `effects`.
+fn stage_of(effects: &[Effect], id: u64) -> Option<Vec<usize>> {
+    crate::rasterize_stage(&listed(effects, id))
+}
+
+/// [`crate::stage_maps`] of an object with the id `id` and the effects `effects`, whose geometry
+/// `geometry` makes.
+fn places_of(effects: &[Effect], at: &[usize], geometry: &dyn Fn(&[Effect]) -> (PathData, Carry), id: u64) -> Option<Vec<Affine>> {
+    crate::stage_maps(&listed(effects, id), at, geometry)
 }
 
 /// Every image under `n`, in document order (its placement's x).
@@ -169,6 +188,43 @@ fn geometry_effects_are_deterministic() {
     }
 }
 
+/// #14834: with Bevel joins, a live Offset Path that insets a shape with inward corners leaves what
+/// Round joins leave, plus the part between the arc at each of those corners and its flat cut.
+#[test]
+fn a_live_bevel_inset_keeps_a_shape_with_inward_corners() {
+    let corners = [
+        (0.0, 0.0),
+        (50.0, 0.0),
+        (100.0, 90.0),
+        (150.0, 0.0),
+        (200.0, 0.0),
+        (200.0, 200.0),
+        (150.0, 200.0),
+        (150.0, 130.0),
+        (100.0, 190.0),
+        (50.0, 130.0),
+        (50.0, 200.0),
+        (0.0, 200.0),
+    ]
+    .map(Point::from);
+    let letter_m = PathData::single(SubPath::polyline(&corners, true));
+    let area = |p: &PathData| craft_pathops::area(p, craft_geom::FillRule::NonZero);
+    // The angle that the outline turns by at each inward corner.
+    let turns = [2, 7, 9].map(|i| {
+        let (a, b) = ((corners[i] - corners[i - 1]).normalize(), (corners[i + 1] - corners[i]).normalize());
+        a.dot(b).acos()
+    });
+    for d in [11.0, 20.0, 23.0] {
+        let inset = |joins: &str| run("path.offsetPath", json!({"offset": -d, "joins": joins}), &letter_m);
+        let (round, bevel) = (inset("round"), inset("bevel"));
+        // The part of a circle of radius `d` between an arc of `turn` and the arc's chord.
+        let cuts: f64 = turns.iter().map(|turn| d * d / 2.0 * (turn - turn.sin())).sum();
+        let (kept, more) = (area(&round), area(&bevel) - area(&round));
+        assert!(kept > 0.0, "inset by {d}: Round joins leave the shape");
+        assert!(close(more, cuts, 0.02 * cuts), "inset by {d}: Bevel joins leave {more} more than Round joins, not {cuts}");
+    }
+}
+
 /// The effects that symbol art across 9-slice guides draws once around all its cells are raster
 /// effects that do not reshape it.
 #[test]
@@ -307,8 +363,17 @@ fn new_warps_take_the_nets_version() {
 fn transform_copies_and_move() {
     let out = run("distort.transform", json!({"moveH": 20, "copies": 3}), &square());
     assert_eq!(out.subpaths.len(), 4);
-    let b = out.bounds().unwrap();
-    assert!(close(b.x1, 160.0, 1e-9));
+    // The square, then three copies, each 20 to the right of the one before.
+    for (k, copy) in out.subpaths.iter().enumerate() {
+        let want = square().transformed(Affine::translate((20.0 * k as f64, 0.0)));
+        assert_eq!(copy.closed, want.subpaths[0].closed, "copy {k}");
+        let (got, want) = (&copy.anchors, &want.subpaths[0].anchors);
+        assert_eq!(got.len(), want.len(), "copy {k}: {got:?}");
+        for (a, b) in got.iter().zip(want) {
+            let off = [(a.p, b.p), (a.h_in, b.h_in), (a.h_out, b.h_out)].map(|(got, want)| got.distance(want));
+            assert!(off.iter().all(|&d| d < 1e-9), "copy {k}: {a:?} is not {b:?}");
+        }
+    }
     let r = run("distort.transform", json!({"scaleH": 50, "scaleV": 50}), &square()).bounds().unwrap();
     assert!(close(r.width(), 50.0, 1e-9) && close(r.center().x, 50.0, 1e-9));
     let f = run("distort.transform", json!({"reflectX": true, "moveV": 5}), &square()).bounds().unwrap();
@@ -411,6 +476,33 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
     let mut g = Node::group(id, vec![Arc::new(image())]);
     g.appearance.effects.push(fx("distort.transform", json!({"moveH": 70, "copies": 1000})));
     assert_eq!(count(&evaluate_container(None, &g).unwrap()), 1001);
+}
+
+/// The art of an image's linked opacity mask is moved only for the copies that there is room for.
+#[test]
+fn the_mask_of_an_image_is_not_copied_without_room() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room};
+    use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+
+    use crate::distort::MASKS_MOVED;
+    let mut image = (*warp_test_image(1)).clone();
+    let mask = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    image.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    let copied = |room: usize| {
+        let mut art = Node::group(NodeId(9), vec![Arc::new(image.clone())]);
+        MASKS_MOVED.set(0);
+        let ((), made) = with_copy_room(room, || crate::reshape::transform_placed_within(&mut art, Affine::translate((70.0, 0.0)), 3, 100));
+        let mut xs = vec![];
+        image_xs(&art, &mut xs);
+        (xs.len(), MASKS_MOVED.get(), made)
+    };
+    // Each copy holds the 4 anchors of the mask.
+    assert_eq!(copied(12), (4, 3, CopiesMade { copied: true, cut: false }));
+    // GUARDS: the mask of the copy that was then refused was moved as well.
+    assert_eq!(copied(4), (2, 1, CopiesMade { copied: true, cut: true }));
+    assert_eq!(copied(0), (1, 0, CopiesMade { copied: false, cut: true }));
 }
 
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
@@ -1880,6 +1972,30 @@ fn zigzag_ridge_count_and_amplitude() {
     assert_eq!(out.anchor_count(), 4 * 5);
     let b = out.bounds().unwrap();
     assert!(b.width() > 100.0 && b.width() <= 120.0 + 1e-6, "{b:?}");
+    // A ridge at each corner and four between, a fifth of the side apart, each 10 out and across the side from the
+    // one before. A ridge of the side points straight out, and one of a corner halfway between its two sides.
+    let corners: Vec<Point> = square().subpaths[0].anchors.iter().map(|a| a.p).collect();
+    let ridges: Vec<Point> = out.subpaths[0].anchors.iter().map(|a| a.p).collect();
+    // Square to a side, to the same hand of each.
+    let normal = |side: usize| {
+        let along = (corners[(side + 1) % 4] - corners[side % 4]).normalize();
+        craft_geom::Vec2::new(-along.y, along.x)
+    };
+    for side in 0..4 {
+        let (from, to) = (corners[side], corners[(side + 1) % 4]);
+        let along = (to - from).normalize();
+        // From the ridge of the first corner to the one of the next.
+        let off: Vec<_> = (0..=5).map(|j| ridges[(side * 5 + j) % ridges.len()] - from.lerp(to, j as f64 / 5.0)).collect();
+        assert!(off.iter().all(|v| close(v.hypot(), 10.0, 1e-3)), "side {side}: {off:?}");
+        assert!(off[1..5].iter().all(|v| close(v.dot(along), 0.0, 1e-3)), "side {side}: {off:?}");
+        // As far out of the side as out of the one it meets there, or as far in. The other diagonal of the corner goes
+        // out of one side and into the other.
+        for (corner, beside) in [(off[0], side + 3), (off[5], side + 1)] {
+            let (out_of_side, out_of_beside) = (corner.dot(normal(side)), corner.dot(normal(beside)));
+            assert!(close(out_of_side.abs(), 50f64.sqrt(), 1e-3) && close(out_of_side, out_of_beside, 1e-3), "side {side}: {corner:?} in {off:?}");
+        }
+        assert!(off.windows(2).all(|pair| pair[0].dot(pair[1]) < 0.0), "side {side}: {off:?}");
+    }
 }
 
 #[test]
@@ -2735,6 +2851,36 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
     }
 }
 
+/// A part whose columns or rows lie where an `f64` no longer tells one from the next is still read
+/// a column and a row at a time: one raster pixel over four image pixels takes their average.
+#[test]
+fn rasterize_compose_reads_a_part_far_from_the_corner() {
+    const FAR: usize = 1 << 53;
+    let r = match raster_effects(&[fx(RASTERIZE, json!({}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    let (far, long) = (FAR as f64, (FAR + 4) as f64);
+    let image = [[0; 4], [80; 4], [160; 4], [240; 4]].concat();
+    for (name, to_doc, size, at, whole) in [
+        ("columns", Affine::new([4.0, 0.0, 0.0, 1.0, far, 0.0]), (4, 1), (FAR, 0), (Rect::new(0.0, 0.0, long, 1.0), FAR + 4, 1)),
+        ("rows", Affine::new([1.0, 0.0, 0.0, 4.0, 0.0, far]), (1, 4), (0, FAR), (Rect::new(0.0, 0.0, 1.0, long), 1, FAR + 4)),
+    ] {
+        let space = PixelSpace {
+            to_doc,
+            px: 1.0,
+            center: Point::new(0.5, 0.5),
+            size: craft_geom::Vec2::new(1.0, 1.0),
+            channels: pixel::Channels::Rgb,
+            line: 1.0,
+            extent: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let mut data = vec![7; 4];
+        r.compose_part(&mut data, 1, 1, 0, &space, &image, size, at, whole);
+        assert_eq!(data, [120; 4], "{name}");
+    }
+}
+
 /// Bitmap on a transparent background, made from the art drawn at the view's zoom: each image pixel
 /// is black or clear where it is at least a raster pixel wide, and a wider raster pixel shows the
 /// black that covers it.
@@ -2851,6 +2997,46 @@ fn free_distort_identity_and_corner_move() {
     let out = run("distort.freeDistort", json!({"corners": [[0, 0], [1.5, 0], [1, 1], [0, 1]]}), &square());
     let b = out.bounds().unwrap();
     assert!(close(b.x1, 150.0, 1e-6), "{b:?}");
+}
+
+/// Free Distort with map `version` 1 moves each anchor and each handle to its place on the bilinear
+/// map of the corners and adds no anchor, on straight sides and curves, in every subpath; without a
+/// version the whole outline follows the map, in pieces.
+#[test]
+fn free_distort_moves_each_point_by_itself_with_map_version_1() {
+    let mut path = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 50.0));
+    path.subpaths.push(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 50.0), Point::new(0.0, 50.0)], true));
+    let corners = json!([[0.1, 0.0], [1.0, -0.2], [1.4, 1.0], [0.0, 1.2]]);
+    let map = |q: Point| {
+        let (u, v) = (q.x / 100.0, q.y / 50.0);
+        let at = |tl: f64, tr: f64, br: f64, bl: f64| (1.0 - v) * ((1.0 - u) * tl + u * tr) + v * ((1.0 - u) * bl + u * br);
+        Point::new(100.0 * at(0.1, 1.0, 1.4, 0.0), 50.0 * at(0.0, -0.2, 1.0, 1.2))
+    };
+    let out = run("distort.freeDistort", json!({"corners": corners, "version": 1}), &path);
+    assert_eq!(out.subpaths.len(), 2);
+    for (got, from) in out.subpaths.iter().zip(&path.subpaths) {
+        assert_eq!((got.anchors.len(), got.closed), (from.anchors.len(), from.closed));
+        for (g, f) in got.anchors.iter().zip(&from.anchors) {
+            for (g, f) in [(g.p, f.p), (g.h_in, f.h_in), (g.h_out, f.h_out)] {
+                assert!(g.distance(map(f)) < 1e-9, "{f:?}: {g:?}, not {:?}", map(f));
+            }
+        }
+    }
+    // The triangle's long side stays a line.
+    assert!(out.subpaths[1].segment_is_line(0));
+    for version in [json!(null), json!(0)] {
+        let bent = run("distort.freeDistort", json!({"corners": corners, "version": version}), &path);
+        assert!(bent.anchor_count() > path.anchor_count(), "version {version}");
+    }
+}
+
+/// A new Free Distort names no map unless one is given, and a map given as a whole float is stored
+/// as the integer.
+#[test]
+fn a_new_free_distort_keeps_the_map_it_is_given() {
+    let version = |p: Value| new_effect("distort.freeDistort", &p).unwrap().params.get("version").cloned();
+    assert_eq!(version(json!({})), None);
+    assert_eq!(version(json!({"version": 1.0})), Some(json!(1)));
 }
 
 #[test]
@@ -3064,6 +3250,131 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     assert_eq!(charged.get(), 200);
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
+}
+
+fn mask_clip_blend() -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+    Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec })
+}
+
+fn linked_mask_with_clip(clip: Node) -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(clipfx::clip_group(100, clip), true)));
+    Node::group(NodeId(202), vec![Arc::new(masked)])
+}
+
+fn assert_projected_mask_clip_region(plain: Node, effected: Node) {
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let region = |art: &Node| {
+        let mask = art.children().unwrap()[0].extras().mask.as_ref().unwrap();
+        crate::clip_outline(&mask.art.children().unwrap()[0]).expect("a clipping region").0
+    };
+    let mut ordinary = linked_mask_with_clip(effected);
+    let mut reserved = ordinary.clone();
+    let mut plain = linked_mask_with_clip(plain);
+    project_leaves(&mut ordinary, &h, None);
+    project_leaves(&mut plain, &h, None);
+    assert!(project_leaves_reserving(&mut reserved, &h, None, &|_| true));
+    let (expected, actual, plain) = (region(&ordinary), region(&reserved), region(&plain));
+    let (p, q) = (expected.bounding_box(), actual.bounding_box());
+    for edge in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1] {
+        assert!(edge.abs() < 1e-3, "{p:?} and {q:?}");
+    }
+    assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+    assert!((expected.area().abs() - plain.area().abs()).abs() > 0.1, "Offset Path changes the clipping region");
+}
+
+#[test]
+fn projecting_a_linked_mask_keeps_live_clipping_effects() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec};
+
+    let tile = Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let mut repeat = RepeatSpec::grid(vec![tile], 20.0, 20.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+    (*rows, *cols) = (2, 2);
+    for plain in [mask_clip_blend(), Node::new(NodeId(5), NodeKind::Repeat(repeat))] {
+        let mut effected = plain.clone();
+        effected.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        assert_projected_mask_clip_region(plain, effected);
+    }
+}
+
+#[test]
+fn projecting_a_linked_mask_charges_its_blend_clipping_region_once() {
+    let mut blend = mask_clip_blend();
+    blend.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let art = linked_mask_with_clip(blend);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    for budget in [10_usize, 11] {
+        let mut projected = art.clone();
+        let remaining = std::cell::Cell::new(budget);
+        let reserve = |nodes| {
+            let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+            remaining.set(left);
+            true
+        };
+        assert_eq!(project_leaves_reserving(&mut projected, &h, None, &reserve), budget == 11);
+        assert_eq!(remaining.get(), 0);
+    }
+}
+
+/// The blend steps that only make a clipping region do not pay for the outlines of the type beside
+/// them, in a Repeat with an effect of its own: each step adds to what the mask is charged.
+#[test]
+fn projecting_a_linked_mask_charges_a_clipping_region_apart_from_outlined_type() {
+    use std::sync::Arc;
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, NodeId, OpacityMask, RepeatKind, RepeatSpec, TextObject};
+
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let charged = |steps: u32, grouped: bool| {
+        let mut clip = mask_clip_blend();
+        let NodeKind::Blend { spec, .. } = &mut clip.kind else { panic!("a blend") };
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(steps);
+        clip.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        let mut source = clipfx::clip_group(100, clip);
+        // Each outlines to a group of three paths, one per run: far more objects than the region has steps.
+        let letters = (0..40).map(|i| {
+            let mut text = TextObject::point(Point::new(0.0, 10.0), "A", CharStyle::default());
+            for red in [0.5, 1.0] {
+                let mut run = text.runs[0].clone();
+                run.style.fill = Paint::solid(Color::rgb(red, 0.0, 0.0));
+                text.runs.push(run);
+            }
+            Arc::new(Node::new(NodeId(300 + i), NodeKind::Text(Box::new(text))))
+        });
+        source.children_mut().unwrap().extend(letters);
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let mut mask = Node::new(NodeId(400), NodeKind::Repeat(repeat));
+        mask.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        if grouped {
+            mask = Node::group(NodeId(401), vec![Arc::new(mask)]);
+        }
+        let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut art = Node::group(NodeId(202), vec![Arc::new(masked)]);
+        let total = std::cell::Cell::new(0_usize);
+        let reserve = |nodes: usize| {
+            total.set(total.get() + nodes);
+            true
+        };
+        assert!(project_leaves_reserving(&mut art, &h, None, &reserve), "in a group: {grouped}");
+        total.get()
+    };
+    for grouped in [false, true] {
+        let (few, many) = (charged(2, grouped), charged(8, grouped));
+        assert!(many >= few + 6, "in a group: {grouped}, {few} with 2 steps and {many} with 8");
+    }
 }
 
 /// A Repeat with an effect of its own in a linked mask is charged as one without, and generating

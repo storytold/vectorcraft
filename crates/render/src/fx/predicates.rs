@@ -157,15 +157,17 @@ pub(crate) fn has_object_fx(n: &Node) -> bool {
 /// Does the measure of `n` keep the hidden objects, guides and template layers in it, which its own
 /// effects read? That of a Shaper group does, and that of an object with a visible geometry,
 /// Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its own visible fills or
-/// strokes.
+/// strokes, other than the one by which Document Setup › Don't Fill Open Paths leaves open subpaths
+/// out of a fill ([`vectorcraft_doc::open_fills::CLOSED_PARTS`]).
 pub(crate) fn keeps_undrawn(n: &Node) -> bool {
+    use vectorcraft_doc::open_fills::is_part_effect;
     n.extras().shaper.is_some()
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_pathfinder(n)
         || effects::has_crop_marks(n)
         || effects::has_revolve(n)
         || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible && !is_part_effect(&e.id)))
 }
 
 /// The alternate-art dispatches other than a group or layer's own container appearance.
@@ -189,12 +191,17 @@ fn object_fx(n: &Node, containers: bool) -> bool {
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
-/// raster effects paints through art made from `n` rather than on its path.
+/// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
+/// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
-    if effects::has_crop_marks(n) || effects::addons::halftone::has_halftone(n) || effects::copies_carry_raster(n) {
+    if effects::has_crop_marks(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::copies_carry_raster(n)
+        || effects::solids_may_carry_raster(n)
+    {
         return false;
     }
-    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n);
+    let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
     on_path || n.appearance.items.iter().take(rows).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
 }
 
@@ -239,9 +246,13 @@ pub(super) fn reads_outside(n: &Node) -> bool {
 }
 
 /// The [`Content::bounds`] of `n`, drawn through its art, under a Rasterize effect: its
-/// [`drawn_bounds`] and the brush art of the objects in it.
+/// [`drawn_bounds`] and the brush art of the objects in it. The image is as large as this box, so
+/// symbol instances are measured as they place their art ([`SymbolBoxes::unmeasured`]). The boxes a
+/// frame culls with ([`SymbolBoxes::quick`]) only estimate a scaled or turned instance, with room for
+/// the miter limit around the strokes in its art.
 pub(super) fn rasterize_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    craft_geom::union_opt(drawn_bounds(symbols, n), brush_art_bounds_before_raster(symbols, n))
+    let drawn = drawn_bounds(&symbols.unmeasured(), n);
+    craft_geom::union_opt(drawn, brush_art_bounds_before_raster(symbols, n))
 }
 
 /// `f` with the content moved by (`dx`, `dy`) document units (a shadow's offset), as an exact

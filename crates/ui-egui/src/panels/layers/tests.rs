@@ -529,6 +529,23 @@ fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row
     assert_eq!(undo_len(&app), before + 1);
 }
 
+/// The lock key pressed while a drag down the eye column runs changes no lock and leaves the drag's rows to its release.
+#[test]
+fn a_key_toggle_during_a_sweep_leaves_the_sweep_its_rows() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let rows = [layer, a, b, a];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a, b], EditEvent::update(id, false));
+    toggle_rows(&mut app, LayerColumn::Lock, &[layer], EditEvent::set(Mixed::Same(false), true, "Lock".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Lock), [false; 4]);
+    assert_eq!(undo_len(&app), before, "the drag is still on");
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::commit(id, Mixed::Same(true), false));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Visibility), [true, false, false, false]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
 #[test]
 fn a_sweep_release_does_not_apply_to_the_next_document() {
     let (mut app, layer, [a, _]) = two_rects();
@@ -895,7 +912,7 @@ fn footer_disables_unavailable_actions_and_enables_valid_targets() {
 }
 
 /// Names object `id` `name`, so its target circle is "Target {name}".
-fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
+pub(super) fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
     app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 
@@ -1614,6 +1631,75 @@ fn panel_menu_collect(app: &VectorcraftApp) -> (serde_json::Value, bool) {
 /// Whether Collect in New Layer in the panel menu is on.
 fn panel_menu_collects(app: &VectorcraftApp) -> bool {
     panel_menu_collect(app).1
+}
+
+/// Whether each entry of the panel menu whose command starts with `prefix` is on, in menu order.
+fn panel_menu_on(app: &VectorcraftApp, prefix: &str) -> Vec<bool> {
+    use craft::ui::menu::PanelRow;
+    use craft::ui::runtime::commands::{CommandState, CommandStates};
+
+    let mut states = CommandStates::default();
+    controls::menu_states(app, &mut states);
+    let commands = controls::menu_rows(app).into_iter().filter_map(|r| match r {
+        PanelRow::Command(c) if c.id.starts_with(prefix) => Some(c),
+        _ => None,
+    });
+    commands.map(|c| states.get(&c).is_some_and(CommandState::is_enabled)).collect()
+}
+
+/// Both Release to Layers entries are on for layers and groups with objects to release. They are off for
+/// individual objects, empty layers, a group that serves as a clipping path, and a layer holding only its clipping path.
+/// Merge Selected is on for a row and another layer, and off when the row is that clipping path or no layer is highlighted.
+/// Reverse Order is on for two objects of one layer, and off when they are in different layers or one is that clipping path.
+#[test]
+fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
+    let highlight = |app: &mut VectorcraftApp, rows: &[NodeId]| {
+        let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        app.session.execute("layer.highlight", &json!({ "ids": ids })).unwrap();
+    };
+    for (row, on) in [(layer, true), (sub, true), (g, true), (a, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    let top = NodeId(app.session.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    highlight(&mut app, &[top]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
+    for (rows, on) in [([g, top], true), ([a, top], true), ([a, g], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    for (rows, on) in [([a, g], true), ([a, c], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.reverse"), [on], "{rows:?}");
+    }
+    // With the group below the other object, the sublayer clips by it.
+    app.session
+        .edit("t", |d, _| {
+            d.move_node(g, Some(sub), 0)?;
+            d.node_mut(sub).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+    for (row, on) in [(g, false), (sub, true), (b, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    for (rows, on) in [([g, top], false), ([a, top], true)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    highlight(&mut app, &[a, g]);
+    assert_eq!(panel_menu_on(&app, "layer.reverse"), [false]);
+
+    app.session
+        .edit("t", |d, _| {
+            d.remove(a)?;
+            Ok(())
+        })
+        .unwrap();
+    highlight(&mut app, &[sub]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
 }
 
 /// Collect in New Layer is on for layers, sublayers, groups and objects, locked and hidden ones included. In isolation

@@ -89,8 +89,11 @@ impl Writer<'_> {
         {
             self.warn("dithered gradients on characters are written without dither");
         }
-        let fill = self.paint(&st.fill, Some(bounds));
+        let (fill, opacity) = self.paint_at_opacity(&st.fill, Some(bounds), 1.0);
         p.push(("fill", fill));
+        if opacity < 1.0 {
+            p.push(("fill-opacity", fmt_num(f64::from(opacity), 3)));
+        }
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
@@ -477,9 +480,30 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             }
             // `<textPath>` has a start offset only: an end bracket, Align to Path and Spacing
-            // keep their look as outlines.
-            if end.is_some() || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
+            // keep their look as outlines. An end bracket that takes the type once round a closed
+            // path draws type that fits as type with no end bracket. Type that overflows it is cut
+            // before the first glyph that ends past the bracket, and starts at the start bracket
+            // also when centered or right-aligned; a reader cuts a `<textPath>` by the glyphs'
+            // middles and aligns the whole text.
+            let once_round = path.is_closed() && t.kind.path_span().is_some_and(|(from, to)| to - from >= 1.0 - 1e-9);
+            if (end.is_some() && (!once_round || lay.overflow)) || t.path_align != vectorcraft_doc::PathAlign::Baseline || t.path_spacing != 0.0 {
                 self.warn("type on a path with an end bracket, Align to Path or Spacing is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // A line that runs on past a closed path's start is outlined, with an end bracket or
+            // without one: an SVG 1.1 reader draws no glyph past the path's end.
+            if once_round && !stays_on_closed_path(path, lay) {
+                self.warn("type on a closed path that runs on past the path's start is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // The `<textPath>` writes a paragraph break as a space, for which the layout leaves no
+            // room: the space moves the type after it and can take it past the path's end. A break
+            // that ends the text moves only a line that is centered or right-aligned.
+            let plain = t.plain_text();
+            let from_end = matches!(t.para_at(0).justify, Justify::Center | Justify::JustifyCenter | Justify::Right | Justify::JustifyRight);
+            let broken = if from_end { plain.as_str() } else { plain.trim_end_matches('\n') };
+            if once_round && broken.contains('\n') {
+                self.warn("type on a closed path with a paragraph break is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // A reader turns each `<textPath>` glyph with the path, as Rainbow does: Skew, 3D
@@ -515,6 +539,16 @@ impl Writer<'_> {
             // Tsume does as well.
             if t.runs.iter().any(|r| r.style.tsume != 0.0) {
                 self.warn("type on a path with Tsume is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Optical kerning is the layout's own: a reader sets the font's. A kerning value replaces it.
+            if t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none()) {
+                self.warn("type on a path with Optical kerning is outlined to keep its look");
+                return self.text_outlines(n, t, lay);
+            }
+            // Whole-point advances are the layout's: a reader sets the font's own widths.
+            if t.system_layout || !t.fractional_widths {
+                self.warn("type on a path with System Layout on or Fractional Widths off is outlined to keep its look");
                 return self.text_outlines(n, t, lay);
             }
             // The font size, which carries the Vertical Scale, widens the characters as well: type
@@ -734,7 +768,10 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
+        let around = self.around_stretch;
+        self.around_stretch *= scale.map_or(1.0, |s| s.stretch);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.around_stretch = around;
         self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
@@ -991,12 +1028,21 @@ impl Writer<'_> {
             }
             _ => from,
         };
-        // A closed path's span runs past its start point; `startOffset` can't, so wrap it. On an
+        // A closed path's span runs past its start point; `startOffset` can't, so it is counted from
+        // the turn the line starts in, and wrapped when the anchor is past that turn. A line that
+        // ends at the path's end keeps its end there, and one that starts there starts at 0. On an
         // open path the tracking can take the anchor past the path's end.
-        let at = if path.is_closed() && !(0.0..=1.0).contains(&at) { at.rem_euclid(1.0) } else { at };
+        let at = if path.is_closed() {
+            let at = at - turns_before(lay, len);
+            if (-SAME_TURN..=1.0 + SAME_TURN).contains(&at) { at.clamp(0.0, 1.0) } else { at.rem_euclid(1.0) }
+        } else {
+            at
+        };
         props.extend(css::transparency(n));
         let a = self.attrs(&props);
-        let offset = fmt_num(at * 100.0, 3);
+        // On a closed path the offset is written as closely as `stays_on_closed_path` judges the
+        // line, so rounding takes no glyph's middle past the path's end.
+        let offset = fmt_num(at * 100.0, if path.is_closed() { 8 } else { 3 });
         if self.tiny() {
             self.warn("SVG Tiny 1.2 has no type on a path: viewers limited to it leave the type out");
         }
@@ -1061,6 +1107,8 @@ fn aligned(st: &CharStyle) -> bool {
 
 #[derive(Clone, Copy)]
 struct StrokeScale {
+    /// How much the group's transform enlarges what is in it.
+    stretch: f64,
     /// How strokes on glyph outlines are outlined. `None` for type scaled evenly to a smaller size,
     /// whose strokes are planned as any others.
     outline_scale: Option<OutlineScale>,
@@ -1084,7 +1132,7 @@ fn stroke_scale(xf: Affine) -> Option<StrokeScale> {
     let scale = a.hypot(c).max(b.hypot(d));
     let scale = if scale.is_finite() { scale } else { 1.0 };
     let outline_scale = (!even || scale > 1.0).then_some(OutlineScale { scale, even });
-    Some(StrokeScale { outline_scale, extra_decimals })
+    Some(StrokeScale { stretch: vectorcraft_doc::image_quad::max_stretch(xf), outline_scale, extra_decimals })
 }
 
 #[cfg(test)]
@@ -1113,6 +1161,34 @@ fn handed<'a>(
     #[cfg(not(test))]
     let _ = (t, again);
     lay
+}
+
+/// Two places on a closed path, as shares of its length, are the same within this.
+const SAME_TURN: f64 = 1e-9;
+
+/// How many whole turns of its closed path, `len` long, lie before the start of the line of type
+/// laid out as `lay`: 1 when its alignment starts it at the path's start again or past it, else 0.
+fn turns_before(lay: &vectorcraft_text::TextLayout, len: f64) -> f64 {
+    lay.path_start.map(|s| (s / len + SAME_TURN).floor()).filter(|n| n.is_finite()).unwrap_or(0.0)
+}
+
+/// Does the line of type laid out as `lay` on the closed path `path` stay between the path's start
+/// and its end, in the turn it starts in? A line that does not runs on past the path's start.
+/// Negative tracking or kerning can take a line past either and back, and can leave a glyph whose
+/// middle is past the path's end an advance that ends before it, so each glyph is looked at.
+fn stays_on_closed_path(path: &PathData, lay: &vectorcraft_text::TextLayout) -> bool {
+    let len = craft_geom::ArcPath::new(path).len();
+    // A path with no length draws no type.
+    let Some(start) = lay.path_start else { return lay.glyphs.is_empty() };
+    let turns = turns_before(lay, len);
+    let on_path = |at: f64| (-SAME_TURN..=1.0 + SAME_TURN).contains(&(at / len - turns));
+    let mut pen = start;
+    on_path(pen)
+        && lay.glyphs.iter().all(|g| {
+            let middle = pen + g.width_start + g.width * 0.5;
+            pen += g.advance;
+            on_path(middle) && on_path(pen)
+        })
 }
 
 /// Does type on a path `t`, laid out as `lay`, hang glyphs outside its brackets? It does when
@@ -1168,7 +1244,7 @@ fn initial_value(k: &str) -> Option<&'static str> {
     Some(match k {
         "font-weight" | "font-style" | "font-stretch" | "font-feature-settings" | "font-variation-settings" => "normal",
         "stroke" | "stroke-dasharray" => "none",
-        "stroke-width" | "stroke-opacity" => "1",
+        "fill-opacity" | "stroke-width" | "stroke-opacity" => "1",
         "stroke-linecap" => "butt",
         "stroke-linejoin" => "miter",
         "stroke-miterlimit" => "4",

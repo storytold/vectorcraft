@@ -1191,6 +1191,7 @@ fn the_bar_starts_at_file() {
 fn names_in_menus_are_not_interface_labels() {
     for (id, label) in [
         ("file.openRecent1", "Layers.svg"),
+        ("file.reopenClosed1", "Layers"),
         ("view.goto2", "Layers"),
         ("type.recentFont1", "Regular"),
         ("text.setStyle", "Black"),
@@ -1200,7 +1201,9 @@ fn names_in_menus_are_not_interface_labels() {
     ] {
         assert!(shows_a_name(id, label), "{id} {label}");
     }
-    for (id, label) in [("object.group", "Group"), ("window.workspace", "Essentials"), ("effect.apply", "Drop Shadow")] {
+    for (id, label) in
+        [("object.group", "Group"), ("window.workspace", "Essentials"), ("effect.apply", "Drop Shadow"), ("file.reopenClosed", "Last Closed")]
+    {
         assert!(!shows_a_name(id, label), "{id} {label}");
     }
 }
@@ -2318,7 +2321,7 @@ fn change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_rea
         invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
         assert!(case_text(&app, c).plain_text().contains(&word), "{word} flowed into the third frame");
         assert_eq!(joined(&app, &frames), story, "no character changes");
-        assert_eq!(app.ui.status, "The selected characters moved to another frame when the fonts changed. Select them again.");
+        assert_eq!(app.ui.status, "The selected characters moved to another frame when the type was laid out again. Select them again.");
     }
 }
 
@@ -2478,6 +2481,17 @@ fn precise_cursors_command_toggles_the_preference() {
     assert!(UI_COMMANDS.iter().any(|c| c.0 == "view.preciseCursors" && c.2.is_empty()), "assignable, no default key");
     assert_eq!(app.run("view.preciseCursors", json!({})).unwrap(), json!(false));
     assert!(!app.session.prefs.use_precise_cursors);
+}
+
+/// The commands that switch a preference and take no parameters refuse one and leave the preference as it is.
+#[test]
+fn the_preference_toggles_refuse_parameters() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    for id in ["view.preciseCursors", "file.saveToFileAutomatically"] {
+        assert_eq!(app.run(id, json!({"on": false})), Err("unknown parameter `on`; the command takes no parameters".into()), "{id}");
+    }
+    assert!(!app.session.prefs.use_precise_cursors);
+    assert!(!app.session.prefs.save_to_file_automatically);
 }
 
 /// The command is listed in Edit › Keyboard Shortcuts without a key and takes one the user types; with the

@@ -258,7 +258,8 @@ fn envelope_shape(env: &Node, kind: &EnvelopeKind) -> Option<Node> {
 /// ([`take_group_effects`]). The art of a Repeater holds its boundary, which the Repeater does not
 /// draw, so the effect is always left off there. `from` is still in the document. Without effects to
 /// carry, a single object without transparency of its own takes the rest, else a new group around the
-/// art does.
+/// art does. With a visible 3D effect the group's Knockout Group is Off, as the solids of a live
+/// object never knock each other out ([`vectorcraft_render::effects::builds_solid`]).
 pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec<Node>) -> Vec<Node> {
     let effects = from.effects_as_group();
     if effects.is_empty() && from.has_default_transparency() {
@@ -287,6 +288,9 @@ pub(in super::super) fn carry_look(d: &mut Document, from: &Node, mut nodes: Vec
         if matches!(&from.kind, NodeKind::Repeat(spec) if spec.boundary().is_some()) {
             g.appearance.effects.retain(vectorcraft_doc::Effect::goes_on_art);
         }
+    }
+    if vectorcraft_render::effects::builds_solid(from) {
+        g.knockout = vectorcraft_doc::Knockout::Off;
     }
     vec![g]
 }
@@ -369,7 +373,7 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
     let clips = crate::cmd::brushsym::InstanceClip::of(d, id).adds_nothing;
     let framed = d.stored_in_clipping_path(id);
     let clipping = in_clipping_path(d, id);
-    let g = envelope_art(d, &n, clipping, |doc, n| {
+    let g = envelope_art(d, &n, (clipping, false), |doc, n| {
         Ok(if clips { expanded_clipping_live_group(doc, n, framed) } else { expanded_live_group(Some(doc), n) })
     })?;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
@@ -379,13 +383,16 @@ fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
 /// Envelope `n` as a group of its distorted content (type outlined), which `expand` makes, with its
 /// id, name, transparency, opacity mask, object effects and object attributes ([`keep_own_look`]);
 /// the generated pieces get ids of their own. `clipping` tells whether `n` is a clipping path or in
-/// one, where outlined type clips by its flat characters. An error when `expand` gives one, when
-/// Distort Appearance needs the outline of a stroke too complex to outline completely, or when a
-/// geometry effect that the distorted content replaces could not be applied in full.
+/// one, where outlined type clips by its flat characters. `solid` tells whether a 3D effect around
+/// `n`, a copy that `d` does not hold, builds faces from it: type in the art is one object there
+/// ([`settle_object_pieces_in`](vectorcraft_render::effects::settle_object_pieces_in)). An error when
+/// `expand` gives one, when Distort Appearance needs the outline of a stroke too complex to outline
+/// completely, or when a geometry effect that the distorted content replaces could not be applied in
+/// full.
 pub(in super::super) fn envelope_art(
     d: &mut Document,
     n: &Node,
-    clipping: bool,
+    (clipping, solid): (bool, bool),
     expand: impl FnOnce(&Document, &Node) -> Result<Node>,
 ) -> Result<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
@@ -398,7 +405,7 @@ pub(in super::super) fn envelope_art(
     if g.extras().envelope_edit_margin.is_some() {
         g.extras_mut().envelope_edit_margin = None;
     }
-    vectorcraft_render::effects::settle_object_pieces(d, &mut g, clipping);
+    vectorcraft_render::effects::settle_object_pieces_in(d, &mut g, clipping, solid);
     fix_ids(d, &mut g);
     // Outlined type's emoji take their pixels into the document.
     d.adopt_pixels(&mut g);

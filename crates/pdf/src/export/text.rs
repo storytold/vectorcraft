@@ -3,12 +3,12 @@ use std::collections::{HashMap, HashSet};
 use craft_geom::Point;
 
 use super::MAX_INLINE_DEPTH;
-use super::exporter::{GlyphLine, blend, in_range, norm, to_path, writable, xf};
+use super::exporter::{GlyphLine, blend, ctm, in_range, norm, to_path, writable, writable_through, xf};
 use super::images::{ImageKey, embed};
 use super::nodes::{PaintOverprint, opaque_paint};
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, Glyph, GlyphId, KrillaGlyph, LineCap, LineJoin,
-    ListMarker, Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Cow, Embedding, Exporter, Fill, FillRule, GlyphId, KrillaGlyph, LineCap, LineJoin, ListMarker,
+    Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
 };
 use crate::tags::{Shown, Tag, Tagging};
 use vectorcraft_doc::FillLayer;
@@ -58,7 +58,7 @@ impl Exporter<'_> {
         // PDF editor changes the text that shows (#9311).
         let fill_stroke = plain
             .as_ref()
-            .and_then(|_| fill_stroke_text(n, t, &layout))
+            .and_then(|_| fill_stroke_text(n, t, &layout, self.tile_placement))
             .filter(|_| layout.glyphs.iter().enumerate().all(|(gi, g)| self.writes_as_text(&layout, gi, g)));
         // Underline and strikethrough bars are painted with that style as paths: filled under the
         // text and stroked over it, so the stroke stays above every fill. So are the outlines of a
@@ -492,13 +492,8 @@ impl Exporter<'_> {
             if g.off_path || (blank && !ch.is_some_and(|c| c.is_whitespace() && !c.is_control())) {
                 continue;
             }
-            // The glyph at the font size of its vertical scale: `frame` maps that size's glyph
-            // space (y down, krilla's) to text space.
-            let [a, b, c, d, ..] = g.xf.as_coeffs();
-            let (sx, sy) = (a.hypot(b), c.hypot(d));
             let font = if g.gid != 0 && ch.is_some() { self.font(g.font_id) } else { None };
-            let det = g.xf.determinant();
-            let Some((font, upem)) = font.filter(|(_, upem)| det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * sy))) else {
+            let Some((font, upem)) = font.filter(|(_, upem)| has_a_text_size(g, *upem)) else {
                 rest.extend(g.outline.iter());
                 if coloured {
                     unwritten.push(gi);
@@ -520,8 +515,9 @@ impl Exporter<'_> {
                     rest.extend(g.outline.iter());
                 }
             }
-            let size = upem * sy;
-            let frame = g.xf * Affine::scale(1.0 / sy);
+            // The glyph at the font size of its vertical scale: `frame` maps that size's glyph
+            // space (y down, krilla's) to text space.
+            let (size, frame, advance) = glyph_space(g, upem);
             // Keep offset marks with their cluster so the writer maps its characters once.
             // Layout-line identity preserves line/column boundaries despite these offsets.
             let position = line
@@ -529,11 +525,7 @@ impl Exporter<'_> {
                 .filter(|l| {
                     hyphen.is_none() && l.layout_line == g.line && l.face == g.font_id && (l.size - size).abs() < 1e-6 && l.marker == marker_at
                 })
-                .and_then(|l| {
-                    let [a, b, c, d, e, f] = (l.frame.inverse() * frame).as_coeffs();
-                    let same = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6;
-                    same.then_some(Point::new(e, f))
-                });
+                .and_then(|l| pen_in(l.frame, frame));
             let position = match position {
                 Some(position) => position,
                 None => {
@@ -546,8 +538,7 @@ impl Exporter<'_> {
                     Point::ORIGIN
                 }
             };
-            // The glyph's advance in frame units (the last one's ends the line).
-            let advance = g.advance * sy / sx;
+            // The last glyph's advance ends the line.
             if let Some(l) = line.as_mut() {
                 l.glyphs.push((g.gid, position, advance, range));
                 in_line.push(gi);
@@ -613,12 +604,8 @@ impl Exporter<'_> {
                 KrillaGlyph::new(GlyphId::new(*gid), ((next - position.x) / size) as f32, 0.0, (-position.y / size) as f32, 0.0, range.clone(), None)
             })
             .collect();
-        let pens = line
-            .glyphs
-            .iter()
-            .fold(Rect::new(0.0, -size, 0.0, size), |r, (_, p, advance, _)| r.union_pt((p.x, p.y - size)).union_pt((p.x + advance, p.y + size)));
-        let spacing: Vec<f64> = glyphs.iter().flat_map(|g| [f64::from(g.x_advance(1.0)) * 1000.0, f64::from(g.y_offset(1.0)) * 1000.0]).collect();
-        if !(writable(s, line.frame, pens) && in_range(&spacing)) {
+        let pens: Vec<(Point, f64)> = line.glyphs.iter().map(|(_, position, advance, _)| (*position, *advance)).collect();
+        if !line_fits(ctm(s) * line.frame, size, &pens) {
             return (false, false);
         }
         s.push_transform(&xf(line.frame));
@@ -659,13 +646,59 @@ impl Exporter<'_> {
     /// Whether glyph `g` (index `gi` of `layout`) is written as text by [`Self::glyph_text`],
     /// not left as an outline: its font can be embedded, it isn't missing or an SVG glyph, and it
     /// stands for characters (a kashida stands for none), as a list marker's or a line-break
-    /// hyphen's glyphs do. Glyphs that draw nothing count.
+    /// hyphen's glyphs do. Glyphs that draw nothing count, and so do those without a size that text
+    /// can be written at ([`has_a_text_size`]), whose outlines are painted beside the others' text.
     fn writes_as_text(&mut self, layout: &TextLayout, gi: usize, g: &vectorcraft_text::PositionedGlyph) -> bool {
-        g.outline.elements().is_empty()
-            || (g.gid != 0
-                && !is_svg_glyph(g)
-                && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
-                && self.font(g.font_id).is_some())
+        g.outline.elements().is_empty() || (stands_for_characters(layout, gi, g) && self.font(g.font_id).is_some())
+    }
+
+    /// What [`Self::text`] draws of type `n` (`t`) as paths beside the characters it writes as text,
+    /// in a pattern's tile placed by `placed`, found without writing any of it.
+    pub(super) fn type_art(&self, n: &Node, t: &TextObject, placed: Affine) -> vectorcraft_effects::TypePieces {
+        let (resolved, layout) = super::text_layout(self.doc, t);
+        let t = &*resolved;
+        // The units per em of the font of a face that can be embedded.
+        let embedded = |id: u32| match self.fonts.get(&id) {
+            Some(font) => font.as_ref().map(|(_, upem)| *upem),
+            None => {
+                let face = vectorcraft_text::FontDb::global().face_by_id(id)?;
+                matches!(face.embedding(), Embedding::Subset).then(|| face.units_per_em())
+            }
+        };
+        let plain = t.ruby.is_empty() && !t.stacks_warichu();
+        // A fill and stroke, or a see-through fill, of the object's own can be the characters' own.
+        let own_both = fill_stroke_text(n, t, &layout, placed).filter(|_| plain);
+        let own_fill = see_through_fill(n, t, &layout).filter(|_| plain && own_both.is_none());
+        // They paint the outlines of the lines that are left out of the text.
+        let left_out = if own_both.is_some() || own_fill.is_some() {
+            lines_left_out(&layout, t.runs.len(), &t.plain_text(), placed * t.xf, &embedded)
+        } else {
+            HashSet::new()
+        };
+        let as_text = |gi: usize, g: &PositionedGlyph| {
+            // A color glyph has no outline either, and its art is drawn where it isn't text.
+            (g.outline.elements().is_empty() && g.colour.is_none())
+                || (g.bend.is_none()
+                    && !left_out.contains(&gi)
+                    && stands_for_characters(&layout, gi, g)
+                    && embedded(g.font_id).is_some_and(|upem| has_a_text_size(g, upem)))
+        };
+        // The see-through fill also fills the bars and the characters that aren't written as text. A fill
+        // and stroke count on all the outlines where some of the characters aren't.
+        let (below, above) = n.appearance.split_contents();
+        let as_runs = |_: &_| layout.glyphs.iter().enumerate().all(|(gi, g)| as_text(gi, g));
+        let (own, items) = if let Some((fill, ..)) = own_both.filter(as_runs) {
+            (Some(fill), vec![])
+        } else if let Some(fill) = own_fill {
+            (Some(fill), [below, above.get(1..).unwrap_or_default()].concat())
+        } else {
+            (None, n.appearance.items.clone())
+        };
+        let filled = own.map(|fill| filled_with(t, &fill.paint));
+        let t = filled.as_ref().unwrap_or(t);
+        vectorcraft_effects::type_beside_text(n, t, &layout, &items, &mut |run, gi, g| {
+            plain && !self.area_paint(&run.style.fill, true) && as_text(gi, g)
+        })
     }
 
     /// The font of face `id` for real text and its units per em; `None` (with a warning) when its
@@ -727,6 +760,102 @@ impl Exporter<'_> {
 /// Is `g` drawn from its font's SVG document, which the PDF writer can't draw as a font's glyph?
 fn is_svg_glyph(g: &vectorcraft_text::PositionedGlyph) -> bool {
     vectorcraft_text::FontDb::global().is_svg_glyph(g.font_id, g.gid)
+}
+
+/// Whether glyph `g` (index `gi` of `layout`) can be written as text where its font can be embedded
+/// ([`Exporter::writes_as_text`]).
+fn stands_for_characters(layout: &TextLayout, gi: usize, g: &PositionedGlyph) -> bool {
+    g.gid != 0 && !is_svg_glyph(g) && (g.len > 0 || layout.marker_of(gi).is_some() || break_hyphen(g).is_some())
+}
+
+/// Whether glyph `g`, from a font of `upem` units per em, has a size that text can be written at: its
+/// transform neither flattens it nor makes it extremely small or large.
+fn has_a_text_size(g: &PositionedGlyph, upem: f64) -> bool {
+    let [_, _, c, d, ..] = g.xf.as_coeffs();
+    let det = g.xf.determinant();
+    det.is_finite() && det.abs() > 1e-9 && (1e-3..=1e5).contains(&(upem * c.hypot(d)))
+}
+
+/// The size that glyph `g`, from a font of `upem` units per em, is written at, that size's glyph space
+/// (y down) in text space, and the glyph's advance in it.
+fn glyph_space(g: &PositionedGlyph, upem: f64) -> (f64, Affine, f64) {
+    let [a, b, c, d, ..] = g.xf.as_coeffs();
+    let (sx, sy) = (a.hypot(b), c.hypot(d));
+    (upem * sy, g.xf * Affine::scale(1.0 / sy), g.advance * sy / sx)
+}
+
+/// Where a glyph with the glyph space `frame` stands in a line of text with the glyph space `line`;
+/// `None` for one that is turned or sized otherwise, which is not of that line.
+fn pen_in(line: Affine, frame: Affine) -> Option<Point> {
+    let [a, b, c, d, e, f] = (line.inverse() * frame).as_coeffs();
+    let same = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6;
+    same.then_some(Point::new(e, f))
+}
+
+/// Whether a line of glyphs of `size` can be written, `pens` being their pen positions and advances in
+/// its glyph space, which `placed` places: no pen position, size or spacing (in thousandths of an em)
+/// is beyond [`MAX_COORD`](super::exporter::MAX_COORD).
+fn line_fits(placed: Affine, size: f64, pens: &[(Point, f64)]) -> bool {
+    let reach =
+        pens.iter().fold(Rect::new(0.0, -size, 0.0, size), |r, (p, advance)| r.union_pt((p.x, p.y - size)).union_pt((p.x + advance, p.y + size)));
+    // As the text's operators hold it.
+    let spacing = |length: f64| f64::from((length / size) as f32) * 1000.0;
+    let next = |i: usize, (p, advance): &(Point, f64)| pens.get(i + 1).map_or(p.x + advance, |(n, _)| n.x);
+    writable_through(placed, reach) && pens.iter().enumerate().all(|(i, pen)| in_range(&[spacing(next(i, pen) - pen.0.x), spacing(-pen.0.y)]))
+}
+
+/// The glyphs of `layout` in the lines that [`Exporter::glyph_text`] leaves out of the text it writes
+/// because they can't be written ([`line_fits`]), in the type's space placed by `placed`. `text` is the
+/// plain text of its `runs` runs, and `upem` gives the units per em of the font of a face that can be
+/// embedded.
+fn lines_left_out(layout: &TextLayout, runs: usize, text: &str, placed: Affine, upem: &dyn Fn(u32) -> Option<f64>) -> HashSet<usize> {
+    /// A [`GlyphLine`] as far as its place goes.
+    struct Line {
+        /// Its layout line, face and list marker.
+        of: (usize, u32, Option<usize>),
+        size: f64,
+        frame: Affine,
+        pens: Vec<(Point, f64)>,
+        glyphs: Vec<usize>,
+    }
+    let mut left = HashSet::new();
+    let mut end = |line: Option<Line>| {
+        if let Some(l) = line
+            && !line_fits(placed * l.frame, l.size, &l.pens)
+        {
+            left.extend(l.glyphs);
+        }
+    };
+    let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
+    for run in 0..runs {
+        let mut line: Option<Line> = None;
+        for (gi, g) in glyphs.of(run) {
+            let space = || g.len > 0 && text.get(g.byte..).and_then(|t| t.chars().next()).is_some_and(|c| c.is_whitespace() && !c.is_control());
+            let drawn = !g.outline.elements().is_empty() || space();
+            if g.off_path || g.bend.is_some() || !drawn || !stands_for_characters(layout, gi, g) {
+                continue;
+            }
+            let Some(upem) = upem(g.font_id).filter(|upem| has_a_text_size(g, *upem)) else { continue };
+            let (size, frame, advance) = glyph_space(g, upem);
+            let marker = if g.len == 0 { layout.marker_of(gi).map(|m| m.glyphs.start) } else { None };
+            // A line-break hyphen is a line of its own.
+            let hyphen = marker.is_none() && break_hyphen(g).is_some();
+            let of = (g.line, g.font_id, marker);
+            let pen = line.as_ref().filter(|l| !hyphen && l.of == of && (l.size - size).abs() < 1e-6).and_then(|l| pen_in(l.frame, frame));
+            if pen.is_none() {
+                end(line.replace(Line { of, size, frame, pens: vec![], glyphs: vec![] }));
+            }
+            if let Some(l) = line.as_mut() {
+                l.pens.push((pen.unwrap_or(Point::ORIGIN), advance));
+                l.glyphs.push(gi);
+            }
+            if hyphen {
+                end(line.take());
+            }
+        }
+        end(line);
+    }
+    left
 }
 
 /// The characters a line-break hyphen can stand for, as real text: '-' and U+2010 (HYPHEN).
@@ -841,8 +970,8 @@ fn marker_chars(layout: &TextLayout, m: &ListMarker) -> Vec<Option<std::ops::Ran
 /// stroke keeps its width and shape as text. The width in text space is within the writer's
 /// coordinate limit, the stroke leaves no glyph's inner lobe out (Trim Inner Stroke Lobes), and
 /// the glyphs stay apart, stroke included ([`glyphs_overlap`]). → the fill, the stroke and its
-/// width in text space.
-fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
+/// width in text space. `placed` is the placement of the pattern tiles the type is in.
+fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout, placed: Affine) -> Option<(&'n FillLayer, &'n StrokeLayer, f64)> {
     let [AppearanceItem::Fill(fl), AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { return None };
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
     let fill_ok = fl.visible && solid(&fl.paint) && fl.opacity >= 1.0 && fl.blend == BlendMode::Normal && fl.effects.is_empty() && !fl.overprint;
@@ -869,7 +998,7 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     // With Trim Inner Stroke Lobes on, a stroke whose outline leaves out a glyph's inner lobe is
     // drawn as that trimmed outline, which text can't paint. Lobes are found on the page, where
     // the outline route strokes the type.
-    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&(t.xf * g.outline.clone()), st));
+    let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along_placed(&(t.xf * g.outline.clone()), st, placed));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
 }
 

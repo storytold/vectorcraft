@@ -305,8 +305,31 @@ fn text_written_at_once_replaces_the_import() {
     let (mut app, board) = app_with_counter(false);
     copy_text(&board, "10 mm");
     import_square(&mut app);
-    app.copy_text_now("10 mm").unwrap();
+    assert_eq!(app.copy_text_now("10 mm"), Ok(true));
     assert_eq!(paste(&mut app), ["10 mm"]);
+}
+
+/// Text a copy button writes while an earlier Copy's formats are still being made stays on the clipboard once they are
+/// ready. A press by injected input and one the clipboard refuses write nothing, and those formats are written.
+#[test]
+fn text_written_at_once_outlives_a_copy_still_being_made() {
+    for (synthetic, refused) in [(false, false), (true, false), (false, true)] {
+        let (mut app, board, hold) = app_with_busy_worker("");
+        copy_rect(&mut app);
+        app.clipboard.set_synthetic(synthetic);
+        refuse_writes(&board, refused);
+        let copied = app.copy_text_now("10 mm");
+        assert_eq!(copied.is_err(), refused);
+        let written = copied == Ok(true);
+        assert_eq!(written, !synthetic && !refused);
+        app.clipboard.set_synthetic(false);
+        refuse_writes(&board, false);
+        drop(hold);
+        background::wait_all(&mut app);
+        let formats = published(&board);
+        assert_eq!(formats.len() == 1 && formats[0].data == b"10 mm", written);
+        assert!(!formats.is_empty());
+    }
 }
 
 /// Text a command copied before the import, not written yet when the import ran, is older.
@@ -495,6 +518,57 @@ fn a_picture_that_does_not_arrive_in_time_is_not_a_new_copy() {
         assert_eq!(app.import_is_newest(), Ok(true), "late at the import: {late_at_the_import}");
         answers.lock().unwrap()[2] = picture(blue_png());
         assert_eq!(app.import_is_newest(), Ok(false), "late at the import: {late_at_the_import}");
+    }
+}
+
+/// The status bar shows what reading an SVG another app copied left out, once the paste is done:
+/// one note as it is, and the first of several with their count and all of them in the hover, from a
+/// batch too. The next paste without notes, also one in a batch, clears the message, and leaves a
+/// message shown since. A batch that discards its paste clears nothing and shows no notes of it.
+#[test]
+fn pasting_another_apps_svg_shows_what_reading_it_left_out() {
+    let (mut app, board) = app();
+    let lab = SQUARE.replace("#00ff00", "lab(50% 40 60)");
+    copy_elsewhere(&board, vec![(SVG, lab.clone().into_bytes())]);
+    assert_eq!(paste(&mut app), ["path"]);
+    assert!(app.ui.status.starts_with("colors") && app.ui.status.contains("lab(50% 40 60)"), "{}", app.ui.status);
+
+    let svg = lab.replace("<rect", r#"<rect style="stroke:var(--no)""#);
+    copy_elsewhere(&board, vec![(SVG, svg.clone().into_bytes())]);
+    assert_eq!(paste(&mut app), ["path"]);
+    let (status, notes) = app.ui.status_notes.clone().expect("the notes are kept");
+    assert_eq!(app.ui.status, status);
+    assert!(status.starts_with("Pasted with 2 notes: ") && status.ends_with(&notes[0]), "{status}");
+    for left_out in ["lab(50% 40 60)", "--no"] {
+        assert!(notes.iter().any(|note| note.contains(left_out)), "{notes:?}");
+    }
+
+    app.status("");
+    let batch = json!({"commands": [{"command": "edit.pasteInPlace", "params": {}}]});
+    run(&mut app, "command.batch", batch.clone());
+    assert_eq!(app.ui.status, status);
+    import_square(&mut app);
+    run(&mut app, "edit.pasteInPlace", json!({}));
+    assert_eq!(app.ui.status, "");
+
+    let mut discarded = batch.clone();
+    discarded["discard"] = json!(true);
+    for (newer, left) in [(None, ""), (Some("Another message"), "Another message")] {
+        run(&mut app, "clipboard.importSvg", json!({"svg": lab}));
+        run(&mut app, "edit.pasteInPlace", json!({}));
+        let warning = app.ui.status.clone();
+        assert!(warning.contains("lab(50% 40 60)"), "{warning}");
+        run(&mut app, "clipboard.importSvg", json!({"svg": svg}));
+        run(&mut app, "command.batch", discarded.clone());
+        assert_eq!(app.ui.status, warning, "a discarded paste with notes leaves the message");
+        import_square(&mut app);
+        run(&mut app, "command.batch", discarded.clone());
+        assert_eq!(app.ui.status, warning, "a discarded paste leaves the message");
+        if let Some(message) = newer {
+            app.status(message);
+        }
+        run(&mut app, "command.batch", batch.clone());
+        assert_eq!(app.ui.status, left);
     }
 }
 

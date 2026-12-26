@@ -9,7 +9,8 @@
 //! discretionary hyphens (`T+`, `T-`, read as soft hyphens). The line breaking value `TG` and the
 //! Japanese layout rules `Xu` (`Tu`) are not kept: a visible text object read while the value is set,
 //! or with characters set while the rules are on, gives a warning. Type set in rendering modes 4 to 7
-//! is a mask (§5.7): the text object clips the objects of its clipping group. Final-form operators (the
+//! is a mask (§5.7): the text object clips the objects of its clipping group, in a compound path
+//! together with its paths. Final-form operators (the
 //! computed positions, §15.1) are skipped: the type is laid out again. Strings are decoded by the
 //! encoding pairs of the current font's `TZ`, then by the file's `TE` encoding unless that `TZ`'s
 //! `useDefault` is 0, else as Windows-1252; a re-encoded font `/_name` is the font its `%AI3_BeginEncoding` or `TZ` names
@@ -72,12 +73,16 @@ const MAX_THREAD_WORK: usize = MAX_CHARS;
 /// The warning when [`MAX_TEXT_PATHS`] or [`MAX_THREAD_WORK`] leaves frames of linked areas out.
 const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits were left out";
 /// The warning when type set in a mask rendering mode can't be a clipping path: type in wraparound
-/// text or in a compound path, and type in linked areas that can't clip with the letters in all of
-/// them, or not without losing something: the type or a frame is painted (a group used as a
-/// clipping path isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a
-/// pattern's (the story flows from area to area only in the document's layers), or the group of the
-/// frames would be deeper than a document can hold.
+/// text, type in a compound path past the reader's limits ([`Reader::type_shape`]) or in linked
+/// areas there, and type in linked areas that can't clip with the letters in all of them, or not
+/// without losing something: the type or a frame is painted (a group used as a clipping path
+/// isn't), a limit left some areas out, the art is an opacity mask's, a symbol's or a pattern's
+/// (the story flows from area to area only in the document's layers), or the group of the frames
+/// would be deeper than a document can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when paths in a compound path with type that doesn't clip lose the opacity mask of a group they were in: they
+/// become one compound path, which has no mask for some of its paths.
+pub(super) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in a compound path with type were left out";
 /// Longest horizontal block, in half-width characters, that a text object with vertical characters
 /// opens as Tate-chu-yoko ([`settle_direction`]): the layout squeezes a block into one em of the
 /// column, which suits numbers, dates and short words. VectorCraft's own limit.
@@ -179,6 +184,8 @@ pub(super) struct LegacyText {
     clips: bool,
     /// Characters were set with Japanese layout rules ([`TypeState::japanese_layout`]).
     japanese_layout: bool,
+    /// Characters were read by a stand-in for their CMap ([`TypeState::near_cmap`]).
+    near_cmap: bool,
     /// `TV` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -720,6 +727,9 @@ pub(super) struct TypeState {
     font: Option<String>,
     /// How strings in that font decode, when it is a composite font ([`composite_font`]).
     cmap: Option<Arc<CMapCodes>>,
+    /// That font's CMap is read by a stand-in that may give other characters
+    /// ([`predefined_cmap::read_by_near`]).
+    near_cmap: bool,
     /// The encoding strings in that font are in, when it is a plain Chinese font
     /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
@@ -750,6 +760,7 @@ impl Default for TypeState {
             paired_fonts: vec![],
             font: None,
             cmap: None,
+            near_cmap: false,
             multibyte: None,
             cmaps: vec![],
             tabs: None,
@@ -1189,6 +1200,7 @@ impl Reader<'_> {
                         Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
                         None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
                     };
+                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1391,9 +1403,9 @@ impl Reader<'_> {
     /// `(…) Tx` (`Tj`, overflow `TX`): characters in the current style and paint.
     pub(super) fn text_body(&mut self, w: &str, vals: &[V]) {
         let Some(bytes) = vals.iter().rev().find_map(|v| if let V::Str(s) = v { Some(s.clone()) } else { None }) else { return };
-        if self.text.is_none() {
-            return;
-        }
+        let Some(t) = self.text.as_mut() else { return };
+        // Control codes are the same characters in the stand-in.
+        t.near_cmap |= self.type_state.near_cmap && bytes.iter().any(|b| !b.is_ascii_control());
         let decoded = self.type_state.decode(&bytes);
         self.add_chars(w == "TX", decoded);
     }
@@ -1597,6 +1609,17 @@ impl Reader<'_> {
             if t.japanese_layout {
                 self.warn(JAPANESE_LAYOUT_LEFT_OUT);
             }
+            if t.near_cmap {
+                self.warn(super::super::super::text::NEAR_CMAP);
+            }
+        }
+        // A story that ends with a paragraph break has an empty last paragraph, which no character
+        // started: it takes the attributes in force at the overflow break that ends it, else here.
+        if !t.para_taken {
+            match t.pending_break.take().and_then(|b| b.para) {
+                Some((mut para, tabs_version)) => t.begin_para(&mut para, tabs_version),
+                None => t.begin_para(&mut self.type_state.para, self.type_state.tabs_version),
+            }
         }
         let mut paras = std::mem::take(&mut t.paras);
         if paras.is_empty() {
@@ -1646,18 +1669,17 @@ impl Reader<'_> {
         // of linked areas are one mask: they become one clipping path when the container around them
         // closes ([`Reader::group_linked_type`]), whose paint would not be drawn, so painted ones
         // don't clip. The art of opacity masks, symbols and patterns is outside the layers, where the
-        // story isn't laid out through its frames: they don't clip there. Wraparound text and compound
-        // paths don't clip their objects with type, so type in those doesn't clip either. The frames up
-        // to the clipping group or opacity mask's art are checked, a group in either included.
-        let in_wrap_or_compound = self
-            .frames
-            .iter()
-            .rev()
-            .take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)))
-            .any(|f| matches!(f.kind, Kind::Wrap | Kind::Compound));
+        // story isn't laid out through its frames: they don't clip there. Wraparound text doesn't clip its
+        // objects with type, so type in it doesn't clip either. Type in a compound path, or in groups in
+        // one, is one clipping path with its paths when the compound path ends ([`Reader::type_shape`]);
+        // linked areas there don't clip. The frames up to the clipping group or opacity mask's art are
+        // checked, a group in either included.
+        let around = || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
+        let in_wrap = around().any(|f| matches!(f.kind, Kind::Wrap));
+        let in_compound = around().any(|f| matches!(f.kind, Kind::Compound));
         let one_clip = frames.len() == 1
             || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some() || nodes.iter().any(|(n, unread)| *unread || is_painted(n)));
-        let clips = t.clips && one_clip && !areas_left_out && !in_wrap_or_compound;
+        let clips = t.clips && one_clip && !areas_left_out && !in_wrap && (!in_compound || (frames.len() == 1 && self.in_plain_compound()));
         if t.clips && !clips {
             self.warn(MASK_NOT_CLIPPED);
         }

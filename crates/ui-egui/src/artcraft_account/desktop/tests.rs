@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use craft::artcraft_account::{Account as Person, Clock};
 use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
 use craft::suite_account::Memory;
-use egui::accesskit::TreeUpdate;
+use egui::accesskit::{Action, NodeId, TreeUpdate};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session as Engine;
@@ -166,6 +166,8 @@ struct Kept {
     /// The list of accounts can't be read.
     unlisted: AtomicBool,
     locked: AtomicBool,
+    /// The session is gone, though the list has its account.
+    lost: AtomicBool,
     no_saving: AtomicBool,
     /// Saving fails after it removed what was there.
     loses: AtomicBool,
@@ -202,7 +204,7 @@ impl SignInStore for Kept {
             let _ = slow.recv();
         }
         self.refuse(&self.locked)?;
-        Ok(self.saved.lock().unwrap().clone())
+        Ok(self.saved.lock().unwrap().clone().filter(|_| !self.lost.load(Ordering::SeqCst)))
     }
 
     fn set(&self, saved: &SavedSignIn) -> Result<(), Error> {
@@ -370,13 +372,32 @@ impl Rig {
         }
     }
 
-    /// The person's own click on the control named `name`.
+    /// `tree` with only the nodes of the dialog that takes the input, which leaves out what the dialog covers.
+    fn on_top(&self, mut tree: TreeUpdate) -> TreeUpdate {
+        let ctx = self.app.ui_ctx.as_ref().expect("a window context");
+        let dialog = craft::ui::runtime::overlay::top(ctx).expect("a dialog is open");
+        let mut inside = vec![NodeId(dialog.value())];
+        let mut next = 0;
+        while let Some(id) = inside.get(next) {
+            let children = tree.nodes.iter().filter(|(node, _)| node == id).flat_map(|(_, node)| node.children());
+            inside.extend(children.copied().collect::<Vec<_>>());
+            next += 1;
+        }
+        tree.nodes.retain(|(id, _)| inside.contains(id));
+        tree
+    }
+
+    /// The person's own click on the control named `name` of the dialog on top.
     #[track_caller]
     fn click(&mut self, name: &str) {
         let tree = self.settle();
-        // A dialog is drawn after what it covers.
-        let found = named(&tree).into_iter().rfind(|(label, _)| label == name);
-        let Some((_, at)) = found else { panic!("nothing is named `{name}`: {:?}", self.words()) };
+        let mut dialog = self.on_top(tree);
+        // The text beside a checkbox has the checkbox's name.
+        dialog.nodes.retain(|(_, node)| node.supports_action(Action::Click));
+        let shown = named(&dialog);
+        let found: Vec<Pos2> = shown.iter().filter(|(label, _)| label == name).map(|(_, at)| *at).collect();
+        assert_eq!(found.len(), 1, "one control on top is named `{name}`: {shown:?}");
+        let at = found[0];
         // Past the moment in which a new dialog's buttons take no press.
         self.frame(2.0, true, vec![Event::PointerMoved(at)]);
         self.settle();
@@ -897,6 +918,37 @@ fn signing_out_ends_the_session_and_removes_it() {
     assert!(!rig.kept.holds_session());
     assert!(rig.says("Sign In with Browser"));
     assert!(rig.app.ui.artcraft.known.is_empty());
+}
+
+/// An account that the list still has once the person signed out is no sign-in, until another app signs somebody in.
+#[test]
+fn an_account_left_in_the_list_does_not_count_after_a_sign_out() {
+    let signed_in = |rig: &Rig| match access(&rig.app) {
+        Access::SignedOut => false,
+        Access::Ask(ask) => ask(),
+    };
+    let mut rig = Rig::signed_in();
+    assert!(signed_in(&rig));
+    rig.kept.lost.store(true, Ordering::SeqCst);
+    rig.click("Sign Out...");
+    rig.click("Sign Out");
+    rig.jobs_end();
+    assert!(rig.kept.holds_session(), "the list has it");
+    assert!(!signed_in(&rig));
+    rig.kept.sign_in_as("user_2", "ana");
+    assert!(signed_in(&rig));
+}
+
+/// Another app can sign somebody in between the end of a sign-out and its news.
+#[test]
+fn a_sign_in_just_after_a_sign_out_counts() {
+    let mut rig = Rig::signed_in();
+    rig.kept.sign_in_as("user_2", "ana");
+    rig.app.artcraft_account.updates.0.send(Update { job: u64::MAX, news: News::SignedOut }).unwrap();
+    rig.settle();
+    assert!(matches!(rig.app.artcraft_account.account, Some(Account::SignedOut(_))));
+    let Access::Ask(ask) = access(&rig.app) else { panic!("the list is asked") };
+    assert!(ask());
 }
 
 #[test]

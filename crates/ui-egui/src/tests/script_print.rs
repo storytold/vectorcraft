@@ -271,6 +271,229 @@ fn the_print_question_waits_while_a_text_field_has_the_keyboard() {
     assert!(sent.borrow().is_empty());
 }
 
+/// Text the run gives back to the Type tool is not being typed, so the question opens as the run
+/// ends. A key the person presses in the text before the question can open keeps it waiting, also
+/// with the caret back where the run left it, and so does a Copy of the text.
+#[test]
+fn the_print_question_opens_over_text_the_run_left_in_edit() {
+    for used in ["", "keys", "copy"] {
+        let (mut app, sent, _) = print_app(true);
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        // The slices without the frame's poll, so the person can type before the question opens.
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        assert_eq!(app.session.tool_options()["editing"], id);
+        let left = app.session.tool_options();
+        match used {
+            "keys" => {
+                for key in [vectorcraft_tools::ToolKey::Left, vectorcraft_tools::ToolKey::Right] {
+                    let mods = vectorcraft_tools::Mods { shift: true, ..Default::default() };
+                    app.session.tool_key(key, mods, vectorcraft_engine::ViewInfo::default()).unwrap();
+                }
+            }
+            "copy" => assert!(crate::panels::character::text_copy(&mut app, false)),
+            _ => {}
+        }
+        for key in ["anchor", "caret"] {
+            assert_eq!(app.session.tool_options()[key], left[key], "{used}: the {key} is where the run left it");
+        }
+        script_runs::poll(&mut app);
+        assert!(!asking(&app), "{used}: the text takes the frame's input first");
+        let ctx = app.ui_ctx.clone().unwrap();
+        script_run::ask_print_over_text(&mut app, &ctx);
+        assert_eq!(asking(&app), used.is_empty(), "{used}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
+/// A character typed in the frame the question could open in goes to the text the run left in edit, and the
+/// question waits: the frame draws the canvas before it asks. Input that leaves the text as it was holds
+/// the question back for its own frame, and a window that is minimized asks although it draws no canvas.
+#[test]
+fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    // The input, whether the window is minimized, the text after the frame, and whether the question is open
+    // after that frame and after one without input. The pointer button is still held in that one.
+    let status_bar = Pos2::new(4.0, 796.0);
+    let held = egui::Event::PointerButton { pos: status_bar, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    for (events, minimized, text, now, next) in [
+        (vec![egui::Event::PointerMoved(status_bar), held], false, "one two", false, false),
+        (vec![], false, "one two", true, true),
+        (vec![], true, "one two", true, true),
+        (vec![egui::Event::Text("a".into())], false, "a two", false, false),
+        // The A key also chooses a tool, which would end the edit. A browser sends the text before its key.
+        (vec![key(egui::Key::A, true), egui::Event::Text("a".into()), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::A, true), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::Backspace, true), egui::Event::Text("b".into())], false, "b two", false, false),
+        (vec![key(egui::Key::A, false)], false, "one two", false, true),
+        (vec![key(egui::Key::Escape, true)], false, "one two", false, true),
+    ] {
+        let (mut app, sent, _) = print_app(true);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let mut time = 0.0;
+        let mut frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>, minimized: bool| {
+            time += 0.1;
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+            let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().minimized = Some(minimized);
+            if minimized {
+                crate::testing::part_frame(app, &ctx, raw, |app, ui| app.tick(ui.ctx()));
+            } else {
+                crate::testing::app_frame(app, &ctx, raw);
+            }
+        };
+        let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].clone();
+        app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+        frame(&mut app, vec![], false);
+        frame(&mut app, vec![], false);
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+        (0..10_000).find(|_| {
+            app.session.script_pump();
+            !app.session.script_running()
+        });
+        assert!(app.session.script_prints_waiting());
+        frame(&mut app, events.clone(), minimized);
+        app.session.keep_typing().unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id.as_u64().unwrap())), text, "{events:?}");
+        assert_eq!(asking(&app), now, "{events:?} {minimized}");
+        frame(&mut app, vec![], minimized);
+        assert_eq!(asking(&app), next, "{events:?} {minimized}");
+        assert!(sent.borrow().is_empty());
+    }
+}
+
+/// Cmd and Alt held (Ctrl and Alt off macOS).
+fn cmd_alt() -> egui::Modifiers {
+    craft::keymap::Mods::CMD.to_egui(crate::keymap::platform()) | egui::Modifiers::ALT
+}
+
+/// A press and release of `key` with `modifiers` held, and the text its press types.
+fn tap(key: egui::Key, modifiers: egui::Modifiers, text: Option<&str>) -> Vec<egui::Event> {
+    use egui::Event;
+    let event = |pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+    let mut events = vec![Event::ModifiersChanged(modifiers), event(true)];
+    events.extend(text.map(|text| Event::Text(text.into())));
+    events.extend([event(false), Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    events
+}
+
+/// A press or release of the right Alt key with Cmd and Alt held.
+fn right_alt(pressed: bool) -> egui::Event {
+    let key = egui::Key::AltRight;
+    egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: cmd_alt() }
+}
+
+/// An app whose script left "one two" in edit with "one" selected, after the frame that gets `events`, and the text's id.
+/// `after_pass` runs at the end of each pass of that frame.
+fn frame_of_first_text(events: Vec<egui::Event>, mut after_pass: impl FnMut(&VectorcraftApp, &egui::Context)) -> (VectorcraftApp, u64) {
+    let (mut app, _, _) = print_app(true);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let input = |time: f64, events| {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        egui::RawInput { screen_rect: Some(rect), time: Some(time), events, ..Default::default() }
+    };
+    let id = app.session.execute("text.create", &json!({"x": 20, "y": 80, "text": "one two", "size": 12})).unwrap()["id"].as_u64().unwrap();
+    app.session.select_tool("type", vectorcraft_engine::ViewInfo::default()).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, input(0.1, vec![]));
+    crate::testing::app_frame(&mut app, &ctx, input(0.2, vec![]));
+    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 0, "caret": 3}));
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "app.activeDocument.print();", "name": "p.js"})).unwrap().unwrap();
+    (0..10_000).find(|_| {
+        app.session.script_pump();
+        !app.session.script_running()
+    });
+    assert!(app.session.script_left_text(), "{events:?}: the run left its type in edit");
+    crate::testing::part_frame(&mut app, &ctx, input(0.3, events), |app, ui| {
+        app.tick(ui.ctx());
+        app.ui(ui);
+        after_pass(app, ui.ctx());
+    });
+    (app, id)
+}
+
+/// A chord that waits until the frame that types the first text ends is still told from AltGr by the right Alt key's
+/// state at its place, also when another chord ran the pass again and the key was released in the frame.
+#[test]
+fn the_right_alt_state_of_the_first_typed_text_outlasts_its_pass() {
+    use craft::keymap::{CommandRef, Mods};
+    use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
+    use egui::{Key, Modifiers};
+    // Cmd+Alt+Y is Pixel Preview: it runs in the first pass, which is then discarded.
+    let events = [
+        tap(Key::A, Modifiers::NONE, Some("a")),
+        tap(Key::Y, cmd_alt(), None),
+        vec![right_alt(true)],
+        tap(Key::U, cmd_alt(), None),
+        vec![right_alt(false)],
+    ];
+    let mut passes = vec![];
+    let (mut app, _) = frame_of_first_text(events.concat(), |app, ctx| {
+        passes.push((craft::ui::runtime::keys::pass_events(ctx).len(), app.canvas.typed_first_text.clone()));
+    });
+    assert!(app.ui.view.pixel_preview);
+    let [(first, _), .., (last, kept)] = &passes[..] else { panic!("the pass did not run again") };
+    assert!(*first > 0);
+    assert_eq!(*last, 0, "the pass that ran again has no events");
+    let kept = kept.as_ref().unwrap();
+    let [(down, true), (up, false)] = kept.changes[..] else { panic!("{kept:?}") };
+    // The chord waits as in a browser on Windows, where AltGr comes as Ctrl and Alt held, and as in a desktop window.
+    let ctx = app.ui_ctx.clone().unwrap();
+    for (as_ctrl_alt, place, runs) in [(true, down, true), (true, down + 1, false), (true, up + 1, true), (false, down + 1, true)] {
+        app.canvas.typed_first_text = Some(crate::shortcuts::RightAlt { as_ctrl_alt, ..kept.clone() });
+        let mods = Mods { alt: true, ..Mods::CMD };
+        let mut chord = Fired::new(CommandRef::new("view.pixelPreview"), FireSource::Key, FirePhase::Press, 0.3).mods(mods);
+        chord.place = Some(place);
+        let before = app.ui.view.pixel_preview;
+        let mut out = craft::ui::runtime::frame::take_output(&ctx);
+        out.fired.push(chord);
+        let _ = app.frame_input(out);
+        assert_eq!(app.ui.view.pixel_preview != before, runs, "{as_ctrl_alt} {place}: {kept:?}");
+    }
+}
+
+/// In the frame that types the first text in the type a run left in edit, a Cmd+Alt chord (Ctrl+Alt off macOS) runs its
+/// command, whether it comes before or after the text. A character typed with AltGr goes to the type and runs nothing,
+/// and so does a key with Alt alone.
+#[test]
+fn a_command_chord_with_alt_runs_in_the_frame_of_the_first_typed_text() {
+    use egui::{Key, Modifiers};
+    let none = Modifiers::NONE;
+    let cmd_alt = cmd_alt();
+    // Cmd+Alt+Y is Pixel Preview, and nothing is bound to Cmd+Alt+U.
+    let mut cases = vec![
+        ([tap(Key::A, none, Some("a")), tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
+        ([tap(Key::Y, cmd_alt, None), tap(Key::A, none, Some("a"))].concat(), "a two", true),
+        // A desktop window reports AltGr as no modifier.
+        (tap(Key::E, none, Some("\u{20ac}")), "\u{20ac} two", false),
+        (tap(Key::U, cmd_alt, Some("\u{fc}")), "\u{fc} two", false),
+        // On the desktop, a command chord can use the right Alt key.
+        ([tap(Key::A, none, Some("a")), vec![right_alt(true)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
+        ([tap(Key::A, none, Some("a")), vec![right_alt(true), right_alt(false)], tap(Key::Y, cmd_alt, None)].concat(), "a two", true),
+        ([tap(Key::A, none, Some("a")), tap(Key::Y, cmd_alt, None), vec![right_alt(true), right_alt(false)]].concat(), "a two", true),
+        ([tap(Key::A, none, Some("a")), tap(Key::P, Modifiers::ALT, None)].concat(), "a two", false),
+    ];
+    if !crate::keymap::platform().is_mac() {
+        // The text that comes with a chord that runs is the chord's, as in every other frame.
+        cases.push(([tap(Key::Y, cmd_alt, Some("\u{fd}")), tap(Key::A, none, Some("a"))].concat(), "a two", true));
+    }
+    for (events, text, runs) in cases {
+        let (mut app, id) = frame_of_first_text(events.clone(), |_, _| {});
+        assert_eq!(app.ui.view.pixel_preview, runs, "{events:?}");
+        assert_eq!(app.session.tool_id(), "type", "{events:?}");
+        app.session.keep_typing().unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.story_text(vectorcraft_doc::NodeId(id)), text, "{events:?}");
+    }
+}
+
 /// A palette's click waits while the last run's print jobs wait for their answer, and runs after it.
 #[test]
 fn a_palette_click_waits_for_the_answer_to_the_last_runs_print_jobs() {

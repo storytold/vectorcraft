@@ -12,8 +12,8 @@ use super::{
 pub(super) struct Gen<'a> {
     pub(super) d: &'a mut Document,
     pub(super) out: Vec<Arc<Node>>,
-    /// The labels' kept character styles and paragraph attributes.
-    pub(super) styles: &'a vectorcraft_doc::LabelStyles,
+    /// The graph drawn, for its labels' kept character styles and paragraph attributes.
+    pub(super) g: &'a GraphSpec,
     /// What the column designs may still add.
     pub(super) columns: Allowance,
     /// The Filled Lines bands drawn so far ([`Self::data_line`]), whose outline is not their series' stroke.
@@ -116,21 +116,38 @@ pub(super) fn defaults_in_mode(g: &mut GraphSpec, mode: ColorMode) {
     });
 }
 
-/// The character style labels of `role` are set in, in a document of color mode `mode`: the kept one, else 9 pt in the
-/// mode's black.
-pub(super) fn label_style(styles: &vectorcraft_doc::LabelStyles, role: Role, mode: ColorMode) -> CharStyle {
+/// The least type size and leading of a graph's labels, in points as they show on the page.
+const MIN_SHOWN_SIZE: f64 = 0.01;
+
+/// How much taller the slant of graph `g` draws the type of its labels than the graph keeps it along its own axes. The
+/// type is drawn as much narrower.
+pub(super) fn type_stretch(g: &GraphSpec) -> f64 {
+    g.shear.hypot(1.0)
+}
+
+/// The character style labels of `role` of graph `g` are set in, in a document of color mode `mode`: the kept one, else
+/// 9 pt in the mode's black.
+pub(super) fn label_style(g: &GraphSpec, role: Role, mode: ColorMode) -> CharStyle {
+    let styles = &g.label_styles;
     let kept = match role {
         Role::Value => &styles.values,
         Role::Category => &styles.categories,
         Role::Legend => &styles.legend,
     };
     let mut st = kept.clone().unwrap_or_else(|| CharStyle { size: LABEL_SIZE, fill: Paint::solid(default_black(mode)), ..CharStyle::default() });
-    // A file's style within the limits the Character controls keep to (it is copied onto every label).
+    // A file's style within the limits the Character controls keep to (it is copied onto every label). A sheared graph
+    // keeps type shorter and wider than its labels show it, so the least size and leading and the greatest horizontal
+    // scale are those the labels show. The least size is below the controls' 0.1 pt: a graph sheared back to straight
+    // shows the shorter sizes it kept. No kept scale is over the greatest coordinate, as the type commands keep it. `min`
+    // also leaves out a slant that is not a number.
     let within = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
-    st.size = within(st.size, 0.1, 1296.0, LABEL_SIZE);
-    st.leading = st.leading.map(|l| within(l, 0.1, 5000.0, LABEL_SIZE * 1.2));
+    let stretch = type_stretch(g);
+    let least = (MIN_SHOWN_SIZE / stretch).min(MIN_SHOWN_SIZE);
+    let widest = (10000.0 * stretch).min(crate::MAX_COORD);
+    st.size = within(st.size, least, 1296.0, LABEL_SIZE);
+    st.leading = st.leading.map(|l| within(l, least, 5000.0, LABEL_SIZE * 1.2));
     st.tracking = within(st.tracking, -1000.0, 10000.0, 0.0);
-    st.h_scale = within(st.h_scale, 1.0, 10000.0, 100.0);
+    st.h_scale = within(st.h_scale, 1.0, widest, 100.0);
     st.v_scale = within(st.v_scale, 1.0, 10000.0, 100.0);
     st.stroke_width = within(st.stroke_width, 0.0, 1000.0, 0.0);
     st.font_family = st.font_family.chars().take(256).collect();
@@ -263,10 +280,10 @@ fn apply_label_rows(n: &mut Node, kept: &vectorcraft_doc::LabelRows) {
     n.blend = rows.blend.unwrap_or_default();
 }
 
-/// How big labels of `role` are set: a kept style's size, else 9 pt. The labels' spacing follows it.
-pub(super) fn label_size(styles: &vectorcraft_doc::LabelStyles, role: Role) -> f64 {
+/// How big labels of `role` of graph `g` are set: a kept style's size, else 9 pt. The labels' spacing follows it.
+pub(super) fn label_size(g: &GraphSpec, role: Role) -> f64 {
     // The size is the same in both color modes.
-    label_style(styles, role, ColorMode::default()).size
+    label_style(g, role, ColorMode::default()).size
 }
 
 impl Gen<'_> {
@@ -287,7 +304,7 @@ impl Gen<'_> {
     fn kept_line(&mut self, line: Line, pd: PathData) -> Arc<Node> {
         let (stroke, width) = line.default_stroke(self.d.color_mode);
         let mut n = Node::path(self.d.alloc_id(), pd, Appearance::basic(Paint::None, stroke, width));
-        if let Some(rows) = kept_line_rows(self.styles, line) {
+        if let Some(rows) = kept_line_rows(&self.g.label_styles, line) {
             apply_label_rows(&mut n, rows);
         }
         Arc::new(n)
@@ -299,17 +316,17 @@ impl Gen<'_> {
     /// Label text `t` of `role` as a node, with the object rows its kind keeps.
     fn label_node(&mut self, role: Role, t: TextObject) -> Arc<Node> {
         let mut n = Node::new(self.d.alloc_id(), NodeKind::Text(Box::new(t)));
-        if let Some(rows) = kept_rows(self.styles, role) {
+        if let Some(rows) = kept_rows(&self.g.label_styles, role) {
             apply_label_rows(&mut n, rows);
         }
         Arc::new(n)
     }
     /// Label `s` of `role` set at `at` and laid out, not yet in the document.
     fn text_object(&self, role: Role, at: Point, s: &str, justify: Justify) -> TextObject {
-        let style = label_style(self.styles, role, self.d.color_mode);
+        let style = label_style(self.g, role, self.d.color_mode);
         let mut t = TextObject::point(at, s, style);
-        t.para = label_para(self.styles, role);
-        t.anti_alias = label_anti_alias(self.styles, role);
+        t.para = label_para(&self.g.label_styles, role);
+        t.anti_alias = label_anti_alias(&self.g.label_styles, role);
         t.para.justify = justify;
         t.system_layout = self.d.setup.system_layout;
         refresh_bounds(&mut t);
@@ -322,12 +339,12 @@ impl Gen<'_> {
         let text = s.replace('|', "\n");
         let lines = text.split('\n').count();
         // Default leading puts the first and last baselines this far above and below `at`.
-        let half = (lines - 1) as f64 * label_size(self.styles, role) * 1.2 / 2.0;
+        let half = (lines - 1) as f64 * label_size(self.g, role) * 1.2 / 2.0;
         let start = if middle { Point::new(at.x, at.y - half) } else { at };
         let mut t = self.text_object(role, start, &text, justify);
         // Kept leading or paragraph spacing moves the lines: put the middle of the first and last baselines on `at`. An
         // empty line has no baseline: an empty first or last line leaves the label where the default leading puts it.
-        if middle && kept_para(self.styles, role).is_some() {
+        if middle && kept_para(&self.g.label_styles, role).is_some() {
             let ys: Vec<f64> = t.baselines().map(|(a, _)| a.y).collect();
             let ends_set = text.split('\n').next().is_some_and(|l| !l.is_empty()) && text.split('\n').next_back().is_some_and(|l| !l.is_empty());
             let set = text.split('\n').filter(|l| !l.is_empty()).count();
@@ -363,7 +380,7 @@ impl Gen<'_> {
             self.bands.insert(n.id);
             return n;
         }
-        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s, mode), 1.0, mode);
+        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s, mode), vectorcraft_doc::SERIES_LINE_WIDTH, mode);
         self.path(pd, fill, stroke, w)
     }
     /// A data point's marker filling `cell`: the series' marker design, else the default square in the series' paint.
@@ -377,7 +394,7 @@ impl Gen<'_> {
     /// draws nothing else, its [`Self::marker`].
     pub(super) fn swatch(&mut self, column: Option<&ColumnArt>, marker: Option<&Arc<Node>>, cell: Rect, paint: (Paint, Paint, f64)) -> Arc<Node> {
         let fitted = match column.and_then(|c| Some((c, c.legend.as_ref()?))) {
-            Some((c, legend)) if self.columns.take(legend.count()) => c.fit(self.d, legend, cell),
+            Some((c, legend)) if self.columns.take(copy_cost(legend)) => c.fit(self.d, legend, cell),
             _ => None,
         };
         match fitted {
@@ -386,7 +403,7 @@ impl Gen<'_> {
         }
     }
     /// A copy of design art drawn in a series: a single path gets a group of its own, as painting a series paints the
-    /// paths directly inside its group and the design keeps its own paint.
+    /// paths directly inside its group and the design keeps its own paint ([`copy_cost`]).
     fn design_copy(&mut self, n: Arc<Node>) -> Arc<Node> {
         let mut n = if matches!(n.kind, NodeKind::Path { .. }) { Arc::new(Node::group(self.d.alloc_id(), vec![n])) } else { n };
         Arc::make_mut(&mut n).extras_mut().graph_design_art = true;
@@ -400,6 +417,12 @@ impl Gen<'_> {
         g.extras_mut().series_index = u32::try_from(index).ok();
         Arc::new(g)
     }
+}
+
+/// How many objects a copy of design art `art` adds to a graph ([`Gen::design_copy`]): those of the art, the art of its
+/// opacity masks included, and the group a single path gets.
+pub(super) fn copy_cost(art: &Node) -> usize {
+    art.count_with_masks().saturating_add(usize::from(matches!(art.kind, NodeKind::Path { .. })))
 }
 
 /// Add Drop Shadow: how far the shadow sits down and right of its mark, and how dark it is.
@@ -433,11 +456,11 @@ pub(super) fn shadow_of(d: &mut Document, n: &Node) -> Arc<Node> {
     Arc::new(d.reid(&c))
 }
 
-/// The bounds of legend label `s` set from the origin with paragraph attributes `para` and the document's System
-/// Layout setting `system_layout`, as [`Gen::text`] sets it, without adding it to a document.
-fn legend_label_bounds(styles: &vectorcraft_doc::LabelStyles, s: &str, para: vectorcraft_doc::ParaStyle, system_layout: bool) -> Option<Rect> {
+/// The bounds of legend label `s` of graph `g` set from the origin with paragraph attributes `para` and the document's
+/// System Layout setting `system_layout`, as [`Gen::text`] sets it, without adding it to a document.
+fn legend_label_bounds(g: &GraphSpec, s: &str, para: vectorcraft_doc::ParaStyle, system_layout: bool) -> Option<Rect> {
     // The bounds are the same in both color modes.
-    let style = label_style(styles, Role::Legend, ColorMode::default());
+    let style = label_style(g, Role::Legend, ColorMode::default());
     let mut t = TextObject::point(Point::ZERO, &s.replace('|', "\n"), style);
     t.para = para;
     t.para.justify = Justify::Left;
@@ -446,35 +469,36 @@ fn legend_label_bounds(styles: &vectorcraft_doc::LabelStyles, s: &str, para: vec
     Node::new(NodeId(0), NodeKind::Text(Box::new(t))).geometric_bounds()
 }
 
-/// How far label `s` reaches right of where it starts (its widest line and any indent), after the legend moves it right
-/// by [`label_shift`], without adding it to a document.
-pub(super) fn label_width(styles: &vectorcraft_doc::LabelStyles, s: &str, system_layout: bool) -> f64 {
-    legend_label_bounds(styles, s, label_para(styles, Role::Legend), system_layout)
-        .map_or(0.0, |b| (b.x1 + label_shift(styles, s, system_layout).0).max(0.0))
+/// How far legend label `s` of graph `g` reaches right of where it starts (its widest line and any indent), after the
+/// legend moves it right by [`label_shift`], without adding it to a document.
+pub(super) fn label_width(g: &GraphSpec, s: &str, system_layout: bool) -> f64 {
+    legend_label_bounds(g, s, label_para(&g.label_styles, Role::Legend), system_layout)
+        .map_or(0.0, |b| (b.x1 + label_shift(g, s, system_layout).0).max(0.0))
 }
 
-/// The bounds of legend label `s` set with its kept paragraph attributes and with the defaults, when it has kept ones.
-fn kept_and_default_bounds(styles: &vectorcraft_doc::LabelStyles, s: &str, system_layout: bool) -> Option<(Rect, Rect)> {
-    styles.legend_para.as_ref()?;
+/// The bounds of legend label `s` of graph `g` set with its kept paragraph attributes and with the defaults, when it has
+/// kept ones.
+fn kept_and_default_bounds(g: &GraphSpec, s: &str, system_layout: bool) -> Option<(Rect, Rect)> {
+    g.label_styles.legend_para.as_ref()?;
     Some((
-        legend_label_bounds(styles, s, label_para(styles, Role::Legend), system_layout)?,
-        legend_label_bounds(styles, s, vectorcraft_doc::ParaStyle::default(), system_layout)?,
+        legend_label_bounds(g, s, label_para(&g.label_styles, Role::Legend), system_layout)?,
+        legend_label_bounds(g, s, vectorcraft_doc::ParaStyle::default(), system_layout)?,
     ))
 }
 
-/// How much further left and further up legend label `s` reaches with its kept paragraph attributes than with the
-/// defaults (a negative indent or negative spacing), so the legend moves it right and down by that much and it stays
-/// clear of its swatch and of the entries before it.
-pub(super) fn label_shift(styles: &vectorcraft_doc::LabelStyles, s: &str, system_layout: bool) -> (f64, f64) {
-    kept_and_default_bounds(styles, s, system_layout)
+/// How much further left and further up legend label `s` of graph `g` reaches with its kept paragraph attributes than
+/// with the defaults (a negative indent or negative spacing), so the legend moves it right and down by that much and it
+/// stays clear of its swatch and of the entries before it.
+pub(super) fn label_shift(g: &GraphSpec, s: &str, system_layout: bool) -> (f64, f64) {
+    kept_and_default_bounds(g, s, system_layout)
         .map_or((0.0, 0.0), |(kept, default)| ((default.x0 - kept.x0).max(0.0), (default.y0 - kept.y0).max(0.0)))
 }
 
-/// How much further down legend label `s` reaches with its kept paragraph attributes than with the defaults (more
-/// leading, or space before or after), after the legend moves it down by [`label_shift`], so the legend makes room
+/// How much further down legend label `s` of graph `g` reaches with its kept paragraph attributes than with the defaults
+/// (more leading, or space before or after), after the legend moves it down by [`label_shift`], so the legend makes room
 /// for it.
-pub(super) fn label_extra_height(styles: &vectorcraft_doc::LabelStyles, s: &str, system_layout: bool) -> f64 {
-    kept_and_default_bounds(styles, s, system_layout).map_or(0.0, |(kept, default)| (kept.y1 + (default.y0 - kept.y0).max(0.0) - default.y1).max(0.0))
+pub(super) fn label_extra_height(g: &GraphSpec, s: &str, system_layout: bool) -> f64 {
+    kept_and_default_bounds(g, s, system_layout).map_or(0.0, |(kept, default)| (kept.y1 + (default.y0 - kept.y0).max(0.0) - default.y1).max(0.0))
 }
 
 /// A label with nothing to show (empty, or only `|` line breaks).

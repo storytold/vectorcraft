@@ -182,6 +182,8 @@ pub struct DocState {
     /// Ordering of prepared and successfully remembered screen exports, scoped to this document.
     pub(crate) exports_started: u64,
     pub(crate) exports_remembered: u64,
+    /// The last export, or change to the export settings, that set their folder or Open Location, numbered like the two above.
+    pub(crate) export_folder_remembered: u64,
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
@@ -195,6 +197,9 @@ pub struct DocState {
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
     /// whether an interaction is among them. A commit adds nothing. It is not saved.
     canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
+    /// Whether laying the document out after a change of the Language packs failed, so its threads
+    /// flow again the next time it is measured ([`DocState::measuring_failed`]). It is not saved.
+    pub(crate) threads_wait_for_packs: bool,
     /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
     /// back the entering step, Discard Empty Type taking back the step that made the text, a failed
     /// `command.batch`, or a command that panicked puts back an older document snapshot. A canceled plug-in run advances it
@@ -730,10 +735,12 @@ impl DocState {
             reverts: 0,
             exports_started: 0,
             exports_remembered: 0,
+            export_folder_remembered: 0,
             history_restores: 0,
             symbol_entries_taken_back: Vec::new(),
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
+            threads_wait_for_packs: false,
             rollbacks: 0,
             opened_as_tab: true,
             mask_view: None,
@@ -1046,6 +1053,11 @@ impl DocState {
                 }
                 e.recost_paints();
                 self.trim_history();
+            }
+            if self.undo_group.is_none()
+                && let Some(e) = self.history.undo.last_mut()
+            {
+                e.new_art_weight = it.new_art_weight;
             }
             self.revision += 1;
         }
