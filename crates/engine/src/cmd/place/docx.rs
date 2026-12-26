@@ -74,9 +74,10 @@
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ListCounts, ParaList};
-use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
+pub(super) use self::lists::{Changed, Format, Legal, Level, Lists, MAX_MARKER, Marker, marker_stop, settle, symbol_font};
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
@@ -243,7 +244,7 @@ fn import_within(bytes: &[u8], limits: pictures::Limits, cmd: &str) -> Result<(S
     vectorcraft_doc::cancel::check()?;
     let boxes = r.boxes_placed.then(|| "the Word document's text boxes were placed after its text".to_string());
     let after = r.notes.warnings().into_iter().chain(headers.warnings(headers_placed));
-    let changed = r.lists.warnings().into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
+    let changed = r.lists.warnings("Word document").into_iter().chain(boxes).chain(after).chain(r.pictures.warnings());
     let warnings = missing.into_iter().chain(unread).chain(changed).chain(r.symbols.warnings()).chain(background).collect();
     Ok((r.finish(cmd)?, warnings))
 }
@@ -490,7 +491,7 @@ fn half_points(n: &El) -> Option<f64> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Script {
+pub(super) enum Script {
     #[default]
     Normal,
     Super,
@@ -499,23 +500,23 @@ enum Script {
 
 /// The run properties one level of the style hierarchy sets (None: it doesn't set that one).
 #[derive(Clone, Copy, Debug, Default)]
-struct RunProps {
+pub(super) struct RunProps {
     /// The font's number in [`Reader::fonts`].
-    font: Option<usize>,
-    half_points: Option<f64>,
-    bold: Option<bool>,
-    italic: Option<bool>,
-    caps: Option<bool>,
-    small_caps: Option<bool>,
-    strike: Option<bool>,
+    pub(super) font: Option<usize>,
+    pub(super) half_points: Option<f64>,
+    pub(super) bold: Option<bool>,
+    pub(super) italic: Option<bool>,
+    pub(super) caps: Option<bool>,
+    pub(super) small_caps: Option<bool>,
+    pub(super) strike: Option<bool>,
     dstrike: Option<bool>,
-    hidden: Option<bool>,
-    underline: Option<bool>,
-    script: Option<Script>,
+    pub(super) hidden: Option<bool>,
+    pub(super) underline: Option<bool>,
+    pub(super) script: Option<Script>,
     /// Raised (positive) or lowered text in half points.
-    shift: Option<f64>,
+    pub(super) shift: Option<f64>,
     /// Some(None): automatic (the default color).
-    color: Option<Option<[u8; 3]>>,
+    pub(super) color: Option<Option<[u8; 3]>>,
 }
 
 /// Character formatting.
@@ -592,17 +593,24 @@ struct NumProps {
 
 /// The paragraph properties one level of the style hierarchy sets; lengths in twips.
 #[derive(Clone, Copy, Debug, Default)]
-struct ParaProps {
+pub(super) struct ParaProps {
     align: Option<Align>,
     /// The indent at the paragraph's start (the left of a left-to-right paragraph).
-    start: Option<f64>,
+    pub(super) start: Option<f64>,
     /// The indent at the paragraph's end.
     end: Option<f64>,
-    first: Option<f64>,
+    pub(super) first: Option<f64>,
     before: Option<f64>,
     after: Option<f64>,
     bidi: Option<bool>,
     numbering: NumProps,
+}
+
+impl ParaProps {
+    /// Only a start indent and a first-line indent.
+    pub(super) fn indents(start: Option<f64>, first: Option<f64>) -> Self {
+        Self { start, first, ..Self::default() }
+    }
 }
 
 /// Paragraph formatting; lengths in twips.
@@ -1083,10 +1091,6 @@ impl<'a> Reader<'a> {
                 m.list = None;
             } else {
                 picture = self.pictures.bullet(bullet, characters);
-                if picture.is_none() {
-                    // The characters are placed after all.
-                    self.lists.tell(m.changed);
-                }
             }
             if picture.is_some() {
                 // How wide a picture is isn't known here, so its marker starts where the first line
@@ -1112,6 +1116,10 @@ impl<'a> Reader<'a> {
         let mut symbol = || self.line_start().or(first).is_some_and(|(c, font)| !self.same_font(font, own) && self.in_symbol_font(c, font));
         let list = m.list.filter(|l| !in_table && (l.number.is_none() || !symbol()));
         if list.is_some() {
+            // A list draws no marker in a line without text.
+            if self.line_start().or(first).is_some() {
+                self.lists.tell(m.changed);
+            }
             self.para.rtl = direction;
             self.para.list = list;
             self.para.right_marker = m.right;
@@ -1141,6 +1149,9 @@ impl<'a> Reader<'a> {
             if rtl {
                 self.para.first = self.para.first.max(0.0);
             }
+        }
+        if picture.is_none() {
+            self.lists.tell(m.changed);
         }
         let mut chars = self.mark;
         if m.not_in_mark_font {
@@ -1516,37 +1527,7 @@ impl<'a> Reader<'a> {
             all.truncate(at);
             self.paras.pop();
         }
-        // Each right-aligned marker's paragraph, characters and formatting: its first character's.
-        let mut right: Vec<(usize, String, Chars)> = vec![];
-        let mut spans = self
-            .spans
-            .iter()
-            .scan(0, |end, (s, chars)| {
-                *end += s.len();
-                Some((*end, *chars))
-            })
-            .peekable();
-        // A numbered paragraph is given its number only where the list counts to another one.
-        let (mut counts, mut lines, mut at) = (ListCounts::default(), all.split('\n'), 0);
-        for (i, para) in self.paras.iter_mut().enumerate() {
-            let line = lines.next().unwrap_or_default();
-            let empty = line.is_empty();
-            if let Some(list) = &mut para.list {
-                let mut next = counts;
-                ParaList::next_marker(Some(list.starting_at(None)), empty, &mut next);
-                if empty || next.0.get(list.depth() - 1).copied() == list.start {
-                    list.start = None;
-                }
-            }
-            let marker = ParaList::next_marker(para.list, empty, &mut counts);
-            if para.right_marker {
-                while spans.next_if(|&(end, _)| end <= at).is_some() {}
-                // A marker placed as text ends at the paragraph's first tab.
-                let text = marker.or_else(|| line.split('\t').next().filter(|_| para.marker_tab).map(str::to_string));
-                right.push((i, text.unwrap_or_default(), spans.peek().map(|&(_, chars)| chars).unwrap_or_default()));
-            }
-            at += line.len() + 1;
-        }
+        let right = lists::settle(&all, &self.spans, self.paras.iter_mut().map(|p| (&mut p.list, p.marker_tab, p.right_marker)));
         let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
         let mut pictures = std::mem::take(&mut self.pictures.found);
         let mut keep = all.len();
@@ -1581,16 +1562,9 @@ impl<'a> Reader<'a> {
                 let (left, right) = if rtl && p.list.is_none() { (p.end, p.start) } else { (p.start, p.end) };
                 // The layout adds the indent of the paragraph's list level to its left indent.
                 let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
-                // No tab stop is before the frame's edge, where a negative start indent is.
-                let marker_stop = (p.marker_tab && p.first < 0.0).then(|| TabStop {
-                    position: points(left.max(0.0)),
-                    align: TabAlign::Left,
-                    leader: String::new(),
-                    align_on: '.',
-                });
                 ParaStyle {
                     list: p.list,
-                    tabs: marker_stop.into_iter().collect(),
+                    tabs: lists::marker_stop(p.marker_tab, p.first, left).into_iter().collect(),
                     justify: match p.align {
                         Align::Left => Justify::Left,
                         Align::Center => Justify::Center,
