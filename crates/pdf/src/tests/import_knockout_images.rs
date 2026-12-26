@@ -224,7 +224,7 @@ fn the_opacity_masks_of_images_count_toward_the_objects_of_an_import() {
     let file = page(&RGB, Clear::Soft, true, &format!("{} {}", drawn("", "I"), drawn("", "I")));
     for (limit, images) in [(5, 2), (4, 1)] {
         let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
-        let r = import_with_report(&file, &ImportOptions::default());
+        let r = crate::import::read(&file, &ImportOptions::default());
         crate::import::TEST_MAX_OBJECTS.set(old);
         let r = r.unwrap();
         assert_eq!(masked_images(&r.document), (images, 0), "{limit}");
