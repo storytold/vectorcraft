@@ -20,8 +20,10 @@ use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, T
 use vectorcraft_text::{FontDb, FontMatch};
 
 use super::super::Clipboard;
+use super::budget::NoRoom;
 use super::read::Reader;
-use super::write::{Mode, Writer, invertible, needs, on_plane};
+use super::write::{Mode, Writer, invertible, needs};
+use crate::cmd::flatten::{draws_faces, outlined_text, outlined_text_with_marked_graphics, with_three_d_art};
 use crate::cmd::textstyles::{NORMAL_CHAR, NORMAL_PARA, char_attrs as char_style_attrs, para_attrs as para_style_attrs, with_attrs};
 
 /// Copy: the kind of type object `n` (its type `t`). In [`Mode::Core`] it is drawn with core
@@ -47,7 +49,7 @@ pub(super) fn to_objects(w: &mut Writer<'_>, n: &Node, t: &TextObject, mode: Mod
 /// it when its effects, opacity mask or inline graphics need more than the outlines show.
 pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], unit: f64) -> Option<Fallback> {
     let outlines_do = !own.iter().any(|f| [needs::EFFECTS, needs::OPACITY_MASK, needs::INLINE_ART, needs::PERSPECTIVE].contains(f));
-    if outlines_do && let Some(outlines) = crate::cmd::flatten::outlined_text(&w.doc, local, w.clipping) {
+    if outlines_do && let Some(outlines) = outlined_text(&w.doc, local, w.clipping) {
         let mut lost = Vec::new();
         let nodes = outlines.children().into_iter().flatten().filter_map(|c| w.node(c, false, Mode::Core, &mut lost)).collect();
         if lost.is_empty() {
@@ -57,20 +59,39 @@ pub(super) fn fallback(w: &mut Writer<'_>, local: &Node, own: &[&'static str], u
     w.fallback(local, unit)
 }
 
-/// Type as its outlines, painted as the type is, and on its perspective plane when it has one.
+/// Type as its outlines, painted as the type is, and on its perspective plane when it has one. Its
+/// inline graphics are their art while the copy has room for it
+/// ([`super::budget::SymbolBudget::graphics`]), and hold the image of a member with a 3D effect in
+/// Rendered mode ([`with_three_d_art`]).
 fn outlines(w: &mut Writer<'_>, n: &Node, mode: Mode, own: &mut Vec<&'static str>) -> CoKind {
     // The outlines group carries the node's transparency, which the node itself keeps: only its
     // members are drawn here.
-    let drawn = on_plane(&w.doc, n);
+    let drawn = w.on_plane(n);
     if drawn.is_none() && n.projection().is_some() {
         // Its flat outlines leave the plane.
         own.push(needs::PERSPECTIVE);
     }
-    // Inline graphics are no part of a region to clip by.
-    let flat = || {
-        if w.clipping { crate::cmd::flatten::outlined_text(&w.doc, n, true) } else { crate::cmd::flatten::outlined_text_with_graphics(&w.doc, n) }
+    let outlines = if drawn.is_some() {
+        drawn
+    } else if w.clipping {
+        // Inline graphics are no part of a region to clip by.
+        outlined_text(&w.doc, n, true)
+    } else {
+        let make = || with_three_d_art(draws_faces(n), || outlined_text_with_marked_graphics(&w.doc, n));
+        match w.symbols.graphics(&w.doc, n, make) {
+            Ok(mut art) => {
+                if let Some(art) = &mut art {
+                    vectorcraft_render::effects::unmark_inlines(art);
+                }
+                art
+            }
+            Err(NoRoom) => {
+                own.push(needs::INLINE_ART);
+                outlined_text(&w.doc, n, false)
+            }
+        }
     };
-    let Some(outlines) = drawn.or_else(flat) else {
+    let Some(outlines) = outlines else {
         own.push(needs::TEXT);
         return CoKind::Group(Group::default());
     };
