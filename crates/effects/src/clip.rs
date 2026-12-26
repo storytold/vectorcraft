@@ -387,13 +387,13 @@ fn holds_distortion(n: &Node) -> bool {
 
 /// Is `n` a live object other than a placed document for which, or for an object that adds to the region
 /// it clips to, `test` holds? Hidden members add nothing there, and neither does what a clip group in
-/// it clips ([`clip_members`]). A blend shows steps made from hidden objects too, so each object in one
-/// counts.
+/// it clips ([`clip_members`]). A blend with two or more keys shows steps made from hidden objects too,
+/// so each object in one counts.
 fn live_holds(n: &Node, test: fn(&Node) -> bool) -> bool {
     use std::ops::ControlFlow;
 
     fn holds(n: &Node, test: fn(&Node) -> bool) -> bool {
-        if matches!(n.kind, NodeKind::Blend { .. }) {
+        if matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1) {
             return n.try_walk(&mut |c| if test(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
         }
         if test(n) {

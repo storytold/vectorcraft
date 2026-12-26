@@ -4522,10 +4522,18 @@ fn a_distorted_repeater_that_adds_nothing_to_a_clipping_path_leaves_its_region()
     let clipped = NodeKind::Group { children: vec![Arc::new(inside), Arc::new(distorted_repeater(true))], clip: true };
     let (area, want) = clipped_region(&woven(vec![square()]));
     assert!(near(want, Rect::new(100.0, 100.0, 200.0, 200.0)), "{want:?}");
-    for (what, other) in [("hidden", hidden), ("clipped", Node::new(NodeId(42), clipped))] {
+    for (what, other) in [("hidden", hidden.clone()), ("clipped", Node::new(NodeId(42), clipped))] {
         let (made, drawn) = clipped_region(&woven(vec![square(), Arc::new(other)]));
         assert!(near(drawn, want) && (made - area).abs() < 1e-3, "{what}: {drawn:?}, area {made}");
     }
+    // A blend with one key makes no steps, so what is hidden in that key does not show.
+    let lone = |members| {
+        let key = Node::group(NodeId(43), members);
+        Node::new(NodeId(44), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() })
+    };
+    let (area, want) = clipped_region(&lone(vec![square()]));
+    let (made, drawn) = clipped_region(&lone(vec![square(), Arc::new(hidden)]));
+    assert!(near(drawn, want) && (made - area).abs() < 1e-3, "one key: {drawn:?}, area {made}, not {want:?}, area {area}");
 }
 
 /// A blend shows the steps made from a hidden Distorted Repeater, so as a clipping path it clips by

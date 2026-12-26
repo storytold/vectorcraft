@@ -493,14 +493,15 @@ fn art_with_a_clip_that_cannot_be_measured_is_kept() {
 }
 
 /// Art in a symbol or an Intertwine is kept when the clipping path there is a Repeater whose boundary's
-/// Transform effect moves the region onto the artboard. Without that effect the art does not show.
+/// Transform effect moves the region onto the artboard. Without that effect, or with the Repeater hidden
+/// beside the path that clips, the art does not show.
 #[test]
 fn art_clipped_by_a_distorted_repeater_is_kept() {
     use std::sync::Arc;
     use vectorcraft_doc::{Effect, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
 
     for in_symbol in [false, true] {
-        for distorted in [false, true] {
+        for (distorted, hidden) in [(false, false), (true, false), (true, true)] {
             let mut s = session();
             let mask = rect(&mut s, 600.0, 0.0, 20.0, 20.0);
             let art = rect(&mut s, 0.0, 0.0, 30.0, 30.0);
@@ -509,12 +510,19 @@ fn art_clipped_by_a_distorted_repeater_is_kept() {
                 let shape = d.node(mask).unwrap().clone();
                 let boundary = Node { id: d.alloc_id(), ..shape.clone() };
                 let shape = Node { id: d.alloc_id(), ..shape };
+                let beside = Arc::new(Node { id: d.alloc_id(), ..shape.clone() });
                 let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
                 let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
                 (grid.clipped, grid.distorted) = (true, distorted);
                 let effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": -590}), visible: true }];
                 grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
-                *d.node_mut(mask).unwrap() = Node::new(mask, NodeKind::Repeat(spec));
+                let clip = if hidden {
+                    let repeater = Node { visible: false, ..Node::new(d.alloc_id(), NodeKind::Repeat(spec)) };
+                    Node::group(mask, vec![beside, Arc::new(repeater)])
+                } else {
+                    Node::new(mask, NodeKind::Repeat(spec))
+                };
+                *d.node_mut(mask).unwrap() = clip;
                 Ok(())
             })
             .unwrap();
@@ -529,8 +537,9 @@ fn art_clipped_by_a_distorted_repeater_is_kept() {
                 })
                 .unwrap();
             }
-            let off = usize::from(!distorted);
-            assert_eq!(found(&mut s, "offArtboard", "document"), off, "in a symbol: {in_symbol}, distorted: {distorted}");
+            let off = usize::from(!distorted || hidden);
+            let what = format!("in a symbol: {in_symbol}, distorted: {distorted}, hidden: {hidden}");
+            assert_eq!(found(&mut s, "offArtboard", "document"), off, "{what}");
         }
     }
 }

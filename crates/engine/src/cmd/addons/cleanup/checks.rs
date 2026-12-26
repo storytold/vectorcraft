@@ -383,10 +383,17 @@ fn moves_clip(clip: &Node) -> bool {
     vectorcraft_render::effects::clip_has_effects(clip) || leaves_box(clip) || holds_distorted_repeater(clip)
 }
 
-/// Is `n`, or an object in it, a Repeater whose boundary's effects distort its copies and move the
-/// region it clips to?
+/// Is `n`, a clipping path or part of one, or an object it clips by, a Repeater whose boundary's effects
+/// distort its copies and move the region it clips to? The hidden members of a group or a live object do
+/// not count, and neither does what a nested clip group clips. A blend is left to [`leaves_box`].
 fn holds_distorted_repeater(n: &Node) -> bool {
-    matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) || n.children().is_some_and(|c| c.iter().any(|c| holds_distorted_repeater(c)))
+    if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) {
+        return true;
+    }
+    if is_live(n) {
+        return n.children().into_iter().flatten().any(|c| c.visible && holds_distorted_repeater(c));
+    }
+    vectorcraft_render::effects::clip_members(n).any(|(_, c)| holds_distorted_repeater(c))
 }
 
 /// Does `n` hold type, whose glyphs can stand outside its path or frame, or a blend, whose steps can
