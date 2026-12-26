@@ -3019,7 +3019,8 @@ mod tests {
         assert_eq!(panel.app().session.selected_stop(), None, "pressing the diamond clears the selected stop");
         assert_eq!(panel.app().session.selected_gradient_midpoint(), Some(0), "pressing the diamond selects it");
         assert!(panel.app().session.in_interaction(), "the midpoint preview is open");
-        let kept = stops(&panel.app());
+        let Paint::Gradient(shown) = active_paint(&panel.app()) else { panic!("a gradient is shown") };
+        let kept = shown.gradient.stops.clone();
         assert_ne!(kept[0].midpoint, before[0].midpoint, "the drag moved the diamond");
 
         // The panel shows no Color chip while a diamond is selected, so the popover opens on the stop directly.
