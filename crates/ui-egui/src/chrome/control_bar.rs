@@ -147,10 +147,10 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.prefs.interpolate_control_points;
-    ranked(ui, rank::DETAIL, |ui| {
-        Text::new(tl!("Interpolate:")).show(ui);
-    });
     ranked(ui, rank::GROUP, |ui| {
+        ranked(ui, rank::DETAIL, |ui| {
+            Text::new(tl!("Interpolate:")).show(ui);
+        });
         let name = tl!("Interpolate Control Points When Moving Anchors");
         let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
         preference_switch(app, ui, "interpolateControlPoints", on, switch);
@@ -158,17 +158,13 @@ fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Direct Selection tool's Point Options menu, whose check rows run the commands of [`crate::menus::point_options`].
-/// It follows the anchor buttons, or starts with a rule of its own while they do not show (`rule`).
-fn point_options_menu(app: &mut VectorcraftApp, ui: &mut Ui, rule: bool) {
+fn point_options_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
     use crate::menus::point_options::{OPTIONS, states};
     let name = tl!("Point Options");
     let on = states(&app.session.prefs);
     let icon = crate::icons::ToolIcons::of(&app.session.prefs).tool_icon("tool-direct");
     let mut ran = None;
-    ranked(ui, rank::GROUP, |ui| {
-        if rule {
-            Divider::vertical().show(ui);
-        }
+    group(ui, rank::GROUP, |ui| {
         let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
         Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
             for (option, on) in OPTIONS.iter().zip(on) {
@@ -703,13 +699,15 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let anchor_group = anchors != AnchorControls::None && group_on(app, "anchors");
     if anchor_group {
-        group(ui, rank::GROUP, |ui| anchor_buttons(app, ui, anchors));
-        if anchors == AnchorControls::All {
-            interpolate_switch(app, ui);
-        }
+        group(ui, rank::GROUP, |ui| {
+            anchor_buttons(app, ui, anchors);
+            if anchors == AnchorControls::All {
+                interpolate_switch(app, ui);
+            }
+        });
     }
     if app.session.tool_id() == "directSelection" && group_on(app, "toolOptions") {
-        point_options_menu(app, ui, !anchor_group);
+        point_options_menu(app, ui);
     }
     if anchor_group {
         corner_radius(app, ui);

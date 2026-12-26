@@ -172,6 +172,19 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// A Point Options command asks the host to save its preference, and the open window shows the new value without writing
+/// it back.
+#[test]
+fn an_open_window_shows_a_point_option_turned_on_outside_it() {
+    let mut a = app();
+    open(&mut a, Some("Selection & Anchor Display"));
+    a.take_prefs_changed();
+    a.run("pointOptions.doubleClickAddsAnchors", json!({})).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(field(&a, "doubleClickAddsAnchorPoints"), json!(true), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited("doubleClickAddsAnchorPoints"), "OK has nothing to write");
+}
+
 #[test]
 fn an_external_editor_reset_requests_a_settings_save() {
     let mut a = app();

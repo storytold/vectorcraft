@@ -76,14 +76,13 @@ pub(crate) fn option(id: &str) -> Option<&'static PointOption> {
     OPTIONS.iter().find(|option| option.id == id)
 }
 
-/// Runs the command of `option`: turns its preference the other way and returns whether it is on now. It takes no
-/// parameters.
+/// Runs the command of `option`: turns its preference the other way, which is saved and shown in an open Preferences
+/// window ([`crate::prefs_dialog::save_switch`]), and returns whether it is on now. It takes no parameters.
 pub(super) fn run(app: &mut VectorcraftApp, option: &PointOption, params: &Value) -> Result<Value, String> {
     if !params.is_null() && params.as_object().is_none_or(|params| !params.is_empty()) {
         return Err(format!("{} takes no parameters", option.id));
     }
-    let on = json!(!option.is_on(&app.session.prefs));
-    app.run("prefs.set", json!({ "key": option.key, "value": on }))?;
-    crate::prefs_dialog::snapshot(app);
-    Ok(on)
+    let on = !option.is_on(&app.session.prefs);
+    crate::prefs_dialog::save_switch(app, option.key, on)?;
+    Ok(json!(on))
 }

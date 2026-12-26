@@ -2264,6 +2264,42 @@ fn the_point_options_menu_leaves_a_narrow_bar_between_snapping_and_interpolate()
     assert!(seen.iter().all(|shown| !shown[0] || shown[2] && shown[3]), "the menu leaves before the anchor controls");
 }
 
+/// Once its label has left the bar, the Interpolate switch stands as far from the last anchor button as the anchor buttons
+/// stand from each other. The Point Options menu stands farther from the button before it, whether anchor points or a
+/// whole path are selected.
+#[test]
+fn the_interpolate_switch_and_the_point_options_menu_keep_clear_of_the_anchor_buttons() {
+    /// The distance from the end of the control named `before` to the start of the one named `after`, when both show.
+    fn between(bar: &Shown, before: &str, after: &str) -> Option<f32> {
+        Some(bar.find(after)?.rect.left() - bar.find(before)?.rect.right())
+    }
+    let (join, cut) = ("Connect Selected End Points", "Cut Path at Selected Anchor Points");
+    let (switch, menu) = ("Interpolate Control Points When Moving Anchors", "Point Options");
+    let (mut bar, id) = direct_selection_bar();
+    bar.app().run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    bar.settle();
+    let gap = between(&bar, join, cut).expect("the anchor buttons show");
+    assert!(gap > 0.0, "the anchor buttons stand apart");
+    let labeled = between(&bar, cut, switch).expect("a wide bar shows the switch");
+    let mut least = labeled;
+    for width in (8..=24).rev().map(|hundreds| hundreds as f32 * 100.0) {
+        bar.room(egui::vec2(width, 500.0)).settle();
+        least = between(&bar, cut, switch).map_or(least, |distance| least.min(distance));
+        if let Some(distance) = between(&bar, switch, menu) {
+            assert!(distance > gap, "at {width} the menu is {distance} from the switch, the anchor buttons {gap} apart");
+        }
+    }
+    assert!(least < labeled, "some width shows the switch without its label");
+    assert!((least - gap).abs() < 0.5, "the switch is {least} from the anchor buttons, which are {gap} apart");
+
+    bar.room(egui::vec2(2400.0, 500.0));
+    bar.app().run("select.set", json!({"ids": [id]})).unwrap();
+    bar.settle();
+    assert!(bar.find(cut).is_none(), "a whole path has only the Convert buttons");
+    let distance = between(&bar, "Convert Selected Anchor Points to Smooth", menu).expect("the menu shows after the Convert buttons");
+    assert!(distance > gap, "the menu is {distance} from the Convert buttons");
+}
+
 /// The Control slot, which replays while its inputs stay the same, follows the preferences of the Point Options menu and
 /// the Tool Icons style of its button.
 #[test]
