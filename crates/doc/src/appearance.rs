@@ -84,11 +84,11 @@ impl AppearanceItem {
     }
     /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
     /// without painted input ([`Effect::paints_without_input`]). A fill or a stroke with weight
-    /// provides an area for clipping ([`effects_paint_without_input`]). An SVG filter must have XML
-    /// with a plausible opening filter tag. The effect evaluator validates the XML.
+    /// provides an area for clipping ([`effects_paint_without_input`]). An SVG filter must have a
+    /// primitive that can create pixels. The effect evaluator validates its XML.
     pub fn paints_without_input(&self) -> bool {
         let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, has_plausible_filter_xml)
+        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, may_create_pixels)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -105,20 +105,24 @@ impl AppearanceItem {
     }
 }
 
-fn has_plausible_filter_xml(effect: &Effect) -> bool {
-    effect.id != Appearance::SVG_FILTER
-        || effect.params.get("xml").and_then(serde_json::Value::as_str).is_some_and(|xml| {
-            if xml.len() > crate::SvgFilter::MAX_XML {
-                return false;
-            }
-            xml.split('<').skip(1).any(|tag| {
-                let Some((name, _)) = tag.split_once(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')) else { return false };
-                name == "filter"
-                    || name
-                        .split_once(':')
-                        .is_some_and(|(prefix, local)| local == "filter" && !prefix.is_empty() && !prefix.starts_with(['!', '?']))
-            })
-        })
+/// Whether `effect`, when it is an SVG filter, has a filter tag and a primitive that can create pixels
+/// without painted input: any but those that only move, blur, merge or repeat what they read. The
+/// tags are scanned, and the XML is not validated.
+fn may_create_pixels(effect: &Effect) -> bool {
+    if effect.id != Appearance::SVG_FILTER {
+        return true;
+    }
+    let Some(xml) = effect.params.get("xml").and_then(serde_json::Value::as_str).filter(|xml| xml.len() <= crate::SvgFilter::MAX_XML) else {
+        return false;
+    };
+    let tags = || {
+        let names = xml.split('<').skip(1).filter_map(|tag| tag.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')).next());
+        names.filter(|name| !name.starts_with(['!', '?'])).map(|name| name.split_once(':').map_or(name, |(_, local)| local))
+    };
+    let works_on_input = |tag: &str| {
+        matches!(tag, "feOffset" | "feGaussianBlur" | "feMerge" | "feMergeNode" | "feMorphology" | "feTile" | "feDropShadow")
+    };
+    tags().any(|tag| tag == "filter") && tags().any(|tag| tag.starts_with("fe") && !works_on_input(tag))
 }
 
 /// Whether the visible ones of `effects`, applied in their order to art without pixels, leave pixels

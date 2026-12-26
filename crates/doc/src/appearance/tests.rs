@@ -137,13 +137,15 @@ fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
 }
 
 #[test]
-fn a_weightless_strokes_svg_filter_needs_plausible_xml_to_paint() {
+fn a_weightless_strokes_svg_filter_needs_a_primitive_that_creates_pixels() {
     let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
     let filter = r#"<filter id="f"><feFlood/></filter>"#;
     let padding = crate::SvgFilter::MAX_XML - filter.len();
     for (params, paints) in [
         (serde_json::json!({}), false),
         (serde_json::json!({"xml": "<filtering/>"}), false),
+        (serde_json::json!({"xml": r#"<filter id="f"><feGaussianBlur stdDeviation="2"/></filter>"#}), false),
+        (serde_json::json!({"xml": r#"<s:filter id="f"><s:feFlood/></s:filter>"#}), true),
         (serde_json::json!({"xml": filter}), true),
         (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding))}), true),
         (serde_json::json!({"xml": format!("{}{filter}", " ".repeat(padding + 1))}), false),
