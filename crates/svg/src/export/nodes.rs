@@ -2753,7 +2753,8 @@ impl Writer<'_> {
             .map(|c| c.knocked_out_outline().and_then(|_| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)))
             .collect();
         let last_silhouette = silhouettes.iter().rposition(Option::is_some);
-        let outlines = vectorcraft_effects::PieceBoxes::new(elements.iter().map(|c| self.outline_box(c)), 2.0);
+        let silhouette_boxes = elements.iter().zip(&silhouettes).map(|(c, shape)| shape.as_ref().and_then(|_| self.outline_box(c)));
+        let outlines = vectorcraft_effects::PieceBoxes::new(silhouette_boxes, 2.0);
         let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let boxes = self.paint_boxes(&pieces);
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces, self.links_images());

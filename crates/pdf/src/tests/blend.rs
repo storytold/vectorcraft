@@ -1302,24 +1302,59 @@ fn a_clipping_stroke_of_a_warp_piece_knocks_out_by_its_own_opacity() {
     }
 }
 
-/// When the top piece knocks out by its outline, each lower piece needs one soft mask containing the
-/// top triangle. The export warns and omits masks past the comparison limit. When every piece knocks
-/// out by its own alpha, the export needs no soft masks and gives no overlap warning.
+/// A stack with at most one outline knockout stays within the comparison budget, even when every
+/// lower piece needs a soft mask containing the top triangle.
 #[test]
-fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
-    for (count, top_by_outline, warns) in [(8, true, false), (1100, true, true), (1100, false, false)] {
+fn overlapping_warp_pieces_with_at_most_one_outline_knockout_export_without_an_overlap_warning() {
+    for (count, top_by_outline) in [(8, true), (1100, true), (1100, false)] {
         let mut d = Document::new(100.0, 100.0);
         let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
         piece.knockout_shape = true;
-        let mut pieces = vec![std::sync::Arc::new(piece); count];
+        let piece = std::sync::Arc::new(piece);
+        let mut pieces = vec![piece; count];
         std::sync::Arc::make_mut(&mut pieces[count - 1]).knockout_shape = !top_by_outline;
         let mut group = Node::group(NodeId(0), pieces);
         group.knockout = vectorcraft_doc::Knockout::On;
         add(&mut d, group);
         let r = export_with_report(&d, &PdfOptions::default()).unwrap();
         let warned = r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
-        assert_eq!(warned, warns, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {:?}", r.warnings);
+        assert!(!warned, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {:?}", r.warnings);
     }
+}
+
+/// The lower reaches share grid cells with distant silhouettes, so direct scans exhaust the budget.
+#[test]
+fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
+    use craft_geom::Affine;
+    use std::sync::Arc;
+
+    let mut d = Document::new(1200.0, 1200.0);
+    let mut lower = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+    let mut upper = lower.clone();
+    lower.knockout_shape = true;
+    lower.transform(Affine::translate((110.0, 100.0)), false);
+    upper.knockout_shape = false;
+    upper.transform(Affine::scale(0.001), false);
+
+    // The corner boxes make the cells about 25 pt wide. The cells each lower reach visits list
+    // 1,098 silhouettes outside the reach, so scanning all 1,100 boxes costs less and exhausts the budget.
+    let lower = Arc::new(lower);
+    let mut pieces = vec![lower; 1100];
+    pieces.extend((0..1100).map(|i| {
+        let mut piece = upper.clone();
+        let at = match i {
+            0 => (0.0, 0.0),
+            1099 => (1150.0, 1150.0),
+            _ => (218.0 + f64::from((i - 1) % 9) * 0.5, 101.0 + f64::from((i - 1) / 9) * 0.8),
+        };
+        piece.transform(Affine::translate(at), false);
+        Arc::new(piece)
+    }));
+    let mut group = Node::group(NodeId(0), pieces);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors")), "{:?}", r.warnings);
 }
 
 /// A piece whose image was moved off part of its triangle knocks out the piece below it over the whole

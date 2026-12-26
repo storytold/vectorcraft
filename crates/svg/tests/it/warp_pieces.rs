@@ -640,7 +640,7 @@ fn drawn(svg: &str) -> Image {
     Image { width: 100, height: 100, rgba: pixmap.data().to_vec() }
 }
 
-/// A 100 × 100 pt page with a knockout group of `pieces`, and of a green square when `beside`.
+/// A document with a knockout group of `pieces`, and of a green square when `beside`.
 fn knockout_page(mut d: Document, pieces: Vec<Node>, beside: bool) -> Document {
     let mut children: Vec<std::sync::Arc<Node>> = pieces.into_iter().map(Into::into).collect();
     if beside {
@@ -815,12 +815,11 @@ fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
     }
 }
 
-/// When the top piece knocks out by its outline, each lower piece needs one mask containing the top
-/// triangle. The export warns and omits masks past the comparison limit. When every piece knocks
-/// out by its own alpha, the export writes no knockout masks and gives no overlap warning.
+/// The export writes one knockout mask per lower piece when the top piece knocks out by its outline.
+/// A stack that knocks out entirely by its own alpha needs zero masks. Both stacks fit the comparison budget.
 #[test]
-fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
-    for (count, top_by_outline, warns, expected_masks) in [(8, true, false, 7..=7), (1100, true, true, 1..=1098), (1100, false, false, 0..=0)] {
+fn overlapping_warp_pieces_with_at_most_one_outline_knockout_export_all_masks_without_an_overlap_warning() {
+    for (count, top_by_outline, expected_masks) in [(8, true, 7), (1100, true, 1099), (1100, false, 0)] {
         let mut d = Document::new(100.0, 100.0);
         let mut piece = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
         piece.knockout_shape = true;
@@ -829,9 +828,39 @@ fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
         let d = knockout_page(d, pieces, false);
         let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
         let warned = warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors"));
-        assert_eq!(warned, warns, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {warnings:?}");
+        assert!(!warned, "{count} pieces, top knocks out by outline: {top_by_outline}, warnings: {warnings:?}");
         let masks = svg.matches("<mask id=\"knockout").count();
-        assert!(expected_masks.contains(&masks), "{count} pieces, top knocks out by outline: {top_by_outline}, masks: {masks}");
+        assert_eq!(masks, expected_masks, "{count} pieces, top knocks out by outline: {top_by_outline}");
         assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "{count} pieces share one image");
     }
+}
+
+/// The lower reaches share grid cells with distant silhouettes, so direct scans exhaust the budget.
+#[test]
+fn too_many_overlapping_warp_pieces_are_written_with_a_warning() {
+    let mut d = Document::new(1200.0, 1200.0);
+    let mut lower = half_piece(&mut d, "pic", [255, 0, 0, 128], false, false);
+    let mut upper = lower.clone();
+    lower.knockout_shape = true;
+    lower.transform(Affine::translate((110.0, 100.0)), false);
+    upper.knockout_shape = false;
+    upper.transform(Affine::scale(0.001), false);
+
+    // The corner boxes make the cells about 25 pt wide. The cells each lower reach visits list
+    // 1,098 silhouettes outside the reach, so scanning all 1,100 boxes costs less and exhausts the budget.
+    let mut pieces = vec![lower; 1100];
+    pieces.extend((0..1100).map(|i| {
+        let mut piece = upper.clone();
+        let at = match i {
+            0 => (0.0, 0.0),
+            1099 => (1150.0, 1150.0),
+            _ => (218.0 + f64::from((i - 1) % 9) * 0.5, 101.0 + f64::from((i - 1) / 9) * 0.8),
+        };
+        piece.transform(Affine::translate(at), false);
+        piece
+    }));
+    let d = knockout_page(d, pieces, false);
+    let (svg, warnings) = vectorcraft_svg::export_with_report(&d, &ExportOptions::default());
+    assert!(warnings.iter().any(|w| w.contains("pieces of warped images with too many overlapping neighbors")), "{warnings:?}");
+    assert_eq!(svg.matches("<mask id=\"knockout").count(), 0);
 }

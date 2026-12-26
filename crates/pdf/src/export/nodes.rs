@@ -64,7 +64,7 @@ struct Measured {
     members: Vec<Measured>,
 }
 
-/// The outline boxes and image alpha used to check overlaps between warp pieces in paint order.
+/// The outline boxes of mixing and outline-knockout warp pieces, and image alpha for checking overlaps in paint order.
 struct WarpPieceOverlaps {
     outlines: PieceBoxes,
     seams: WarpSeams,
@@ -406,8 +406,12 @@ impl Exporter<'_> {
         let erases_as_painted = |c: &Node| paints_within_knockout_outline(c) || c.knockout_shape && clip_paints_opaque(c);
         let can_knock_out = mix && by_outline && pieces.iter().enumerate().all(|(i, c)| cut(c) && (i == 0 || erases_as_painted(c)));
         let can_show = vectorcraft_effects::warp_pieces_show_through(&pieces, unread.as_deref());
+        let outline_box = |(c, mixes): (&&Node, &bool)| {
+            let has_silhouette = *mixes || c.knocked_out_outline().is_some();
+            has_silhouette.then(|| vectorcraft_effects::knockout_outline_box(c)).flatten()
+        };
         let overlaps = (can_show || mix && !can_knock_out).then(|| WarpPieceOverlaps {
-            outlines: PieceBoxes::new(pieces.iter().map(|c| vectorcraft_effects::knockout_outline_box(c)), 1.0),
+            outlines: PieceBoxes::new(pieces.iter().zip(&mixes).map(outline_box), 1.0),
             seams: WarpSeams::under(self.doc, &pieces, under.as_ref()),
         });
         let knockout = can_knock_out && (unread.is_some() || overlaps.as_ref().is_some_and(|o| o.mixes_over_opaque(elements, &mixes)));
