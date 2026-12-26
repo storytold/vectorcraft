@@ -413,6 +413,408 @@ fn the_opacity_of_a_layer_that_does_not_draw_flattens_nothing() {
     }
 }
 
+/// The ids that `flattener.preview` with `options` reports for `highlight`, one for each object it counts.
+fn previewed(s: &mut Session, highlight: &str, options: Value) -> Vec<u64> {
+    let mut p = options;
+    p["highlight"] = json!(highlight);
+    let v = run(s, "flattener.preview", p);
+    let ids: Vec<u64> = v["regions"].as_array().unwrap().iter().map(|r| r["id"].as_u64().unwrap()).collect();
+    assert_eq!(v["counts"][highlight], ids.len(), "{highlight}");
+    ids
+}
+
+/// The Flattener Preview counts the overlapping objects of an isolated top layer in which one blends as
+/// one object, with the art below that they reach, as a flattened document shows them. Objects of
+/// that layer apart from them keep their own ids.
+#[test]
+fn a_preview_counts_the_overlapping_art_of_an_isolated_layer_as_one_object() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let green = rect(&mut s, 10.0, 10.0, 40.0, 40.0, "#20a040");
+    let blue = rect(&mut s, 40.0, 10.0, 60.0, 40.0, "#0080ff");
+    let red = rect(&mut s, 80.0, 10.0, 40.0, 40.0, "#ff0000");
+    let yellow = rect(&mut s, 10.0, 120.0, 80.0, 60.0, "#ffdd00");
+    let text = run(&mut s, "text.create", json!({"x": 20, "y": 160, "text": "Hi", "size": 24}))["id"].as_u64().unwrap();
+    let layer = move_to_layer_above(&mut s, &[blue, red, yellow, text]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(red)).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [blue, red], "without Isolate Blending");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(layer).unwrap().isolate = true;
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [green, layer.0]);
+    let bounds = run(&mut s, "flattener.preview", json!({"highlight": "transparentObjects"}))["regions"][0]["bounds"].clone();
+    assert_eq!(bounds, json!({"x": 40.0, "y": 10.0, "width": 80.0, "height": 40.0}));
+    // Type that is outlined without being flattened is reported itself, also where it lies over another object.
+    assert_eq!(previewed(&mut s, "allAffected", json!({"textToOutlines": true})), [green, layer.0, text]);
+    assert_eq!(previewed(&mut s, "outlinedText", json!({"textToOutlines": true})), [text]);
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap().unwrap();
+    let kept = [green, blue, red, yellow, text].map(|id| flat.node(NodeId(id)).is_some());
+    assert_eq!(kept, [false, false, false, true, true], "what a flattened document keeps");
+}
+
+/// An open path's Multiply fill activates Isolate Blending only while the fill draws.
+#[test]
+fn a_preview_groups_an_isolated_layer_without_the_fills_that_open_paths_hide() {
+    use vectorcraft_color::BlendMode;
+    let _settings = settings_lock();
+    let mut s = session();
+    let red = rect(&mut s, 10.0, 10.0, 70.0, 70.0, "#ff0000");
+    let open = run(&mut s, "path.create", json!({"d": "M55 20 L105 20 L105 70"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0080ff", "ids": [open]}));
+    run(&mut s, "paint.setStroke", json!({"none": true, "ids": [open]}));
+    let green = rect(&mut s, 15.0, 15.0, 30.0, 30.0, "#20a040");
+    run(&mut s, "transparency.set", json!({"ids": [green], "opacity": 50}));
+    move_to_layer_above(&mut s, &[green]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(open)).unwrap().appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+    std::sync::Arc::make_mut(&mut doc.layers[0]).isolate = true;
+    let layer = doc.layers[0].id.0;
+    let affected = previewed(&mut s, "allAffected", json!({}));
+    assert!(affected.contains(&layer) && !affected.contains(&red), "the fill is drawn: {affected:?}");
+    run(&mut s, "document.setup", json!({"dontFillOpenPaths": true}));
+    let affected = previewed(&mut s, "allAffected", json!({}));
+    assert!(affected.contains(&red) && !affected.contains(&layer), "the fill is hidden: {affected:?}");
+}
+
+/// The Flattener Preview counts overlapping see-through objects of a top layer with Knockout Group on as
+/// one object, and one apart from them by itself. A locked one that overlaps no other is left out.
+#[test]
+fn a_preview_counts_the_overlapping_art_of_a_knockout_layer_as_one_object() {
+    use vectorcraft_doc::Knockout;
+    let _settings = settings_lock();
+    for knockout in [Knockout::Neutral, Knockout::Off, Knockout::On] {
+        let mut s = session();
+        let red = rect(&mut s, 10.0, 10.0, 60.0, 60.0, "#ff0000");
+        let green = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#20a040");
+        let apart = rect(&mut s, 140.0, 10.0, 40.0, 40.0, "#0080ff");
+        let locked = rect(&mut s, 140.0, 140.0, 40.0, 40.0, "#0080ff");
+        run(&mut s, "transparency.set", json!({"ids": [red, green, apart, locked], "opacity": 50}));
+        let layer = move_to_layer_above(&mut s, &[red, green, apart, locked]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(NodeId(locked)).unwrap().locked = true;
+        doc.node_mut(layer).unwrap().knockout = knockout;
+        let want = if knockout == Knockout::On { vec![layer.0, apart] } else { vec![red, green, apart] };
+        for highlight in ["transparentObjects", "allAffected"] {
+            assert_eq!(previewed(&mut s, highlight, json!({})), want, "{knockout:?}, {highlight}");
+        }
+    }
+}
+
+/// The Flattener Preview counts all the art of an isolated top layer with a clipping mask as one object
+/// when an object in it blends, also art that the blending object does not reach.
+#[test]
+fn a_preview_counts_the_art_of_an_isolated_clipping_layer_as_one_object() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let green = rect(&mut s, 150.0, 20.0, 30.0, 30.0, "#20a040");
+    let window = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+    let blue = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#0080ff");
+    let red = rect(&mut s, 40.0, 20.0, 40.0, 40.0, "#ff0000");
+    let yellow = rect(&mut s, 140.0, 30.0, 30.0, 30.0, "#ffdd00");
+    let layer = move_to_layer_above(&mut s, &[window, blue, red, yellow]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = doc.node_mut(NodeId(window)).unwrap();
+    clip.appearance = vectorcraft_doc::Appearance::default().into();
+    clip.set_clipping_path(true);
+    doc.node_mut(NodeId(red)).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let above = doc.node_mut(layer).unwrap();
+    above.set_clips(true);
+    above.isolate = true;
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [green, layer.0]);
+    // The clipping path alone is nothing to flatten.
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    [blue, red, yellow].into_iter().for_each(|id| doc.node_mut(NodeId(id)).unwrap().locked = true);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [0u64; 0], "locked art");
+}
+
+/// The Flattener Preview counts the art of an isolated top layer with a clipping mask that is not on a
+/// locked artboard, also when other art of the layer is on one.
+#[test]
+fn a_preview_counts_an_isolated_layer_that_reaches_a_locked_artboard() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let window = rect(&mut s, 10.0, 10.0, 1500.0, 100.0, "#ffffff");
+    let blue = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#0080ff");
+    let red = rect(&mut s, 40.0, 20.0, 40.0, 40.0, "#ff0000");
+    let yellow = rect(&mut s, 1100.0, 30.0, 30.0, 30.0, "#ffdd00");
+    let layer = move_to_layer_above(&mut s, &[window, blue, red, yellow]);
+    run(&mut s, "artboard.new", json!({"x": 1000, "y": 0, "width": 200, "height": 200}));
+    run(&mut s, "artboard.setProps", json!({"index": 1, "locked": true}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = doc.node_mut(NodeId(window)).unwrap();
+    clip.appearance = vectorcraft_doc::Appearance::default().into();
+    clip.set_clipping_path(true);
+    doc.node_mut(NodeId(red)).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let above = doc.node_mut(layer).unwrap();
+    above.set_clips(true);
+    above.isolate = true;
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [layer.0]);
+}
+
+/// The Flattener Preview counts all the art of a top layer with a Transform effect as one object when an
+/// object in it is see-through, also an opaque object apart from that one, with the art below that they
+/// reach, as a flattened document shows them. Without the effect it counts the see-through object alone.
+#[test]
+fn a_preview_counts_the_art_of_a_layer_with_a_transform_effect_as_one_object() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let green = rect(&mut s, 130.0, 20.0, 40.0, 40.0, "#20a040");
+    let red = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    let blue = rect(&mut s, 120.0, 20.0, 40.0, 40.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [red], "opacity": 50}));
+    let layer = move_to_layer_above(&mut s, &[red, blue]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [red], "without the effect");
+    run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 5}}));
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [green, layer.0]);
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap().unwrap();
+    let kept = [green, red, blue].map(|id| flat.node(NodeId(id)).is_some());
+    assert_eq!(kept, [false, false, false], "what a flattened document keeps");
+}
+
+/// The bounds that the Flattener Preview gives for the art of a top layer with a Transform effect are
+/// where the effect puts that art, also when the art is one object. Art of other layers keeps its own.
+#[test]
+fn a_preview_measures_the_art_of_a_layer_where_its_transform_effect_puts_it() {
+    let _settings = settings_lock();
+    // The left edges and widths of the regions, to a thousandth of a point.
+    let reach = |s: &mut Session, highlight: &str| -> Vec<(u64, f64, f64)> {
+        let v = run(s, "flattener.preview", json!({"highlight": highlight}));
+        let round = |v: &Value| (v.as_f64().unwrap() * 1000.0).round() / 1000.0;
+        let regions = v["regions"].as_array().unwrap().iter();
+        regions.map(|r| (r["id"].as_u64().unwrap(), round(&r["bounds"]["x"]), round(&r["bounds"]["width"]))).collect()
+    };
+    let mut s = session();
+    let green = rect(&mut s, 130.0, 20.0, 40.0, 40.0, "#20a040");
+    let red = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    let blue = rect(&mut s, 80.0, 20.0, 40.0, 40.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [red], "opacity": 50}));
+    let layer = move_to_layer_above(&mut s, &[red, blue]);
+    run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
+    assert_eq!(reach(&mut s, "transparentObjects"), [(layer.0, 50.0, 100.0)]);
+    assert_eq!(reach(&mut s, "allAffected"), [(green, 130.0, 40.0), (layer.0, 50.0, 100.0)]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(blue)).unwrap().visible = false;
+    assert_eq!(reach(&mut s, "allAffected"), [(red, 50.0, 40.0)], "one object");
+}
+
+/// The Flattener Preview lists a pattern of a layer's own fill with the id of the layer, and that of the
+/// only object in the layer with the id of the object, which is the object that is flattened.
+#[test]
+fn a_preview_lists_the_pattern_of_a_layer_with_one_object_as_the_layers() {
+    use vectorcraft_doc::{Appearance, Knockout, PatternDef};
+    let _settings = settings_lock();
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let tile = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#0080ff");
+    run(&mut s, "transparency.set", json!({"ids": [square], "opacity": 50}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let tile = doc.remove(NodeId(tile)).unwrap();
+    doc.patterns.push(PatternDef::new("Tile", vec![tile]));
+    let look = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+    doc.node_mut(NodeId(square)).unwrap().appearance = look.clone().into();
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.knockout = Knockout::On;
+    layer.appearance = look.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "expandedPatterns", json!({})), [layer, square]);
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [square]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [square]);
+}
+
+/// The Flattener Preview identifies the only transparent object in a transformed layer by its own ID
+/// when a guide path lies above or below it.
+#[test]
+fn a_preview_identifies_the_only_object_in_a_transformed_layer_with_a_guide() {
+    let _settings = settings_lock();
+    for guide_above in [false, true] {
+        let mut s = session();
+        let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+        let guide_path = rect(&mut s, 80.0, 20.0, 40.0, 30.0, "#0080ff");
+        run(&mut s, "transparency.set", json!({"ids": [square], "opacity": 50}));
+        let order = if guide_above { [square, guide_path] } else { [guide_path, square] };
+        let layer = move_to_layer_above(&mut s, &order);
+        run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { guide, .. } = &mut doc.node_mut(NodeId(guide_path)).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [square], "guide above: {guide_above}");
+    }
+}
+
+/// The Flattener Preview gives the id of a sublayer with a fill and a random effect of its own that stands
+/// apart in an isolated top layer.
+#[test]
+fn a_preview_names_a_sublayer_with_a_random_effect_in_an_isolated_layer() {
+    use vectorcraft_doc::{Appearance, Effect, LayerColor};
+    let _settings = settings_lock();
+    let mut s = session();
+    let blue = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#0080ff");
+    let red = rect(&mut s, 40.0, 20.0, 40.0, 40.0, "#ff0000");
+    let green = rect(&mut s, 120.0, 130.0, 40.0, 40.0, "#20a040");
+    run(&mut s, "transparency.set", json!({"ids": [green], "opacity": 50}));
+    let layer = move_to_layer_above(&mut s, &[blue, red]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut sublayer = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
+    let mut look = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    look.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "random": true}), visible: true });
+    sublayer.appearance = look.into();
+    *sublayer.children_mut().unwrap() = vec![doc.remove(NodeId(green)).unwrap()];
+    let inner = sublayer.id;
+    doc.node_mut(NodeId(red)).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let above = doc.node_mut(layer).unwrap();
+    above.children_mut().unwrap().push(std::sync::Arc::new(sublayer));
+    above.isolate = true;
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0, inner.0]);
+}
+
+/// The Flattener Preview counts the type that clips an isolated top layer with a symbol instance when
+/// the type is outlined, and overprints of the layer's own fill that are discarded, as one object with
+/// the layer.
+#[test]
+fn a_preview_counts_what_the_options_change_on_an_isolated_layer_itself() {
+    use vectorcraft_doc::{Appearance, Symbol};
+    let _settings = settings_lock();
+    for clips in [true, false] {
+        let mut s = session();
+        let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        let blue = rect(&mut s, 60.0, 20.0, 60.0, 60.0, "#0080ff");
+        let text = run(&mut s, "text.create", json!({"x": 20, "y": 60, "text": "Hi", "size": 24}))["id"].as_u64().unwrap();
+        let layer = move_to_layer_above(&mut s, &[text, red, blue]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = doc.node(NodeId(red)).unwrap().clone();
+        art.id = doc.alloc_id();
+        doc.symbols.push(Symbol { name: "Square".into(), art: std::sync::Arc::new(art), dynamic: false });
+        *doc.node_mut(NodeId(red)).unwrap() = Node::new(NodeId(red), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
+        doc.node_mut(NodeId(text)).unwrap().set_clipping_path(clips);
+        let above = doc.node_mut(layer).unwrap();
+        above.isolate = true;
+        above.set_clips(clips);
+        if !clips {
+            let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+            *fill.items[0].overprint_mut() = true;
+            above.appearance = fill.into();
+        }
+        let options = if clips { json!({"textToOutlines": true}) } else { json!({"overprints": "discard"}) };
+        assert_eq!(previewed(&mut s, "allAffected", options.clone()), [layer.0], "clips {clips}");
+        let outlined = if clips { vec![text] } else { vec![] };
+        assert_eq!(previewed(&mut s, "outlinedText", options), outlined, "clips {clips}");
+    }
+}
+
+/// Discarding the overprint of a layer's own fill affects the layer even when it has only one child.
+#[test]
+fn a_preview_counts_an_isolated_layer_with_one_child_when_its_own_overprint_is_discarded() {
+    use vectorcraft_doc::{Appearance, Symbol};
+    let _settings = settings_lock();
+    let mut s = session();
+    let square = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut art = doc.node(square).unwrap().clone();
+    art.id = doc.alloc_id();
+    doc.symbols.push(Symbol { name: "Square".into(), art: std::sync::Arc::new(art), dynamic: false });
+    *doc.node_mut(square).unwrap() = Node::new(square, NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.isolate = true;
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer]);
+}
+
+/// The Flattener Preview counts a see-through path without paint in a top layer with Knockout Group on by
+/// itself, as in a layer without it.
+#[test]
+fn a_preview_counts_an_unpainted_see_through_path_in_a_knockout_layer() {
+    use vectorcraft_doc::Knockout;
+    let _settings = settings_lock();
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut s = session();
+        let empty = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        run(&mut s, "paint.setFill", json!({"none": true, "ids": [empty]}));
+        run(&mut s, "transparency.set", json!({"ids": [empty], "opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = knockout;
+        assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [empty], "{knockout:?}");
+    }
+}
+
+/// The Flattener Preview does not count an open path of a top layer with Knockout Group on as transparent
+/// when only a fill that Don't Fill Open Paths hides is see-through, also beside a see-through path without
+/// paint. With the fill drawn, the two are flattened together.
+#[test]
+fn a_preview_leaves_out_an_open_path_with_a_hidden_see_through_fill_in_a_knockout_layer() {
+    use vectorcraft_doc::Knockout;
+    let _settings = settings_lock();
+    let mut s = session();
+    let empty = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [empty]}));
+    run(&mut s, "transparency.set", json!({"ids": [empty], "opacity": 50}));
+    let open = run(&mut s, "path.create", json!({"d": "M20 20 L80 20 L80 80"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0080ff", "ids": [open]}));
+    run(&mut s, "paint.setStroke", json!({"none": true, "ids": [open]}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(open)).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = Knockout::On;
+    let layer = doc.layers[0].id;
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0], "the fill is drawn");
+    run(&mut s, "document.setup", json!({"dontFillOpenPaths": true}));
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [empty], "the fill is hidden");
+}
+
+/// The Flattener Preview counts an instance of a symbol that holds a see-through path without paint in a
+/// top layer with Knockout Group on, as in a layer without it.
+#[test]
+fn a_preview_counts_a_symbol_of_an_unpainted_see_through_path_in_a_knockout_layer() {
+    use vectorcraft_doc::{Knockout, Symbol};
+    let _settings = settings_lock();
+    for knockout in [Knockout::Neutral, Knockout::On] {
+        let mut s = session();
+        let square = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = doc.node(square).unwrap().clone();
+        art.id = doc.alloc_id();
+        art.appearance = vectorcraft_doc::Appearance::default().into();
+        art.opacity = 0.5;
+        doc.symbols.push(Symbol { name: "Clear".into(), art: std::sync::Arc::new(art), dynamic: false });
+        *doc.node_mut(square).unwrap() = Node::new(square, NodeKind::SymbolInstance { symbol: "Clear".into(), xf: Default::default() });
+        std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = knockout;
+        let preview = run(&mut s, "flattener.preview", json!({}));
+        assert_eq!(preview["counts"]["transparentObjects"].as_u64(), Some(1), "{knockout:?}");
+    }
+}
+
+/// The Flattener Preview counts nothing for a top layer whose settings do not change its opaque art, and
+/// nothing for a layer at 0% opacity with a see-through object over other art.
+#[test]
+fn a_preview_counts_nothing_where_the_settings_of_a_layer_flatten_nothing() {
+    use vectorcraft_doc::Knockout;
+    let _settings = settings_lock();
+    for kind in ["isolated", "knockout", "clear"] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0080ff");
+        let red = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#ff0000");
+        let green = rect(&mut s, 80.0, 80.0, 60.0, 60.0, "#20a040");
+        let layer = move_to_layer_above(&mut s, &[red, green]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        if kind == "clear" {
+            doc.node_mut(NodeId(green)).unwrap().opacity = 0.5;
+        }
+        let above = doc.node_mut(layer).unwrap();
+        match kind {
+            "isolated" => above.isolate = true,
+            "knockout" => above.knockout = Knockout::On,
+            _ => above.opacity = 0.0,
+        }
+        for highlight in ["transparentObjects", "allAffected"] {
+            assert_eq!(previewed(&mut s, highlight, json!({})), [0u64; 0], "{kind}, {highlight}");
+        }
+    }
+}
+
 /// The gradient and the random Transform effect of a layer draw as before once its art is in a group
 /// that they paint, also beside a hidden object, which neither the gradient nor the effect measures.
 #[test]
