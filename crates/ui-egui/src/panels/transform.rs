@@ -25,6 +25,7 @@ use craft::ui::menu::PanelRow;
 use craft::ui::pickers::{Anchor9, ReferencePointLook};
 use craft::ui::popover::Popover;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::{NumberField, NumberOutput, NumberPick, StepArrows};
@@ -570,7 +571,9 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     let shown = measured.map(|readout| field_box(app, &OrientedBox::aligned(readout.rect)));
     let (state, start) = shown.map_or((None, Rect::ZERO), |(state, start)| (Some(state), start));
     let target = selection_target(app);
-    let out = fields(app, state, start, groups, false, target).show(ui);
+    // Match the Transform panel's earlier numeric fields: a wheel started over an unfocused
+    // field edits it, while the rest of the panel keeps its normal scrolling behavior.
+    let out = with_env(ui, |set| set.wheel = Some(WheelScope::Free), |ui| fields(app, state, start, groups, false, target).show(ui));
     show_bounds_quality(&out.response, measured.is_some_and(|result| result.approximate));
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
@@ -765,7 +768,11 @@ fn artboard_form(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, r: Rect, b
         recipients.sort_unstable();
         Some((document, active, recipients))
     });
-    let out = fields(app, Some(state), r, panel_groups(), bar, target).show(ui);
+    let out = if bar {
+        fields(app, Some(state), r, panel_groups(), true, target).show(ui)
+    } else {
+        with_env(ui, |set| set.wheel = Some(WheelScope::Free), |ui| fields(app, Some(state), r, panel_groups(), false, target).show(ui))
+    };
     apply_fields(app, &out, EditPath::Preview, |app, source, row, intent, live| {
         let (w, h) = sides(row);
         let p = row.state.pivot;
@@ -822,7 +829,13 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
     for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
-            .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
+            .show(ui, |ui, _| {
+                with_env(
+                    ui,
+                    |set| set.wheel = Some(WheelScope::Free),
+                    |ui| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit,
+                )
+            })
             .inner;
         let Some(edit) = edit else { continue };
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
