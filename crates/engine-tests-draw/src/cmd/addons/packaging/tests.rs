@@ -752,7 +752,7 @@ fn removing_a_role_from_a_stale_mark_or_line_clears_the_kept_role() {
         redraw(&mut s, id);
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
         assert_eq!(drawn.len(), targets.len());
-        assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
+        assert_eq!(role_strokes(&drawn), vec![(String::new(), false); targets.len()]);
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == color));
     }
 }
@@ -1081,7 +1081,7 @@ fn removing_a_role_keeps_a_shown_roles_color_ahead_of_stale_strokes() {
         let drawn = if lines { axis_lines(&s, id) } else { marks(&s, id, 0) };
         assert_eq!(drawn.len(), targets.len());
         assert!(drawn.iter().all(|n| n.appearance.stroke_paint() == Paint::solid(color)));
-        assert!(role_strokes(&drawn).iter().all(|(name, overprint)| name.is_empty() && !overprint));
+        assert_eq!(role_strokes(&drawn), vec![(String::new(), false); targets.len()]);
     }
 }
 
@@ -1433,7 +1433,7 @@ fn a_stale_mark_or_axis_line_counts_the_angle_its_graph_keeps_until_reset() {
     redraw(&mut s, id);
     let drawn = [marks(&s, id, 0), axis_lines(&s, id)].concat();
     assert!(drawn.len() > 4, "the series and the axis lines");
-    assert!(angles(&drawn).iter().all(Option::is_none));
+    assert_eq!(angles(&drawn), vec![None; drawn.len()]);
 }
 
 /// A band moved to the front of its series is still the part that loses a role, and the marker now at the back keeps one.
