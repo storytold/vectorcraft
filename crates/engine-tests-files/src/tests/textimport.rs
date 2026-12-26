@@ -2186,7 +2186,9 @@ fn doc_notes_have_the_numbers_their_sections_give_them() {
         ("a starting number in the second section", &[(2, (0, 1, 0)), (1, (0, 5, 0))], "1 2 7", None),
         ("restarts, which ignore the starting number", &[(2, (0, 9, 1)), (1, (0, 9, 1))], "1 2 1", None),
         ("a restart, then numbers that run on from it", &[(1, (0, 1, 0)), (2, (0, 1, 1)), (1, (0, 3, 0))], "1 1 2 5", None),
-        ("starting numbers out of range", &[(1, (0, 0, 0)), (1, (0, 16_384, 0))], "1 2", Some("1")),
+        ("a starting number of 0", &[(2, (0, 0, 0)), (1, (0, 0, 0))], "0 1 2", Some("0")),
+        ("a starting number of 0 in letters", &[(2, (4, 0, 0))], "0 a", Some("0")),
+        ("starting numbers out of range", &[(1, (0, 16_384, 0)), (1, (0, 16_384, 0))], "1 2", Some("1")),
         ("the largest starting number", &[(1, (0, 16_383, 0)), (1, (0, 16_383, 0))], "16383 16384", Some("16383")),
         ("a restart of no kind", &[(1, (0, 1, 3)), (1, (0, 1, 3))], "1 2", Some("1")),
         ("page restarts with one note", &[(0, (0, 1, 2)), (1, (0, 1, 2))], "1", Some("1")),
@@ -2283,6 +2285,8 @@ fn doc_notes_whose_number_settings_cant_be_read_are_numbered_with_a_warning() {
         ("no list of sections", Word97 { sections: vec![], ..new() }, "1 2 3", "1", false),
         ("section properties outside the file", Word97 { fc_sepx: outside, ..new() }, "1 2 3", "1", true),
         ("sections that fall", Word97 { section_cps: vec![5, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that start together", Word97 { section_cps: vec![0, 0], ..new() }, "1 2 3", "1", true),
+        ("sections that end before the text does", Word97 { section_cps: vec![0, 5, 7], ..new() }, "1 2 3", "1", true),
         ("section properties cut short", cut(new()), "I II III", "I", true),
         ("a document's own numbers, and section properties cut short", cut(old(0)), "5 6 7", "5", false),
         ("document properties cut short", Word97 { dop: Some(vec![0x15; 495]), ..old(0) }, "1 2 3", "1", true),
@@ -2707,6 +2711,10 @@ fn doc_headers_count_toward_the_limits_of_the_main_text() {
     let e = place_doc(&mut s, &shared(513)).unwrap_err();
     assert!(e.contains("more than 16 MB of formatting properties"), "{e}");
     assert_eq!(place_doc(&mut s, &shared(512)), Ok(("Main\nTop".into(), json!([HEADERS_PLACED]))));
+    // The properties aren't read when the list of the headers and footers can't be.
+    let unlisted = Word97 { header_cps: vec![], ..shared(513) };
+    let left_out = json!(["the Word document's headers and footers were left out"]);
+    assert_eq!(place_doc(&mut s, &unlisted), Ok(("Main".into(), left_out)));
 }
 
 #[test]

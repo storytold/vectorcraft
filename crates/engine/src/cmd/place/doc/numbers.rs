@@ -14,7 +14,8 @@
 //! - These rules are VectorCraft's own, the first three with a warning: numbers in a format
 //!   VectorCraft doesn't have are written 1, 2, 3 or i, ii, iii; numbers that restart on each page
 //!   restart at each section; settings that can't be read are the default ones, and restarts of the
-//!   Dop that need sections that can't be read are left out; and a starting number of 0 is 1.
+//!   Dop that need sections that can't be read are left out; and a starting number of 0 in the Dop
+//!   is 1. One of 0 in a section is 0, in digits in every format.
 
 use vectorcraft_doc::text::NumberStyle;
 
@@ -84,7 +85,7 @@ fn dop_numbers(dop: &[u8]) -> Option<[Numbers; 2]> {
         // The restarts are in the lowest two bits.
         let word = u16_at(dop, start)?;
         numbers.restart = Restart::of((word & 3) as u8).unwrap_or(numbers.restart);
-        numbers.start = word >> 2;
+        numbers.start = (word >> 2).max(1);
         numbers.format = u16_at(dop, format)?;
     }
     Some(out)
@@ -96,7 +97,7 @@ pub(super) struct Rule {
     pub(super) style: NumberStyle,
     /// The document gives a format VectorCraft doesn't have.
     pub(super) replaced: bool,
-    /// The number of the first note; 0 stands for 1.
+    /// The number of the first note.
     pub(super) start: u16,
     /// The numbers restart on each page.
     pub(super) paged: bool,

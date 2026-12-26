@@ -28,7 +28,7 @@ const MAX_START: u16 = 16_383;
 
 /// The sections of the main text.
 pub(super) struct Sections {
-    /// The CP each one starts at; None when they fall.
+    /// The CP each one starts at; None when they don't rise, or end before the main text does.
     pub(super) starts: Option<Vec<u32>>,
     pub(super) list: Vec<Section>,
 }
@@ -81,12 +81,18 @@ pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
     !matches!(fib.part(table, PLCF_SED, cmd), Ok(None))
 }
 
+/// How many sections the list of the document whose tables are in the stream `table` has; None when
+/// there is no list, its size is wrong, or it has more than [`MAX_SECTIONS`].
+pub(super) fn count(table: &[u8], fib: &Fib, cmd: &str) -> Option<usize> {
+    entries(fib.part(table, PLCF_SED, cmd).ok()??, SED).filter(|n| *n <= MAX_SECTIONS)
+}
+
 /// The sections of the document of the WordDocument stream `wd`, whose tables are in the stream
 /// `table`; their properties are taken from `prl_left`. None when there is no list of them, it is
 /// damaged, the properties of one lie outside the stream, or there are more than [`MAX_SECTIONS`].
 pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, prl_left: &mut usize, cmd: &str) -> Result<Option<Sections>> {
     let Ok(Some(plc)) = fib.part(table, PLCF_SED, cmd) else { return Ok(None) };
-    let Some(n) = entries(plc, SED).filter(|n| *n <= MAX_SECTIONS) else { return Ok(None) };
+    let Some(n) = count(table, fib, cmd) else { return Ok(None) };
     let mut list = Vec::with_capacity(n);
     for i in 0..n {
         let Some(fc) = u32_at(plc, CP * (n + 1) + SED * i + 2) else { return Ok(None) };
@@ -101,6 +107,11 @@ pub(super) fn read((wd, table): (&[u8], &[u8]), fib: &Fib, prl_left: &mut usize,
         spend(prl_left, grpprl.len(), cmd)?;
         list.push(Section::of(grpprl));
     }
-    let starts = (0..n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>().filter(|cps| cps.is_sorted());
+    // The last CP is at the end of the main text or past it, and starts no section.
+    let cps = (0..=n).map(|i| u32_at(plc, CP * i)).collect::<Option<Vec<_>>>();
+    let mut starts = cps.filter(|cps| cps.is_sorted_by(|a, b| a < b) && cps.last().is_some_and(|end| *end >= fib.ccp_text));
+    if let Some(cps) = &mut starts {
+        cps.pop();
+    }
     Ok(Some(Sections { starts, list }))
 }

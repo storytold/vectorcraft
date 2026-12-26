@@ -65,7 +65,8 @@ struct Word97 {
     /// The sections' properties, one section or more when the document has headers; None: the
     /// default ones (`fcSepx` 0xFFFFFFFF).
     sections: Vec<Option<Vec<u8>>>,
-    /// The character positions the sections start at, instead of 0, 1, 2 and so on.
+    /// The character positions the sections start at, instead of 0, 1, 2 and so on; one more is where
+    /// the last section ends, instead of the main text's end.
     section_cps: Vec<u32>,
     /// A place of every section's properties to write instead of theirs.
     fc_sepx: Option<u32>,
@@ -177,7 +178,8 @@ impl Word97 {
         }
         if !self.sections.is_empty() {
             let starts = if self.section_cps.is_empty() { (0..self.sections.len() as u32).collect() } else { self.section_cps.clone() };
-            let mut sections: Vec<u8> = starts.into_iter().chain([ccp_text]).flat_map(u32::to_le_bytes).collect();
+            let cps = starts.into_iter().chain([ccp_text]).take(self.sections.len() + 1);
+            let mut sections: Vec<u8> = cps.flat_map(u32::to_le_bytes).collect();
             let mut last: Option<(&Vec<u8>, u32)> = None;
             for properties in &self.sections {
                 let at = match (properties, last) {

@@ -97,10 +97,10 @@
 //! pieces' lists (some of which count each time they are applied), more than [`MAX_PARAGRAPHS`]
 //! paragraphs (hidden and deleted ones and those in field instructions included), and placed type of
 //! more than [`MAX_RUNS`] runs are refused, and so are a structure that lies outside its
-//! stream, property pages whose runs are listed twice or overlap, and styles based on each other in a loop. Text boxes or notes of one kind, or headers
-//! and footers, whose own structures or text are damaged are left out instead, and ones whose lists
-//! are missing or damaged don't count toward the characters. A header or footer that no section uses
-//! does.
+//! stream, property pages whose runs are listed twice or overlap, and styles based on each other in a
+//! loop. Text boxes or notes of one kind, or headers and footers, whose own structures or text are
+//! damaged are left out instead, and ones whose lists are missing or damaged don't count toward the
+//! characters. A header or footer that no section uses does.
 
 use std::borrow::Cow;
 
@@ -201,10 +201,11 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     // or are not placed.
     let mut stored = fib.ccp_text as usize;
     let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
-    // Only notes, headers and footers need the sections.
+    // Only notes, and headers and footers whose own list can be read, need the sections.
     let [footnotes, headers, _, endnotes, ..] = fib.stories;
     let sections = match [footnotes, headers, endnotes] {
         [0, 0, 0] => None,
+        [0, _, 0] if !headers::has_list(&table, &fib, cmd) => None,
         _ => sections::read((&wd, &table), &fib, &mut prl_left, cmd)?,
     };
     let numbering = numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd);

@@ -14,7 +14,7 @@
 
 use super::boxes::{anchor_places, clipped};
 use super::notes::places;
-use super::sections::{Section, Sections};
+use super::sections::{self, Section, Sections};
 use super::{Char, Fib, Piece, Result, main_text, text, too_long, u32_at};
 
 /// The FibRgFcLcb97 pairs of the header document's stories and the document's properties.
@@ -106,6 +106,13 @@ pub(super) fn append(
         });
     }
     Ok(Some(out))
+}
+
+/// Whether the list of the stories of the header document can be read, for as many sections as the
+/// document lists. The sections' properties aren't looked at.
+pub(super) fn has_list(table: &[u8], fib: &Fib, cmd: &str) -> bool {
+    let [_, len, ..] = fib.stories;
+    sections::count(table, fib, cmd).is_some_and(|n| listed(table, len, n, fib, cmd).is_some())
 }
 
 /// The CPs of the header document's stories, and the one the last story ends at, from the Plcfhdd

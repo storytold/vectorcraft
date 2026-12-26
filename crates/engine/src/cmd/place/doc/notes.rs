@@ -90,9 +90,9 @@ impl Notes {
             self.from = rule.from;
             self.count = 0;
         }
+        let number = u32::from(rule.start) + self.count;
         self.count += 1;
-        let number = u32::from(rule.start.max(1)) - 1 + self.count;
-        self.broken |= self.last.is_some_and(|last| last != (number - 1, rule.style));
+        self.broken |= self.last.is_some_and(|(last, style)| (last + 1, style) != (number, rule.style));
         // Its page can hold an earlier note, of its section or of the one before.
         self.paged |= rule.paged && self.last.is_some();
         self.last = Some((number, rule.style));
