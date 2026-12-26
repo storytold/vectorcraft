@@ -38,12 +38,12 @@ pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
-pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
+pub(super) use copies::{copied_anchor_limit, instance_ids};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -105,6 +105,8 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
+pub(super) const SERIES_PAINT: &str =
+    "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const LAYER_MASKS: &str = "opacity masks on layers are left out of the editing data for other apps";
 pub(super) const DEEP_MASKS: &str =
@@ -115,7 +117,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -189,6 +191,18 @@ fn blend_code(b: BlendMode) -> u8 {
         BlendMode::Color => 14,
         BlendMode::Luminosity => 15,
     }
+}
+
+/// A graph to write live when its art and the definitions of its graph designs have room
+/// ([`Writer::graph_end`]).
+struct LiveGraph {
+    records: crate::ai_graph::Records,
+    /// The definitions its designs still need, each with its design's name, and the objects they count as.
+    definitions: Vec<(String, String)>,
+    objects: usize,
+    /// When its records style its labels, which the reader takes from its type: how many type objects had
+    /// been written as their outlines before it.
+    outlined: Option<usize>,
 }
 
 /// What the writer had charged when a part of the art started ([`Writer::charges`]).
@@ -349,6 +363,15 @@ pub(super) struct Writer<'a> {
     /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
     /// because it fell short for that ([`Self::still_short`]).
     depth_refusals: usize,
+    /// Images may keep their shadows, glows, feathers and blurs in an art style, which holds their
+    /// pixels twice ([`Self::check_left`]).
+    pub(super) image_effects: bool,
+    /// An image was written so.
+    image_effects_written: bool,
+    /// An image was left out for the limit on image data.
+    image_left_out: bool,
+    /// How many times a definition fell short of a limit ([`Self::shortfall`]).
+    shortfalls: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -617,6 +640,17 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
+    /// The document's graph designs, and by name the definitions of those the graphs written with
+    /// their records so far use.
+    designs: crate::ai_graph::Designs<'a>,
+    design_definitions: BTreeMap<String, String>,
+    /// Graphs with graph designs may be written live; false on a large canvas, where a definition would
+    /// hold the design's art at another scale than its copies.
+    pub(super) designs_live: bool,
+    /// The symbols of the instances beside a graph's painted axis lines may be defined before the graph's art
+    /// ([`Self::kept_instances`]), and whether one was.
+    pub(super) symbols_ahead: bool,
+    symbol_ahead: bool,
     /// Blends may be written live; false on a large canvas, where they are written as their steps.
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
@@ -744,7 +778,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
-            styles: styles::Styles::default(),
+            styles: styles::Styles::new(doc),
             in_look: false,
             drawn: 0,
             wrap_moved: false,
@@ -786,6 +820,10 @@ impl<'a> Writer<'a> {
             replaced: 0,
             missing_anchors: 0,
             depth_refusals: 0,
+            image_effects: true,
+            image_effects_written: false,
+            image_left_out: false,
+            shortfalls: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
@@ -808,6 +846,11 @@ impl<'a> Writer<'a> {
             in_graph: false,
             series_tag: None,
             graph_tags: vec![],
+            designs: crate::ai_graph::Designs::new(doc),
+            design_definitions: BTreeMap::new(),
+            designs_live: true,
+            symbols_ahead: true,
+            symbol_ahead: false,
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             typed_blends: (0, 0),
@@ -828,6 +871,12 @@ impl<'a> Writer<'a> {
     /// anchors of copies never leaves out.
     pub(super) fn wrapped_type_cut(&self) -> bool {
         self.wrapped_typed && self.left_out_objects() > 0
+    }
+
+    /// Was a graph's design defined, or a symbol before the art of the graph it is in, and art left out at the
+    /// object limit ([`Self::take_objects`])? Without those definitions there may be room for that art.
+    pub(super) fn designs_cut_art(&self) -> bool {
+        (self.symbol_ahead || !self.design_definitions.is_empty()) && self.left_out_objects() > 0
     }
 
     /// Whether `count` more objects stay within [`Self::max_objects`]. It counts nothing
@@ -929,6 +978,30 @@ impl<'a> Writer<'a> {
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
         }
+    }
+
+    /// Whether data that holds an image with effects twice left an image out for the limit on image
+    /// data, or went past it with the first copies of other images: without those effects the limit
+    /// may have room for every image.
+    pub(super) fn image_effects_cut(&self) -> bool {
+        self.image_effects_written && (self.image_left_out || self.payload_bytes > images::max_image_data())
+    }
+
+    /// Whether data that holds an image with effects, which take two more objects, left art out for the
+    /// object limit with nothing else written in its place ([`Self::replaced`]): there is room for more
+    /// of it without those effects. Art left out for the anchors of copies alone
+    /// ([`Self::missing_anchors`]) doesn't count.
+    pub(super) fn image_effects_crowd(&self) -> bool {
+        self.image_effects_written && self.left_out.saturating_sub(self.replaced) > self.missing_anchors
+    }
+
+    /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
+    /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
+    /// written another way, but nothing stands in the panel for it.
+    pub(super) fn image_effects_crowd_panels(&self) -> bool {
+        let symbols = self.short_symbols.iter().any(|(name, short)| short.lacked_objects() && !self.defined_symbols.contains(name));
+        let patterns = self.short_patterns.iter().any(|(name, short)| short.lacked_objects() && self.patterns.written_name(name).is_none());
+        self.image_effects_written && (symbols || patterns || self.brush_set.lacked_objects)
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.
@@ -1368,7 +1441,7 @@ impl<'a> Writer<'a> {
             }
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
-                    self.members(n, children, graph.as_ref());
+                    self.members(n, children, graph.as_ref().map(|g| &g.records));
                     self.end_group("U", xy);
                 }
             }
@@ -1533,32 +1606,125 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// graph, and without an art style anywhere in it but on type, on objects whose style only
+    /// holds their fills and strokes ([`styles::only_stacked`]) and on images with shadows, glows,
+    /// feathers and blurs ([`styles::raster_effects_image`]): these are written without one there
     /// ([`Self::with_style`]). `None` when it is written as its art.
-    fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
+    /// They come with the definitions of its graph designs ([`Self::design_texts`]).
+    fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
-                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::raster_effects_image(orig);
+            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        crate::ai_graph::records(n, self.to_art)
+        let mut kept = HashSet::new();
+        if self.symbols_ahead && n.extras().graph.as_ref().is_some_and(|g| g.label_styles.axis_rows.is_some()) {
+            let defined = self.symbol_defs.len();
+            self.kept_instances(n, &mut kept);
+            self.symbol_ahead |= self.symbol_defs.len() > defined;
+        }
+        let mut records = crate::ai_graph::records(n, self.to_art, &mut self.designs, Some(&kept))?;
+        if !records.labels_as_text(n, &|label, t| texts::holds(label, t, false)) {
+            self.designs.give_back(&records);
+            return None;
+        }
+        let outlined = records.styles_labels().then_some(self.outlined);
+        records.paint_axes(|p| {
+            let body = std::mem::take(&mut self.body);
+            self.color(p, true);
+            std::mem::replace(&mut self.body, body)
+        });
+        records.style_labels(|st| {
+            let body = std::mem::take(&mut self.body);
+            self.color(&st.fill, false);
+            (std::mem::replace(&mut self.body, body), crate::legacy_ai::font_line(st))
+        });
+        let Some((definitions, objects)) = self.design_texts(&records.designs) else {
+            self.designs.give_back(&records);
+            return None;
+        };
+        Some(LiveGraph { records, definitions, objects, outlined })
+    }
+
+    /// Add to `kept` the symbol instances in the groups of graph `n`, outside series' groups, that are
+    /// written as instances ([`Self::live_instance`]), whose symbols are defined for them here. One with
+    /// changes of its own to its symbol's art is left out.
+    fn kept_instances(&mut self, n: &Node, kept: &mut HashSet<NodeId>) {
+        let NodeKind::Group { children, clip } = &n.kind else { return };
+        // Members cut to a clipping object of another kind are written as their art ([`Self::clip_group`]).
+        if *clip && children.first().is_none_or(|c| clip_path(c).is_none()) {
+            return;
+        }
+        for c in children.iter().filter(|c| c.extras().series_index.is_none()) {
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, xf } if c.extras().symbol_overrides.is_empty() => {
+                    if self.live_instance(c, symbol, *xf) {
+                        kept.insert(c.id);
+                    }
+                }
+                _ => self.kept_instances(c, kept),
+            }
+        }
+    }
+
+    /// The definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none yet,
+    /// each with its name, and the objects they count as: the reader counts the objects of a definition,
+    /// and those of the design it makes of them, up to two more. `None` on a large canvas, when a
+    /// pattern of the document has the name of one, when they and the document's patterns are more than the
+    /// reader reads, or when a design can't be defined.
+    fn design_texts(&mut self, names: &[String]) -> Option<(Vec<(String, String)>, usize)> {
+        (names.is_empty() || self.designs_live).then_some(())?;
+        // The reader reads no pattern definition past its limit. Every pattern of the document counts, as
+        // which of them the file defines isn't known until its art and swatches are written.
+        let new = names.iter().filter(|name| !self.design_definitions.contains_key(*name)).count();
+        let defined = self.doc.patterns.len().saturating_add(self.design_definitions.len());
+        (new == 0 || defined.saturating_add(new) <= crate::import::MAX_PATTERNS).then_some(())?;
+        let mut made = vec![];
+        let mut objects = 0usize;
+        for name in names {
+            if self.design_definitions.contains_key(name) {
+                continue;
+            }
+            self.doc.pattern(name).is_none().then_some(())?;
+            let art = self.designs.art(name)?;
+            let text = crate::ai_graph::definition(name, &art, true, |p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            })?;
+            objects = objects.saturating_add((art.objects() + 1) * 2);
+            made.push((name.clone(), text));
+        }
+        Some((made, objects))
     }
 
     /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
-    /// from `charged`, ends: its records go before the art and `%_GS` after it, or, when art in it
-    /// was left out ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art,
-    /// with a warning, bound to no graph variable.
-    fn graph_end(&mut self, id: NodeId, records: crate::ai_graph::Records, start: usize, charged: Charges) {
+    /// from `charged`, ends: its records go before the art and `%_GS` after it, and its designs are
+    /// defined. When art in it was left out ([`Self::take_objects`]), type in it was outlined while the
+    /// records give the style of its labels, or the definitions have no room beside the art, its `Go`
+    /// lines are taken out and it stays its art, with a warning, bound to no graph variable. The
+    /// definitions are charged after the art, so none of it is left out to make room for them.
+    fn graph_end(&mut self, id: NodeId, graph: LiveGraph, start: usize, charged: Charges) {
+        let LiveGraph { records, definitions, objects, outlined } = graph;
         let tags = std::mem::take(&mut self.graph_tags);
-        if self.body.len() > start && !self.left_out_since(charged) {
+        let room = self.objects.saturating_add(objects) <= self.max_objects;
+        let labeled = outlined.is_none_or(|before| self.outlined == before);
+        if self.body.len() > start && !self.left_out_since(charged) && room && labeled {
+            let before = self.charges();
+            self.objects += objects;
+            self.keep_since(before);
+            self.design_definitions.extend(definitions);
             self.body.insert_str(start, &records.head);
             self.line(crate::ai_graph::END);
+            if records.paint_left_out {
+                self.warn(SERIES_PAINT);
+            }
             return;
         }
+        self.designs.give_back(&records);
         for at in tags.into_iter().rev() {
             if let Some(len) = self.body.get(at..).and_then(|rest| rest.find('\n')) {
                 self.body.replace_range(at..=at + len, "");
@@ -1597,7 +1763,10 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
+            let doc = self.doc;
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, n, written, Affine::IDENTITY);
+            let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
+            self.take_made_copies(made);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;

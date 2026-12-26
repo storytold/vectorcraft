@@ -296,6 +296,7 @@ fn frames_that_fetch_nothing_reuse_the_cached_rows() {
     assert!(std::sync::Arc::ptr_eq(&first, &cache(&h)), "a frame that fetches nothing stores no new cache");
     assert!(shown(&h, "linked.png") && shown(&h, "40 × 20 px"));
     let start = now(&h);
+    #[allow(clippy::while_float, reason = "each step moves the window's clock on")]
     while now(&h) - start <= 2.1 {
         h.step();
     }
