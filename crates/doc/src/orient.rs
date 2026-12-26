@@ -267,7 +267,7 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, members)) = children.split_first() else { return false };
-                if members.iter().any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                if members.iter().any(|child| child.shows_art()) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();

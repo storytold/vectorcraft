@@ -1476,6 +1476,25 @@ fn a_white_rasterize_on_a_stroke_of_no_weight_measures_as_the_image_it_paints() 
         assert!(near(measured, expected, 1e-6), "{what}: {measured:?}");
     }
 
+    // On a group and on an instance of a symbol whose art has a stroke of no weight, the image is as on
+    // the path.
+    for (what, white, expected) in [("a white image", true, Rect::new(140.0, 140.0, 210.0, 200.0)), ("a clear image", false, shape)] {
+        let row = weightless(rasterize(white, false, 10.0));
+        let mut d = doc();
+        let member = path(&mut d, shapes::rectangle(shape), Appearance::default());
+        let mut g = group(&mut d, vec![member]);
+        g.appearance = row.clone().into();
+        let measured = assert_measured_as_painted(d, g, 1e-6, &format!("{what} on a group"));
+        assert!(near(measured, expected, 1e-6), "{what} on a group: {measured:?}");
+
+        let mut d = doc();
+        let art = path(&mut d, shapes::rectangle(shape), Appearance::basic(Paint::None, black(), 0.0));
+        let mut n = instance(&mut d, art, Affine::IDENTITY);
+        n.appearance = row.into();
+        let measured = assert_measured_as_painted(d, n, 1e-6, &format!("{what} on an instance"));
+        assert!(near(measured, expected, 1e-6), "{what} on an instance: {measured:?}");
+    }
+
     // A Transform before the Rasterize moves the path that the image is made over, and one after it
     // turns the image: its 70 by 60 pt box by 45° around its center.
     let moved = effect("distort.transform", json!({"moveH": 100}));

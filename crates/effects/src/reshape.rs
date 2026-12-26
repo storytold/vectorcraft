@@ -616,7 +616,8 @@ impl<'a> InstanceEffectTransfer<'a> {
 /// `art`, the art symbol instance `n` places, with the visible geometry and raster effects of
 /// `n`'s active fill added after the effects of every fill in it that paints, and those of its
 /// active stroke after the effects of every stroke in it that paints ([`active_fill`],
-/// [`active_stroke`]): a Drop Shadow on the instance's fill shadows each filled shape in the art.
+/// [`active_stroke`]): a Drop Shadow on the instance's fill shadows each filled shape in the art. A
+/// stroke of no weight takes them too when it draws with them ([`takes_row_effects`]).
 /// Each fill or stroke keeps its paint, and the others keep their shapes. Live objects in it that are
 /// reached are evaluated first (with the symbols of `doc`), so the effects reshape what they draw.
 /// Clip groups' clipping paths, guides and the art of opacity masks keep their shapes. A symbol
@@ -969,6 +970,40 @@ fn places_symbol(doc: &Document, from: &str, to: &str, seen: &mut HashSet<String
     names.iter().any(|name| name == to || places_symbol(doc, name, to, seen))
 }
 
+/// Does `item`, a fill or stroke in the art of a symbol instance, take `fx`, the effects that the
+/// instance passes on to it? One that draws ([`crate::draws`]) does, and so does a stroke of no
+/// weight that draws once it has them, as with a Rasterize on white among them.
+fn takes_row_effects(item: &AppearanceItem, fx: &[Effect]) -> bool {
+    if fx.is_empty() {
+        return false;
+    }
+    if crate::draws(item) {
+        return true;
+    }
+    if !item.visible() || item.paint().is_none() || !fx.iter().any(Effect::paints_without_input) {
+        return false;
+    }
+    let mut with = item.clone();
+    with.effects_mut().extend_from_slice(fx);
+    crate::draws(&with)
+}
+
+/// Add `fill` to the effects of the fills of `n` itself, and `stroke` to those of its strokes, that
+/// take them ([`takes_row_effects`]). The fills of a path that was a character's stroke take `stroke`.
+fn add_to_rows(n: &mut Node, fill: &[Effect], stroke: &[Effect]) {
+    let outlined_stroke = n.extras().outlined_text_stroke;
+    let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
+    if !n.appearance.items.iter().any(|item| takes_row_effects(item, row(item))) {
+        return;
+    }
+    for item in &mut n.appearance.items {
+        let fx = row(item);
+        if takes_row_effects(item, fx) {
+            item.effects_mut().extend_from_slice(fx);
+        }
+    }
+}
+
 /// [`add_instance_row_effects`] of `fill` and `stroke` to `n` and the art in it, the art of an
 /// instance of the symbol named `outer`. Without `live`, live objects are left as they are
 /// ([`add_instance_row_effects_to_parts`]).
@@ -1007,14 +1042,7 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
         }
         _ => {}
     }
-    let outlined_stroke = n.extras().outlined_text_stroke;
-    let row = |item: &AppearanceItem| if !outlined_stroke && matches!(item, AppearanceItem::Fill(_)) { fill } else { stroke };
-    if n.appearance.items.iter().any(|item| crate::paints(item) && !row(item).is_empty()) {
-        for item in n.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
-            let fx = row(item);
-            item.effects_mut().extend_from_slice(fx);
-        }
-    }
+    add_to_rows(n, fill, stroke);
     // A compound path paints its members with its own fills and strokes.
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return true;
@@ -6972,7 +7000,7 @@ fn has_masked_image(n: &Node) -> bool {
 /// these conditions above `n`, or a linked mask on `n` itself when it is a member. The starting
 /// node's linked mask stays as it is ([`Step::run`]), and its clipping and paint are checked.
 fn has_masked_inline_under_mask_clip_or_paint(n: &Node, under: bool) -> bool {
-    let under = under || n.clips() || n.appearance.items.iter().any(crate::paints);
+    let under = under || n.clips() || n.appearance.items.iter().any(crate::draws);
     n.children().into_iter().flatten().any(|c| {
         if c.extras().inline_art {
             under && has_masked_image(c)
@@ -7164,31 +7192,32 @@ fn transform_leaf(
 }
 
 /// Does a Transform effect's copies of `art` copy it whole ([`copy_art`])? They do when `art` is a
-/// group or layer of several objects, at least one of which paints, with no type left in it and no
-/// fill or stroke of its own that paints. Type that stays type is copied in its place by the baking
-/// that keeps it, a clipping group's first member is its clip, and the art's own fills and strokes
-/// paint the shape of everything under it, copies included. A member that [`makes_art`] is copied
-/// in its place as well: each copy would make that art again, past what [`copy_art`] counts.
+/// group or layer of several objects, at least one of which draws, with no type left in it and no
+/// fill or stroke of its own that draws ([`crate::draws`]). Type that stays type is copied in its
+/// place by the baking that keeps it, a clipping group's first member is its clip, and the art's own
+/// fills and strokes paint the shape of everything under it, copies included. A member that
+/// [`makes_art`] is copied in its place as well: each copy would make that art again, past what
+/// [`copy_art`] counts.
 fn copies_whole(art: &Node) -> bool {
     fn parts(n: &Node, count: &mut usize, painted: &mut bool, text: &mut bool) {
         match &n.kind {
             NodeKind::Text(_) => *text = true,
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
                 *count += 1;
-                *painted |= n.appearance.items.iter().any(crate::paints);
+                *painted |= n.appearance.items.iter().any(crate::draws);
             }
             NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
                 *count += 1;
                 *painted = true;
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-                *painted |= n.appearance.items.iter().any(crate::paints);
+                *painted |= n.appearance.items.iter().any(crate::draws);
                 children.iter().for_each(|c| parts(c, count, painted, text));
             }
             _ => {}
         }
     }
-    if art.clips() || !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || art.appearance.items.iter().any(crate::paints) {
+    if art.clips() || !matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || art.appearance.items.iter().any(crate::draws) {
         return false;
     }
     let (mut count, mut painted, mut text) = (0, false, false);

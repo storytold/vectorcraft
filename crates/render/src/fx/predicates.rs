@@ -119,7 +119,7 @@ pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
 }
 
 /// Is `n` a group or layer that draws its members as they are, with no effects of its own but raster
-/// effects painted around them, such as a drop shadow? One with a fill or stroke that paints, or with
+/// effects painted around them, such as a drop shadow? One with a fill or stroke that draws, or with
 /// a geometry, Pathfinder or 3D effect, draws the art that [`effects::evaluate_container`] makes of
 /// its members.
 fn paints_around_members(n: &Node) -> bool {
@@ -128,7 +128,7 @@ fn paints_around_members(n: &Node) -> bool {
         && !effects::has_pathfinder(n)
         && !effects::has_geometry(&n.appearance.effects)
         && !has_non_container_art_fx(n)
-        && !n.appearance.items.iter().any(effects::paints)
+        && !n.appearance.items.iter().any(effects::draws)
 }
 
 /// Does this node need the effects path (a path or compound path with visible effects)?
@@ -227,7 +227,7 @@ pub(super) fn is_container(n: &Node) -> bool {
 /// their evaluated outlines ([`effects::evaluate_container`]).
 pub(super) fn evaluates_live(n: &Node) -> bool {
     use vectorcraft_doc::live::{is_live, subtree_has_live};
-    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::paints);
+    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::draws);
     is_live(n) || (is_container(n) && to_members && !effects::has_pathfinder(n) && subtree_has_live(n))
 }
 

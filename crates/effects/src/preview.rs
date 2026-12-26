@@ -2280,7 +2280,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if rows {
             let reach = if self.symbols.has_effects(symbol) { farthest_side(extent, b) } else { 0.0 };
             let grown = extent.inflate(reach, reach);
-            let rows = n.appearance.items.iter().filter(|i| paints(i)).map(|i| item_raster(n, i));
+            // The renderer counts each row with a paint, whatever the weight of a stroke.
+            let rows = n.appearance.items.iter().filter(|i| i.visible() && !i.paint().is_none()).map(|i| item_raster(n, i));
             return Some(rows.map(|fx| self.grown_extent(grown, &fx)).fold(grown, |acc, r| acc.union(r)));
         }
         let reach = farthest_side(extent, b);
@@ -3111,7 +3112,7 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
     if pieces.is_empty() {
         return None;
     }
-    if plain.appearance.items.iter().any(paints) {
+    if plain.appearance.items.iter().any(draws) {
         pieces.push(Arc::new(plain));
     }
     Some(Node::group(n.id, pieces))
@@ -3189,7 +3190,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
-            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| paints(i) && has_geometry(i.effects()))
+            has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))
         }
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
             has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))

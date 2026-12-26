@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::appearance::MAX_RASTERIZE;
+use vectorcraft_doc::appearance::{MAX_RASTERIZE, effects_paint_without_input};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
@@ -627,11 +627,32 @@ pub fn has_raster_effects(n: &Node) -> bool {
     raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
 }
 
-/// Whether visible raster effects can create pixels without painted input.
+/// Whether `effects`, those of an object whose art paints nothing, leave pixels: a Rasterize on
+/// white or an SVG filter that can be read among them ([`effects_paint_without_input`]). The outline
+/// of the object is taken to have an area.
 pub(crate) fn paints_without_input(effects: &[Effect]) -> bool {
-    effects.iter().any(|e| {
-        e.paints_without_input() && (e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some())
-    })
+    effects_paint_without_input(effects, true, can_be_read)
+}
+
+/// Do the effects of `item` itself, whether it is visible or not, leave pixels where its paint gives
+/// none, as a Rasterize on white does? The outline of a stroke of no weight has no area for Create
+/// Clipping Mask to clip to.
+pub fn item_paints_without_input(item: &AppearanceItem) -> bool {
+    let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    effects_paint_without_input(item.effects(), !weightless, can_be_read)
+}
+
+/// Do the opacity and blend mode of `item` act on its paint alone, under pixels that its effects
+/// create and that stay as they are? They do under a Rasterize on white, whose background is opaque,
+/// and on a stroke of no weight, which has no paint for them to act on, when its effects draw.
+pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
+    let weightless = matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0);
+    effects_paint_without_input(item.effects(), !weightless, |e| (weightless || e.id == crate::RASTERIZE) && can_be_read(e))
+}
+
+/// Does `e` hold what it draws with? An SVG filter does when its filter can be read.
+fn can_be_read(e: &Effect) -> bool {
+    e.id != crate::SVG_FILTER || crate::svg_filter::SvgFilterFx::parse(&merged_params(&e.id, &e.params)).is_some()
 }
 
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
@@ -653,7 +674,7 @@ pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, left: &mut usi
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return i.opacity() > 0.0 && draw(i.effects(), drawn);
         }
-        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
+        item_paints_without_input(i) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *left, &mut *brush_art))
     };
     draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }

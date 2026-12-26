@@ -510,7 +510,7 @@ fn paint_as_compound_shape(n: &Node, pieces: &mut [Node]) {
     }
     let (below, above) = own.split_contents();
     for piece in pieces {
-        let drawn = std::mem::take(&mut piece.appearance.items).into_iter().filter(vectorcraft_render::effects::paints);
+        let drawn = std::mem::take(&mut piece.appearance.items).into_iter().filter(vectorcraft_render::effects::draws);
         piece.appearance.items = below.iter().cloned().chain(drawn).chain(above.iter().cloned()).collect();
         Style::of(piece).within(n).apply(piece);
     }

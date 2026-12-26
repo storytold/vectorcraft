@@ -1369,12 +1369,12 @@ fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, 
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             !clip_paints(n)
-                && !n.appearance.items.iter().any(effects::paints)
+                && !n.appearance.items.iter().any(effects::draws)
                 && bounds_in_clip(n, shown)
                     .is_none_or(|shown| children.iter().skip(usize::from(n.clips())).all(|c| images_over_paper(c, src, o, shown, under)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) => {
-            if matches!(n.kind, NodeKind::Mesh(_)) || n.appearance.items.iter().any(effects::paints) {
+            if matches!(n.kind, NodeKind::Mesh(_)) || n.appearance.items.iter().any(effects::draws) {
                 under.extend(painted(n).map(|b| b.intersect(shown)));
             }
             true
@@ -3744,7 +3744,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
 
     // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
     // object of the layer or of one above it, and flat regions hold only what is flattened.
-    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::paints);
+    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::draws);
 
     if is_layer && (has_transparency || clips_with_paint || paints_its_art) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
@@ -4055,7 +4055,7 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
             let inner = Arc::make_mut(&mut c);
             // Its gradients keep the place they have on all of its art.
             let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
-            let paints = painted || look.items.iter().any(effects::paints);
+            let paints = painted || look.items.iter().any(effects::draws);
             let members = take_unflattened(d, inner, paints);
             if !members.is_empty() {
                 let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();

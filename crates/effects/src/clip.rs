@@ -273,7 +273,7 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
         || paints_through_plugin(n)
         || (container
             && (n.appearance.effects.iter().any(|e| e.visible && e.id == crate::TRAP)
-                || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))))
+                || n.appearance.items.iter().any(|i| crate::draws(i) && crate::has_geometry(i.effects()))))
     {
         return true;
     }

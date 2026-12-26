@@ -6148,6 +6148,81 @@ fn a_members_paints_reshape_it_when_their_effects_agree() {
     }
 }
 
+/// A stroke of no weight that draws through a Rasterize on white counts among a member's fills and
+/// strokes: the effect it shares with a fill reshapes the member once and leaves both, and one that
+/// only the fill has stays on the fill.
+#[test]
+fn a_weightless_stroke_that_draws_reshapes_a_member_with_its_fill() {
+    let white = effect("rasterize", serde_json::json!({"background": "white"}));
+    for (shared, x0, kept) in [(true, -10.0, 0), (false, 0.0, 1)] {
+        let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 0.0).into();
+        n.appearance.fill_mut().unwrap().effects = vec![offset_10()];
+        n.appearance.stroke_mut().unwrap().effects = shared.then(offset_10).into_iter().chain([white.clone()]).collect();
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.add", serde_json::json!({})));
+        let out = pathfinder_children(None, &g, None).unwrap();
+        let [one] = out.as_slice() else { panic!("one shape: {out:?}") };
+        let b = one.geometric_bounds().unwrap();
+        assert!((b.x0 - x0).abs() < 0.01 && (b.x1 - (10.0 - x0)).abs() < 0.01, "shared {shared}: {b:?}");
+        let ids: Vec<&str> = one.appearance.items.iter().flat_map(|i| i.effects().iter().map(|e| e.id.as_str())).collect();
+        assert_eq!(ids.iter().filter(|id| **id == "path.offsetPath").count(), kept, "shared {shared}: {ids:?}");
+        assert_eq!(ids.iter().filter(|id| **id == "rasterize").count(), 1, "shared {shared}: {ids:?}");
+    }
+}
+
+/// A stroke of no weight draws when the effects that count, taken in their order, leave pixels: a
+/// Create Clipping Mask clips an image without an outline to nothing, only the last 16 Rasterize
+/// effects are drawn, and an SVG filter has to be readable.
+#[test]
+fn a_stroke_of_no_weight_draws_when_its_effects_in_order_leave_pixels() {
+    let image = |background: &str, mask: bool| effect("rasterize", serde_json::json!({"background": background, "clippingMask": mask}));
+    let filter = |xml: &str| effect(crate::SVG_FILTER, serde_json::json!({"xml": xml}));
+    let readable = r#"<filter id="f"><feFlood flood-color="red"/></filter>"#;
+    let white_under = |count: usize| -> Vec<Effect> {
+        std::iter::once(image("white", false)).chain(std::iter::repeat_n(image("transparent", false), count)).collect()
+    };
+    let cases: [(&str, Vec<Effect>, bool); 8] = [
+        ("a white image", vec![image("white", false)], true),
+        ("a clear image", vec![image("transparent", false)], false),
+        ("a readable filter", vec![filter(readable)], true),
+        ("an unreadable filter", vec![filter("no filter")], false),
+        ("a masked white image and an unreadable filter", vec![image("white", true), filter("no filter")], false),
+        ("a white image under 15 clear ones", white_under(15), true),
+        ("a white image under 16 clear ones", white_under(16), false),
+        ("a white image under 16 clear ones and an unreadable filter", white_under(16).into_iter().chain([filter("no filter")]).collect(), false),
+    ];
+    for (what, effects, drawn) in cases {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        ap.stroke_mut().unwrap().effects = effects;
+        assert_eq!(ap.items.iter().any(draws), drawn, "{what}");
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK)]);
+        g.appearance = ap.into();
+        let art = evaluate_container(None, &g);
+        assert_eq!(art.map(|art| art.children().unwrap().len()), drawn.then_some(2), "{what}: the member and the row over it");
+    }
+}
+
+/// A group's fill at 50% paints its two shapes as one layer, also with an SVG filter on it. With a
+/// Rasterize on white, each shape keeps the opacity for the paint under its own white image.
+#[test]
+fn a_groups_faded_fill_is_one_layer_unless_it_has_a_white_background() {
+    let filter = serde_json::json!({"xml": r#"<filter id="f"><feOffset dx="0" dy="0"/></filter>"#});
+    let white = serde_json::json!({"background": "white"});
+    let cases = [("a filter", effect(crate::SVG_FILTER, filter), 0.5, 1.0), ("a white image", effect("rasterize", white), 1.0, 0.5)];
+    for (what, fx, layer, each) in cases {
+        let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+        let fill = FillLayer { opacity: 0.5, effects: vec![fx], ..FillLayer::new(Paint::solid(Color::WHITE)) };
+        g.appearance.items.push(AppearanceItem::Fill(fill));
+        let art = evaluate_container(None, &g).unwrap();
+        let row = art.children().unwrap().last().unwrap();
+        assert_eq!(row.opacity, layer, "{what}");
+        let [a, b] = row.children().unwrap() else { panic!("{what}: two shapes: {row:?}") };
+        for shape in [a, b] {
+            assert_eq!(shape.appearance.items[0].opacity(), each, "{what}");
+        }
+    }
+}
+
 /// Two strokes of different weights with Outline Stroke draw two shapes, so each keeps its effect.
 #[test]
 fn strokes_that_one_effect_shapes_differently_keep_it() {

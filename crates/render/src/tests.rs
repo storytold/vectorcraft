@@ -51,6 +51,7 @@ mod tileedge;
 mod typeedges;
 mod typeitemfx;
 mod viewraster;
+mod weightlessrows;
 mod widelayer;
 mod widenedcull;
 mod widthzoom;

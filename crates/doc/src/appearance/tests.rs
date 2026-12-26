@@ -123,6 +123,32 @@ fn drawn_fills_and_strokes_count_every_row() {
     assert!(!d.has_drawn_fill() && !d.has_drawn_stroke());
 }
 
+/// A stroke of no weight paints the members of a container when its Rasterize paints on white, and
+/// not with a clear background or when it is hidden.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_paints_members() {
+    for (background, visible, paints) in [("white", true, true), ("transparent", true, false), ("white", false, false)] {
+        let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+        let stroke = a.stroke_mut().unwrap();
+        stroke.visible = visible;
+        stroke.effects.push(Effect { id: "rasterize".into(), params: serde_json::json!({"background": background}), visible: true });
+        assert_eq!(a.paints_members(), paints, "{background}, visible {visible}");
+    }
+}
+
+/// With an outline that has an area, Create Clipping Mask keeps the white image inside it, and
+/// without one nothing is left. An effect that is not read paints nothing.
+#[test]
+fn a_clipping_mask_keeps_a_white_image_where_the_outline_has_an_area() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let masked = [effect("rasterize", serde_json::json!({"background": "white", "clippingMask": true}))];
+    assert!(effects_paint_without_input(&masked, true, |_| true));
+    assert!(!effects_paint_without_input(&masked, false, |_| true));
+    let filter = [effect("svg.filter", serde_json::json!({}))];
+    assert!(effects_paint_without_input(&filter, false, |_| true));
+    assert!(!effects_paint_without_input(&filter, false, |_| false));
+}
+
 #[test]
 fn set_creates_missing() {
     let mut a = Appearance::default();

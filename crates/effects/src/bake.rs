@@ -2374,12 +2374,7 @@ fn hoist_transparency(mut p: Node) -> Node {
         && let [item] = p.appearance.items.as_mut_slice()
     {
         let fx = crate::raster_effects(item.effects());
-        let paints_without_input = fx.iter().any(|f| match f {
-            crate::RasterFx::Rasterize(r) => r.white,
-            crate::RasterFx::Pixel(crate::PixelFx::Svg(_)) => true,
-            _ => false,
-        });
-        if paints_without_input || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below)) {
+        if crate::raster::item_paints_without_input(item) || (!fx.is_empty() && fx.iter().all(crate::RasterFx::is_below)) {
             return p;
         }
         let (opacity, blend) = match item {

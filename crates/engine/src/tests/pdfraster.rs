@@ -382,6 +382,46 @@ fn a_white_rasterize_on_a_stroke_of_no_weight_of_type_is_written_to_pdf() {
     }
 }
 
+/// Checks that PDF export writes the white background that a Rasterize paints on a stroke of no weight
+/// of a group, of a layer and of an instance of a symbol whose art has a stroke of no weight.
+#[test]
+fn a_white_rasterize_on_a_stroke_of_no_weight_of_a_container_is_written_to_pdf() {
+    let weightless = || Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0);
+    for holder in ["group", "layer", "symbol instance"] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut row = weightless();
+        row.stroke_mut().unwrap().effects.push(Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+        let mut member = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), Color::rgb(0.8, 0.1, 0.1));
+        let n = match holder {
+            "group" => {
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+                g.appearance = row.into();
+                g
+            }
+            "layer" => {
+                Arc::make_mut(&mut d.layers[0]).appearance = row.into();
+                member
+            }
+            _ => {
+                member.appearance.items.extend(weightless().items);
+                d.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(member) });
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+                n.appearance = row.into();
+                n
+            }
+        };
+        add(&mut d, n);
+
+        let red = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60).count();
+        let canvas = render(&d);
+        let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+        let written = render(&vectorcraft_pdf::import(&pdf).unwrap());
+        assert_eq!(red(&canvas), 0, "{holder}: the white image covers the art");
+        assert_eq!(red(&written), 0, "{holder}: the image is written over the art");
+        assert!(mean_diff(&canvas, &written) < 0.02, "{holder}");
+    }
+}
+
 fn type_over_blue_frame(d: &mut Document, frame_effects: Vec<Effect>) -> Node {
     let style = CharStyle { size: 120.0, fill: Paint::None, ..Default::default() };
     let mut text = TextObject::point(Point::ZERO, "H", style);

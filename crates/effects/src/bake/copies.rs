@@ -17,7 +17,7 @@ use super::{
     DROPPED_NODES, GROUP_EFFECTS_LOST, HIDDEN_REPEATERS, NESTED_DROPPED, NESTED_NODES, PLACED_NODES, REPEATER_LEFT, item_effects, needs_bake,
     needs_own_bake,
 };
-use crate::group::{has_plain_group_paint, paints};
+use crate::group::{draws, has_plain_group_paint};
 use crate::reshape::{geometry_makes_copies, is_drawn_image};
 
 /// Once the copies left out were made with this many times the anchors that may be kept, no more are
@@ -247,7 +247,7 @@ pub fn written_anchors(doc: &Document, n: &Node, instances: &HashSet<NodeId>, mo
             }
         }
         if has_plain_group_paint(art) {
-            let rows = art.appearance.items.iter().filter(|i| paints(i)).count();
+            let rows = art.appearance.items.iter().filter(|i| draws(i)).count();
             *total = total.saturating_add(rows.saturating_mul(shape));
         }
         let unpainted = !n.visible || n.is_guide() || n.extras().drawn_instance || is_drawn_image(n);

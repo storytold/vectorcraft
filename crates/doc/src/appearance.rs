@@ -84,29 +84,10 @@ impl AppearanceItem {
     }
     /// Whether this visible fill or stroke with a paint has effects of its own that can create pixels
     /// without painted input ([`Effect::paints_without_input`]), as those of a stroke of no weight have
-    /// to. A Rasterize with Create Clipping Mask clips to an outline without area then, which leaves
-    /// nothing, unless an earlier Rasterize on white drew an image for it to clip to. Only the last
-    /// [`MAX_RASTERIZE`] visible Rasterize effects count.
+    /// to, with an outline that has no area ([`effects_paint_without_input`]). Every SVG filter counts
+    /// as one that can be read.
     pub fn paints_without_input(&self) -> bool {
-        if !self.visible() || self.paint().is_none() {
-            return false;
-        }
-        let visible = self.effects().iter().filter(|e| e.visible);
-        let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
-        let (mut drawn, mut image) = (false, false);
-        for e in visible {
-            if e.id == "rasterize" && left_out > 0 {
-                left_out -= 1;
-                continue;
-            }
-            if e.clips_to_outline() {
-                drawn &= image;
-            } else if e.paints_without_input() {
-                drawn = true;
-                image |= e.id == "rasterize";
-            }
-        }
-        drawn
+        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), false, |_| true)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -121,6 +102,32 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => &mut s.overprint,
         }
     }
+}
+
+/// Whether the visible ones of `effects`, applied in their order to art without pixels, leave pixels
+/// ([`Effect::paints_without_input`]). `area` says whether the outline of the art has an area, as
+/// that of a stroke of no weight has not: a Rasterize with Create Clipping Mask clips to that
+/// outline, which leaves nothing where it has no area, unless an earlier Rasterize on white drew an
+/// image for it to clip to. Only the last [`MAX_RASTERIZE`] visible Rasterize effects count. An
+/// effect that paints without input and that `reads` refuses, such as an SVG filter without a filter
+/// in it, draws nothing.
+pub fn effects_paint_without_input(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
+    let visible = effects.iter().filter(|e| e.visible);
+    let mut left_out = visible.clone().filter(|e| e.id == "rasterize").count().saturating_sub(MAX_RASTERIZE);
+    let (mut drawn, mut image) = (false, area);
+    for e in visible {
+        if e.id == "rasterize" && left_out > 0 {
+            left_out -= 1;
+            continue;
+        }
+        if e.clips_to_outline() && !image {
+            drawn = false;
+        } else if e.paints_without_input() && reads(e) {
+            drawn = true;
+            image |= e.id == "rasterize";
+        }
+    }
+    drawn
 }
 
 /// Appearance attributes. `items` is in paint order: `items[0]` is painted first (the bottom of the
@@ -359,10 +366,11 @@ impl Appearance {
         self.painted_strokes().any(|s| s.width > 0.0 && s.opacity > 0.0)
     }
     /// Returns whether a container uses this appearance to paint its members' shapes: a fill
-    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws. A fill or stroke
-    /// at 0% opacity paints nothing.
+    /// ([`Self::has_drawn_fill`]) or a stroke ([`Self::has_drawn_stroke`]) draws, or the effects of
+    /// one do without its paint ([`AppearanceItem::paints_without_input`]), as a Rasterize on white
+    /// does on a stroke of no weight. A fill or stroke at 0% opacity paints nothing by itself.
     pub fn paints_members(&self) -> bool {
-        self.has_drawn_fill() || self.has_drawn_stroke()
+        self.has_drawn_fill() || self.has_drawn_stroke() || self.items.iter().any(AppearanceItem::paints_without_input)
     }
     /// Largest distance the painted area can extend beyond any geometry (see
     /// [`StrokeLayer::reach`]); paths measure their own with [`Self::stroked_bounds`].

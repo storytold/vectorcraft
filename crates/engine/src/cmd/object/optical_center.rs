@@ -361,7 +361,7 @@ fn brush_art_can_draw(doc: &Document, node: &Node, placement: BrushPlacement, in
 
 fn row_has_painting_raster(node: &Node, item: &AppearanceItem) -> bool {
     let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-    effects::draws_effects(node, item) && (!container || effects::paints(item)) && has_painting_raster(item.effects())
+    effects::draws_effects(node, item) && (!container || effects::draws(item)) && has_painting_raster(item.effects())
 }
 
 /// Has `stack` a visible raster effect that can paint where the art it applies to draws nothing: a

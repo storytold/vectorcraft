@@ -406,13 +406,13 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         matches!(n.kind, NodeKind::Group { clip: false, .. })
             && n.id == parent
             && !n.appearance.effects.iter().any(|e| e.visible)
-            && !n.appearance.items.iter().any(crate::effects::paints)
+            && !n.appearance.items.iter().any(crate::effects::draws)
     }
     /// Is `n` a copy that the Transform effect of layer `layer` made, in the layer's evaluated art,
     /// with the raster effects listed before that effect (`carried`)? Those effects are the layer's
     /// own, which a layer that doesn't clip leaves out of these bounds.
     fn is_carrying_copy(n: &Node, layer: vectorcraft_doc::NodeId, carried: bool) -> bool {
-        carried && matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::paints)
+        carried && matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.id == layer && !n.appearance.items.iter().any(crate::effects::draws)
     }
     /// Bounds of an evaluated object's painting contents: containers with paint of their own are
     /// measured whole, and unpainted result pieces are left out.
@@ -422,7 +422,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         }
         match &c.kind {
             NodeKind::Layer { template: true, .. } => None,
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::draws) => {
                 drawn_bounds_with(symbols, c, Some(c), None)
             }
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } if !fx::has_object_fx(c) => children
@@ -573,7 +573,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 NodeKind::Layer { template: true, .. } => None,
                 NodeKind::Layer { .. } if !c.visible => None,
                 NodeKind::Layer { .. }
-                    if c.appearance.items.iter().any(crate::effects::paints)
+                    if c.appearance.items.iter().any(crate::effects::draws)
                         || c.appearance.effects.iter().any(|e| e.visible && !crate::effects::is_geometry_only(&e.id)) =>
                 {
                     drawn_bounds_with(symbols, c, Some(c), None).and_then(&mut *keep)
@@ -583,7 +583,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                     let members = evaluated_members(symbols, c, source, false, cache);
                     on_members(symbols, c, source, &members.members, &members, cache, keep)
                 }
-                NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
+                NodeKind::Group { .. } if c.appearance.items.iter().any(crate::effects::draws) => {
                     drawn_bounds_with(symbols, c, Some(c), None).and_then(&mut *keep)
                 }
                 NodeKind::Path { .. } | NodeKind::Compound { .. } if member.is_some_and(|m| lookup.retained.contains(&Arc::as_ptr(m))) => {

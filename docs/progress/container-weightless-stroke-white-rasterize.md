@@ -1,0 +1,3 @@
+# White Rasterize on a weight-0 stroke of a group, layer or symbol instance
+
+A Rasterize with a white background, or an SVG filter, on a stroke with a weight of 0 now also draws on a group, a layer and a symbol instance, as on a path of the same outline. PDF export and Use Preview Bounds take the image in. A symbol instance passes the effects of its stroke on to the strokes in its art, so an art without strokes stays as it is. The opacity and blend mode of a group's own fill or stroke with such an effect act on its paint and leave the white background opaque, also when the group has several shapes.
