@@ -1276,6 +1276,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // The hand of the Hand tool, of Space and of a middle-button drag is the app's own drawing.
+    root.values.set(crate::cursors::hand_pointers());
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes();

@@ -704,7 +704,9 @@ fn drawing_tools_show_their_own_glyph_over_the_canvas() {
             if caps_lock {
                 assert_eq!(shown, Some(PaintedCursor::Crosshair.into()), "{tool} with Caps Lock");
             } else {
-                let Some(Cursor::Painted(PaintedCursor::Tool { icon, .. })) = &shown else { panic!("{tool} shows {shown:?}") };
+                let Some(Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::Drawn { icon, .. })) = &shown else {
+                    panic!("{tool} shows {shown:?}")
+                };
                 assert_eq!(icon.name(), glyph, "{tool}");
             }
         }

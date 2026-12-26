@@ -1795,7 +1795,7 @@ impl Tool for QuickPenTool {
         if open_end_at(cx, p, tol, None).is_some() {
             return Cursor::PenContinue;
         }
-        grab.map_or(Cursor::Pen, |grab| edit::cursor(cx, grab))
+        grab.map_or(Cursor::QuickPen, |grab| edit::cursor(cx, grab))
     }
 
     fn options(&self) -> Value {

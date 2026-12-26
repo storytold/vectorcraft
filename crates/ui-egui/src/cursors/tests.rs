@@ -1,7 +1,8 @@
 use super::*;
 
 /// A click lands where the glyph points: in every painted tool cursor's image, the icon's own
-/// mark color (not only its halo) covers the hotspot pixel or one next to it.
+/// mark color (not only its halo) covers the hotspot pixel or one next to it. The pointers left out have nothing to
+/// point at there: the scissors where a click cuts nothing keep the place of the scissors that cut.
 #[test]
 fn every_tool_cursors_hotspot_is_on_its_glyph() {
     use craft::ui::primitives::{painted_image, register_app_icons};
@@ -15,7 +16,12 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
             // The tool marks are black; their white halo is not a part of the glyph a click lands on.
             let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
             for c in GLYPHS {
-                let cb::Cursor::Painted(painted @ PaintedCursor::Tool { .. }) = tool_cursor(c) else { continue };
+                let cb::Cursor::Painted(painted @ (PaintedCursor::Tool { .. } | PaintedCursor::Drawn { pointer: None, .. })) = tool_cursor(c) else {
+                    continue;
+                };
+                if c == Cursor::ScissorsNotAllowed {
+                    continue;
+                }
                 let Some(image) = painted_image(&env, &painted, 2.0) else {
                     missed.push(format!("{c:?}: no image"));
                     continue;
@@ -192,11 +198,57 @@ fn the_crosshairs_lines_cover_whole_pixels_at_every_display_scale() {
     }
 }
 
-/// The Hand cursor is an open hand and the grabbing one a closed hand, with no button held.
+/// The Hand cursor is the app's open hand and the grabbing one its closed hand, with no button held.
 #[test]
 fn the_grabbing_hand_is_closed() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
     let (open, closed) = (app_image(Cursor::Hand, 2.0, false), app_image(Cursor::HandGrab, 2.0, false));
     assert_ne!(open.rgba, closed.rgba);
+    register_app_icons(&CURSOR_ICONS);
+    app_context(2.0, false)
+        .run_ui(Default::default(), |ui| {
+            for (hand, icon) in [(&open, "cursor-hand"), (&closed, "cursor-hand-grab")] {
+                let own = PaintedCursor::drawn(IconId::new(icon), DRAWN_BOX, PALM);
+                let own = painted_image(&Env::of(ui), &own, 2.0).unwrap_or_else(|| panic!("{icon} has no image"));
+                assert_eq!(hand.rgba, own.rgba, "the hand is {icon}");
+            }
+        })
+        .textures_delta
+        .clear();
+}
+
+/// The mark beside a tool's arrow is in one image with the arrow. A badge beside the system's own arrow is painted in the
+/// window, a frame behind the arrow, so no tool uses one.
+#[test]
+fn no_tool_cursor_paints_a_badge_beside_the_systems_arrow() {
+    let trails: Vec<_> = GLYPHS.into_iter().filter(|c| matches!(tool_cursor(*c), cb::Cursor::Painted(PaintedCursor::Badged { .. }))).collect();
+    assert!(trails.is_empty(), "the badge trails the arrow: {trails:?}");
+}
+
+/// The tools whose arrow has a mark show the Selection or the Direct Selection arrow itself, pixel for pixel, with the
+/// mark below and right of it, and the crosshair tools the plain crosshair: a change of tool moves nothing but the mark.
+#[test]
+fn marked_pointers_keep_the_plain_pointers_pixels() {
+    let window = |c: Cursor, scale: f32| {
+        let b = app_image(c, scale, false);
+        drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+    };
+    let families = [
+        (Cursor::Arrow, &[Cursor::SelectionMove, Cursor::SelectionCopy][..]),
+        (Cursor::ArrowHollow, &[Cursor::GroupSelection, Cursor::ReshapeSegment, Cursor::CornerRadius, Cursor::AddStop, Cursor::RemoveStop][..]),
+        (Cursor::Crosshair, &[Cursor::Measure, Cursor::MeshAdd, Cursor::SymbolSprayer][..]),
+    ];
+    for scale in [1.0, 2.0] {
+        for (plain, marked) in families {
+            let pointer = window(plain, scale);
+            for c in marked {
+                let image = window(*c, scale);
+                assert!(pointer.iter().all(|pixel| image.contains(pixel)), "{c:?} at {scale}: the pointer's own pixels");
+                assert!(image.len() > pointer.len(), "{c:?} at {scale}: the mark is drawn");
+            }
+        }
+    }
 }
 
 /// The Selection and Direct Selection arrows, the Hand, the drawing crosshair and a tool cursor draw in black and
@@ -378,13 +430,26 @@ fn the_line_tools_add_their_mark_to_the_same_crosshair() {
 }
 
 /// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
-/// new path, a closing release, a straight line and a continued path, and the Scissors where a click cuts nothing.
+/// new path, a closing release, a straight line and a continued path, the Paintbrush where a stroke closes, and the Pen
+/// family.
 #[test]
 fn a_tools_states_keep_its_point_and_change_its_badge() {
     for states in [
         &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
         &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
-        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
+        &drawn([
+            Cursor::PenDrawing,
+            Cursor::Pen,
+            Cursor::QuickPen,
+            Cursor::PenAdd,
+            Cursor::PenDelete,
+            Cursor::PenClose,
+            Cursor::PenContinue,
+            Cursor::PenJoin,
+            Cursor::PenConvert,
+            Cursor::Curvature,
+            Cursor::SmartPen,
+        ])[..],
     ] {
         let window = |b: &craft::ui::runtime::cursor::CursorBitmap| {
             drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
@@ -407,12 +472,16 @@ fn every_cursor_icon_the_app_names_is_in_its_set() {
     crate::icons::register();
     craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
     for c in GLYPHS {
-        let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
+        let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. } | PaintedCursor::Drawn { icon, .. }) =
+            tool_cursor(c)
+        else {
+            continue;
+        };
         assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
 }
 
-/// Painted cursors use the SVG's alpha as ink. Drawing the vent in white makes it solid ink.
+/// Every pen is the same nib: white inside, with a black outline, slit and ring, and white in the breather hole.
 #[test]
 fn the_painted_pen_nibs_keep_their_breather_holes() {
     use craft::ui::primitives::register_app_icons;
@@ -426,17 +495,17 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
     }
 }
 
-/// The checks of [`the_painted_pen_nibs_keep_their_breather_holes`] in `env`, whose cursors draw the icon's 24-unit box
-/// at `share` points per unit.
+/// The checks of [`the_painted_pen_nibs_keep_their_breather_holes`] in `env`, whose cursors draw at `share` points per unit
+/// of the drawing.
 fn pen_vents(env: &craft::ui::runtime::env::Env, share: f32) {
     use craft::ui::primitives::painted_image;
-    // The tool marks are black.
     let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value <= 8);
+    let is_paper = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value >= 247);
     let scale = 4.0;
     let from_art_units = scale * share;
-    for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature, Cursor::SmartPen] {
-        let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
-            panic!("{c:?} must have painted tool art");
+    for c in [Cursor::Pen, Cursor::QuickPen, Cursor::PenDrawing, Cursor::PenAdd, Cursor::PenConvert, Cursor::Curvature, Cursor::SmartPen] {
+        let cb::Cursor::Painted(painted @ PaintedCursor::Drawn { hotspot, .. }) = tool_cursor(c) else {
+            panic!("{c:?} must be drawn from its file");
         };
         let image = painted_image(env, &painted, scale).expect("the cursor fits in its bitmap");
         let [hx, hy] = image.hotspot.map(f32::from);
@@ -446,8 +515,10 @@ fn pen_vents(env: &craft::ui::runtime::env::Env, share: f32) {
             let i = (y * usize::from(image.size[0]) + x) * 4;
             &image.rgba[i..i + 4]
         };
-        assert!(is_ink(pixel(9.5, 13.2)), "{c:?} at {share}: the nib body is ink");
-        assert!(!is_ink(pixel(6.62, 12.86)), "{c:?} at {share}: the vent must break up the ink");
+        assert!(is_ink(pixel(18.0, 18.0)), "{c:?} at {share}: the slit is black");
+        assert!(is_ink(pixel(25.0, 23.0)), "{c:?} at {share}: the ring round the breather hole is black");
+        assert!(is_paper(pixel(23.0, 23.0)), "{c:?} at {share}: the breather hole is white");
+        assert!(is_paper(pixel(25.5, 19.5)), "{c:?} at {share}: the nib is white inside");
     }
 }
 
@@ -515,8 +586,8 @@ fn drawn_pixels(image: &egui::CustomCursorImage) -> Vec<(isize, isize, [u8; 4])>
 
 /// Every painted cursor's window image, at 100%, 150% and 200% display scale, is cut down to its
 /// drawing: each edge of the image holds a drawn pixel or the hotspot, and every drawn pixel keeps
-/// its place against the hotspot. The pen's image is about its drawing's size (24 by 23 pixels at
-/// 100%), not the 49 by 49 square the framework centers its hotspot in.
+/// its place against the hotspot. The pen's image is about its drawing's size (29 by 29 pixels at
+/// 100%), not the larger square the framework centers its hotspot in.
 #[test]
 fn window_cursor_images_are_cut_down_to_their_drawing() {
     use craft::ui::primitives::{painted_image, register_app_icons};
@@ -529,9 +600,6 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
             let env = Env::of(ui);
             for c in GLYPHS {
                 let cb::Cursor::Painted(painted) = tool_cursor(c) else { continue };
-                if matches!(painted, PaintedCursor::Badged { .. }) {
-                    continue;
-                }
                 for scale in [1.0, 1.5, 2.0] {
                     let Some(bitmap) = painted_image(&env, &painted, scale) else { panic!("{c:?} has no image at {scale}") };
                     let image = egui::CustomCursorImage { rgba: bitmap.rgba.clone(), size: bitmap.size, hotspot: bitmap.hotspot };
@@ -552,7 +620,7 @@ fn window_cursor_images_are_cut_down_to_their_drawing() {
         .textures_delta
         .clear();
     for (scale, [w, h], whole) in sizes {
-        let most = (26.0 * scale) as u16;
+        let most = (31.0 * scale) as u16;
         assert!(w <= most && h <= most, "the pen at {scale} is {w}x{h} (the whole image is {whole:?}), more than {most}");
     }
 }
