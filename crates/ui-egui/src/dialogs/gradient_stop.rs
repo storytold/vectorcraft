@@ -859,6 +859,8 @@ fn select_shown(app: &mut VectorcraftApp, index: usize) -> Result<(), String> {
 /// selected point. Nothing opens without a window or a stop to edit, or when a preview of the stops could not be kept,
 /// whose error the status line shows.
 pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
+    let Some(ctx) = app.ui_ctx.clone() else { return };
+    let Some(dialogs) = app.dialogs() else { return };
     if let Paint::Gradient(g) = active_paint(app)
         && !edits_points(app, &g)
     {
@@ -870,8 +872,6 @@ pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
             return;
         }
     }
-    let Some(ctx) = app.ui_ctx.clone() else { return };
-    let Some(dialogs) = app.dialogs() else { return };
     // Panel controls report local points, while the dialog host draws in the main window's points.
     let host = WindowHost::of(&ctx);
     let source = host.current();
