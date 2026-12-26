@@ -4577,6 +4577,26 @@ fn a_distorted_repeater_is_written_with_its_distortion() {
     }
 }
 
+/// Crop Marks on an undistorted Repeater's boundary preserve its exported copies.
+#[test]
+fn a_repeater_boundary_with_crop_marks_keeps_its_copies() {
+    let exported_columns = |marked| {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = repeater(&mut doc, false);
+        let boundary = Arc::make_mut(art.children_mut().unwrap().last_mut().unwrap());
+        boundary.appearance = Appearance::default_art().into();
+        if marked {
+            boundary.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        }
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        red_columns(&crate::import(&out.bytes).unwrap().document)
+    };
+    let plain = exported_columns(false);
+    assert!(plain.is_some());
+    assert_eq!(exported_columns(true), plain);
+}
+
 /// Template copies of an unnamed symbol instance survive baking its definition.
 #[test]
 fn a_template_repeater_keeps_copies_of_an_unnamed_symbol_instance() {
@@ -4673,6 +4693,28 @@ fn a_repeater_left_out_takes_nothing_from_the_allowance() {
     }
     assert!(kept(Some((HiddenObjects::Layer, "a group at 0% opacity")), room));
     assert!(kept(Some((HiddenObjects::Layer, "a layer at 0% opacity")), room));
+}
+
+/// A symbol root at 0% opacity leaves the Repeater allowance available for visible art.
+#[test]
+fn a_transparent_symbol_root_takes_nothing_from_the_repeater_allowance() {
+    let fits = |with_symbol, limit| {
+        let mut doc = Document::new(200.0, 100.0);
+        if with_symbol {
+            let copies = repeater(&mut doc, true);
+            let mut root = Node::group(doc.alloc_id(), vec![Arc::new(copies)]);
+            root.opacity = 0.0;
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Transparent".into(), art: Arc::new(root) });
+            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Transparent".into(), xf: Affine::IDENTITY });
+            doc.insert(doc.default_layer(), 0, instance).unwrap();
+        }
+        let copies = repeater(&mut doc, true);
+        doc.insert(doc.default_layer(), usize::MAX, copies).unwrap();
+        let out = vectorcraft_effects::with_repeater_allowance(limit, || export_legacy_ai(&doc, &LegacyAiOptions::default())).unwrap();
+        !out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
+    };
+    let room = least_room(|limit| fits(false, limit));
+    assert!(fits(true, room));
 }
 
 /// A group with its own fill keeps the member geometry it can paint.
@@ -4860,7 +4902,7 @@ fn clipped_members_survive_template_cleanup() {
         let child = if in_symbol {
             doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketch".into(), art: template.clone() });
             sketched.names.insert("Sketch".into());
-            sketched.only.insert("Sketch".into());
+            sketched.only.insert("Sketch".into(), vec![true]);
             Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketch".into(), xf: Affine::IDENTITY }))
         } else {
             template.clone()
@@ -4874,7 +4916,7 @@ fn clipped_members_survive_template_cleanup() {
             assert!(without_unwritten_bakes(&group, scales, &doc.symbol_boxes().quick()).is_none(), "template in a symbol: {in_symbol}");
         }
         let mut group = Arc::new(group);
-        clear_templates(&mut group, &sketched, false, &mut HashSet::new(), &mut || doc.alloc_id());
+        clear_templates(&mut group, &sketched, false, false, &mut HashSet::new(), &mut || doc.alloc_id());
         assert!(vectorcraft_effects::clip_outline(&group.children().unwrap()[0]).is_some(), "template in a symbol: {in_symbol}");
     }
 }
@@ -5562,6 +5604,65 @@ fn an_effect_moves_the_art_beside_a_template_layer() {
     }
 }
 
+/// A hidden symbol member omitted above a template layer leaves the effect on visible art below it, also
+/// when the template layer itself is hidden and left out.
+#[test]
+fn an_omitted_symbol_member_does_not_split_art_across_a_template() {
+    for hidden_sketch in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, mut above] = [20.0, 150.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let still = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 20.0, 140.0, 80.0)), blue, Paint::None);
+        above.visible = false;
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        sketch.visible = !hidden_sketch;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(sketch), Arc::new(above)]);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((60, 89)), "a hidden template layer: {hidden_sketch}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "a hidden template layer: {hidden_sketch}");
+    }
+}
+
+/// The hidden template layer that is left out of a symbol is not between the objects of a group below and
+/// above the instance, with or without other art in the symbol, so the group's effect moves them.
+#[test]
+fn an_omitted_template_layer_in_a_symbol_is_not_between_art() {
+    for with_art in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let [below, in_symbol, above] =
+            [10.0, 45.0, 90.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None));
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let still = shape(&mut doc, shapes::rectangle(Rect::new(150.0, 20.0, 180.0, 80.0)), red(), Paint::None);
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        sketch.visible = false;
+        let mut art = vec![Arc::new(sketch)];
+        if with_art {
+            art.push(Arc::new(in_symbol));
+        }
+        let mut art = Node::group(doc.alloc_id(), art);
+        art.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Sketched".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sketched".into(), xf: Affine::IDENTITY });
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(instance), Arc::new(above)]);
+        group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 40})));
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let back = crate::import(&out.bytes).unwrap().document;
+        assert_eq!(red_columns(&back), Some((50, 159)), "art in the symbol: {with_art}");
+        assert!(!out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "art in the symbol: {with_art}");
+    }
+}
+
 /// Art on both sides of a template layer keeps its order around it, without the effect on them, so
 /// that the art below does not cover the template layer.
 #[test]
@@ -5584,6 +5685,49 @@ fn art_on_both_sides_of_a_template_layer_keeps_its_order() {
     let drawn = vectorcraft_testkit::raster::render_region(&back, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0).pixel(25, 25);
     assert!(vectorcraft_testkit::raster::channel_diff(drawn, [0, 0, 255, 255]) < 24, "the square above it: {drawn:?}");
     assert!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), "the effect left out: {:?}", out.warnings);
+}
+
+/// A compound path whose paths are all hidden still paints, and Crop Marks go around hidden members, so
+/// both count as art where hidden objects are left out. A plain group of hidden objects does not.
+#[test]
+fn a_compound_path_of_hidden_paths_counts_as_art() {
+    let mut doc = Document::new(100.0, 100.0);
+    let mut part = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), Paint::None);
+    part.visible = false;
+    let part = Arc::new(part);
+    let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![part.clone()], rule: FillRule::EvenOdd });
+    let group = Node::group(doc.alloc_id(), vec![part]);
+    let mut marked = group.clone();
+    marked.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+    for (n, want) in [(compound, vec![false]), (marked, vec![false]), (group, vec![])] {
+        let mut runs = vec![];
+        add_runs(&n, &Sketched::default(), true, &mut runs);
+        assert_eq!(runs, want, "{:?}", n.kind);
+    }
+}
+
+/// Crop Marks around the hidden member of a group stay in the file beside a template layer in the group,
+/// though the member is left out.
+#[test]
+fn crop_marks_around_an_omitted_member_stay_beside_a_template_layer() {
+    let paths = |marks: bool| {
+        let mut doc = Document::new(200.0, 100.0);
+        let [mut off, still] = [80.0, 100.0].map(|x| shape(&mut doc, shapes::rectangle(Rect::new(x, 40.0, x + 10.0, 60.0)), red(), Paint::None));
+        off.visible = false;
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        let NodeKind::Layer { template, children, .. } = &mut sketch.kind else { panic!("expected a layer") };
+        (*template, *children) = (true, vec![Arc::new(still)]);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(sketch), Arc::new(off)]);
+        if marks {
+            group.appearance.effects.push(effect("cropMarks", serde_json::json!({})));
+        }
+        doc.insert(doc.default_layer(), 0, group).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
+        let mut paths = 0;
+        crate::import(&out.bytes).unwrap().document.walk(|n| paths += usize::from(n.path_data().is_some()));
+        paths
+    };
+    assert!(paths(true) > paths(false));
 }
 
 /// A template between parts of a clipping path causes a warning when an effect on its outline is lost.
@@ -5664,7 +5808,8 @@ fn paint_left_out_of_a_clipping_group_with_a_template_layer_is_reported() {
     }
 }
 
-/// A template inside the clipping path can cause the clipping group's own appearance to be lost.
+/// A template inside the clipping path can cause the clipping group's own appearance to be lost, also when
+/// hidden objects are left out.
 #[test]
 fn a_template_in_the_clipping_path_reports_lost_group_appearance() {
     for painted in [false, true] {
@@ -5682,8 +5827,10 @@ fn a_template_in_the_clipping_path_reports_lost_group_appearance() {
         }
         doc.insert(doc.default_layer(), 0, group).unwrap();
 
-        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), painted, "{:?}", out.warnings);
+        for hidden in [HiddenObjects::Layer, HiddenObjects::Omit] {
+            let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden, ..LegacyAiOptions::default() }).unwrap();
+            assert_eq!(out.warnings.iter().any(|w| w == TEMPLATE_BETWEEN), painted, "{hidden:?}: {:?}", out.warnings);
+        }
     }
 }
 

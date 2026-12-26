@@ -80,7 +80,7 @@
 //! meaning in PostScript, so the file also prints and previews as a PostScript program (its
 //! gradients flat, without its type, which apps that read the format draw).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -265,16 +265,17 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let (sliced, used) = (sliced_symbols(&prepared), used_symbols(&prepared));
     let overridden = overridden_symbols(&prepared);
     let boxes = doc.symbol_boxes().quick();
+    let omits_symbol = |name: &str| hidden == HiddenObjects::Omit && !in_hidden.contains(name);
     for symbol in &mut prepared.symbols {
         // An instance draws its symbol's art also when the root of that art is hidden.
         symbol.art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
         if !used.contains(&symbol.name)
             && !overridden.contains(&symbol.name)
-            && let Some(left) = without_unwritten_bakes(&symbol.art, true, &boxes)
+            && let Some(left) = unbaked_transparent_area(&symbol.art, true, &boxes).or_else(|| without_unwritten_bakes(&symbol.art, true, &boxes))
         {
             symbol.art = Arc::new(left);
         }
-        if hidden == HiddenObjects::Omit && !in_hidden.contains(&symbol.name) {
+        if omits_symbol(&symbol.name) {
             empty_hidden(&mut symbol.art, sliced.contains(&symbol.name).then_some(&boxes));
         }
     }
@@ -290,7 +291,7 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
             empty_hidden(layer, None);
         }
     }
-    let sketched = Sketched::split(doc, &mut prepared, &copies);
+    let sketched = Sketched::split(doc, &mut prepared, &copies, &omits_symbol);
     let mut out = Prepared::default();
     for omit in [false, true] {
         let layers: Vec<&Arc<Node>> = prepared.layers.iter().filter(|l| omits(l) == omit).collect();
@@ -311,13 +312,14 @@ fn bake_written(doc: &Document, hidden: HiddenObjects) -> Prepared {
     let mut new_id = || prepared.alloc_id();
     for symbol in &mut symbols {
         let whole = sketched.overridden.contains(&symbol.name);
-        clear_templates(&mut symbol.art, &sketched, whole, &mut HashSet::new(), &mut new_id);
+        let omit = omits_symbol(&symbol.name) && !sketched.retains_hidden.contains(&symbol.name);
+        clear_templates(&mut symbol.art, &sketched, whole, omit, &mut HashSet::new(), &mut new_id);
         if !whole && !sliced.contains(&symbol.name) {
             keep_hidden(&named, &mut symbol.art, &boxes, &mut HashSet::new(), &mut new_id, false);
         }
     }
     for layer in &mut layers {
-        clear_templates(layer, &sketched, false, &mut templates, &mut new_id);
+        clear_templates(layer, &sketched, false, omits(layer), &mut templates, &mut new_id);
         keep_hidden(&named, layer, &boxes, &mut templates, &mut new_id, false);
     }
     (prepared.symbols, prepared.layers) = (symbols, layers);
@@ -570,16 +572,7 @@ fn without_unwritten_bakes(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Optio
         return changed;
     }
     for (i, c) in members {
-        let left = if c.opacity <= 0.0 && bakes(c) {
-            let mut area = unpainted_area(c.id, c.geometric_bounds_with(boxes));
-            area.visible = c.visible;
-            if scales {
-                area.extras_mut().slicing_box = boxes.slicing_box(c);
-            }
-            Some(area)
-        } else {
-            without_unwritten_bakes(c, scales, boxes)
-        };
+        let left = unbaked_transparent_area(c, scales, boxes).or_else(|| without_unwritten_bakes(c, scales, boxes));
         if let Some(left) = left
             && let Some(slot) = changed.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
         {
@@ -587,6 +580,19 @@ fn without_unwritten_bakes(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Optio
         }
     }
     changed
+}
+
+/// Replace transparent art that can bake with an unpainted area that preserves its bounds.
+fn unbaked_transparent_area(n: &Node, scales: bool, boxes: &SymbolBoxes) -> Option<Node> {
+    if !(n.opacity <= 0.0 && bakes(n)) {
+        return None;
+    }
+    let mut area = unpainted_area(n.id, n.geometric_bounds_with(boxes));
+    area.visible = n.visible;
+    if scales {
+        area.extras_mut().slicing_box = boxes.slicing_box(n);
+    }
+    Some(area)
 }
 
 /// Does baking apply effects or potentially place symbol art in `n`?
@@ -644,8 +650,10 @@ struct Sketched {
     /// Those that hold other art too, all of it below or all of it above the template layers
     /// ([`layering`]), by name, with the symbols that hold each on its own.
     parts: HashMap<String, SymbolParts>,
-    /// Those that hold no other art.
-    only: HashSet<String>,
+    /// Those that hold no other art that the file has, by name, with what they draw ([`add_runs`]).
+    only: HashMap<String, Vec<bool>>,
+    /// Generated symbols whose hidden objects are written.
+    retains_hidden: HashSet<String>,
     /// The symbols, with template layers or not, with instances that change the appearance of objects
     /// in the art, which they find by their places in it.
     overridden: HashSet<String>,
@@ -657,50 +665,93 @@ struct SymbolParts {
     art: String,
     /// The art of the template layers.
     sketch: String,
-    /// Is `sketch` above `art`?
-    on_top: bool,
+    /// What the symbol draws of the two, from the bottom up ([`add_runs`]).
+    runs: Vec<bool>,
 }
 
 impl Sketched {
     /// Those of `prepared`, to which the symbols with their parts are added. A symbol whose box 9-slice
     /// guides cut has none, because the parts have other boxes. Neither has one whose instances can
     /// paint a clipping path that the parts share, nor one that shows itself. `copies`: by the name of
-    /// each symbol of `prepared` that `doc` does not have, that of the symbol it is a copy of.
-    fn split(doc: &Document, prepared: &mut Document, copies: &HashMap<String, String>) -> Self {
+    /// each symbol of `prepared` that `doc` does not have, that of the symbol it is a copy of. `omits`:
+    /// are the hidden objects in the symbol of a name left out of the file?
+    fn split(doc: &Document, prepared: &mut Document, copies: &HashMap<String, String>, omits: &dyn Fn(&str) -> bool) -> Self {
         let mut sketched = Self { overridden: overridden_symbols(prepared), ..Self::default() };
-        while let Some(symbol) = prepared.symbols.iter().find(|s| !sketched.names.contains(&s.name) && holds_template(&s.art, &sketched)) {
-            sketched.names.insert(symbol.name.clone());
+        loop {
+            let before = sketched.names.len();
+            for symbol in &prepared.symbols {
+                if !sketched.names.contains(&symbol.name) && holds_template(&symbol.art, &sketched) {
+                    sketched.names.insert(symbol.name.clone());
+                }
+            }
+            if sketched.names.len() == before {
+                break;
+            }
         }
         if sketched.names.is_empty() {
             return sketched;
         }
         let sliced = sliced_symbols(prepared);
-        // The symbols in the art of others come first.
+        let mut occupied: HashSet<_> = prepared.symbols.iter().map(|s| s.name.clone()).collect();
         let mut left = sketched.names.clone();
-        let shows_left = |art: &Node, left: &HashSet<String>| {
-            let mut shows = false;
-            art.walk(&mut |n| shows |= matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if left.contains(symbol)));
-            shows
-        };
-        while let Some(symbol) = prepared.symbols.iter().find(|s| left.contains(&s.name) && !shows_left(&s.art, &left)).cloned() {
-            left.remove(&symbol.name);
+        let mut waiting = vec![0; prepared.symbols.len()];
+        let mut dependents: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut ready = BTreeSet::new();
+        for (i, symbol) in prepared.symbols.iter().enumerate().filter(|(_, s)| left.contains(&s.name)) {
+            symbol.art.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                    && left.contains(symbol)
+                {
+                    waiting[i] += 1;
+                    dependents.entry(symbol.clone()).or_default().push(i);
+                }
+            });
+            if waiting[i] == 0 {
+                ready.insert(i);
+            }
+        }
+        // The symbols in the art of others come first, and those that show themselves never do.
+        while let Some(i) = ready.pop_first() {
+            let symbol = prepared.symbols[i].clone();
+            if !left.remove(&symbol.name) {
+                continue;
+            }
+            for index in dependents.remove(&symbol.name).into_iter().flatten() {
+                waiting[index] -= 1;
+                if waiting[index] == 0 {
+                    ready.insert(index);
+                }
+            }
+            let omit = omits(&symbol.name);
             let mut runs = vec![];
-            add_runs(&symbol.art, &sketched, &mut runs);
-            if runs == [true] {
-                sketched.only.insert(symbol.name.clone());
+            add_runs(&symbol.art, &sketched, omit, &mut runs);
+            if !runs.contains(&false) {
+                sketched.only.insert(symbol.name.clone(), runs.clone());
             }
             if sliced.contains(&symbol.name) || sketched.overridden.contains(&symbol.name) {
                 continue;
             }
-            let Some(on_top) = layering(&symbol.art, &sketched) else { continue };
+            if layering(&symbol.art, &sketched, omit).is_none() {
+                continue;
+            }
             let mut add = |part: &str, sketch: bool| {
                 let art = part_of(&symbol.art, &sketched, sketch, &mut || prepared.alloc_id());
-                let name = prepared.unique_symbol_name(&format!("{} {part}", symbol.name));
+                let base = format!("{} {part}", symbol.name);
+                let mut name = base.clone();
+                for suffix in 2.. {
+                    if occupied.insert(name.clone()) {
+                        break;
+                    }
+                    name = format!("{base} {suffix}");
+                }
+                if !omit {
+                    sketched.retains_hidden.insert(name.clone());
+                }
                 prepared.copy_symbol_natural_size(doc, copies.get(&symbol.name).unwrap_or(&symbol.name), &name);
                 prepared.symbols.push(Symbol { name: name.clone(), art, dynamic: symbol.dynamic });
                 name
             };
-            let parts = SymbolParts { art: add("without templates", false), sketch: add("templates", true), on_top };
+            let parts = SymbolParts { art: add("without templates", false), sketch: add("templates", true), runs };
             sketched.parts.insert(symbol.name, parts);
         }
         sketched
@@ -711,38 +762,54 @@ impl Sketched {
 /// when there is art on both sides of one, and when `n` holds only one of the two. Then the art can't
 /// be drawn apart from those layers in the same order. It can't either when `n` holds a live object with
 /// template layers in it, or a symbol with other art too but without parts ([`Sketched::parts`]).
-fn layering(n: &Node, sketched: &Sketched) -> Option<bool> {
+/// Template layers that `omit` leaves out of the file are on neither side, so the other art comes apart
+/// from them, but not from those in a clipping path, which both parts keep ([`part_of`]).
+fn layering(n: &Node, sketched: &Sketched, omit: bool) -> Option<bool> {
     let mut runs = vec![];
-    add_runs(n, sketched, &mut runs);
+    add_runs(n, sketched, omit, &mut runs);
     match runs.as_slice() {
         [false, true] => Some(true),
+        [false] if omit && !clips_to_template(n, sketched) => Some(true),
         [true, false] => Some(false),
         _ => None,
     }
 }
 
+/// Does a clipping path in `n` hold a template layer?
+fn clips_to_template(n: &Node, sketched: &Sketched) -> bool {
+    let mut found = false;
+    n.walk(&mut |c| {
+        found = found || c.clips() && c.children().and_then(|ch| ch.first()).is_some_and(|clip| holds_template(clip, sketched));
+    });
+    found
+}
+
 /// The order of the two parts when `n` can be split after clearing its own template flag.
-fn comes_apart(n: &Node, sketched: &Sketched, whole: bool) -> Option<bool> {
+fn comes_apart(n: &Node, sketched: &Sketched, whole: bool, omit: bool) -> Option<bool> {
     if whole {
         return None;
     }
     if !n.is_template() {
-        return layering(n, sketched);
+        return layering(n, sketched, omit);
     }
     let mut open = n.clone();
     if let NodeKind::Layer { template, .. } = &mut open.kind {
         *template = false;
     }
-    layering(&open, sketched)
+    layering(&open, sketched, omit)
 }
 
 /// Add what `n` draws to `runs`, from the bottom up: `true` for template layers and `false` for other
-/// art, each once for as many as follow one another. Hidden art counts, as the file can hold it.
-fn add_runs(n: &Node, sketched: &Sketched, runs: &mut Vec<bool>) {
-    /// Does this subtree hold art that contributes a run?
-    fn holds_objects(n: &Node) -> bool {
-        !n.is_ruler_guide() && n.children().is_none_or(|ch| ch.iter().any(|c| holds_objects(c)))
+/// art, each once for as many as follow one another. With `omit`, hidden art contributes no runs.
+fn add_runs(n: &Node, sketched: &Sketched, omit: bool, runs: &mut Vec<bool>) {
+    /// Does this subtree hold art that contributes a run? The hidden parts of a live object, and the hidden
+    /// members of a layer or group with an appearance of its own, can shape what it draws, so they count.
+    fn holds_objects(n: &Node, omit: bool) -> bool {
+        let plain = n.appearance.items.is_empty() && n.appearance.effects.is_empty() && !n.extras().compound_shape;
+        let omit_members = omit && plain && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
+        (!omit || n.visible) && !n.is_ruler_guide() && n.children().is_none_or(|ch| ch.iter().any(|c| holds_objects(c, omit_members)))
     }
+    /// Append each run that differs from the last.
     fn add(runs: &mut Vec<bool>, drawn: &[bool]) {
         for &template in drawn {
             if runs.last() != Some(&template) {
@@ -750,20 +817,22 @@ fn add_runs(n: &Node, sketched: &Sketched, runs: &mut Vec<bool>) {
             }
         }
     }
+    if omit && !n.visible {
+        return;
+    }
     // For an object that does not come apart: art on both sides of a template layer.
     let whole = [false, true, false];
     if !holds_template(n, sketched) {
-        if holds_objects(n) {
+        if holds_objects(n, omit) {
             add(runs, &[false]);
         }
         return;
     }
     match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => match sketched.parts.get(symbol) {
-            Some(parts) => add(runs, &[!parts.on_top, parts.on_top]),
-            None if sketched.only.contains(symbol) => add(runs, &[true]),
-            None => add(runs, &whole),
-        },
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let drawn = sketched.parts.get(symbol).map(|p| &p.runs).or_else(|| sketched.only.get(symbol));
+            add(runs, drawn.map_or(whole.as_slice(), Vec::as_slice));
+        }
         NodeKind::Layer { children, template: false, .. } | NodeKind::Group { children, .. } => {
             let clip = children.first().filter(|_| n.clips());
             if clip.is_some_and(|clip| without_paint(clip).is_none()) {
@@ -776,8 +845,10 @@ fn add_runs(n: &Node, sketched: &Sketched, runs: &mut Vec<bool>) {
             if paints(below) || clip_paint.as_ref().is_some_and(|p| p.background.is_some() || p.fill.is_some()) {
                 add(runs, &[false]);
             }
+            // Crop Marks go around the hidden members too.
+            let omit = omit && !vectorcraft_effects::has_crop_marks(n);
             for c in children.iter().skip(usize::from(clip.is_some())) {
-                add_runs(c, sketched, runs);
+                add_runs(c, sketched, omit, runs);
             }
             if paints(above) || clip_paint.is_some_and(|p| p.stroke.is_some()) {
                 add(runs, &[false]);
@@ -899,7 +970,14 @@ fn has_template_child(n: &Node, sketched: &Sketched) -> bool {
 /// on the other art only ([`parted`]). They are left out where the two do not come apart ([`layering`])
 /// and with `whole`, for art whose objects are found by their places or ids. The writer draws none of
 /// them either, and it writes a compound shape as its members.
-fn clear_templates(n: &mut Arc<Node>, sketched: &Sketched, whole: bool, templates: &mut HashSet<NodeId>, new_id: &mut dyn FnMut() -> NodeId) {
+fn clear_templates(
+    n: &mut Arc<Node>,
+    sketched: &Sketched,
+    whole: bool,
+    omit: bool,
+    templates: &mut HashSet<NodeId>,
+    new_id: &mut dyn FnMut() -> NodeId,
+) {
     if !holds_template(n, sketched) {
         return;
     }
@@ -916,7 +994,7 @@ fn clear_templates(n: &mut Arc<Node>, sketched: &Sketched, whole: bool, template
         }
         _ => false,
     };
-    if takes_in && let Some(on_top) = comes_apart(n, sketched, whole) {
+    if takes_in && let Some(on_top) = comes_apart(n, sketched, whole, omit) {
         *n = parted(n.clone(), on_top, sketched, new_id);
     }
     if was_template {
@@ -939,8 +1017,9 @@ fn clear_templates(n: &mut Arc<Node>, sketched: &Sketched, whole: bool, template
     }
     // A live object finds some of its objects by their ids.
     let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
-    for c in n.children_mut().into_iter().flatten() {
-        clear_templates(c, sketched, whole, templates, new_id);
+    let clip = usize::from(n.clips());
+    for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+        clear_templates(c, sketched, whole, omit && i >= clip, templates, new_id);
     }
 }
 
@@ -967,10 +1046,12 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
     if (!clipping && !is_written(n, omit)) || !holds_template(n, sketched) {
         return false;
     }
+    // Crop Marks go around the hidden members too.
+    let omit_members = omit && !clipping && !vectorcraft_effects::has_crop_marks(n);
     let other_art = |c: &Arc<Node>| {
         let mut runs = vec![];
-        add_runs(c, sketched, &mut runs);
-        (clipping || is_written(c, omit)) && runs.contains(&false)
+        add_runs(c, sketched, omit_members, &mut runs);
+        (clipping || is_written(c, omit_members)) && runs.contains(&false)
     };
     let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     let effects = n
@@ -980,7 +1061,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
         .any(|e| e.visible && !vectorcraft_effects::is_raster(&e.id) && !(instance && vectorcraft_effects::is_pathfinder(&e.id)));
     let paints = || n.appearance.items.iter().any(|i| i.visible() && vectorcraft_effects::paints_when_shown(i));
     let takes_in = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => !clipping && effects && !sketched.only.contains(symbol),
+        NodeKind::SymbolInstance { symbol, .. } => !clipping && effects && !sketched.only.contains_key(symbol),
         NodeKind::Layer { .. } | NodeKind::Group { .. } if clipping => {
             (vectorcraft_effects::has_geometry(&n.appearance.effects) || vectorcraft_effects::cuts_members(n))
                 && has_template_child(n, sketched)
@@ -1000,7 +1081,7 @@ fn loses_appearance(n: &Node, sketched: &Sketched, whole: bool, omit: bool, clip
         }
         _ => false,
     };
-    if takes_in && comes_apart(n, sketched, whole).is_none() {
+    if takes_in && comes_apart(n, sketched, whole, omit && !clipping).is_none() {
         return true;
     }
     let whole = whole || !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
@@ -1023,7 +1104,7 @@ fn loses_hidden(n: &Node, sketched: &Sketched, whole: bool, omit: bool) -> bool 
             return members.any(|c| has_hidden_art(c));
         }
         // The part without the template layers keeps the operation. The ids of the part do not matter here.
-        if comes_apart(n, sketched, whole).is_some() && members.clone().any(|c| has_hidden_art(&part_of(c, sketched, false, &mut || c.id))) {
+        if comes_apart(n, sketched, whole, omit).is_some() && members.clone().any(|c| has_hidden_art(&part_of(c, sketched, false, &mut || c.id))) {
             return true;
         }
     }

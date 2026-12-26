@@ -1555,6 +1555,10 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     // the pieces it is made of then get ids of their own. The symbol instances in it stay as
     // they are.
     let clip = usize::from(n.clips());
+    let boundary = match &n.kind {
+        NodeKind::Repeat(r) if !r.distorted() && r.boundary().is_some() => ch.len().checked_sub(1),
+        _ => None,
+    };
     let baked: Vec<Arc<Node>> = ch
         .iter()
         .enumerate()
@@ -1572,7 +1576,10 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
             } else {
                 one_deeper(|| bake_node(d, c))
             };
-            baked.map_or_else(|| c.clone(), Arc::new)
+            // Repeater placement uses the boundary only as a path or compound path.
+            baked
+                .filter(|b| boundary != Some(i) || matches!(b.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }))
+                .map_or_else(|| c.clone(), Arc::new)
         })
         .collect();
     if let Some(ch) = m.children_mut() {
