@@ -410,6 +410,7 @@ impl Exporter<'_> {
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
         let before = *self.mask_counter();
+        let budget = vectorcraft_doc::live::generation_left();
         let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, drawn)| drawn.is_none()).map(|(id, _)| *id).collect();
         let mut masks = Vec::with_capacity(above.len());
         for above in above {
@@ -418,6 +419,15 @@ impl Exporter<'_> {
             if self.mask_art_left_out {
                 break;
             }
+        }
+        // The elements are drawn from what the masks leave of the budget around the group. Without room
+        // for their placed art there, they would show other art than the masks were made of.
+        let left = vectorcraft_doc::live::generation_left();
+        if left != budget
+            && let Some(left) = left
+        {
+            let cost = elements.iter().fold(0, |sum: usize, (c, _)| sum.saturating_add(self.placed_art_cost(c, page)));
+            self.mask_art_left_out |= cost > left;
         }
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
         if left_out {
@@ -434,6 +444,26 @@ impl Exporter<'_> {
             self.warn(KNOCKOUT_HIDES);
         }
         Some(masks)
+    }
+
+    /// What [`Self::mounted_document`] charges for the placed documents in `n` that draw on `page`, those
+    /// in the art of its opacity masks included, when their baked art fits.
+    fn placed_art_cost(&self, n: &Node, page: Rect) -> usize {
+        // What [`Self::measured_node`] leaves out.
+        let layer_out = matches!(n.kind, NodeKind::Layer { template, printable, .. } if template || !(printable || self.non_printing));
+        if !n.visible || layer_out {
+            return 0;
+        }
+        let placed = match &n.kind {
+            NodeKind::PlacedDocument(p) if self.painted_box(n).is_some_and(|b| rects_overlap(b.inflate(1.0, 1.0), page)) => {
+                let baked = self.doc.baked_placed_count(&p.key);
+                self.doc.mounted_placement(p).map_or(0, |read| baked.unwrap_or_else(|| read.art.count()).saturating_add(1))
+            }
+            _ => 0,
+        };
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled).map_or(0, |m| self.placed_art_cost(&m.art, page));
+        let members = n.children().into_iter().flatten().fold(0, |sum: usize, c| sum.saturating_add(self.placed_art_cost(c, page)));
+        placed.saturating_add(mask).saturating_add(members)
     }
 
     /// [`Self::measured_children`] of a plain group or layer. When they are the pieces of a
