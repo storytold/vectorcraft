@@ -86,8 +86,8 @@ pub(crate) fn checks_needed(appearance: &Appearance) -> usize {
 
 /// Does VectorCraft draw each Gaussian Blur of `appearance` on `object`, an image, moved, turned and
 /// scaled with the art by the Transforms listed after it, as the file does? It doesn't for a blur
-/// before a Transform that makes copies when the image has a linked opacity mask, as it then blurs
-/// the copies together, each by the same radius, or for a blur that the Transforms scale past the
+/// before a Transform that makes copies when the image has a linked opacity mask, one that is turned
+/// off too, as it then blurs the copies together, each by the same radius, or for a blur that the Transforms scale past the
 /// largest radius drawn. The style's reader checks that each Transform scales by one factor in every
 /// direction (`style`'s `scales_evenly`).
 pub(crate) fn blurs_follow(object: &Node, appearance: &Appearance) -> bool {
@@ -213,8 +213,10 @@ mod tests {
         };
         let mask = || OpacityMask::new(Node::group(NodeId(2), vec![]), true);
         let (linked, apart) = (under(mask()), under(unlinked(mask())));
+        let off = under(OpacityMask { disabled: true, ..mask() });
         for (effects, want) in cases {
             let ap = Appearance { effects, ..Appearance::default() };
+            assert_eq!(blurs_follow(&off, &ap), want.1, "a linked mask turned off, {:?}", ap.effects);
             assert_eq!((blurs_follow(&plain, &ap), blurs_follow(&linked, &ap), blurs_follow(&apart, &ap)), want, "{:?}", ap.effects);
         }
     }

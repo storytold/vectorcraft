@@ -1342,7 +1342,9 @@ fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId
     if !matches!(object.kind, NodeKind::Image(_)) || written_mask(look, alpha_masked).is_some() {
         return;
     }
-    let mask = written_mask(object, alpha_masked).filter(|_| !covered_by_written_masks(look, alpha_masked, 0));
+    // A look that shows nothing is weighed by what it hides.
+    let covers = |hidden: bool| covered_by_written_masks(look, alpha_masked, hidden, 0);
+    let mask = written_mask(object, alpha_masked).filter(|_| covers(false).or_else(|| covers(true)) != Some(true));
     let Some(mask) = mask.cloned().map(Box::new) else { return };
     let own_alpha = alpha_masked.contains(&look.id);
     let mut extras = look.extras_mut();
@@ -1359,14 +1361,21 @@ fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a v
     if alpha_masked.contains(&n.id) { mask?.art.extras().mask.as_deref() } else { mask }
 }
 
-/// A node is covered when it has an enabled [`written_mask`] or is a group whose drawn members are all
-/// covered. The clipping path is skipped, so a group with no drawn members counts as covered.
-/// Art deeper than [`MAX_DEPTH`] also counts as covered.
-fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
-    depth > MAX_DEPTH
-        || written_mask(n, alpha_masked).is_some_and(|mask| !mask.disabled)
-        || matches!(&n.kind, NodeKind::Group { children, clip }
-            if children.iter().skip(usize::from(*clip)).all(|c| covered_by_written_masks(c, alpha_masked, depth + 1)))
+/// Do enabled [`written_mask`]s cover all that `n` draws, as [`draws_art`] tells it: its own mask, or
+/// those of its members? Hidden members count only with `hidden`, and a clipping path only when it
+/// paints. `None` when nothing draws. Art deeper than [`MAX_DEPTH`] counts as covered.
+fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, hidden: bool, depth: usize) -> Option<bool> {
+    if depth > MAX_DEPTH {
+        return Some(true);
+    }
+    let paints = !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+        || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
+    let members = n.children().into_iter().flatten().filter(|c| hidden || c.visible);
+    let covered = members
+        .filter_map(|c| covered_by_written_masks(c, alpha_masked, hidden, depth + 1))
+        .chain(paints.then_some(false))
+        .reduce(|all, one| all && one)?;
+    Some(covered || written_mask(n, alpha_masked).is_some_and(|mask| !mask.disabled))
 }
 
 /// Whether `look`'s paths don't all paint the same.
@@ -3520,6 +3529,21 @@ mod tests {
         let look_of = |member: Arc<Node>| Node::group(NodeId(1), vec![member]);
         let two_pieces = |other_mask| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), Arc::new(image(6, other_mask))]);
         let pieces = || look_of(square(2, Paint::None));
+        let hidden = |mut n: Node| {
+            n.visible = false;
+            Arc::new(n)
+        };
+        // A masked image beside `other`.
+        let beside = |other: Arc<Node>| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), other]);
+        // A masked image under a clipping path with `paint`.
+        let clipped = |paint: Paint| {
+            let mut n = Node::group(NodeId(1), vec![square(2, paint), Arc::new(image(5, mask(30, None)))]);
+            if let NodeKind::Group { clip, .. } = &mut n.kind {
+                *clip = true;
+            }
+            n
+        };
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
         let mut path = Node::clone(&square(3, Paint::None));
         path.extras_mut().mask = mask(20, None);
         // Images 10 and 11 have an alpha channel.
@@ -3536,6 +3560,12 @@ mod tests {
             ("a path", path, pieces(), (None, None)),
             ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
             ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
+            ("a masked piece and a hidden one", image(4, mask(20, None)), beside(hidden(image(6, None))), (None, None)),
+            ("a masked piece and a group of a hidden one", image(4, mask(20, None)), beside(Arc::new(look_of(hidden(image(6, None))))), (None, None)),
+            ("a hidden piece alone", image(4, mask(20, None)), look_of(hidden(image(6, None))), (Some(20), None)),
+            ("a hidden masked piece alone", image(4, mask(20, None)), look_of(hidden(image(6, mask(31, None)))), (None, None)),
+            ("a masked piece under a clipping path", image(4, mask(20, None)), clipped(Paint::None), (None, None)),
+            ("a masked piece under a painted clipping path", image(4, mask(20, None)), clipped(black()), (Some(20), None)),
             ("a disabled mask on a piece", image(4, mask(20, None)), two_pieces(disabled_mask(31)), (Some(20), None)),
             ("a disabled mask on the look", image(4, mask(20, None)), image(5, disabled_mask(30)), (Some(30), None)),
             ("a disabled mask on the image", image(4, disabled_mask(20)), pieces(), (Some(20), None)),
