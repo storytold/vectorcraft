@@ -121,7 +121,8 @@ pub(crate) struct FlattenerPreviewModel {
     refused: Option<Refused>,
     /// Counts refreshes, so the texture cache tells snapshots apart.
     generation: u64,
-    renderer: Option<vectorcraft_render::Renderer>,
+    /// Boxed: it is large, and the app's state can lie on the stack.
+    renderer: Option<Box<vectorcraft_render::Renderer>>,
     view: PreviewView,
     drawn: crate::graphics::TexCache<Drawn>,
 }
@@ -355,7 +356,7 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let Drawn { key, tex } = &mut *drawn;
     let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
     if *key != Some(k) || tex.is_none() {
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+        let r = renderer.get_or_insert_with(Default::default);
         let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
@@ -592,7 +593,7 @@ mod tests {
                 .unwrap();
             frame(&mut app);
             let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
-            let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+            let r = renderer.get_or_insert_with(Default::default);
             let page = DRect::new(0.0, 0.0, 100.0, 100.0);
             render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
         };
@@ -636,7 +637,7 @@ mod tests {
         assert_eq!(app.ui.open_panel.as_deref(), Some(ID));
         let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
         let shot = shot.as_ref().unwrap();
-        let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+        let r = renderer.get_or_insert_with(Default::default);
         let fit = DRect::new(0.0, 0.0, 300.0, 200.0);
         assert!(shot.fit.contains(Point::new(300.0, 200.0)));
         // The highlight is red where the art is affected and grey elsewhere.
