@@ -27,7 +27,7 @@ use vectorcraft_doc::{
 use super::copies::{MAX_TRIES, long_text};
 use super::folds::TileForm;
 use super::paints::{StylePatterns, writable_gradient};
-use super::{LiveGraph, Writer, Xy, blend_code, compound_path, hide, texts};
+use super::{Writer, Xy, blend_code, compound_path, hide, texts};
 use crate::ai_ops;
 use crate::import::MAX_PATH_WARPS;
 use crate::ps;
@@ -37,7 +37,7 @@ pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradie
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
-pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 1,024 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
+pub(in crate::ai_editing) const WARPED_PATHS: &str = "paths and compound paths with a Warp on the object, or a Warp or another geometry effect on a fill or stroke, are written as their drawn look, without these effects, in the editing data for other apps when a Warp is one an earlier version of VectorCraft made, when one of these effects moves a gradient, when a fill or stroke has Roughen, Tweak, a Transform with copies or Random, a Free Distort whose corners don't make a parallelogram, a Scribble whose seed isn't 0, a Convert to Shape ellipse sized from the object, an Outline Stroke with a width of its own, an effect of a plug-in or add-on or an effect that isn't a geometry effect, when they have patterns, a gradient on a stroke or more than one, a gradient that repeats, reflects, is a freeform or contour gradient or has no stops or more than 256, brushes, arrowheads, dashes aligned to corners, or shadows, glows, feathers, blurs or Distort & Transform effects on the object, when they define a knockout shape or are clipping paths, when they are in a graph, blend, envelope, repeat, intertwine object or compound shape, in the art of a symbol or pattern, in an opacity mask of a symbol's art or a pattern's tile that is written as a copy of its art, in art cut to a clipping object that isn't a path, or in a group or layer whose own fills, strokes or effects change its objects, when they have more than 32 Warps on the object and effects on their fills and strokes in all or draw unlike their drawn look, and past the first 256 envelopes, images with a Warp, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp or 2,048 comparisons with artboards, or once the effects compared have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and groups with Zig Zag or Pucker & Bloat are written as their drawn look, without their live effects, in the editing data for other apps when they have more than 100,000 segments, or once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
@@ -90,9 +90,9 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]), a Warp on a fill or
 /// stroke or a brush on a stroke, images with one Warp ([`warped_image`]) or with shadows, glows,
-/// feathers and blurs alone ([`raster_effects_image`]), and type with fills,
-/// strokes or live effects of its own or linked to a graphic style ([`Writer::with_style`] tells which
-/// of it is), without Opacity & Mask Define Knockout Shape (the reader takes an object's transparency
+/// feathers and blurs alone ([`raster_effects_image`]), and type with fills, strokes or live effects
+/// of its own or linked to a graphic style ([`Writer::with_style`] tells which of it is), without
+/// Opacity & Mask Define Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
 /// groups, none with effects or anything baking changes.
 pub(in crate::ai_editing) fn styled_objects(doc: &Document) -> StyledMap {
@@ -1957,11 +1957,10 @@ impl Writer<'_> {
     }
 
     /// Add to `out` the objects in `n`, art of the layers, whose paths are written without an art style
-    /// ([`Self::with_style`]): those of a graph written as a graph and those in art cut to a clipping
-    /// object that isn't a path. `within`: `n` is in such art. A path that baking made a group keeps its
-    /// id. Art of opacity masks is not looked at. `graph` gets the first such graph, whose records say
-    /// what the graphs had taken before it.
-    fn drawn_without_style(&mut self, n: &Node, within: bool, (out, graph): (&mut HashSet<NodeId>, &mut Option<LiveGraph>)) {
+    /// ([`Self::with_style`]): those of a graph sure to be written as a graph ([`Self::sure_graph`]) and
+    /// those in art cut to a clipping object that isn't a path. `within`: `n` is in such art. A path that
+    /// baking made a group keeps its id. Art of opacity masks is not looked at.
+    fn drawn_without_style(&mut self, n: &Node, within: bool, out: &mut HashSet<NodeId>) {
         if within {
             out.insert(n.id);
         }
@@ -1971,34 +1970,8 @@ impl Writer<'_> {
             }
             _ => false,
         };
-        let mut within = within || cut;
-        if !within
-            && n.extras().graph.is_some()
-            && let Some(live) = self.graph_records(n)
-        {
-            within = true;
-            graph.get_or_insert(live);
-        }
-        for c in n.children().into_iter().flatten() {
-            self.drawn_without_style(c, within, (&mut *out, &mut *graph));
-        }
-    }
-
-    /// The objects [`Self::drawn_without_style`] finds on the layers. No symbol is defined and no copy
-    /// of a graph design taken for it: a graph with symbol instances that the reader could take for its
-    /// axis lines counts as written as its art.
-    fn layers_without_style(&mut self) -> HashSet<NodeId> {
-        let doc = self.doc;
-        let (mut found, mut graph) = (HashSet::new(), None);
-        let ahead = std::mem::replace(&mut self.symbols_ahead, false);
-        for l in &doc.layers {
-            self.drawn_without_style(l, false, (&mut found, &mut graph));
-        }
-        self.symbols_ahead = ahead;
-        if let Some(first) = graph {
-            self.designs.give_back(&first.records);
-        }
-        found
+        let within = within || cut || (n.extras().graph.is_some() && self.sure_graph(n));
+        n.children().into_iter().flatten().for_each(|c| self.drawn_without_style(c, within, out));
     }
 
     /// The comparisons of paths and type under a Warp for this file: with its artboards and the box of
@@ -2035,15 +2008,15 @@ impl Writer<'_> {
                 }
             });
         }
-        // A path on the layers of a graph written as a graph or in art cut to a clipping object takes no
-        // check.
+        // A path on the layers of a graph sure to be written as a graph or in art cut to a clipping object
+        // takes no check.
         let mut drawn_alone = HashSet::new();
         // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
         // compares it with no page: its box is on none.
         let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n) && warped_path(n)) {
-            drawn_alone = self.layers_without_style();
             doc.layers.iter().for_each(|l| {
+                self.drawn_without_style(l, false, &mut drawn_alone);
                 l.walk(&mut |n| {
                     outside.insert(n.id);
                 });
@@ -2925,8 +2898,8 @@ fn filled_even_odd(n: &Node) -> bool {
 /// Can appearance `ap` be written as a style of an object's own: fills and strokes that paint without
 /// effects of their own, and no Warp, Distort & Transform or Blur effect? Those
 /// are written only in the Graphic Styles panel's styles, apart from a Warp on an image
-/// ([`warped_image`]), a Gaussian Blur on one ([`raster_effects_image`]), and Warps and the effects of
-/// fills and strokes on a path or compound path ([`warped_path`]).
+/// ([`warped_image`]), a Gaussian Blur on one ([`raster_effects_image`]), and Warps and the effects
+/// of fills and strokes on a path or compound path ([`warped_path`]).
 fn own_style_holds(ap: &Appearance) -> bool {
     let panel_only = |e: &Effect| ["warp.", "distort.", "blur."].iter().any(|p| e.id.starts_with(p));
     ap.items.iter().filter(|i| !i.paint().is_none()).all(|i| i.effects().is_empty()) && !ap.effects.iter().any(panel_only)
@@ -2970,8 +2943,8 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// fills and strokes ([`warped_path`]), or a group with no fills or strokes of its own, with effects
 /// that move the outline only where the reader reads them ([`crate::import::parsed_moves_with`]), or
 /// an image with a style of one Warp ([`warped_image`]) or of shadows, glows, feathers and blurs
-/// ([`raster_effects_image`]) it reads on any object? The reader takes an image's Warp where
-/// it draws as its drawn look. A path or compound path keeps its own fill rule, which the reader
+/// ([`raster_effects_image`]) it reads on any object? The reader takes an image's Warp where it draws
+/// as its drawn look. A path or compound path keeps its own fill rule, which the reader
 /// takes from the object and not from the style. A group gives its Pathfinder effects no strokes that
 /// an app may leave out when it draws them again ([`may_lose_strokes`]): Divide and Outline can leave
 /// out the pieces of art with no fill, as the filter's `ExtractUnpainted` is on, the value the reader

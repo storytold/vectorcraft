@@ -79,11 +79,11 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
-    bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance, builds_faces, expand_art,
-    expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out, holds_distorted_repeater,
-    in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces, settle_object_pieces_in,
-    take_group_effects, take_live_effects, try_bake_appearance,
+    BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
+    bake_copies_again, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance,
+    builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
+    holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
+    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
@@ -117,18 +117,19 @@ pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach
 pub use placement::pinned_gradient_item;
 pub use raster::{
     GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, has_raster_effects,
-    item_effects_in, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
-    raster_effects_of, rasterize_stage, stage_maps, staged_effects, valid_stored_raster_effects, white_image_outline, without_geometry,
+    item_effects_in, members_outline, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
+    raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
     clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined,
     follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
     has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
-    needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_with_complete_graphics,
-    outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece, paint_type_piece, placed_image_group,
-    project_leaves, project_leaves_reserving, reshape, reshape_type_checked, reshape_type_with_inline_art_checked, reshape_with_complete_inlines,
-    separate_clipping_text_paint, separate_type_clip, try_separate_type_clip, try_separate_type_clip_reserving, unmark_inlines,
+    item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
+    outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
+    paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
+    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
+    try_separate_type_clip_reserving, unmark_inlines,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,

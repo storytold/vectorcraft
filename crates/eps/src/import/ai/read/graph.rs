@@ -989,8 +989,8 @@ struct Drawn {
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
-/// drawn otherwise than [`as_drawn`], a path has an effect, or a series a customization paints (`painted`) has a
-/// stroke that isn't as [`drawn_line_style`] says or copies of a design.
+/// drawn otherwise than [`as_drawn`], a path has an effect, or a series a customization paints (`painted`)
+/// has a stroke that isn't as [`drawn_line_style`] says or copies of a design.
 fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {

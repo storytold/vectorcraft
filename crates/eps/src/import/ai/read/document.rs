@@ -1048,10 +1048,11 @@ impl Reader<'_> {
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope, no stroke with aligned dashes or a centered width
 /// array, no Transform's copies, no colors and no group with drawn looks put back in it against a
-/// drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
-/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`]), which are the
-/// layers' reader's, and works out no geometry effect for one. It reads no placed PDF in a symbol.
+/// drawn look, and it finds no area that a compound path with type clips to, so it spends none of the
+/// import's checks ([`super::MAX_CHECKED`], [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`],
+/// [`super::super::brush::MAX_LOOK_COMPARISONS`], [`super::member_looks::MAX_WORK`],
+/// [`super::containers::MAX_TYPE_CUT_WORK`]), which are the layers' reader's, and works out no geometry
+/// effect for one. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     r.make_no_checks();
@@ -1399,7 +1400,8 @@ impl<'a> Reader<'a> {
                 // An image's alpha channel is its opacity mask already: that mask's art takes this one,
                 // so both cover the image.
                 let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
-                if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
+                let parts_take_mask = self.parts_take_mask(&value);
+                if let Some(n) = self.last_object().filter(|n| !parts_take_mask && !matches!(n.kind, NodeKind::Layer { .. })) {
                     {
                         let mut extras = n.extras_mut();
                         match &mut extras.mask {
@@ -1408,7 +1410,7 @@ impl<'a> Reader<'a> {
                         }
                     }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
-                } else if !on("Disabled") {
+                } else if !on("Disabled") && !parts_take_mask {
                     self.unreadable("opacity masks without an owning object", false);
                 }
                 // What the art doesn't read matters only when the mask shapes what shows.

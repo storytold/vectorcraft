@@ -71,10 +71,10 @@ pub(super) const MAX_PENDING: usize = 64;
 /// The most envelopes, images and text objects with a Warp, and paths with a Warp or an effect on a
 /// fill or stroke, one import draws to check; more keep their drawn art.
 pub(crate) const MAX_CHECKED: usize = 256;
-/// The most comparisons with pages those checks make in one import, one for each page an object
-/// is on ([`drawn_alike`]); an object that needs more keeps its drawn art. The checks of
-/// [`MAX_DASH_CHECKS`] on type in opacity masks have as many of their own.
-pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
+/// The most comparisons with pages those checks, and those of [`MAX_DASH_CHECKS`] on type in opacity
+/// masks, make in one import, one for each page an object is on ([`drawn_alike`]); an object that
+/// needs more keeps its drawn art.
+pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
@@ -1008,8 +1008,8 @@ const TYPE_SHARES: (f64, f64) = (MAX_DIFFERENCE / 4.0, MAX_SOLID_DIFFERENCE / 4.
 /// The differences from their drawn art that the live envelopes, the warped type and the type with
 /// dashes aligned to corners in opacity masks of one import may add up to on each page the art may be
 /// compared with, as shares of that page drawn as the page check draws it: half of what that check
-/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to three quarters where type takes the
-/// shares kept for warped type ([`TYPE_SHARES`]), so they never make the file open from its PDF part
+/// allows ([`MAX_DIFFERENCE`], [`MAX_SOLID_DIFFERENCE`]), or up to three quarters where warped type
+/// takes the shares kept for it ([`TYPE_SHARES`]), so they never make the file open from its PDF part
 /// instead. Each page has its own share.
 #[derive(Clone, Debug)]
 pub(crate) struct Spent {
@@ -1639,8 +1639,6 @@ impl WarpedType {
         if dashed.is_empty() {
             return settled;
         }
-        // These checks have as many comparisons with pages as all the others ([`MAX_PAGE_COMPARISONS`]).
-        self.spent.compared = 0;
         let mut shown = BTreeSet::new();
         doc.layers.iter().for_each(|l| collect_shown(l, &mut shown));
         // What isn't among the layers' objects is in masks, and so are its look and the group of both.
@@ -2867,7 +2865,6 @@ mod tests {
 
     /// Type in a mask that shows takes the place of its look only within the share of the page that
     /// differences may take, which the comparison with the page sees. A hidden object's mask isn't there.
-    /// The comparisons with pages made before it leave it its own.
     #[test]
     fn type_with_aligned_dashes_in_a_mask_stays_within_the_share_of_the_page() {
         for (visible, spent_up, live) in [(true, false, true), (true, true, false), (false, true, true)] {
@@ -2876,7 +2873,6 @@ mod tests {
             let text = both[1].id;
             let page = both[0].visual_bounds().unwrap().inflate(200.0, 200.0);
             warped.pages = vec![page];
-            warped.spent.compared = MAX_PAGE_COMPARISONS;
             if spent_up {
                 warped.spent.set(page, MAX_DIFFERENCE, MAX_SOLID_DIFFERENCE);
             }

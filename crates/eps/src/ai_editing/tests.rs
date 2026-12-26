@@ -14,6 +14,7 @@ use super::*;
 
 mod copies;
 mod on_path;
+mod read_symbols;
 mod v14;
 mod v15_v16;
 
@@ -2535,9 +2536,9 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
-/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance in the
-/// editing data, as on the pages, and both keep the art of their template sublayers. An instance on its
-/// own that no effect reads makes no copy.
+/// A symbol that an effect on one instance reads and a repeat places has a copy for that instance while
+/// the editing data is baked, as on the pages, and both keep the art of their template sublayers. An
+/// instance on its own that no effect reads makes no copy.
 #[test]
 fn a_symbol_read_by_one_instance_has_a_copy_that_keeps_its_template_art() {
     let mut doc = Document::new(100.0, 80.0);
@@ -12998,7 +12999,7 @@ fn envelopes_of_type_written_as_their_art_take_no_check_from_warped_type() {
 
 /// An envelope in art that a scaled symbol instance is written as is compared with every artboard
 /// it is on, also where a clipping path in the symbol leaves only a corner of it off them all. With
-/// 16 artboards, 64 such envelopes take all 1,024 comparisons, so type with a Warp is written as its
+/// 16 artboards, 128 such envelopes take all 2,048 comparisons, so type with a Warp is written as its
 /// outlines, with the warning, instead of opening as them without one. Whole envelopes that lie off
 /// the artboards leave it their comparisons.
 #[test]
@@ -13006,7 +13007,7 @@ fn clipped_envelopes_of_scaled_instances_keep_their_comparisons_with_artboards()
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
     let points = [(30.0, 0.0), (410.0, 0.0), (30.0, 410.0), (410.0, 410.0)].map(kurbo::Point::from).to_vec();
     let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
-    let many = crate::import::ENVELOPE_CHECKS / 4;
+    let many = crate::import::ENVELOPE_CHECKS / 2;
     for (instances, clip, stays) in [(1, true, true), (many, true, false), (many, false, true)] {
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..16 {
@@ -13043,7 +13044,7 @@ fn clipped_envelopes_of_scaled_instances_keep_their_comparisons_with_artboards()
 }
 
 /// A clipping path that cuts only an envelope the reader doesn't open live, as its type has text wrap
-/// options, leaves the envelopes beside it on the artboards they lie on: 64 of them, off all 16
+/// options, leaves the envelopes beside it on the artboards they lie on: 128 of them, off all 16
 /// artboards, leave type with a Warp its comparisons.
 #[test]
 fn a_clipped_envelope_written_as_its_art_takes_no_comparisons_from_warped_type() {
@@ -13067,7 +13068,7 @@ fn a_clipped_envelope_written_as_its_art_takes_no_comparisons_from_warped_type()
     let live = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
     let art = Node::group(doc.alloc_id(), vec![Arc::new(clipped), Arc::new(live)]);
     doc.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(art) });
-    for _ in 0..crate::import::ENVELOPE_CHECKS / 4 {
+    for _ in 0..crate::import::ENVELOPE_CHECKS / 2 {
         let n = instance(&mut doc, "Bent", Affine::translate((10.0, 205.0)) * Affine::scale(0.5));
         put(&mut doc, n);
     }
@@ -13079,7 +13080,7 @@ fn a_clipped_envelope_written_as_its_art_takes_no_comparisons_from_warped_type()
 }
 
 /// The copy without 9-slice guides of a placed document's symbol is defined only where art shows it.
-/// The 52 envelopes of a copy that nothing shows leave type with a Warp its comparisons with ten
+/// The 103 envelopes of a copy that nothing shows leave type with a Warp its comparisons with ten
 /// artboards; those of a copy an instance shows take them, with the symbol's own.
 #[test]
 fn only_shown_copies_of_placed_symbols_take_comparisons_from_warped_type() {
@@ -13089,7 +13090,7 @@ fn only_shown_copies_of_placed_symbols_take_comparisons_from_warped_type() {
     let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
     let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
     let mut linked = Document::new(200.0, 100.0);
-    let envelopes = (0..52).map(|_| Arc::new(envelope_node(&mut linked, kind.clone(), 50.0, false, EnvelopeOptions::NEW))).collect();
+    let envelopes = (0..103).map(|_| Arc::new(envelope_node(&mut linked, kind.clone(), 50.0, false, EnvelopeOptions::NEW))).collect();
     let panel = Node::group(linked.alloc_id(), envelopes);
     linked.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(panel) });
     linked.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
@@ -17972,8 +17973,8 @@ fn weighing_paths_with_gradients_works_out_no_effects() {
 /// artboard.
 #[test]
 fn warped_paths_in_masks_leave_what_they_dont_use_to_type() {
-    // 64 paths compared with each of 16 artboards would take all 1,024 comparisons.
-    let cases = [("a pattern", crate::import::ENVELOPE_CHECKS, 1), ("a symbol", 64, 16), ("a layer", 64, 16)];
+    // 128 paths compared with each of 16 artboards would take all 2,048 comparisons.
+    let cases = [("a pattern", crate::import::ENVELOPE_CHECKS, 1), ("a symbol", 128, 16), ("a layer", 128, 16)];
     for (what, paths, boards) in cases {
         let mut doc = Document::new(200.0, 100.0);
         for i in 1..boards {
@@ -24496,8 +24497,8 @@ fn objects_with_crop_marks_keep_their_variables() {
 }
 
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
-/// the object limit, keeps its visibility variable only: its graph variable is left out with the
-/// warning, and the reader isn't given a binding it can't make.
+/// the object limit, stays bound to its visibility variable only: its binding to the graph variable
+/// is left out with the warning, so the reader isn't given a binding it can't make.
 #[test]
 fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
     use crate::ai_graph::sample;
@@ -24506,10 +24507,14 @@ fn a_bound_graph_written_as_its_art_loses_its_graph_variable() {
         // The visibility variable's binding.
         assert_eq!(String::from_utf8_lossy(&out.program).matches("/XMLUIDREF").count(), 1);
     };
-    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Pie)));
-    left_out(&export_ai_editing(&doc, &opts()).unwrap());
+    // A graph type the records have no code for.
+    let doc = bound_graph(sample::document(sample::spec(vectorcraft_doc::GraphKind::Radar)));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
+    left_out(&out);
     let back = read_back(&doc);
-    assert_eq!(back.variables.objects_of("show").len(), 1);
+    let art = back.layers[0].children().unwrap()[0].id;
+    assert_eq!(back.variables.objects_of("show"), [art], "the group of the graph's art");
     assert!(back.variables.objects_of("chart").is_empty());
     assert_eq!(library_notes(&doc), Vec::<String>::new());
 
@@ -27988,9 +27993,10 @@ fn a_graph_with_painted_axis_lines_in_a_see_through_group_is_written_as_its_art(
     assert_eq!(faded, 1, "the group of the axis lines");
 }
 
-/// Type with a stroke of its own in a graph is written as its outlines, and those of an E are level and
+/// Type with a stroke of its own in a live graph is written as its outlines, and those of an E are level and
 /// upright lines, as axis lines are: the reader would find two strokes for painted axis lines, so the graph
-/// is written as its art. The outlines of an O are curves, and the graph stays live.
+/// gets no records and is written as its art from the start, where the E stays type with its stroke. The
+/// outlines of an O are curves, and the graph stays live.
 #[test]
 fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_reads_back_so() {
     use crate::ai_graph::sample;
@@ -28001,10 +28007,25 @@ fn a_graph_with_painted_axis_lines_beside_stroked_type_is_live_only_when_it_read
         let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
         doc.insert(Some(axes), usize::MAX, n).unwrap();
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{text}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::TYPE), live, "{text}: {:?}", out.warnings);
         assert_eq!(out.warnings.iter().any(|w| w == writer::GRAPHS), !live, "{text}: {:?}", out.warnings);
         assert_eq!(program(&doc).contains("%_Gs"), live, "{text}");
-        assert_eq!(sample::graphs(&read_back(&doc)).len(), usize::from(live), "{text}");
+        let read = read_back(&doc);
+        assert_eq!(sample::graphs(&read).len(), usize::from(live), "{text}");
+        // The strokes of each type object with the text.
+        let mut typed = vec![];
+        read.walk(|n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            if t.runs.iter().map(|r| r.text.as_str()).collect::<String>() == text {
+                let strokes = n.appearance.items.iter().filter_map(|i| match i {
+                    AppearanceItem::Stroke(s) if s.visible => Some((s.paint.clone(), s.width)),
+                    _ => None,
+                });
+                typed.push(strokes.collect::<Vec<_>>());
+            }
+        });
+        let expected = if live { vec![] } else { vec![vec![(solid(Color::BLACK), 1.0)]] };
+        assert_eq!(typed, expected, "{text}: type with its stroke");
     }
 }
 
