@@ -11,6 +11,9 @@
 //! keeping its spot inks when Preserve Spot Colors applies ([`spots`]). Expand Appearance makes
 //! its images with the same helpers.
 //!
+//! In a CMYK document, images in the document's color model hold the ink amounts of the art, with
+//! its coverage in an opacity mask ([`inks`]). SVG files and Windows metafiles hold RGB images.
+//!
 //! SVG has filters for shadows, glows, blurs and feathers but none for the Photoshop-style
 //! effects (Radial Blur, Unsharp Mask…) or Rasterize. Darkness shadows also need rendered images
 //! when source colors or gradients cannot be represented by an RGB component-transfer filter.
@@ -27,7 +30,8 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask, RasterColorModel,
+    StrokeLayer,
 };
 pub(crate) use vectorcraft_engine_art::clip_group;
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
@@ -36,10 +40,12 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
+mod inks;
 mod masks;
 mod report;
 mod shadow_cache;
 mod spots;
+pub(super) use inks::InkPixels;
 use report::FlattenReport;
 use shadow_cache::ShadowCache;
 
@@ -151,9 +157,61 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(settings_json(&s.doc()?.doc))
 }
 
-/// Render `nodes` alone over transparency with the anti-aliasing and the kinds of art that `how`
-/// asks for: (premultiplied pixels, width, height). Templates are left out.
-fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, how: RenderOptions) -> vectorcraft_render::Rendered {
+/// How the images of raster effects are stored.
+#[derive(Clone, Copy)]
+pub(crate) struct Stored {
+    /// The zlib effort of their PNGs.
+    png: PngCompression,
+    /// In a CMYK document, images in the document's color model hold ink amounts
+    /// ([`inks::holds_inks`]) instead of RGB pixels.
+    inks: bool,
+}
+
+impl Default for Stored {
+    fn default() -> Self {
+        Self { png: PngCompression::default(), inks: true }
+    }
+}
+
+/// Render `node` alone over transparency with the anti-aliasing and the kinds of art that `how`
+/// asks for: premultiplied pixels. Templates are left out.
+fn render(doc: &mut Document, node: Node, region: Rect, scale: f64, how: RenderOptions) -> vectorcraft_render::Rendered {
+    render_with(doc, node, how, |r, doc, opts| r.render_region_with(doc, region, scale, opts))
+}
+
+/// [`render`] in a CMYK document, with the ink amounts of the pixels; `None` when they are not drawn
+/// by ink.
+fn render_inks(doc: &mut Document, node: Node, region: Rect, scale: f64, how: RenderOptions) -> Option<Inked> {
+    let drawn = render_with(doc, node, how, |r, doc, opts| r.render_region_sample(doc, region, scale, opts));
+    let alpha = drawn.display.pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
+    Some(Inked { width: drawn.display.width, height: drawn.display.height, inks: drawn.inks?, alpha })
+}
+
+/// What [`render_inks`] draws.
+struct Inked {
+    width: u32,
+    height: u32,
+    /// C, M, Y and K bytes, as much of each as the coverage carries.
+    inks: Vec<u8>,
+    alpha: Vec<u8>,
+}
+
+impl Inked {
+    /// The pixels as `look`, the raster effects settings of their document, finishes them.
+    fn finished(mut self, look: &vectorcraft_doc::RasterEffectsSettings) -> InkPixels {
+        look.finish_coverage(&mut self.alpha);
+        InkPixels::new(self.width, self.height, self.inks, self.alpha)
+    }
+}
+
+/// What `draw` returns for a renderer, `doc` with `node` as its only art and the options raster
+/// effect images are drawn with, `how` among them.
+fn render_with<R>(
+    doc: &mut Document,
+    node: Node,
+    how: RenderOptions,
+    draw: impl FnOnce(&mut vectorcraft_render::Renderer, &Document, &RenderOptions) -> R,
+) -> R {
     struct RestoreLayers<'a> {
         doc: &'a mut Document,
         original: Vec<Arc<Node>>,
@@ -167,7 +225,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, how: R
 
     let mut layer = Node::layer(NodeId(u64::MAX), "raster", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(ch) = layer.children_mut() {
-        *ch = nodes.into_iter().map(Arc::new).collect();
+        *ch = vec![Arc::new(node)];
     }
     // Keep the same resource tables, including images made by earlier effects, without
     // copying them for each render. Restore the original layers even if rendering unwinds.
@@ -177,7 +235,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, how: R
     r.threads = 0;
     // Art Optimized is supersampled, as in exports: shapes meeting edge to edge leave no seam.
     let opts = RenderOptions { skip_templates: true, supersample: true, rasterize_bands: true, ..how };
-    r.render_region_with(scoped.doc, region, scale, &opts)
+    draw(&mut r, scoped.doc, &opts)
 }
 
 /// The note for an image that couldn't be decoded and drew nothing.
@@ -330,10 +388,11 @@ thread_local! {
 /// own, its members' and its fills' and strokes' raster effects included). The document's raster
 /// effects settings add room around it and finish its pixels.
 /// `None` when it paints nothing, when the area it covers overflows `f64` or the scale is not
-/// positive, or when its PNG can't be encoded. Art that keeps the spot inks it is painted with
-/// makes a group of images ([`spots::group`]).
-pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64, compression: PngCompression) -> Option<Node> {
-    effect_image_with_cache(out, whole, holds, scale, compression, None, None)
+/// positive, or when its pixels can't be encoded. Art that keeps the spot inks it is painted with
+/// makes a group of images ([`spots::group`]). With the ink amounts of a CMYK document, a
+/// see-through image has an opacity mask; the image of [`Holds::Everything`] is then in a group.
+pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64, stored: Stored) -> Option<Node> {
+    effect_image_with_cache(out, whole, holds, scale, stored, None, None)
 }
 
 /// [`effect_image`] with the kept images of shadows, for a job that prints the spot inks of
@@ -343,13 +402,13 @@ fn effect_image_with_cache(
     whole: &Node,
     holds: Holds,
     scale: f64,
-    compression: PngCompression,
+    stored: Stored,
     cache: Option<&mut ShadowCache>,
     spot_plates: Option<&BTreeSet<String>>,
 ) -> Option<Node> {
     debug_assert!(cache.is_none() || matches!(holds, Holds::Shadows));
     let (region, scale) = effect_region(out, whole, scale)?;
-    let key = cache.as_ref().and_then(|cache| cache.key(out, whole, region, scale, compression));
+    let key = cache.as_ref().and_then(|cache| cache.key(out, whole, region, scale, stored.png));
     if let Some((cache, key)) = cache.as_ref().zip(key.as_ref())
         && let Some((blob, size)) = cache.get(key)
     {
@@ -358,31 +417,41 @@ fn effect_image_with_cache(
     let look = out.raster_effects.clone();
     // Anti-alias off: hard edges (the effects themselves stay smooth).
     let anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
+    let ink_amounts = stored.inks && inks::holds_inks(out);
     if matches!(holds, Holds::Everything)
         && let Some(found) = spots::Spots::for_plates(out, whole, spot_plates)
-        && let Some(images) = effect_images_in_spots(out, whole, &found, region, scale, anti_alias)
+        && let Some(images) = effect_images_in_spots(out, whole, &found, region, scale, anti_alias, ink_amounts)
     {
         return Some(images);
     }
+    let shadows_only = matches!(holds, Holds::Shadows);
     #[cfg(test)]
-    if matches!(holds, Holds::Shadows) {
+    if shadows_only {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let shadows_only = matches!(holds, Holds::Shadows);
-    let mut img = render(out, vec![whole.clone()], region, scale, RenderOptions { anti_alias, shadows_only, ..Default::default() });
-    if let Holds::Around(bare) = holds {
-        let obj = render(out, vec![bare.clone()], region, scale, RenderOptions { anti_alias, ..Default::default() });
-        for (px, o) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(obj.pixels.as_chunks::<4>().0) {
-            let keep = 1.0 - o[3] as f32 / 255.0;
-            for c in px.iter_mut() {
-                *c = (*c as f32 * keep).round() as u8;
-            }
+    let around = if let Holds::Around(bare) = holds { Some(bare) } else { None };
+    // The coverage of the art that the image leaves out.
+    let covered = |out: &mut Document| {
+        around.map(|bare| render(out, bare.clone(), region, scale, RenderOptions { anti_alias, ..Default::default() }).pixels)
+    };
+    let how = RenderOptions { anti_alias, shadows_only, ..Default::default() };
+    if ink_amounts {
+        let mut px = render_inks(out, whole.clone(), region, scale, how)?;
+        if let Some(art) = covered(out) {
+            knock_out::<4>(&mut px.inks, &art);
+            knock_out::<1>(&mut px.alpha, &art);
         }
+        let image = ink_node(out, &px.finished(&look), stored.png, region, scale)?;
+        // The object that the image replaces keeps an opacity mask of its own.
+        return Some(if matches!(holds, Holds::Everything) { nest_masked(out, image) } else { image });
+    }
+    let mut img = render(out, whole.clone(), region, scale, how);
+    if let Some(art) = covered(out) {
+        knock_out::<4>(&mut img.pixels, &art);
     }
     // Document Raster Effects Settings: colour model, background.
     look.finish_pixels(&mut img.pixels);
-    // Limit fast compression to small effect images, where it shortens the whole PDF save.
-    let compression = if compression == PngCompression::Fast && img.pixels.len() > 16 * 1024 { PngCompression::Default } else { compression };
+    let compression = png_compression(stored.png, img.pixels.len());
     // Can't encode: keep the object as it is (vector, effects ignored) rather than fail the export.
     let blob = ImageBlob::png(img.to_png_with(compression).ok()?);
     let size = (img.width, img.height);
@@ -392,25 +461,80 @@ fn effect_image_with_cache(
     Some(effect_node(out, blob, size, region, scale))
 }
 
-/// The images [`effect_image`] makes of `whole` over `region`, keeping the spot inks `found` in it;
-/// `None` when an image can't be made.
-fn effect_images_in_spots(out: &mut Document, whole: &Node, found: &spots::Spots, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
+/// Limit fast compression to small effect images (`bytes` of pixels), where it shortens the whole
+/// PDF save.
+fn png_compression(asked: PngCompression, bytes: usize) -> PngCompression {
+    if asked == PngCompression::Fast && bytes > 16 * 1024 { PngCompression::Default } else { asked }
+}
+
+/// Scale the `N` samples of each of `pixels` by what `art`, premultiplied RGBA8, leaves uncovered of
+/// the pixel.
+fn knock_out<const N: usize>(pixels: &mut [u8], art: &[u8]) {
+    for (px, o) in pixels.as_chunks_mut::<N>().0.iter_mut().zip(art.as_chunks::<4>().0) {
+        let keep = 1.0 - f32::from(o[3]) / 255.0;
+        for c in px.iter_mut() {
+            *c = (f32::from(*c) * keep).round() as u8;
+        }
+    }
+}
+
+/// The image node of `out` that shows the ink amounts `px` over `region`, `scale` pixels a point,
+/// with an opacity mask of their coverage when they are see-through; `None` when an image can't be
+/// made.
+fn ink_node(out: &mut Document, px: &InkPixels, png: PngCompression, region: Rect, scale: f64) -> Option<Node> {
+    let blob = px.image()?;
+    let mask = px.mask(png_compression(png, px.alpha().len())).ok()?;
+    let mut image = effect_node(out, blob, px.size(), region, scale);
+    if let Some(mask) = mask {
+        let art = effect_node(out, ImageBlob::png(mask), px.size(), region, scale);
+        image.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    }
+    Some(image)
+}
+
+/// `image` in a group when it has an opacity mask, so that an object can take the place of the
+/// group's members and keep a mask of its own ([`replace_with_image`]).
+fn nest_masked(d: &mut Document, image: Node) -> Node {
+    if image.extras().mask.is_none() {
+        return image;
+    }
+    Node::group(d.alloc_id(), vec![Arc::new(image)])
+}
+
+/// The images [`effect_image`] makes of `whole` over `region`, keeping the spot inks `found` in it,
+/// the process colors as ink amounts with `ink_amounts`; `None` when an image can't be made.
+fn effect_images_in_spots(
+    out: &mut Document,
+    whole: &Node,
+    found: &spots::Spots,
+    region: Rect,
+    scale: f64,
+    anti_alias: AntiAlias,
+    ink_amounts: bool,
+) -> Option<Node> {
     // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
     // colors are, so each plate and the process image sample the same art.
     let fine_images = out.color_mode == ColorMode::Cmyk;
     let how = RenderOptions { anti_alias, fine_images, overprint_preview: found.overprints(), ..Default::default() };
-    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, vec![art], region, scale, how.clone());
+    let raster = |(mut doc, art): (Document, Node)| render(&mut doc, art, region, scale, how.clone());
     let mut plates = vec![];
     for ink in found.inks() {
         // A cancelled export drops the result.
         vectorcraft_doc::cancel::check().ok()?;
         plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink)).pixels)));
     }
-    let mut process = raster(found.process(out, whole));
-    out.raster_effects.finish_pixels(&mut process.pixels);
-    let size = (process.width, process.height);
+    let (mut doc, art) = found.process(out, whole);
+    let (process, size) = if ink_amounts {
+        let px = render_inks(&mut doc, art, region, scale, how.clone())?.finished(&out.raster_effects);
+        let size = px.size();
+        (spots::Process::Inks(px), size)
+    } else {
+        let mut px = raster((doc, art));
+        out.raster_effects.finish_pixels(&mut px.pixels);
+        (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
+    };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    spots::group(out, (&process.to_straight(), process.width), plates, found.keeps_process(), &place)
+    spots::group(out, &process, plates, found.keeps_process(), &place)
 }
 
 /// The image node of `out` that shows `blob`, `width` × `height` pixels of raster effects over
@@ -494,7 +618,7 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 /// The images of the shadows and outer glows of `n`, one per blend mode they use (in the order
 /// the modes first come), each composited with its mode: rendered alone, over nothing, they can't
 /// blend with the art below the object, so the image does.
-fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: Option<&mut ShadowCache>) -> Option<Vec<Node>> {
+fn below_images(d: &mut Document, n: &Node, stored: Stored, cache: Option<&mut ShadowCache>) -> Option<Vec<Node>> {
     let mut modes: Vec<BlendMode> = vec![];
     for mode in raster_fx(n).iter().filter_map(RasterFx::mode) {
         if !modes.contains(&mode) {
@@ -502,7 +626,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
         }
     }
     if modes.len() < 2 {
-        let mut image = raster_image_with_compression(d, n, true, false, compression, cache, None)?;
+        let mut image = raster_image_as(d, n, true, false, stored, cache, None)?;
         image.blend = modes.first().copied().unwrap_or_default();
         return Some(vec![image]);
     }
@@ -511,7 +635,7 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
         .map(|mode| {
             let mut only = n.clone();
             retain_effects(&mut only, false, &|e| effect_mode(e).is_none_or(|m| m == mode));
-            let mut image = raster_image_with_compression(d, &only, true, false, compression, None, None)?;
+            let mut image = raster_image_as(d, &only, true, false, stored, None, None)?;
             image.blend = mode;
             Some(image)
         })
@@ -526,21 +650,22 @@ fn below_images(d: &mut Document, n: &Node, compression: PngCompression, cache: 
 /// image leaves out its members' raster effects (they get images of their own), though its shadows
 /// and glows fall from what those effects paint too, as on the canvas ([`effect_art`]).
 pub(crate) fn raster_image(d: &mut Document, n: &Node, below: bool, members: bool) -> Option<Node> {
-    raster_image_with_compression(d, n, below, members, PngCompression::default(), None, None)
+    raster_image_as(d, n, below, members, Stored::default(), None, None)
 }
 
-fn raster_image_with_compression(
+/// [`raster_image`] stored as `stored` says.
+fn raster_image_as(
     d: &mut Document,
     n: &Node,
     below: bool,
     members: bool,
-    compression: PngCompression,
+    stored: Stored,
     cache: Option<&mut ShadowCache>,
     report: Option<&mut FlattenReport>,
 ) -> Option<Node> {
     use effects::stroke::{record_raster_lobe_fallback, tracks_raster_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
 
-    let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache, report);
+    let make = |d: &mut Document| make_raster_image(d, n, below, members, stored, cache, report);
     let make = |d: &mut Document| {
         if !vectorcraft_render::tracks_band_fallback_images() {
             return make(d);
@@ -590,18 +715,18 @@ fn make_raster_image(
     n: &Node,
     below: bool,
     members: bool,
-    compression: PngCompression,
+    stored: Stored,
     cache: Option<&mut ShadowCache>,
     mut report: Option<&mut FlattenReport>,
 ) -> Option<Node> {
-    if !below && let Some(image) = rasterize_effect_image(d, n, report.as_deref_mut()) {
+    if !below && let Some(image) = rasterize_effect_image(d, n, stored.inks, report.as_deref_mut()) {
         return Some(image);
     }
     let whole = effect_art(n, below, members);
     let scale = image_scale(d, n);
     if !below {
         let spot_plates = report.as_deref().map(|r| &r.spot_plates);
-        let image = effect_image_with_cache(d, &whole, Holds::Everything, scale, compression, None, spot_plates)?;
+        let image = effect_image_with_cache(d, &whole, Holds::Everything, scale, stored, None, spot_plates)?;
         if let Some(report) = report {
             report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
         }
@@ -609,11 +734,11 @@ fn make_raster_image(
     }
     if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
         let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
-        return effect_image_with_cache(d, &whole, Holds::Shadows, scale, compression, cache, None);
+        return effect_image_with_cache(d, &whole, Holds::Shadows, scale, stored, cache, None);
     }
     let mut bare = whole.clone();
     strip_raster(&mut bare, false);
-    effect_image(d, &whole, Holds::Around(&bare), scale, compression)
+    effect_image(d, &whole, Holds::Around(&bare), scale, stored)
 }
 
 /// The art [`raster_image`] renders the raster effects of `n` from with `below` and `members`:
@@ -645,9 +770,18 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 }
 
 /// The most images [`raster_image`] makes of the raster effects of `n` in `d` with `below` and
-/// `members`: one, or the images that keep its spot inks ([`spots::Spots::images`]).
+/// `members`: one, two when it holds ink amounts and can need an opacity mask, or the images that
+/// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
-    if below { 1 } else { spots::Spots::of(d, &effect_art(n, below, members)).map_or(1, |s| s.images()) }
+    if !below && let Some(spots) = spots::Spots::of(d, &effect_art(n, below, members)) {
+        return spots.images();
+    }
+    let masked = d.color_mode == ColorMode::Cmyk
+        && match (!below).then(|| rasterize_effect_size(d, n)).flatten() {
+            Some((r, _)) => r.color_model == RasterColorModel::Document && !r.white,
+            None => inks::can_need_mask(d),
+        };
+    1 + u32::from(masked)
 }
 
 /// The images [`raster_image`] made in `n`: those it shows, an opacity mask's included, each once.
@@ -671,29 +805,29 @@ pub(crate) fn images_made(n: &Node) -> u32 {
 /// art of the object's own Rasterize effect when that is its only one ([`rasterize_effect_image`]);
 /// 0 when it paints nothing.
 pub(crate) fn raster_pixels(d: &Document, n: &Node, below: bool, members: bool) -> u64 {
-    if !below && let Some((mut art, r, _)) = rasterize_effect_art(d, n) {
-        // Measured as Object › Rasterize measures it, hidden art as if shown.
-        art.visible = true;
-        if draws_view_items_alone(d, &art) {
-            return 0;
-        }
-        let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
-        let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
-        let size = vectorcraft_render::rasterize_bounds(d, &art).map(|b| {
-            let b = b.inflate(r.add_around, r.add_around);
-            (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale))
-        });
-        // Past Object › Rasterize's limits that image is not made, and the effect's image is.
-        if let Some((w, h)) = size
-            && w * h <= super::menucmds::MAX_PIXELS
-            && w <= side
-            && h <= side
-        {
-            return (w * h) as u64;
-        }
+    if !below && let Some((_, pixels)) = rasterize_effect_size(d, n) {
+        return pixels;
     }
     effect_region(d, &effect_art(n, below, members), image_scale(d, n))
         .map_or(0, |(r, scale)| ((r.width() * scale).round() * (r.height() * scale).round()) as u64)
+}
+
+/// The options and the pixels of the image that [`rasterize_effect_image`] makes of `n`: 0 pixels
+/// when `n` draws only guides and template layers. `None` when [`effect_image`] makes the image of
+/// `n`, because `n` has other raster effects or is past the limits of Object › Rasterize, and when `n`
+/// paints nothing.
+fn rasterize_effect_size(d: &Document, n: &Node) -> Option<(effects::Rasterize, u64)> {
+    let (mut art, r, _) = rasterize_effect_art(d, n)?;
+    // Measured as Object › Rasterize measures it, hidden art as if shown.
+    art.visible = true;
+    if draws_view_items_alone(d, &art) {
+        return Some((r, 0));
+    }
+    let scale = r.ppi.unwrap_or(d.raster_effects_ppi) / 72.0;
+    let side = f64::from(vectorcraft_render::MAX_RASTER_SIDE);
+    let b = vectorcraft_render::rasterize_bounds(d, &art)?.inflate(r.add_around, r.add_around);
+    let (w, h) = (effects::Rasterize::whole_pixels(b.width() * scale), effects::Rasterize::whole_pixels(b.height() * scale));
+    (w * h <= super::menucmds::MAX_PIXELS && w <= side && h <= side).then_some((r, (w * h) as u64))
 }
 
 /// Does `whole` draw only guides and template layers, which an image of it leaves out? The dots that an
@@ -713,8 +847,10 @@ fn draws_view_items_alone(d: &Document, whole: &Node) -> bool {
 /// draws it: with copies, a group of the placements with the lowest first. A Rasterize effect right
 /// after such Transform effects makes its image of what they place. An empty group when `n`
 /// holds only guides and template layers, which no image shows. `None` otherwise, when
-/// those Transform effects flatten every placement, or when the image can't be made.
-fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut FlattenReport>) -> Option<Node> {
+/// those Transform effects flatten every placement, or when the image can't be made. With
+/// `ink_amounts`, images in the document's color model hold the inks of a CMYK document, a
+/// see-through one in a group with its opacity mask.
+fn rasterize_effect_image(d: &mut Document, n: &Node, ink_amounts: bool, report: Option<&mut FlattenReport>) -> Option<Node> {
     let (whole, r, maps) = rasterize_effect_art(d, n)?;
     if draws_view_items_alone(d, &whole) {
         return Some(Node::group(d.alloc_id(), vec![]));
@@ -727,11 +863,13 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
         "clippingMask": r.clipping_mask,
         "addAround": r.add_around,
     });
-    // The process-color fallback stays RGB, as the object keeps its own opacity mask and the
-    // image's transparency would need one too; upgrade when CMYK images carry alpha.
-    let mut image = match rasterize_in_spots(d, &whole, &p, report.as_deref().map(|r| &r.spot_plates)) {
+    let mut image = match rasterize_in_spots(d, &whole, &p, ink_amounts, report.as_deref().map(|r| &r.spot_plates)) {
         Some(image) => image,
-        None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false, false).ok()?.into_node(d),
+        None => {
+            let image = super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", ink_amounts, false, false).ok()?.into_node(d);
+            // The object that the image replaces keeps an opacity mask of its own.
+            nest_masked(d, image)
+        }
     };
     let image = match maps.as_deref() {
         None => image,
@@ -761,8 +899,9 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
 
 /// The images Effect › Rasterize makes of `whole` with the params `p`, keeping the spot inks it is
 /// painted with ([`spots::group`]), for a job that prints those of `spot_plates` on plates of their
-/// own; `None` when it keeps none, or an image can't be made.
-fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, spot_plates: Option<&BTreeSet<String>>) -> Option<Node> {
+/// own, and the process colors as ink amounts in a CMYK document with `ink_amounts`; `None` when it
+/// keeps none, or an image can't be made.
+fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bool, spot_plates: Option<&BTreeSet<String>>) -> Option<Node> {
     if p["colorModel"] != RasterColorModel::Document.id() {
         return None;
     }
@@ -770,7 +909,7 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, spot_plates: Op
     // As in `effect_images_in_spots`: the plates sample the art as the process image does.
     let (fine, overprints) = (d.color_mode == ColorMode::Cmyk, found.overprints());
     let raster = |(doc, art): (Document, Node), p: &Value| {
-        super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false, fine, overprints).ok()
+        super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", ink_amounts, fine, overprints).ok()
     };
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
@@ -782,13 +921,18 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, spot_plates: Op
         plates.push((ink.to_string(), cover));
     }
     let process = raster(found.process(d, whole), p)?;
-    let (width, _, pixels) = process.blob.rgba()?;
+    let pixels = if process.blob.is_cmyk() {
+        spots::Process::Inks(InkPixels::read(&process.blob, process.alpha.as_deref())?)
+    } else {
+        let (width, _, pixels) = process.blob.rgba()?;
+        spots::Process::Rgba(pixels, width)
+    };
     let place = |d: &mut Document, blob: ImageBlob| {
         let mut image = process.clone();
-        image.blob = blob;
+        (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
-    spots::group(d, (&pixels, width), plates, found.keeps_process(), &place)
+    spots::group(d, &pixels, plates, found.keeps_process(), &place)
 }
 
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
@@ -1240,7 +1384,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let mut v = n.clone();
     strip_raster(&mut v, false);
     let mut m = if below {
-        let images = below_images(out, n, report.png_compression, report.shadow_cache.as_mut())?;
+        let images = below_images(out, n, report.stored, report.shadow_cache.as_mut())?;
         report.record_lost(n, undecoded);
         if report.svg_previews.is_some() {
             report.record_svg_previews(out, &effect_source(n), &images);
@@ -1255,7 +1399,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         m
     } else {
-        let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+        let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
         report.record_lost(n, undecoded);
         report.record(n, &image);
         replace_with_image(v, image)
@@ -1376,7 +1520,7 @@ fn without_art(mut n: Node) -> Node {
 /// placements make, in place of its art. `None` when the image cannot be made.
 fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenReport) -> Option<Node> {
     let undecoded = vectorcraft_render::decode_failures();
-    let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+    let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
     // The placements share one image: its resolution is the first one's.
     let first = match &image.kind {
@@ -1484,7 +1628,8 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// A copy of `doc` with raster effects turned into images at the document's raster effects
 /// resolution, or `None` when there are none: on every kind of object (paths, groups and layers,
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
-/// opacity masks, symbol definitions and pattern tiles.
+/// opacity masks, symbol definitions and pattern tiles. The images of a CMYK document hold its ink
+/// amounts, in the document's color model.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
     flatten_raster_effects_noting(doc, None).0
 }
@@ -1516,6 +1661,14 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
         None => flatten(doc, &mut report),
     };
     (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+}
+
+/// [`flatten_raster_effects`] for a file that holds RGB images alone: those of a CMYK document hold
+/// screen colors with their transparency.
+pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> Option<Document> {
+    let mut report = FlattenReport::new(Which::All, doc);
+    report.stored.inks = false;
+    flatten(doc, &mut report)
 }
 
 pub(super) struct RasterImageNotes {
@@ -1642,7 +1795,7 @@ pub fn export_pdf_with_report(
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     let mut report = FlattenReport::new(Which::All, doc);
     // The PDF writer decodes these temporary PNGs before compressing the PDF image streams.
-    report.png_compression = PngCompression::Fast;
+    report.stored.png = PngCompression::Fast;
     report.shadow_cache = Some(ShadowCache::new());
     let (flat, fallback) = effects::stroke::with_lobe_fallback(|| flatten(doc, &mut report));
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
