@@ -28077,6 +28077,157 @@ fn a_graph_with_a_gradient_on_a_series_opens_live_with_it() {
     assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", out.warnings);
 }
 
+/// The gradient of each mark of the first series of `doc`'s one graph, on its fill or its stroke (`stroke`), and the box
+/// it fills there.
+fn series_mark_gradients(doc: &Document, stroke: bool) -> Vec<(GradientPaint, Rect)> {
+    let mut series = vec![];
+    doc.walk(|n| {
+        if n.extras().series_index == Some(0) {
+            series.push(n.clone());
+        }
+    });
+    let [series] = series.as_slice() else { panic!("{} series", series.len()) };
+    let marks = series.children().unwrap().iter();
+    marks
+        .map(|mark| {
+            let bounds = mark.geometric_bounds().unwrap();
+            let (paint, on) = if stroke {
+                let line = mark.appearance.stroke().unwrap();
+                (&line.paint, line.paint_bounds(bounds))
+            } else {
+                (&mark.appearance.fill().unwrap().paint, bounds)
+            };
+            let Paint::Gradient(g) = paint else { panic!("{paint:?}") };
+            ((**g).clone(), on)
+        })
+        .collect()
+}
+
+/// A column graph of columns 50, 70 and 40 high whose first series keeps the radial gradient placed at `geom` relative to
+/// the unit box, on its fill or its stroke (`stroke`), and draws each column with it.
+fn radial_columns(geom: vectorcraft_color::GradientGeom, stroke: bool) -> Document {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::{GraphKind, GraphicStyle};
+
+    let stops = [(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 1.0, 0.5)];
+    let mut doc = sample::inked(GraphKind::Column, &gradient_paint(ramp(GradientKind::Radial, &stops), Some(geom), None), stroke);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let slot = &mut graph.extras_mut().graph.as_mut().unwrap().series_paints[0];
+    (slot.fill_unit_box, slot.stroke_unit_box) = (!stroke, stroke);
+    let series = graph.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+    for mark in Arc::make_mut(series).children_mut().unwrap() {
+        let mark = Arc::make_mut(mark);
+        let bounds = mark.geometric_bounds().unwrap();
+        let on = if stroke { mark.appearance.stroke().unwrap().paint_bounds(bounds) } else { bounds };
+        let paint = if stroke { &mut mark.appearance.stroke_mut().unwrap().paint } else { &mut mark.appearance.fill_mut().unwrap().paint };
+        let Paint::Gradient(g) = paint else { panic!("no gradient") };
+        g.rebase(GraphicStyle::UNIT_BOX, on);
+    }
+    doc
+}
+
+/// A graph whose columns of different heights have a radial gradient in one place relative to each opens live with it,
+/// from its fills in both forms and from its strokes in the editing data, a highlight off the center included. Each
+/// column is drawn as before, and the gradient the graph keeps gives each column the one it is drawn with.
+#[test]
+fn a_graph_keeps_a_radial_gradient_on_columns_of_different_heights() {
+    use crate::ai_graph::{SERIES_GRADIENT_ANCHORING, sample};
+    use vectorcraft_color::GradientGeom;
+    use vectorcraft_doc::GraphicStyle;
+
+    let radial = |end: (f64, f64), aspect| GradientGeom { start: (0.5, 0.5).into(), end: end.into(), aspect, focal: Some((0.6, 0.52).into()) };
+    // The center and highlight of a radial gradient, and how far its ellipse reaches from the center across and down.
+    let shape = |g: GradientGeom| {
+        let focal = g.focal.unwrap_or(g.start);
+        let u = g.end - g.start;
+        let across = craft_geom::Vec2::new(-u.y, u.x) * g.aspect;
+        [g.start.x, g.start.y, focal.x, focal.y, u.x.hypot(across.x), u.y.hypot(across.y)]
+    };
+    for (what, geom, stroke) in [
+        ("a circle whose radius follows the width", radial((0.8, 0.5), 1.0), false),
+        ("a circle whose radius follows the height", radial((0.5, 0.7), 1.0), false),
+        ("a circle whose radius follows both", radial((0.8, 0.7), 1.0), false),
+        ("an ellipse whose vector is its shorter axis", radial((0.8, 0.5), 2.0), false),
+        ("a circle on the strokes", radial((0.8, 0.7), 1.0), true),
+    ] {
+        let doc = radial_columns(geom, stroke);
+        let before = series_mark_gradients(&doc, stroke);
+        assert_eq!(before.len(), 3, "{what}");
+        let editing = export_ai_editing(&doc, &opts()).unwrap();
+        let mut files = vec![(editing.warnings, read_back(&doc))];
+        // The version 7 form has no ellipses and no gradients on strokes.
+        if geom.aspect == 1.0 && !stroke {
+            let legacy = crate::export_legacy_ai(&doc, &crate::LegacyAiOptions::default()).unwrap();
+            files.push((legacy.warnings, crate::import(&legacy.bytes).unwrap().document));
+        }
+        for (warnings, read) in files {
+            assert!(!warnings.iter().any(|w| w == SERIES_GRADIENT_ANCHORING), "{what}: {warnings:?}");
+            let graphs = sample::graphs(&read);
+            assert_eq!(graphs.len(), 1, "{what}: {warnings:?}");
+            let slot = &graphs[0].0.series_paints[0];
+            assert_eq!((slot.fill_unit_box, slot.stroke_unit_box), (!stroke, stroke), "{what}");
+            let kept = if stroke { &slot.stroke } else { &slot.fill };
+            let Some(Paint::Gradient(kept)) = kept else { panic!("{what}: {slot:?}") };
+            let after = series_mark_gradients(&read, stroke);
+            assert_eq!(after.len(), 3, "{what}");
+            for ((drawn, on), (reopened, _)) in before.iter().zip(&after) {
+                let mut placed = kept.geom.unwrap();
+                placed.rebase(GraphicStyle::UNIT_BOX, *on);
+                let want = shape(drawn.geom.unwrap());
+                for got in [shape(reopened.geom.unwrap()), shape(placed)] {
+                    let far = want.iter().zip(got).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                    assert!(far < 0.01, "{what}: {got:?} instead of {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Columns whose circles have radii that no one gradient gives them leave the graph its art, with the warning, in both
+/// forms.
+#[test]
+fn a_graph_with_unrelated_radial_gradients_on_its_columns_is_written_as_its_art() {
+    use crate::ai_graph::sample;
+    use vectorcraft_color::GradientGeom;
+
+    let mut doc = radial_columns(GradientGeom { start: (0.5, 0.5).into(), end: (0.5, 0.7).into(), aspect: 1.0, focal: None }, false);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let series = graph.children_mut().unwrap().iter_mut().find(|c| c.extras().series_index == Some(0)).unwrap();
+    let mark = Arc::make_mut(&mut Arc::make_mut(series).children_mut().unwrap()[2]);
+    let Paint::Gradient(g) = &mut mark.appearance.fill_mut().unwrap().paint else { panic!("no gradient") };
+    let geom = g.geom.as_mut().unwrap();
+    geom.end = geom.start + craft_geom::Vec2::new(0.0, 30.0);
+
+    let editing = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(editing.warnings.iter().any(|w| w == writer::GRAPHS), "{:?}", editing.warnings);
+    let legacy = crate::export_legacy_ai(&doc, &crate::LegacyAiOptions::default()).unwrap();
+    for read in [read_back(&doc), crate::import(&legacy.bytes).unwrap().document] {
+        assert_eq!(sample::graphs(&read).len(), 0);
+    }
+}
+
+/// A horizontal line stroked with a radial gradient keeps the gradient's highlight, though its path has no height.
+#[test]
+fn a_flat_lines_radial_gradient_keeps_its_highlight() {
+    use vectorcraft_color::GradientGeom;
+
+    let stops = [(0.0, Color::WHITE, 1.0, 0.5), (1.0, Color::BLACK, 1.0, 0.5)];
+    let geom = GradientGeom { start: (100.0, 50.0).into(), end: (140.0, 50.0).into(), aspect: 1.0, focal: Some((110.0, 45.0).into()) };
+    let mut doc = Document::new(300.0, 200.0);
+    let line = shapes::line((50.0, 50.0).into(), (150.0, 50.0).into());
+    let stroke = gradient_paint(ramp(GradientKind::Radial, &stops), Some(geom), None);
+    let node = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, stroke, 6.0));
+    put(&mut doc, node);
+    let text = program(&doc);
+    assert!(text.contains("1 Bb\n10 5 26.5651 0.2795 Bh\n"), "{text}");
+    let read = read_back(&doc);
+    let line = &read.layers[0].children().unwrap()[0];
+    let Paint::Gradient(g) = &line.appearance.stroke().unwrap().paint else { panic!("{:?}", line.appearance) };
+    let read = g.geom.unwrap();
+    assert!(read.start.distance(geom.start) < 1e-3 && (read.length() - 40.0).abs() < 1e-3, "{read:?}");
+    assert!(read.focal.unwrap().distance((110.0, 45.0).into()) < 1e-3, "{read:?}");
+}
+
 #[test]
 fn a_graph_reopens_with_nearly_vertical_radial_gradients() {
     use craft_geom::Point;

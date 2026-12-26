@@ -1062,7 +1062,8 @@ impl Placement {
 ///
 /// A linear gradient is written with the identity, a radial one with the matrix that takes the
 /// unit circle onto its extent ellipse at the origin (so that its circle there is the unit circle).
-/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none.
+/// [`Placement::UNMOVED`] when the path has no extent along the gradient or the gradient has none, with the focal point
+/// of a radial one, which doesn't depend on the path's extent.
 fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) -> Placement {
     let s = canvas * geom.start;
     let u = canvas * geom.end - s;
@@ -1092,11 +1093,11 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     let c = back * s;
     let (dx, dy) = (b.x1 - c.x, b.y1 - c.y);
     let unit = ((dx * dx + dy * dy) / 2.0).sqrt();
-    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
-        return Placement::UNMOVED;
-    }
     let off = geom.focal.map_or(Vec2::ZERO, |f| back * (canvas * f) - c);
     let focal = if off.hypot() > 1e-9 { ((-off.y).atan2(off.x).to_degrees(), off.hypot()) } else { (0.0, 0.0) };
+    if !(b.width() > 1e-9 && b.height() > 1e-9 && unit > 1e-9 && unit.is_finite()) {
+        return Placement { focal, ..Placement::UNMOVED };
+    }
     let bg = [(c.x - b.center().x) / b.width(), (c.y - b.center().y) / b.height(), 0.0, 1.0 / unit];
     Placement { bg, transform: m, focal }
 }
