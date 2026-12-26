@@ -1050,6 +1050,112 @@ fn a_masked_element_with_a_translucent_knockout_shape_keeps_the_art_below() {
     assert_drawn(&d, 15, [228, 128, 128]);
 }
 
+/// One triangle of a 100 × 100 pt image in `rgba` cut into two (with `masked`, by an opacity mask): the
+/// one below the diagonal from the top left, or with `mirrored` the one above the other diagonal.
+fn half_piece(d: &mut Document, key: &str, rgba: [u8; 4], masked: bool, mirrored: bool) -> Node {
+    use craft_geom::{Affine, Point};
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+
+    let img = Image::from_raw(4, 4, ChannelLayout::Rgba, SampleType::U8, rgba.repeat(16)).unwrap();
+    d.images.insert(key.into(), ImageBlob::png(encode(&img, Format::Png, &EncodeOptions::default()).unwrap()));
+    let xf = Affine::scale(25.0);
+    let im = ImageObject { key: key.into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let place = |p: Point| if mirrored { Point::new(100.0 - p.x, p.y) } else { p };
+    let pieces = vectorcraft_doc::live::mesh_warp_image(&n, &im, &place, 1, false, masked);
+    (*pieces.children().unwrap()[usize::from(!mirrored)]).clone()
+}
+
+/// A blending warp piece whose opacity and mask define its knockout shape hides the lower piece under
+/// its whole triangle, and the export warns.
+#[test]
+fn a_blending_warp_piece_whose_opacity_defines_its_shape_hides_the_piece_below() {
+    // The upper piece's blend mode, whether its opacity and mask define its shape, whether the export
+    // warns, and the color where the pieces overlap.
+    for (blend, as_shape, warns, want) in [
+        (BlendMode::Normal, true, false, [128, 0, 100]),
+        (BlendMode::Multiply, false, false, [255, 127, 127]),
+        (BlendMode::Multiply, true, true, [255, 127, 127]),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], false, false);
+        let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 128], false, true);
+        (upper.knockout_shape, upper.blend) = (as_shape, blend);
+        let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        let reported = r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDES);
+        assert_eq!(reported, warns, "{blend:?}, shape {as_shape}: {:?}", r.warnings);
+        let image = vectorcraft_testkit::raster::render_artboard(&import(&r.bytes).unwrap());
+        vectorcraft_testkit::raster::assert_rgb(&image, 15, 50, want, 4);
+    }
+}
+
+/// A brushed stroke on the opacity mask of a Normal warp piece leaves the lower piece visible
+/// through the upper piece's transparency.
+#[test]
+fn a_warp_piece_with_a_brushed_opacity_mask_keeps_the_piece_below_visible() {
+    let mut d = Document::new(100.0, 100.0);
+    let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], true, false);
+    let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 128], true, true);
+    upper.knockout_shape = true;
+    let brushed = brushed_square().appearance.items.pop().unwrap();
+    std::sync::Arc::make_mut(&mut upper.extras_mut().mask.as_mut().unwrap().art).appearance.items.push(brushed);
+    let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(!r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDES), "{:?}", r.warnings);
+    let image = vectorcraft_testkit::raster::render_artboard(&import(&r.bytes).unwrap());
+    vectorcraft_testkit::raster::assert_rgb(&image, 15, 50, [128, 0, 100], 4);
+}
+
+/// Where two pieces of mesh-warped images overlap, the lower one shows through the upper one's own
+/// transparency when the upper one's opacity and mask define its knockout shape, as on the canvas,
+/// also with another object in the group. Otherwise the upper piece hides it over its whole triangle.
+#[test]
+fn a_warp_piece_whose_opacity_defines_its_shape_knocks_out_by_its_own_alpha() {
+    // The upper piece's alpha, whether its opacity and mask define its shape, whether another object is
+    // in the group, and the color where the pieces overlap.
+    for (alpha, as_shape, beside, want) in [
+        (0, false, false, [255, 255, 255]),
+        (0, true, false, [0, 0, 200]),
+        (0, true, true, [0, 0, 200]),
+        (128, false, false, [255, 127, 127]),
+        (128, true, false, [128, 0, 100]),
+        (128, true, true, [128, 0, 100]),
+    ] {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [255, 0, 0, alpha], masked, true);
+            upper.knockout_shape = as_shape;
+            let mut children = vec![lower.into(), upper.into()];
+            if beside {
+                let mut square = rect(Rect::new(90.0, 40.0, 98.0, 48.0), (0.0, 0.6, 0.0));
+                square.id = d.alloc_id();
+                children.push(square.into());
+            }
+            let mut group = Node::group(NodeId(0), children);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            add(&mut d, group);
+            let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
+            for (what, drawn) in [("canvas", &d), ("file", &back)] {
+                let image = vectorcraft_testkit::raster::render_artboard(drawn);
+                // Where the pieces overlap, and the lower piece alone.
+                for (x, y, want) in [(15, 50, want), (50, 85, [0, 0, 200])] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    let case = format!("alpha {alpha}, shape {as_shape}, beside {beside}, masked {masked}");
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+}
+
 /// An opaque element with an opacity mask hides all of the art below inside its shape, whatever its
 /// opacity, and leaves half of it in the pixels its edge half covers, as on the canvas.
 #[test]

@@ -1479,6 +1479,13 @@ impl Node {
         }
     }
 
+    /// The outline ([`Self::knockout_outline`]) whose whole area this piece of a mesh-warped image knocks
+    /// out as an element of a knockout group. `None` when its opacity and mask define its knockout shape
+    /// ([`Self::knockout_shape`]): it then knocks out by its own alpha, as other objects do.
+    pub fn knocked_out_outline(&self) -> Option<&Arc<Node>> {
+        self.knockout_outline().filter(|_| !self.knockout_shape)
+    }
+
     /// The image a piece of a mesh-warped image draws ([`Self::knockout_outline`]): the piece itself
     /// when an opacity mask cuts it, else the image its clip group clips. `None` for other objects.
     pub fn warp_piece_image(&self) -> Option<&Node> {

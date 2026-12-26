@@ -548,8 +548,9 @@ impl Renderer {
         self.nested += 1;
         let shape = compose != Compose::Plus && !c.knockout_shape;
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
-        // overlap it, at full coverage whatever the image's own alpha there.
-        if shape && let Some(outline) = c.knockout_outline() {
+        // overlap it, at full coverage whatever the image's own alpha there. One whose opacity and
+        // mask define its knockout shape is erased as it is painted.
+        if shape && let Some(outline) = c.knocked_out_outline() {
             if let Some(region) = self.clip_of(outline) {
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
