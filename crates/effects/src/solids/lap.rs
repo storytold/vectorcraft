@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use craft_geom::kurbo::{Cap, Join, ParamCurve, PathEl, Shape, Stroke, flatten};
+use craft_geom::kurbo::{Cap, Circle, Join, ParamCurve, PathEl, Shape, Stroke, flatten};
 use craft_geom::{BezPath, CubicBez, FillRule, PathData, Point, Vec2};
 
 use super::{MAX_SURFACE_CUTS, SURFACE_TOLERANCE};
@@ -219,7 +219,7 @@ impl Edges {
                 } else {
                     lap
                 };
-                let past = Past { lap, ends, limits };
+                let past = Past { lap, ends, limits, seam };
                 if let Some(curve) = own.curve {
                     curves.push((curve, if corner(*from) == a { past } else { past.reversed() }));
                     return (Past::default(), vec![]);
@@ -246,6 +246,8 @@ pub(super) struct Past {
     ends: [Option<Vec2>; 2],
     /// The seam reach at each open end.
     limits: [Option<f64>; 2],
+    /// The width of the face's own seam stroke.
+    seam: f64,
 }
 
 impl Past {
@@ -453,7 +455,7 @@ impl Moved {
     /// the polygon's own edge, which would go on in direction `on`. `end` tells the corner at the
     /// end of the edge from the one at its start. `None` where faces surround the corner.
     fn drawn_in(&self, end: bool, on: Vec2) -> Option<Point> {
-        let Past { lap, ends, limits } = self.past;
+        let Past { lap, ends, limits, .. } = self.past;
         let (corner, along, beside, open) =
             if end { (self.to, self.along, ends[1], limits[1]) } else { (self.from, -self.along, ends[0], limits[0]) };
         open?;
@@ -583,6 +585,17 @@ pub(super) fn with_strips(outline: Option<&PathData>, page: &[Point], reach: &Re
         straight_strips(&mut out, page, reach, grown, partial, sign);
     }
     for (curve, past) in &reach.curves {
+        // The face's own seam stroke goes around the ends of the curve, over the art of the faces
+        // drawn before it. At an end that faces surround, a disk covers the stroke and goes no
+        // farther than it.
+        let Some((first, last)) = curve.segments().next().zip(curve.segments().last()) else { continue };
+        let radius = past.lap.min(past.seam / 2.0);
+        for (p, limit) in [first.start(), last.end()].into_iter().zip(past.limits) {
+            if limit.is_none() && radius > 0.0 {
+                let disk = Circle::new(p, radius).to_path(SURFACE_TOLERANCE);
+                out.extend(if disk.area() * sign < 0.0 { disk.reverse_subpaths() } else { disk });
+            }
+        }
         let style = Stroke::new(2.0 * past.lap).with_caps(Cap::Butt).with_join(Join::Round);
         let band = crate::stroke::expand(curve, &style, SURFACE_TOLERANCE);
         if past.limits.iter().any(Option::is_some) {

@@ -303,6 +303,42 @@ fn laps_follow_only_the_shared_curve() {
 }
 
 #[test]
+fn a_curved_lap_goes_around_the_corners_that_faces_surround() {
+    let inner = [(5.0, 0.0), (10.0, 0.0), (0.0, 10.0), (0.0, 5.0)].map(Point::from);
+    let outer = [(10.0, 0.0), (15.0, 0.0), (0.0, 15.0), (0.0, 10.0)].map(Point::from);
+    let outlines = [
+        "M5 0L10 0C10 5.52285 5.52285 10 0 10L0 5C2.76142 5 5 2.76142 5 0Z",
+        "M10 0L15 0C15 8.28427 8.28427 15 0 15L0 10C5.52285 10 10 5.52285 10 0Z",
+    ]
+    .map(|d| BezPath::from_svg(d).unwrap());
+    // Two rings, each of four quarters.
+    let quarters: Vec<([Point; 4], PathData)> = (0..4)
+        .flat_map(|k| {
+            let turned = craft_geom::Affine::rotate(f64::from(k) * std::f64::consts::FRAC_PI_2);
+            [
+                (inner.map(|p| turned * p), PathData::from_bezpath(&(turned * &outlines[0]))),
+                (outer.map(|p| turned * p), PathData::from_bezpath(&(turned * &outlines[1]))),
+            ]
+        })
+        .collect();
+    let faces: Vec<Face> = quarters.iter().map(|(page, outline)| Face { outline: Some(outline), ..face(0, page) }).collect();
+    // Past each end of the curve, on the outer quarter beside the one that shares it.
+    let near_the_ends = [Point::new(10.2, -0.2), Point::new(-0.2, 10.2)];
+    // Farther than the seam stroke goes.
+    let far_from_the_ends = [Point::new(10.4, -0.4), Point::new(-0.4, 10.4)];
+    for (count, seam, covered) in [(faces.len(), SEAM, true), (faces.len(), 0.0, false), (2, SEAM, false)] {
+        let [reach, _] = edges_of(&faces[..count]).reach(faces[0], seam);
+        let area = with_strips(faces[0].outline, faces[0].page, &reach).unwrap().to_bezpath();
+        for p in near_the_ends {
+            assert_eq!(area.winding(p) != 0, covered, "{p:?} with {count} faces and seam {seam}");
+        }
+        for p in far_from_the_ends {
+            assert_eq!(area.winding(p), 0, "{p:?} with {count} faces and seam {seam}");
+        }
+    }
+}
+
+#[test]
 fn a_curved_lap_ends_at_the_neighbors_outer_edges() {
     let left = [(10.0, 0.0), (10.0, 10.0), (2.0, 6.0), (2.0, 4.0)].map(Point::from);
     let right = [(10.0, 0.0), (18.0, 4.0), (18.0, 6.0), (10.0, 10.0)].map(Point::from);
