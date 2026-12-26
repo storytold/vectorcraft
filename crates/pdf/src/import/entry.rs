@@ -65,6 +65,11 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
 
+/// Warning: a group with an opacity, a blend mode or a soft mask of its own, whose see-through objects,
+/// or the fill and stroke of one, overlap, is over other art of its knockout group.
+pub(super) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \
+     the art below the group, which it should hide, may show through it";
+
 /// Warning: the limits of an import left no room for a copy of a soft mask on each of two objects that
 /// overlap.
 pub(super) const MASK_SHARED: &str = "the file draws too many objects through soft masks, or too long ones, to mask each one alone: \
