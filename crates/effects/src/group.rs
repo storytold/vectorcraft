@@ -2076,7 +2076,7 @@ pub fn paints_when_shown(item: &AppearanceItem) -> bool {
 /// paint, or does it stand for an open path that a vector file holds unpainted
 /// ([`vectorcraft_doc::open_fills::OpenFill::Outline`])?
 pub(crate) fn makes_piece(item: &AppearanceItem) -> bool {
-    paints(item) || matches!(item, AppearanceItem::Fill(f) if f.open == vectorcraft_doc::open_fills::OpenFill::Outline)
+    paints(item) || matches!(item, AppearanceItem::Fill(f) if matches!(f.open, open_fills::OpenFill::Outline { .. }))
 }
 
 /// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible

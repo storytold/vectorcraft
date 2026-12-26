@@ -449,6 +449,12 @@ pub fn has_painted_effects(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && painting_plugin_draws(n)
 }
 
+/// [`has_painted_effects`] for the plug-ins on the strokes of `n` alone.
+pub fn has_painted_stroke_effect(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
+        && n.appearance.items.iter().any(|i| !i.is_fill() && crate::paints(i) && paints_pieces(i.effects()))
+}
+
 /// Does `n` have a live-effect plug-in that paints what it returns ([`painted_plugin`]), its own or
 /// on a fill or stroke that paints? One on a hidden fill or stroke draws nothing.
 fn painting_plugin_draws(n: &Node) -> bool {
@@ -1796,8 +1802,8 @@ fn placed_inline(
 /// art to `nodes` once. If the local counter is spent, mark `nodes` spent and return `None`.
 /// On both paths, charge the source art, including masks, to `frame` when it holds a nested
 /// instance or a live object with geometry effects. This bounds the work even if little art
-/// remains after evaluation. When placing first, reserve any additional 9-slice work against
-/// the shared placement budget before building the pieces.
+/// remains after evaluation. On both paths, reserve any additional 9-slice work against the
+/// shared placement budget before building the pieces.
 /// `shown` holds the graphic's own symbol and the symbols around `m` in it, outermost first.
 /// Return `None` for a missing symbol or a symbol already in `shown`.
 /// A symbol nested more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep below the graphic's own
@@ -10325,6 +10331,44 @@ mod inline_frame_tests {
             n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
             assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
             assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+            // Leaving the instance out does not use up a placement limit, so the rest is still drawn.
+            let mut left = 16_000_000;
+            let drawn = vectorcraft_doc::live::with_placement_work(&mut left, || (outline_art(Some(&doc), &n, None).is_some(), 0));
+            assert!(drawn.is_some_and(|(drawn, _)| drawn), "side {side}, {left} left");
+        }
+    }
+
+    /// The pieces that 9-slice guides cut an instance in an inline graphic into are reserved before
+    /// the art is cut, so a graphic whose art fits in the placement limit but whose pieces do not is
+    /// left out.
+    #[test]
+    fn nine_slice_pieces_in_an_inline_graphic_are_reserved_before_they_are_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        for (guides, limit, graphics) in [(false, 500, 1), (true, 500, 0), (true, 65_536, 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            let square = Arc::new(Node::path(doc.alloc_id(), square, Appearance::basic(gradient, Paint::None, 0.0)));
+            let many = Node::group(doc.alloc_id(), vec![square; 120]);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            let xf = Affine::scale_non_uniform(2.0, 1.5);
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..60_000).contains(&most), "{most} pieces");
+            }
+            let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
+            let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            let (mut left, mut placed) = (limit, 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                each_inline(&outline_art(Some(&doc), &n, None).unwrap(), &mut |_| placed += 1);
+                ((), 0)
+            });
+            assert_eq!(placed, graphics, "guides: {guides}, limit: {limit}, {left} left");
         }
     }
 

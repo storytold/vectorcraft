@@ -1499,4 +1499,35 @@ mod mask_tests {
         assert!(!draw_mask_art(&doc, &mut short, &mut left, false, &|_| true));
         assert_eq!((objects(&short), left), (objects(&source) + made / 3 * 2, 0), "the last mask stays as it is");
     }
+
+    /// In bounded placement, an instance in a placed file is drawn only when its symbol's art and the
+    /// pieces that 9-slice guides cut the art into fit in the limit.
+    #[test]
+    fn art_of_an_instance_in_a_file_is_reserved_before_it_is_made() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 100, false), (false, 500, true), (true, 500, false), (true, 65_536, true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            // The guides cut a square with a gradient into nine clip groups.
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            let mut member = square(11);
+            member.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
+            let member = Arc::new(member);
+            let many = Node::group(NodeId(10), vec![member; 120]);
+            assert_eq!(many.count_with_masks(), 121);
+            doc.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            doc.set_symbol_nine_slice("Many", guides.then(vectorcraft_doc::SymbolNineSlice::default));
+            if guides {
+                let most = doc.symbol_slice_map("Many", xf).unwrap().most_placed(&doc.symbols[0].art, &doc);
+                assert!((501..65_536).contains(&most), "{most} pieces");
+            }
+            let instance = Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Many".into(), xf });
+            let (mut left, mut drawn) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                drawn = drawn_instance(&doc.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(drawn, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
+    }
 }

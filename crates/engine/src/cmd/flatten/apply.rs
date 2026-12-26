@@ -4299,7 +4299,7 @@ pub(super) fn apply_with_repeat_placement(
         let mut pieces = [Pieces::new(f.lines.as_ref()), Pieces::new(f.lines.as_ref())];
         for (path, wraps) in f.outlines {
             // The mark belongs only in a document made for output.
-            let open = if d.hides_open_fills() { OpenFill::Outline } else { OpenFill::Kept };
+            let open = if d.hides_open_fills() { OpenFill::Outline { colored: true } } else { OpenFill::Kept };
             pieces[usize::from(wraps)].nodes.push(Arc::new(unpainted(d, path, open)));
         }
         // The image goes under the regions, reaching past its own ([`image_underlap`]): their edges
