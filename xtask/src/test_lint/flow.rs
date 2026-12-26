@@ -598,7 +598,9 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
         words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
             let equals = skip_ws(m, at + name.len());
             let head = m[..at].trim_ascii_end();
-            is_assignment(m, equals) && head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}')) && equals < pos
+            // The start of a statement or of a `match` arm.
+            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}'));
+            is_assignment(m, equals) && starts && equals < pos
         })
     };
     let source = if again() {
@@ -661,6 +663,21 @@ mod tests {
         assert_eq!(holder(&all, at("helper(1, ")), Some(1));
         let calls: Vec<_> = calls_of(&File::new("src/tests.rs", SRC), &all, 0).into_iter().map(|(_, args)| args.len()).collect();
         assert_eq!(calls, [2, 2]);
+    }
+
+    #[test]
+    fn a_name_that_gets_another_value_leads_to_none() {
+        for (set, found) in [
+            ("other = \"b\";", Some(Source::Param(0, 0))),
+            ("id = \"b\";", None),
+            ("if first { id = \"b\"; }", None),
+            ("match first { true => id = \"b\", false => {} }", None),
+        ] {
+            let src = format!("fn run(mut id: &str, first: bool) {{\n    {set}\n    use_it(id);\n}}\n");
+            let m = mask(&src);
+            let at = src.find("use_it(").unwrap() + "use_it(".len();
+            assert_eq!(source(&m, &callables(&m), "id", at), found, "{set}");
+        }
     }
 
     /// Four functions `seed`, one of them in an `impl`, and a closure of that name.

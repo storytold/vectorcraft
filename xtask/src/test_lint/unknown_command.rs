@@ -306,6 +306,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
             assert_eq!(notes(body), [""; 0], "{body}");
         }
         assert_eq!(notes("s.execute(\"plugin.rnu\", &json!({})).unwrap();").len(), 1, "a plug-in's command is `plugin.<plugin>.<command>`");
+        let given = "fn run(s: &mut Session, mut id: &str, all: bool) {\n    match all {\n        true => id = \"select.all\",\n        false => {}\n    }\n    s.execute(id, &json!({})).unwrap();\n}\n#[test]\nfn t() {\n    run(&mut s, \"document.close\", true);\n}\n";
+        assert_eq!(hits(given).len(), 0, "a `match` arm gives the parameter another id");
+        assert_eq!(hits(&given.replace("true => id = \"select.all\",", "true => {}")).len(), 1, "the id that the call gives");
         let shipped = "pub fn close(s: &mut Session) {\n    s.execute(\"document.close\", &json!({})).unwrap();\n}\n";
         assert_eq!(hits(shipped).len(), 1, "a helper in a test file");
         assert_eq!(hits_in("crates/x/src/close.rs", shipped).len(), 0, "code that ships");

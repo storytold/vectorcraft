@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::flow::{Span, arguments, callables, unborrowed};
-use super::{Lines, calls_at, contains, is_ident, item_at, mask, matching, skip_ws, split_args, statement_end, unescape, words};
+use super::{Lines, calls_at, contains, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end, unescape, words};
 
 /// How many constants and `concat!`s a text is followed through.
 const STEPS: usize = 8;
@@ -79,7 +79,7 @@ pub(super) fn ids(files: &[(String, String)]) -> HashSet<String> {
 fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize, Declared)>) {
     let (mut codes, mut found) = (vec![], vec![]);
     for (path, src) in files {
-        if !declares(path) || !(src.contains("cmd!(") || src.contains("-> CommandSpec")) {
+        if !declares(path) || !(src.contains("cmd!") || src.contains("-> CommandSpec")) {
             continue;
         }
         let m = mask(src);
@@ -111,8 +111,7 @@ fn in_code(code: &Code, makers: &[Maker], consts: &HashMap<String, String>) -> V
     let mut found = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
         let (id, text, run) = if name == "cmd!" {
-            let Some(open) = m[at..].iter().position(|&c| c == b'(').map(|i| at + i) else { continue };
-            let Some(close) = matching(m, open) else { continue };
+            let Some((open, close)) = macro_args(m, at) else { continue };
             let args = split_args(m, open + 1, close);
             let [first, _, _, _, text, _, run, ..] = args[..] else { continue };
             let from = skip_ws(m, first.0);
@@ -316,5 +315,15 @@ pub fn specs() -> Vec<CommandSpec> {
         let files = [("crates/engine/src/cmd/textstyles.rs".to_owned(), two_rules)];
         let ids: Vec<String> = specs(&files).1.into_iter().map(|spec| spec.id).collect();
         assert_eq!(ids, ["textStyle.load"], "a macro with several rules is not written out");
+    }
+
+    #[test]
+    fn a_command_is_read_with_a_comment_before_its_brackets_and_with_any_brackets() {
+        for (call, close) in [("cmd!(", ")"), ("cmd! /* closes */ (", ")"), ("cmd![", "]")] {
+            let args = "\"file.close\", \"Close\", [\"File\"], None, \"{}\", ok, run";
+            let src = format!("pub fn specs() -> Vec<Spec> {{\n    vec![{call}{args}{close}, other(1)]\n}}\n");
+            let found = ids(&[("crates/engine/src/cmd/file.rs".to_owned(), src)]);
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), ["file.close"], "{call}");
+        }
     }
 }
