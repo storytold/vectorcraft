@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::hash_map::Entry;
 
 use vectorcraft_doc::cancel;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
@@ -9,7 +10,7 @@ use super::state::{Builder, OutlinedLines, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
     ImportReport, InterpreterCache, InterpreterSettings, InterpreterWarning, LayerColor, MAX_NESTING, Mutex, Node, NodeKind, Ocgs, Ordering, Paint,
-    PdfError, Rect, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
+    PdfError, Rect, Scan, Shape, Swatch, all_on, contains, reopen_changes_visibility, scan_page, white_cover,
 };
 use crate::import_text::keep_file_fonts;
 
@@ -202,10 +203,13 @@ type Nesting = HashMap<usize, Vec<usize>>;
 fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesting) {
     let placed = nesting.contains_key(&g);
     nesting.entry(g).or_default().push(g);
-    if placed {
-        return;
+    if !placed {
+        link_group(g, ocgs, slots, nesting);
     }
-    let mut child = g;
+}
+
+/// Link a new layer under its parent, or put it in `slots` if it is at the top level.
+fn link_group(mut child: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesting) {
     // Each parent is placed before its sublayers, so the chain ends (within the nesting depth).
     for _ in 0..=MAX_NESTING {
         let Some(parent) = ocgs.list.get(child).and_then(|o| o.parent) else { break };
@@ -219,6 +223,47 @@ fn place_group(g: usize, ocgs: &Ocgs, slots: &mut Vec<Slot>, nesting: &mut Nesti
     slots.push(Slot::Group(child));
 }
 
+/// `slots`, stacked as `order` says, with a layer for each group of `order` that no art was drawn in,
+/// right below the next group of `order` that has one: the layers with art keep their places among the
+/// pages' own. The layers that art was moved out of ([`Ocgs::left_out`]) are kept in the same way, a
+/// sublayer at the top of its layer. A group with several layers ([`Ocgs::group_of_layer`]) gets an
+/// empty one only when none of them has art.
+fn with_empty_groups(slots: Vec<Slot>, order: &[usize], ocgs: &Ocgs, nesting: &mut Nesting) -> Vec<Slot> {
+    let mut has_layer: HashSet<usize> = nesting.keys().map(|&g| ocgs.group_of_layer(g)).collect();
+    // The top-level ones are in `order` too ([`marked_groups`]).
+    let mut top_level = vec![];
+    for g in 0..ocgs.list.len() {
+        if !nesting.contains_key(&g) {
+            continue;
+        }
+        for &ancestor in ocgs.left_out(g) {
+            if let Entry::Vacant(entry) = nesting.entry(ancestor) {
+                entry.insert(vec![]);
+                link_group(ancestor, ocgs, &mut top_level, nesting);
+            }
+        }
+    }
+    let with_art: HashSet<usize> = slots.iter().filter_map(|s| if let Slot::Group(g) = s { Some(*g) } else { None }).collect();
+    let mut below: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut empty = vec![];
+    for &g in order {
+        if with_art.contains(&g) {
+            below.insert(g, std::mem::take(&mut empty));
+        } else if nesting.contains_key(&g) || has_layer.insert(ocgs.group_of_layer(g)) {
+            empty.push(g);
+        }
+    }
+    let mut all = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Slot::Group(g) = &slot {
+            all.extend(below.remove(g).into_iter().flatten().map(Slot::Group));
+        }
+        all.push(slot);
+    }
+    all.extend(empty.into_iter().map(Slot::Group));
+    all
+}
+
 /// The top-level group that group `g` is listed under (`g` itself when it isn't a sublayer).
 fn top_group(g: usize, ocgs: &Ocgs) -> usize {
     let mut top = g;
@@ -229,6 +274,34 @@ fn top_group(g: usize, ocgs: &Ocgs) -> usize {
         }
     }
     top
+}
+
+/// Order top-level groups by their first page mark. Place an unmarked ancestor's top group just
+/// before the top group of the layer that skipped it.
+fn marked_groups(scan: &Scan<'_>, ocgs: &Ocgs) -> Vec<usize> {
+    let mut layers = HashSet::new();
+    let mut tops = HashSet::new();
+    let mut marked = Vec::new();
+    let mut before = HashMap::<usize, Vec<usize>>::new();
+    for g in scan.tags.iter().filter_map(|&(_, g)| g).filter(|&g| layers.insert(g)) {
+        let top = top_group(g, ocgs);
+        if tops.insert(top) {
+            marked.push(top);
+        }
+        for &ancestor in ocgs.left_out(g) {
+            before.entry(top).or_default().push(top_group(ancestor, ocgs));
+        }
+    }
+    let mut order = Vec::new();
+    for top in marked {
+        for ancestor in before.remove(&top).into_iter().flatten() {
+            if tops.insert(ancestor) {
+                order.push(ancestor);
+            }
+        }
+        order.push(top);
+    }
+    order
 }
 
 /// Merge the top-level groups a page marks (`page`, in the order it first marks each, its empty
@@ -581,8 +654,7 @@ fn read_opened(
         // Without a count the page's see-through text is told as one, the same as before each path.
         scan.match_see_through_text(drawn);
         if route {
-            let mut seen = HashSet::new();
-            let marked: Vec<usize> = scan.tags.iter().filter_map(|(_, g)| g.map(|g| top_group(g, &ocgs))).filter(|g| seen.insert(*g)).collect();
+            let marked = marked_groups(&scan, &ocgs);
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
@@ -691,15 +763,11 @@ fn read_opened(
     if only_text && !art_boxes {
         return Err(PdfError::PlaceholderOnly);
     }
-    // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
-    for &g in &order {
-        if !nesting.contains_key(&g) {
-            slots.push(Slot::Group(g));
-        }
-    }
     // The groups' layers stack as the pages mark them (the art outside them stays where it was
     // drawn): a group that first paints on a later page doesn't go on top of the others.
     stack_groups(&mut slots, &order);
+    // A group the pages mark but draw nothing in is an empty layer, as the editor had it.
+    let slots = with_empty_groups(slots, &order, &ocgs, &mut nesting);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
     let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);

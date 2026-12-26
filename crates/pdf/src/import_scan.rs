@@ -86,6 +86,15 @@ pub(crate) struct Ocg {
     pub parent: Option<usize>,
 }
 
+/// How a viewer treats marked content: by the states of the groups that mark it and the content round
+/// it, wherever the layer order lists those groups.
+#[derive(Clone, Copy)]
+struct Seen {
+    shows: bool,
+    /// It shows and prints.
+    prints: bool,
+}
+
 /// The file's optional content groups.
 #[derive(Default)]
 pub(crate) struct Ocgs {
@@ -98,6 +107,19 @@ pub(crate) struct Ocgs {
     view_overrides: HashMap<ObjectIdentifier, bool>,
     /// The groups placed in the layer order.
     placed: HashSet<usize>,
+    /// A group doesn't print, or is listed under one that is off: the layer of a group can show or
+    /// print its art where the file doesn't, or the other way round.
+    withholds: bool,
+    /// The layers added at the end of [`Self::list`] for art that its group's own layer would show or
+    /// print wrongly ([`Self::layer_for`]), by the group, the layer they are nested in, and whether
+    /// they print.
+    copies: HashMap<(usize, Option<usize>, bool), usize>,
+    /// The group of each of [`Self::copies`].
+    copied: HashMap<usize, usize>,
+    /// What [`Self::layer_for`] found for each group, with whether its art prints.
+    layers: HashMap<(usize, bool), usize>,
+    /// The ancestors [`Self::layer_for`] skips for each returned layer, outermost first.
+    left_out: HashMap<usize, Vec<usize>>,
 }
 
 impl Ocgs {
@@ -141,7 +163,80 @@ impl Ocgs {
         if let Some(order) = config.get::<Array<'_>>(b"Order") {
             o.nest(&order, None, 0, xref, &mut 0);
         }
+        o.withholds |= o.list.iter().any(|g| g.parent.and_then(|p| o.list.get(p)).is_some_and(|p| !p.on));
         o
+    }
+
+    /// The layer for art marked with group `g` that is `seen` so (an index into [`Self::list`]). In a
+    /// document, a layer that is hidden or doesn't print is so with its sublayers. The layer order
+    /// alone has no such effect: it only says how a viewer lists the groups (ISO 32000-1, 8.11.4.3).
+    /// So art that shows leaves out the layers above it that are hidden, and art that prints those
+    /// that don't print: a copy of its layer is nested in the layers left, in the same order. Art
+    /// that is hidden by the content it is in stays in the group's own layer, and art that content
+    /// keeps from printing goes to a copy that doesn't print, unless a layer round it doesn't.
+    fn layer_for(&mut self, g: usize, seen: Seen) -> usize {
+        let Some(group) = self.list.get(g).filter(|group| seen.shows && group.on) else { return g };
+        let prints = seen.prints;
+        if let Some(&layer) = self.layers.get(&(g, prints)) {
+            return layer;
+        }
+        let mut chain = vec![g];
+        let mut above = group.parent;
+        for _ in 0..=MAX_NESTING {
+            let Some((i, layer)) = above.and_then(|i| Some((i, self.list.get(i)?))) else { break };
+            chain.push(i);
+            above = layer.parent;
+        }
+        let mut parent = None;
+        let mut printing = true;
+        let mut left_out = Vec::new();
+        for &i in chain.iter().rev() {
+            let Some(layer) = self.list.get(i) else { continue };
+            if !layer.on || (i != g && prints && !layer.print) {
+                left_out.push(i);
+                continue;
+            }
+            // Art marked with a membership dictionary can print where its first group doesn't.
+            let print = if i == g && printing { prints } else { layer.print };
+            printing &= layer.print;
+            parent = Some(if layer.parent == parent && layer.print == print { i } else { self.copy_under(i, parent, print) });
+        }
+        // The group itself is on, so the chain ends in its layer.
+        let layer = parent.unwrap_or(g);
+        if !left_out.is_empty() {
+            self.left_out.entry(layer).or_insert(left_out);
+        }
+        self.layers.insert((g, prints), layer);
+        layer
+    }
+
+    /// The ancestors left out of this layer's nesting, outermost first.
+    pub fn left_out(&self, layer: usize) -> &[usize] {
+        self.left_out.get(&layer).map_or(&[], Vec::as_slice)
+    }
+
+    /// The copy of layer `i` nested in layer `parent`, that prints when `print`. A group has at most
+    /// three: in the layers that print, and in all that show, printing or not.
+    fn copy_under(&mut self, i: usize, parent: Option<usize>, print: bool) -> usize {
+        if let Some(&copy) = self.copies.get(&(i, parent, print)) {
+            return copy;
+        }
+        let Some(layer) = self.list.get(i).cloned() else { return i };
+        self.list.push(Ocg { parent, print, ..layer });
+        let copy = self.list.len() - 1;
+        self.copies.insert((i, parent, print), copy);
+        self.copied.insert(copy, i);
+        copy
+    }
+
+    /// The group that layer `layer` stands for: itself, or the one it is a copy of.
+    pub fn group_of_layer(&self, layer: usize) -> usize {
+        self.copied.get(&layer).copied().unwrap_or(layer)
+    }
+
+    /// As many groups as are read ([`MAX_GROUPS`]), the copies of their layers left out.
+    fn full(&self) -> bool {
+        self.list.len().saturating_sub(self.copies.len()) >= MAX_GROUPS
     }
 
     /// Read the layer order `order` (listed under group `parent`): a group followed by an array
@@ -192,6 +287,7 @@ impl Ocgs {
         }
         let name = d.get::<craft::pdf::syntax::object::String<'_>>(b"Name").map(|s| text_string(s.as_bytes())).unwrap_or_default();
         let print = usage(d, b"Print", b"PrintState") != Some(false);
+        self.withholds |= !print;
         // A view state applies when the configuration says so on opening; an off one hides the
         // group all the same (it says how the group is meant to be seen).
         let on = usage(d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id);
@@ -245,7 +341,7 @@ impl Ocgs {
         Some(match self.index.get(&id) {
             Some(i) => self.layer_visible(Some(*i)),
             // A new group would be noted as a top-level layer, on as `add` decides.
-            None => self.list.len() >= MAX_GROUPS || (usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id)),
+            None => self.full() || (usage(&d, b"View", b"ViewState") != Some(false) && !self.off.contains(&id)),
         })
     }
 
@@ -253,7 +349,7 @@ impl Ocgs {
     fn note(&mut self, id: ObjectIdentifier, d: &Dict<'_>) -> Option<usize> {
         match self.index.get(&id) {
             Some(i) => Some(*i),
-            None => (self.list.len() < MAX_GROUPS).then(|| self.add(id, d, false)),
+            None => (!self.full()).then(|| self.add(id, d, false)),
         }
     }
 
@@ -1382,6 +1478,9 @@ pub(crate) struct Walker<'w, 'p> {
     /// For each level of [`Self::visible`]: whether an all-on copy draws its content, and whether
     /// the layer the builder routes that content to is visible (`None`: content no tag routes).
     reopen: Vec<(bool, Option<bool>)>,
+    /// How a viewer treats the content of each level of [`Self::visible`]. Told only where that
+    /// can differ from how the groups' layers do ([`Ocgs::withholds`]).
+    seen: Vec<Seen>,
     /// The operators and form bytes read in forms drawn inside hidden content, which only the
     /// reopen check reads ([`Self::reopen_hidden_form`]).
     hidden_ops: usize,
@@ -1490,11 +1589,31 @@ impl<'p> Walker<'_, 'p> {
         let v = self.is_visible() && on;
         self.visible.push(v);
         self.reopen.push(self.reopen_level());
+        self.seen.push(self.seen.last().copied().unwrap_or(Seen { shows: true, prints: true }));
     }
 
     fn end(&mut self) {
         self.visible.pop();
         self.reopen.pop();
+        self.seen.pop();
+    }
+
+    /// The current level is content marked with `dict` (`id`) → how a viewer treats it. A group whose
+    /// layer comes in hidden counts as off, also where only its view state says so.
+    fn see(&mut self, dict: &Dict<'_>, id: Option<ObjectIdentifier>) -> Option<Seen> {
+        if !self.ocgs.withholds {
+            return None;
+        }
+        let ocgs = &*self.ocgs;
+        let state = |id: &ObjectIdentifier| ocgs.index.get(id).and_then(|&i| ocgs.list.get(i));
+        let drawn = |id: &ObjectIdentifier| !ocgs.off.contains(id);
+        let shown = |id: &ObjectIdentifier| drawn(id) && state(id).is_none_or(|g| g.on);
+        let printed = |id: &ObjectIdentifier| shown(id) && state(id).is_none_or(|g| g.print);
+        let shows = self.marked_on(dict, id, &drawn, true) && self.marked_on(dict, id, &shown, true);
+        let prints = shows && self.marked_on(dict, id, &printed, true);
+        let top = self.seen.last_mut()?;
+        *top = Seen { shows: top.shows && shows, prints: top.prints && prints };
+        Some(*top)
     }
 
     /// Whether an all-on copy draws the current content, and whether the layer a tag routes it to
@@ -1594,18 +1713,23 @@ impl<'p> Walker<'_, 'p> {
     }
 
     fn content_visible(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, all_on: bool) -> bool {
+        self.marked_on(d, id, &|i| all_on || !self.off.contains(i), !all_on)
+    }
+
+    /// Whether content marked with the group or membership dictionary `d` (`id`) is on where `on`
+    /// tells the groups that are. `expressions`: a membership's visibility expression decides first.
+    fn marked_on(&self, d: &Dict<'_>, id: Option<ObjectIdentifier>, on: &dyn Fn(&ObjectIdentifier) -> bool, expressions: bool) -> bool {
         let membership = id.is_none() || d.get::<Name<'_>>(b"Type").is_some_and(|t| t.as_ref() == b"OCMD");
         match id {
-            Some(id) if !membership => all_on || !self.off.contains(&id),
+            Some(id) if !membership => on(&id),
             _ => {
-                if !all_on && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, 0)) {
+                if expressions && let Some(on) = d.get::<Array<'_>>(b"VE").and_then(|expr| self.visibility_expression(&expr, on, 0)) {
                     return on;
                 }
                 let ids: Vec<ObjectIdentifier> = match d.get::<Array<'_>>(b"OCGs") {
                     Some(a) => a.raw_iter().filter_map(|i| i.as_obj_ref()).map(ObjectIdentifier::from).collect(),
                     None => d.get_ref(b"OCGs").map(ObjectIdentifier::from).into_iter().collect(),
                 };
-                let on = |i: &ObjectIdentifier| all_on || !self.off.contains(i);
                 ids.is_empty()
                     || match d.get::<Name<'_>>(b"P").as_deref() {
                         Some(b"AllOn") => ids.iter().all(on),
@@ -1621,6 +1745,8 @@ impl<'p> Walker<'_, 'p> {
         let on = self.optional_content_visible(dict, Some(id));
         self.begin(on);
         let group = self.ocgs.group_of(dict, id, self.xref);
+        let seen = self.see(dict, Some(id));
+        let group = group.map(|g| seen.map_or(g, |seen| self.ocgs.layer_for(g, seen)));
         // An all-on copy routes every tag to its first group, which claims an open clip or form
         // even when the tag draws nothing.
         if group.is_some() {
@@ -1672,6 +1798,7 @@ impl<'p> Walker<'_, 'p> {
         self.close_frames(frames);
         self.visible.truncate(levels);
         self.reopen.truncate(levels);
+        self.seen.truncate(levels);
     }
 
     /// [`Self::reopen_hidden_form`]'s walk: `false` when the form could not be read whole.
@@ -1817,7 +1944,7 @@ impl<'p> Walker<'_, 'p> {
 
     /// A membership dictionary uses its visibility expression before its policy.
     /// Return no decision for an invalid expression so the ordinary policy still applies.
-    fn visibility_expression(&self, expr: &Array<'_>, depth: usize) -> Option<bool> {
+    fn visibility_expression(&self, expr: &Array<'_>, on: &dyn Fn(&ObjectIdentifier) -> bool, depth: usize) -> Option<bool> {
         const MAX_VISIBILITY_DEPTH: usize = 32;
         if depth > MAX_VISIBILITY_DEPTH {
             return None;
@@ -1827,9 +1954,9 @@ impl<'p> Walker<'_, 'p> {
         let mut values = entries.map(|entry| match entry {
             MaybeRef::Ref(reference) => {
                 let id = reference.into();
-                self.ocgs.catalog_ids.contains(&id).then(|| !self.off.contains(&id))
+                self.ocgs.catalog_ids.contains(&id).then(|| on(&id))
             }
-            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, depth + 1),
+            MaybeRef::NotRef(Object::Array(nested)) => self.visibility_expression(&nested, on, depth + 1),
             _ => None,
         });
         let first = values.next()??;
@@ -2775,9 +2902,10 @@ impl<'p> Walker<'_, 'p> {
         // A form with no resources uses the resources of the enclosing scope.
         let own = d.contains_key(b"Resources").then(|| d.get::<Dict<'_>>(b"Resources").unwrap_or_default());
         let inner = Resources::from_scope(own, res.clone());
-        let mark = d.get::<Dict<'_>>(b"OC").is_some();
-        if mark {
+        let mark = d.get::<Dict<'_>>(b"OC");
+        if let Some(oc) = &mark {
             self.begin(true);
+            self.see(oc, d.get_ref(b"OC").map(ObjectIdentifier::from));
         }
         let doubted = usize::from(!self.draws_forms());
         self.forms += 1;
@@ -2788,7 +2916,7 @@ impl<'p> Walker<'_, 'p> {
         self.walk_form(data.as_ref(), &inner, d, depth + 1);
         self.doubted_forms -= doubted;
         self.restore();
-        if mark {
+        if mark.is_some() {
             self.end();
         }
     }
@@ -3321,6 +3449,7 @@ pub(crate) fn walk_page<'w, 'p>(
         font_dicts: HashSet::new(),
         visible: vec![],
         reopen: vec![],
+        seen: vec![],
         hidden_ops: 0,
         hidden_content: 0,
         check_reopen,
