@@ -532,6 +532,27 @@ pub(super) fn large_ink_profile() -> Vec<u8> {
     icc
 }
 
+/// A sound CMYK profile under the size limit whose two tags share a table of 41⁴ colors, which
+/// together hold more values than the color engine takes.
+fn large_table_ink_profile() -> Vec<u8> {
+    let mut lut = lookup_table(4, 3, vec![128; 48]);
+    // The table's points along each ink, and its colors after the four 256-byte input ramps.
+    lut[10] = 41;
+    lut.splice(48 + 1024..48 + 1024 + 48, vec![128; 41usize.pow(4) * 3]);
+    lut.resize(lut.len().next_multiple_of(4), 0);
+    let icc = table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], lut)]);
+    assert!(icc.len() < 10 << 20);
+    icc
+}
+
+/// [`black_ink_only_profile`] with its second tag, `A2B1`, named `A2B0` like the first one.
+fn repeated_tag_ink_profile() -> Vec<u8> {
+    let mut icc = black_ink_only_profile();
+    assert_eq!((&icc[132..136], &icc[144..148]), (b"A2B0".as_slice(), b"A2B1".as_slice()));
+    icc[144..148].copy_from_slice(b"A2B0");
+    icc
+}
+
 /// [`black_ink_only_profile`] without its table from Lab, so nothing converts into it.
 pub(super) fn one_way_ink_profile() -> Vec<u8> {
     let to_lab = lookup_table(4, 3, [255, 128, 128, 0, 128, 128].repeat(8));
@@ -887,7 +908,7 @@ fn cmyk_with_transparency_converts_through_the_embedded_profile() {
 /// conversion. An image that keeps its inks carries either profile with no note. Even under Convert
 /// to Working Space, the reader keeps a well-formed profile that exceeds the color engine's size
 /// limit and warns about it.
-/// A damaged profile is left out with a note.
+/// A damaged profile is left out with a note, also one whose only fault is a tag listed twice.
 #[test]
 fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
     use vectorcraft_color::cms::{Cms, ColorSettings, Policy, with_active};
@@ -915,25 +936,39 @@ fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
     let why = "invalid ICC profile: it takes 10 MB or more";
     let want = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
     assert_eq!(img.note.as_deref(), Some(want.as_str()));
-    let bad = opaque(b"\0\0\0\0not a profile");
-    let native = psdread::decode_cmyk(&bad, 1 << 30).unwrap().unwrap();
-    let img = raster_image(&bad).unwrap();
-    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some()), (true, false));
-    assert_eq!(img.note, native.note);
+    let tables = large_table_ink_profile();
+    let img = raster_image(&opaque(&tables)).unwrap();
+    assert!(img.blob.icc_of_cmyk_image().as_deref() == Some(tables.as_slice()), "the image keeps a sound profile");
     let note = img.note.expect("a note");
-    assert!(note.starts_with("the profile the file embeds can't be used for its CMYK colors"), "{note}");
+    assert!(note.contains("its lookup tables are too large"), "{note}");
+    let plain = raster_image(&psd(1, 4, (1, 1), 8, 4, &[], &[], &[], &raw(&planes[..4]))).unwrap();
+    let mut large_and_repeated = large;
+    large_and_repeated[144..148].copy_from_slice(b"A2B0");
+    let not = "it is damaged or isn't a profile of CMYK colors";
+    let twice = "its tag table lists the `A2B0` tag more than once";
+    for (icc, why) in [(b"\0\0\0\0not a profile".to_vec(), not), (repeated_tag_ink_profile(), twice), (large_and_repeated, twice)] {
+        let bad = opaque(&icc);
+        let native = psdread::decode_cmyk(&bad, 1 << 30).unwrap().unwrap();
+        let img = raster_image(&bad).unwrap();
+        assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some()), (true, false));
+        assert!(img.blob.bytes == plain.blob.bytes, "the image without a profile");
+        assert_eq!(img.note, native.note);
+        let note = img.note.expect("a note");
+        assert!(note.starts_with("the profile the file embeds can't be used for its CMYK colors") && note.contains(why), "{note}");
+    }
 }
 
 /// Opaque CMYK files, `width` × 1 pixels large, whose profile can't be used, each with a name and the
-/// one warning it gives: a damaged profile, one of RGB colors, and a well-formed one that the color
-/// engine can't read, which the image keeps.
-fn unusable_ink_files(width: u32) -> [(&'static str, Vec<u8>, String); 3] {
+/// one warning it gives: a damaged profile, one of RGB colors, one that lists a tag twice, and a
+/// well-formed one too large for the color engine, which the image keeps.
+fn unusable_ink_files(width: u32) -> [(&'static str, Vec<u8>, String); 4] {
     let row = vec![128; width as usize];
     let inks = black_ink_only_profile();
     let not = "it is damaged or isn't a profile of CMYK colors";
     let cases = [
         ("cut.psd", inks[..inks.len() - 1].to_vec(), not),
         ("rgb.psd", swapped_rgb_profile(), not),
+        ("twice.psd", repeated_tag_ink_profile(), "invalid ICC profile: its tag table lists the `A2B0` tag more than once"),
         ("large.psd", large_ink_profile(), "invalid ICC profile: it takes 10 MB or more"),
     ];
     cases.map(|(name, icc, why)| {

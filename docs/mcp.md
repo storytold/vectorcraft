@@ -4095,8 +4095,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image's), which show as those of an image without a profile. Each policy leaves an image that is too large to
   change as it is. The reply's `warnings` name both cases, with two exceptions. An unusable profile in a
   PSD or PSB file is left out when the file is read, with one warning under every policy, for the file opened or placed
-  with its layers or as its merged image; images that keep their inks also keep a CMYK profile that is only
-  unreadable to the color engine. `links.embed` gives that warning when it reads the file of an image that shows its
+  with its layers or as its merged image; images that keep their inks also keep a well-formed
+  CMYK profile that can't be used because of its size, the size of its lookup tables, its version or its connection
+  space, unless it lists a tag twice or its localized names take more than 1 MiB.
+  `links.embed` gives that warning when it reads the file of an image that shows its
   saved preview. It has none for a linked image whose unusable profile was left out when the document took in its
   pixels, as it is for a PSD or PSB file, an RGB TIFF and an image that its EXIF orientation turns. They also say when inks converted without the black point compensation asked for, because a profile's black
   point can't be measured. RGB pixels take no compensation in a document whose RGB profile converts through lookup

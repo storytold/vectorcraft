@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::io::Read;
 
 use craft_geom::{Anchor, AnchorKind, PathData, Point, SubPath};
-use vectorcraft_color::cms::{IccProfile, Intent, Lab, ProfileKind, lab::lab_to_srgb};
+use vectorcraft_color::cms::{CmsError, IccProfile, Intent, Lab, ProfileKind, lab::lab_to_srgb};
 use vectorcraft_doc::cmyk::{MAX_ICC, TooLarge, copied, icc_color_space, reserved, valid_icc, zeroed};
 
 use super::imagepolicy::{NOT_CMYK, NOT_RGB};
@@ -801,8 +801,9 @@ pub(super) struct InkProfile<'a> {
     unreadable: bool,
 }
 
-/// The embedded CMYK profile, if any. A well-formed profile can stay with the inks even if the
-/// color engine can't read it.
+/// The embedded CMYK profile, if any. A well-formed profile stays with the inks when the color
+/// engine refuses it for its size or its kind. One with damaged contents, such as a tag table that
+/// lists a tag twice, is dropped ([`IccProfile::check_contents`]).
 pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Result<Option<InkProfile<'a>>, String> {
     if h.mode != Mode::Cmyk {
         return Ok(None);
@@ -819,7 +820,12 @@ pub(super) fn cmyk_profile<'a>(h: &Header<'a>) -> Result<Option<InkProfile<'a>>,
         Ok(_) if !well_formed => (Some(DAMAGED_INK_PROFILE.into()), false),
         Ok(profile) if !profile.usable() => (Some(UNUSABLE_INK_PROFILE.into()), false),
         Ok(_) => (None, false),
-        Err(e) if well_formed => (Some(left_out_note("CMYK", &e.to_string())), true),
+        Err(e) if well_formed => {
+            if e != CmsError::LargeTables {
+                IccProfile::check_contents(bytes).map_err(|damage| damage.to_string())?;
+            }
+            (Some(left_out_note("CMYK", &e.to_string())), true)
+        }
         Err(_) => return Err(NOT_CMYK.into()),
     };
     Ok(Some(InkProfile { bytes, conversion_note, unreadable }))
