@@ -396,6 +396,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("separations", "Separations Preview", "printer"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
+    (crate::artcraft_generate::ID, "Generate Image", "sparkles"),
     ("magicWand", "Magic Wand", "wand-sparkles"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),

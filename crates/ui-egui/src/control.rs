@@ -37,7 +37,8 @@
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
-//!   without saving)
+//!   without saving; `app.quit` returns `{"pending": "generateImageQuit"}` while a picture of the
+//!   Generate Image panel is being made or not private yet, and only the person quits then)
 //! - `app.export {path?, format?, …document.export options}`: encoded by the engine, written through
 //!   the host; the document keeps its path. No path → `{dataBase64, format, bytes}` (as headless)
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
@@ -1682,6 +1683,18 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
     crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
 }
 
+/// The control a `ui.find` request asks for. A control of the Generate Image panel is answered as no control.
+fn find_control(app: &VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
+    match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Ok(found)) if crate::artcraft_generate::hides(app, ctx, p, &found) => err(craft::automation::access::NO_CONTROL),
+        Some(r) => wrap(r),
+        None => err(format!("unknown method `{method}`")),
+    }
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1742,10 +1755,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.click" | "ui.move" | "ui.wheel" | "ui.key" | "ui.type" | "ui.release" | "ui.ime" | "ui.capsLock" => {
             synthetic_input(app, ctx, method, &input_params(method, p))
         }
-        "ui.find" => match craft::automation::access::access_method(method, p, &WindowHost::of(ctx), egui::ViewportId::ROOT) {
-            Some(r) => wrap(r),
-            None => err(format!("unknown method `{method}`")),
-        },
+        "ui.find" => find_control(app, ctx, method, p),
         "ui.set" => set_ui(app, p),
         "ui.dialog.set" | "ui.dialog.confirm" | "ui.dialog.cancel" => {
             // Create Object Mosaic and Width Point convert against the selection as it is now, and Transform Each limits its
@@ -2027,8 +2037,9 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             }
             wrap(if wait { crate::background::in_foreground(app, |app| save_or_export(app, method, &p)) } else { save_or_export(app, method, &p) })
         }
-        // As the menu's Quit: `{"pending": "saveChanges"}` while a modified document is asked
-        // about; otherwise null, and the host closes the window (#830).
+        // As the menu's Quit: `{"pending": "generateImageQuit"}` while a picture being made is asked
+        // about, `{"pending": "saveChanges"}` while a modified document is; otherwise null, and the
+        // host closes the window (#830).
         "app.quit" => wrap(app.run("app.quit", json!({}))),
         other => err(format!("unknown method `{other}`")),
     }

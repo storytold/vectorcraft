@@ -952,6 +952,11 @@ impl Placed {
         Placed { warnings: warnings(r), clip_group: in_clip_group(app, r) }
     }
 
+    /// A place of art that is no editable clip group, with `warnings`.
+    pub(crate) fn with_warnings(warnings: Vec<String>) -> Self {
+        Placed { warnings, clip_group: false }
+    }
+
     /// Show it in the status bar: the first warning, with how many there are, and all of them in the
     /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
     /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
