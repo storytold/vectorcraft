@@ -736,9 +736,10 @@ impl SpanGlyph {
     }
 }
 
-/// Whether `n` or art in it has a stroke, or is the outline of a line.
+/// Whether `n` or art in it has a stroke, or is the outline of a line, also of one round glyphs.
 fn has_lines(n: &Node) -> bool {
     n.name.as_deref() == Some(LINE_OUTLINE)
+        || crate::is_glyph_line_outlines(n)
         || n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(_)))
         || n.children().is_some_and(|children| children.iter().any(|child| has_lines(child)))
 }
