@@ -2497,23 +2497,25 @@ mod tests {
         assert_eq!(w.checks_left, 1);
     }
 
-    /// Art taken out gives back the room counted for the images with Transforms in it, and those of them
-    /// with effects of their own, except the ones in definitions.
+    /// Art taken out gives back the room counted for the images with Transforms in it, those of them with
+    /// effects of their own, and the objects written without their effects, except the ones in
+    /// definitions.
     #[test]
     fn art_taken_out_gives_back_the_room_of_its_images() {
         let doc = Document::new(200.0, 100.0);
         let room = |objects: usize, bytes: usize| ImageRoom { objects, bytes };
         for (defined, left) in [(false, room(2, 5)), (true, room(5, 15))] {
             let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
-            (w.image_shapes, w.shaped_effects) = (room(2, 5), 1);
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(2, 5), 1, 1);
             let c = w.charges();
-            (w.image_shapes, w.shaped_effects) = (room(5, 15), 2);
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(5, 15), 2, 2);
             if defined {
                 w.keep_since(c);
             }
-            (w.image_shapes, w.shaped_effects) = (room(9, 115), 4);
+            (w.image_shapes, w.shaped_effects, w.effects_left_out) = (room(9, 115), 4, 4);
             w.give_back(c, "");
-            assert_eq!((w.image_shapes, w.shaped_effects), (left, 1 + usize::from(defined)), "defined: {defined}");
+            let kept = 1 + usize::from(defined);
+            assert_eq!((w.image_shapes, w.shaped_effects, w.effects_left_out), (left, kept, kept), "defined: {defined}");
         }
     }
 }

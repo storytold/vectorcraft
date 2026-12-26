@@ -1179,9 +1179,9 @@ impl<'a> Writer<'a> {
     /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]), the
     /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]) and those of them with
     /// effects ([`Self::shaped_effects`]), the images they left without room for their effects
-    /// ([`Self::image_effects_short`]) and the document's own
-    /// meshes ([`Self::own_meshes`]) are given back, except those of the definitions written since,
-    /// and the images `lines` marks are emptied (the others keep their indices) and no longer count
+    /// ([`Self::image_effects_short`]), the objects written without their effects
+    /// ([`Self::effects_left_out`]) and the document's own meshes ([`Self::own_meshes`]) are given
+    /// back, except those of the definitions written since, and the images `lines` marks are emptied (the others keep their indices) and no longer count
     /// in [`Self::payload_bytes`]. An image whose whole copies are all among them is no longer
     /// written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
     /// ([`Self::placed_images`]). The warnings of [`Self::note_undistorted`] and
@@ -1204,6 +1204,7 @@ impl<'a> Writer<'a> {
         self.freeform_patches = c.freeform_patches - (self.definition_freeform_patches - c.kept_freeform_patches);
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
         self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
+        self.effects_left_out = c.effects_left_out + (self.definition_effects_left_out - c.kept_effects_left_out);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {
