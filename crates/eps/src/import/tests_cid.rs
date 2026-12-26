@@ -1865,20 +1865,15 @@ fn notdef_glyphs_take_the_characters_of_the_selected_descendant() {
     assert_eq!(paths(&r).len(), 1);
     let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop (A) show}} (A) cshow"));
     assert_eq!(plain_texts(&r), ["日"], "{:?}", r.warnings);
-    check(&format!(
-        "gsave nulldevice {set} 10 20 moveto (A) false charpath currentpoint pop 10 sub (A) stringwidth pop sub grestore abs 0.01 lt"
-    ));
+    check(&format!("gsave nulldevice {set} 10 20 moveto (A) false charpath currentpoint pop 10 sub (A) stringwidth pop sub grestore abs 0.01 lt"));
 }
 
 /// Text from a notdef descendant keeps the warning for a Unicode stand-in.
 #[test]
 fn unicode_cmap_stand_ins_warn_for_notdef_text() {
     let primary = String::from_utf8(cid_font(true)).unwrap();
-    let mappings = format!(
-        "/CIDSystemInfo [ {} {} ] def 1 usefont 1 beginnotdefchar <65e5> 3722 endnotdefchar",
-        system_info("Identity"),
-        system_info("Japan1")
-    );
+    let mappings =
+        format!("/CIDSystemInfo [ {} {} ] def 1 usefont 1 beginnotdefchar <65e5> 3722 endnotdefchar", system_info("Identity"), system_info("Japan1"));
     let cmap = extending_cmap("Own-H", "UniJIS2004-UTF16-H", &mappings);
     let set = format!("{primary}{cmap}/X /Own-H [/TestCID /NotInFile] composefont 20 scalefont setfont");
     let r = super::tests::read(&format!("{set} 10 20 moveto <65e5> show"));
