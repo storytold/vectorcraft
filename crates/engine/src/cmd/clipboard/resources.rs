@@ -15,6 +15,7 @@
 //! a family that means another font in the document comes in under another name ([`plan_import`]).
 //! Pasting back into the document the objects came from uses its resources as they are now.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,7 +38,7 @@ use super::super::textstyles::same_def;
 use super::super::typecmd::{refresh_bounds, refresh_bounds_but_inline, refresh_bounds_in, same_once_fitted};
 
 use super::super::patterncmds::add_pattern;
-use super::super::{EngineError, Result, bad, unique_name};
+use super::super::{EngineError, Result, Session, bad, unique_name};
 use super::Clipboard;
 
 /// A resource kind objects refer to (graphic styles by id, the others by name).
@@ -424,6 +425,13 @@ pub(super) struct Used {
 type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
 
 impl Used {
+    /// The usable composite fonts whose families this art names.
+    fn composite_fonts_from(&self, src: &Document) -> Vec<CompositeFont> {
+        let usable = CompositeFont::usable(&src.composite_fonts);
+        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
+        fonts.iter().filter(|f| self.families.contains(&f.name.to_lowercase())).cloned().collect()
+    }
+
     fn of<'a>(defs: &Defs<'a>, nodes: impl IntoIterator<Item = &'a Node>) -> Self {
         let mut used = Used::default();
         used.follow(defs, nodes.into_iter().map(Source::Node).collect());
@@ -1540,6 +1548,37 @@ impl Imported {
             }
         }
     }
+    /// `d`, which this import has changed, with the art of its symbols as the paste leaves it, to
+    /// measure the pasted copies `nodes` with before they go in: graphs in that art are drawn with the
+    /// designs `d` keeps and the ones added, and its type is laid out around the symbols it shows
+    /// inline. The graphs in `nodes` are drawn with the designs `d` keeps, and the appearance changes
+    /// of the instances in `nodes` follow the redrawn art, as they do once pasted.
+    pub(super) fn settled<'a>(&self, d: &'a Document, nodes: &mut Vec<Node>) -> Cow<'a, Document> {
+        let same_symbols = self.added_symbols.is_empty() && self.added_designs.is_empty();
+        if same_symbols && self.kept_designs.is_empty() {
+            return Cow::Borrowed(d);
+        }
+        let mut settled = d.clone();
+        // Before the symbols, as the paste does: a design's cut copy is clipped to the size its
+        // symbols have when the graph is drawn.
+        for n in nodes.iter_mut() {
+            crate::cmd::graph::redraw_detached(&mut settled, n, &self.kept_designs);
+        }
+        if same_symbols {
+            return Cow::Owned(settled);
+        }
+        // On top of the copy's layers while its symbols are redrawn, which changes the instances there.
+        settled.layers.push(Arc::new(Node::group(vectorcraft_doc::NodeId(0), nodes.drain(..).map(Arc::new).collect())));
+        crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &self.added_symbols, &self.kept_designs);
+        if !self.added_designs.is_empty() {
+            let held: BTreeSet<String> = d.symbols.iter().map(|s| s.name.clone()).filter(|s| !self.added_symbols.contains(s)).collect();
+            crate::cmd::graph::redraw_symbols_with_designs(&mut settled, &held, &self.added_designs);
+        }
+        if let Some(NodeKind::Group { children, .. }) = settled.layers.pop().map(|group| Arc::unwrap_or_clone(group).kind) {
+            nodes.extend(children.into_iter().map(Arc::unwrap_or_clone));
+        }
+        Cow::Owned(symbols_sized(&settled))
+    }
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
     /// other darkness take the contrast a redraw sets there. Graph labels pasted without formatting take the default black
     /// or white of `d`'s color mode. Fonts the copy carries are bound to the faces `d` holds.
@@ -1565,11 +1604,13 @@ impl Imported {
 }
 
 impl Clipboard {
-    /// `nodes` (from `src`) and the resources of `src` they use.
+    /// `nodes` (from `src`) and the resources of `src` they use. The type in them that still has a
+    /// font name as the file of `src` gave it gets its font here ([`Session::resolve_clipboard_fonts`]);
+    /// `src` keeps the name.
     pub(crate) fn gather(src: &Document, nodes: Vec<Node>) -> Self {
         let library = OnceCell::new();
         let used = Used::of(&Defs::of(src, &library), &nodes);
-        Self::with_used(src, &used, &library, nodes)
+        Session::resolve_clipboard_fonts(src, Self::with_used(src, &used, &library, nodes))
     }
 
     /// [`Self::gather`] for `src` with its placed files mounted and their brushes named
@@ -1594,9 +1635,6 @@ impl Clipboard {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
-        // Those the document can use, as its type draws in them.
-        let usable = CompositeFont::usable(&src.composite_fonts);
-        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
         let mut frames = std::collections::HashSet::new();
         if !src.text_threads.is_empty() {
             for node in &nodes {
@@ -1620,7 +1658,7 @@ impl Clipboard {
             normal_type.swatches = src.swatches_iter().filter(|w| under.carries(w) && !used.carries(w)).cloned().collect();
         }
         Self {
-            composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
+            composite_fonts: used.composite_fonts_from(src),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
             symbol_options: src
@@ -1644,6 +1682,14 @@ impl Clipboard {
             text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
+        }
+    }
+
+    /// Select the source composite fonts used by the clipboard's current art and resources.
+    pub(crate) fn refresh_composite_fonts_from(&mut self, src: &Document) {
+        if !src.composite_fonts.is_empty() {
+            let used = Used::of(&self.defs(&self.graph_designs), &self.nodes);
+            self.composite_fonts = used.composite_fonts_from(src);
         }
     }
 

@@ -241,6 +241,7 @@ impl Renderer {
             host_outline_images: None,
             in_warp_piece: false,
             inline_depth: 0,
+            open_symbols: Vec::new(),
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
             isolation_settled: false,
@@ -248,6 +249,7 @@ impl Renderer {
             outline_type: false,
             proof_art: None,
             proof_source_art: None,
+            placed_inks: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             mounted_proof_art: None,
@@ -346,6 +348,10 @@ impl Renderer {
         let start = now();
         let drawn = open_fills_hidden(doc);
         let doc = drawn.as_deref().unwrap_or(doc);
+        // The supersampled render below makes these for itself, from the same document and options.
+        let (own, asked) = (doc, opts);
+        let inks = proof::with_placed_inks(doc, opts, &mut self.placed_inks);
+        let doc = inks.as_ref().unwrap_or(doc);
         let adjusted = proof::document_separations(doc, opts);
         let opts = adjusted.as_ref().unwrap_or(opts);
         let exact_pans = exact_pans || opts.supersample;
@@ -354,9 +360,9 @@ impl Renderer {
             if let Some(k) = Self::supersample_for(doc, view, w, h, opts) {
                 #[cfg(test)]
                 SUPERSAMPLED_BY.with(|v| v.borrow_mut().push(k));
-                let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..opts.clone() };
+                let hard = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..asked.clone() };
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
-                let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
+                let big: Rendered = self.render_as(own, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
                 self.hairline = hairline;
                 if let FrameOutput::Sample(extra) = output {
                     let mut extra = extra.borrow_mut();
@@ -666,6 +672,7 @@ impl Renderer {
         self.stamp += 1;
         self.measuring = false;
         self.inline_depth = 0;
+        self.open_symbols.clear();
         self.ink_retry = false;
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).

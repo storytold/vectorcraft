@@ -10,6 +10,27 @@ use crate::*;
 
 include!("support/linkwatch.rs");
 
+/// Looks at another document meanwhile do not forget the linked files of one that can be reopened.
+#[test]
+fn a_link_changed_while_its_document_was_closed_is_noticed_once_it_reopens() {
+    let dir = Folder::new("watch-reopened");
+    let path = dir.file("art.png");
+    std::fs::write(&path, png(40, 40, RED)).unwrap();
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    let id = place(&mut s, &path);
+    look(&mut s);
+    let uid = s.active().unwrap().uid;
+    s.keep_closed(None, |s| s.execute("file.close", &json!({}))).unwrap();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("links.updateChanged", &json!({})).unwrap();
+    save(&path, &png(40, 40, BLUE));
+    s.reopen_closed(uid).unwrap();
+    assert_eq!(colour(&s), RED);
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+}
+
 #[test]
 fn a_look_whose_worker_ended_without_stamps_does_not_stop_later_looks() {
     let dir = Folder::new("watch-unwound");

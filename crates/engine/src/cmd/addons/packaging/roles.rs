@@ -466,7 +466,7 @@ fn keep_on_graphs(before: &Document, d: &mut Document, written: &[(NodeId, usize
         marks.sort_by_key(|id| shows_role(*id));
     }
     let strokes: Vec<(NodeId, bool)> = marks.iter().map(|id| (*id, false)).collect();
-    capture_series_top_paints(d, &strokes);
+    capture_series_top_paints(before, d, &strokes);
     capture_series_overprint(d, &strokes);
     // Store opacity and blend mode when the role adds a stroke, shows a hidden stroke, or paints an unpainted stroke.
     let unseen = |id: NodeId| gives && before.node(id).and_then(|n| n.appearance.stroke()).is_none_or(|st| !st.visible || st.paint.is_none());

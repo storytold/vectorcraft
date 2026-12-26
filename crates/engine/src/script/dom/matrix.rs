@@ -76,7 +76,7 @@ fn with_defaults(mut info: MemberInfo) -> MemberInfo {
 }
 
 /// The record for `m`, or a `RangeError` when a value is not finite.
-fn record(m: Matrix) -> Answer {
+pub(super) fn record(m: Matrix) -> Answer {
     if m.iter().any(|v| !v.is_finite()) {
         return Err(HostError::Range("the matrix has a value too large for a number".into()));
     }

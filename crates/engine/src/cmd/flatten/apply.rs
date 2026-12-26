@@ -378,8 +378,9 @@ fn plan_keeping(
     let (clipped, clip_refused) = clipped_roots(src, roots, &plain, regions, &mut clip_outlines, budgets);
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     for (i, error) in outline_errors.iter_mut().enumerate().filter(|(i, _)| clip_refused[*i]) {
-        let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
-        if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(shows) {
+        let shows = |r: Rect| r.area() > 0.0 && shows_in_known_clips(src, roots[i], r, &clip_outlines);
+        let on_pages = |r: Rect| regions.map_or_else(|| shows(r), |rs| rs.iter().any(|page| shows(r.intersect(*page))));
+        if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(on_pages) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
         }
     }
@@ -897,6 +898,27 @@ pub(super) struct Kept {
     /// How many placed documents, those in symbol instances included, show art that an outline
     /// option leaves as it is ([`Holds::unread`]), while such an option is on.
     pub(super) unread: usize,
+    /// The shown placed documents and symbol instances with symbol instances that an outline option
+    /// leaves as they are.
+    live: Vec<LiveArt>,
+}
+
+/// A placed document, or a symbol instance in the art of an opened one, whose symbol instances keep
+/// art that an outline option would outline ([`Holds::live_text`], [`Holds::live_strokes`]).
+pub(super) struct LiveArt {
+    id: NodeId,
+    text: bool,
+    strokes: bool,
+}
+
+/// What the outline options leave as it is once the files are opened.
+#[derive(Default)]
+pub(super) struct LeftArt {
+    /// How many placed documents, those in symbol instances included, still hold art that an
+    /// outline option leaves as it is ([`Kept::unread`]): one placed document can hold several.
+    pub(super) unread: usize,
+    /// The objects with symbol instances that stay ([`Kept::live`]).
+    pub(super) live: Vec<LiveArt>,
 }
 
 /// One object [`apply`] outlines.
@@ -940,6 +962,7 @@ impl Kept {
             opaque: vec![],
             linked: vec![],
             unread: 0,
+            live: vec![],
         };
         if let Some(n) = d.node(root) {
             k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
@@ -1001,6 +1024,11 @@ impl Kept {
             return;
         }
         self.unread = self.unread.saturating_add(holds.unread);
+        let live_strokes = at.leaf && holds.live_strokes || o.text_to_outlines && holds.live_strokes_with_text;
+        let live = LiveArt { id: n.id, text: o.text_to_outlines && holds.live_text, strokes: o.strokes_to_outlines && live_strokes };
+        if shown && (live.text || live.strokes) {
+            self.live.push(live);
+        }
         let text = o.text_to_outlines && holds.text;
         let strokes = o.strokes_to_outlines && at.leaf && holds.strokes;
         if !text && !strokes {
@@ -1293,6 +1321,26 @@ fn clipped_roots(
         .collect();
     clipped.sort_by_key(|(i, _)| *i);
     clipped.into_iter().map(|(_, clipped)| clipped).unzip()
+}
+
+/// Whether part of `area`, where object `id` of `src` can paint, lies inside every clipping path
+/// around it that `outlines` holds the region of. Only their boxes count when a container around the
+/// object is live or has effects, which can draw its art elsewhere.
+fn shows_in_known_clips(src: &Document, id: NodeId, area: Rect, outlines: &ClipOutlines) -> bool {
+    let ancestry = src.ancestry(id).unwrap_or_default();
+    let around = ancestry.get(..ancestry.len().saturating_sub(1)).unwrap_or_default();
+    let moved = around.iter().filter_map(|a| src.node(*a)).any(|n| vectorcraft_doc::live::is_live(n) || has_effects(n));
+    let mut page = if moved { ClippedPage::under_effects(area) } else { ClippedPage::new(area) };
+    for pair in ancestry.windows(2) {
+        let Some(clip) = src.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first()) else { continue };
+        if clip.id != pair[1]
+            && let Some(Ok(Some(region))) = outlines.get(&clip.id)
+            && let NodeKind::Path { path, rule, .. } = &region.kind
+        {
+            page = page.clipped_by(path, *rule);
+        }
+    }
+    !page.is_empty()
 }
 
 /// Whether layer or group `n` draws what it holds as it is: opaque, in Normal mode, not isolated.
@@ -2536,7 +2584,7 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
 /// `o` counts ([`FlattenOptions::counts_colorize`]) are expanded; see-through tile pixels are
 /// expanded when `o.no_transparency` or `o.over_white` counts them. `None` when nothing changes.
 /// Also returns notes on rasterized gradients and decode failures across the whole document, and
-/// decode failures on `pages` (anywhere when `pages` is `None`).
+/// decode failures and art left live on `pages` (anywhere when `pages` is `None`).
 pub(crate) fn flatten_document_noting_undecoded(
     doc: &Document,
     o: &FlattenOptions,
@@ -2562,7 +2610,8 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat.or(expanded), gradients))
 }
 
-/// Notes on the images flattening makes, including decode failures on and off the output pages.
+/// Notes on the images flattening makes, including decode failures on and off the output pages, and
+/// on the art the outline options leave as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OutputNotes {
     /// Transparent art was flattened, not only type, strokes or overprints changed.
@@ -2578,6 +2627,37 @@ pub(crate) struct OutputNotes {
     pub(crate) undecoded: bool,
     /// An image in the art couldn't be decoded and is missing from an image, wherever that image is.
     pub(crate) undecoded_anywhere: bool,
+    /// Convert All Text to Outlines leaves type in a placed document's symbol instance.
+    pub(crate) live_text: bool,
+    /// Convert All Strokes to Outlines leaves strokes in a placed document's symbol instance.
+    pub(crate) live_strokes: bool,
+    /// Such type or strokes are left, wherever the instance is.
+    pub(crate) live_anywhere: bool,
+}
+
+impl OutputNotes {
+    /// Note the objects `live` of `d` that show on one of `regions` (anywhere when `None`).
+    fn note_live(&mut self, d: &Document, live: &[LiveArt], regions: Option<&[Rect]>) {
+        self.live_anywhere = !live.is_empty();
+        for art in live {
+            // Objects of the same kind as those noted already need no page check.
+            if (art.text && !self.live_text || art.strokes && !self.live_strokes) && live_art_shows(d, art.id, regions) {
+                self.live_text |= art.text;
+                self.live_strokes |= art.strokes;
+            }
+        }
+    }
+}
+
+/// Whether object `id` of `d` can show on one of `regions` (anywhere when `None`). In a live object
+/// such as a Repeat, that object is checked: it draws its members in other places too. The check
+/// takes the bounds of the whole object, also where the instance in it shows on another page.
+fn live_art_shows(d: &Document, id: NodeId, regions: Option<&[Rect]>) -> bool {
+    let Some(regions) = regions else { return true };
+    let ancestry = d.ancestry(id).unwrap_or_default();
+    let live = ancestry.into_iter().find(|a| d.node(*a).is_some_and(vectorcraft_doc::live::is_live));
+    let drawn = live.unwrap_or(id);
+    d.node(drawn).is_some_and(|n| !OutlineOutput::new(regions, d, drawn).misses(d, n))
 }
 
 /// The part of a page that the clipping around an object leaves visible.
@@ -3541,8 +3621,8 @@ pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Res
     Ok((flat, notes.gradients))
 }
 
-/// Whole-document flattening with outline failures and the gradient and page-specific undecoded-image notes
-/// limited to output pages.
+/// Whole-document flattening with outline failures and the gradient, live-art and page-specific
+/// undecoded-image notes limited to output pages.
 pub(crate) fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
     let mut notes = OutputNotes::default();
     let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions), Some(regions))?;
@@ -3563,7 +3643,8 @@ fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific undecoded-image note limited to `note_regions` (each anywhere when `None`).
+/// and the page-specific undecoded-image and live-art notes limited to `note_regions` (each anywhere
+/// when `None`).
 fn flatten_expanded_with(
     doc: &Document,
     o: &FlattenOptions,
@@ -3600,6 +3681,8 @@ fn flatten_expanded_with(
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
+        let live: Vec<_> = plan.work.into_iter().flat_map(|k| k.live).collect();
+        notes.note_live(&d, &live, note_regions);
         if changed {
             if o.no_transparency.is_some() {
                 for l in &mut d.layers {
@@ -3610,7 +3693,9 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut 0)?;
+    let mut left = LeftArt::default();
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut left)?;
+    notes.note_live(&d, &left.live, note_regions);
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -4159,10 +4244,10 @@ pub(super) fn apply(
     plan: Plan,
     o: &FlattenOptions,
     placed: &mut HashSet<NodeId>,
-    unread: &mut usize,
+    left: &mut LeftArt,
 ) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, unread)?;
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, left)?;
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
@@ -4200,16 +4285,14 @@ fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: O
     Node::group(d.alloc_id(), children)
 }
 
-/// Put `plan` in `d`. `unread` takes how many placed documents, those in symbol instances included,
-/// still hold art that an outline option leaves as it is ([`Kept::unread`]) once the files are
-/// opened: one placed document can hold several.
+/// Put `plan` in `d`. `left` takes what the outline options leave as it is.
 pub(super) fn apply_with_repeat_placement(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
-    unread: &mut usize,
+    left: &mut LeftArt,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
@@ -4237,7 +4320,7 @@ pub(super) fn apply_with_repeat_placement(
         let mut pieces = [Pieces::new(f.lines.as_ref()), Pieces::new(f.lines.as_ref())];
         for (path, wraps) in f.outlines {
             // The mark belongs only in a document made for output.
-            let open = if d.hides_open_fills() { OpenFill::Outline } else { OpenFill::Kept };
+            let open = if d.hides_open_fills() { OpenFill::Outline { colored: true } } else { OpenFill::Kept };
             pieces[usize::from(wraps)].nodes.push(Arc::new(unpainted(d, path, open)));
         }
         // The image goes under the regions, reaching past its own ([`image_underlap`]): their edges
@@ -4284,12 +4367,13 @@ pub(super) fn apply_with_repeat_placement(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut files = Files::new();
-    *unread = 0;
+    *left = LeftArt::default();
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
     for k in plan.work {
         let opened = files.opened();
-        let k = k.place_outline_sources(d, o, expansion, &mut files)?;
-        *unread = unread.saturating_add(k.unread);
+        let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
+        left.unread = left.unread.saturating_add(k.unread);
+        left.live.append(&mut k.live);
         if o.strokes_to_outlines && files.opened() > opened {
             // The files' brushes joined the document's.
             brushes = vectorcraft_brush::library(d);
@@ -4609,8 +4693,12 @@ fn outline_kept(
 
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
 pub(super) fn stroked(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
-        && n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0))
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && paints_stroke(&n.appearance)
+}
+
+/// Whether `appearance` has a visible stroke with a paint and a weight.
+pub(super) fn paints_stroke(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() && s.width > 0.0))
 }
 
 /// Drop the overprints of `n` itself.
@@ -5384,7 +5472,7 @@ mod tests {
             doc = isolated_doc(&doc, vec![outer]);
             let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
             let p = plan(&doc, &[id], &o, true, None).unwrap();
-            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut 0).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
             let kept = doc.node(id).unwrap().clone();
             for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
                 assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -6596,6 +6684,53 @@ mod tests {
         with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
     }
 
+    /// Art in the hole of a clipping path outside a live one past the object limit does not show, so
+    /// it gives no error. Art that reaches the filled part does, and so does art that an effect or a
+    /// repeat between the two clipping paths can draw there.
+    #[test]
+    fn flatten_leaves_art_in_the_hole_of_an_outer_clip_around_a_refused_live_clip() {
+        use vectorcraft_doc::live::with_generation_budget;
+
+        let none = || Appearance::basic(Paint::None, Paint::None, 0.0);
+        for (hole, between, refuses) in [
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "nothing", false),
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "effect", true),
+            (Rect::new(2.0, 2.0, 38.0, 38.0), "repeat", true),
+            (Rect::new(2.0, 2.0, 20.0, 38.0), "nothing", true),
+        ] {
+            let mut d = Document::new(40.0, 40.0);
+            let square = |d: &mut Document, r: Rect| {
+                Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+            };
+            let keys = [0.0, 20.0].map(|x| Arc::new(square(&mut d, Rect::new(x, 0.0, x + 20.0, 40.0))));
+            let live = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+            let mut art = square(&mut d, Rect::new(5.0, 5.0, 35.0, 35.0));
+            art.opacity = 0.5;
+            let id = art.id;
+            let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(live), Arc::new(art)], clip: true });
+            if between == "effect" {
+                let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true };
+                inner.appearance.effects.push(effect);
+            } else if between == "repeat" {
+                let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(inner)], 0.0, 0.0);
+                inner = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+            }
+            let mut ring = shapes::rectangle(Rect::new(-10.0, -10.0, 50.0, 50.0));
+            ring.subpaths.extend(shapes::rectangle(hole).subpaths);
+            let mut clip = Node::path(d.alloc_id(), ring, none());
+            if let NodeKind::Path { rule, .. } = &mut clip.kind {
+                *rule = FillRule::EvenOdd;
+            }
+            let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inner)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, outer).unwrap();
+
+            let limited = with_generation_budget(1, || plan(&d, &[id], &FlattenOptions::default(), false, None).map(|_| ()));
+            let error = limited.err().map(|e| e.to_string());
+            assert_eq!(error.as_deref(), refuses.then_some(TOO_MANY_LIVE_OBJECTS), "hole {hole:?}, {between} between");
+        }
+    }
+
     /// The live clipping paths around art at 0% opacity and around art off the page do not take the
     /// budget that the clipping path of painted art needs, whichever comes first.
     #[test]
@@ -6824,7 +6959,7 @@ mod tests {
         );
         let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
         let expected_preview = reference.execute("flattener.preview", &params).unwrap();
-        reference.execute("object.flattenTransparency", &params).unwrap();
+        reference.execute("object.flattenTransparency", &json!({"ids": copies, "textToOutlines": true})).unwrap();
         let (mut actual, _, text) = fixture();
         let before = actual.doc().unwrap().doc.clone();
         let params = json!({"ids": [text], "textToOutlines": true, "highlight": "outlinedText"});
@@ -6839,7 +6974,7 @@ mod tests {
             assert!(region.get("id").is_none());
         }
         assert_eq!(actual.doc().unwrap().doc, before);
-        actual.execute("object.flattenTransparency", &params).unwrap();
+        actual.execute("object.flattenTransparency", &json!({"ids": [text], "textToOutlines": true})).unwrap();
         let region = Rect::new(0., 0., 300., 200.);
         let mut renderer = vectorcraft_render::Renderer::new();
         let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
@@ -7142,7 +7277,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut 0).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut LeftArt::default()).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");
