@@ -1389,13 +1389,15 @@ impl<'a> NamedFonts<'a> {
         self.0.get(run.style.font_family.as_str())?.get(run.style.font_style.as_str())
     }
 
-    /// Give the `runs` that have one of the names its family and style.
+    /// Give the `runs` that have one of the names its family and style. Shapes in them stay on the
+    /// baseline of the text.
     fn resolve(&self, runs: &mut [TextRun]) {
         for run in runs {
             if let Some(font) = self.of_run(run) {
                 let (family, style) = font.get_or_init(|| cmd::fileio::freehand_font(&run.style.font_family, &run.style.font_style));
                 run.style.font_family.clone_from(family);
                 run.style.font_style.clone_from(style);
+                cmd::fileio::seat_shape(run);
             }
         }
     }
@@ -1476,6 +1478,8 @@ fn write_font_changes(raw: &mut Value, before: &Value, after: Value) {
 /// ([`Document::unresolved_fonts`]) the family and style reading the file now would give it.
 fn resolve_fonts(doc: &mut Document) {
     let names = std::mem::take(&mut doc.unresolved_fonts);
+    // Seating shapes in the text reads their bounds, which a recovered document does not have yet.
+    doc.resolve_inline_art();
     NamedFonts::of(&names).resolve_in(doc);
 }
 
@@ -1598,7 +1602,7 @@ fn text_trees(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
 }
 
 /// [`text_trees`], to change.
-fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
+pub(crate) fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
     let trees = doc.layers.iter_mut().chain(doc.symbols.iter_mut().map(|s| &mut s.art));
     let trees = trees.chain(doc.graph_designs.iter_mut().map(|g| &mut g.art));
     trees.chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))

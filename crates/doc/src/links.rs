@@ -144,6 +144,31 @@ pub fn path_separators(path: &str) -> &'static [char] {
     if path.contains(':') && !path.contains(SLASHES) { &[':'] } else { SLASHES }
 }
 
+/// Whether `path` is a full path on a Windows drive, such as `C:\art\logo.tif`.
+pub fn on_windows_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+/// Stands before the hash of the stored path in the keys of [`dropped_path_key`].
+pub const DROPPED_PATH: &str = "-from-";
+
+/// The key of an imported link whose stored path names no place on this system, so that the link does
+/// not keep it, or loses it when its art is placed (`anchor_missing_relative` of vectorcraft-engine).
+/// `preview` is the hash of the preview's bytes. The link then has only the file's name, so the key
+/// keeps apart files of one name from different folders. The case of a classic Mac OS path or one on a
+/// Windows drive does not count, nor does which slash the latter is written with. An image gets another
+/// key when its file is read.
+pub fn dropped_path_key(preview: &str, stored_path: &str) -> String {
+    let path = if on_windows_drive(stored_path) {
+        stored_path.to_lowercase().replace('/', "\\")
+    } else if path_separators(stored_path) == [':'] {
+        stored_path.to_lowercase()
+    } else {
+        stored_path.to_string()
+    };
+    format!("{preview}{DROPPED_PATH}{}", hash_bytes(path.as_bytes()))
+}
+
 impl From<&str> for LinkInfo {
     fn from(path: &str) -> Self {
         Self::new(path)
@@ -285,11 +310,23 @@ pub const MISSING_SIDE: u32 = 64;
 /// in the data): a light tile, crossed out, [`MISSING_SIDE`] pixels a side, as a PNG. `None` when
 /// it can't be encoded.
 pub fn missing_placeholder() -> Option<Vec<u8>> {
+    crossed_out([236, 236, 236, 255], 1)
+}
+
+/// [`missing_placeholder`] with thinner lines and no tile, for a drawing whose own art under the
+/// linked image shows until its file is found.
+pub fn see_through_placeholder() -> Option<Vec<u8>> {
+    crossed_out([0; 4], 0)
+}
+
+/// A square of the color `tile`, [`MISSING_SIDE`] pixels a side, with a frame and a cross whose
+/// lines reach `spread` pixels to both sides of the diagonals, as a PNG.
+fn crossed_out(tile: [u8; 4], spread: u32) -> Option<Vec<u8>> {
     let last = MISSING_SIDE - 1;
     let img = image::RgbaImage::from_fn(MISSING_SIDE, MISSING_SIDE, |x, y| {
         let edge = x == 0 || y == 0 || x == last || y == last;
-        let cross = x.abs_diff(y) <= 1 || (x + y).abs_diff(last) <= 1;
-        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { [236, 236, 236, 255] })
+        let cross = x.abs_diff(y) <= spread || (x + y).abs_diff(last) <= spread;
+        image::Rgba(if edge || cross { [200, 60, 60, 255] } else { tile })
     });
     let mut png = Vec::new();
     img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
@@ -677,6 +714,15 @@ mod tests {
     fn the_placeholder_is_a_png() {
         let png = missing_placeholder().unwrap();
         assert_eq!(image::load_from_memory(&png).unwrap().width(), MISSING_SIDE);
+    }
+
+    #[test]
+    fn the_see_through_placeholder_paints_its_lines_only() {
+        let img = image::load_from_memory(&see_through_placeholder().unwrap()).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (MISSING_SIDE, MISSING_SIDE));
+        let alpha = |x, y| img.get_pixel(x, y)[3];
+        assert_eq!([alpha(0, 20), alpha(20, 20), alpha(43, 20)], [255; 3], "the frame and both diagonals");
+        assert_eq!([alpha(32, 10), alpha(10, 32), alpha(22, 20)], [0; 3], "beside the lines");
     }
 
     #[test]

@@ -130,6 +130,97 @@ fn freehand_text_on_a_path_opens_as_type_on_that_path() {
     assert!(ink.center().x > line.x0 && ink.center().x < line.x1, "{ink:?}");
 }
 
+/// The only text of a drawing, and the warnings from opening it.
+fn opened_text(bytes: &[u8]) -> (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_doc::TextObject, String) {
+    let mut s = Session::new();
+    let result = open_bytes(&mut s, "label.fh9", bytes, None).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let mut texts = Vec::new();
+    walk(&doc.layers[0], &mut |n| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &n.kind {
+            texts.push((**text).clone());
+        }
+    });
+    let [text] = texts.as_slice() else { panic!("one text, got {}", texts.len()) };
+    (doc, text.clone(), result["warnings"].to_string())
+}
+
+/// The box is 21 points tall for type of 20 points, less than the lines of many fonts, and no wider
+/// than its text was in the font of the drawing.
+#[test]
+fn freehand_text_in_a_box_drawn_around_its_line_is_all_shown() {
+    let (_, text, warnings) = opened_text(&vectorcraft_freehand::synth::one_line_box("Wide words", 11, 9));
+    assert_eq!(warnings, "[]");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    assert!(!laid.overflow, "{:?}", text.kind);
+    assert_eq!(laid.lines.len(), 1);
+    let baseline = text.xf * kurbo::Point::ZERO;
+    assert!((baseline.x - 100.0).abs() < 1e-3 && (baseline.y - 116.0).abs() < 1e-3, "{baseline:?}");
+}
+
+/// Each shape is a square 15 points wide and tall in the text, and the text moves on by 16 points
+/// after it.
+#[test]
+fn shapes_in_a_line_of_freehand_text_stand_on_its_baseline() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text};
+
+    for (on_path, x, y) in [(false, 100.0, 116.0), (true, 50.0, 110.0)] {
+        let (doc, text, warnings) = opened_text(&shapes_in_text(9, on_path, ShapeDamage::None));
+        assert!(!warnings.contains("shapes in a line of text"), "{warnings}");
+        let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(content, "\u{FFFC}\u{FFFC}-12");
+        assert_eq!(doc.symbols.len(), 1, "the two shapes are the same");
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+        assert!(!laid.overflow);
+        let squares: Vec<_> = laid.inlines.iter().map(|art| text.xf.transform_rect_bbox(art.bounds)).collect();
+        assert_eq!(squares.len(), 2);
+        for (i, square) in squares.iter().enumerate() {
+            let left = x + 16.0 * i as f64;
+            for (got, want) in [(square.x0, left), (square.x1, left + 15.0), (square.y0, y - 15.0), (square.y1, y)] {
+                assert!((got - want).abs() < 0.01, "on a path: {on_path}, shape {i}: {square:?}");
+            }
+        }
+    }
+}
+
+/// The font in the folder `Fonts` beside the drawing has taller capitals than the one that stands in
+/// for it while the drawing is read.
+#[test]
+fn shapes_in_freehand_text_stay_on_the_baseline_in_a_font_beside_the_drawing() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text_of};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-shapes-beside-font");
+    std::fs::create_dir(dir.join("Fonts")).unwrap();
+    std::fs::write(dir.join("Fonts").join("Tall.ttf"), height_font(true).unwrap()).unwrap();
+    let path = dir.join("label.fh9");
+    std::fs::write(&path, shapes_in_text_of(HEIGHT_FAMILY, 9, false, ShapeDamage::None)).unwrap();
+    let mut s = Session::new();
+    s.execute("prefs.set", &json!({"key": "loadDocumentFonts", "value": true})).unwrap();
+    s.execute("document.open", &json!({"path": path})).unwrap();
+    let fonts = s.execute("text.documentFonts", &json!({})).unwrap();
+    assert_eq!(fonts["fonts"][0]["family"], HEIGHT_FAMILY, "{fonts}");
+    let mut bottoms = Vec::new();
+    walk(&s.doc().unwrap().doc.layers[0], &mut |n| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &n.kind {
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+            bottoms.extend(laid.inlines.iter().map(|art| text.xf.transform_rect_bbox(art.bounds).y1));
+        }
+    });
+    assert!(bottoms.len() == 2 && bottoms.iter().all(|y| (y - 116.0).abs() < 0.01), "{bottoms:?}");
+}
+
+#[test]
+fn a_shape_far_too_large_for_its_line_is_left_out_with_a_warning() {
+    use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text};
+
+    let (doc, text, warnings) = opened_text(&shapes_in_text(9, false, ShapeDamage::TooLow));
+    assert_eq!(doc.symbols.len(), 1, "only the symbol of the shape that is shown");
+    assert!(warnings.contains("shapes in a line of text that could not be drawn were left out"), "{warnings}");
+    let content: String = text.runs.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(content, "\u{FFFC}-12");
+}
+
 #[test]
 fn freehand_open_errors_name_the_problem() {
     let mut s = Session::new();
@@ -223,6 +314,189 @@ fn pict_frames_survive_freehand_signatures_in_application_data_or_frame_coordina
         frame[6..8].copy_from_slice(&18000i16.to_be_bytes());
         assert!(vectorcraft_metafile::is_pict(&frame));
         assert_eq!(detect("bare.fh11", &frame).unwrap().id, "pict");
+    }
+}
+
+/// A 3 by 2 pixel PNG at `path`: red in the top-left corner, white elsewhere.
+fn write_picture(path: &std::path::Path) {
+    let mut pixels = image::RgbImage::from_pixel(3, 2, image::Rgb([255; 3]));
+    pixels.put_pixel(0, 0, image::Rgb([255, 0, 0]));
+    pixels.save_with_format(path, image::ImageFormat::Png).unwrap();
+}
+
+/// Writes a drawing to `file` that shows one picture twice, linked to `name` on a disk that no system
+/// here can have → its path.
+fn write_linked(file: std::path::PathBuf, name: &str) -> String {
+    let path = format!("Disk:art:{name}");
+    std::fs::write(&file, vectorcraft_freehand::synth::linked_image(name, path.as_bytes(), 9)).unwrap();
+    file.to_string_lossy().into_owned()
+}
+
+fn linked_images(s: &Session) -> Vec<vectorcraft_doc::ImageObject> {
+    let mut found = vec![];
+    s.doc().unwrap().doc.visit_images(|_, image| found.push(image.clone()));
+    found
+}
+
+/// Both pictures are turned a quarter to the left, so their top edges run up the page.
+fn assert_in_place(images: &[vectorcraft_doc::ImageObject]) {
+    let [first, second] = images else { panic!("{} images", images.len()) };
+    for (image, x) in [(first, 50.0), (second, 110.0)] {
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        for (pixel, page) in [((0.0, 0.0), (x, 170.0)), ((w, 0.0), (x, 130.0)), ((0.0, h), (x + 30.0, 170.0))] {
+            let at = image.xf * kurbo::Point::from(pixel);
+            assert!((at - kurbo::Point::from(page)).hypot() < 1e-3, "{pixel:?} at {at:?}");
+        }
+    }
+}
+
+#[test]
+fn a_linked_picture_opens_from_the_file_beside_the_drawing() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-linked");
+    write_picture(&dir.join("logo.png"));
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": drawing})).unwrap();
+    assert_eq!((&r["missingLinks"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
+    let images = linked_images(&s);
+    assert_in_place(&images);
+    assert!(images.iter().all(|image| (image.width, image.height) == (3, 2) && image.link.as_ref().unwrap().name() == "logo.png"));
+    assert_eq!(images[0].key, images[1].key, "both show one stored picture");
+    let blob = s.doc().unwrap().doc.image_blob(&images[0]).unwrap();
+    let pixels = image::load_from_memory(&blob.bytes).unwrap().into_rgba8();
+    assert_eq!((pixels.get_pixel(0, 0).0, pixels.get_pixel(0, 1).0), ([255, 0, 0, 255], [255; 4]));
+}
+
+#[test]
+fn a_missing_linked_picture_is_named_and_keeps_its_place_when_it_is_relinked() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-missing");
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let mut s = Session::new();
+    let r = s.execute("document.open", &json!({"path": drawing})).unwrap();
+    let missing = r["missingLinks"].as_array().unwrap();
+    assert_eq!(missing.iter().map(|row| row["name"].as_str()).collect::<Vec<_>>(), [Some("logo.png")], "{r}");
+    let ids = missing[0]["ids"].clone();
+    assert_eq!(ids.as_array().unwrap().len(), 2, "{r}");
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(serde_json::Value::as_str).collect();
+    assert!(matches!(warnings[..], [w] if w.contains("'logo.png' wasn't found")), "{warnings:?}");
+    assert_in_place(&linked_images(&s));
+
+    let other = dir.join("other.png");
+    write_picture(&other);
+    s.execute("links.relink", &json!({"ids": ids, "path": other.to_string_lossy()})).unwrap();
+    let images = linked_images(&s);
+    assert!(images.iter().all(|image| (image.width, image.height) == (3, 2)));
+    assert_in_place(&images);
+}
+
+/// The files all get one link path, because the folders of stored paths of another system are left off.
+#[test]
+fn relinking_all_instances_keeps_apart_files_of_one_name_from_different_folders() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-one-name");
+    let place = dir.join("logo.png");
+    let here = place.to_string_lossy().into_owned();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    // Each file is in two drawings, and each drawing shows its file twice. Two files are written in
+    // another case the second time. The third one is beside the drawings, named with its path and without.
+    let mut first = vec!["Disk:one:logo.png", "Disk:two:logo.png", here.as_str()];
+    let mut second = vec!["disk:One:logo.png", "Disk:two:logo.png", ""];
+    // These are places of their own on Windows.
+    if !cfg!(windows) {
+        first.extend([r"C:\one\logo.png", "C:/two/logo.png"]);
+        second.extend([r"c:\One\logo.png", "c:/Two/logo.png"]);
+    }
+    let mut files = vec![std::collections::BTreeSet::new(); first.len()];
+    let mut placed = std::collections::BTreeSet::new();
+    for (file, path) in first.iter().chain(&second).enumerate() {
+        let drawing = dir.join("mark.fh9");
+        std::fs::write(&drawing, vectorcraft_freehand::synth::linked_image("logo.png", path.as_bytes(), 9)).unwrap();
+        s.execute("file.place", &json!({"path": drawing.to_string_lossy()})).unwrap();
+        s.doc().unwrap().doc.visit_stored(|n, _| {
+            if let vectorcraft_doc::NodeKind::Image(image) = &n.kind
+                && placed.insert(n.id.0)
+            {
+                assert_eq!(std::path::Path::new(&image.link.as_ref().unwrap().path), place);
+                files[file % first.len()].insert(n.id.0);
+            }
+        });
+    }
+    let other = dir.join("other.png");
+    write_picture(&other);
+    for ids in files {
+        assert_eq!(ids.len(), 4);
+        let r = s.execute("links.relink", &json!({"ids": [ids.first()], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+        let changed: std::collections::BTreeSet<u64> = r["relinked"].as_array().unwrap().iter().filter_map(serde_json::Value::as_u64).collect();
+        assert_eq!(changed, ids, "the file in both of its drawings: {r}");
+    }
+}
+
+/// The missing picture of a drawing in each of two folders is looked for beside its drawing, but both
+/// have the same stored path.
+#[test]
+fn relinking_all_instances_takes_one_missing_file_of_drawings_in_two_folders() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-two-folders");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    for folder in ["one", "two"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        let drawing = write_linked(dir.join(folder).join("mark.fh9"), "logo.png");
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+    }
+    let paths: std::collections::BTreeSet<_> = linked_images(&s).into_iter().map(|image| image.link.unwrap().path).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let mut ids = vec![];
+    s.doc().unwrap().doc.visit_images(|n, _| ids.push(n.id.0));
+    let other = dir.join("other.png");
+    write_picture(&other);
+    s.execute("links.relink", &json!({"ids": [ids[0]], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+    let widths: Vec<_> = linked_images(&s).iter().map(|image| image.width).collect();
+    assert_eq!(widths, [3; 4]);
+}
+
+/// A picture that was missing when its drawing was placed and one read since then are linked to one path.
+#[test]
+fn relinking_all_instances_takes_a_missing_picture_and_one_read_later() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-read-later");
+    let drawing = write_linked(dir.join("mark.fh9"), "logo.png");
+    let other = dir.join("other.png");
+    image::RgbImage::from_pixel(5, 4, image::Rgb([0, 0, 255])).save_with_format(&other, image::ImageFormat::Png).unwrap();
+    for pick in 0..4 {
+        let _ = std::fs::remove_file(dir.join("logo.png"));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+        write_picture(&dir.join("logo.png"));
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+        let mut ids = vec![];
+        s.doc().unwrap().doc.visit_stored(|n, _| {
+            if matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)) {
+                ids.push(n.id.0);
+            }
+        });
+        assert_eq!(linked_images(&s).iter().filter(|image| image.width == 3).count(), 2, "two are read");
+        s.execute("links.relink", &json!({"ids": [ids[pick]], "path": other.to_string_lossy(), "scope": "all"})).unwrap();
+        assert!(linked_images(&s).iter().all(|image| (image.width, image.height) == (5, 4)), "from image {pick}");
+    }
+}
+
+/// A link that is only a file name, or a path of another system, would otherwise be looked for in the
+/// folder of the document the drawing is placed into.
+#[test]
+fn a_placed_drawing_keeps_its_missing_picture_linked_to_its_own_folder() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-place");
+    let drawing = dir.join("mark.fh9");
+    // The last one is a place of its own on Windows.
+    let stored: &[&[u8]] = &[b"", b"Disk:art:logo.png", br"C:\art\logo.png"];
+    for path in &stored[..if cfg!(windows) { 2 } else { 3 }] {
+        std::fs::write(&drawing, vectorcraft_freehand::synth::linked_image("logo.png", path, 9)).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        let r = s.execute("file.place", &json!({"path": drawing.to_string_lossy()})).unwrap();
+        let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("'logo.png' wasn't found"));
+        assert!(warned, "{r}");
+        let paths: Vec<_> = linked_images(&s).into_iter().map(|image| std::path::PathBuf::from(image.link.unwrap().path)).collect();
+        assert_eq!(paths, [dir.join("logo.png"), dir.join("logo.png")]);
     }
 }
 

@@ -2447,7 +2447,7 @@ impl ReadFile {
         self.taken = left.images.map(|policies| Box::new(TakenImages { policies, doc: read, notes, policy_changed: self.policy_changed }));
         self.policy_changed |= changed;
         self.loaded.clear_resolved_link_warnings();
-        if matches!(self.loaded.format.id, "dxf" | "dwg") {
+        if matches!(self.loaded.format.id, "dxf" | "dwg" | "freehand") {
             self.loaded.warnings.extend(super::dxfimport::missing_image_notes(&self.links.missing));
         }
         self.type_left = true;
@@ -2652,11 +2652,24 @@ fn finish_type(
     let fonts_loaded = fonts.as_ref().is_some_and(|(held, _, _)| held.is_some());
     if fonts_loaded {
         db.refresh_unavailable_notes(&mut loaded.warnings, &loaded.doc);
+        if loaded.format.id == "freehand" {
+            seat_shapes(&mut loaded.doc);
+        }
     }
     redraw_dimensions(&mut loaded.doc);
     let notes = Session::refresh_text_bounds_after_font_load(&mut loaded.doc, fonts_loaded);
     add_type_notes(&mut loaded.warnings, notes);
     Ok(fonts)
+}
+
+/// Put the shapes in the lines of text of `doc`, a FreeHand drawing just read, back on the baseline
+/// after its fonts were loaded.
+fn seat_shapes(doc: &mut Document) {
+    for tree in crate::session::text_trees_mut(doc) {
+        crate::session::each_text_where(tree, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
+            text.runs.iter_mut().for_each(super::seat_shape);
+        });
+    }
 }
 
 /// Add new notes from measuring type.
@@ -3098,6 +3111,31 @@ fn same_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
 mod document_font_tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
+
+    #[test]
+    fn shapes_in_the_text_of_layers_and_patterns_go_back_on_the_baseline() {
+        use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text};
+
+        fn shifts(doc: &mut Document, by: f64) -> Vec<f64> {
+            let mut found = vec![];
+            for tree in crate::session::text_trees_mut(doc) {
+                crate::session::each_text_where(tree, &mut |_| true, &mut |text| {
+                    for art in text.runs.iter_mut().filter_map(|run| run.inline.as_mut()) {
+                        art.baseline_shift += by;
+                        found.push(art.baseline_shift);
+                    }
+                });
+            }
+            found
+        }
+        let (mut doc, _) = super::super::freehand::import(&shapes_in_text(9, false, ShapeDamage::None)).unwrap();
+        doc.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![doc.layers[0].clone()]));
+        let right = shifts(&mut doc, 0.0);
+        assert_eq!(right.len(), 4, "two in the layer and two in the pattern");
+        shifts(&mut doc, 3.0);
+        seat_shapes(&mut doc);
+        assert_eq!(shifts(&mut doc, 0.0), right);
+    }
 
     #[test]
     fn a_canceled_font_search_is_retried_without_reading_the_links_again() {
