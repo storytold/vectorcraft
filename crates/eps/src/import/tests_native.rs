@@ -12559,6 +12559,30 @@ fn dashes_aligned_to_corners_past_their_checks_keep_the_look() {
     assert_eq!(looks, 1);
 }
 
+/// A path with aligned dashes and a Warp, which takes one of the envelopes' checks, takes one of the
+/// dashes' checks too: after it, one path less than their limit comes in live, and with none left it
+/// isn't compared.
+#[test]
+fn a_warped_path_with_aligned_dashes_takes_one_of_their_checks() {
+    let n = crate::import::ai::MAX_DASH_CHECKS;
+    let warped = warped_style(40.0, WarpOn::Object);
+    let warp = &warped[warped.find("/BasicFilter :\n(Adobe Deform)").unwrap()..warped.rfind(";\n /Part ,\n%AI9_EndArtStyles").unwrap()];
+    let end = ";\n%AI9_EndArtStyles\n";
+    let bent = aligned_dash_style().replace("(Dashed)", "(Bent)").replace(end, &format!("{warp}{end}"));
+    assert!(bent.contains("(Adobe Deform)"), "{bent}");
+    let styles = aligned_dash_style().replace("%AI9_EndArtStyles\n", "") + &bent.replace("%AI9_BeginArtStyles\n", "");
+    let own = "%_0 0 0 1 0 0 0 XA\n%_2 w\n%_20 80 m\n%_80 80 L\n%_80 30 L\n%_S\n";
+    // The look has no Warp, so the path with one keeps it.
+    let object = |style: &str| format!("u\n{}\nU\n9 () XW\n{own}1 ({style}) XW\n", aligned_dash_look(true));
+    let (bent, dashed) = (object("Bent"), object("Dashed").repeat(n));
+    for (art, live) in [(format!("{bent}{dashed}"), n - 1), (format!("{dashed}{bent}"), n)] {
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&native(&format!("{styles}{}", layer("Art", true, &art))))).unwrap();
+        assert_eq!(dashed_paths(&d).len(), live, "{notes:?}");
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64, "{live} live");
+    }
+}
+
 /// The reads of a file apart from its layers check no stroke with dashes aligned to corners in its
 /// layers against its look: the import's checks ([`crate::import::ai::MAX_DASH_CHECKS`]) are its
 /// layers' reader's, though those reads go over all of the data. Its artboards and variable library

@@ -1064,8 +1064,9 @@ impl<'a> Reader<'a> {
         // them. A stroke with dashes aligned to corners and path ends, whose fitting is VectorCraft's
         // own, is checked too, within checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and
         // without weighing the page: the envelopes' checks and share of the page check stay theirs
-        // alone. Type with such dashes waits over its drawn look until it is laid out
-        // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
+        // alone. A path with such dashes that show, and with a Warp or an effect on a fill or stroke,
+        // takes a check of each kind. Type with such dashes waits over its drawn look until it is laid
+        // out ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). An
         // object other than type or an image whose Transform makes copies is checked the same way, within
@@ -1081,8 +1082,14 @@ impl<'a> Reader<'a> {
                 let image = matches!(object.kind, NodeKind::Image(_));
                 let moved = ap.effects.iter().any(|e| e.id == "distort.transform");
                 let whole = !image || (!(moved && self.alpha_masked.contains(&object.id)) && crate::import::ai::image_look::can_compare(&ap, look));
-                let alike = whole && self.envelope_checks > 0 && {
+                // Dashes that are hidden or fully transparent show nothing to compare.
+                let fitted = ap.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none() && fits_dashes(i));
+                let checked = whole && self.envelope_checks > 0 && (!fitted || self.dash_checks > 0);
+                let alike = checked && {
                     self.envelope_checks -= 1;
+                    if fitted {
+                        take_dash_check(&mut self.dash_checks);
+                    }
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
                     shape_alike(object, &ap, look, ids, states, (hidden, layer, &shared, &pages), &mut self.envelope_spent)
@@ -1984,11 +1991,16 @@ fn take_checks(
         return false;
     }
     if stroked {
-        *dash_checks -= 1;
-        #[cfg(test)]
-        crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+        take_dash_check(dash_checks);
     }
     true
+}
+
+/// Take one of the `dash_checks` left.
+fn take_dash_check(dash_checks: &mut usize) {
+    *dash_checks = dash_checks.saturating_sub(1);
+    #[cfg(test)]
+    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
 }
 
 /// Group `object` with the drawn looks of members read live back in their places, when style `st`
@@ -2060,7 +2072,12 @@ fn put_back_alike(
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
 fn aligns_dashes(appearance: &Appearance) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
+    appearance.items.iter().any(fits_dashes)
+}
+
+/// Is `item` a stroke with dashes aligned to corners and path ends?
+fn fits_dashes(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed()))
 }
 
 /// Does an object's drawn look `look` draw something, a hidden one once it is shown, as

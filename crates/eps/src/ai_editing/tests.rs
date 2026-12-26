@@ -13841,6 +13841,31 @@ fn type_with_a_pattern_past_the_object_limit_defines_no_unused_pattern() {
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of its look");
 }
 
+/// The warning about a stroke in a pattern's tile stays whenever the pattern is defined, also when the
+/// type that first uses it is written without its art style for the object limit.
+#[test]
+fn a_pattern_of_type_past_the_object_limit_keeps_the_warnings_about_its_tile() {
+    let mut doc = tiled_document(200.0, 100.0, &["Rings"]);
+    let mut ring = square(&mut doc, Rect::new(1.0, 1.0, 5.0, 5.0), Color::WHITE);
+    let stroke = StrokeLayer { align: vectorcraft_doc::StrokeAlign::Inside, ..StrokeLayer::new(black_fill(), 1.0) };
+    ring.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() }.into();
+    doc.patterns[0].art = vec![Arc::new(ring)];
+    let mut n = label(&mut doc, 20.0, 60.0, "Limit");
+    n.appearance = Appearance { items: vec![tiled_fill("Rings", Affine::IDENTITY)], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    let mut without_style = 0;
+    for max in 1..=read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let text = shown(&out.program);
+        if text.contains("%AI3_BeginPattern: ") {
+            assert!(out.warnings.iter().any(|w| w == writer::STROKES), "room for {max}: {:?}", out.warnings);
+            without_style += usize::from(!text.contains("1 (Anon 1) XW"));
+        }
+    }
+    assert!(without_style > 0, "a limit takes out the style and keeps the pattern");
+}
+
 /// Type that paints with a pattern whose tile doesn't fit within the object limit has tiles written a
 /// few times in a save, not again for each type object: neither that tile nor the tile of another
 /// pattern that is hidden, which its outlines don't draw.
