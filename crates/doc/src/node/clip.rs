@@ -162,8 +162,11 @@ impl Node {
     /// objects in this object stay as they are. `None` when nothing changes.
     pub(crate) fn with_framed_placed_art(&self) -> Option<Node> {
         if let NodeKind::PlacedDocument(p) = &self.kind {
-            let mut frame = Node::path(NodeId(0), p.frame(), Appearance::default());
-            frame.appearance.effects.clone_from(&self.appearance.effects);
+            let effects = self.appearance.effects.clone();
+            let mut frame = Node::path(self.id, p.frame(), Appearance { effects, ..Default::default() });
+            // The frame moves by the random shares that the document's id gives, under an id of its own.
+            crate::random_transform::settle_own(&mut frame);
+            frame.id = NodeId(0);
             frame.set_clipping_path(true);
             let children = vec![Arc::new(frame), Arc::new(self.clone())];
             let mut framed = Node::new(NodeId(0), NodeKind::Group { children, clip: true });

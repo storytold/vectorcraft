@@ -439,10 +439,11 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
 /// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
 /// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
 /// effects that a Repeater's group keeps from its boundary. In a clipping path they reshape the region
-/// it clips to.
+/// it clips to, and the frame that a placed document clips by has them already.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
-    if !n.appearance.effects.is_empty() {
+    let framed = hooks.clipping && matches!(n.kind, NodeKind::PlacedDocument(_));
+    if !framed && !n.appearance.effects.is_empty() {
         group.add_effects_on_pieces(n);
     }
     group
@@ -3151,7 +3152,8 @@ mod tests {
 
     /// The art an envelope draws for a live object or placed document in it has that object's
     /// effects, after the ones a distorted Repeater's group has from its boundary, also in a clipping
-    /// path. A Pathfinder effect, which does nothing on such an object, stays off the art.
+    /// path, where the frame of a placed document has them. A Pathfinder effect, which does nothing on
+    /// such an object, stays off the art's group.
     #[test]
     fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
         let square =
@@ -3203,15 +3205,49 @@ mod tests {
             let mut inner = Node::new(NodeId(10), kind);
             inner.appearance.effects.extend([effect("pathfinder.add"), effect("stylize.dropShadow")]);
             let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
+            let placed = matches!(inner.kind, NodeKind::PlacedDocument(_));
             let envelope = warp(inner);
             for (clipping, clipped_art) in [(false, false), (true, false), (true, true)] {
                 let art = expand_live_hooks(&envelope, Hooks { clipping, clipped_art, ..Default::default() });
                 assert_eq!(art.len(), 1, "{name}");
                 assert_eq!(art[0].id, NodeId(10), "{name}");
-                let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
-                assert_eq!(ids, [boundary, &["stylize.dropShadow"]].concat(), "{name}, clipping: {clipping}, clipped art: {clipped_art}");
+                let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+                let case = format!("{name}, clipping: {clipping}, clipped art: {clipped_art}");
+                if placed && clipping && !clipped_art {
+                    let [frame] = art[0].children().unwrap().as_slice() else { panic!("{case}: the frame") };
+                    assert_eq!(ids(frame), ["pathfinder.add", "stylize.dropShadow"], "{case}");
+                    assert!(ids(&art[0]).is_empty(), "{case}: the effects apply once");
+                    continue;
+                }
+                assert_eq!(ids(&art[0]), [boundary, &["stylize.dropShadow"]].concat(), "{case}");
             }
         }
+    }
+
+    /// The frame that clips a placed document's art in an expanded clipping path moves as the document
+    /// does by a Transform effect with Random on, whose shares come from the document's id.
+    #[test]
+    fn the_frame_of_expanded_placed_art_takes_the_documents_random_shares() {
+        let placed = crate::PlacedDocument {
+            link: crate::LinkInfo::new("/art/unread.vectorcraft"),
+            key: "unread".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut n = Node::new(NodeId(10), NodeKind::PlacedDocument(Box::new(placed)));
+        let params = serde_json::json!({"moveH": 100.0, "random": true});
+        n.appearance.effects.push(crate::Effect { id: "distort.transform".into(), params, visible: true });
+        let framed = n.with_framed_placed_art().unwrap();
+        let [frame, art] = framed.children().unwrap().as_slice() else { panic!("the frame and the art") };
+        assert_eq!((frame.id, art.id), (NodeId(0), NodeId(10)));
+        assert_eq!(art.appearance.effects, n.appearance.effects);
+        let moved = &frame.appearance.effects[0].params;
+        assert_eq!(moved["random"], serde_json::json!(false));
+        assert_eq!(moved["moveH"].as_f64(), Some(100.0 * crate::random_transform::share(10, 2)));
     }
 
     #[test]
