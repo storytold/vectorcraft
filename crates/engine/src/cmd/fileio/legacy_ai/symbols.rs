@@ -10,7 +10,7 @@ use vectorcraft_doc::placed_document::{MAX_DEPTH, RESOURCE_PREFIX};
 use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PlacedDocument, Symbol, symbol_overrides};
 use vectorcraft_eps::HiddenObjects;
 use vectorcraft_render::DrawMark;
-use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+use vectorcraft_render::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 
 use super::super::super::Affine;
 use super::super::super::effectcmd::{RasterBudget, Renders, expandable, has_seeded_frame};
@@ -268,7 +268,7 @@ impl Placer<'_> {
         let (room, raster, placed) = (self.room, self.raster.clone(), self.placed);
         let images = self.image_keys(d);
         let drawn = DrawMark::now();
-        let (art, fallback) = with_lobe_fallback(|| self.expanded(d, inst, symbol, xf, nest));
+        let (art, fallback) = without_lobe_fallback(|| with_lobe_fallback(|| self.expanded(d, inst, symbol, xf, nest)));
         let own = !inst.has_default_transparency();
         let wrap = own && matches!(&art, Ok(Some(art)) if !art.has_default_transparency());
         let art = art.and_then(|art| {
