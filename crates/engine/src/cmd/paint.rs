@@ -247,13 +247,23 @@ impl Session {
         (a != b).then_some((id, a.min(b), a.max(b), story))
     }
 
+    /// The type object ID, selected start byte within its frame, and paint of each selected run.
+    /// Includes every frame after Select All in threaded text.
+    pub fn proxy_character_paints(&self, stroke: bool) -> Vec<(NodeId, usize, &Paint)> {
+        let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return vec![] };
+        selected_character_styles(&st.doc, scope)
+            .into_iter()
+            .map(|(id, byte, _, style)| (id, byte, if stroke { &style.stroke } else { &style.fill }))
+            .collect()
+    }
+
     /// First paint and mixed state per proxy for the characters selected with the Type tool.
     fn selected_character_paints(&self) -> [Option<(&Paint, bool)>; 2] {
         let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return [None, None] };
         let styles = selected_character_styles(&st.doc, scope);
         let compare = |paint: fn(&CharStyle) -> &Paint| {
-            let first = paint(styles.first()?.1);
-            Some((first, styles.iter().any(|(_, style)| !same_in_proxy(first, paint(style)))))
+            let first = paint(styles.first()?.3);
+            Some((first, styles.iter().any(|(_, _, _, style)| !same_in_proxy(first, paint(style)))))
         };
         [compare(|style| &style.fill), compare(|style| &style.stroke)]
     }
@@ -454,13 +464,14 @@ impl Session {
 }
 
 /// The character styles in a byte range, with both ends rounded down as in a paint edit.
-fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = &CharStyle> {
+fn character_styles(runs: &[TextRun], start: usize, end: usize) -> impl Iterator<Item = (usize, &CharStyle)> {
     let mut offset = 0;
     runs.iter().filter_map(move |run| {
         let at = |byte: usize| vectorcraft_text::edit::floor_char(&run.text, byte.saturating_sub(offset));
-        let selected = at(start) < at(end);
+        let first = at(start);
+        let selected = (first < at(end)).then_some((offset + first, &run.style));
         offset += run.text.len();
-        selected.then_some(&run.style)
+        selected
     })
 }
 
@@ -470,7 +481,7 @@ pub(super) fn character_paints(n: &Node, start: usize, end: usize, stroke: bool)
         NodeKind::Text(text) => text.runs.as_slice(),
         _ => &[],
     };
-    character_styles(runs, start, end).map(move |style| if stroke { &style.stroke } else { &style.fill })
+    character_styles(runs, start, end).map(move |(_, style)| if stroke { &style.stroke } else { &style.fill })
 }
 
 /// The styles of the characters `scope` ([`Session::proxy_text_selection`]) selects, in text order,
@@ -478,16 +489,16 @@ pub(super) fn character_paints(n: &Node, start: usize, end: usize, stroke: bool)
 pub(super) fn selected_character_styles(
     doc: &Document,
     (id, start, end, story): (NodeId, usize, usize, bool),
-) -> Vec<(&vectorcraft_doc::TextObject, &CharStyle)> {
+) -> Vec<(NodeId, usize, &vectorcraft_doc::TextObject, &CharStyle)> {
     let story = if story { super::threads::story_of(doc, id) } else { vec![] };
     let (frames, start, end) = if story.is_empty() { (std::slice::from_ref(&id), start, end) } else { (story.as_slice(), 0, usize::MAX) };
     frames
         .iter()
         .filter_map(|&frame| match &doc.node(frame)?.kind {
-            NodeKind::Text(text) => Some(&**text),
+            NodeKind::Text(text) => Some((frame, &**text)),
             _ => None,
         })
-        .flat_map(|text| character_styles(&text.runs, start, end).map(move |style| (text, style)))
+        .flat_map(|(id, text)| character_styles(&text.runs, start, end).map(move |(byte, style)| (id, byte, text, style)))
         .collect()
 }
 

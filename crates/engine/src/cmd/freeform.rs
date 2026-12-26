@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::appearance::stroke_paint_bounds;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -108,19 +108,33 @@ fn frame_freeform_source(doc: &Document, stroke: bool, mut rows: impl Iterator<I
 
 /// [`Node::proxy_freeform`] for the first of the characters `scope` ([`Session::proxy_text_selection`]) selects.
 pub(super) fn characters_freeform(doc: &Document, scope: (NodeId, usize, usize, bool), stroke: bool) -> Option<(Freeform, f64)> {
-    let (text, style) = super::paint::selected_character_styles(doc, scope).into_iter().next()?;
-    let (paint, b) =
-        if stroke { (&style.stroke, stroke_paint_bounds(text.local_bounds(), style.stroke_width)) } else { (&style.fill, text.local_bounds()) };
+    let (_, _, text, style) = super::paint::selected_character_styles(doc, scope).into_iter().next()?;
+    character_freeform(text, style, stroke)
+}
+
+fn character_freeform(text: &TextObject, style: &CharStyle, stroke: bool) -> Option<(Freeform, f64)> {
+    let paint = if stroke { &style.stroke } else { &style.fill };
     let Paint::Gradient(g) = paint else { return None };
     if g.gradient.kind != GradientKind::Freeform {
         return None;
     }
+    let b = text.local_bounds();
+    let b = if stroke { stroke_paint_bounds(b, style.stroke_width) } else { b };
     let mut f = g.freeform_on(b).into_owned();
     f.transform(text.xf);
     Some((f, spread_scale(b) * text.xf.determinant().abs().sqrt()))
 }
 
 impl Session {
+    /// Each selected run's freeform gradient in document coordinates, keyed by frame and start byte.
+    pub fn proxy_character_freeforms(&self, stroke: bool) -> Vec<(NodeId, usize, Option<Freeform>)> {
+        let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return vec![] };
+        super::paint::selected_character_styles(&st.doc, scope)
+            .into_iter()
+            .map(|(id, byte, text, style)| (id, byte, character_freeform(text, style, stroke).map(|(f, _)| f)))
+            .collect()
+    }
+
     fn frame_freeform_proxy(&self, stroke: bool) -> Option<(Node, Option<usize>)> {
         if self.tool_id() == "gradient" {
             let (frame, item) = self.proxy_source(stroke)?;

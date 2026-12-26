@@ -1431,7 +1431,11 @@ pub(super) fn edit_characters(
     weigh: bool,
     mut f: impl FnMut(&mut Paint, Rect, Affine) -> Result<bool>,
 ) -> Result<(Vec<NodeId>, bool)> {
-    let ranges = character_ranges(s);
+    let mut ranges = character_ranges(s);
+    ranges.retain(|(id, _, _)| s.active().is_none_or(|st| !st.doc.is_graph_design_art(*id)));
+    if ranges.is_empty() {
+        return Ok((vec![], false));
+    }
     super::textedit::editing_range(s)?;
     let ids: Vec<NodeId> = ranges.iter().map(|(id, _, _)| *id).collect();
     let before = s.doc()?.doc.clone();

@@ -475,9 +475,7 @@ fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     (s, id, copy.id, art[0], mark.id)
 }
 
-/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
-#[test]
-fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+fn generated_area_text_design() -> (Session, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
     let frame = NodeId(
@@ -500,6 +498,13 @@ fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_hist
         found.expect("the generated design copy retains its area-text frame")
     };
     assert!(s.doc().unwrap().doc.is_graph_design_art(generated));
+    (s, generated)
+}
+
+/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
+#[test]
+fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+    let (mut s, generated) = generated_area_text_design();
     s.execute("select.typePath", &json!({"ids": [generated.0]})).unwrap();
 
     let defaults = format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors));
@@ -509,6 +514,21 @@ fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_hist
     assert!(err.contains("exactly one selected text frame"), "{err}");
     assert_eq!(format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors)), defaults);
     assert_eq!(s.doc().unwrap().doc.node(generated).unwrap().appearance, appearance);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn gradient_edits_skip_characters_of_generated_design_art() {
+    let (mut s, generated) = generated_area_text_design();
+    s.execute("select.set", &json!({"ids": [generated.0]})).unwrap();
+    s.select_tool("type", crate::ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"id": generated.0, "start": 0, "end": 2}));
+    assert_eq!(s.proxy_text_selection(), Some((generated, 0, 2, false)));
+    let before = s.doc().unwrap().doc.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let edited = s.execute("paint.editGradient", &json!({"kind": "linear", "stroke": false})).unwrap();
+    assert_eq!(edited["ids"], json!([]));
+    assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
 

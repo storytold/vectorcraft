@@ -652,20 +652,67 @@ fn a_gradient_picker_on_characters_rejects_a_gradient_without_its_stop() {
 }
 
 #[test]
+fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
+    let (mut app, ctx) = app();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("type");
+    let select = |app: &mut VectorcraftApp, start, end| {
+        app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
+    };
+    select(&mut app, 0, 4);
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#0000ff"}, {"offset": 1, "color": "#ffff00"}]);
+    app.run("paint.editGradient", json!({"kind": "linear", "stroke": false, "stops": stops})).unwrap();
+    select(&mut app, 2, 4);
+    app.run("paint.editGradient", json!({"stroke": false, "stop": {"index": 1, "color": "#8030c0"}})).unwrap();
+    select(&mut app, 0, 4);
+    let open = |app: &mut VectorcraftApp| {
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+        frame(app, &ctx);
+        let target = app.color_dialogs.pickers.last().unwrap().target.clone();
+        assert!(matches!(target, Target::GradientStop { characters: Some(_), index: 1, .. }), "{target:?}");
+        assert_eq!(app.session.proxy_character_paints(false).len(), 2);
+        assert!(target.paint_row_problem(app).is_none());
+        target
+    };
+    let target = open(&mut app);
+    set_hex(&mut app, &ctx, "#008000");
+    assert_eq!(app.session.proxy_character_paints(false).len(), 1, "the preview merged the runs");
+    assert!(target.paint_row_problem(&app).is_none());
+    cancel(&mut app, &ctx);
+
+    let target = open(&mut app);
+    let selection = app.session.proxy_text_selection();
+    app.session
+        .edit("Remove stop", |doc, _| {
+            let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+            let Paint::Gradient(g) = &mut text.runs[1].style.fill else { panic!("gradient fixture") };
+            g.gradient.stops.remove(1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(app.session.proxy_text_selection(), selection);
+    assert!(target.paint_row_problem(&app).is_some(), "the second run lost its stop");
+}
+
+#[test]
 fn a_gradient_stop_is_told_from_another_at_its_index() {
     let red = Color::from_hex("#ff0000").unwrap();
     let blue = Color::from_hex("#0000ff").unwrap();
     let green = Color::from_hex("#00ff00").unwrap();
-    let then = [(0.0, red), (1.0, blue)];
-    assert!(stop_replaced(&then, &[(0.0, blue), (1.0, red)], 0), "the gradient was reversed");
-    assert!(stop_replaced(&then, &[(0.0, blue), (1.0, green)], 0), "reversed after a preview");
-    assert!(!stop_replaced(&then, &[(0.0, blue), (1.0, blue)], 0), "previewing another stop's color");
-    assert!(!stop_replaced(&then, &[(0.0, red), (1.0, green)], 0), "another stop was recolored");
+    let opaque = |offset, color| (offset, (color, 1.0));
+    let then = [opaque(0.0, red), opaque(1.0, blue)];
+    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, red)], 0), "the gradient was reversed");
+    assert!(stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, green)], 0), "reversed after a preview");
+    assert!(!stop_replaced(&then, &[opaque(0.0, blue), opaque(1.0, blue)], 0), "previewing another stop's color");
+    assert!(!stop_replaced(&then, &[opaque(0.0, red), opaque(1.0, green)], 0), "another stop was recolored");
     assert!(!stop_replaced(&then, &then[..1], 0), "a later stop was removed");
     assert!(stop_replaced(&then, &then[..1], 1), "the stop was removed");
-    let shared = [(0.0, red), (0.0, red), (1.0, blue)];
+    let shared = [opaque(0.0, red), opaque(0.0, red), opaque(1.0, blue)];
     assert!(stop_replaced(&shared, &shared[1..], 0), "the first stop at a shared offset was removed");
     assert!(!stop_replaced(&[], &[], 0), "neither snapshot has the stop");
+    let fade = [opaque(0.0, red), (1.0, (red, 0.0))];
+    assert!(stop_replaced(&fade, &[(0.0, (red, 0.0)), opaque(1.0, red)], 0), "the fade was reversed");
 }
 
 #[test]
@@ -680,6 +727,7 @@ fn a_freeform_point_is_told_from_another_at_its_index() {
     assert!(point_replaced(&then, &at(&[0.0, 25.0]), 1), "the point was deleted");
     assert!(point_replaced(&then, &at(&[0.0, 25.0, 40.0]), 1), "the point was deleted and another one added");
     assert!(point_replaced(&then, &at(&[0.0, 10.0]), 2), "the last point was deleted");
+    assert!(point_replaced(&at(&[0.0, 10.0, 10.0]), &at(&[0.0, 10.0]), 1), "one coincident point was deleted");
 }
 
 /// Two stops can share an offset: the second does not stand for the first once that is deleted.
