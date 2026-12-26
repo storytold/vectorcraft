@@ -1821,21 +1821,57 @@ fn an_envelope_goes_onto_a_plane_by_what_it_draws() {
     assert_same_box(plane_box(&s, far), plane_box(&s, near), "snapped");
 }
 
-/// The art of an instance that an envelope draws past the plane's horizon is refused, although the
-/// envelope's surface and its content lie in front of the viewer. The envelope and the undo history
-/// stay as they are.
+/// An envelope counts by its own shape on a plane, also when it draws the art of an instance past that
+/// shape and past the plane's horizon: it has the perspective box of an envelope of a path there.
 #[test]
-fn an_envelope_that_draws_past_the_horizon_is_not_attached() {
+fn an_envelope_that_draws_past_its_shape_counts_by_its_shape() {
     let mut s = art_session();
     // The envelope draws the 0.02 pt square of the instance 100 pt wide, and so its 6 pt of art 30,000 pt wide.
-    let id = insert(&mut s, |d| {
+    let long = insert(&mut s, |d| {
         let content = instance(d, "Long", craft_geom::Affine::new([0.001, 0.0, 0.0, 0.001, 500.0, 380.0]));
         envelope(d, content, PLACED)
     });
-    let (flat, steps) = (node(&s, id), undo_len(&s));
-    let e = s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap_err();
-    assert!(e.to_string().contains("horizon"), "{e}");
-    assert_eq!((node(&s, id), undo_len(&s)), (flat, steps));
+    let plain = insert(&mut s, |d| {
+        let content = box_path(d, PLACED);
+        envelope(d, content, PLACED)
+    });
+    for id in [long, plain] {
+        s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+        assert_eq!(attached(&s, id), Some((Plane::Right, 0.0)));
+    }
+    assert_same_box(plane_box(&s, long), plane_box(&s, plain), "attached");
+    for id in [long, plain] {
+        let p = json!({"ids": [id.0], "from": [500, 380], "to": [507, 380], "snap": true});
+        s.execute("perspective.move", &p).unwrap();
+    }
+    assert_same_box(plane_box(&s, long), plane_box(&s, plain), "snapped");
+}
+
+/// An instance whose art reaches past the horizon of its plane, as a grid change can leave it, still
+/// moves with the arrow keys. So does a repeat of it, which is moved as a whole.
+#[test]
+fn an_instance_whose_art_reaches_past_the_horizon_already_still_moves() {
+    let mut s = art_session();
+    let on_right = |mut n: vectorcraft_doc::Node| {
+        persp::set_attachment(&mut n, Plane::Right, 0.0);
+        n
+    };
+    let at = craft_geom::Affine::translate((500.0, 380.0));
+    let single = insert(&mut s, |d| on_right(instance(d, "Long", at)));
+    let repeat = insert(&mut s, |d| {
+        let kind = vectorcraft_doc::RepeatKind::Mirror { angle: 90.0, center: Point::new(500.0, 380.0) };
+        let source = vec![std::sync::Arc::new(instance(d, "Long", at))];
+        on_right(vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source })))
+    });
+    let hi = grid(&s).homography(Plane::Right).unwrap().inverse().unwrap();
+    assert!(hi.apply(Point::new(3500.0, 380.0)).is_none(), "the art reaches past the horizon");
+    for id in [single, repeat] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let (before, steps) = (node(&s, id), undo_len(&s));
+        s.execute("perspective.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert_eq!(undo_len(&s), steps + 1);
+        assert_ne!(node(&s, id), before);
+    }
 }
 
 /// The perspective box of a clip group is that of its clipping path when it is attached and after a
@@ -2015,6 +2051,31 @@ fn an_instance_with_art_behind_the_viewer_still_moves_in_perspective() {
     s.execute("perspective.attach", &json!({"ids": [repeat.0], "plane": "right"})).unwrap();
     assert!(grid(&s).plane_bounds(&s.doc().unwrap().doc, &[repeat]).is_some(), "the repeat has a perspective box");
     s.execute("perspective.move", &json!({"ids": [repeat.0], "from": [500, 380], "to": [505, 380]})).unwrap();
+}
+
+/// An envelope squeezes the art of an instance in it into its own shape, so only that shape counts in
+/// perspective. "Long" would reach past the plane's horizon without the envelope, and the origin of
+/// "Art" lies far from the envelope.
+#[test]
+fn an_envelope_around_an_instance_counts_as_its_own_shape_in_perspective() {
+    for (symbol, at) in [("Long", (500.0, 380.0)), ("Art", (250.0, 60.0))] {
+        let mut s = art_session();
+        let id = insert(&mut s, |d| instance(d, symbol, craft_geom::Affine::translate(at)));
+        let shape = insert(&mut s, |d| box_path(d, PLACED));
+        s.execute("select.set", &json!({"ids": [id.0, shape.0]})).unwrap();
+        let envelope = NodeId(s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let own_box = |s: &Session| node(s, envelope).geometric_bounds().unwrap();
+        assert_same_box(own_box(&s), PLACED, symbol);
+        s.execute("perspective.attach", &json!({"ids": [envelope.0], "plane": "right"})).unwrap();
+        let before = own_box(&s);
+        s.execute("perspective.move", &json!({"ids": [envelope.0], "from": [500, 380], "to": [505, 380]})).unwrap();
+        assert_ne!(own_box(&s), before, "{symbol} moves");
+        assert_eq!(attached(&s, envelope), Some((Plane::Right, 0.0)), "{symbol}");
+        let g = grid(&s);
+        let (_, _, got) = g.plane_bounds(&s.doc().unwrap().doc, &[envelope]).unwrap();
+        let hi = g.homography(Plane::Right).unwrap().inverse().unwrap();
+        assert_same_box(got, hi.map_rect_bbox(own_box(&s)).unwrap(), symbol);
+    }
 }
 
 /// The guides cut the triangle of a mask and place its patterned rectangle whole by the middle cell.

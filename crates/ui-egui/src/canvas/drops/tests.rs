@@ -765,7 +765,7 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
     let red = g.gradient.stops[0].color;
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
 
@@ -786,6 +786,94 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     // Registration is in every document, so it stays linked.
     drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(Paint::registration(), source)), at, DropOperation::Move).unwrap();
     assert!(fill(&app, target).is_registration(), "Registration stays linked");
+}
+
+/// Makes pattern "Checks" of one square of `color` in the active document.
+fn make_checks(app: &mut VectorcraftApp, color: &str) {
+    let tile = app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [tile], "color": color})).unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Checks", "edit": false})).unwrap();
+}
+
+/// A pattern dragged from the Fill/Stroke proxy, or a pattern swatch dragged from another document's Swatches panel,
+/// fills art of a document that has a different pattern of its name with the dragged pattern, added there in the same
+/// undo step; off the art, the swatch places the dragged pattern's tile art. In its own document the proxy's pattern
+/// fills the art and adds nothing.
+#[test]
+fn a_dragged_pattern_brings_its_own_art_to_another_document() {
+    let (mut app, ctx) = app_with_canvas();
+    let (at, off) = (Point::new(250.0, 70.0), Point::new(100.0, 220.0));
+    let add_target = |app: &mut VectorcraftApp| {
+        NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+    };
+    // The color of the first tile object of the pattern that `target` is filled with, and that pattern's name.
+    let filled = |app: &VectorcraftApp, target| {
+        let d = &app.session.active().unwrap().doc;
+        let Paint::Pattern { pattern, .. } = d.node(target).unwrap().appearance.fill_paint() else { panic!("a pattern fill") };
+        let color = d.pattern(&pattern).unwrap().art[0].appearance.fill_paint().color().unwrap().to_hex();
+        (pattern, color)
+    };
+    let paint = vectorcraft_doc::pattern::pattern_paint("Checks");
+    make_checks(&mut app, "#ff0000");
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    let proxy = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts))));
+    let rows = SwatchRows {
+        document: uid,
+        reverts,
+        grabbed: "Checks".into(),
+        names: vec!["Checks".into()],
+        groups: false,
+        unlinked_process_color: false,
+        held: Default::default(),
+    };
+    let row = |rows| {
+        Payload::Panel(PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": "Checks"}), rows: Some(rows), library: None, source: None })
+    };
+    let own = add_target(&mut app);
+    app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+    drop_at(&mut app, proxy.clone(), at, DropOperation::Move).unwrap();
+    assert_eq!(filled(&app, own), ("Checks".to_string(), "#ff0000".to_string()), "a drop in its own document");
+    assert_eq!(app.session.active().unwrap().doc.patterns.len(), 1);
+
+    for payload in [proxy, row(rows.clone())] {
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        make_checks(&mut app, "#0000ff");
+        let target = add_target(&mut app);
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let n = undo_len(&app);
+        drop_at(&mut app, payload.clone(), at, DropOperation::Move).unwrap();
+        let (name, color) = filled(&app, target);
+        assert_eq!(color, "#ff0000", "the dragged pattern, not this document's Checks");
+        assert_ne!(name, "Checks");
+        assert_eq!(undo_len(&app), n + 1, "added and applied in one step");
+        drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.patterns.len(), 2, "a second drop uses the pattern it added");
+        app.run("select.none", json!({})).unwrap();
+    }
+    // The tile art of the dragged swatch, off the art.
+    drop_at(&mut app, row(rows.clone()), off, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let NodeKind::Group { children, .. } = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("the placed tile") };
+    assert_eq!(children[1].appearance.fill_paint().color().unwrap().to_hex(), "#ff0000");
+    // Rows, and a proxy's pattern, of contents that File › Revert replaced in the source place and paint nothing.
+    let n = undo_len(&app);
+    drop_at(&mut app, row(SwatchRows { reverts: reverts + 1, ..rows }), off, DropOperation::Move).unwrap();
+    let stale = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts + 1))));
+    drop_at(&mut app, stale, at, DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n);
+}
+
+/// A pattern whose document was closed before the drop is refused, and the art keeps its fill.
+#[test]
+fn a_dragged_pattern_of_a_closed_document_changes_nothing() {
+    let (mut app, _ctx) = app_with_canvas();
+    make_checks(&mut app, "#0000ff");
+    app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap();
+    let before = (undo_len(&app), app.session.active().unwrap().doc.clone());
+    let gone = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some((u64::MAX, 0)));
+    assert!(drop_at(&mut app, Payload::Panel(gone), Point::new(250.0, 70.0), DropOperation::Move).is_err());
+    assert_eq!((undo_len(&app), &app.session.active().unwrap().doc), (before.0, &before.1));
 }
 
 #[test]
@@ -920,8 +1008,61 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     drop_at(&mut app, Payload::Panel(PanelDrag::paint(gold.clone())), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), gold);
     let foreign = app.session.active().unwrap().uid + 1;
-    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some(foreign))), m.points[4].p, DropOperation::Move).unwrap();
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some((foreign, 0)))), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
+}
+
+/// A selected mesh that its own Transform draws elsewhere takes a dropped color on its grid.
+#[test]
+fn a_color_dropped_on_the_grid_of_a_mesh_its_own_transform_moves_recolors_it() {
+    let (mut app, _ctx) = app_with_canvas();
+    let id = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
+    app.run("object.mesh.create", json!({"ids": [id.0], "rows": 2, "columns": 2})).unwrap();
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 300}})).unwrap();
+    let center = |app: &VectorcraftApp| {
+        let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(id).unwrap().kind else { panic!("a mesh") };
+        m.points[4].clone()
+    };
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    assert_ne!(center(&app).color, red);
+    let at = center(&app).p;
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(Paint::solid(red))), at, DropOperation::Move).unwrap();
+    assert_eq!(center(&app).color, red);
+}
+
+/// A selected mesh that is the key of a blend, which draws it a quarter turn from where it is stored,
+/// takes a dropped color at the patch drawn under the pointer.
+#[test]
+fn a_color_dropped_on_a_turned_blend_key_recolors_the_patch_drawn_there() {
+    use craft_geom::{PathData, Rect, SubPath, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, BlendOrientation, BlendSpacing, BlendSpec, GradientMesh, Node};
+    let (mut app, _ctx) = app_with_canvas();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let (layer, blend, first, key) = (doc.layers[0].id, doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+    let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(40.0 + 120.0 * u, 60.0 + 80.0 * v), &|_, _| Color::WHITE);
+    let square = shapes::rectangle(Rect::new(-210.0, -110.0, -190.0, -90.0));
+    let children = vec![Arc::new(Node::path(first, square, Appearance::default_art())), Arc::new(Node::new(key, NodeKind::Mesh(mesh)))];
+    // The spine comes down to the mesh, so Align to Path turns the mesh about (100, 100).
+    let spine = SubPath::polyline(&[Point::new(-200.0, -100.0), Point::new(100.0, -100.0), Point::new(100.0, 100.0)], false);
+    let spec = BlendSpec {
+        spacing: BlendSpacing::Steps(1),
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(PathData::single(spine)),
+        key_anchors: vec![0, 2],
+        ..Default::default()
+    };
+    doc.insert(Some(layer), usize::MAX, Node::new(blend, NodeKind::Blend { children, spec: Box::new(spec) })).unwrap();
+    // The middle of the first patch is stored at (70, 80), and the second patch at (120, 70).
+    let drawn = vectorcraft_doc::hit::drawn_transform(doc, key) * Point::new(70.0, 80.0);
+    assert!(drawn.distance(Point::new(120.0, 70.0)) < 1e-6, "a quarter turn: {drawn:?}");
+    app.run("select.set", json!({"ids": [key.0]})).unwrap();
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint(Paint::solid(red))), drawn, DropOperation::Move).unwrap();
+    let NodeKind::Mesh(m) = &app.session.active().unwrap().doc.node(key).unwrap().kind else { panic!("a mesh") };
+    let recolored: Vec<usize> = (0..m.points.len()).filter(|i| m.points[*i].color == red).collect();
+    assert_eq!(recolored, [0, 1, 3, 4]);
 }
 
 /// Mesh drops resolve row identity locally and discard proxy links from another document.
@@ -978,7 +1119,7 @@ fn mesh_drops_keep_only_the_destination_documents_links() {
         let linked = mesh(&app).points[4].paint();
         let source = app.session.active().unwrap().uid;
         // A proxy from another drawing must not attach to a same-name, same-color swatch.
-        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some(source + 1))), at, DropOperation::Move).unwrap();
+        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some((source + 1, 0)))), at, DropOperation::Move).unwrap();
         assert!(mesh(&app).points[4].swatch.is_none());
         let before = mesh(&app);
         let mut stale = row.clone();
@@ -1048,6 +1189,27 @@ fn carried_art_dropped_in_another_document_is_copied_and_the_source_stays() {
     let placed = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
     assert!((placed.center().x - 170.0).abs() < 0.01 && (placed.center().y - 120.0).abs() < 0.01, "{placed:?}");
     assert_eq!(app.session.documents()[0].doc, source);
+}
+
+/// Carried artwork lands in another document stacked as in its own, also with the object in front selected first.
+#[test]
+fn carried_art_dropped_in_another_document_keeps_its_stacking_order() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300, "name": "Source"})).unwrap();
+    let mut add = |x, w| {
+        let made = app.run("shape.rectangle", json!({"x": x, "y": 50, "width": w, "height": 100})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let (back, front) = (add(50, 100), add(100, 60));
+    let st = app.session.active().unwrap();
+    let art = CarriedArt { document: st.uid, ids: vec![front, back], grab: Point::new(120.0, 100.0), revision: st.revision, before: st.doc.clone() };
+    app.run("file.new", json!({"width": 400, "height": 300, "name": "Target"})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    drop_at(&mut app, Payload::Art(art), Point::new(170.0, 120.0), DropOperation::Move).unwrap();
+    let placed = app.session.active().unwrap().doc.layers[0].children().unwrap();
+    let widths: Vec<f64> = placed.iter().map(|n| n.geometric_bounds().unwrap().width().round()).collect();
+    assert_eq!(widths, [100.0, 60.0], "the narrow rectangle stays in front");
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {

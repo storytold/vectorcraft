@@ -110,7 +110,8 @@ fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64),
     }
     let r = app.run(CMD, params.clone())?;
     let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    app.status(crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed));
+    let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
+    app.status(crate::panels::links::with_warnings(status, &r));
     Ok(())
 }
 
@@ -453,6 +454,39 @@ mod tests {
         ok(&mut app, &[("path", json!(selected))]);
         assert!(open_dialogs(&app).is_empty());
         assert_eq!(link_path(&app, source_id), selected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A CMYK image file whose embedded profile can't convert: the status bar says so after Relink's count, and when a
+    /// data set chooses the file.
+    #[test]
+    fn an_unusable_cmyk_profile_is_named_in_the_status_bar() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, with_active};
+
+        const SHOWN: &str = "so its inks show through the document's CMYK profile";
+        let (mut app, dir) = setup("cmyk-profile", &["photo.png"]);
+        // A CMYK profile header with nothing a transform can be read from.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        let inks = vectorcraft_doc::cmyk::Inks { width: 4, height: 4, data: [0, 255, 0, 0].repeat(16) };
+        let tiff = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+        let path = dir.join("new").join("inks.tif");
+        std::fs::write(&path, tiff.bytes.as_slice()).unwrap();
+        // The default settings preserve embedded profiles.
+        with_active(std::sync::Arc::new(Cms::new(&ColorSettings::default()).unwrap()), || {
+            let id = place(&mut app, &dir.join("photo.png"));
+            let opened = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+            relink(&mut app, &(opened, json!({"ids": [id], "path": path}))).unwrap();
+            assert!(app.ui.status.starts_with("Relinked 1 image. inks.tif: ") && app.ui.status.ends_with(SHOWN), "{}", app.ui.status);
+
+            app.run("variable.define", json!({"name": "Photo", "kind": "image"})).unwrap();
+            app.run("variable.bind", json!({"variable": "Photo", "ids": [id]})).unwrap();
+            app.run("dataset.new", json!({"name": "Row", "values": {"Photo": path}})).unwrap();
+            app.run("dataset.select", json!({"name": "Row"})).unwrap();
+            assert!(app.ui.status.starts_with("inks.tif: ") && app.ui.status.ends_with(SHOWN), "{}", app.ui.status);
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 

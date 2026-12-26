@@ -1,5 +1,7 @@
-use vectorcraft_engine_test_support::{
-    history, in_own_process, key_guide, links, not_a_number, not_a_switch, not_refused, plugins, rect, selected_guides, session,
+use vectorcraft_engine_test_support::{history, key_guide, links, not_a_number, not_a_switch, not_refused, plugins, rect, selected_guides, session};
+pub(crate) use vectorcraft_engine_test_support::{
+    in_own_process,
+    tagged_ink::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display},
 };
 
 mod anchor_edit_work;

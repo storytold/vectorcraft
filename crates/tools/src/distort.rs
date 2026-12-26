@@ -20,7 +20,7 @@ mod width;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect};
-use vectorcraft_doc::{BlendSpec, Node, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{BlendSpec, Document, Node, NodeKind, SymbolBoxes};
 
 use crate::Tool;
 
@@ -83,39 +83,32 @@ fn projects_finitely(n: &Node, h: &Homography) -> bool {
     }
 }
 
-/// The geometric bounds of `n` for an edit in perspective: its symbol instances are measured by their
-/// art from `symbols`, and its envelopes where they draw ([`Node::envelope_drawn_box`]). An instance
-/// whose projection puts part of its art behind the viewer, and an envelope or a repeat that holds
-/// one, are measured as [`Node::geometric_bounds`] measures them. A clip group has the bounds of its
-/// clipping path.
+/// The geometric bounds of `n` for an edit in perspective: each symbol instance in it is measured by
+/// its art from `symbols`, or as [`Node::geometric_bounds`] measures it when its projection puts part
+/// of its art behind the viewer. An envelope has the bounds of its own shape, also where it draws the
+/// art of an instance past that shape, and a clip group those of its clipping path.
 pub fn bounds_in_perspective(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
-    if let Some(members) = drawn_members(n) {
-        let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
-        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_in_perspective(c, symbols)));
-    }
-    if draws_behind_the_viewer(n, symbols, true) {
-        return n.geometric_bounds();
-    }
-    if matches!(n.kind, NodeKind::Envelope { .. }) { n.envelope_drawn_box(symbols) } else { n.geometric_bounds_with(symbols) }
+    bounds_drawn(n, symbols, &|c| is_behind(c, symbols))
 }
 
-/// Whether `n` is or holds a symbol instance whose projection puts part of its art behind the viewer.
-/// The hidden objects in `n` count when `hidden` is set. Those in an envelope never do, and those in a
-/// repeat or a blend always do, because [`Node::geometric_bounds_with`] measures them there. Of a clip
-/// group only the clipping path counts, and of a repeat only the art it repeats.
-fn draws_behind_the_viewer(n: &Node, symbols: &SymbolBoxes, hidden: bool) -> bool {
-    let members = match &n.kind {
-        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
-        NodeKind::Repeat(repeat) => repeat.repeated(),
-        _ => n.children().map(Vec::as_slice).unwrap_or_default(),
+/// [`bounds_in_perspective`] that also measures an instance as [`Node::geometric_bounds`] does when `h`
+/// maps part of its art beyond the horizon.
+fn bounds_before_horizon(n: &Node, symbols: &SymbolBoxes, h: &Homography) -> Option<Rect> {
+    let is_past = |c: &Node| {
+        matches!(c.kind, NodeKind::SymbolInstance { .. })
+            && c.projected_corners(symbols).is_none_or(|corners| corners.into_iter().any(|p| h.apply(p).is_none()))
     };
-    let hidden = match n.kind {
-        NodeKind::Envelope { .. } => false,
-        NodeKind::Repeat(_) | NodeKind::Blend { .. } => true,
-        _ => hidden,
-    };
-    (matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projected_corners(symbols).is_none())
-        || members.iter().any(|c| (hidden || c.visible) && draws_behind_the_viewer(c, symbols, hidden))
+    bounds_drawn(n, symbols, &is_past)
+}
+
+/// [`bounds_in_perspective`] with the symbol instances that `left_out` holds for measured as
+/// [`Node::geometric_bounds`] measures them.
+fn bounds_drawn(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    if let Some(members) = drawn_members(n) {
+        let spine = blend_spine(n).and_then(|(path, _)| path.bounds());
+        return members.fold(spine, |acc, c| craft_geom::union_opt(acc, bounds_drawn(c, symbols, left_out)));
+    }
+    if matches!(n.kind, NodeKind::Envelope { .. }) { n.geometric_bounds() } else { bounds_without_art(n, symbols, left_out) }
 }
 
 /// The members whose drawn art is what `n` draws, for a group or layer without a clipping path, a
@@ -165,6 +158,51 @@ fn unused_spine(n: &Node, h: &Homography) -> Option<(craft_geom::PathData, Vec<u
 /// The corners of `b`: top left, top right, bottom right, bottom left.
 fn rect_corners(b: Rect) -> [Point; 4] {
     [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(Point::from)
+}
+
+/// The geometric bounds of `n` as the source box of Free Distort measures them: [`bounds_in_perspective`]
+/// with a blend's own spine where it is stored.
+pub fn bounds_by_art(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    bounds_without_art(n, symbols, &|c| is_behind(c, symbols))
+}
+
+/// The geometric bounds of `n` with each symbol instance in it measured by its art from `symbols`, or as
+/// [`Node::geometric_bounds`] measures it where `left_out` holds for it.
+fn bounds_without_art(n: &Node, symbols: &SymbolBoxes, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
+    let mut any = false;
+    n.walk(&mut |c| any |= left_out(c));
+    if !any {
+        return n.geometric_bounds_with(symbols);
+    }
+    // An instance of a symbol the document does not have is measured as `Node::geometric_bounds`
+    // measures every instance.
+    let mut missing = String::from("?");
+    while symbols.symbol(&missing).is_some() {
+        missing.push('?');
+    }
+    let mut n = n.clone();
+    leave_out_art(&mut n, left_out, &missing, symbols.document());
+    n.geometric_bounds_with(symbols)
+}
+
+/// Whether `n` is a symbol instance whose projection puts part of its art behind the viewer.
+fn is_behind(n: &Node, symbols: &SymbolBoxes) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.projection().is_some() && n.projected_corners(symbols).is_none()
+}
+
+/// Makes the symbol instances in `n` that `left_out` holds for instances of the symbol `missing`. They
+/// keep the name that a Repeater's template in `doc` finds them by, an instance of a symbol's variant
+/// the symbol's.
+fn leave_out_art(n: &mut Node, left_out: &dyn Fn(&Node) -> bool, missing: &str, doc: &Document) {
+    if left_out(n) {
+        n.name = vectorcraft_doc::repeater_template::template_name_in(n, Some(doc)).map(str::to_string);
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
+            *symbol = missing.into();
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        leave_out_art(Arc::make_mut(c), left_out, missing, doc);
+    }
 }
 
 /// [`bounds_in_perspective`] when `symbols` is given, else [`Node::geometric_bounds`].
@@ -262,6 +300,7 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
     n.walk(&mut |c| match &c.kind {
         NodeKind::Path { path, .. } => collect_path(path, out),
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Blend { .. } => {}
+        NodeKind::Envelope { .. } => out.extend(c.geometric_bounds().into_iter().flat_map(rect_corners)),
         _ => {
             if let Some(b) = c.geometric_bounds() {
                 out.extend([Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]);
@@ -363,6 +402,49 @@ mod tests {
             assert_eq!(create(id).map(|t| t.id()), Some(id));
         }
         assert!(create("pen").is_none());
+    }
+
+    /// Only the instance whose art is behind the viewer is measured as the 20 pt square. The instance
+    /// beside it in a group is measured by its art.
+    #[test]
+    fn an_instance_behind_the_viewer_leaves_the_measure_of_the_others() {
+        use vectorcraft_doc::Symbol;
+        let mut d = Document::new(800.0, 600.0);
+        // The symbol "?" has the name the measurement would give an instance without art.
+        for (name, art) in [("Long", Rect::new(-10.0, -10.0, 300.0, 10.0)), ("?", Rect::new(40.0, 50.0, 80.0, 90.0))] {
+            let art = Node::path(d.alloc_id(), shapes::rectangle(art), Appearance::default_art());
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let [mut behind, beside] =
+            ["Long", "?"].map(|symbol| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }));
+        // Points right of x = 100 are behind the viewer.
+        let h = Homography::from_array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.01, 0.0, 1.0]).unwrap();
+        assert!(project_node(&mut behind, &h));
+        let symbols = d.symbol_boxes();
+        assert!(behind.projected_corners(&symbols).is_none());
+        let square = behind.geometric_bounds().unwrap();
+        assert_eq!(bounds_in_perspective(&behind, &symbols), Some(square));
+        let want = square.union(Rect::new(40.0, 50.0, 80.0, 90.0));
+        let group = Node::group(vectorcraft_doc::NodeId(900), vec![Arc::new(behind), Arc::new(beside)]);
+        assert_eq!(bounds_in_perspective(&group, &symbols), Some(want));
+        let nested = Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(group)]);
+        assert_eq!(bounds_in_perspective(&nested, &symbols), Some(want));
+    }
+
+    /// An unnamed instance of a symbol's variant that is measured without its art keeps the name of the
+    /// symbol, which a Repeater's template finds it by.
+    #[test]
+    fn an_instance_of_a_variant_left_out_keeps_the_name_of_its_symbol() {
+        use vectorcraft_doc::{SYMBOL_VARIANTS, Symbol};
+        let mut d = Document::new(800.0, 600.0);
+        for name in ["Base", "Changed"] {
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            d.symbols.push(Symbol { dynamic: true, name: name.into(), art: Arc::new(art) });
+        }
+        d.unknown.insert(SYMBOL_VARIANTS.into(), serde_json::json!({"Changed": {"of": "Base", "swaps": []}}));
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+        leave_out_art(&mut n, &|_| true, "?", &d);
+        assert_eq!(n.name.as_deref(), Some("Base"));
     }
 
     #[test]
@@ -473,12 +555,12 @@ mod tests {
         }
     }
 
-    /// An envelope is measured by what it draws while an instance in it that is projected partly
-    /// behind the viewer is hidden, and as its [`Node::geometric_bounds`] once that instance is shown.
-    /// A repeat of the two is measured as its [`Node::geometric_bounds`] either way, unless a clip group
-    /// in the repeat clips the projected instance.
+    /// In a repeat, an instance projected partly behind the viewer is measured as the 20 pt square,
+    /// hidden or shown, and the instance beside it by its art. An instance that a clip group in the
+    /// repeat clips does not count. An envelope of the two is measured by its own shape, also where it
+    /// draws the art past that shape.
     #[test]
-    fn a_hidden_instance_behind_the_viewer_counts_in_a_repeat_and_not_in_an_envelope() {
+    fn a_repeat_counts_an_instance_behind_the_viewer_as_a_square_and_an_envelope_as_its_shape() {
         let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
         // The art reaches 100 pt to each side of the 20 pt square that stands for the symbol.
         let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-100.0, -10.0, 100.0, 10.0)), Appearance::default_art());
@@ -508,7 +590,12 @@ mod tests {
             let repeat = |source| Node::new(id, NodeKind::Repeat(vectorcraft_doc::RepeatSpec { source, kind: radial.clone() }));
             let both = repeat(content.clone());
             assert_ne!(both.geometric_bounds_with(&symbols), both.geometric_bounds(), "the art is wider than the square");
-            assert_eq!(bounds_in_perspective(&both, &symbols), both.geometric_bounds());
+            let NodeKind::SymbolInstance { xf, .. } = content[1].kind else { panic!("an instance") };
+            let mut without_art = (*content[1]).clone();
+            without_art.kind = NodeKind::SymbolInstance { symbol: "None".into(), xf };
+            let want = repeat(vec![content[0].clone(), Arc::new(without_art)]).geometric_bounds_with(&symbols);
+            assert_ne!(want, both.geometric_bounds(), "the other instance counts by its art");
+            assert_eq!(bounds_in_perspective(&both, &symbols), want);
             // Clipped art does not count.
             let clip = Arc::new(Node::path(id, shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0)), Appearance::default_art()));
             let clipped = Node::new(id, NodeKind::Group { children: vec![clip, content[1].clone()], clip: true });
@@ -524,9 +611,10 @@ mod tests {
                 frame: Box::new(Affine::IDENTITY),
             };
             let n = Node::new(id, envelope);
-            let (drawn, surface) = (n.envelope_drawn_box(&symbols), n.geometric_bounds());
-            assert_ne!(drawn, surface, "the envelope draws the art past its surface");
-            assert_eq!(bounds_in_perspective(&n, &symbols), if visible { surface } else { drawn });
+            let surface = Rect::new(40.0, 40.0, 60.0, 60.0);
+            let drawn = n.visual_bounds_with(&symbols).unwrap();
+            assert!(drawn.x0 < surface.x0 - 1.0 && drawn.x1 > surface.x1 + 1.0, "{drawn:?}: the art is drawn past the surface");
+            assert_eq!(bounds_in_perspective(&n, &symbols), Some(surface));
         }
     }
 }
