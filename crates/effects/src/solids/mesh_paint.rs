@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{PathData, Point, Rect};
 use vectorcraft_doc::color::{BlendMode, ContourGradient, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, TextObject};
 
@@ -55,19 +55,25 @@ fn layout_bounds(t: &TextObject) -> Rect {
 /// when that is painted, the box of the path; and of its characters a box of the size of the layout,
 /// whichever way the type is turned.
 pub(super) fn type_box(n: &Node, t: &TextObject) -> Rect {
-    if n.appearance.items.iter().any(crate::paints) {
-        return layout_bounds(t);
-    }
-    let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints));
-    if let Some(b) = frame.and_then(|frame| frame.path_data()?.bounds()) {
+    if let Some(b) = type_frame(n).and_then(|frame| frame.bounds()) {
         return b;
     }
-    if !is_similarity(t.xf) {
+    if n.appearance.items.iter().any(crate::paints) || !is_similarity(t.xf) {
         return layout_bounds(t);
     }
     let b = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
     let scale = t.xf.determinant().abs().sqrt();
     Rect::from_center_size(t.xf * b.center(), (b.width() * scale, b.height() * scale))
+}
+
+/// The type path of type `n` when it gives the solids their paint ([`super::solid_paints`]): it is
+/// painted, and the object has no paint of its own.
+pub(super) fn type_frame(n: &Node) -> Option<PathData> {
+    if n.appearance.items.iter().any(crate::paints) {
+        return None;
+    }
+    let frame = n.type_path_shape().filter(|frame| frame.appearance.items.iter().any(crate::paints))?;
+    frame.path_data().filter(|path| path.bounds().is_some()).cloned()
 }
 
 /// Is `paint` a freeform gradient, whose points spread by the size of the box it paints?
