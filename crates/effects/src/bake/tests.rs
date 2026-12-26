@@ -2849,6 +2849,38 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
     }
 }
 
+/// The groups and layers evaluated before the raster effects of an export have limits of their own on
+/// distorted Repeaters and nested symbol art, and leave the bake after them its own.
+#[test]
+fn groups_evaluated_before_raster_effects_have_limits_of_their_own() {
+    restore_nested((3, 4));
+    let inside = before_raster(|| {
+        let limits = (nested_counts(), REPEATER_LEFT.get());
+        restore_nested((7, 8));
+        REPEATER_LEFT.set(Some(1));
+        limits
+    });
+    assert_eq!(inside, ((0, 0), Some(vectorcraft_doc::live::MAX_GENERATED)));
+    assert_eq!((nested_counts(), REPEATER_LEFT.get()), ((3, 4), None));
+    restore_nested((0, 0));
+}
+
+/// A group whose geometry effects draw its members is evaluated before the raster effects of an export,
+/// but not with a 3D effect or Vector Halftone.
+#[test]
+fn groups_with_solids_or_a_halftone_are_not_evaluated_before_raster_effects() {
+    let drawn = |ids: &[&str]| {
+        let mut g = Node::group(NodeId(900), vec![]);
+        g.appearance.effects = ids.iter().map(|id| fx(id, json!({}))).collect();
+        draws_members(&g)
+    };
+    assert!(drawn(&["path.offsetPath"]));
+    assert!(!drawn(&[]));
+    for id in [crate::solids::EXTRUDE, crate::revolve::REVOLVE, crate::addons::halftone::HALFTONE] {
+        assert!(!drawn(&["path.offsetPath", id]), "{id}");
+    }
+}
+
 /// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill
 /// written, as art under its members, and the Repeater stays live.
 #[test]

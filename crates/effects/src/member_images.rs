@@ -518,6 +518,22 @@ mod tests {
         out
     }
 
+    /// The nested symbol art that a placement counts stays counted only when the placement succeeds.
+    #[test]
+    fn a_failed_placement_takes_back_the_nested_art_it_counted() {
+        use crate::bake::{nested_counts, restore_nested};
+
+        for (result, counts) in [(Err(()), (3, 4)), (Ok(()), (7, 8))] {
+            restore_nested((3, 4));
+            let made = try_placement(|| {
+                restore_nested((7, 8));
+                result
+            });
+            assert_eq!((made, nested_counts()), (result, counts));
+        }
+        restore_nested((0, 0));
+    }
+
     /// The path or compound path that `art` draws of the member of [`group`] when its image is made of its
     /// reshaped shape: the one member of a group with the id of that member and the Rasterize effect.
     fn reshaped_member(art: &Node) -> &Node {

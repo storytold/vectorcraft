@@ -429,6 +429,22 @@ fn a_groups_own_stroke_paints_the_shape_of_a_members_image_in_the_exports() {
     assert_eq!(image_places(&flat).len(), 1);
 }
 
+/// A Pathfinder effect of a group combines the shape that the image of a member is made of, as its
+/// Transform effect turns it, with the other members in the exports too.
+#[test]
+fn a_groups_pathfinder_effect_combines_the_shape_of_a_members_image_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let member = turned_image(&mut d);
+    let plain = rect(&mut d, Rect::new(85.0, 60.0, 120.0, 80.0), Color::rgb(1.0, 0.0, 0.0));
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(plain)]);
+    g.appearance.effects = vec![effect("pathfinder.add", json!({}))];
+    add(&mut d, g);
+    // In the turned rectangle, beside the other one.
+    assert_eq!(render(&d).pixel(75, 55)[..3], [255, 0, 0], "the canvas");
+    let flat = assert_exports_match_canvas("a Pathfinder effect", &d);
+    assert_eq!(render(&flat).pixel(75, 55)[..3], [255, 0, 0], "the shape of the member");
+}
+
 /// A member without a Rasterize effect stays a path beside the image of another member, and type that
 /// the group's effects only move stays type.
 #[test]
