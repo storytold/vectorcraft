@@ -18623,7 +18623,8 @@ with the defaults.
   document's native white fill and 1 pt black stroke. The change is one undo step, which also puts back the fill and stroke new art took, and none is recorded
   when applying the profile leaves the document unchanged. As
   `graphicStyle.redefine` and `charStyle.redefine` do, objects still linked to the Default Graphic Style and type in
-  [Normal Character Style] take the new definitions and keep their overrides. New art then starts as `paint.default`
+  [Normal Character Style] take the new definitions and keep their overrides, and text in the other character styles
+  takes attributes left unset by its character style, its paragraph's style, and the text itself. New art then starts as `paint.default`
   gives it, and new type in the profile's font. It returns `{name, changed, warnings?}`, and an error when the
   profile's file can't be read, its [Normal Character Style] has attributes `charStyle.new` does not take, or the
   composite font it names can't join the document's composite fonts (`type.compositeFonts.set` checks them the same
@@ -25548,8 +25549,9 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   every character attribute that the old or the new style sets becomes what the new style and the character's own style
   give; the others stay. Where no style sets a language, a character in the document's language counts as following its
   styles.
-- A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`) also reaches text in
-  the other styles of its kind, for the attributes that those styles do not set. Attributes set on the text stay.
+- A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`, and for the
+  character style `file.newProfiles.applyDefaults`) also reaches text in the other styles of its kind, for the
+  attributes that those styles do not set. Attributes set on the text stay, as do character attributes set by the paragraph's style.
 - Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
   paragraph, and so does what `type.insert` and the Glyphs panel insert, in a `font` of its own too. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.

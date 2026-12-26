@@ -1728,7 +1728,8 @@ fn define(d: &mut Document, kind: Kind, name: &str, to: &str, style: &StyleAttrs
 
 /// Redefine `[Normal Character Style]` of `d` with `attrs` (attributes as `charStyle.new` stores
 /// them), as Redefine Character Style does: the type in it takes the new attributes and keeps its
-/// overrides. Nothing changes when `attrs` is the current definition.
+/// overrides, and type in the other character styles takes those that its styles leave out. Nothing
+/// changes when `attrs` is the current definition.
 pub(crate) fn redefine_normal_char(d: &mut Document, attrs: &Map<String, Value>) -> Result<()> {
     let old = Kind::Char.style(d, NORMAL_CHAR).unwrap_or_default();
     if same_style(false, &old.attrs, attrs) {

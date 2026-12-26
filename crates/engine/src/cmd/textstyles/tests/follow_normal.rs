@@ -114,6 +114,42 @@ fn normal_font_settings_leave_text_in_its_own_font_alone() {
     assert_eq!(axes, [0, 1, 1]);
 }
 
+/// Use Profile Defaults changes the Normal style, and text in a character style takes from it what
+/// its style leaves out. Attributes of the style and of the text itself stay.
+#[test]
+fn profile_defaults_reach_text_in_a_character_style() {
+    let (mut s, id) = session_with_text("One Two three");
+    define_attrs(&mut s, "charStyle", NORMAL_CHAR, json!({"size": 18.0, "tracking": 5.0}));
+    s.execute("charStyle.new", &json!({"name": "Wide", "attrs": {"tracking": 50.0}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Wide", "id": id, "start": 0, "end": 7})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 7, "size": 30.0})).unwrap();
+    assert_eq!(metrics(&s, id), [(18.0, 50.0, 0.0), (30.0, 50.0, 0.0), (18.0, 5.0, 0.0)]);
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Web"})).unwrap();
+    assert_eq!(r["changed"], json!(true), "{r}");
+    let fresh = s.execute("text.create", &json!({"x": 10, "y": 90, "text": "Profile text"})).unwrap()["id"].as_u64().unwrap();
+    let (size, tracking, shift) = metrics(&s, fresh)[0];
+    let inherited = metrics(&s, id);
+    assert_ne!(inherited[0].0, 18.0);
+    assert_eq!(inherited, [(size, 50.0, shift), (30.0, 50.0, shift), (size, tracking, shift)]);
+}
+
+/// Text set in the font of an opened file keeps that font when its paragraph style changes another
+/// character attribute, and not when the style changes the font's settings.
+#[test]
+fn a_paragraph_style_change_keeps_the_files_font_with_its_settings() {
+    let (mut s, id) = session_with_text("Text");
+    let chars = |weight: f64, size: f64| json!({"font_family": "Under Sans", "fontAxes": {"wght": weight}, "size": size});
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": chars(300.0, 12.0)})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    text_mut(doc, NodeId(id)).unwrap().runs[0].style.file_font_id = Some(u32::MAX);
+    for (weight, size, file_font) in [(300.0, 20.0, Some(u32::MAX)), (500.0, 20.0, None)] {
+        s.execute("paraStyle.setAttrs", &json!({"name": "Body", "charAttrs": chars(weight, size)})).unwrap();
+        let st = runs(&s, id)[0].style.clone();
+        assert_eq!((st.font_axes.get("wght"), st.size, st.file_font_id), (Some(&weight), size, file_font));
+    }
+}
+
 /// Text in the document's language, which no style of it sets, follows a language that Normal gets
 /// and returns to the document's when Normal omits it. An explicit English: USA is stored as
 /// `None`. Text in another language keeps it.
@@ -192,6 +228,60 @@ fn paragraphs_in_a_style_follow_normal() {
     assert_eq!(look(&s), [(2.0, 4.0, Kinsoku::None), (2.0, 9.0, Kinsoku::None), (2.0, 4.0, Kinsoku::None)]);
     define_attrs(&mut s, "paraStyle", NORMAL_PARA, json!({"left_indent": 5.0}));
     assert_eq!(look(&s), [(0.0, 5.0, Kinsoku::Hard), (0.0, 9.0, Kinsoku::Hard), (0.0, 5.0, Kinsoku::Hard)]);
+}
+
+/// A paragraph style from a file can store only the preset key for Kinsoku or Mojikumi, or only
+/// a null custom Kinsoku key. In each case, it leaves neither key to Normal.
+#[test]
+fn a_paragraph_set_named_by_one_key_is_not_left_to_normal() {
+    let kinsoku = vectorcraft_doc::KinsokuSet { name: "Custom Kinsoku".into(), cannot_start: vec!['!'], ..Default::default() };
+    let mojikumi = vectorcraft_doc::MojikumiSet::new("Custom Mojikumi".into(), vectorcraft_doc::Mojikumi::LineEndHalf);
+    // Old Normal leaves both keys at their defaults.
+    let old_normal = json!({"space_after": 1.0});
+    for (omitted, body, new_normal) in [
+        ("kinsoku_set", json!({"kinsoku": "hard"}), json!({"kinsoku_set": kinsoku, "space_after": 2.0})),
+        ("kinsoku", json!({"kinsoku_set": null}), json!({"kinsoku": "soft", "space_after": 2.0})),
+        ("mojikumi_set", json!({"mojikumi": "none"}), json!({"mojikumi_set": mojikumi, "space_after": 2.0})),
+    ] {
+        let (mut s, id) = session_with_text("One\nTwo");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.kinsoku_sets.push(kinsoku.clone());
+        doc.mojikumi_sets.push(mojikumi.clone());
+        define_attrs(&mut s, "paraStyle", NORMAL_PARA, old_normal.clone());
+        s.execute("paraStyle.new", &json!({"name": "Body", "attrs": body})).unwrap();
+        s.execute("paraStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+
+        // Simulate a saved definition with one key after applying the full set to the paragraphs.
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let stored = doc.para_styles.iter_mut().find(|style| style.name == "Body").unwrap();
+        stored.attrs.remove(omitted).unwrap();
+        let mut expected = paras(&s, id);
+        assert_eq!(expected.len(), 2, "{body}");
+        for paragraph in &mut expected {
+            assert_eq!(paragraph.style_name.as_deref(), Some("Body"), "{body}");
+            assert_eq!(paragraph.space_after, 1.0, "{body}");
+            paragraph.space_after = 2.0;
+        }
+
+        define_attrs(&mut s, "paraStyle", NORMAL_PARA, new_normal);
+        assert_eq!(paras(&s, id), expected, "{body}");
+    }
+}
+
+/// Type in an opacity mask follows Normal in its character style.
+#[test]
+fn type_in_an_opacity_mask_follows_normal_in_its_style() {
+    let (mut s, id) = session_with_text("Mask");
+    s.execute("charStyle.new", &json!({"name": "Wide", "attrs": {"tracking": 50.0}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Wide", "id": id})).unwrap();
+    let masked = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    // The text goes over the rectangle, and the topmost object is the mask.
+    s.execute("object.arrange.sendToBack", &json!({"ids": [masked]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, id]})).unwrap();
+    define_attrs(&mut s, "charStyle", NORMAL_CHAR, json!({"size": 18.0}));
+    let mask = s.doc().unwrap().doc.node(NodeId(masked)).unwrap().extras().mask.clone().unwrap();
+    let NodeKind::Text(t) = &mask.art.kind else { panic!("the mask is not the text") };
+    assert_eq!((t.runs[0].style.size, t.runs[0].style.tracking), (18.0, 50.0));
 }
 
 /// Type in symbols, patterns, graph designs and brushes follows Normal in its character style, in one
