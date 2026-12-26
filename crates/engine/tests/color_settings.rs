@@ -4999,6 +4999,155 @@ fn a_linked_file_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
     }
 }
 
+/// Writes a CMYK TIFF of 100% magenta, half transparent and without a profile, in `dir` → its path. Its
+/// inks become RGB as it is read. It is larger than a preview, so that a document linking to it keeps
+/// one and reads the file when it opens.
+#[allow(clippy::unwrap_used, reason = "a test helper: a TIFF that can't be written fails the test")]
+fn see_through_magenta(dir: &std::path::Path) -> String {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let data = [0u8, 255, 0, 0, 128].repeat(300 * 20);
+    let image = Image { width: 300, height: 20, data: &data, photometric: Photometric::Separated, samples: 5, bits: 8, alpha: true };
+    let tiff = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    let path = dir.join("magenta.tif");
+    std::fs::write(&path, tiff).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// A session with a new document assigned the CMYK profile `cmyk` (`None`: none) in front.
+fn session_through(cmyk: Option<&str>) -> Session {
+    let mut s = session();
+    exec(&mut s, "edit.assignProfile", json!({"cmyk": cmyk}));
+    s
+}
+
+/// The color of the first pixel of the only image that the document in front stores, read from its file.
+#[allow(clippy::unwrap_used, reason = "a test helper: a document without one readable image fails the test")]
+fn stored_color(s: &Session) -> [u8; 3] {
+    let images: Vec<_> = s.doc().unwrap().doc.images.values().collect();
+    assert_eq!(images.len(), 1, "one stored image");
+    assert!(!images[0].is_proxy(), "its file is read");
+    let (pixels, _) = vectorcraft_doc::decode::decode_within(&images[0].bytes, vectorcraft_doc::MAX_RASTER_ALLOC).unwrap().unwrap();
+    pixels.to_rgb8().get_pixel(0, 0).0
+}
+
+/// [`see_through_magenta`] in the uncalibrated CMYK space, where each ink takes all of the light of its
+/// complement.
+const UNCALIBRATED_MAGENTA: [u8; 3] = [255, 0, 255];
+
+/// The CMYK profiles assigned to a document that links to a file and to the document in front.
+const OWN_AND_FRONT: [(Option<&str>, Option<&str>); 2] = [(None, Some(cms::DEVICE_CMYK)), (Some(cms::DEVICE_CMYK), None)];
+
+/// Sets the working CMYK space → the color of the file `path` ([`see_through_magenta`]) in a document
+/// without a profile, which is not [`UNCALIBRATED_MAGENTA`].
+fn working_magenta(path: &str) -> [u8; 3] {
+    exec(&mut session(), "edit.colorSettings", json!({"cmyk": cms::GENERIC_CMYK, "bpc": true}));
+    let mut s = session();
+    exec(&mut s, "file.place", json!({"path": path}));
+    let color = stored_color(&s);
+    assert_ne!(color, UNCALIBRATED_MAGENTA);
+    color
+}
+
+/// A recovered document reads its linked files with its own color settings, whatever document is in front.
+#[test]
+fn a_recovered_document_reads_linked_inks_through_its_own_profile() {
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("recovered-links");
+    let path = see_through_magenta(&dir);
+    let working = working_magenta(&path);
+    for (own, front) in OWN_AND_FRONT {
+        let store = std::sync::Arc::new(MemoryStore::default());
+        let mut s = session_through(own);
+        s.recovery.set_store(store.clone());
+        exec(&mut s, "file.place", json!({"path": path}));
+        exec(&mut s, "file.recovery.save", json!({}));
+        // The app is gone, and the next one has a document in front when it restores the copy.
+        drop(s);
+        let mut s = session_through(front);
+        s.recovery.set_store(store);
+        let r = exec(&mut s, "file.recovery.restore", json!({}));
+        assert_eq!(r["restored"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(doc_profiles(&s.doc().unwrap().doc).1.as_deref(), own);
+        assert_eq!(stored_color(&s), own.map_or(working, |_| UNCALIBRATED_MAGENTA), "own: {own:?}, in front: {front:?}");
+        // The settings of the restored document, now in front, are in force.
+        assert_eq!(cms::active_settings().cmyk, own.unwrap_or(cms::GENERIC_CMYK));
+    }
+}
+
+/// A new document's symbols from its New Document profile show their linked files through the profile's
+/// own color settings, which the new document has too, whatever document was in front.
+#[test]
+fn a_new_document_reads_the_linked_inks_of_its_profile_through_its_own_settings() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("profile-links");
+    let path = see_through_magenta(&dir);
+    let working = working_magenta(&path);
+    for (i, (own, front)) in OWN_AND_FRONT.into_iter().enumerate() {
+        let mut s = session();
+        s.attach_new_doc_profiles(dir.join(format!("profiles-{i}")));
+        exec(&mut s, "file.newProfiles.edit", json!({"name": "Print"}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        exec(&mut s, "symbol.new", json!({"name": "Mark"}));
+        exec(&mut s, "document.save", json!({}));
+        exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+        assert_eq!(exec(&mut s, "file.new", json!({"preset": "A4"}))["profile"], "Print");
+        assert_eq!(doc_profiles(&s.doc().unwrap().doc).1.as_deref(), own);
+        assert_eq!(stored_color(&s), own.map_or(working, |_| UNCALIBRATED_MAGENTA), "own: {own:?}, in front: {front:?}");
+    }
+}
+
+/// Use Profile Defaults brings the pattern of a New Document profile's Default Graphic Style into the
+/// document in front, whose color settings its linked file is read with.
+#[test]
+fn profile_defaults_read_linked_inks_through_the_document_that_takes_them() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("profile-default-links");
+    let path = see_through_magenta(&dir);
+    let working = working_magenta(&path);
+    for (i, (own, front)) in OWN_AND_FRONT.into_iter().enumerate() {
+        let mut s = session();
+        s.attach_new_doc_profiles(dir.join(format!("profiles-{i}")));
+        exec(&mut s, "file.newProfiles.edit", json!({"name": "Print"}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": own}));
+        exec(&mut s, "file.place", json!({"path": path}));
+        exec(&mut s, "object.pattern.make", json!({"name": "Inks", "edit": false}));
+        let painted = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        exec(&mut s, "paint.setFill", json!({"ids": [painted.0], "swatch": "Inks"}));
+        exec(&mut s, "graphicStyle.redefine", json!({"name": "Default Graphic Style"}));
+        exec(&mut s, "document.save", json!({}));
+        exec(&mut s, "file.new", json!({"preset": "A4", "profile": null}));
+        exec(&mut s, "edit.assignProfile", json!({"cmyk": front}));
+        assert_eq!(exec(&mut s, "file.newProfiles.applyDefaults", json!({"name": "Print"}))["changed"], true);
+        assert_eq!(stored_color(&s), front.map_or(working, |_| UNCALIBRATED_MAGENTA), "own: {own:?}, in front: {front:?}");
+    }
+}
+
+/// The art of a document placed as an editable copy joins the document in front, and the files it links
+/// to are read with that document's color settings.
+#[test]
+fn a_placed_document_reads_linked_inks_through_the_document_it_is_placed_in() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("placed-links");
+    let path = see_through_magenta(&dir);
+    let working = working_magenta(&path);
+    for (i, (own, front)) in OWN_AND_FRONT.into_iter().enumerate() {
+        let document = dir.join(format!("linking-{i}.vectorcraft"));
+        let mut s = session_through(own);
+        exec(&mut s, "file.place", json!({"path": path}));
+        exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+        let mut s = session_through(front);
+        exec(&mut s, "file.place", json!({"path": document.to_str().unwrap(), "link": false}));
+        assert_eq!(stored_color(&s), front.map_or(working, |_| UNCALIBRATED_MAGENTA), "own: {own:?}, in front: {front:?}");
+    }
+}
+
 /// A CMYK image converts without black-point compensation when a profile's black point can't be
 /// measured, and the reply says so, in an image small enough to convert color by color and in a
 /// larger one.
