@@ -909,6 +909,20 @@ proptest! {
     }
 }
 
+/// Tiles stretched to the ends of the range one way and squeezed to the smallest steps the other
+/// way, and turned: a pixel of the page crosses thousands of them.
+#[test]
+fn freehand_tile_fills_squeezed_one_way_render_and_export() {
+    const SMALL: f64 = 1.0 / 65_536.0;
+    for (matrix, scale, turn) in
+        [([SMALL, 32_767.0, 0.0, 0.0], [32_767.0, SMALL], 2.32086617752952), ([32_767.0, SMALL, 0.0, 0.0], [32_767.0, SMALL], -2.701959104106116)]
+    {
+        let tiling = vectorcraft_freehand::synth::Tiling { matrix, scale, turn, ..Default::default() };
+        let bytes = vectorcraft_freehand::synth::tile_fill(tiling, 8);
+        assert_eq!(freehand_artboards("FreeHand tile fill", &bytes).unwrap(), Some(1), "{tiling:?}");
+    }
+}
+
 /// A number a FreeHand record can store: ordinary, the smallest steps, or the ends of the range.
 fn freehand_number() -> impl Strategy<Value = f64> {
     prop_oneof![-3.0..3.0, -400.0..400.0, Just(0.0), Just(1.0 / 65_536.0), Just(-1.0 / 65_536.0), Just(32_767.0), Just(-32_768.0)]

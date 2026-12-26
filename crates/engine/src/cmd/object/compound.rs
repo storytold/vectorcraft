@@ -1189,6 +1189,7 @@ mod tests {
         .unwrap();
 
         let before = s.doc().unwrap().doc.clone();
+        let steps = s.doc().unwrap().history.undo.len();
         for (command, p) in [
             ("artboard.duplicate", json!({"indices": [0, 1], "art": true})),
             ("artboard.move", json!({"indices": [0, 1], "dx": 0, "dy": 150, "moveArt": true, "copy": true})),
@@ -1196,6 +1197,7 @@ mod tests {
             let error = s.execute(command, &p).unwrap_err().to_string();
             assert!(error.contains("would hold too many objects"), "{command}: {error}");
             assert_eq!(s.doc().unwrap().doc, before, "{command}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{command}");
         }
 
         let out = s.execute("artboard.duplicate", &json!({"index": 0, "art": true})).unwrap();

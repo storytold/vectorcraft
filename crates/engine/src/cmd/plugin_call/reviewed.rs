@@ -659,6 +659,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "swatch.edit",
     "swatch.editGroup",
     "swatch.list",
+    "swatch.makeGradient",
     "swatch.merge",
     "swatch.move",
     "swatch.new",

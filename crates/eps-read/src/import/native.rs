@@ -45,6 +45,7 @@ mod build;
 pub(super) mod compare;
 pub(super) mod layers;
 mod mask_type;
+mod page_pictures;
 mod plan;
 mod slots;
 mod symbol_type;
@@ -67,6 +68,9 @@ pub use layers::{
     layered_ai_from, layered_ai_with_mismatch,
 };
 pub(super) use layers::{layered, program_alone};
+#[cfg(test)]
+pub(crate) use page_pictures::PICTURE_PIXELS;
+pub use page_pictures::{is_page_picture, page_picture_key};
 #[cfg(test)]
 use slots::join_pieces;
 #[cfg(test)]

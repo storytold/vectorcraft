@@ -866,24 +866,18 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &ids)?, ..Scaling::default() };
-    if copy {
-        super::panelcmds::check_artboard_copy_masks(&s.doc()?.doc, &arts)?;
-    }
     let label = if copy { "Duplicate Artboard" } else { "Move Artboard" };
     let transform_mesh = |doc: &Document, id| {
         let ancestors = doc.ancestry(id)?;
         (!copy && ids.iter().any(|id| ancestors.contains(id))).then_some((Affine::translate(dv), sc))
     };
     let (index, moved) = s.edit_with_mesh_effect(label, super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
+        // A copy keeps the artboards (and their art) where they are and moves duplicates instead.
+        if copy {
+            return super::panelcmds::copy_artboards(d, &arts, dv, sc);
+        }
         let (mut index, mut moved) = (vec![], vec![]);
         for (i, art) in &arts {
-            // A copy keeps the artboard (and its art) where they are and moves duplicates instead.
-            if copy {
-                let (at, copies) = super::panelcmds::copy_artboard(d, *i, dv, art, sc)?;
-                index.push(at);
-                moved.extend(copies);
-                continue;
-            }
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + dv;
             let id = a.id;

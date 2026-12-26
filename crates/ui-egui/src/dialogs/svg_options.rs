@@ -15,6 +15,7 @@ use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::text::SelectableText;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trim_key, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::export_host::{self, After, Export, Open};
@@ -405,7 +406,8 @@ pub(crate) fn browser_preview(app: &mut VectorcraftApp, p: &Value) -> Result<Val
     let (path, warnings) = app.session.with_layout_now(|session| {
         let st = session.active().ok_or("no document")?;
         let stem = fileio::file_stem(&st.doc.title);
-        let (doc, enc) = encode_page(st, &svg, selection, fileio::selection_doc)?;
+        let edges = session.prefs.warn_type_over_artboard_edge;
+        let (doc, enc) = checking_type_edges(edges, || encode_page(st, &svg, selection, fileio::selection_doc))?;
         let dir = super::preview_folders::temp_folder_under(PREVIEW_ROOT)?;
         let target = format!("{dir}/{}.svg", super::preview_folders::preview_name(&stem));
         let named = enc.named(&doc, &target);

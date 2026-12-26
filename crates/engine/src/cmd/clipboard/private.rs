@@ -69,6 +69,9 @@ struct Side {
     /// it.
     #[serde(default)]
     shared_mask_objects: usize,
+    /// RGB in a copy from a version that did not write it.
+    #[serde(default)]
+    source_color_mode: vectorcraft_doc::ColorMode,
 }
 
 /// Returning an error stops serialization instead of allocating data that the clipboard must drop.
@@ -139,6 +142,7 @@ impl Clipboard {
             normal_type: self.normal_type.clone(),
             source_canvas: self.source_canvas,
             shared_mask_objects: self.shared_mask_objects,
+            source_color_mode: self.source_color_mode,
         };
         let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
         out.write_all(&[0; HEADER]).ok()?;
@@ -217,6 +221,7 @@ impl Clipboard {
             type_measured: d.type_measured.clone(),
             source_canvas: side.source_canvas,
             shared_mask_objects: side.shared_mask_objects,
+            source_color_mode: side.source_color_mode,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))
@@ -306,6 +311,7 @@ mod tests {
             units: Unit::Millimeters,
             source_canvas: CanvasKind::Infinite,
             shared_mask_objects: 5,
+            source_color_mode: vectorcraft_doc::ColorMode::Cmyk,
             ..Clipboard::default()
         }
     }
