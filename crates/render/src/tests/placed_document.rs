@@ -1829,7 +1829,7 @@ fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
     let uses = ["shown", "hidden-path", "hidden-group", "template-layer", "hidden-blend-key"];
     let key = |name: &str| format!("read-drawn-files-unseen-{name}");
     let mut d = Document::new(100.0, 100.0);
-    for name in uses.iter().chain(&["hidden-in-brush"]) {
+    for name in uses.iter().chain(&["hidden-in-brush", "in-disabled-mask"]) {
         d.images.insert(key(name), ImageBlob::new("application/json", key(name).into_bytes()));
     }
     let brushes = uses.map(|name| {
@@ -1858,7 +1858,10 @@ fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
     children.push(Arc::new(in_template));
     key_path.visible = false;
     let black = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
-    let other_key = Node::path(d.alloc_id(), shapes::line((20.0, 80.0).into(), (80.0, 80.0).into()), black);
+    let mut other_key = Node::path(d.alloc_id(), shapes::line((20.0, 80.0).into(), (80.0, 80.0).into()), black);
+    let mask_art = placed_node(d.alloc_id().0, &key("in-disabled-mask"), 40.0, 20.0, Affine::IDENTITY);
+    let mask = vectorcraft_doc::OpacityMask { disabled: true, ..vectorcraft_doc::OpacityMask::new(mask_art, true) };
+    other_key.extras_mut().mask = Some(Box::new(mask));
     let keys = vec![Arc::new(key_path), Arc::new(other_key)];
     let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
     let l = d.layers[0].id;
@@ -1873,7 +1876,7 @@ fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
     };
     assert!(read("shown"), "the brush of a visible path draws it");
     assert!(read("hidden-blend-key"), "the steps of a blend draw the brush of its hidden key");
-    for name in ["hidden-path", "hidden-group", "template-layer", "hidden-in-brush"] {
+    for name in ["hidden-path", "hidden-group", "template-layer", "hidden-in-brush", "in-disabled-mask"] {
         assert!(!read(name), "nothing draws {name}");
     }
 }

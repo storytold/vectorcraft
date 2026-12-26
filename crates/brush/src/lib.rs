@@ -1284,16 +1284,17 @@ pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&N
     dependencies(doc, art, |n, f| if hidden_too { walk_with_masks(n, &mut |c| f(c)) } else { walk_shown(n, true, &mut |c| f(c)) })
 }
 
-/// Visit `n` and what drawing shows in it, opacity-mask art included, without hidden objects and
-/// template layers. `forced`: `n` is drawn whatever its own visibility, as mask art is. The steps of
-/// a blend with two keys or more show its hidden keys and the hidden objects in them.
+/// Visit `n` and what drawing shows in it, the art of opacity masks that are not disabled included,
+/// without hidden objects and template layers. `forced`: `n` is drawn whatever its own visibility, as
+/// mask art is. The steps of a blend with two keys or more show its hidden keys and the hidden
+/// objects in them.
 pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
     fn walk<'a>(n: &'a Node, forced: bool, steps: bool, f: &mut dyn FnMut(&'a Node)) {
         if !forced && !steps && (!n.visible || n.is_template()) {
             return;
         }
         f(n);
-        if let Some(mask) = n.extras().mask.as_deref() {
+        if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
             walk(&mask.art, true, steps, f);
         }
         let steps = steps || matches!(&n.kind, NodeKind::Blend { children, .. } if children.len() > 1);

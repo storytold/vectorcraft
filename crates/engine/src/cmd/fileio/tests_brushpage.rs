@@ -376,6 +376,22 @@ fn a_crop_looks_for_files_through_the_links_of_its_own_objects() {
     sized([broken, linked].map(width), "CSS rules");
 }
 
+/// Two objects that hold links to two copies of a file in opposite orders are measured apart: the
+/// first copy found gives the file's art, and what is linked in it is looked for beside that copy.
+#[test]
+fn a_crop_keeps_the_order_of_its_links_to_a_file() {
+    let (mut s, first, dir) = placed_nib_session("ordered-placed-nib");
+    let (nib, copy) = (dir.join("nib.vectorcraft"), dir.join("copy.vectorcraft"));
+    std::fs::copy(&nib, &copy).unwrap();
+    let [second, third, fourth] =
+        [&copy, &copy, &nib].map(|path| s.execute("file.place", &json!({"path": path.to_string_lossy()})).unwrap()["ids"][0].clone());
+    let mut group = |ids: Value| NodeId(s.execute("object.group", &json!({"ids": ids})).unwrap()["id"].as_u64().unwrap());
+    let (one, other) = (group(json!([first, second])), group(json!([third, fourth])));
+    let crops = export::OutputCrops::of(&s.doc().unwrap().doc, &[one, other]);
+    assert!(crops.own(&[one]).is_none(), "the first object has the links in the order of both together");
+    assert!(crops.own(&[other]).is_some(), "the other object looks beside the copy first");
+}
+
 /// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
 /// they do once it is read: `slice.list` gives the slices Save for Web cuts.
 #[test]

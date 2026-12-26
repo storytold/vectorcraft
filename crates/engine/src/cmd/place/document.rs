@@ -604,8 +604,9 @@ pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &Pl
     with_placed_files_of(d, part, &links.keys().cloned().collect())
 }
 
-/// The path, relative path and hash of the links to each placed document, by its key.
-pub(crate) type PlacedLinks = BTreeMap<String, BTreeSet<(String, Option<String>, Option<String>)>>;
+/// The path, relative path and hash of the links to each placed document, by its key. Each link is
+/// there once, in the order the art holds them: the first that finds the file gives its art.
+pub(crate) type PlacedLinks = BTreeMap<String, Vec<(String, Option<String>, Option<String>)>>;
 
 /// The links [`with_placed_files`] looks through for the files that the objects of `part` hold. No
 /// file is opened.
@@ -615,12 +616,15 @@ pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
     if keys.is_empty() {
         return links;
     }
+    let mut seen = HashSet::new();
     super::super::links::with_brush_art(part).visit_stored(|n, _| {
         if let NodeKind::PlacedDocument(p) = &n.kind
             && keys.contains(&p.key)
         {
             let link = (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
-            links.entry(p.key.clone()).or_default().insert(link);
+            if seen.insert((p.key.clone(), link.clone())) {
+                links.entry(p.key.clone()).or_default().push(link);
+            }
         }
     });
     links
