@@ -27,7 +27,7 @@ use vectorcraft_text::{FontDb, decorations, layout};
 use super::fileio::pdf::pdf_error;
 use super::flatten::{
     FlattenOptions, FlattenerPreset, OverWhite, brush_art_shows_transparency, flatten_document_noting_undecoded, has_transparent_tile_images,
-    mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
+    live_instance_warning, mask_drops_on, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::menucmds::{MAX_PIXELS, unique_key};
 use super::{EngineError, Result, bad};
@@ -95,7 +95,8 @@ pub(crate) struct PreparedNotes {
 /// added to `output.notes`. `output.losses` takes what the printed copy lost
 /// ([`vectorcraft_pdf::printed_document_noting`]), and the note on an image that couldn't be
 /// decoded and is missing from an image Print as Bitmap or the flattener makes where it shows on
-/// the printed sheets. When the sheets can't be laid out, a decode failure anywhere counts.
+/// the printed sheets, and the one on type and strokes the preset's outline options leave there.
+/// When the sheets can't be laid out, a decode failure or such art anywhere counts.
 pub(crate) fn prepare_noting(
     cmd: &str,
     doc: &Document,
@@ -142,40 +143,40 @@ pub(crate) fn prepare_noting(
     // Level 3 masks fully clear pixels out; Level 2 writes them white too.
     o.over_white = format.level().map(|level| OverWhite::of(&printed, level == Level::Three)).transpose()?;
     // Artboard sheets don't depend on the art. With artboards ignored the sheets follow the art's
-    // bounds, which flattening can change: a damaged image is then checked again on the new sheets.
+    // bounds, which flattening can change: a damaged image, and art that stays live, are then checked
+    // again on the new sheets.
     let pages = vectorcraft_pdf::preview(&printed, set).ok().map(|pv| super::print::areas(&pv));
-    let (flat, output_notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
+    let (flat, mut notes) = flatten_document_noting_undecoded(&printed, &o, pages.as_deref())?;
     // See-through images over bare paper are not flattened, and neither is a pattern fill that is
     // not expanded when nothing else is flattened.
     output.images_flattened = format.level().is_some()
-        && (output_notes.expanded
-            || (output_notes.flattened
+        && (notes.expanded
+            || (notes.flattened
                 && (has_transparent_tile_images(&printed, &o)
                     || printed.layers.iter().any(|l| o.draws_see_through_image(l))
                     || placed_art_shows_transparency(&printed, &o)
                     || symbol_art_shows_transparency(&printed, &o)
                     || brush_art_shows_transparency(&printed, &o))));
-    let undecoded = if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
+    if matches!(set.artboards, vectorcraft_pdf::PrintArtboards::Ignore) {
         let after = vectorcraft_pdf::preview(flat.as_ref().unwrap_or(&printed), set).ok().map(|pv| super::print::areas(&pv));
-        match (pages.as_deref(), after.as_deref()) {
-            (Some(before), Some(after))
-                if before.len() == after.len()
+        let same_sheets = match (pages.as_deref(), after.as_deref()) {
+            (Some(before), Some(after)) => {
+                before.len() == after.len()
                     && before.iter().zip(after).all(|(a, b)| {
                         (a.x0 - b.x0).abs() <= 1e-6 && (a.y0 - b.y0).abs() <= 1e-6 && (a.x1 - b.x1).abs() <= 1e-6 && (a.y1 - b.y1).abs() <= 1e-6
-                    }) =>
-            {
-                output_notes.undecoded
+                    })
             }
-            (None, None) => output_notes.undecoded,
-            _ if !output_notes.undecoded_anywhere => false,
-            _ => flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1.undecoded,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_sheets && (notes.undecoded_anywhere || notes.live_anywhere) {
+            notes = flatten_document_noting_undecoded(&printed, &o, after.as_deref())?.1;
         }
-    } else {
-        output_notes.undecoded
-    };
-    if undecoded {
+    }
+    if notes.undecoded {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
+    output.losses.extend(live_instance_warning(notes.live_text, notes.live_strokes));
     Ok(Some(flat.unwrap_or_else(|| printed.into_owned())))
 }
 

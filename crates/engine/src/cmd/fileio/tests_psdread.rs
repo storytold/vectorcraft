@@ -60,8 +60,8 @@ fn multichannel_files_open_and_place_as_their_merged_image() {
     let path = std::env::temp_dir().join(format!("vc-multichannel-{}.psd", std::process::id()));
     let f = multichannel(&display_info(&[CYAN, MAGENTA]), &[&[0, 255], &[255, 0]]);
     std::fs::write(&path, &f).unwrap();
+    s.execute("document.open", &json!({"path": path.to_string_lossy()})).unwrap();
     let over = json!({"path": path.to_string_lossy(), "format": "psd"});
-    s.execute("document.open", &over).unwrap();
     let e = s.execute("document.export", &over).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&path).unwrap(), f);

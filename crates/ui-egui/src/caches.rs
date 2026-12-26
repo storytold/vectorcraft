@@ -26,17 +26,26 @@ pub(crate) enum ToolHover {
         hide_templates: bool,
         anchor_labels: bool,
         corner_widgets: bool,
+        outline: bool,
+        /// The object isolation mode shows.
+        isolation: Option<NodeId>,
+        /// The stroke settings ([`vectorcraft_effects::stroke::trim_key`]).
+        trim: u64,
         mods: vectorcraft_tools::Mods,
     },
 }
 
 impl ToolHover {
-    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, anchor_path_labels: bool, mods: vectorcraft_tools::Mods) -> Self {
+    pub(crate) fn picked(view: vectorcraft_engine::ViewInfo, session: &vectorcraft_engine::Session, mods: vectorcraft_tools::Mods) -> Self {
+        let anchor_path_labels = session.prefs.anchor_path_labels;
         Self::Picked {
             screen: view.screen,
             hide_templates: view.hide_templates,
             anchor_labels: anchor_path_labels && view.smart_guides && !view.pixel_preview,
             corner_widgets: view.corner_widgets,
+            outline: view.outline,
+            isolation: session.active().and_then(|st| st.isolation),
+            trim: vectorcraft_effects::stroke::trim_key(),
             mods: vectorcraft_tools::Mods { ctrl: false, ..mods },
         }
     }
@@ -342,8 +351,8 @@ pub struct CanvasCache {
     pub(crate) trace_presets: Option<((u64, crate::i18n::Lang), Arc<crate::panels::image_trace::PresetList>)>,
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
-    /// The Repeater panel's information for document identity, revision, and full selection.
-    pub(crate) repeater_info: Option<((u64, u64, vectorcraft_doc::Selection), Option<serde_json::Value>)>,
+    /// The Repeater panel's information, for its key.
+    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
     /// The Attributes panel's values and whether they apply, for the panel's key.
@@ -408,9 +417,9 @@ pub(crate) struct PatchCache {
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
-/// (and so the paths' area asked for), the Artboard tool's options) and the `document.info` result
-/// fetched for them.
-pub type DocInfoCache = ((u64, u64, bool, bool, Value), Arc<Value>);
+/// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are
+/// still being read) and the `document.info` result fetched for them.
+pub type DocInfoCache = ((u64, u64, bool, bool, Value, bool), Arc<Value>);
 
 /// [`CanvasCache::map_surfaces`]: the surfaces and what they were computed for.
 pub type MapSurfacesCache = (MapSurfacesKey, Arc<Vec<vectorcraft_effects::MapSurface>>);
