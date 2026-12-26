@@ -999,11 +999,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     }
     paint_selected(s, paint.as_deref_mut(), &mut e)?;
     // Repeats too: their instances are copies of art that expands below.
-    let mut linked = if object && e.repeats {
-        expand_selected_repeats(s, paint.is_some(), &mut e, &mut stays, &mut arrivals)?
-    } else {
-        Vec::new()
-    };
+    let mut linked = if object && e.repeats { expand_selected_repeats(s, paint.is_some(), &mut e, &mut stays, &mut arrivals)? } else { Vec::new() };
     paint_selected(s, paint, &mut e)?;
     // The dimensions in the art those steps made.
     end_dimension_links(s, &mut ended)?;

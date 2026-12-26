@@ -94,9 +94,7 @@ fn three_d(n: &Node) -> bool {
 
 /// Has `n` a geometry, 3D or Pathfinder effect? The operation of a compound shape is none.
 fn reshapes(n: &Node) -> bool {
-    effects::has_geometry(&n.appearance.effects)
-        || three_d(n)
-        || (!n.is_compound_shape() && effects::has_pathfinder(n))
+    effects::has_geometry(&n.appearance.effects) || three_d(n) || (!n.is_compound_shape() && effects::has_pathfinder(n))
 }
 
 /// Does what is around `n` take its shapes, and would they change when Expand replaces `n`? `scope` is
@@ -115,8 +113,7 @@ fn finds(n: &Node, scope: PaintScope, own: bool, replaced: &Replaced<'_>) -> boo
     if !own && !scope.shaped {
         return false;
     }
-    reached(n, scope, replaced)
-        || n.children().into_iter().flatten().enumerate().any(|(i, c)| finds(c, scope.through(n, i, own), own, replaced))
+    reached(n, scope, replaced) || n.children().into_iter().flatten().enumerate().any(|(i, c)| finds(c, scope.through(n, i, own), own, replaced))
 }
 
 /// Do the own fills and strokes of `n`, or its area as a compound shape, reach an object ([`reached`])?
