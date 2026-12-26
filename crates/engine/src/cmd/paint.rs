@@ -462,10 +462,15 @@ impl Session {
     /// applied ([`crate::interaction::BatchStash::paints`]) are remembered first, so `p` stays the
     /// newest one when a step such as Undo ends the interaction before the batch does.
     pub(crate) fn remember_paint_now(&mut self, p: &Paint) {
-        let earlier = self.batch_stash.as_mut().map(|stash| std::mem::take(&mut stash.paints)).unwrap_or_default();
-        for paint in earlier.iter().chain([p]) {
+        for paint in self.take_batch_paints().iter().chain([p]) {
             self.remember_one_paint(paint);
         }
+    }
+
+    /// The paints the `standalonePaints` steps of the running batch applied and that are not
+    /// remembered yet, oldest first.
+    pub(crate) fn take_batch_paints(&mut self) -> Vec<Paint> {
+        self.batch_stash.as_mut().map(|stash| std::mem::take(&mut stash.paints)).unwrap_or_default()
     }
 
     fn remember_one_paint(&mut self, p: &Paint) {

@@ -2447,10 +2447,12 @@ impl Session {
         Ok(())
     }
 
-    /// Remember the paint a live preview applied (as its interaction is kept).
+    /// Remember the paint a live preview applied (as its interaction is kept), after the paints the
+    /// `standalonePaints` steps of a running batch applied.
     pub(crate) fn remember_pending_paint(&mut self) {
-        if let Some(p) = self.pending_paint.take() {
-            self.remember_paint_now(&p);
+        let pending = self.pending_paint.take();
+        for p in self.take_batch_paints().iter().chain(&pending) {
+            self.remember_paint_now(p);
         }
     }
 

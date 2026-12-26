@@ -235,6 +235,28 @@ fn patterns_add_list_rename_and_remove_with_their_swatches() {
     assert!(s.active().unwrap().doc.node(a).unwrap().appearance.fill_paint().is_none(), "the path it painted has no fill");
 }
 
+/// Several swatches can have one name in an opened file, and the name finds the first: renaming or
+/// removing a pattern leaves the object of an earlier swatch with the name of the pattern's swatch.
+#[test]
+fn a_pattern_leaves_the_object_of_an_earlier_swatch_of_its_name() {
+    for change in ["p.name = 'Stripes';", "p.remove();", "d.patterns.removeAll();"] {
+        let (mut s, _) = doc();
+        log(&mut s, "app.activeDocument.patterns.add().name = 'Dots';");
+        s.edit("Same Name", |d, _| {
+            let at = d.swatches.iter().position(|w| w.name == "Dots").unwrap();
+            let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            d.swatches.insert(at, vectorcraft_color::Swatch { name: "Dots".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+        let source = format!(
+            "var d = app.activeDocument, p = d.patterns.getByName('Dots'), w = d.swatches.getByName('Dots'); {change}\
+             vc.log([w.name, w.color.red]);"
+        );
+        assert_eq!(log(&mut s, &source), vec![json!(["Dots", 255])], "{change}");
+    }
+}
+
 /// `patterns.removeAll()` deletes every pattern and the swatches that hold them in one undo step,
 /// and keeps the other swatches.
 #[test]

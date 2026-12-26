@@ -879,11 +879,13 @@ fn patterns_add(h: &Host, kind: Kind, a: &[Data]) -> Answer {
     create(h, doc, Kind::Pattern, "pattern.new", &json!({}))
 }
 
-/// The names of the swatches, grouped or not, that hold one of the patterns `patterns`.
+/// The names whose swatch, grouped or not, holds one of the patterns `patterns`. A name finds its
+/// first swatch, so a later one of the name does not count.
 fn pattern_swatches(d: &Document, patterns: &[String]) -> Vec<String> {
     let patterns: HashSet<&str> = patterns.iter().map(String::as_str).collect();
     let holds = |w: &Swatch| matches!(&w.paint, Paint::Pattern { pattern, .. } if patterns.contains(pattern.as_str()));
-    swatches_in_order(d).filter(|(w, _)| holds(w)).map(|(w, _)| w.name.clone()).collect()
+    let mut seen: HashSet<&str> = HashSet::new();
+    swatches_in_order(d).filter(|(w, _)| seen.insert(w.name.as_str()) && holds(w)).map(|(w, _)| w.name.clone()).collect()
 }
 
 /// The registration point index of a `SymbolRegistrationPoint` value, 4 (the center) when left out.

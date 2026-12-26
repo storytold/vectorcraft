@@ -740,6 +740,16 @@ fn an_undo_step_in_a_batch_leaves_the_last_paint_the_newest() {
     s.execute("command.batch", &json!({"commands": steps})).unwrap();
     let hex: Vec<String> = s.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
     assert_eq!((s.last_solid.to_hex(), hex), ("#0000ff".into(), vec!["#0000ff".into(), "#ff0000".into()]));
+    // The paint is remembered as Undo ends the interaction, so the step after it can apply it.
+    let steps = json!([
+        {"command": "select.set", "params": {"ids": [target.0]}},
+        {"command": "paint.setFill", "params": {"color": "#00ff00"}, "standalonePaints": true},
+        {"command": "edit.undo", "params": {}},
+        {"command": "paint.lastColor", "params": {"stroke": false}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let fill = s.doc().unwrap().doc.node(target).unwrap().appearance.fill_paint();
+    assert_eq!(fill.color().map(|c| c.to_hex()), Some("#00ff00".into()), "Apply Last Color uses the step's paint");
 }
 
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
