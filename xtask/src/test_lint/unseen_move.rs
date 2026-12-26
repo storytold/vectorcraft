@@ -21,8 +21,8 @@ use std::collections::BTreeSet;
 
 use super::flow::{Callable, Source, Span, arguments, binding, callables, called, holder, locals, path_start, receiver, unborrowed, whole_call};
 use super::{
-    File, Hit, Rule, angle_end, calls_at, closure_body_start, contains, enclosing_open, is_assert_macro, is_assignment, is_ident, let_pattern_end,
-    macro_calls, matching, norm, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, angle_end, annotation_start, calls_at, closure_body_start, contains, enclosing_open, is_assert_macro, is_assignment, is_ident,
+    let_pattern_end, macro_calls, matching, norm, skip_ws, split_args, statement_end, words,
 };
 
 /// The commands that move whole objects. After one that moves an anchor or changes a size, two parts of an
@@ -33,6 +33,12 @@ const MOVES: &[&str] = &["object.move", "perspective.move"];
 const MEASURES: &[&str] = &[
     "bottom", "center", "corner", "end", "first", "height", "last", "left", "mask", "max", "middle", "min", "origin", "right", "start", "top",
     "width", "x", "x0", "x1", "y", "y0", "y1",
+];
+
+/// Methods that calculate another number: `left(&s, id).abs()` agrees with `left(&s, id)` only for some places.
+const CALCULATIONS: &[&str] = &[
+    "abs", "add", "ceil", "clamp", "cos", "div", "exp", "floor", "fract", "hypot", "ln", "mul", "neg", "powf", "powi", "recip", "rem", "round",
+    "signum", "sin", "sqrt", "sub", "tan", "trunc",
 ];
 
 /// How many locals and closures a value is followed through.
@@ -78,8 +84,8 @@ struct After<'a> {
 #[derive(Default)]
 struct Read {
     session: bool,
-    /// The names of the objects.
-    of: BTreeSet<String>,
+    /// The names of the objects, each with where the name got its value (0 when nothing in the test gives it one).
+    of: BTreeSet<(String, usize)>,
     /// The fields and functions that measure one part of an object: `x0`, `top_edge`.
     measures: BTreeSet<String>,
 }
@@ -98,7 +104,9 @@ impl<'a> After<'a> {
         let own = holder(all, at).filter(|&own| all[own].scope.is_none())?;
         // Without `"ids"` it moves the selection, which can be a part of a path.
         let &(from, to) = args.get(1)?;
-        if !contains(&file.src[from..to], b"\"ids\"") {
+        // The mask keeps the quotes of a literal, and nothing of a comment.
+        let ids = |at: usize| m[at] == b'"' && file.src[at..to].starts_with(b"\"ids\"") && m.get(skip_ws(m, at + "\"ids\"".len())) == Some(&b':');
+        if !(from..to).any(ids) {
             return None;
         }
         let run = calls_at(m, all[own].body.0, at).into_iter().rfind(|(_, name, method)| *method && name == "execute");
@@ -186,7 +194,15 @@ impl<'a> After<'a> {
             let after = skip_ws(m, skip_ws(m, span.0 + "fn".len()) + name.len());
             let list = if m.get(after) == Some(&b'<') { skip_ws(m, angle_end(m, after)) } else { after };
             let types = matching(m, list).filter(|&close| scope.is_none() && close < body.0).map(|close| split_args(m, list + 1, close));
-            types.unwrap_or_default().into_iter().map(|(from, to)| norm(&m[from..to]).contains("str")).collect()
+            // `&str` and `&'static str`, not `stride: f64`.
+            let is_text = |(from, to): Span| {
+                let kind = m[annotation_start(m, from, to)..to].trim_ascii_end();
+                kind.strip_suffix(b"str").is_some_and(|head| {
+                    let borrow = head.strip_prefix(b":").map_or(head, <[u8]>::trim_ascii_start);
+                    borrow.starts_with(b"&") && !borrow.last().copied().is_some_and(is_ident) && !borrow.iter().any(|c| b"<([".contains(c))
+                })
+            };
+            types.unwrap_or_default().into_iter().map(is_text).collect()
         });
         let mut sides = arguments(m, at);
         let message = sides.last().is_some_and(|&(from, to)| {
@@ -227,7 +243,7 @@ impl<'a> After<'a> {
             read.session
                 && !read.of.is_empty()
                 && contains(&self.file.src[from..to], format!("\"{}\"", plane.to_lowercase()).as_bytes())
-                && read.of.iter().all(|name| !words(m, name.as_bytes(), from, to).is_empty())
+                && read.of.iter().all(|(name, _)| !words(m, name.as_bytes(), from, to).is_empty())
         })
     }
 
@@ -289,28 +305,32 @@ impl<'a> After<'a> {
                 while let Some(&c) = m[..to].get(end).filter(|&&c| is_ident(c) || matches!(c, b'.' | b'[')) {
                     end = if c == b'[' { matching(m, end).map_or(to, |close| close + 1) } else { end + 1 };
                 }
-                read.of.insert(norm(&m[at..end]));
+                let bound = binding(m, self.all, &name, at);
+                // The parameter of a closure is what the call gives it, which is read there.
+                let given = bound.is_some_and(|(_, source)| matches!(source, Some(Source::Param(own, _)) if self.all[own].scope.is_some()));
+                if !given || end != at + name.len() {
+                    // `id = target;` between two reads makes them reads of two objects.
+                    let set = set_again(m, &name, (self.rest.0, at)).max(bound.map(|(bound, _)| bound));
+                    read.of.insert((norm(&m[at..end]), set.unwrap_or(0)));
+                }
             } else {
                 let bound =
                     binding(m, self.all, &name, at).map(|(bound, _)| bound).filter(|&bound| bound > self.rest.0 && m[bound..].starts_with(b"let"));
                 let Some(bound) = bound else { return false };
                 let equals = let_pattern_end(m, bound + "let".len());
                 let end = statement_end(m, equals);
-                // `got.x0 += 1.0;` and `got = …;` give it another value.
-                let again = words(m, name.as_bytes(), end, at).into_iter().any(|own| {
-                    let place = own + m[own..].iter().take_while(|&&c| is_ident(c) || c == b'.').count();
-                    let next = skip_ws(m, place);
-                    is_assignment(m, next)
-                        || m.get(next + 1) == Some(&b'=') && matches!(m[next], b'+' | b'-' | b'*' | b'/')
-                        || m[..own].ends_with(b"&mut ")
-                });
+                let again = set_again(m, &name, (end, at)).is_some();
                 if m.get(equals) != Some(&b'=') || again || !self.follow((equals + 1, end), session, steps + 1, read) {
                     return false;
                 }
             }
         }
-        calls_at(m, from, to).into_iter().filter(|(_, _, method)| !method).all(|(at, name, _)| {
+        calls_at(m, from, to).into_iter().all(|(at, name, method)| {
             let args = arguments(m, at);
+            if method {
+                // `bounds.min()` is a corner, and `x.min(y)` a calculation.
+                return !CALCULATIONS.contains(&name.as_str()) && (args.is_empty() || !matches!(name.as_str(), "min" | "max"));
+            }
             // What `want()` gives does not come from the session, and `f64::round(x)` is a calculation.
             if name.ends_with('!') || !args.iter().any(|&arg| starts_with_session(m, arg, session)) {
                 return false;
@@ -348,6 +368,27 @@ fn own_statement(m: &[u8], at: usize, close: usize) -> Option<usize> {
     let end = statement_end(&m[..close], after);
     let answer = norm(&m[after..end]);
     (starts_statement(m, receiver(m, at).0) && (answer == ".unwrap()" || answer.starts_with(".expect("))).then_some(end)
+}
+
+/// Where the local `name` or a part of it last gets another value in `m[from..to]`: `got.x0 += 1.0;`,
+/// `ids[0] = target;` and `&mut got`. A `let` of the name makes another local.
+fn set_again(m: &[u8], name: &str, (from, to): Span) -> Option<usize> {
+    words(m, name.as_bytes(), from, to).into_iter().rfind(|&own| {
+        let head = m[..own].trim_ascii_end();
+        let mutable = head.strip_suffix(b"mut").map(<[u8]>::trim_ascii_end);
+        if mutable.is_some_and(|head| head.ends_with(b"&")) {
+            return true;
+        }
+        if mutable.unwrap_or(head).ends_with(b"let") || head.ends_with(b".") {
+            return false;
+        }
+        let mut place = own;
+        while let Some(&c) = m[..to].get(place).filter(|&&c| is_ident(c) || matches!(c, b'.' | b'[')) {
+            place = if c == b'[' { matching(m, place).map_or(to, |close| close + 1) } else { place + 1 };
+        }
+        let next = skip_ws(m, place);
+        is_assignment(m, next) || m.get(next + 1) == Some(&b'=') && matches!(m[next], b'+' | b'-' | b'*' | b'/')
+    })
 }
 
 /// Whether what is at `at` starts a statement.
@@ -406,9 +447,14 @@ mod tests {
              assert_eq!(got, g.homography(Plane::Right).unwrap().map(bounds(&s, id)));",
             "assert_eq!(anchors(&s, id)[0], drawn(&s, id)[0]);",
             "let got = bounds(&s, id);\nlet x0 = got.x0;\nassert_eq!(x0, drawn(&s, id).x0);",
+            "let id = moved(&s);\nassert_eq!(bounds(&s, id), drawn(&s, id));",
+            "assert_eq!(bounds(&s, id), drawn(&s, id));\nid = target;",
         ] {
             assert_eq!(in_test(&format!("{MOVE}{check}")), 1, "{check}");
         }
+        let read = format!("let read = |s: &Session, node: NodeId| bounds(s, node);\n{MOVE}assert_eq!(read(&s, id), drawn(&s, id));");
+        assert_eq!(in_test(&read), 1, "a closure that takes the object");
+        assert_eq!(in_test(&read.replace("drawn(&s, id)", "drawn(&s, target)")), 0, "a closure that takes another object");
         // One of the boxes comes from a closure.
         let envelope = "for (symbol, at) in [(\"Long\", (500.0, 380.0)), (\"Art\", (250.0, 60.0))] {\n\
              let own_box = |s: &Session| node(s, envelope).geometric_bounds().unwrap();\n\
@@ -458,6 +504,11 @@ mod tests {
             "assert_eq!(left(&s, id), top_edge(&s, id));",
             "assert_eq!(f64::round(bounds(&s, id).x0), f64::round(bounds(&s, id).y0));",
             "assert_eq!(bounds(&s, id).x0, f64::round(bounds(&s, id).x0));",
+            "assert_eq!(left(&s, id), left(&s, id).abs());",
+            "assert_eq!(left(&s, id), left(&s, id).max(left(&s, id)));",
+            "let got = bounds(&s, id);\nid = target;\nassert_eq!(got, bounds(&s, id));",
+            "let got = bounds(&s, id);\nlet id = other(&s);\nassert_eq!(got, bounds(&s, id));",
+            "let got = bounds(&s, ids[0]);\nids[0] = target;\nassert_eq!(got, bounds(&s, ids[0]));",
             "assert_eq!(art_bounds(&s, id).x0, mask_bounds(&s, id).x0);",
             "let _ = check(was, bounds(&s, id)).unwrap();",
             "let by = distance(was, bounds(&s, id)).unwrap();",
@@ -482,6 +533,12 @@ mod tests {
                 assert_eq!(in_test(&body), 0, "{body}");
             }
         }
+        // Only a text at the end is a message.
+        for (last, value, found) in [("stride: f64", "0.05", 0), ("strict: bool", "loose()", 0), ("what: &'static str", "name()", 1)] {
+            let check = format!("fn assert_gap(got: Rect, want: Rect, {last}) {{}}\n");
+            let test = format!("#[test]\nfn t() {{\n{MOVE}assert_gap(bounds(&s, id), drawn(&s, id), {value});\n}}\n");
+            assert_eq!(hits(&format!("{check}{test}")).len(), found, "{last}");
+        }
     }
 
     #[test]
@@ -496,6 +553,8 @@ mod tests {
                 .to_owned(),
             // The selected anchors, and a size.
             format!("{}{weak}", MOVE.replace("\"ids\": [id.0], ", "")),
+            format!("{}{weak}", MOVE.replace("\"ids\": [id.0], ", "/* no \"ids\": */ ")),
+            format!("{}{weak}", MOVE.replace("\"ids\": [id.0], ", "\"of\": \"ids\", ")),
             format!("{}{weak}", MOVE.replace("object.move", "object.scale")),
             // Another session.
             format!("{MOVE}assert_eq!(bounds(&s, id), bounds(&other, id));"),
