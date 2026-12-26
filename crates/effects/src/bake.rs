@@ -1094,7 +1094,14 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
 
         fn leaves_out(&self, n: &Node, in_blend: bool) -> bool {
             let left_out = if PLACING.with_borrow(Option::is_some) { unwritten(n) } else { !n.visible };
-            (left_out || !self.clear && n.opacity <= 0.0) && !in_blend || n.is_template()
+            (left_out || !self.clear && n.opacity <= 0.0) && !in_blend
+                || n.is_template()
+                || !self.clear
+                    && match &n.kind {
+                        NodeKind::PlacedDocument(p) => self.doc.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none()),
+                        NodeKind::Repeat(r) => r.instances(Some(self.doc)) == 0,
+                        _ => false,
+                    }
         }
 
         fn add_mask(&mut self, n: &Node, part: usize, level: usize) {
@@ -1119,12 +1126,6 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
         /// Looks through `n`, `level` deep in the art of `part`.
         fn add(&mut self, n: &Node, in_blend: bool, part: usize, level: usize) {
             if self.leaves_out(n, in_blend) {
-                return;
-            }
-            if !self.clear
-                && let NodeKind::PlacedDocument(p) = &n.kind
-                && self.doc.mounted_placement(p).is_some_and(|read| p.art_xf(read.frame).is_none())
-            {
                 return;
             }
             self.add_mask(n, part, level);
@@ -1152,7 +1153,6 @@ fn shown_files(d: &Document, clear: bool, masks: bool) -> Vec<(String, usize)> {
                     }
                     return;
                 }
-                NodeKind::Repeat(r) if !self.clear && r.instances(Some(self.doc)) == 0 => return,
                 NodeKind::Repeat(r) if !self.clear => r.drawn_art(Some(self.doc)),
                 NodeKind::Repeat(r) => Cow::Borrowed(r.repeated()),
                 _ => Cow::Borrowed(n.children().map_or(&[][..], Vec::as_slice)),

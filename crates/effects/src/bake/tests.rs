@@ -3016,20 +3016,26 @@ fn placed_documents_that_a_template_repeater_leaves_out_take_the_allowance_last(
     }
 }
 
-/// So does a placed document in a Repeater that makes no copies, here for a boundary that is no shape.
+/// A placed document in the source or mask of a Repeater that makes no copies takes the allowance last.
 #[test]
 fn placed_documents_in_a_repeater_without_copies_take_the_allowance_last() {
     let alone = doc_with(distorted_repeater(900));
     let cost = repeater_cost(&alone, &distorted_repeater(900));
     let square = Node::path(NodeId(702), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     let key = "repeater-allowance-no-copies";
-    for (boundary, copies) in [(square, true), (Node::group(NodeId(702), vec![]), false)] {
+    let empty = Node::group(NodeId(702), vec![]);
+    for (boundary, copies, mask) in [(square.clone(), true, false), (empty.clone(), false, false), (empty, false, true)] {
         let mut d = alone.clone();
         let placed = placed_repeater(&mut d, key, 701, Affine::scale(0.1));
-        let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(placed)], Arc::new(boundary));
+        let source = if mask { Node { id: NodeId(704), ..square.clone() } } else { placed.clone() };
+        let spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
         assert_eq!(spec.instances(None) > 0, copies);
+        let mut repeater = Node::new(NodeId(703), NodeKind::Repeat(spec));
+        if mask {
+            repeater.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(placed, true)));
+        }
         let layer = d.layers[0].id;
-        d.insert(Some(layer), 0, Node::new(NodeId(703), NodeKind::Repeat(spec))).unwrap();
+        d.insert(Some(layer), 0, repeater).unwrap();
         let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
         assert_eq!(matches!(out.node(NodeId(900)).unwrap().kind, NodeKind::Repeat(_)), copies, "the Repeater of the document");
         assert_eq!(out.baked_placed_art(key).is_some(), copies, "the file");

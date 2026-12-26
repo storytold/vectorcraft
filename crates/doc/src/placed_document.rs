@@ -1905,8 +1905,28 @@ impl Document {
                 (read, _) => read,
             };
             let before = Arc::make_mut(&mut self.placed_reads.files).insert(p.key.clone(), read.clone());
-            if self.placed_reads.baked.contains_key(&p.key) && !before.flatten().zip(read.as_ref()).is_some_and(|(a, b)| a.shows_as(b)) {
-                Arc::make_mut(&mut self.placed_reads.baked).remove(&p.key);
+            if !self.placed_reads.baked.is_empty()
+                && before.is_some_and(|before| match (before, read.as_ref()) {
+                    (Some(a), Some(b)) => !a.shows_as(b),
+                    (None, None) => false,
+                    _ => true,
+                })
+            {
+                // The baked art of the files that this one is placed in can hold its old art. An alias takes
+                // the baked art of its original, which is up to date.
+                let mut key = p.key.as_str();
+                loop {
+                    if self.placed_reads.baked.contains_key(key) {
+                        Arc::make_mut(&mut self.placed_reads.baked).remove(key);
+                    }
+                    if original.is_some() {
+                        break;
+                    }
+                    let Some(parent) = key.rsplit_once('/').and_then(|(parent, _)| parent.strip_prefix(RESOURCE_PREFIX)) else {
+                        break;
+                    };
+                    key = parent;
+                }
             }
             let Some(e) = read else { continue };
             if let Some((source, original)) = source.zip(original.as_deref()) {
@@ -2790,13 +2810,13 @@ mod tests {
         p.xf = Affine::translate((10.0, 20.0));
         let square = |side: f64| Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Default::default());
         let art = |side: f64| Node::group(NodeId(0), vec![Arc::new(square(side))]);
-        let read = |host: &mut Document, bytes: &[u8], side: f64| {
+        let read = |host: &mut Document, p: &PlacedDocument, bytes: &[u8], side: f64| {
             let blob = ImageBlob::new("application/json", bytes.to_vec());
-            prime(&p, blob.bytes.clone(), (Document::new(40.0, 40.0), art(side), frame));
-            host.images.insert(key.into(), blob);
+            prime(p, blob.bytes.clone(), (Document::new(40.0, 40.0), art(side), frame));
+            host.images.insert(p.key.clone(), blob);
         };
         let mut host = Document::new(200.0, 200.0);
-        read(&mut host, b"one", 10.0);
+        read(&mut host, &p, b"one", 10.0);
         let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
         host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
         let mut d = host.with_placed_art().into_owned();
@@ -2848,10 +2868,21 @@ mod tests {
         let mut scoped = d.clone();
         scoped.scope_placed_brushes(|_, _| vec![]);
         assert!(scoped.baked_placed_art(key).is_none(), "the baked strokes name no file");
-        read(&mut again, b"two", 30.0);
+        read(&mut again, &p, b"two", 30.0);
         let changed = again.with_placed_art();
         assert!(changed.baked_placed_art(key).is_none());
         assert_eq!(shown(&changed), Rect::new(10.0, 20.0, 70.0, 50.0));
+
+        let child = placed(&format!("{}child", prefix(key)));
+        read(&mut d, &child, b"one", 10.0);
+        d.mount_placed_resources([child.clone()]);
+        assert!(d.baked_placed_art(key).is_some(), "first mount");
+        d.mount_placed_resources([child.clone()]);
+        assert!(d.baked_placed_art(key).is_some(), "same read");
+
+        read(&mut d, &child, b"two", 30.0);
+        d.mount_placed_resources([child]);
+        assert!(d.baked_placed_art(key).is_none(), "changed child");
     }
 
     #[test]
