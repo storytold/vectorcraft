@@ -245,7 +245,8 @@ fn a_spot_gradient_past_the_stop_limit_is_in_process_colors_with_the_warning() {
     assert!(past.warnings.iter().any(|w| w.contains(IN_PROCESS)), "{:?}", past.warnings);
 }
 
-fn dithered_inks(n: usize, process: Option<Color>, settings: Value) -> ExportReport {
+/// The export of a square with a gradient of `n` spot swatches, "Spot0" on, and then `process`.
+fn inks_gradient(n: usize, process: Option<Color>, dither: bool, settings: Value) -> ExportReport {
     let swatches: Vec<_> = (0..n).map(|i| Swatch { name: format!("Spot{i}"), paint: Paint::solid(GOLD), global: true, spot: true }).collect();
     let intervals = n - 1 + usize::from(process.is_some());
     let mut stops: Vec<_> = swatches
@@ -256,9 +257,13 @@ fn dithered_inks(n: usize, process: Option<Color>, settings: Value) -> ExportRep
     if let Some(color) = process {
         stops.push(GradientStop::new(1.0, color));
     }
-    let g = dithered(GradientKind::Linear, stops);
+    let g = Gradient { dither, ..Gradient::new(GradientKind::Linear, stops) };
     let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
     exported(Appearance::basic(fill, Paint::None, 0.0), settings, swatches)
+}
+
+fn dithered_inks(n: usize, process: Option<Color>, settings: Value) -> ExportReport {
+    inks_gradient(n, process, true, settings)
 }
 
 fn check_colorant_refusal(past: &ExportReport) {
@@ -285,6 +290,25 @@ fn a_dithered_spot_gradient_respects_the_pdf14_devicen_colorant_limit() {
     check_colorant_refusal(&dithered_inks(8, Some(CYAN), settings));
 }
 
+/// A gradient written as a shading has the same limit: eight inks in PDF 1.4, more in PDF 1.7.
+#[test]
+fn a_spot_gradient_shading_respects_the_pdf14_devicen_colorant_limit() {
+    for (n, version, keeps) in [(8, "1.4", true), (9, "1.4", false), (9, "1.7", true)] {
+        let report = inks_gradient(n, None, false, json!({"compatibility": version}));
+        let text = String::from_utf8_lossy(&report.bytes);
+        if keeps {
+            let names: String = (0..n).map(|i| format!("/Spot{i}")).collect();
+            assert!(text.contains(&format!("/DeviceN[{names}]")), "{n} inks in PDF {version}: all spot colorants");
+        } else {
+            assert!(!text.contains("/DeviceN"), "{n} inks in PDF {version}: no DeviceN color space");
+        }
+        assert!(text.contains("/ShadingType 2"), "{n} inks in PDF {version}: an axial shading");
+        assert!(!text.contains("/Subtype/Image"), "{n} inks in PDF {version}: a shading");
+        let warned = report.warnings.iter().any(|w| w.contains("can't share a DeviceN color space"));
+        assert_eq!(warned, !keeps, "{n} inks in PDF {version}: {:?}", report.warnings);
+    }
+}
+
 /// Where the inks can't be written (a PDF/A file, which allows no calculator function) or don't mix
 /// (around the hue wheel), a dithered spot gradient is an image in process colors with the warning.
 #[test]
@@ -297,31 +321,65 @@ fn a_dithered_spot_gradient_without_a_plate_warns() {
     }
 }
 
+/// A 100-point CMYK document with a square over all of it filled with a dithered gradient of spot
+/// swatch "Gold" to paper white, or a black square with that art as its opacity mask (`masked`).
+fn gold_document(masked: bool) -> Document {
+    let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    d.raster_effects_ppi = 72.0;
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(GOLD), global: true, spot: true });
+    let square = || shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let g = dithered(GradientKind::Linear, gold_to_paper());
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    let mut art = Node::path(d.alloc_id(), square(), Appearance::basic(fill, Paint::None, 0.0));
+    if masked {
+        let mut black = Node::path(d.alloc_id(), square(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        black.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        art = black;
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    d
+}
+
 /// A dithered spot gradient keeps its displayed colors in opacity mask art and composite print jobs.
+/// A print job written in sRGB has no spot inks to warn about.
 #[test]
 fn a_dithered_spot_gradient_keeps_its_shown_colors_in_masks_and_composite_print() {
-    let with = |masked| {
-        let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
-        d.raster_effects_ppi = 72.0;
-        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(GOLD), global: true, spot: true });
-        let square = || shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
-        let g = dithered(GradientKind::Linear, gold_to_paper());
-        let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
-        let mut art = Node::path(d.alloc_id(), square(), Appearance::basic(fill, Paint::None, 0.0));
-        if masked {
-            let mut black = Node::path(d.alloc_id(), square(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-            black.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
-            art = black;
-        }
-        d.insert(Some(d.layers[0].id), 0, art).unwrap();
-        d
-    };
-    let mask = export_with_report(&with(true), &PdfOptions::default()).unwrap();
-    let composite = print(&with(false), &PrintOptions::default()).unwrap();
-    for (what, bytes, warnings) in [("opacity mask", mask.bytes, mask.warnings), ("composite print", composite.bytes, composite.warnings)] {
+    let mask = export_with_report(&gold_document(true), &PdfOptions::default()).unwrap();
+    let printed = |colors| print(&gold_document(false), &PrintOptions { colors, uncompressed: true, ..Default::default() }).unwrap();
+    let (composite, srgb) = (printed(DocumentColors::Profile), printed(DocumentColors::Srgb));
+    let srgb_pdf = Pdf::new(Arc::new(srgb.bytes.clone())).unwrap();
+    assert!(
+        srgb_pdf.objects().into_iter().any(|object| {
+            let Object::Stream(image) = object else { return false };
+            let dict = image.dict();
+            dict.get::<Name<'_>>(b"Subtype").is_some_and(|name| name.as_ref() == b"Image")
+                && dict.get::<Name<'_>>(b"ColorSpace").is_some_and(|name| name.as_ref() == b"DeviceRGB")
+        }),
+        "sRGB print: an image in DeviceRGB"
+    );
+    for (what, bytes, warnings, warned) in [
+        ("opacity mask", mask.bytes, mask.warnings, true),
+        ("composite print", composite.bytes, composite.warnings, true),
+        ("sRGB print", srgb.bytes, srgb.warnings, false),
+    ] {
+        assert!(String::from_utf8_lossy(&bytes).contains("/Subtype/Image"), "{what}: an image");
         assert!(plates(&bytes).is_empty(), "{what}: no image in the ink");
-        assert!(warnings.iter().any(|w| w.contains(IN_PROCESS)), "{what}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.contains(IN_PROCESS)), warned, "{what}: {warnings:?}");
     }
+}
+
+/// The page of an In-RIP Separations job keeps the image in the spot ink, for the output device to
+/// make that ink's plate from.
+#[test]
+fn a_dithered_spot_gradient_keeps_its_plate_in_in_rip_separations() {
+    let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": "inRipSeparations"}})).unwrap();
+    let job = print(&gold_document(false), &PrintOptions { settings, ..Default::default() }).unwrap();
+    let found = plates(&job.bytes);
+    assert_eq!(found.len(), 1, "one image in its ink: {:?}", job.warnings);
+    assert_eq!(found[0].inks, ["Gold"]);
+    let (least, most) = found[0].tints.iter().fold((255, 0), |(a, b), &v| (v.min(a), v.max(b)));
+    assert!(least < 16 && most > 239, "from paper to the full ink, {least} to {most}");
+    assert!(!job.warnings.iter().any(|w| w.contains(IN_PROCESS)), "{:?}", job.warnings);
 }
 
 /// The image opens again as an image in the spot ink, with the tints it was written with.

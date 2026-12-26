@@ -230,6 +230,7 @@ fn lab_spots_in_gradient_images_keep_the_lab_alternate() {
     let pdf = vectorcraft_pdf::export(doc(&s), &opts).unwrap();
     let text = String::from_utf8_lossy(&pdf);
     assert!(text.contains(title), "the title");
+    assert!(text.contains("0.4 scn"), "the flat fill at 40% of the ink");
     for space in ["[/DeviceN[/Lab#20Ink]", "[/Separation/Lab#20Ink"] {
         let alternates: Vec<&str> = text.split(space).skip(1).filter(|t| !t.starts_with("/DeviceCMYK 1 0 R]")).collect();
         assert!(!alternates.is_empty(), "{space}");
