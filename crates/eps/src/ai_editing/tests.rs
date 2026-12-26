@@ -13328,10 +13328,10 @@ fn a_frame_left_out_defines_no_pattern() {
 }
 
 /// A frame whose hidden pattern has a tile that no longer fits, for the objects written after the
-/// thread's first frame, is written as its outlines: nothing drawn is left out, and the thread's
-/// other frame stays type.
+/// thread's first frame, stays type without its fills and strokes, with the warning: the frames keep
+/// all their text, whichever of them comes first in the story.
 #[test]
-fn a_frame_whose_tile_no_longer_fits_is_written_as_its_outlines() {
+fn a_frame_whose_tile_no_longer_fits_keeps_its_text() {
     let (mut doc, ids) = threaded_slices(&["One story ", "in two frames"]);
     doc.patterns = tiled_document(10.0, 10.0, &["Dots"]).patterns;
     doc.patterns[0].art = (0..60).map(|_| Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 4.0, 4.0), Color::WHITE))).collect();
@@ -13345,16 +13345,25 @@ fn a_frame_whose_tile_no_longer_fits_is_written_as_its_outlines() {
         let between = square(&mut doc, Rect::new(10.0, 70.0, 30.0, 90.0), SKY);
         doc.insert(Some(layer), 1, between).unwrap();
     }
-    let whole = export_ai_editing(&doc, &opts()).unwrap();
-    assert_eq!(shown(&whole.program).matches("/AI11Text :").count(), 2, "{:?}", whole.warnings);
-    // Room for the frame's outlines, and not for the 61 objects of the tile.
-    let max = crate::import::objects_read(&whole.program).unwrap() - 30;
-    let out = export_within(&doc, &opts(), max).unwrap();
-    assert_eq!(out.warnings, [writer::TYPE]);
-    let text = shown(&out.program);
-    assert!(!text.contains("%AI3_BeginPattern: "), "{text}");
-    assert_eq!(text.matches("/AI11Text :").count(), 1, "{text}");
-    crate::ai_alone(&out.program).unwrap();
+    for (thread, story) in [([ids[0], ids[1]], "One story in two frames"), ([ids[1], ids[0]], "in two framesOne story ")] {
+        doc.text_threads = vec![thread.to_vec()];
+        let whole = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(shown(&whole.program).matches("/AI11Text :").count(), 2, "{story}: {:?}", whole.warnings);
+        // Room for the frame's text object, and not for the 61 objects of the tile.
+        let max = crate::import::objects_read(&whole.program).unwrap() - 30;
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(out.warnings, [writer::OBJECT_LIMIT], "{story}");
+        let text = shown(&out.program);
+        assert!(!text.contains("%AI3_BeginPattern: "), "{story}: {text}");
+        assert_eq!(text.matches("/AI11Text :").count(), 2, "{story}: {text}");
+        let mut read = String::new();
+        crate::ai_alone(&out.program).unwrap().0.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                read.extend(t.runs.iter().map(|r| r.text.as_str()));
+            }
+        });
+        assert_eq!(read, story);
+    }
 }
 
 /// A path with a gradient fill and a shadow that there is no room for leaves no style, gradient
