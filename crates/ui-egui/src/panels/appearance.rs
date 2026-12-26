@@ -1499,29 +1499,22 @@ fn count_path_geometry(n: &Node, counts: &mut PathCounts, seen: &mut HashSet<Nod
     if !seen.insert(n.id) {
         return;
     }
-    match &n.kind {
-        vectorcraft_doc::NodeKind::Path { path, guide: false, .. } => {
-            for sp in &path.subpaths {
-                if sp.anchors.is_empty() {
-                    continue;
-                }
-                counts.anchors += sp.anchors.len();
-                if sp.closed {
-                    counts.closed_paths += 1;
-                } else {
-                    counts.open_paths += 1;
-                }
+    if let vectorcraft_doc::NodeKind::Path { path, guide: false, .. } = &n.kind {
+        for sp in &path.subpaths {
+            if sp.anchors.is_empty() {
+                continue;
+            }
+            counts.anchors += sp.anchors.len();
+            if sp.closed {
+                counts.closed_paths += 1;
+            } else {
+                counts.open_paths += 1;
             }
         }
-        vectorcraft_doc::NodeKind::Compound { children, .. }
-        | vectorcraft_doc::NodeKind::Group { children, .. }
-        | vectorcraft_doc::NodeKind::Intertwine { children }
-        | vectorcraft_doc::NodeKind::Layer { children, .. } => {
-            for c in children {
-                count_path_geometry(c, counts, seen);
-            }
+    } else if let Some(children) = n.children() {
+        for c in children {
+            count_path_geometry(c, counts, seen);
         }
-        _ => {}
     }
 }
 

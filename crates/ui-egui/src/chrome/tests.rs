@@ -3793,6 +3793,35 @@ fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
     assert_eq!(described.as_deref(), Some(expected));
     assert!(shown.iter().any(|t| t == expected), "{shown:?}");
 
+    // Blend, Envelope, and Repeat containers: walk `children`, `content`, and `source` via `Node::children`.
+    let b1 = id(bar.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let b2 = id(bar.app().run("shape.rectangle", json!({"x": 60, "y": 10, "width": 20, "height": 20})).unwrap());
+    let blend_id = id(bar.app().run("object.blend.make", json!({"ids": [b1.0, b2.0], "steps": 1})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [blend_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Blend");
+    let expected = "Anchor Points: 8\nClosed Paths: 2";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let e_art = id(bar.app().run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap());
+    let e_top = id(bar.app().run("path.create", json!({"d": "M100 100 L130 80 L160 100 L160 140 L100 140 Z"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [e_art, e_top] })).unwrap();
+    let env_id = id(bar.app().run("object.envelope.makeWithTopObject", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [env_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Envelope");
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    let rep_src = id(bar.app().run("path.create", json!({"d": "M10 10 L40 10 L60 40"})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_src] })).unwrap();
+    let rep_id = id(bar.app().run("object.repeat.mirror", json!({})).unwrap());
+    bar.app().run("select.set", json!({ "ids": [rep_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Mirror Repeat");
+    let expected = "Anchor Points: 3\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
     // Group of 2 rectangles (plus duplicate child in selection) + open path + text:
     // 8 + 3 = 11 anchors, 2 closed paths, 1 open path; child is not double-counted.
     bar.app().run("select.set", json!({ "ids": [r1, r2] })).unwrap();
