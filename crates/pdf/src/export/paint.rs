@@ -1007,7 +1007,7 @@ impl Exporter<'_> {
             return;
         }
         if let Ok(Some(raster)) = raster
-            && self.write_contour_image(s, paint, g, style, raster).is_some()
+            && self.write_contour_image(s, paint, g, style, raster, page).is_some()
         {
             return;
         }
@@ -1024,7 +1024,7 @@ impl Exporter<'_> {
                 self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
-            self.draw_contour(s, &paint, style, |ex, s| {
+            self.draw_contour(s, &paint, style, page, |ex, s| {
                 let paint = ex.solid(&stop.color, stop.swatch.as_deref(), stop.tint).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
@@ -1039,16 +1039,18 @@ impl Exporter<'_> {
         s: &mut Surface,
         paint: &Paint,
         (opacity, mode, overprint): (f32, BlendMode, PaintOverprint),
+        page: Rect,
         draw: impl FnOnce(&mut Self, &mut Surface),
     ) {
         overprint.draw(self, s, paint, |ex, s| {
+            let overprints = ex.overprints_on(s, mode);
             let blended = mode != BlendMode::Normal;
             let translucent = opacity < 1.0;
             if blended {
                 s.push_blend_mode(blend(mode));
             }
             if translucent {
-                s.push_opacity(norm(opacity));
+                ex.push_paint_opacity(s, page, opacity, overprints);
             }
             draw(ex, s);
             if translucent {
@@ -1067,6 +1069,7 @@ impl Exporter<'_> {
         g: &vectorcraft_color::GradientPaint,
         style: (f32, BlendMode, PaintOverprint),
         mut raster: ContourRaster,
+        page: Rect,
     ) -> Option<()> {
         if !raster.has_visible_samples {
             return Some(());
@@ -1097,7 +1100,7 @@ impl Exporter<'_> {
         }
         self.warn("contour gradients are exported as raster images");
         self.warn_spot_image(g);
-        self.draw_contour(s, paint, style, |_, s| {
+        self.draw_contour(s, paint, style, page, |_, s| {
             if let Some(clip) = &clip {
                 s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
             }

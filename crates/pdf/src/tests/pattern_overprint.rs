@@ -9,12 +9,12 @@ use image::ImageEncoder;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::{
-    Appearance, CharStyle, ColorMode, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, Symbol, TextKind,
-    TextObject,
+    Appearance, Arrowhead, CharStyle, ColorMode, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, StrokeGradientMode, Symbol,
+    TextKind, TextObject,
 };
 
 use super::add;
-use crate::export::TILES_KNOCK_OUT;
+use crate::export::{OPACITY_KNOCKS_OUT, TILES_KNOCK_OUT};
 use crate::patch::Xref;
 use crate::{Compatibility, ExportReport, Overprint, PdfOptions, Standard, export_with_report};
 
@@ -22,11 +22,11 @@ use crate::{Compatibility, ExportReport, Overprint, PdfOptions, Standard, export
 const SET: &str = "/VCop gs\n";
 /// How a cell or its content form starts when it disables inherited overprinting.
 const RESET: &str = "/VCko gs\n";
-const CYAN: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
-const MAGENTA: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
+pub(super) const CYAN: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+pub(super) const MAGENTA: [f32; 4] = [0.0, 1.0, 0.0, 0.0];
 
 /// A rectangle 10 high from `x0` to `x1`, filled with `inks`.
-fn square(x0: f64, x1: f64, [c, m, y, k]: [f32; 4]) -> Node {
+pub(super) fn square(x0: f64, x1: f64, [c, m, y, k]: [f32; 4]) -> Node {
     let look = Appearance::basic(Paint::solid(Color::cmyk(c, m, y, k)), Paint::None, 0.0);
     Node::path(NodeId(0), shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), look)
 }
@@ -55,7 +55,7 @@ fn overprinting(art: Vec<Node>) -> Document {
     d
 }
 
-fn options() -> PdfOptions {
+pub(super) fn options() -> PdfOptions {
     PdfOptions { created: Some(0), ..PdfOptions::uncompressed() }
 }
 
@@ -81,7 +81,8 @@ fn cell_states(d: &Document, o: &PdfOptions) -> Vec<Option<&'static str>> {
     states
 }
 
-fn text(r: &ExportReport) -> String {
+/// The file as text without its spaces.
+pub(super) fn text(r: &ExportReport) -> String {
     String::from_utf8_lossy(&r.bytes).replace(' ', "")
 }
 
@@ -282,15 +283,7 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
     let framed = overprinting(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(framed)))]);
 
     let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
-    let gradient = Gradient { dither: false, method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
-    let stroke = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
-    let mut sliced = Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, stroke, 1.0));
-    let stroke = sliced.appearance.stroke_mut().unwrap();
-    stroke.gradient_mode = StrokeGradientMode::Along;
-    stroke.opacity = 0.5;
-    let sliced = overprinting(vec![sliced]);
-
-    let gradient = Gradient { dither: true, ..gradient };
+    let gradient = Gradient { dither: true, method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
     let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
     let mut dithered = square(0.0, 5.0, CYAN);
     dithered.appearance.fill_mut().unwrap().paint = fill.clone();
@@ -322,7 +315,6 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
         ("a blend mode", &screened, &new),
         ("a clip's stroke", &stroked, &new),
         ("a painted text frame", &framed, &new),
-        ("a translucent gradient along a stroke", &sliced, &new),
         ("a dithered path fill", &dithered, &new),
         ("a dithered glyph fill", &glyphs, &new),
         ("a color glyph with no fill", &color_glyph, &new),
@@ -337,6 +329,36 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
         assert!(!text(&r).contains("/Ktrue"), "{case}");
     }
     assert_eq!(cell_states(&overprinting(vec![square(0.0, 5.0, CYAN)]), &old), [Some(SET)], "tiles without overlaps need no group");
+}
+
+/// The opacity of a see-through paint of several objects in a tile is a mask, which lets it overprint.
+#[test]
+fn see_through_paints_of_several_objects_in_a_tile_overprint() {
+    let line = |paint: Paint| {
+        let mut n = Node::path(NodeId(0), shapes::line(Point::new(1.0, 5.0), Point::new(9.0, 5.0)), Appearance::basic(Paint::None, paint, 1.0));
+        n.appearance.stroke_mut().unwrap().opacity = 0.5;
+        n
+    };
+    let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
+    let gradient = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
+    let mut sliced = line(Paint::Gradient(Box::new(GradientPaint::new(gradient))));
+    sliced.appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+    let mut arrow = line(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    arrow.appearance.stroke_mut().unwrap().end_arrow = Some(Arrowhead::Triangle);
+    let mut nested = square(0.0, 8.0, CYAN);
+    let fill = nested.appearance.fill_mut().unwrap();
+    (fill.paint, fill.opacity) = (pattern_paint("Inner"), 0.5);
+
+    for (case, art, count) in [("a gradient along a stroke", sliced, 1), ("a line with an arrowhead", arrow, 1), ("a pattern", nested, 2)] {
+        let mut d = overprinting(vec![art]);
+        d.page_isolate = true;
+        let tile = Rect::new(0.0, 0.0, 2.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(square(0.0, 1.0, CYAN))]) });
+        assert_eq!(cell_states(&d, &options()), vec![Some(SET); count], "{case}");
+        let r = export_with_report(&d, &options()).unwrap();
+        assert!(!knocks_out(&r) && !r.warnings.iter().any(|w| w == OPACITY_KNOCKS_OUT), "{case}: {:?}", r.warnings);
+        assert_eq!(isolated_groups(&r), 1, "{case}: only the page's group is isolated");
+    }
 }
 
 /// The opacity of an overprinting fill is a mask around it: the cell itself isn't drawn in a group,
@@ -462,7 +484,7 @@ fn the_opacity_of_covered_tiles_drawn_one_by_one_is_a_mask() {
 }
 
 /// How many isolated groups the file holds. A page with a see-through object is one.
-fn isolated_groups(r: &ExportReport) -> usize {
+pub(super) fn isolated_groups(r: &ExportReport) -> usize {
     text(r).matches("/Itrue").count()
 }
 

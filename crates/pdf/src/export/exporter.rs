@@ -250,6 +250,11 @@ pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
     s.draw_path(&p);
 }
 
+/// Whether [`cover`] fills `page` on `s`: a sheared space can take its corners past [`MAX_COORD`].
+pub(super) fn covers(s: &Surface, page: Rect) -> bool {
+    writable(s, Affine::IDENTITY, page.intersect(Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD)))
+}
+
 /// An alpha mask of constant `alpha` over the page. A group drawn through it is a transparency
 /// group of that opacity that, unlike the writer's opacity groups, is not isolated.
 /// The cover is white, so a reader that takes every soft mask as a luminosity mask shows the same.

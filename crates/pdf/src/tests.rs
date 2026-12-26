@@ -50,6 +50,7 @@ mod reader_streaming;
 mod realtext;
 mod reshaped;
 mod rgb_spot;
+mod see_through_overprint;
 mod settings;
 mod spread;
 mod stretched_strokes;

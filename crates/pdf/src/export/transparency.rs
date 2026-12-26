@@ -120,6 +120,15 @@ impl Exporter<'_> {
         let form = if moved { Tiles::Moved } else { Tiles::Instances };
         search.tiles(def, form, At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() })
     }
+
+    /// Whether blending in `pieces`, the brush art of a stroke, reaches what is below them when no group
+    /// isolates them. Symbols count whatever number of symbol objects the page may still draw.
+    pub(super) fn pieces_blend(&self, pieces: &[Node]) -> bool {
+        let mut search = Search::new(self, Sought::Blending, u64::MAX);
+        (search.pattern_depth, search.dense_stand_ins) = (self.pattern_depth, true);
+        let at = At { inline_depth: self.inline_depth, area: Some(TILE_PAGE), ..At::default() };
+        pieces.iter().any(|piece| !search.charge(piece) || search.node(piece, Some(TILE_PAGE), at))
+    }
 }
 
 /// Whether the object is drawn as members of its own. The members of a compound path are one shape.
@@ -1026,7 +1035,7 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the tiles of a stroke's paint, or the brush art drawn in its place, show what is
     /// sought. Brush pieces count where the stroke places them on the page. Art drawn elsewhere
     /// can scale independently of stroke weights. The brush art of a translucent stroke is drawn
-    /// in an isolated group.
+    /// in an isolated group, unless it overprints and does not blend ([`Exporter::pieces_blend`]).
     fn stroke(&mut self, n: &Node, st: &StrokeLayer, page: Option<Rect>, at: At, text: Option<&TextArt<'_>>) -> bool {
         let brush = if at.in_brush { None } else { self.ex.brushes.stroke(self.ex.doc, st) };
         let Some(brush) = brush else {

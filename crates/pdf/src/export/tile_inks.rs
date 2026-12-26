@@ -110,12 +110,18 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && width && !i.paint().is_none()
 }
 
-/// A translucent pattern may be isolated by the writer. Path gradient slices and separate stroke
-/// outlines for the line and its arrowheads can also take their opacity in an isolated group.
-fn may_isolate_row(i: &AppearanceItem) -> bool {
-    i.opacity() < 1.0
-        && (matches!(i.paint(), Paint::Pattern { .. })
-            || matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() || st.start_arrow.is_some() || st.end_arrow.is_some()))
+/// Whether a row below full opacity may use an isolated group. Patterns, path gradient slices, and
+/// strokes with arrowheads may need a group when the file cannot hold masks. Path gradients with
+/// translucent stops always apply the row opacity in a group.
+fn may_isolate_row(i: &AppearanceItem, holds_groups: bool) -> bool {
+    if i.opacity() >= 1.0 {
+        return false;
+    }
+    if holds_groups {
+        return matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() && !opaque_paint(&st.paint));
+    }
+    matches!(i.paint(), Paint::Pattern { .. })
+        || matches!(i, AppearanceItem::Stroke(st) if st.path_gradient().is_some() || st.start_arrow.is_some() || st.end_arrow.is_some())
 }
 
 /// The overlap of `painted`, in paint order. Objects that reach no more than `touching` into each other
@@ -222,13 +228,13 @@ impl Exporter<'_> {
     }
 
     /// Whether the file can hold transparency groups.
-    fn holds_groups(&self) -> bool {
+    pub(super) fn holds_groups(&self) -> bool {
         !self.pdf13 && !self.flattened
     }
 
-    /// [`Self::inks_of_tiles`], found once for a pattern, the level its tiles are nested at and place.
+    /// [`Self::inks_of_tiles`], found once per pattern, nesting level, tile placement, and transparency group support.
     fn known_inks(&mut self, def: &PatternDef, place: TilePlace) -> TileInks {
-        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, place);
+        let key = (std::ptr::from_ref(def).addr(), self.pattern_depth, place, self.holds_groups());
         if let Some(inks) = self.tile_inks.get(&key) {
             return *inks;
         }
@@ -347,13 +353,13 @@ impl Exporter<'_> {
         if rows.is_empty() {
             return Some(());
         }
-        // A translucent object is drawn in an isolated group, which has no inks to leave, and a blend
-        // mode would reach the art below the fill instead of the tile's own.
+        // An isolated group knocks out the inks below it, and a blend mode reaches the art below the fill.
+        let groups = self.holds_groups();
         let plain = |i: &&AppearanceItem| {
             i.effects().is_empty()
                 && i.blend() == BlendMode::Normal
                 && !matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some())
-                && !may_isolate_row(i)
+                && !may_isolate_row(i, groups)
         };
         if !n.has_default_transparency() || !rows.iter().all(plain) {
             return None;
@@ -410,9 +416,9 @@ impl Exporter<'_> {
     }
 }
 
-/// The overlaps known so far, by the address of the pattern, the level its tiles are nested at and where
-/// they are drawn: the patterns in them are written as one paint past the deepest level.
-pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace), TileInks>;
+/// The overlaps known so far, by pattern address, nesting level, tile placement, and transparency group support.
+/// The patterns in the tiles are written as one paint past the deepest level.
+pub(super) type KnownTiles = HashMap<(usize, u32, TilePlace, bool), TileInks>;
 
 /// Whether blending in the tiles of patterns drawn one by one reaches the art below them, by the address of
 /// the pattern, the levels of patterns and of inline graphics its tiles are nested at and whether they may
@@ -428,7 +434,8 @@ mod tests {
     use std::sync::Arc;
 
     use craft_geom::shapes;
-    use vectorcraft_doc::{Appearance, Document, NodeId};
+    use vectorcraft_color::{Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop};
+    use vectorcraft_doc::{Appearance, Document, NodeId, StrokeGradientMode};
 
     use super::*;
 
@@ -462,5 +469,25 @@ mod tests {
             let warnings: &[&str] = if held || style.1 != BlendMode::Normal { &[] } else { &[TILES_KNOCK_OUT] };
             assert_eq!(ex.warnings, warnings, "{case}");
         }
+    }
+
+    #[test]
+    fn known_inks_depends_on_transparency_group_support() {
+        let stops = vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.25, 0.0, 0.0, 0.0))];
+        let gradient = Gradient { method: GradientMethod::Classic, ..Gradient::new(GradientKind::Linear, stops) };
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.opacity, stroke.gradient_mode) = (0.5, StrokeGradientMode::Along);
+        let path = shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0));
+        let art = vec![Arc::new(Node::path(NodeId(0), path, look))];
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &settings);
+        ex.flattened = true;
+        assert_eq!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
+        ex.flattened = false;
+        assert_ne!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
     }
 }
