@@ -831,7 +831,7 @@ pub(super) fn build_weighing(
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
     // Without a page to compare the layers with, envelopes of type keep their drawn art: like the
     // other live envelopes, one opens live only where the layers with it draw as the page.
-    let warped_type = warped_type.compared(frame.is_some(), &mut notes);
+    let warped_type = warped_type.compared(frame.is_some(), page.includes_non_printing(), &mut notes);
     let kept = [&threaded_frames, &bound_text, &bound_visible];
     let slots = (&filled, &mask_type.filled, &text_looks);
     let ai::TypedSettled { put_back: typed, retyped, ungrouped, .. } =
@@ -1387,7 +1387,10 @@ type SlotMaps<'a> =
 /// `restyled`. Type in opacity masks is settled too, warped or with dashes aligned to corners, that in
 /// the masks of `drawn`, the drawn art kept aside for live envelopes, included. No variable binds type in
 /// a mask ([`bind_variables`]), so none keeps it type. Type whose look
-/// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). Fails as
+/// can't take its place stays type, with a note ([`ai::WARPED_TYPE_KEPT`]). The other objects in
+/// opacity masks that were read with their appearance keep it within what the type leaves of each
+/// page's share, and come in as their drawn looks past it, with a note
+/// ([`ai::MASKED_LOOKS_DRAWN`]). Fails as
 /// [`resolve_text_wrap`] does when the looks give the wrap shapes too many anchors. Before that,
 /// the envelopes of type open live where they draw as their drawn art, with the type of their text
 /// slots (made type, one text object for the slot, not threaded, bound to no visibility variable,
@@ -1463,11 +1466,16 @@ fn settle_warped_type(
             text.name = (!name.is_empty()).then(|| name.to_string());
         }
     }
+    // The other objects in masks take what the envelopes and the type leave of each page's share.
+    let looks = warped.settle_masked(doc, &mut aside);
     typed.ungrouped = dashed.ungrouped;
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
     }
-    if replaced > 0 || !dashed.live.is_empty() {
+    if looks > 0 {
+        notes.push(format!("{}: {looks}", ai::MASKED_LOOKS_DRAWN));
+    }
+    if replaced > 0 || looks > 0 || !dashed.live.is_empty() {
         resolve_text_wrap(doc)?;
     }
     Ok(typed)
