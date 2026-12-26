@@ -26,6 +26,6 @@ pub use vectorcraft_graph::{MAX_GRAPH_DATA_FILE, calculated_axes, graph_cell_tex
 #[cfg(test)]
 use vectorcraft_doc::default_series_color;
 #[cfg(test)]
-use vectorcraft_graph::testing::{DESIGN_WALKS, SERIES_COUNT_SCANS, WEDGE_BUDGET, generate, legend_on_dark, regenerate_detached, tick_values};
+use vectorcraft_graph::testing::{DESIGN_WALKS, WEDGE_BUDGET, generate, legend_on_dark, regenerate_detached, tick_values};
 #[cfg(test)]
 mod tests;
