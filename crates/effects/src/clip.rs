@@ -21,6 +21,8 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
 
 /// The clipping region before live geometry effects are applied.
 pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
@@ -815,6 +817,8 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// visited in an inline graphic makes that graphic incomplete
 /// ([`crate::reshape::note_inline_art_left`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     if let Some(art) = operated_live_art(n) {
         return Some(clip_effects_applied(&art, items, take).unwrap_or(art));
     }

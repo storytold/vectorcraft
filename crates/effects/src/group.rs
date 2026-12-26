@@ -38,8 +38,8 @@ use crate::reshape::SymbolNodes;
 
 mod three_d;
 pub use three_d::{
-    drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around, keeps_members_three_d, measuring_three_d_members,
-    reshapes_three_d_members,
+    counting_three_d_members, drawing_three_d_members, evaluate_container_unprojected, has_paths_only_effects_around, keeps_members_three_d,
+    measuring_three_d_members, reshapes_three_d_members,
 };
 pub(crate) use three_d::{
     drawn_mask_follows, draws_as_member, ends_paths_only, first_member, keeping_three_d_members, limiting_dropped_work, mask_shows_faces,

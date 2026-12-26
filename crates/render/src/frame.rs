@@ -251,7 +251,8 @@ pub struct FrameStats {
     /// counted.
     pub type_edges: usize,
     /// The art of 3D effects (Revolve, Extrude & Bevel, Inflate, Rotate) this renderer made for the
-    /// objects it draws or measures itself (`Renderer::bounds_of`) since its last frame
+    /// objects it draws or measures itself (`Renderer::bounds_of`), and for the members of the groups
+    /// and layers it evaluated, whose effects reshape that art, since its last frame
     /// began: none it found kept, and none made by measures without a renderer (the free bounds
     /// functions), which this renderer doesn't see. A view that measured what changed through the
     /// renderer ([`crate::Renderer::changed`]) made the art then, and draws it with none made.
