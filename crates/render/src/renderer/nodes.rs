@@ -1254,48 +1254,7 @@ impl Renderer {
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }
-            NodeKind::SymbolInstance { symbol, xf } => {
-                if let Some(sym) = f.symbols.symbol(symbol) {
-                    // The instance draws when the frame has room for its art's objects; a symbol
-                    // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
-                    let mut used = self.symbol_nodes;
-                    let repainted = self.repaints_three_d(f, n, symbol);
-                    let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
-                    let placed = match f.doc.symbol_slice_map(symbol, *xf) {
-                        Some(m) => self.sliced_art(f.doc, art, &m, *xf, n, &mut used),
-                        None => {
-                            let count = art.count() as u64;
-                            let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, *xf, None, Some(n)), count));
-                            if placed.is_some() {
-                                self.note_symbols_admitted(count);
-                            }
-                            placed
-                        }
-                    };
-                    self.symbol_nodes = used;
-                    let placed = placed.map(|(art, kept)| {
-                        if !repainted {
-                            return (art, kept);
-                        }
-                        let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), kept);
-                        (made.pop().unwrap_or(art), all)
-                    });
-                    if let Some((art, kept)) = placed {
-                        let original = f.source_symbol(symbol).map(|sym| {
-                            // A brush copy can share an ID with an edited page instance. A page
-                            // instance restores the same paints it kept from its own source node.
-                            let source = (!keeps_plate_paints(n)).then(|| f.unseparated_node(n.id)).flatten();
-                            let own = source.map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
-                            instance_art(&sym.art, &own)
-                        });
-                        let source = original.as_ref().map(crate::frame::SourceArt::new);
-                        let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
-                        self.draw_placed_art(ctx, &frame, &art, kept);
-                    } else {
-                        self.note_symbol_left_out();
-                    }
-                }
-            }
+            NodeKind::SymbolInstance { symbol, xf } => self.draw_symbol_instance(ctx, f, n, symbol, *xf),
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
             | NodeKind::Mesh(_)
@@ -1308,6 +1267,50 @@ impl Renderer {
             },
             // The canvas draws ruler guides over the art; the renderer draws nothing for them.
             NodeKind::RulerGuide { .. } => {}
+        }
+    }
+
+    /// Place a symbol instance and draw its art with the corresponding source paints.
+    fn draw_symbol_instance(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, symbol: &str, xf: Affine) {
+        if let Some(sym) = f.symbols.symbol(symbol) {
+            // The instance draws when the frame has room for its art's objects; a symbol
+            // with 9-slice guides is placed cell by cell (`Self::sliced_art`).
+            let mut used = self.symbol_nodes;
+            let repainted = self.repaints_three_d(f, n, symbol);
+            let art = f.source_symbol(symbol).filter(|_| repainted).map_or(&sym.art, |source| &source.art);
+            let placed = match f.doc.symbol_slice_map(symbol, xf) {
+                Some(m) => self.sliced_art(f.doc, art, &m, xf, n, &mut used),
+                None => {
+                    let count = art.count() as u64;
+                    let placed = vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(art, xf, None, Some(n)), count));
+                    if placed.is_some() {
+                        self.note_symbols_admitted(count);
+                    }
+                    placed
+                }
+            };
+            self.symbol_nodes = used;
+            let placed = placed.map(|(art, kept)| {
+                if !repainted {
+                    return (art, kept);
+                }
+                let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), kept);
+                (made.pop().unwrap_or(art), all)
+            });
+            if let Some((art, kept)) = placed {
+                let original = f.source_symbol(symbol).map(|sym| {
+                    // A brush copy can share an ID with an edited page instance. A page
+                    // instance restores the same paints it kept from its own source node.
+                    let source = (!keeps_plate_paints(n)).then(|| f.unseparated_node(n.id)).flatten();
+                    let own = source.map_or_else(|| Cow::Owned(with_kept_paints(n)), Cow::Borrowed);
+                    instance_art(&sym.art, &own)
+                });
+                let source = original.as_ref().map(crate::frame::SourceArt::new);
+                let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
+                self.draw_placed_art(ctx, &frame, &art, kept);
+            } else {
+                self.note_symbol_left_out();
+            }
         }
     }
 

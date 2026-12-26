@@ -987,6 +987,17 @@ impl Renderer {
         self.brushes.forget_document();
     }
 
+    /// Clear addresses added during a prepared placement's draw and keep the cached input values.
+    fn clear_placed_input_addresses(&mut self, input_keys: Option<[Option<(u64, usize)>; 2]>) {
+        if let Some(input_keys) = input_keys {
+            for (key, _) in self.doc_inputs.iter_mut().flatten() {
+                if !input_keys.contains(&Some(*key)) {
+                    key.1 = 0;
+                }
+            }
+        }
+    }
+
     /// Draw placed document `p` in frame `f`: from a cached bitmap on screen, else exactly; in
     /// Outline mode without Document Setup → Show Images in Outline Mode, its box crossed from
     /// corner to corner ([`Self::draw_crossed_box`]) and none of its art.
@@ -1087,13 +1098,7 @@ impl Renderer {
         // while keeping the inputs for comparison in later frames.
         let input_keys = proof_doc.is_some().then(|| self.doc_inputs.each_ref().map(|entry| entry.as_ref().map(|(key, _)| *key)));
         self.draw_arc(ctx, &inner, art);
-        if let Some(input_keys) = input_keys {
-            for (key, _) in self.doc_inputs.iter_mut().flatten() {
-                if !input_keys.contains(&Some(*key)) {
-                    key.1 = 0;
-                }
-            }
-        }
+        self.clear_placed_input_addresses(input_keys);
         self.live.images = images;
         self.host_outline_images = host;
     }

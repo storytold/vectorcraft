@@ -76,19 +76,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     let mut recoloured: Option<(String, String)> = None;
     match &mut n.kind {
         NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                if reach.fill {
-                    let source = r.style.fill_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
-                    changed += (v.paint(&mut r.style.fill) || source) as usize;
-                }
-                if reach.stroke {
-                    let source = r.style.stroke_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
-                    changed += (v.paint(&mut r.style.stroke) || source) as usize;
-                }
-            }
-            if let Some(path) = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths()) {
-                changed += recolor_items(&mut path.items, reach, v);
-            }
+            changed += recolor_text(t, reach, v);
         }
         NodeKind::Mesh(m) if reach.fill => {
             let mut ch = false;
@@ -134,6 +122,25 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         && let Some(m) = n.extras_mut().color_mask.as_deref_mut()
     {
         v.color_mask(m, &own, &new);
+    }
+    changed
+}
+
+/// Recolor text runs and the appearance rows of their type path.
+fn recolor_text(t: &mut crate::TextObject, reach: Reach, v: &mut dyn ColorVisitor) -> usize {
+    let mut changed = 0;
+    for r in &mut t.runs {
+        if reach.fill {
+            let source = r.style.fill_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+            changed += (v.paint(&mut r.style.fill) || source) as usize;
+        }
+        if reach.stroke {
+            let source = r.style.stroke_plate_source.as_deref_mut().is_some_and(|p| v.paint(p));
+            changed += (v.paint(&mut r.style.stroke) || source) as usize;
+        }
+    }
+    if let Some(path) = t.type_path_paint.as_deref_mut().filter(|_| v.type_paths()) {
+        changed += recolor_items(&mut path.items, reach, v);
     }
     changed
 }

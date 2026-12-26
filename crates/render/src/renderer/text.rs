@@ -5,9 +5,18 @@ use super::{
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
-use crate::text_geom::RunItems;
+use crate::text_geom::{GlyphPlacement, RunItems};
 use crate::{MAX_RASTER_SIDE, TypeAntiAlias, TypeEdgeEntry};
 use vectorcraft_doc::overprint::{DiscardWhite, is_white};
+
+impl PlacedEntry {
+    /// Whether the placement still has the same source art, font inputs and retained stain.
+    fn matches_placement(&self, art: &Arc<Node>, plate_stain: Option<&vectorcraft_color::Paint>) -> bool {
+        std::ptr::eq(self.art.as_ptr(), Arc::as_ptr(art))
+            && self.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && self.plate_stain.as_ref() == plate_stain
+    }
+}
 
 impl Renderer {
     /// The type path of type `n` with its own fills and strokes ([`Node::type_path_shape`]), which
@@ -85,10 +94,8 @@ impl Renderer {
         let plate_stain = inst.and_then(|i| i.extras().plate_stain.as_deref());
         let key = (Arc::as_ptr(art) as usize, xf.as_coeffs().map(f64::to_bits), stroke_scale.map(f64::to_bits), stain);
         if let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
+            && e.matches_placement(art, plate_stain)
             && e.slice.is_none()
-            && e.plate_stain.as_ref() == plate_stain
         {
             return match &e.placed {
                 Some(placed) => (placed.clone(), true),
@@ -130,9 +137,7 @@ impl Renderer {
         let mut keeps = kept_kind && !overridden && !fx::has_object_fx(art);
         if keeps
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
-            && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
-            && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
-            && e.plate_stain.as_ref() == plate_stain
+            && e.matches_placement(art, plate_stain)
             && let (Some(PlacedSlice { map: was, most, patterns }), placed) = (e.slice.clone(), e.placed.clone())
             && was == *map
             && patterns.is_none_or(|p| p.same_patterns(&self.doc_inputs(doc)))
@@ -966,7 +971,7 @@ fn edge_pixel(p: vello_cpu::color::PremulRgba8, c: u8, m: TypeAntiAlias) -> vell
 
 struct SeparationGlyphs {
     colours: RunItems<Arc<Node>>,
-    images: Option<RunItems<(Arc<vectorcraft_text::GlyphImage>, Affine)>>,
+    images: Option<RunItems<GlyphPlacement>>,
 }
 
 /// The foreground of a COLR glyph comes from the original run, including when the layers are

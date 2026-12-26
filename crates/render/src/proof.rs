@@ -309,9 +309,10 @@ pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -
 
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
 pub(crate) fn generated_colors(doc: &Document, opts: &RenderOptions, art: &Arc<Node>) -> Arc<Node> {
-    let mut art = vec![art.clone()];
-    separate_generated(doc, opts, &mut art, None);
-    art.swap_remove(0)
+    let mut arts = [art.clone()];
+    separate_generated(doc, opts, &mut arts, None);
+    let [art] = arts;
+    art
 }
 
 /// [`generated_colors`] for each of `arts`, which are all made in the colors of `doc`.

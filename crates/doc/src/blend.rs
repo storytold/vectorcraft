@@ -1080,6 +1080,20 @@ fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
     f.plate_source.as_deref().unwrap_or(&f.paint)
 }
 
+/// Set a symbol step's retained stain from the keys' paints before separation.
+fn lerp_step_plate_stain(n: &mut Node, a: &Node, b: &Node, tc: f64) {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        // A key without a fill does not mix, so the step has the other key's fill.
+        let stain = match (a.extras().plate_stain.as_deref(), b.extras().plate_stain.as_deref()) {
+            (Some(x), Some(y)) => Some(lerp_paint(x, y, tc as f32)),
+            (x, y) => x.or(y).cloned(),
+        };
+        if n.extras().plate_stain.as_deref() != stain.as_ref() {
+            n.extras_mut().plate_stain = stain.map(Box::new);
+        }
+    }
+}
+
 /// Blend the source paints of two fills when both kept their paint before separation.
 fn lerp_fill_source(a: &crate::FillLayer, b: &crate::FillLayer, t: f32, boxes: Option<&StepBoxes>) -> Option<Box<Paint>> {
     let (a, b) = (a.plate_source.as_deref()?, b.plate_source.as_deref()?);
@@ -1648,24 +1662,7 @@ fn lerp_appearance_prepared(
             let prep = profiles.get(idx).and_then(|p| p.as_ref());
             match (it, x, y) {
                 (AppearanceItem::Fill(o), AppearanceItem::Fill(x), AppearanceItem::Fill(y)) => {
-                    match painted_against_none(fill_source(x), fill_source(y), t) {
-                        Some(side) => {
-                            *o = (if side == Side::A { x } else { y }).clone();
-                            move_paint(&mut o.paint, boxes, side);
-                            if let Some(source) = o.plate_source.as_deref_mut() {
-                                move_paint(source, boxes, side);
-                            }
-                        }
-                        None => {
-                            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
-                            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
-                            if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
-                                o.plate_source = Some(source);
-                            } else if let Some(source) = o.plate_source.as_deref_mut() {
-                                move_paint(source, boxes, near);
-                            }
-                        }
-                    }
+                    lerp_matching_fill(o, x, y, t, boxes, near);
                 }
                 (AppearanceItem::Stroke(o), AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => {
                     match painted_against_none(source_paint(x), source_paint(y), t) {
@@ -1730,6 +1727,29 @@ fn lerp_appearance_prepared(
         }
     }
     out
+}
+
+/// Blend a matching fill row, including the paint it kept before separation.
+fn lerp_matching_fill(o: &mut crate::FillLayer, x: &crate::FillLayer, y: &crate::FillLayer, t: f64, boxes: Option<&StepBoxes>, near: Side) {
+    let tf = t as f32;
+    match painted_against_none(fill_source(x), fill_source(y), t) {
+        Some(side) => {
+            *o = (if side == Side::A { x } else { y }).clone();
+            move_paint(&mut o.paint, boxes, side);
+            if let Some(source) = o.plate_source.as_deref_mut() {
+                move_paint(source, boxes, side);
+            }
+        }
+        None => {
+            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
+            o.opacity = lerp_f32(x.opacity, y.opacity, tf);
+            if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
+                o.plate_source = Some(source);
+            } else if let Some(source) = o.plate_source.as_deref_mut() {
+                move_paint(source, boxes, near);
+            }
+        }
+    }
 }
 
 /// Blend the top fills of unmatched stacks, keeping an undrawn fill's source for generated art.
@@ -5620,16 +5640,7 @@ impl Lerp {
         self.place_stroke_edges(&mut appearance, tc, &n);
         crate::open_fills::settle_step(&mut appearance, &n);
         n.appearance = appearance.into();
-        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            // A key without a fill does not mix, so the step has the other key's fill.
-            let stain = match (a.extras().plate_stain.as_deref(), b.extras().plate_stain.as_deref()) {
-                (Some(x), Some(y)) => Some(lerp_paint(x, y, tc as f32)),
-                (x, y) => x.or(y).cloned(),
-            };
-            if n.extras().plate_stain.as_deref() != stain.as_ref() {
-                n.extras_mut().plate_stain = stain.map(Box::new);
-            }
-        }
+        lerp_step_plate_stain(&mut n, a, b, tc);
         n.opacity = lerp_f32(a.opacity, b.opacity, tc as f32);
         n.blend = base.blend;
         n.visible = true;

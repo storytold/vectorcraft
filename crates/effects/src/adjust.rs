@@ -455,6 +455,23 @@ pub fn adjust(
             }
         }
     }
+    adjust_rows(n, &mut m, swatches);
+    let map = match (color_map(&n.appearance.effects), outer) {
+        (Some(own), Some(outer)) => Some(own.then(outer)),
+        (own, None) => own,
+        (None, Some(outer)) => Some(outer.clone()),
+    };
+    if let Some(map) = map {
+        let mm = m.get_or_insert_with(|| n.clone());
+        mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
+        show_color_masks(mm, has_image);
+        recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
+    }
+    m
+}
+
+/// Apply row adjustments to the drawn paints and the paints kept for generated art.
+fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
     let top_fill = n.appearance.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
     for (i, item) in n.appearance.items.iter().enumerate() {
         let Some(map) = color_map(item.effects()) else { continue };
@@ -478,18 +495,6 @@ pub fn adjust(
             it.effects_mut().retain(|e| !is_adjustment(&e.id));
         }
     }
-    let map = match (color_map(&n.appearance.effects), outer) {
-        (Some(own), Some(outer)) => Some(own.then(outer)),
-        (own, None) => own,
-        (None, Some(outer)) => Some(outer.clone()),
-    };
-    if let Some(map) = map {
-        let mm = m.get_or_insert_with(|| n.clone());
-        mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
-        show_color_masks(mm, has_image);
-        recolor_node(mm, Reach::ALL, &mut Live { map: &map, swatches, images });
-    }
-    m
 }
 
 /// Whether `n` is an image that [`recolor_node`] recolours (embedded, not colorized, without

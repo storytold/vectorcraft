@@ -645,22 +645,8 @@ impl Renderer {
             .iter()
             .map(|art| {
                 let key = Arc::as_ptr(art) as usize;
-                if cache
-                    && let Some((source, made, by, read)) = self.live.separated.get(&key, self.stamp)
-                    && Arc::ptr_eq(source, art)
-                    && **by == *separation
-                {
-                    let (made, read) = (made.clone(), read.clone());
-                    let Some(read) = read else { return made };
-                    let inputs = self.doc_inputs(f.doc);
-                    if read.same_three_d(&inputs, f.doc) {
-                        if !Arc::ptr_eq(&read, &inputs)
-                            && let Some((_, _, _, snapshot)) = self.live.separated.peek_mut(&key)
-                        {
-                            *snapshot = Some(inputs);
-                        }
-                        return made;
-                    }
+                if let Some(made) = self.kept_separated_art(f, art, &separation, cache) {
+                    return made;
                 }
                 let reads_definitions = HeldThreeD::of(art).reads_definitions();
                 let same_doc = std::ptr::eq(doc, f.doc);
@@ -686,6 +672,30 @@ impl Renderer {
             })
             .collect();
         (made, all)
+    }
+
+    /// Get the separated art if its source, plates and definitions still agree.
+    fn kept_separated_art(&mut self, f: &Frame, art: &Arc<Node>, separation: &Separation, cache: bool) -> Option<Arc<Node>> {
+        let key = Arc::as_ptr(art) as usize;
+        if !cache {
+            return None;
+        }
+        let (source, made, by, read) = self.live.separated.get(&key, self.stamp)?;
+        if !Arc::ptr_eq(source, art) || **by != *separation {
+            return None;
+        }
+        let made = made.clone();
+        let Some(read) = read.clone() else { return Some(made) };
+        let inputs = self.doc_inputs(f.doc);
+        if !read.same_three_d(&inputs, f.doc) {
+            return None;
+        }
+        if !Arc::ptr_eq(&read, &inputs)
+            && let Some((_, _, _, snapshot)) = self.live.separated.peek_mut(&key)
+        {
+            *snapshot = Some(inputs);
+        }
+        Some(made)
     }
 
     /// Distorted image `a`'s art for drawing through `view`
@@ -756,6 +766,21 @@ impl Renderer {
         self.stats.drawn += 1;
     }
 
+    /// Evaluate live art and separate it after evaluation when it needs its source colors.
+    fn live_art_for_plates(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> (Expanded, bool) {
+        let separated = !f.opts.outline && self.separates_art(f, a, cache);
+        let symbols = if separated { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
+        let mut items = self.live_expanded(symbols, a, cache);
+        // An evaluation the cache did not keep is made again in the next frame.
+        let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
+        if separated {
+            let placed = crate::placed_document::shown_resources(symbols, a);
+            let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
+            (items, kept) = (Arc::new(made), all);
+        }
+        (items, kept)
+    }
+
     /// Draw the evaluated content of a live node (no transparency group).
     pub(crate) fn draw_live_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) {
         match &a.kind {
@@ -784,16 +809,7 @@ impl Renderer {
                 // evaluated, again each frame.
                 let retagged = if f.opts.outline { crate::fx::outline_type_art(f.symbols, a, &mut self.outline_type_ids) } else { None };
                 let (a, cache) = retagged.as_ref().map_or((a, cache), |r| (r, false));
-                let separated = !f.opts.outline && self.separates_art(f, a, cache);
-                let symbols = if separated { f.unseparated.unwrap_or(f.symbols) } else { f.symbols };
-                let mut items = self.live_expanded(symbols, a, cache);
-                // An evaluation the cache did not keep is made again in the next frame.
-                let mut kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
-                if separated {
-                    let placed = crate::placed_document::shown_resources(symbols, a);
-                    let (made, all) = self.separated_arts(f, placed.as_deref().unwrap_or(f.doc), &items, kept);
-                    (items, kept) = (Arc::new(made), all);
-                }
+                let (items, kept) = self.live_art_for_plates(f, a, cache);
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
                 self.with_placed_resources(f, a, |r, f| {

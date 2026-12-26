@@ -1128,15 +1128,7 @@ impl Renderer {
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
         let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
-        // 3D art is made in the object's own colors, whose shading then separates as it prints.
-        let three_d = separations.is_some() && !whole_color && self.separates_art(f, a, cache);
-        let symbols = if whole_color {
-            f.bitmap_source.unwrap_or(f.symbols)
-        } else if three_d {
-            f.unseparated.unwrap_or(f.symbols)
-        } else {
-            f.symbols
-        };
+        let (symbols, three_d) = self.group_art_symbols(f, a, cache, separations.is_some(), whole_color);
         let mut art = self.fx_art(symbols, a, cache);
         // The dots of Vector Halftone and the marks of Crop Marks are drawn as they are, in the
         // object's own inks, so the visible plates map them here.
@@ -1155,14 +1147,7 @@ impl Renderer {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
-                None if three_d => {
-                    let placed = crate::placed_document::shown_resources(symbols, a);
-                    let doc = placed.as_deref().unwrap_or(f.doc);
-                    let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
-                    let inputs = (std::ptr::eq(doc, f.doc) && HeldThreeD::of(&art).reads_definitions()).then(|| self.doc_inputs(doc));
-                    let definitions = inputs.as_ref().map(|inputs| inputs.three_d(doc));
-                    crate::proof::generated_three_d(doc, &discard_white, f.opts, &art, true, definitions)
-                }
+                None if three_d => self.separate_group_three_d(f, symbols, a, &art),
                 None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
@@ -1184,6 +1169,34 @@ impl Renderer {
             }
         }
         art
+    }
+
+    /// Choose the source colors for effects that separate their generated art.
+    fn group_art_symbols<'a>(
+        &mut self,
+        f: &Frame<'a>,
+        a: &Arc<Node>,
+        cache: bool,
+        separates: bool,
+        whole_color: bool,
+    ) -> (&'a SymbolBoxes<'a>, bool) {
+        if whole_color {
+            (f.bitmap_source.unwrap_or(f.symbols), false)
+        } else if separates && self.separates_art(f, a, cache) {
+            (f.unseparated.unwrap_or(f.symbols), true)
+        } else {
+            (f.symbols, false)
+        }
+    }
+
+    /// Separate the shading of generated 3D art with the document's inks.
+    fn separate_group_three_d(&mut self, f: &Frame, symbols: &SymbolBoxes, a: &Arc<Node>, art: &Arc<Node>) -> Arc<Node> {
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let doc = placed.as_deref().unwrap_or(f.doc);
+        let discard_white = vectorcraft_doc::overprint::DiscardWhite::of(doc);
+        let inputs = (std::ptr::eq(doc, f.doc) && HeldThreeD::of(art).reads_definitions()).then(|| self.doc_inputs(doc));
+        let definitions = inputs.as_ref().map(|inputs| inputs.three_d(doc));
+        crate::proof::generated_three_d(doc, &discard_white, f.opts, art, true, definitions)
     }
 
     /// Draws `art`, what [`Self::draw_fx_group`] made of `a`, with the object's raster effects. With
