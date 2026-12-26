@@ -718,6 +718,30 @@ fn paints_of_a_batch_and_of_a_kept_preview_replay_as_the_last_ones_used() {
     }
 }
 
+/// An Undo step ends the interaction the batch's steps share, which remembers the last paint: the paints the earlier
+/// `standalonePaints` steps applied are remembered before it, not at the end of the batch. A batch that fails after
+/// that remembers none of them.
+#[test]
+fn an_undo_step_in_a_batch_leaves_the_last_paint_the_newest() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let remembered = |s: &Session| (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let before = remembered(&s);
+    let mut steps = vec![
+        json!({"command": "paint.setFill", "params": {"color": "#ff0000"}, "standalonePaints": true}),
+        json!({"command": "paint.setStroke", "params": {"color": "#0000ff"}}),
+        json!({"command": "edit.undo", "params": {}}),
+    ];
+    let mut failing = steps.clone();
+    failing.push(json!({"command": "paint.setFill", "params": {"swatch": "No Such Swatch"}}));
+    s.execute("command.batch", &json!({"commands": failing})).unwrap_err();
+    assert_eq!(remembered(&s), before, "a failed batch remembers no paint");
+    steps.push(json!({"command": "select.none", "params": {}}));
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    let hex: Vec<String> = s.recent_colors.iter().take(2).map(|c| c.to_hex()).collect();
+    assert_eq!((s.last_solid.to_hex(), hex), ("#0000ff".into(), vec!["#0000ff".into(), "#ff0000".into()]));
+}
+
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
 /// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
 /// journal still replays.

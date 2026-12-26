@@ -198,7 +198,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
     // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
     // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
-    // whose mark is in the documents).
+    // whose mark is in the documents, the last color and gradient and Recent Colors).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -217,6 +217,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
+    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
     let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
@@ -290,6 +291,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
+            (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
             s.prefs.repeater_presets = repeater_presets;
             s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;

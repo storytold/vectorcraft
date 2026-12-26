@@ -362,7 +362,8 @@ fn gradient_paints(d: &Document) -> impl Iterator<Item = (&str, &GradientPaint)>
 
 /// The gradient swatches `old` and `new` both have whose stops the step from `old` to `new`
 /// changed, and how many stops and swatches were compared. The changes that follow the swatch a
-/// stop is linked to do not count: the color of a stop that keeps its link and inks, the new name
+/// stop is linked to do not count: the color of a stop that keeps its link and inks while the
+/// document has a swatch for the link, the new name
 /// in the link when the step renamed that swatch, which keeps its place in the panel's order, and
 /// the end of the link, the color kept, when the step deleted it or made it a swatch that art does
 /// not link to. With `relinked` the end of a link counts too: a merge into a swatch that art does
@@ -390,7 +391,11 @@ fn stops_changed(old: &Document, new: &Document, relinked: bool) -> (Vec<String>
     let ended = |n: &str| before.contains_key(n) && !after.contains_key(n);
     let renamed = |from: &str, to: &str| ended(from) && !before.contains_key(to) && before.get(from) == after.get(to);
     let follows = |a: &GradientStop, b: &GradientStop| match (a.swatch.as_deref(), b.swatch.as_deref()) {
-        (Some(from), Some(to)) => (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to)),
+        // A link to no swatch, before and after, has no color to follow.
+        (Some(from), Some(to)) => {
+            let recolored = a.color == b.color || before.contains_key(from) || after.contains_key(to);
+            recolored && (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to))
+        }
         (Some(from), None) => !relinked && a.color == b.color && ended(from),
         _ => false,
     };
@@ -533,11 +538,6 @@ fn name_arg(d: &Data, what: &str) -> std::result::Result<String, HostError> {
 // ---- reading the records ----
 
 /// The swatches in panel order, each with its color group.
-fn all_swatches(d: &Document) -> Vec<(&Swatch, Option<&str>)> {
-    swatches_in_order(d).collect()
-}
-
-/// [`all_swatches`], one at a time.
 fn swatches_in_order(d: &Document) -> impl Iterator<Item = (&Swatch, Option<&str>)> {
     let none = d.swatches.iter().take_while(|w| w.paint.is_none()).count();
     let (specials, rest) = d.swatches.split_at(none);
@@ -551,6 +551,14 @@ fn find_swatch<'a>(d: &'a Document, name: &str) -> Option<(&'a Swatch, Option<&'
     swatches_in_order(d).find(|(w, _)| w.name == name)
 }
 
+/// The swatches the collection of `kind` lists, in panel order. Several swatches can have one name
+/// in an opened file, and the name finds the first, so a spot or gradient whose name finds a swatch
+/// of another kind is not listed.
+fn listed_swatches(d: &Document, kind: Kind) -> impl Iterator<Item = &Swatch> {
+    let mut found: HashMap<&str, bool> = HashMap::new();
+    swatches_in_order(d).map(|(w, _)| w).filter(move |w| *found.entry(w.name.as_str()).or_insert_with(|| kind.lists(w)) && kind.lists(w))
+}
+
 /// Whether `spots` lists `w`: a spot color, or Registration.
 fn is_spot(w: &Swatch) -> bool {
     w.spot || w.name == swatch::REGISTRATION
@@ -559,9 +567,7 @@ fn is_spot(w: &Swatch) -> bool {
 /// The names of the resources of `kind` in `d`, in their panel's order.
 fn names(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch | Kind::Spot | Kind::Gradient => {
-            all_swatches(d).into_iter().filter(|(w, _)| kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
-        }
+        Kind::Swatch | Kind::Spot | Kind::Gradient => listed_swatches(d, kind).map(|w| w.name.clone()).collect(),
         Kind::Group => d.swatch_groups.iter().map(|g| g.name.clone()).collect(),
         Kind::Pattern => d.patterns.iter().map(|p| p.name.clone()).collect(),
         Kind::Symbol => d.listed_symbols().map(|s| s.name.clone()).collect(),
@@ -742,9 +748,7 @@ fn coll_key(h: &Host, kind: Kind, a: &[Data]) -> Answer {
 /// The names `removeAll()` deletes from the collection of `kind`.
 fn removable(d: &Document, kind: Kind) -> Vec<String> {
     match kind {
-        Kind::Swatch | Kind::Spot | Kind::Gradient => {
-            all_swatches(d).into_iter().filter(|(w, _)| !w.is_reserved() && kind.lists(w)).map(|(w, _)| w.name.clone()).collect()
-        }
+        Kind::Swatch | Kind::Spot | Kind::Gradient => listed_swatches(d, kind).filter(|w| !w.is_reserved()).map(|w| w.name.clone()).collect(),
         Kind::Style => d.graphic_styles.iter().filter(|g| g.name != crate::doc::DEFAULT_GRAPHIC_STYLE).map(|g| g.name.clone()).collect(),
         _ => names(d, kind),
     }

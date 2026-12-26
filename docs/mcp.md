@@ -1778,7 +1778,9 @@ coordinates there too, so the next object drawn shows the pattern where the docu
 `appearance.setItem`, and the `fill` and `stroke` of `symbol.instance.setAppearance`, `shapeBuilder.merge` (`fill` only)
 and `shapeBuilder.copyRegion`, also refuse a `pattern` next to one of those five. `swatch.new` and `swatch.edit` refuse
 a `tint` next to a `pattern` (inside `paint` for `swatch.edit`), but use the `pattern` before a `color`, `swatch`, `gradient` or `none`. They also refuse
-`patternMatrix`, since a swatch holds a pattern without a placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
+`patternMatrix`, since a swatch holds a pattern without a placement. In `paint.setFill`, `paint.setStroke` and
+`appearance.setItem`, a pattern `swatch` keeps the placement of a pattern paint it replaces. In `livePaint.fill` and `livePaint.strokeEdge` it
+takes the placement the swatch holds, the identity for a pattern's own swatch.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store

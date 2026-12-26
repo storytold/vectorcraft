@@ -2262,6 +2262,7 @@ fn bad_pattern_colors_throw_and_change_nothing() {
         ("c.matrix = 5;", "PatternColor.matrix must be a Matrix"),
         ("c.matrix = null;", "PatternColor.matrix must be a Matrix"),
         ("c.matrix.mValueA = 0;", "PatternColor.matrix cannot be undone"),
+        ("c.matrix.mValueA = 1e-309; c.matrix.mValueD = 1e308;", "PatternColor.matrix cannot be undone"),
         ("c.reflect = true;", "PatternColor.reflect is not available yet"),
         ("c.reflectAngle = 1;", "PatternColor.reflectAngle is not available yet"),
         ("c.rotation = 0.5;", "PatternColor.rotation is not available yet"),

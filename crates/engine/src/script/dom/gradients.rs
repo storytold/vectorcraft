@@ -47,6 +47,7 @@ use super::{
     Answer, Doc, Host, Link, NOT_FOUND, arg, class, colors, float, function, get, handle_of, method, named, num, number, property, returns, text,
     typed, typename_of, whole, with_doc,
 };
+use crate::cmd::gradient::unplaced;
 
 /// The result of a function that can throw.
 type Outcome<T> = std::result::Result<T, HostError>;
@@ -99,9 +100,31 @@ pub(super) fn draws(h: &Host, doc: Doc, given: Option<&str>, now: &Paint) -> boo
         return false;
     }
     match given {
-        Some(name) => gradient_of(h, doc, name).is_some_and(|g| g.gradient == now.gradient && g.contour() == now.contour()),
+        Some(name) => gradient_of(h, doc, name).is_some_and(|g| paints_as(g, now)),
         None => now.gradient == default_gradient(h, doc),
     }
+}
+
+/// Whether art painted with the gradient `held` of a swatch has the kind, stops and contour
+/// settings of `now`. A freeform gradient `now` that has points is compared by their colors and
+/// opacities, since the art places as many points as its shape takes and colors them along the
+/// stops.
+fn paints_as(held: GradientPaint, now: &GradientPaint) -> bool {
+    if held.contour() != now.contour() {
+        return false;
+    }
+    let Paint::Gradient(given) = unplaced(&Paint::Gradient(Box::new(held))) else { return false };
+    let Some(points) = now.freeform.as_ref().filter(|f| now.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) else {
+        return given.gradient == now.gradient;
+    };
+    let options = |g: &Gradient| Gradient { stops: vec![], ..g.clone() };
+    let own = given.gradient.stops.iter().map(|s| (s.color, s.opacity)).eq(points.points.iter().map(|p| (p.color, p.opacity)));
+    let along = || {
+        let mut colored = points.clone();
+        colored.recolor(&given.gradient);
+        colored == *points
+    };
+    options(&given.gradient) == options(&now.gradient) && (own || along())
 }
 
 /// A Gradient an object names: its swatch and the gradient it holds now, with the stops by offset.

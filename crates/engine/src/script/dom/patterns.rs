@@ -101,8 +101,9 @@ pub(super) fn parts(d: &Data) -> Outcome<Option<(&Data, Matrix)>> {
         Data::Undefined => IDENTITY,
         d => matrix::matrix(d, "PatternColor.matrix")?,
     };
-    if !on_page(m, Point::ORIGIN).determinant().is_normal() {
-        return Err(HostError::Error("PatternColor.matrix cannot be undone: its determinant is 0 or out of range".into()));
+    let on_page = on_page(m, Point::ORIGIN);
+    if !on_page.determinant().is_normal() || !on_page.inverse().is_finite() {
+        return Err(HostError::Error("PatternColor.matrix cannot be undone: its determinant is 0, or its inverse is out of range".into()));
     }
     Ok(Some((colors::property(o, "pattern"), m)))
 }

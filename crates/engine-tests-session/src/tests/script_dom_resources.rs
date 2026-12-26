@@ -615,6 +615,40 @@ fn a_linked_gradient_stop_follows_what_happens_to_its_spot() {
     }
 }
 
+/// `swatch.delete` with `unlink: false` leaves a stop linked to no swatch, so a new color of that stop
+/// is not the color of its spot.
+#[test]
+fn a_stop_linked_to_a_missing_swatch_goes_stale_when_its_color_changes() {
+    for (color, want) in [("#ffffff", json!("Stale GradientStop")), ("#204080", json!(0))] {
+        let (mut s, edit) = duo();
+        s.execute("swatch.delete", &json!({"name": "Ink", "unlink": false})).unwrap();
+        let before = ramp(&s, "Duo").stops[0].clone();
+        assert_eq!(before.swatch.as_deref(), Some("Ink"), "the link stays");
+        let change = edit(json!({"offset": 0, "color": color, "swatch": "Ink"}));
+        assert_eq!(held_stop_after(&mut s, &format!("vc.run('swatch.edit', {change});")), vec![want], "{color}");
+        assert_eq!(ramp(&s, "Duo").stops[0].swatch.as_deref(), Some("Ink"), "{color}: the edit keeps the link");
+    }
+}
+
+/// Several swatches can have one name in an opened file, and the name finds the first: a gradient
+/// after a spot of its name is not listed, and `removeAll` does not delete the spot in its place.
+#[test]
+fn a_gradient_with_the_name_of_an_earlier_spot_is_not_listed() {
+    let (mut s, _) = duo();
+    dawn(&mut s);
+    s.edit("Same Name", |d, _| {
+        d.swatch_mut("Dawn").unwrap().name = "Ink".into();
+        Ok(())
+    })
+    .unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.gradients; for (var i = 0; i < g.length; i++) { if (g[i].name === 'Ink') vc.log('listed'); }\
+         try { g.getByName('Ink'); } catch (e) { vc.log(e.message); } g.removeAll(); vc.log(g.length); vc.log(d.spots.getByName('Ink').name);",
+    );
+    assert_eq!(out, vec![json!("Not found"), json!(0), json!("Ink")]);
+}
+
 /// The stops that scripts read from a freeform gradient's points are the ones a path is painted
 /// with, also when the swatch was given no stops or others.
 #[test]
@@ -634,6 +668,25 @@ fn a_freeform_gradient_paints_a_path_with_the_colors_of_its_points() {
         };
         let colors: Vec<[f32; 3]> = g.gradient.stops.iter().map(|s| s.color.to_rgb()).collect();
         assert_eq!(colors, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "{gradient}");
+        // Its own color read back runs no command, also once the path holds points of its own.
+        let again = "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;";
+        let steps = undo_steps(&s);
+        log(&mut s, again);
+        assert_eq!(undo_steps(&s), steps, "{gradient}");
+        s.edit("Points", |d, _| {
+            let fill = d.node_mut(a).unwrap().appearance.items.iter_mut().find_map(|it| match it {
+                vectorcraft_doc::AppearanceItem::Fill(f) => Some(&mut f.paint),
+                vectorcraft_doc::AppearanceItem::Stroke(_) => None,
+            });
+            let Some(vectorcraft_color::Paint::Gradient(g)) = fill else { panic!("the path has a gradient fill") };
+            g.seed_freeform(craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0), &|_| true);
+            g.freeform.as_mut().unwrap().points[0].at.x += 3.0;
+            Ok(())
+        })
+        .unwrap();
+        let (held, steps) = (resources(&s), undo_steps(&s));
+        log(&mut s, again);
+        assert_eq!((resources(&s), undo_steps(&s)), (held, steps), "{gradient}: the points stay");
     }
 }
 

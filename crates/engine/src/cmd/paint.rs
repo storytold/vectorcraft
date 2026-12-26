@@ -458,7 +458,17 @@ impl Session {
         leaves.iter().filter(editable).filter(|id| !skipped.contains(*id)).filter_map(|id| st.doc.node(*id)).find_map(|n| of(n, None))
     }
 
+    /// Remember `p` at once. In a running batch the paints its earlier `standalonePaints` steps
+    /// applied ([`crate::interaction::BatchStash::paints`]) are remembered first, so `p` stays the
+    /// newest one when a step such as Undo ends the interaction before the batch does.
     pub(crate) fn remember_paint_now(&mut self, p: &Paint) {
+        let earlier = self.batch_stash.as_mut().map(|stash| std::mem::take(&mut stash.paints)).unwrap_or_default();
+        for paint in earlier.iter().chain([p]) {
+            self.remember_one_paint(paint);
+        }
+    }
+
+    fn remember_one_paint(&mut self, p: &Paint) {
         match p {
             Paint::Solid { color, .. } => {
                 self.last_solid = *color;
@@ -1179,7 +1189,7 @@ fn named_pattern(s: &Session, p: &Value) -> Result<Option<Paint>> {
         None => Affine::IDENTITY,
         Some(m) => finite_numbers::<6>(m)
             .map(Affine::new)
-            .filter(|m| m.determinant().is_normal())
+            .filter(|m| m.determinant().is_normal() && m.inverse().is_finite())
             .ok_or_else(|| bad("paint", "`patternMatrix` must be [a, b, c, d, e, f], the numbers of a transformation that can be undone"))?,
     };
     Ok(Some(Paint::Pattern { pattern: name.to_string(), xf }))
