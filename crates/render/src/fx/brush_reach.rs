@@ -182,6 +182,8 @@ impl Measure<'_, '_> {
                 }
             }
             let previous = self.reach.replace(0.0);
+            let drawn = Cell::new(false);
+            let source = |n: &Node| drawn.set(self.object(n).is_some() || drawn.get());
             let mut scale = 1.0_f64;
             // The steps of a blend can draw brush art that its keys do not, or draw it wider: a step
             // takes the brush of the nearer key, and its opacity, stroke weight and shape lie between
@@ -202,13 +204,11 @@ impl Measure<'_, '_> {
                     (!in_step || left > 0)
                         && (vectorcraft_brush::has_brush(n) || effects::has_painted_effects(n) || n.children().is_none() && self.may_draw_brush(n))
                 };
-                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| {
-                    let _ = self.object(&step);
-                });
+                vectorcraft_doc::blend::blend_steps_from_undrawn(children, spec, undrawn, painted, |step| source(&step));
                 self.in_step.set(in_step);
             }
             for c in n.children().into_iter().flatten() {
-                let _ = self.object(c);
+                source(c);
                 if let NodeKind::Repeat(r) = &n.kind
                     && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
                     && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
@@ -217,6 +217,10 @@ impl Measure<'_, '_> {
                 {
                     scale = scale.max(fit);
                 }
+            }
+            // The copies draw brush art, also when that of the source stays in the boxes of its paths.
+            if drawn.get() {
+                self.estimate();
             }
             // Allow for rotation of the source brush reach as well as scaling.
             let reach = self.reach.replace(previous);
@@ -897,6 +901,31 @@ mod tests {
         let image = brush_art_bounds(&symbols, &solid).unwrap();
         assert!((image.x0 - plain.x0).abs() < 1e-6 && (image.y0 - plain.y0).abs() < 1e-6, "{image:?} of {plain:?}");
         assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
+    }
+
+    /// The brush art of a repeat whose nine copies do not fit in the budget is not made, also when that
+    /// of the repeated line stays in the line's box: a 4 pt dot in the middle of each 20 pt tile. A
+    /// transparent stroke draws none, so none is missing.
+    #[test]
+    fn a_repeat_past_the_budget_is_not_made_brush_art() {
+        let mut doc = Document::new(200.0, 100.0);
+        let dot = shapes::rectangle(Rect::new(8.0, 3.0, 12.0, 7.0));
+        let side = Node::path(NodeId(1), dot, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let tiles = vectorcraft_brush::PatternBrush { side, side_frame: Some(Rect::new(0.0, 0.0, 20.0, 10.0)), ..Default::default() };
+        vectorcraft_brush::store(&mut doc, &[vectorcraft_brush::Brush { name: "Dots".into(), kind: BrushKind::Pattern(tiles) }]);
+        let symbols = doc.symbol_boxes();
+        let grid = |opacity: f32| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let stroke = look.stroke_mut().unwrap();
+            (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
+            let line = Node::path(NodeId(2), shapes::line(Point::new(50.0, 40.0), Point::new(90.0, 80.0)), look);
+            Node::new(NodeId(3), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 10.0, 10.0)))
+        };
+        let (dots, clear) = (grid(1.0), grid(0.0));
+        let within = made_brush_art_bounds(&symbols, &dots, &Cell::new(PLACEMENTS));
+        assert!(within.is_some_and(|b| b.is_some()), "within the budget: {within:?}");
+        assert_eq!(made_brush_art_bounds(&symbols, &dots, &Cell::new(5)), None, "past the budget");
+        assert_eq!(made_brush_art_bounds(&symbols, &clear, &Cell::new(5)), Some(None), "transparent");
     }
 
     /// Past the placement budget, a placed file's cached measurement counts for one inline nesting
