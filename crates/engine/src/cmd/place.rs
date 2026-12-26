@@ -69,6 +69,7 @@ use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Nod
 pub(crate) use vectorcraft_engine_art::placed;
 use vectorcraft_pdf::CropTo;
 
+pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, RasterImage};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
@@ -184,12 +185,6 @@ pub const DCS_HEAD_BYTES: usize = dcs::HEAD_BYTES;
 /// document. `None` when `head` can't tell.
 pub fn head_is_dcs(head: &[u8], size: u64) -> Option<bool> {
     dcs::head_is_dcs(head, size)
-}
-
-/// Points per pixel of a raster image at the resolution it declares (72 ppi when none).
-pub(crate) fn pt_per_px(ppi: Option<(f64, f64)>) -> (f64, f64) {
-    let (x, y) = ppi.unwrap_or((72.0, 72.0));
-    (72.0 / x, 72.0 / y)
 }
 
 /// [`load_sliced`] without the slices.

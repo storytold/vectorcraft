@@ -27,7 +27,6 @@ pub mod font_install;
 pub mod font_letters;
 pub mod font_sample;
 pub mod font_specimen;
-pub mod guard;
 pub mod inspect;
 pub mod journal;
 pub mod link_watch;
@@ -807,6 +806,6 @@ pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
-pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY};
+pub use vectorcraft_engine_base::{EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard};
 #[cfg(test)]
 mod tests;
