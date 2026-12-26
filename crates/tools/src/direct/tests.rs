@@ -255,6 +255,117 @@ fn a_press_on_a_clipping_path_takes_its_segment_over_the_art() {
     assert!(names(&a, art) && !names(&a, clip), "{a:?}");
 }
 
+/// Beside the edge of a locked clipping path, a press takes the segment that shows within reach past
+/// a nearer one that the mask hides, and a drag holds it there. With only the hidden one in reach it
+/// takes the whole path, or that segment where its stroke paints the spot pressed.
+#[test]
+fn a_press_takes_a_shown_segment_past_a_nearer_hidden_one() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // The last press lies within reach of the hidden segment's stroke, beside its paint.
+    let cases = [(1.0, (499.0, 450.0), Some(0)), (1.0, (499.0, 430.0), None), (8.0, (499.0, 430.0), Some(1)), (6.0, (495.5, 430.0), None)];
+    for (width, (x, y), segment) in cases {
+        let (mut d, _, clip, art) = doc_with_masked_square();
+        d.node_mut(clip).unwrap().locked = true;
+        // The mask ends at x = 500, just short of the second segment.
+        let line = |y: f64, right: f64| {
+            let points = [Point::new(420.0, y), Point::new(right, y), Point::new(right, 420.0)];
+            let stroked = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), width);
+            Node::path(art, PathData::single(craft_geom::SubPath::polyline(&points, false)), stroked)
+        };
+        *d.node_mut(art).unwrap() = line(452.0, 500.5);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let at = Point::new(x, y);
+        assert_eq!(hit_test(&d, at, c.selection_hit_options()).map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
+        let press = PointerEvent::new(PointerKind::Down, x, y);
+        let down = DirectSelectionTool::new(false).pointer(&c, &press);
+        let taken = match segment {
+            Some(seg) => Action::Exec("select.segments".into(), json!({"id": art.0, "segments": [[0, seg]]})),
+            None => Action::Exec("select.set".into(), json!({"ids": [art.0]})),
+        };
+        assert_eq!(down, vec![taken], "at {at:?} with a stroke {width} pt wide");
+        if segment == Some(0) {
+            // Held by the pointer once an edit has moved the shown segment away, and by the same
+            // point where the edit moved only the hidden one, a little or out of reach.
+            let shown = Point::new(499.0, 452.0);
+            for (y, right, held) in [(452.0, 500.5, shown), (453.0, 500.5, at), (452.0, 500.75, shown), (452.0, 510.0, shown)] {
+                let mut now = d.clone();
+                *now.node_mut(art).unwrap() = line(y, right);
+                let mut tool = DirectSelectionTool::new(false);
+                tool.press_shown(&c, &cx(&now, &s, &p), &press);
+                let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+                assert!(grab.distance(held) < 1e-3, "{grab:?} with the art at y {y}, its hidden segment at x {right}");
+            }
+            // The first segment moves away and the third segment crosses the original grab point.
+            let mut now = d.clone();
+            let points = [Point::new(420.0, 440.0), Point::new(500.5, 440.0), Point::new(500.5, 452.0), Point::new(420.0, 452.0)];
+            *now.node_mut(art).unwrap().path_data_mut().unwrap() = PathData::single(craft_geom::SubPath::polyline(&points, false));
+            let mut tool = DirectSelectionTool::new(false);
+            tool.press_shown(&c, &cx(&now, &s, &p), &press);
+            let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+            assert_eq!(grab, at, "a different segment crosses the original grab point");
+
+            // Held by the pointer where the edit also makes the mask end between it and the shown
+            // segment, which hides that segment.
+            let mut now = d.clone();
+            *now.node_mut(art).unwrap() = line(452.0, 510.0);
+            let above = craft_geom::shapes::rectangle(Rect::new(400.0, 400.0, 500.0, 451.0));
+            *now.node_mut(clip).unwrap().path_data_mut().unwrap() = above;
+            let mut tool = DirectSelectionTool::new(false);
+            tool.press_shown(&c, &cx(&now, &s, &p), &press);
+            let State::MoveAnchors { grab, segment: true, .. } = tool.state else { panic!("a press on a straight segment") };
+            assert_eq!(grab, at, "the segment pressed no longer shows");
+        }
+    }
+}
+
+/// Past the open end of a hidden segment, a press on paint that belongs to another segment takes the
+/// whole path. It takes the hidden segment where a projecting cap of it paints the spot.
+#[test]
+fn a_press_past_a_hidden_open_end_takes_the_segment_only_where_its_cap_paints() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Arrowhead, LineCap, Node};
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(499.0, 450.0);
+    // The mask ends at x = 500, just short of the second line. The first is 20 pt from the press.
+    let shown = craft_geom::SubPath::polyline(&[Point::new(479.0, 410.0), Point::new(479.0, 490.0)], false);
+    let ends = [Point::new(501.0, 450.0), Point::new(540.0, 450.0)];
+    // The start arrowhead is on the first line, away from the press.
+    let caps = [
+        (LineCap::Butt, None, false),
+        (LineCap::Butt, Some(Arrowhead::Triangle), false),
+        (LineCap::Round, None, true),
+        (LineCap::Square, None, true),
+    ];
+    for (cap, arrow, taken) in caps {
+        // Its first or its last anchor is the end beside the press.
+        for (points, seg) in [([ends[0], ends[1], Point::new(540.0, 480.0)], 0), ([Point::new(540.0, 480.0), ends[1], ends[0]], 1)] {
+            let (mut d, _, clip, art) = doc_with_masked_square();
+            d.node_mut(clip).unwrap().locked = true;
+            let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 50.0);
+            for item in &mut stroked.items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    (stroke.cap, stroke.start_arrow, stroke.arrow_scale) = (cap, arrow.clone(), (10.0, 10.0));
+                }
+            }
+            let mut path = PathData::single(shown.clone());
+            path.subpaths.push(craft_geom::SubPath::polyline(&points, false));
+            *d.node_mut(art).unwrap() = Node::path(art, path, stroked);
+            let c = cx(&d, &s, &p);
+            let painted = hit_test(&d, at, HitOptions { tol: 0.0, ..c.selection_hit_options() });
+            assert_eq!(painted.map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
+            let down = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+            let action = if taken {
+                Action::Exec("select.segments".into(), json!({"id": art.0, "segments": [[1, seg]]}))
+            } else {
+                Action::Exec("select.set".into(), json!({"ids": [art.0]}))
+            };
+            assert_eq!(down, vec![action], "{cap:?} cap at segment {seg}, arrowhead {arrow:?}");
+        }
+    }
+}
+
 /// #3748: in isolation mode Direct Selection and Group Selection take the art that the
 /// isolated clip group hides outside its mask, and a drag from there moves it; outside
 /// isolation mode a press there does not take it.
