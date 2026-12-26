@@ -124,13 +124,11 @@ impl Importer {
         matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
     }
 
-    /// Whether `g`, which has no name, stays a group around its one object, of `children`: with `data-*`
-    /// or event attributes of its own, as a knockout group, or when both are hidden, each by itself.
-    fn stays_a_group(&self, g: &usvg::Group, children: &[Arc<Node>]) -> bool {
-        self.data.contains_key(g.id())
-            || self.events.contains_key(g.id())
-            || self.knocks_out(g)
-            || self.hidden.contains(g.id()) && children.iter().any(|c| !c.visible)
+    /// Whether `g`, which has no name, stays a group around its one object: with `data-*` or event
+    /// attributes of its own, as a knockout group, or when it is hidden and so is the object
+    /// (`holds_hidden`), each by itself.
+    fn stays_a_group(&self, g: &usvg::Group, holds_hidden: bool) -> bool {
+        self.data.contains_key(g.id()) || self.events.contains_key(g.id()) || self.knocks_out(g) || holds_hidden && self.hidden.contains(g.id())
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
@@ -350,23 +348,18 @@ impl Importer {
         (self.is_set_to_isolate(g) || self.isolates(g)) && self.blends(g)
     }
 
-    /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
-    /// blend mode so two non-normal blends still keep their intervening group.
-    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode)> {
+    /// A marked group exposed by folding unnamed single-child wrappers, with the resulting blend
+    /// mode and whether the result is hidden: two non-normal blends keep their intervening group,
+    /// and so do two hidden groups ([`Self::stays_a_group`]).
+    fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode, bool)> {
+        let is_hidden = self.hidden.contains(g.id());
         if self.filter_clips.contains(&(g as *const usvg::Group as usize)) {
             return None;
         }
         if self.sublayers.contains(g.id()) {
-            return Some((g, g.blend_mode()));
+            return Some((g, g.blend_mode(), is_hidden));
         }
-        if !(g.id().is_empty() || made_up(g.id()))
-            || self.clip(g).is_some()
-            || g.mask().is_some()
-            || self.text_slot(g).is_some()
-            || self.data.contains_key(g.id())
-            || self.events.contains_key(g.id())
-            || self.knocks_out(g)
-        {
+        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || g.mask().is_some() || self.text_slot(g).is_some() {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
@@ -376,13 +369,14 @@ impl Importer {
         if children.next().is_some() {
             return None;
         }
-        let (layer, child_blend) = self.exposed_sublayer(child, names)?;
-        if child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
+        let (layer, child_blend, holds_hidden) = self.exposed_sublayer(child, names)?;
+        if self.stays_a_group(g, holds_hidden)
+            || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
             || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
         {
             return None;
         }
-        Some((layer, if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() }))
+        Some((layer, if g.blend_mode() == usvg::BlendMode::Normal { child_blend } else { g.blend_mode() }, is_hidden || holds_hidden))
     }
 
     /// Empty groups disappear unless reserved or still needed by a guide. Clipping
@@ -408,7 +402,7 @@ impl Importer {
         }
         for (child, _) in self.members(parent) {
             let usvg::Node::Group(g) = child else { continue };
-            let Some((g, _)) = self.exposed_sublayer(g, names) else { continue };
+            let Some((g, ..)) = self.exposed_sublayer(g, names) else { continue };
             // A container at the depth cap is replaced by its children when nonempty.
             let survives = depth + 1 < max_depth || g.children().iter().all(|c| self.discarded_guide_sibling(c, names));
             if survives && names.remove(self.name_of(g.id())) {
@@ -718,7 +712,7 @@ impl Importer {
             // shapes): fold its opacity, blend and effects into the object (unless the object
             // blends or masks before the effects, or the wrapper limits what it blends with). A text
             // takes its own mask too.
-            if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, &children))
+            if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())

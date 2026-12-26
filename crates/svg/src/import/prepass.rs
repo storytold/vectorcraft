@@ -720,8 +720,8 @@ impl<'a> Showing<'a> {
         Some(inner)
     }
 
-    /// The values of the [`INHERITED`] properties that element `n` takes from its parent by `inherit`. `None`,
-    /// with no room left, when they are too long.
+    /// The values of the [`INHERITED`] properties that element `n` takes from its parent by `inherit`,
+    /// XML-escaped. `None`, with no room left, when they are too long.
     fn values_inherited(&mut self, n: XNode) -> Option<Vec<(&'static str, String)>> {
         let is_inherit = |value: &Option<String>| value.as_deref() == Some("inherit");
         let mut values = vec![];
@@ -734,9 +734,14 @@ impl<'a> Showing<'a> {
             }
             let mut set = n.ancestors().skip(1).filter(XNode::is_element).map(|a| self.css.own(a, name));
             if let Some(value) = set.find(|value| !is_inherit(value)).flatten() {
-                let left = self.inherited_room.checked_sub(value.len());
-                self.inherited_room = left.unwrap_or_default();
-                left?;
+                // Escaping only makes a value longer: one too long already isn't escaped.
+                let escaped = (value.len() <= self.inherited_room).then(|| crate::xml_escape(&value));
+                let fitting = escaped.and_then(|value| Some((self.inherited_room.checked_sub(value.len())?, value)));
+                let Some((left, value)) = fitting else {
+                    self.inherited_room = 0;
+                    return None;
+                };
+                self.inherited_room = left;
                 values.push((*name, value));
             }
         }
@@ -751,7 +756,7 @@ impl<'a> Showing<'a> {
         for (name, value) in values {
             found.moves_rules |= css::style(n).is_some_and(|s| css::parse_decls(s).iter().any(|(k, _, important)| *important && k == name));
             edits.replaced.insert((n.id(), name));
-            edits.style(self.svg, n, &crate::xml_escape(&format!("{name}:{value}")));
+            edits.style(self.svg, n, &format!("{name}:{value}"));
         }
     }
 }
@@ -760,7 +765,8 @@ impl<'a> Showing<'a> {
 /// is drawn with.
 const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
 
-/// The most bytes of values written for the [`INHERITED`] properties of all elements (the file is untrusted).
+/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements (the file is
+/// untrusted).
 const MAX_INHERITED: usize = 1 << 20;
 
 /// The declaration that shows an undisplayed element.

@@ -2323,15 +2323,16 @@ fn a_first_child_rule_wins_over_what_a_hidden_nested_svg_inherits() {
 }
 
 /// The values that hidden nested `<svg>`s take from their parents by `inherit` are written up to 1 MiB in
-/// all. An `<svg>` past that is left out with a warning.
+/// all, as they are written: a quote takes six bytes. An `<svg>` past that is left out with a warning.
 #[test]
 fn hidden_svgs_that_inherit_too_much_are_left_out_with_a_warning() {
-    let opacity = format!("0.5{}", "0".repeat(1997));
     let hidden = r#"<svg display="none" opacity="inherit"><rect width="9" height="9"/></svg>"#.repeat(600);
-    let (d, w) = vectorcraft_svg::import_with_report(&beside_art(&format!(r#"<g opacity="{opacity}">{hidden}</g>"#))).unwrap();
-    assert_eq!(w, ["hidden art was left out: the styles it inherits are too long"]);
-    // 2,000 bytes for each.
-    assert_eq!(outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count(), (1 << 20) / 2000);
+    // Each value with the bytes it is written in.
+    for (opacity, written) in [(format!("0.5{}", "0".repeat(1997)), 2000), ("'".repeat(400), 2400)] {
+        let (d, w) = vectorcraft_svg::import_with_report(&beside_art(&format!(r#"<g opacity="{opacity}">{hidden}</g>"#))).unwrap();
+        assert_eq!(w, ["hidden art was left out: the styles it inherits are too long"], "{written}");
+        assert_eq!(outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count(), (1 << 20) / written);
+    }
 }
 
 /// A hidden nested `<svg>` takes the clip path, mask, filter and overflow of its parent by `inherit` as a
