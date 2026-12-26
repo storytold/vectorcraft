@@ -15,7 +15,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
-use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer, StrokeLayer};
 use vectorcraft_doc::live::GradientMesh;
 use vectorcraft_doc::pattern::{PatternDef, place_art};
@@ -1976,7 +1976,11 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         return Some((Cow::Borrowed(g), None));
     }
     let geom = g.resolve(bounds);
-    match g.gradient.padded_over(&geom, bounds) {
+    // Expand paints the colors alone. Without links to swatches, any two stops mix as one stop, so
+    // the runs keep the curve of Smooth midpoints between two swatches.
+    let stops = g.gradient.stops.iter().map(|s| GradientStop { swatch: None, ..s.clone() }).collect();
+    let colors = Gradient { stops, ..g.gradient.clone() };
+    match colors.padded_over(&geom, bounds) {
         Some(p) if p.capped => None,
         Some(p) => {
             let runs = Some((p.first, p.runs));
@@ -1984,7 +1988,7 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         }
         None => {
             let runs = Some((0.0, g.gradient.repeat_count() as usize));
-            Some((Cow::Owned(GradientPaint { gradient: g.gradient.unrolled().into_owned(), geom: Some(geom), ..g.clone() }), runs))
+            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled().into_owned(), geom: Some(geom), ..g.clone() }), runs))
         }
     }
 }

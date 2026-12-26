@@ -136,13 +136,16 @@ fn repeated_runs_keep_their_inks() {
             midpoints: MidpointCurve::Smooth,
             ..Gradient::new(GradientKind::Linear, stops)
         };
-        g.unrolled().into_owned()
+        let runs = g.unrolled().into_owned();
+        (runs.straightens(&g), runs)
     };
-    let tints = runs(vec![linked(0.0, "Gold"), paper(0.3), linked(0.6, "Gold"), paper(1.0)]);
+    let (straightened, tints) = runs(vec![linked(0.0, "Gold"), paper(0.3), linked(0.6, "Gold"), paper(1.0)]);
+    assert!(!straightened, "the tints follow the curve");
     assert!(tints.stops.iter().all(|s| s.swatch.is_some() || s.color == Color::WHITE), "a stop lost its ink");
     let middle = tints.stops.iter().find(|s| (s.offset - 0.0024).abs() < 1e-6).expect("a stop at the first midpoint");
     assert!((middle.tint - 0.5).abs() < 1e-6 && middle.swatch.as_deref() == Some("Gold"), "{middle:?}");
-    let two = runs(vec![linked(0.0, "Gold"), linked(0.3, "Leaf"), linked(0.6, "Gold"), linked(1.0, "Leaf")]);
+    let (straightened, two) = runs(vec![linked(0.0, "Gold"), linked(0.3, "Leaf"), linked(0.6, "Gold"), linked(1.0, "Leaf")]);
+    assert!(straightened, "300 midpoints between two inks");
     assert!(two.stops.iter().all(|s| s.swatch.is_some()) && two.stops[0].midpoint == 0.8, "{:?}", two.stops[0]);
 }
 

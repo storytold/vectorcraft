@@ -64,6 +64,8 @@ const CONIC_WEDGES: &str = "conic gradients are written as solid wedges (EPS has
 const DIAMOND_QUADRANTS: &str = "diamond gradients are written as four linear gradients (EPS has no diamond shading)";
 const SPREAD_CAPPED: &str =
     "gradients that repeat or reflect are written with at most 256 runs of their stops (at most 16384 stops); they pad past those";
+pub(crate) const SPREAD_STRAIGHTENED: &str =
+    "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
 const IMAGE_GRADIENTS_KNOCK_OUT: &str =
     "overprinting freeform and contour gradients knock out the process inks below them when the output device separates the page";
 const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
@@ -2057,6 +2059,9 @@ impl<'a> Scene<'a> {
             if padded.capped {
                 self.warn(SPREAD_CAPPED);
             }
+            if padded.gradient.straightens(&g.gradient) {
+                self.warn(SPREAD_STRAIGHTENED);
+            }
             let geom = padded.geom;
             let paint = GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), ..g.clone() };
             return self.gradient(&paint, bounds, area);
@@ -2066,6 +2071,9 @@ impl<'a> Scene<'a> {
         if g.gradient.is_spread() && g.gradient.kind != GradientKind::Conic {
             self.warn(SPREAD_CAPPED);
             let paint = GradientPaint { gradient: g.gradient.unrolled().into_owned(), ..g.clone() };
+            if paint.gradient.straightens(&g.gradient) {
+                self.warn(SPREAD_STRAIGHTENED);
+            }
             return self.gradient(&paint, bounds, area);
         }
         let (space, stops) = self.gradient_stops(&g.gradient);

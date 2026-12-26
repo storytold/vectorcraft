@@ -159,6 +159,13 @@ impl Gradient {
         Cow::Owned(Gradient { stops, midpoints, ..self.clone() })
     }
 
+    /// Do its midpoints mix Straight where those of `source`, whose runs it has written out, mix
+    /// Smooth? The runs of a gradient that keep a midpoint between two inks do, once they hold more
+    /// midpoints than one gradient draws Smooth ([`MAX_SMOOTH_MIDPOINTS`]).
+    pub fn straightens(&self, source: &Gradient) -> bool {
+        self.painted_midpoints().is_straight() && self.moves_midpoints() && !source.painted_midpoints().is_straight()
+    }
+
     /// One run of the stops ([`whole_run`]) with at most `budget` of them ([`fit_run`]), to be
     /// written `runs` times, and the curve of its midpoints. When the runs would hold more Smooth
     /// midpoints than one gradient draws ([`MAX_SMOOTH_MIDPOINTS`]), the run has stops on their

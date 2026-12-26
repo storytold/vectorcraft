@@ -539,8 +539,10 @@ impl Writer<'_> {
         self.note_gradient_colors(&g.gradient);
         let curve = if g.gradient.painted_midpoints().is_straight() { "" } else { " smooth" };
         // Of three stops at one written offset, viewers and our import drop the middle one, so a
-        // stop along a Smooth curve is left out where another is written.
-        let mut written = g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| (fmt_num(offset as f64, 4), c, o, mid)).peekable();
+        // stop along a Smooth curve is left out where another is written. Six decimals keep one of
+        // them, and with it the midpoint, between any two stops that four would tell apart.
+        let decimals = if curve.is_empty() { 4 } else { 6 };
+        let mut written = g.gradient.expanded_with_midpoints().map(|(offset, c, o, mid)| (fmt_num(offset as f64, decimals), c, o, mid)).peekable();
         let mut last = String::new();
         let stops: Vec<String> = std::iter::from_fn(|| written.next().map(|s| (written.peek().is_some_and(|n| n.0 == s.0), s)))
             .filter_map(|(followed, (offset, c, o, mid))| {

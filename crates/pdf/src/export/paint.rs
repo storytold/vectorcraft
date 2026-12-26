@@ -545,6 +545,7 @@ impl Exporter<'_> {
                     let paint = match g.gradient.padded_over(&geom, bounds) {
                         Some(padded) => {
                             self.warn_capped(padded.capped);
+                            self.warn_straightened(padded.gradient.straightens(&g.gradient));
                             padded_paint(g, padded)
                         }
                         // Levels over `bounds` that are not finite (a vector of no length): the
@@ -552,6 +553,7 @@ impl Exporter<'_> {
                         None => {
                             self.warn_capped(true);
                             let gradient = g.gradient.unrolled().into_owned();
+                            self.warn_straightened(gradient.straightens(&g.gradient));
                             Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient, ..(**g).clone() }))
                         }
                     };
@@ -887,6 +889,7 @@ impl Exporter<'_> {
             return false;
         }
         let Some(quadrants) = geom.diamond_quadrants(area.abs()) else { return false };
+        let straightened = diamond.straightens(&g.gradient);
         let gradient = vectorcraft_color::Gradient { kind: GradientKind::Linear, ..diamond };
         let mut drawn = Vec::with_capacity(4);
         for (outline, geom) in quadrants {
@@ -904,6 +907,7 @@ impl Exporter<'_> {
         }
         self.warn("diamond gradients are exported as four linear gradients");
         self.warn_capped(capped);
+        self.warn_straightened(straightened);
         for (paint, path) in drawn {
             s.set_stroke(None);
             s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
@@ -929,12 +933,13 @@ impl Exporter<'_> {
         if !g.gradient.method.is_classic() && !padded.gradient.fits_ink_tints() {
             return false;
         }
-        let capped = padded.capped;
+        let (capped, straightened) = (padded.capped, padded.gradient.straightens(&g.gradient));
         let paint = padded_paint(g, padded);
         let (Some(paint), Some(path)) = (self.paint(s, &paint, bounds), to_path(s, &kurbo::Shape::to_path(&area.abs(), 0.1))) else {
             return false;
         };
         self.warn_capped(capped);
+        self.warn_straightened(straightened);
         s.set_stroke(None);
         s.set_fill(Some(krilla::paint::Fill { paint, opacity: krilla::num::NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
         s.draw_path(&path);
@@ -950,6 +955,17 @@ impl Exporter<'_> {
                 "gradients that repeat or reflect are exported with at most {} runs of their stops (at most {} stops); they pad past those",
                 vectorcraft_color::gradient::MAX_SPREAD_RUNS,
                 vectorcraft_color::gradient::MAX_SPREAD_STOPS
+            ));
+        }
+    }
+
+    /// Warn when the runs written of a gradient that repeats or reflects mix Smooth midpoints
+    /// Straight ([`vectorcraft_color::Gradient::straightens`]).
+    fn warn_straightened(&mut self, straightened: bool) {
+        if straightened {
+            self.warn(format!(
+                "gradients that repeat or reflect with more than {} Smooth midpoints in all are exported with those between a swatch and another color Straight",
+                vectorcraft_color::gradient::MAX_SMOOTH_MIDPOINTS
             ));
         }
     }

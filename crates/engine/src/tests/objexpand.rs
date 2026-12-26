@@ -1191,6 +1191,35 @@ fn a_spread_gradient_with_more_runs_than_written_stays_a_gradient() {
     }
 }
 
+/// The runs of a gradient expand along the curve of its Smooth midpoints between two swatches even
+/// when they hold more of them (300) than one gradient draws Smooth, side by side or around a turn.
+/// Mixed Straight, they would be about 23 levels lighter.
+#[test]
+fn many_runs_between_two_swatches_expand_along_the_curve() {
+    let stops: Vec<Value> = (0..6)
+        .map(|i| json!({"offset": f64::from((i + 1) / 2) / 3.0, "swatch": if i % 2 == 0 { "Dark" } else { "Light" }, "midpoint": 0.8}))
+        .collect();
+    let level = |s: &Session| {
+        let r = render(s);
+        // Every fourth byte from the first is a pixel's red; rows 40 to 160, columns 30 to 170.
+        let reds: Vec<f64> =
+            (40..160).flat_map(|y| (30..170).map(move |x| (y * 200 + x) * 4)).filter_map(|i| r.pixels.get(i).copied()).map(f64::from).collect();
+        reds.iter().sum::<f64>() / reds.len() as f64
+    };
+    for kind in ["linear", "conic"] {
+        let mut s = session();
+        for (name, color) in [("Dark", "#000000"), ("Light", "#e0e0e0")] {
+            run(&mut s, "swatch.new", json!({"name": name, "color": color, "global": true}));
+        }
+        let gradient = json!({"kind": kind, "spread": "repeat", "repeats": 100, "midpoints": "smooth", "stops": stops});
+        gradient_rect(&mut s, Rect::new(30.0, 40.0, 170.0, 160.0), gradient, false);
+        let before = level(&s);
+        run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+        let after = level(&s);
+        assert!((before - after).abs() < 8.0, "{kind}: {before} became {after}");
+    }
+}
+
 /// Selected type "Hi" at 48 pt, its characters filled with a gradient that repeats 100 times along
 /// a vector `len` pt long.
 fn spread_gradient_type(s: &mut Session, len: f64) -> u64 {

@@ -1288,6 +1288,26 @@ fn spot_inks_follow_a_smooth_midpoint() {
     assert!(two == 2 && many > 6, "{two} and {many} parts");
 }
 
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is written with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let (name, color) = if i.is_multiple_of(2) { ("Gold Ink", GOLD) } else { ("Leaf Ink", LEAF) };
+        GradientStop { midpoint: 0.8, ..spot_stop(f32::from(i) / 3.0, name, color, 1.0) }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let d = spot_gradient_doc_of(Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == crate::scene::SPREAD_STRAIGHTENED), reported, "{repeats}: {:?}", out.warnings);
+    }
+}
+
 #[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.

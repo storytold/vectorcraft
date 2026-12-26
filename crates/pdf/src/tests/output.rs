@@ -430,6 +430,27 @@ fn spot_inks_follow_a_smooth_midpoint() {
     }
 }
 
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is exported with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let offset = f32::from(i) / 3.0;
+        let stop = if i.is_multiple_of(2) { gold_stop(offset, 0.8) } else { GradientStop::new(offset, Color::cmyk(0.5, 0.0, 0.0, 0.0)) };
+        GradientStop { midpoint: 0.8, ..stop }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        let r = export_with_report(&gold_doc(g), &PdfOptions::default()).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{repeats}: {:?}", r.warnings);
+    }
+}
+
 #[test]
 fn perceptual_spot_gradient_stops_keep_their_own_tints() {
     let paper = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));

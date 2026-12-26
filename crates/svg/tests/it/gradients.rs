@@ -112,22 +112,24 @@ fn midpoints_come_back() {
 /// which viewers and our import drop, and the marks after them would count for the wrong stops.
 #[test]
 fn a_smooth_midpoint_between_close_stops_comes_back() {
-    let mut g = black_to_white();
     let stop = |offset: f32, color: Color, midpoint: f32| GradientStop { midpoint, ..GradientStop::new(offset, color) };
-    g.gradient.stops =
-        vec![stop(0.3, Color::BLACK, 0.87), stop(0.302, Color::WHITE, 0.5), stop(0.302, Color::BLACK, 0.5), stop(1.0, Color::WHITE, 0.5)];
-    g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
-    let d = doc_with(|d| {
-        vec![Node::path(
-            d.alloc_id(),
-            shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
-            Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
-        )]
-    });
-    let svg = export(&d, &ExportOptions::default());
-    let read = imported_gradients(&svg);
-    assert_eq!((read[0].midpoints, read[0].stops.len()), (vectorcraft_color::MidpointCurve::Smooth, 4), "{svg}");
-    assert!((read[0].stops[0].midpoint - 0.87).abs() < 1e-6);
+    // The second pair is one step of four decimals apart.
+    for (a, b) in [(0.3, 0.302), (0.3, 0.3001)] {
+        let mut g = black_to_white();
+        g.gradient.stops = vec![stop(a, Color::BLACK, 0.87), stop(b, Color::WHITE, 0.5), stop(b, Color::BLACK, 0.5), stop(1.0, Color::WHITE, 0.5)];
+        g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+        let d = doc_with(|d| {
+            vec![Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+            )]
+        });
+        let svg = export(&d, &ExportOptions::default());
+        let read = imported_gradients(&svg);
+        assert_eq!((read[0].midpoints, read[0].stops.len()), (vectorcraft_color::MidpointCurve::Smooth, 4), "{svg}");
+        assert!((read[0].stops[0].midpoint - 0.87).abs() < 1e-6, "{b}: {:?}", read[0].stops);
+    }
 }
 
 /// A Smooth midpoint is written as the stops along its curve, for other viewers, and reads back as
