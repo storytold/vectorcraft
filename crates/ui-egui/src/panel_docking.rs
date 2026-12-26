@@ -787,13 +787,13 @@ fn check_artcraft_library(app: &VectorcraftApp, panel: &str) -> Result<(), Strin
 }
 
 /// Whether `layout` has the ArtCraft Library panel in front of its group and not minimized, or, in a column collapsed to
-/// icons, in the flyout of the icon `flyout`.
+/// icons, in the open flyout, which shows the panel `flyout`.
 #[cfg(not(target_arch = "wasm32"))]
 fn artcraft_library_shows(layout: &Layout<String>, flyout: Option<&str>) -> bool {
     let id = crate::panels::ARTCRAFT_LIBRARY_ID.to_owned();
     if layout.opens_in_flyout(&id) {
-        // The flyout keeps the name of its icon when another of its tabs is clicked.
-        flyout.and_then(|icon| flyout_tab(layout, icon)).is_some_and(|front| front == id)
+        // The active tab of the group can be another one than the flyout shows.
+        flyout == Some(id.as_str())
     } else {
         layout.panel_state(&id) == PanelState::Front && !group_minimized(layout, &id)
     }

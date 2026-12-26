@@ -403,6 +403,43 @@ fn load_more_adds_the_next_page() {
 }
 
 #[test]
+fn load_more_cancels_placement_when_the_account_changes() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(ALL, numbered(&[entry(&rig.service, "Lake 1")], 0, 2));
+    rig.open_library();
+    rig.see("Load More");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_are_named());
+    rig.jobs_end();
+    let file = rig.service.hold_at(WHOLE);
+    rig.place();
+    rig.see("Downloading...");
+    let before = rig.undo_steps();
+    rig.app.session.begin_interaction("Move").unwrap();
+    file.send(Some((200, png(100, 60)))).unwrap();
+    rig.until(|rig| rig.app.artcraft_account.library.placing_waits());
+
+    // Check the same session without updating the panel's list.
+    rig.service.always(CHECK, ok(json!({"success": true, "logged_in": true, "user": {"user_token": "user_2", "username": "noor"}})));
+    let page = numbered(&[entry(&rig.service, "Field")], 0, 1);
+    rig.service.always(NOORS, page.clone());
+    let library = rig.app.artcraft_account.library.library().unwrap();
+    let checked = library.first_page(&craft::artcraft_account::LibraryView::AllPictures, &CancelToken::new()).unwrap();
+    assert_eq!(checked.account.id, "user_2");
+
+    let next = rig.service.hold_at(NOORS);
+    rig.click("Load More");
+    rig.see("Loading your pictures...");
+    assert_eq!(rig.service.count(MORE), 0);
+    assert!(!rig.says("Downloading..."));
+    assert!(!rig.app.artcraft_account.library.placing_waits());
+    assert!(rig.app.ui.status.contains("was not placed"), "{}", rig.app.ui.status);
+    rig.app.session.cancel_interaction().unwrap();
+    next.send(page).unwrap();
+    rig.see("Field");
+    assert_eq!(rig.undo_steps(), before);
+}
+
+#[test]
 fn a_failed_list_says_what_is_wrong_and_can_be_tried_again() {
     for (reply, says) in
         [(broken(), "Your pictures could not be loaded."), (status(429, json!({"success": false})), "ArtCraft is busy."), (None, "You are offline.")]
@@ -1021,6 +1058,28 @@ fn automation_does_not_open_the_library_from_its_icon() {
     let at = icon(&mut rig);
     rig.click_at(at);
     assert!(rig.library_showing());
+}
+
+#[test]
+fn automation_does_not_open_the_library_from_its_icon_in_a_group_with_another_tab_in_front() {
+    let mut rig = Rig::with_docked_library();
+    rig.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    rig.app.run("window.panel.move", json!({"panel": "layers", "anchor": ARTCRAFT_LIBRARY_ID, "zone": "tab"})).unwrap();
+    let collapse = json!({"action": {"SetIconic": {"panel": "layers", "iconic": true}}});
+    rig.app.run("window.panel.layout", collapse).unwrap();
+    rig.app.ui.open_panel = None;
+    let words = rig.agent_clicks_at("ArtCraft Library");
+    assert!(!rig.library_showing());
+    assert!(!words.iter().any(|word| word.contains("Lake 1")), "{words:?}");
+
+    // The person's own click on the icon does, and the panel stays when automation then moves the pointer.
+    rig.app.ui.open_panel = None;
+    let icon = named(&rig.settle()).into_iter().find(|(label, _)| label == "ArtCraft Library").expect("the icon").1;
+    rig.click_at(icon);
+    rig.see("Lake 1");
+    assert!(rig.library_showing());
+    let words = rig.agent_sends("ui.move", json!({"x": icon.x, "y": icon.y}));
+    assert!(words.iter().any(|word| word.contains("Lake 1")), "{words:?}");
 }
 
 #[test]
