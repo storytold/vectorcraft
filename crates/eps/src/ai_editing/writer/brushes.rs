@@ -36,12 +36,16 @@ const CHUNK: usize = 60;
 /// A brush written as a plug-in object.
 pub(super) struct BrushOut {
     pub brush: Brush,
+    /// The brush the reader makes of it, with its art as the reader reads it.
+    pub read: Brush,
     pub plugin: &'static str,
     pub params: String,
     /// The art its parameters name, as the reader reads it.
     pub art: Option<Node>,
-    /// Its art section to write ([`Writer::brush_blocks`] writes it).
+    /// Its art section still to write ([`Writer::write_brush_art`] writes it).
     section: Option<SectionArt>,
+    /// Its art section as written.
+    text: String,
     /// The colors [`Self::art`] draws with, collected once, when the first path is checked
     /// ([`Writer::shades_as_drawn`]).
     colors: OnceCell<ArtColors>,
@@ -161,8 +165,6 @@ pub(super) struct Brushes {
     left_out: bool,
     /// The art of one of them held more objects than there was room for.
     pub lacked_objects: bool,
-    /// How many objects were written with a brush on their stroke.
-    pub live_written: usize,
     /// The brushes written as the reader reads them, for checking art styles; made once, when
     /// the first style is checked ([`Writer::brushed_style_reads`]).
     read: Option<crate::import::BrushesRead>,
@@ -558,7 +560,8 @@ impl Writer<'_> {
             self.brush_set.sections += 1;
         }
         let section = art.map(|(a, to_section)| (section, a, to_section));
-        Some(BrushOut { brush: b.clone(), plugin, params, art: read_art, section, colors: OnceCell::new(), live: read.live })
+        let (text, colors) = (String::new(), OnceCell::new());
+        Some(BrushOut { brush: b.clone(), read: read.brush, plugin, params, art: read_art, section, text, colors, live: read.live })
     }
 
     /// A brush's art section `name`: `art` written with `to_section` taking the document's space to
@@ -634,7 +637,46 @@ impl Writer<'_> {
         Some(format!("%AI8_BeginBrushPattern\n{}\n{text}%AI8_EndBrushPattern\n", ps::bytes(name.as_bytes())))
     }
 
-    /// The written brush named `name` that a path can be written with live.
+    /// Writes the art section of the written brush at `i`, when it has one that isn't written yet.
+    /// False when the art doesn't fit: the brush is then left out, and no longer written.
+    fn write_brush_art(&mut self, i: usize) -> bool {
+        let Some((name, art, to_section)) = self.brush_set.written[i].section.take() else { return true };
+        let text = self.brush_art_section(&name, &art, to_section);
+        let held = text.is_some();
+        match text {
+            Some(text) => self.brush_set.written[i].text = text,
+            None => {
+                self.brush_set.written.remove(i);
+                self.brush_set.left_out = true;
+            }
+        }
+        held
+    }
+
+    /// The Art brushes on the strokes of `n` that have a paint, hidden ones too, by name.
+    pub(super) fn art_brushes(&self, n: &Node) -> Vec<String> {
+        let named = |i: &AppearanceItem| match i {
+            AppearanceItem::Stroke(s) if !s.paint.is_none() => s.brush.clone().filter(|name| self.art_brush(name)),
+            _ => None,
+        };
+        n.appearance.items.iter().filter_map(named).collect()
+    }
+
+    /// Is the art of all the Art brushes on type `n` ([`Self::art_brushes`]) in the file? What isn't
+    /// written yet is written here, before the type: type whose brush [`Self::brush_blocks`] left out
+    /// would open without it. A brush whose art doesn't fit is left out now, which is no art of the
+    /// document left out: the type's outlines hold it.
+    pub(super) fn brush_art_held(&mut self, n: &Node) -> bool {
+        self.art_brushes(n).iter().all(|name| {
+            let Some(i) = self.brush_set.written.iter().position(|b| b.live && b.brush.name == *name) else { return false };
+            let counted = (self.left_out, self.replaced);
+            let held = self.write_brush_art(i);
+            (self.left_out, self.replaced) = counted;
+            held
+        })
+    }
+
+    /// The written brush named `name` that a path or type can be written with live.
     pub(super) fn live_brush(&self, name: &str) -> Option<&BrushOut> {
         self.brush_set.written.iter().find(|b| b.live && b.brush.name == name)
     }
@@ -738,23 +780,18 @@ impl Writer<'_> {
     /// out.
     pub(in crate::ai_editing) fn brush_blocks(&mut self) -> (String, String) {
         let stored = self.doc.unknown.contains_key(vectorcraft_brush::DOC_KEY);
-        if !stored && self.brush_set.live_written == 0 {
+        if !stored && !self.styles.brush_used() {
             return (String::new(), String::new());
         }
         self.brush_set();
-        // The art is written now that the file holds it, after the layers' objects. A brush whose art
-        // doesn't fit is left out; a path written with it on its stroke opens as its drawn look.
-        let mut sections = String::new();
-        for mut b in std::mem::take(&mut self.brush_set.written) {
-            if let Some((name, art, to_section)) = b.section.take() {
-                let Some(text) = self.brush_art_section(&name, &art, to_section) else {
-                    self.brush_set.left_out = true;
-                    continue;
-                };
-                sections.push_str(&text);
-            }
-            self.brush_set.written.push(b);
+        // The art is written now that the file holds it, after the layers' objects, but for that of the
+        // brushes on type ([`Self::brush_art_held`]). A brush whose art doesn't fit is left out; a path
+        // written with it on its stroke opens as its drawn look.
+        let mut i = 0;
+        while i < self.brush_set.written.len() {
+            i += usize::from(self.write_brush_art(i));
         }
+        let sections: String = self.brush_set.written.iter().map(|b| b.text.as_str()).collect();
         if self.brush_set.left_out {
             self.warn(BRUSHES);
         }

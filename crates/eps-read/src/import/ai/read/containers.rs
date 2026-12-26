@@ -3,7 +3,7 @@ use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, PATHS_MASK_LEFT_OUT};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::types::{
     AddedParts, BlendArt, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_NODES, MAX_TAGS, PartState, PendingEnvelope, SetFor, UNSET_BLACK,
     default_black, settle_black,
@@ -1750,7 +1750,8 @@ impl<'a> Reader<'a> {
         // theirs hold no other such object, so this goes no deeper.
         let look = self.warped_slots.get(&id).and_then(|i| self.warped_type.get(*i)).map(|w| &w.look).or_else(|| self.masked_looks.get(&id));
         let look = look.map_or(0, |look| self.copy_weight(look, 1));
-        let dashed = self.dashed_type.iter().filter(|_| self.dashed_type.len() < self.dash_checks).find(|d| d.slot == id);
+        let room = check_left_for(&self.dashed_type, 0, self.dash_checks);
+        let dashed = self.dashed_type.iter().find(|d| room && d.brushed == 0 && d.slot == id);
         // The style is on a node with the slot's own id: what is beside it counts here already.
         let styled = dashed.map_or(0, |d| copy_weight(&d.styled, 1, &|_| 0));
         [painted, name, look, styled].into_iter().fold(frame, usize::saturating_add)
@@ -1825,17 +1826,18 @@ impl<'a> Reader<'a> {
             self.warped_type.push(WarpedLook { slot, look, left_out: None });
         }
         // Each copy of type with dashes aligned to corners is over its copy of the look, and as many wait as
-        // there are checks left, as in [`Self::style_marker`].
-        let room = self.dash_checks.saturating_sub(self.dashed_type.len());
-        let copies_of = |id: &NodeId| ids.get(id).into_iter().flatten().copied();
-        let dashed: Vec<DashedLook> = self
-            .dashed_type
-            .iter()
-            .flat_map(|d| copies_of(&d.slot).zip(copies_of(&d.look)).map(move |(slot, look)| (d, slot, look)))
+        // there are checks left, as in [`Self::style_marker`]. A copy of type with an Art brush keeps its look.
+        let waiting = || self.dashed_type.iter().filter(|d| d.brushed == 0);
+        let room = self.dash_checks.saturating_sub(waiting().count());
+        let copies_of = |id: NodeId| ids.get(&id).into_iter().flatten().copied();
+        let dashed: Vec<DashedLook> = waiting()
+            .filter_map(|d| Some((d, d.look?)))
+            .flat_map(|(d, look)| copies_of(d.slot).zip(copies_of(look)).map(move |(slot, look)| (d, slot, look)))
             .map(|(d, slot, look)| {
                 let mut styled = Node::clone(&d.styled);
                 styled.id = slot;
-                DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled: Arc::new(styled) }
+                let (look, styled) = (Some(look), Arc::new(styled));
+                DashedLook { slot, look, characters: d.characters, style: d.style.clone(), styled, brushed: 0 }
             })
             .take(room)
             .collect();
@@ -2046,7 +2048,7 @@ impl<'a> Reader<'a> {
                 // its own knockout and lock, as the group has no state of its own.
                 let styled = match all {
                     [look, object] if !clip && object.visible => {
-                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (look.id, object.id)).map(|d| d.slot)
+                        self.dashed_type.last().filter(|d| (d.look, d.slot) == (Some(look.id), object.id)).map(|d| d.slot)
                     }
                     _ => None,
                 };
@@ -2799,7 +2801,7 @@ impl<'a> Reader<'a> {
         (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
         super::perspective::take_plane(&mut envelope, drawn);
         let layer = self.doc.alloc_id();
-        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+        let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[] };
         let mut shown = envelope.clone();
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
@@ -4484,7 +4486,8 @@ mod tests {
         let (text, other) = (clipping.id, beside.id);
         let drawn = Node::path(reader.doc.alloc_id(), square.clone(), Default::default());
         let styled = Arc::new(clipping.clone());
-        reader.dashed_type.push(DashedLook { slot: text, look: drawn.id, characters: true, style: "Dashed".into(), styled });
+        let look = Some(drawn.id);
+        reader.dashed_type.push(DashedLook { slot: text, look, characters: true, style: "Dashed".into(), styled, brushed: 0 });
         let clipped = Node::group(reader.doc.alloc_id(), vec![Arc::new(clipping), Arc::new(drawn)]);
         reader.type_clips.insert(clipped.id, text);
         reader.text_looks.insert(clipped.id, text);
@@ -4533,7 +4536,7 @@ mod tests {
             assert!(held != NodeId(902) && reader.masked_looks.contains_key(&held), "{i}");
             assert_eq!(reader.text_looks.get(&group.id), Some(&text), "{i}");
             let dashed: Vec<_> = reader.dashed_type.iter().filter(|d| d.slot == text).map(|d| (d.look, d.styled.id)).collect();
-            assert_eq!(dashed, [(group.children().unwrap()[1].id, text)], "{i}");
+            assert_eq!(dashed, [(Some(group.children().unwrap()[1].id), text)], "{i}");
         }
         assert_eq!((reader.warped_type.len(), reader.masked_looks.len(), reader.dashed_type.len()), (3, 3, 3));
     }
@@ -4550,7 +4553,7 @@ mod tests {
         let mut text = Node::group(reader.doc.alloc_id(), vec![]);
         text.name = Some(format!("{}0:0", super::super::document::TEXT_SLOT));
         let styled = Arc::new(text.clone());
-        reader.dashed_type.push(DashedLook { slot: text.id, look: look.id, characters: true, style: "Dashed".into(), styled });
+        reader.dashed_type.push(DashedLook { slot: text.id, look: Some(look.id), characters: true, style: "Dashed".into(), styled, brushed: 0 });
         let slot = text.id;
         let typed = Node::group(reader.doc.alloc_id(), vec![Arc::new(look), Arc::new(text)]);
         reader.text_looks.insert(typed.id, slot);
@@ -4572,8 +4575,8 @@ mod tests {
             let [look, text] = typed.children().unwrap().as_slice() else { panic!("{typed:#?}") };
             assert!(reader.masked_looks.contains_key(&leaf.id), "{i}");
             assert_eq!(reader.text_looks.get(&typed.id), Some(&text.id), "{i}");
-            let dashed: Vec<NodeId> = reader.dashed_type.iter().filter(|d| d.slot == text.id).map(|d| d.look).collect();
-            assert_eq!(dashed, [look.id], "{i}");
+            let dashed: Vec<Option<NodeId>> = reader.dashed_type.iter().filter(|d| d.slot == text.id).map(|d| d.look).collect();
+            assert_eq!(dashed, [Some(look.id)], "{i}");
         }
         assert_eq!((reader.masked_looks.len(), reader.dashed_type.len(), reader.text_looks.len()), (3, 3, 3));
         let ids: HashSet<NodeId> = reader.masked_looks.values().map(|n| n.id).collect();

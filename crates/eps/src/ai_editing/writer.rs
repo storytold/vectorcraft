@@ -78,7 +78,7 @@ pub(super) use images::{
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, GRADIENTS_UNDONE, MAX_NAME,
-    MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, free_gradient_name, written_name,
+    MAX_TILE_CHECKS, SCANNED_DEFINITIONS, STOP_LINKS, SWATCH_PLACEMENT, TILE_CHECK_LIMIT, TILES_WRITTEN, free_gradient_name, written_name,
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
@@ -101,7 +101,7 @@ pub(super) const PATTERN_DETAIL: &str =
     "pattern fills whose tiles would take the editing data for other apps past 10,000,000 objects and points are written there as one color";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, point type of only white space, other type of only white space that has a painted frame or path, an underline, a strikethrough, a tab leader or a list marker, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas, or whose fills, strokes or effects an art style doesn't hold (patterns that can't be written as patterns or placed, lie at more than one place or are moved by an effect, Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose art doesn't bend along a path, is too thin or too hidden to compare or is more than the reader draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -231,9 +231,8 @@ struct Charges {
     /// definitions written.
     links: usize,
     kept_links: usize,
-    /// The same for the objects written with a brush on their stroke.
-    brushed: usize,
-    kept_brushed: usize,
+    /// The objects written with a style ([`styles::Styles::used`]).
+    styled: usize,
     /// The reader's work comparing the colors of brushed paths ([`brushes::Brushes::compared`]), and
     /// that for the paths in the definitions written.
     compared: usize,
@@ -425,8 +424,6 @@ pub(super) struct Writer<'a> {
     definition_tile_work: usize,
     /// The objects in those definitions written with the graphic style they are linked to.
     definition_links: usize,
-    /// The objects in those definitions written with a brush on their stroke.
-    definition_brushed: usize,
     /// The reader's work comparing the colors of the brushed paths in those definitions.
     definition_compared: usize,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
@@ -663,6 +660,13 @@ pub(super) struct Writer<'a> {
     /// How many more envelopes and images with a Warp or Transforms may be written live: as many as
     /// the reader checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
+    /// How many more strokes of type with an Art brush may be written live, and how much more brush
+    /// art they may draw: what the reader has for one file ([`crate::import::MAX_BRUSHED_TYPE`],
+    /// [`crate::import::MAX_BRUSHED_ART`]).
+    art_left: (usize, usize),
+    /// How many more bytes of text the reader may lay out to find what the frames of threads with an
+    /// Art brush show ([`crate::import::MAX_FLOWED_TEXT`]).
+    flow_left: usize,
     /// How many more objects with a Transform that makes copies may be written live, and how much
     /// those may hold: as much as the reader checks in one file.
     copies_left: crate::import::CopyChecks,
@@ -850,6 +854,8 @@ impl<'a> Writer<'a> {
             mesh_order: vec![],
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            art_left: (crate::import::MAX_BRUSHED_TYPE, crate::import::MAX_BRUSHED_ART),
+            flow_left: crate::import::MAX_FLOWED_TEXT,
             copies_left: crate::import::CopyChecks::ALL,
             copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
             objects: 0,
@@ -887,7 +893,6 @@ impl<'a> Writer<'a> {
             shortfalls: 0,
             definition_objects: 0,
             definition_links: 0,
-            definition_brushed: 0,
             definition_compared: 0,
             definition_checks: 0,
             drawn_warps: 0,
@@ -1024,8 +1029,7 @@ impl<'a> Writer<'a> {
             depth_refusals: self.depth_refusals,
             links: self.styles.links_written,
             kept_links: self.definition_links,
-            brushed: self.brush_set.live_written,
-            kept_brushed: self.definition_brushed,
+            styled: self.styles.used(),
             compared: self.brush_set.compared(),
             kept_compared: self.definition_compared,
             checks_left: self.checks_left,
@@ -1106,7 +1110,7 @@ impl<'a> Writer<'a> {
         self.definition_tile_work = c.kept_tile_work + (c.tile_work - self.tile_work.left());
         self.definition_copied_anchors = c.kept_copied_anchors + (self.copied_anchors - c.copied_anchors);
         self.definition_links = c.kept_links + (self.styles.links_written - c.links);
-        self.definition_brushed = c.kept_brushed + (self.brush_set.live_written - c.brushed);
+        self.styles.keep_uses(c.styled);
         self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
@@ -1123,7 +1127,7 @@ impl<'a> Writer<'a> {
 
     /// Art written since `c` as `lines` is not used: the objects, symbol art, pattern tiles and
     /// anchors of copies charged since, the mesh patches and piece stops its gradients used, the
-    /// objects counted as written with their graphic style or a brush, the reader's work comparing the
+    /// objects counted as written with a style, the reader's work comparing the
     /// colors of brushed paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`],
     /// [`Self::copies_left`]), and the document's own meshes ([`Self::own_meshes`]) are given back,
     /// except those of the definitions written since, and the images `lines` marks are emptied (the
@@ -1138,7 +1142,7 @@ impl<'a> Writer<'a> {
         self.tile_work.give_back(c.tile_work - (self.definition_tile_work - c.kept_tile_work));
         self.copied_anchors = c.copied_anchors + (self.definition_copied_anchors - c.kept_copied_anchors);
         self.styles.links_written = c.links + (self.definition_links - c.kept_links);
-        self.brush_set.live_written = c.brushed + (self.definition_brushed - c.kept_brushed);
+        self.styles.take_back_uses(c.styled);
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);

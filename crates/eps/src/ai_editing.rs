@@ -183,7 +183,11 @@
 //!   follows with its pixels, or as a placed file with its link.
 //!   Type on the layers with fills, strokes or live effects of its own, or linked to a graphic
 //!   style, is written the same way: its outlines as the drawn look, then its text object on `%_`
-//!   lines. The styles are written in a non-printing block after the symbols
+//!   lines. The style holds its gradients, on fills and within strokes (`1 Bb`), as linear and radial
+//!   ones, which the reader places as the drawn look has them, by their names. It holds the patterns
+//!   of type (`p`, `P` for a stroke) by the names of their definitions, each with its matrix, which
+//!   places a pattern that the drawn look doesn't have.
+//!   The styles are written in a non-printing block after the symbols
 //!   (`%AI9_BeginArtStyles`, each `/KnownStyle :` with its name and a filter tree: a chain of the
 //!   stack of fills and strokes with the contents among them, the effects and the blend filter; an
 //!   effect's or a brush's filter names the plug-in that draws it, `/PluginFileName` and `/Title`), the
@@ -205,8 +209,10 @@
 //!   the art's bounds and the art, or the art alone when it has no width or height), when the
 //!   document has brushes of its own or an object is written with one.
 //!   A path or compound path with a brush the reader reads live is written with an art style whose
-//!   stroke is the brush's filter (`writer::brushes`). A brush is written only when the reader reads
-//!   it back with its settings.
+//!   stroke is the brush's filter (`writer::brushes`), and so is type on the layers, with an
+//!   Art brush where the reader finds that the type draws as its drawn look
+//!   ([`crate::import::draws_as_look`]). A brush is written only when the reader reads it back with
+//!   its settings.
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;

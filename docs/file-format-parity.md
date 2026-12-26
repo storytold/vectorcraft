@@ -245,7 +245,7 @@ private editing data. VectorCraft:
   This holds for objects on the layers and in opacity masks' art, the masks' art in a symbol's art and in a pattern's tile
   included; a symbol's or a pattern's other objects are written as described next. Type on the layers with fills, strokes
   or live effects of its own, above or below its characters, is written the same way and stays type: its outlines are the drawn look, and its text
-  object names the style, which holds solid fills and strokes with their opacity, blending mode and effects, and the effects
+  object names the style, which holds solid, linear gradient, radial gradient and pattern fills and strokes with their opacity, blending mode and effects, and the effects
   above and Transform, Free Distort, Pucker & Bloat, Twist, Zig Zag and Gaussian Blur. An embedded or linked image whose
   only effects are Drop Shadow, Inner Glow, Outer Glow, Feather and Gaussian Blur, one or several, keeps them with its
   link, opacity mask, color and transparency: its drawn look is the image without them. So does one with
@@ -276,13 +276,14 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
-  with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
-  on its stroke; other brushed strokes are
-  written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on
-  its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
-  brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
-  drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
+  out with a warning; no brush is written on a large canvas. Type on the layers and a path or compound path with a
+  Calligraphic brush, or with an Art brush whose art bends along the path and that doesn't scale its art
+  proportionately, keeps the brush on its stroke (an Art brush on type, where the type draws as its drawn look; the
+  reader makes the same comparison, for at most 256 such strokes and 250,000 objects and anchors of brush art in a
+  file); other brushed strokes are written as their brush's art. A document that uses a new document's brushes writes
+  none until a path or type keeps one on its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle brushes. Blends
+  are written live: their key objects, their spine when they have one of their own, their steps drawn, and their
+  spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
   lays out the same steps. Key objects can be point type, area type and type on a path, alone, in groups or blended
   with paths, and open as type. Blends with easing, a color shift, start points, Fill to Stroke as Rings, or Blend
@@ -413,8 +414,16 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
-  brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
+  is in perspective, a graph, an envelope, an opacity mask, a symbol or on a large canvas or whose fills, strokes or effects an art style doesn't hold (patterns
+  that can't be written as patterns or placed, lie at more than one place or are moved by an effect,
+  Scatter, Pattern and Bristle brushes, brushes the document doesn't have, Calligraphic and Art brushes the Brushes panel
+  is written without or that a stroke has other settings for, Art brushes that scale their art proportionately, whose
+  art doesn't bend along a path, is too thin or too hidden to compare with the drawn look or is more than the reader
+  draws, or that are on type with effects, gradients, patterns, dashes, arrowheads, width profiles
+  the brush follows and alignments inside or outside the path on brushed strokes, dashes aligned to corners, Warps, gradients on strokes in version 14 and 15 data, and gradients that are freeform or
+  contour gradients, have no stops, more than 256 stops or no length, repeat, reflect, run along or across a stroke, paint
+  a stroke and another fill or stroke, lie at more than one place, are moved by an effect or are hidden and placed by hand
+  among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
   than 256 stops or without extent as their average color, each with a warning. A freeform gradient is written as a

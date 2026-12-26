@@ -1047,8 +1047,8 @@ struct Reader<'a> {
     warped_type: Vec<super::envelope::WarpedLook>,
     /// The place of each of `warped_type`, by its slot's id.
     warped_slots: HashMap<NodeId, usize>,
-    /// The text objects whose style has dashes aligned to corners, no more than there were checks
-    /// left for ([`super::envelope::WarpedType::settle_dashed`]).
+    /// The text objects whose style has dashes aligned to corners or an Art brush, no more than there
+    /// were checks left for ([`super::envelope::WarpedType::settle_dashed`]).
     dashed_type: Vec<super::envelope::DashedLook>,
     /// The drawn looks of objects that came in with their appearance in the art of opacity masks, by the
     /// objects' ids ([`super::envelope::WarpedType::settle_masked`]). None holds an object of these or a
