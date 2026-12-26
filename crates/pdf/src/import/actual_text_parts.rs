@@ -219,7 +219,8 @@ fn drawn_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start]) -> Option<Vec<(u
     // line.
     let (mut opens, mut hyphen) = (true, false);
     for (i, (mark, start)) in marks.iter().zip(starts).enumerate() {
-        if at >= ink_end && !mark.space() {
+        // Spaces may come after the last letter, also past the stroke over that letter, which is blank.
+        if at >= ink_end && !mark.space() && !mark.blank {
             break;
         }
         if i > 0 && *start != Start::No {
@@ -538,6 +539,8 @@ mod tests {
         assert_eq!(parts("ab", &styles, &[]), want(&[(0, "a"), (2, "b")]));
         // At the end of the text, and at its start after a space that shows nothing.
         assert_eq!(parts("a ", &styles[..2], &[]), want(&[(0, "a"), (1, " ")]));
+        // Also where the letter's own stroke, which is blank, is drawn before it.
+        assert_eq!(parts("a ", &[(Line, "a"), (No, ""), (Along, " ")], &[1]), want(&[(0, "a"), (2, " ")]));
         assert_eq!(parts("  b", &[(Line, " "), (Along, " "), (Along, "b")], &[0]), want(&[(0, " "), (1, " "), (2, "b")]));
         // Glyphs that draw something else share the words without it.
         assert_eq!(parts("one two", &[(Line, "x"), (Along, " "), (Along, "x")], &[]), want(&[(0, "one "), (2, "two")]));
