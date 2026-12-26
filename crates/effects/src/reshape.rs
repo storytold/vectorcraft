@@ -3401,9 +3401,10 @@ impl Typed {
 
 /// Counts the characters that outlining art outlines, before the live objects in it are made: the type
 /// in a Repeat once for each instance, the longest of its sources when an instance draws one of them,
-/// the type in a blend once more for each step, whose two keys give it the longer of theirs, and that in
-/// a member of an Intertwine once more for each area where it is raised. The type in opacity masks
-/// counts where evaluation outlines it ([`MovingMasks`]).
+/// the type in a blend once more for each step, in which the nearer key gives it its type, a member that
+/// blends to several counted for each of them, and that in a member of an Intertwine once more for each
+/// area where it is raised. The type in opacity masks counts where evaluation outlines it
+/// ([`MovingMasks`]).
 struct TypeCount<'a> {
     doc: Option<&'a Document>,
     /// Is the type in the art of every symbol instance outlined too? Where it is not, only that of an
@@ -3418,8 +3419,11 @@ struct TypeCount<'a> {
     /// `None` when something in it added nothing for the symbols around it: under others it can hold
     /// more.
     seen: HashMap<(&'a str, usize, bool, Option<MovingMasks>), Option<Typed>>,
-    /// The instances of each Repeat counted so far, and the steps between the keys of each blend.
+    /// The instances of each Repeat counted so far, and for each pair of keys of each blend the steps
+    /// that are nearer each ([`vectorcraft_doc::blend::blend_steps_by_key`]).
     copies: HashMap<*const Node, Vec<usize>>,
+    /// While the keys of a blend are counted, what is known of each object in them.
+    held: Option<HashMap<*const Node, Held>>,
     /// How many instances added nothing for the symbols around the one they are in.
     cut: usize,
     /// How many objects and bytes of type the symbols held that were counted again, up to
@@ -3431,7 +3435,7 @@ impl<'a> TypeCount<'a> {
     /// With `effects`, geometry effects apply to the art counted.
     fn new(doc: Option<&'a Document>, symbols: bool, effects: bool) -> Self {
         let masks = effects.then(|| MovingMasks { effects, ..Default::default() });
-        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new(), copies: HashMap::new(), cut: 0, recounted: 0 }
+        Self { doc, symbols, masks, shown: Vec::new(), seen: HashMap::new(), copies: HashMap::new(), held: None, cut: 0, recounted: 0 }
     }
 
     /// The characters in `n`, [`Typed::MAX`] when symbols that hold each other are counted again too
@@ -3474,6 +3478,10 @@ impl<'a> TypeCount<'a> {
             _ => self.members(n),
         };
         (self.masks, self.symbols) = (around, symbols);
+        if let Some(held) = &mut self.held {
+            let held = held.entry(std::ptr::from_ref(n)).or_default();
+            held.own = held.own.most(own);
+        }
         (mask, own)
     }
 
@@ -3528,6 +3536,10 @@ impl<'a> TypeCount<'a> {
             let painted = usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some());
             let masked = painted + usize::from(paint.background.is_some()) + usize::from(matches!(clip.kind, NodeKind::Text(_)));
             let (mask, own) = self.parts(clip);
+            if let Some(held) = self.held.as_mut().and_then(|held| held.get_mut(&std::ptr::from_ref::<Node>(clip))) {
+                held.fill |= paint.fill.is_some();
+                held.stroke |= paint.stroke.is_some();
+            }
             return mask.times(masked).plus(own.times(1 + painted)).plus(self.of_all(clipped));
         }
         self.of_all(children)
@@ -3580,17 +3592,63 @@ impl<'a> TypeCount<'a> {
     /// keeps them.
     fn of_blend(&mut self, n: &'a Node, keys: &'a [Arc<Node>], spec: &BlendSpec) -> Typed {
         self.masks = self.masks.map(|masks| MovingMasks { steps: true, ..masks });
-        let counts: Vec<(Typed, Typed)> = keys.iter().map(|key| self.parts(key)).collect();
-        let all = counts.iter().fold(Typed::default(), |all, (mask, own)| all.plus(*mask).plus(*own));
+        let around = self.held.replace(HashMap::new());
+        let all = self.of_all(keys);
+        let held = std::mem::replace(&mut self.held, around).unwrap_or_default();
         if all == Typed::default() {
             return all;
         }
-        let steps = self.copies_of(n, || vectorcraft_doc::blend::blend_steps(keys, spec));
-        steps.iter().zip(counts.windows(2)).fold(all, |all, (steps, pair)| {
-            let each = pair.iter().fold(Typed::default(), |most, (_, own)| most.most(*own));
-            all.plus(each.times(*steps))
+        let steps = self.copies_of(n, || vectorcraft_doc::blend::blend_steps_by_key(keys, spec).into_flattened());
+        steps.chunks_exact(2).zip(keys.windows(2)).fold(all, |all, (steps, pair)| match (steps, pair) {
+            (&[near_a, near_b], [a, b]) if (near_a, near_b) != (0, 0) => {
+                let [from_a, from_b] = typed_in_step(a, b, &held);
+                all.plus(from_a.times(near_a)).plus(from_b.times(near_b))
+            }
+            _ => all,
         })
     }
+}
+
+/// What [`TypeCount`] knows of an object in a key of a blend.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    /// The characters in it without its opacity mask: the most, for one that is there more than once.
+    own: Typed,
+    /// Does an envelope bend copies of it with the fill and the stroke that it paints as a clipping path?
+    fill: bool,
+    stroke: bool,
+}
+
+/// The characters in a blend step between `a` and `b` that takes its type from `a`, and in one that
+/// takes it from `b`, where `held` tells of the objects in the keys. Where the two blend member by
+/// member, the step draws a member for each pair, so one that blends to several counts for each of them,
+/// and one with no counterpart counts whichever the step takes the others from
+/// ([`vectorcraft_doc::blend::member_pairs_of`]). The step can take the effects of either object, and
+/// effects outline the type of a symbol instance, so an object with instances that may not be outlined
+/// yet counts at least as much as the one it blends with. A step can have the fill of one clipping path
+/// and the stroke of the other.
+fn typed_in_step(a: &Node, b: &Node, held: &HashMap<*const Node, Held>) -> [Typed; 2] {
+    let [x, y] = [a, b].map(|n| held.get(&std::ptr::from_ref(n)).copied().unwrap_or_default());
+    if x.own.plus(y.own) == Typed::default() {
+        return [Typed::default(); 2];
+    }
+    let copies = 1 + usize::from(x.fill || y.fill) + usize::from(x.stroke || y.stroke);
+    let [from_a, from_b] = match vectorcraft_doc::blend::member_pairs_of(a, b) {
+        Some(pairs) => pairs.into_iter().fold([Typed::default(); 2], |[from_a, from_b], pair| {
+            let [x, y] = match pair {
+                (Some(x), Some(y)) => typed_in_step(x, y, held),
+                (Some(lone), None) | (None, Some(lone)) => typed_in_step(lone, lone, held),
+                (None, None) => return [from_a, from_b],
+            };
+            [from_a.plus(x), from_b.plus(y)]
+        }),
+        None => [(a, x, y), (b, y, x)].map(|(n, this, other)| {
+            // An instance that counts already is outlined whatever effects the step takes.
+            let counted = matches!(n.kind, NodeKind::SymbolInstance { .. }) && this.own != Typed::default();
+            if !counted && crate::placed::holds_instance(n) { other.own } else { Typed::default() }
+        }),
+    };
+    [x.own.most(from_a).times(copies), y.own.most(from_b).times(copies)]
 }
 
 thread_local! {
@@ -12183,6 +12241,70 @@ mod type_count_tests {
         (*rows, *cols) = (2, 5);
         let grid = Node::new(NodeId(3), NodeKind::Repeat(grid));
         assert_eq!(TypeCount::new(Some(&doc), true, false).count(&grid), Typed { art: 50, masks: 0 });
+    }
+
+    /// A step of a blend of groups draws a member for each pair of theirs, so type that blends to several
+    /// paths counts for each of them, and type with no counterpart counts beside the type of the other
+    /// group. A group and a clip group do not pair, so a step has the type of one of them.
+    #[test]
+    fn a_blend_counts_the_members_that_each_step_draws() {
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let text = |count: usize| {
+            let text = TextObject::point(Point::ZERO, &"x".repeat(count), Default::default());
+            Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))
+        };
+        let path = |i: u32| {
+            let x = f64::from(i) * 20.0;
+            Arc::new(Node::path(NodeId(3), shapes::rectangle(Rect::new(x, 50.0, x + 10.0, 60.0)), Appearance::default_art()))
+        };
+        let paths = || Node::group(NodeId(4), (0..10).map(path).collect());
+        let nested = |n: Node| Node::group(NodeId(5), vec![Arc::new(n)]);
+        let one = || Node::group(NodeId(6), vec![text(100)]);
+        let mut clipped = paths();
+        if let NodeKind::Group { clip, .. } = &mut clipped.kind {
+            *clip = true;
+        }
+        let spec = || BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        // The first of three steps is nearer the first key. The others take their type from the second.
+        let cases = [
+            ("type and ten paths", one(), paths(), 1100),
+            ("ten paths and type", paths(), one(), 2100),
+            ("groups in groups", nested(one()), nested(paths()), 1100),
+            ("a clip group", one(), clipped, 200),
+            ("type with no counterpart", nested(one()), Node::group(NodeId(8), vec![path(0), text(9)]), 236),
+        ];
+        for (what, a, b, art) in cases {
+            let children = vec![Arc::new(a), Arc::new(b)];
+            let drawn: usize = vectorcraft_doc::blend::blend_expand(&children, &spec()).iter().map(characters).sum();
+            assert_eq!(drawn, art, "{what}: the characters in the keys and the steps");
+            let blend = Node::new(NodeId(9), NodeKind::Blend { children, spec: Box::new(spec()) });
+            assert_eq!(TypeCount::new(None, true, false).count(&blend), Typed { art, masks: 0 }, "{what}");
+        }
+        // An envelope bends clipping type as the region, the fill and the stroke. The first step has the
+        // type of the first key and a stroke that grows to that of the second.
+        let clipping = |stroked: bool| {
+            let mut type_ = Arc::unwrap_or_clone(text(10));
+            let NodeKind::Text(t) = &mut type_.kind else { panic!("type") };
+            for run in &mut t.runs {
+                run.style.fill = Paint::solid(Color::BLACK);
+                run.style.stroke = if stroked { Paint::solid(Color::BLACK) } else { Paint::None };
+                run.style.stroke_width = 1.0;
+            }
+            Arc::new(Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(type_), path(0)], clip: true }))
+        };
+        let blend = Node::new(NodeId(9), NodeKind::Blend { children: vec![clipping(false), clipping(true)], spec: Box::new(spec()) });
+        let mut bent = TypeCount::new(None, true, false);
+        bent.masks = Some(MovingMasks { bends: true, ..Default::default() });
+        assert_eq!(bent.count(&blend), Typed { art: 20 + 30 + 3 * 30, masks: 0 });
+        // Only the effect of the second instance outlines the type of the symbol, and each step can take it.
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(symbol("Words", 100, &[]));
+        let mut offset = Arc::unwrap_or_clone(instance("Words"));
+        let effect = Effect { id: "path.offsetPath".into(), params: serde_json::json!({ "offset": 1 }), visible: true };
+        offset.appearance.effects.push(effect);
+        let blend = Node::new(NodeId(9), NodeKind::Blend { children: vec![instance("Words"), Arc::new(offset)], spec: Box::new(spec()) });
+        assert_eq!(TypeCount::new(Some(&doc), false, true).count(&blend), Typed { art: 100 + 3 * 100, masks: 0 });
     }
 
     /// Symbols that all hold each other draw their art in every order, too often to count each.

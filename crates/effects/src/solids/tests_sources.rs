@@ -1544,6 +1544,12 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
     let offset = |n: Node| with(n, "path.offsetPath", json!({"offset": 1}));
     let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
     let blended = NodeKind::Blend { children: vec![Arc::new(text(63, 10.0)), Arc::new(text(64, 60.0))], spec: Box::new(spec) };
+    // The first of the three steps draws the type once for each of the ten paths.
+    let paths = (0..10).map(|i| Arc::new(rect(90 + i, 20.0 * i as f64, 50.0, 20.0 * i as f64 + 10.0, 60.0, 0.0))).collect();
+    let shared = NodeKind::Blend {
+        children: vec![Arc::new(Node::group(NodeId(88), vec![Arc::new(text(63, 10.0))])), Arc::new(Node::group(NodeId(89), paths))],
+        spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() }),
+    };
     let mask = || masked(65, text(66, 10.0));
     // Beside live art, the nested instance is drawn on its own plane first.
     let beside = Node::group(NodeId(69), vec![Arc::new(blend(80, 1)), Arc::new(instances_on_planes("Masked", 1))]);
@@ -1566,6 +1572,7 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
         ("a mask in an Intertwine with an effect", offset(woven(mask())), false, 200),
         ("a mask in a nested instance in perspective", beside, false, 100),
         ("a blend", Node::new(NodeId(68), blended), false, 500),
+        ("an envelope around a blend of type to ten paths", envelope(Node::new(NodeId(68), shared)), false, 1100),
     ];
     for (what, member, offset, characters) in cases {
         let (fits, used, size, typed) = drawn(&member, offset, 100_000);

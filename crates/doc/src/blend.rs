@@ -7630,6 +7630,18 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
     StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
 }
 
+/// How many of the steps ([`blend_steps`]) between each pair of keys are nearer the first key in shape,
+/// and how many are not. The type of a step and what it copies come from that key ([`Lerp::at_eased`]).
+pub fn blend_steps_by_key(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<[usize; 2]> {
+    let rail = Rail::new(keys, spec);
+    let steps = StepCount::default().blend(keys, spec, rail.as_ref(), |_, _| ()).0;
+    let by_key = |n: usize| {
+        let first = (1..=n).filter(|&j| step_position(spec, rail.is_some(), j, n).0 < 0.5).count();
+        [first, n - first]
+    };
+    steps.into_iter().map(by_key).collect()
+}
+
 /// The steps a blend makes ([`blend_steps`]), with what counting them prepared, so drawing them
 /// ([`blend_expand_with`]) does not turn the keys' strokes again.
 pub(crate) struct CountedBlend {
