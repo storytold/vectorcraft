@@ -170,11 +170,7 @@ fn expanding_type_keeps_the_stroke_boundary_after_removing_its_row_shadow() {
 fn type_row_raster_effects_stroke_the_boundary_of_overlapping_glyph_contours() {
     let _adding = crate::tests_fontchange::adding_fonts();
     install_overlapping_glyph_font();
-    let style = CharStyle {
-        font_family: OVERLAPPING_GLYPH_FAMILY.into(),
-        fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)),
-        ..Default::default()
-    };
+    let style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
     let shadow = vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),
         params: serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),

@@ -381,8 +381,14 @@ impl Node {
             })
         };
         let (fill, stroke) = (part(true), part(false));
-        let background =
-            self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
+        let background = self
+            .type_path_shape()
+            .filter(|frame| {
+                self.visible
+                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i))
+                        || frame.appearance.effects.iter().any(crate::Effect::paints_without_input))
+            })
+            .map(|mut frame| {
                 if !self.effects_on_pieces().is_empty() {
                     let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
                     outer.take_effects_on_pieces(self);

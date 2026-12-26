@@ -1511,9 +1511,7 @@ fn collect_glyph_outlines<E>(
     };
     // Ruby (furigana) glyphs are painted with their base text's run, as the renderer paints them.
     for g in layout.glyphs.iter().chain(&layout.ruby) {
-        let boundary = if strokes
-            && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some()
-        {
+        let boundary = if strokes && g.outline.iter().filter(|el| matches!(el, kurbo::PathEl::MoveTo(_))).nth(1).is_some() {
             stroke_boundary(&g.outline)
         } else {
             None
@@ -1688,9 +1686,7 @@ enum OutlinePaint {
 
 fn outline_text_with_paint(n: &Node, drawn: bool, paint: OutlinePaint) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    outline_text_art(None, n, t, (drawn, false, paint), &InstanceRowEffects::default(), |_| Ok::<_, Infallible>(()), |_, _| Ok(None))
-        .ok()
-        .flatten()
+    outline_text_art(None, n, t, (drawn, false, paint), &InstanceRowEffects::default(), |_| Ok::<_, Infallible>(()), |_, _| Ok(None)).ok().flatten()
 }
 
 /// [`outline_text`] with the art of the type's inline graphics as the canvas draws it
@@ -2527,8 +2523,9 @@ fn outline_text_art<E>(
     }
     children.extend(glyphs(above)?);
     let mut frame_count = 0;
-    // Shared outline consumers include 3D profiles: nondrawing frames supply no geometry.
-    if drawn && draws_type_frame(n, t) {
+    // Vector shapes include the frame only when its fill or stroke paints.
+    let vector_frame = || type_frame_appearance(n).is_some_and(|appearance| appearance.items.iter().any(crate::paints));
+    if drawn && has_painted_type_frame(n) && (!PathShapes::on() || vector_frame()) {
         reserve(1)?;
         if let Some(mut frame) = n.type_path_shape() {
             if let Some(doc) = doc {
@@ -2627,15 +2624,24 @@ fn outlined_type_rows<E>(
     Ok(pieces)
 }
 
-/// Does the frame or path of type `n` (its text `t`) paint fills or strokes of its own, which its
-/// outlines draw as their lowest piece?
-fn draws_type_frame(n: &Node, t: &TextObject) -> bool {
-    n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(|ap| ap.items.iter().any(crate::paints))
+/// Whether type's frame or path paints below its characters, including effects that create pixels
+/// without painted input.
+pub fn has_painted_type_frame(n: &Node) -> bool {
+    type_frame_appearance(n).is_some_and(|appearance| {
+        appearance.items.iter().any(crate::paints)
+            || paints_pieces(&appearance.effects)
+            || crate::raster::paints_without_input(&appearance.effects)
+            || appearance.items.iter().any(|i| i.visible() && !i.paint().is_none() && crate::raster::paints_without_input(i.effects()))
+    })
 }
 
-/// Whether type's frame or path paints below its characters.
-pub fn has_painted_type_frame(n: &Node) -> bool {
-    matches!(&n.kind, NodeKind::Text(t) if draws_type_frame(n, t))
+/// The stored frame appearance without constructing its document-space geometry.
+fn type_frame_appearance(n: &Node) -> Option<&Appearance> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if n.extras().perspective.is_some() {
+        return None;
+    }
+    t.type_path_appearance()
 }
 
 /// Set `id` on this art and all its members, as the other pieces of outlined type have the type's
@@ -3936,15 +3942,7 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
     if !own {
         return reshape_type_rows(doc, n, symbol_art, OutlinePaint::RowRaster);
     }
-    as_art_opts(
-        doc,
-        doc,
-        n,
-        symbol_art,
-        &outline_text,
-        (&SymbolNodes::default(), &[], None),
-        (false, None, OutlinePaint::RowRaster),
-    )
+    as_art_opts(doc, doc, n, symbol_art, &outline_text, (&SymbolNodes::default(), &[], None), (false, None, OutlinePaint::RowRaster))
 }
 
 /// Outline type for its own fill and stroke effects, retaining foreground ink links in color glyphs.
@@ -11692,5 +11690,28 @@ mod row_effect_transfer_tests {
             assert_eq!(visited.get(), 0, "repeated placement reuses its dependency result");
         }
         assert_eq!(transfer.places_symbol("Missing", "First", &|_| true), Some(false));
+    }
+}
+
+#[cfg(test)]
+mod type_frame_tests {
+    use super::*;
+
+    /// Frame queries borrow the stored appearance and leave geometry construction to insertion.
+    #[test]
+    fn type_frame_queries_borrow_the_stored_appearance() {
+        let mut text = TextObject::point(Point::ZERO, "H", vectorcraft_doc::CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        text.xf = Affine::scale(2.0);
+        text.type_path_paint = Some(Box::new(Appearance {
+            effects: vec![Effect { id: "rasterize".into(), params: serde_json::json!({"background": "white"}), visible: true }],
+            ..Default::default()
+        }));
+        let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text)));
+        let NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+        assert!(std::ptr::eq(type_frame_appearance(&node).unwrap(), text.type_path_paint.as_deref().unwrap()));
+        assert!(has_painted_type_frame(&node));
+        let frame = node.type_path_shape().unwrap();
+        assert!(frame.geometric_bounds().unwrap().width() > 100.0, "inserted frame uses document space");
     }
 }

@@ -14,6 +14,15 @@ pub struct Effect {
 }
 
 impl Effect {
+    /// Whether this visible effect can create pixels without painted input. SVG filters also
+    /// require validation by the effect evaluator.
+    pub fn paints_without_input(&self) -> bool {
+        self.visible
+            && (self.id == "svg.filter"
+                || (self.id == "rasterize"
+                    && self.params.get("background").and_then(serde_json::Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("white"))))
+    }
+
     /// Whether this effect gives an image's fill or stroke a shape to paint: it is a visible
     /// Convert to Shape or Outline Object.
     pub fn gives_image_shape(&self) -> bool {

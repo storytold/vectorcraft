@@ -326,6 +326,7 @@ pub(crate) fn profile(n: &Node) -> Option<(PathData, FillRule)> {
         }
         // Type extrudes as its glyph outlines and stays type: editing it reshapes the solid (#4715).
         NodeKind::Text(_) => {
+            let _paths = crate::reshape::PathShapes::enter();
             let mut subpaths = vec![];
             crate::outline_text(n)?.walk(&mut |c| subpaths.extend(c.path_data().into_iter().flat_map(|p| p.subpaths.iter().cloned())));
             (!subpaths.is_empty()).then(|| (PathData::new(subpaths), FillRule::NonZero))

@@ -97,6 +97,33 @@ fn blue(img: &Rendered) -> usize {
     img.pixels.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0].saturating_add(80) && p[2] > p[1].saturating_add(80)).count()
 }
 
+/// A frame's white Rasterize background survives outlining for a shadow on the type's fill.
+#[test]
+fn a_type_row_shadow_keeps_a_frame_that_paints_only_through_rasterize() {
+    let _fonts = fonts_steady();
+    let (drawn, expected) = with_fonts_unchanged(|| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, kinds()[1].1.clone(), Some(red_fill(vec![shadow(15.0, 20.0)])), false);
+        let frame = Appearance { effects: vec![fx("rasterize", json!({"background": "white", "clippingMask": false}))], ..Default::default() };
+        let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+        t.type_path_paint = Some(Box::new(frame));
+        let path = n.type_path_shape().unwrap();
+        let mut characters = n.clone();
+        let NodeKind::Text(t) = &mut characters.kind else { panic!("expected type") };
+        t.type_path_paint = None;
+        let separate = Node::group(d.alloc_id(), vec![Arc::new(path), Arc::new(characters)]);
+        let render = |mut doc: Document, art: Node| {
+            doc.insert(doc.default_layer(), 0, art).unwrap();
+            let opts = RenderOptions { background: Some([0, 0, 0, 255]), ..Default::default() };
+            Renderer::new().render(&doc, 200, 200, Affine::IDENTITY, &opts)
+        };
+        (render(d.clone(), n), render(d, separate))
+    });
+    let white = |img: &Rendered| img.pixels.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().all(|v| *v > 240)).count();
+    assert!(white(&expected) > 1000, "the frame creates white pixels without path paint");
+    assert!(worst(&drawn, &expected) <= 4, "the frame and characters draw as their separate artwork");
+}
+
 #[test]
 fn effects_on_types_own_fill_and_stroke_draw_as_on_a_path() {
     let _fonts = fonts_steady();
