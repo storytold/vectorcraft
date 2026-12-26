@@ -42,6 +42,11 @@ pub(super) fn too_large((w, h): (u32, u32)) -> String {
 /// The warning for an image whose placement cannot be written.
 pub(super) const UNWRITABLE_IMAGE: &str = "an image couldn't be written and is missing from the picture";
 
+/// The warning for opacity mask art past [`MAX_COORD`]: the masked object is left out, as the mask
+/// without that art would hide other parts of it.
+pub(super) const UNWRITABLE_MASK_ART: &str =
+    "art in an opacity mask is too large or too far away to write, and the object with that mask is missing from the picture";
+
 impl<'a> Exporter<'a> {
     /// An exporter of `doc` writing images as `set` says; layers whose Print option is off are
     /// left out.
@@ -52,11 +57,14 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            unseen_art: false,
             shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
             tile_placement: craft_geom::Affine::IDENTITY,
+            art_parts: vec![],
+            art_clips: vec![],
             brushes: Default::default(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             brush_colors: None,
@@ -278,4 +286,11 @@ pub(super) fn address(n: &Node) -> usize {
 
 pub(super) fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
+}
+
+/// Whether `a` and `b` have some area in common. Boxes that only touch have none, and neither has a
+/// box without an area.
+pub(super) fn rects_share_area(a: Rect, b: Rect) -> bool {
+    let shared = a.intersect(b);
+    shared.x0 < shared.x1 && shared.y0 < shared.y1
 }

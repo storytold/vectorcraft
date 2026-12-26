@@ -3,11 +3,11 @@ use std::borrow::Cow;
 use vectorcraft_effects::contour::ContourRaster;
 
 use super::entry::MAX_PDF14_REAL;
-use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, UNWRITABLE_MASK_ART, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
-    Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
-    Shape, Size, SpreadMethod, Stop, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
+    Affine, AppearanceItem, BezPath, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, Path, RadialGradient, Rect, SepColor,
+    SeparationColorant, SeparationSpace, Shape, Size, SpreadMethod, Stop, StrokeLayer, Surface, SweepGradient, SymbolBoxes, Vec2, cmyk, krilla, rgb,
 };
 
 /// Most stops a conic gradient's sweep shading holds: past this the PDF writer keeps only some
@@ -23,6 +23,24 @@ thread_local! {
 
 pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) -> bool {
     opacity <= 0.0 || g.has_only_transparent_stops()
+}
+
+/// The parts of the cell of a tiling pattern with period (`w`, `h`) that show where the fill it paints
+/// covers `filled`, a box in pattern space. A box over the edge of a tile shows parts at both ends of
+/// the cell.
+fn cell_parts(filled: Rect, (w, h): (f64, f64)) -> Vec<Rect> {
+    let spans = |from: f64, to: f64, period: f64| {
+        let len = to - from;
+        if len.is_nan() || len >= period {
+            return vec![(0.0, period)];
+        }
+        let start = from.rem_euclid(period);
+        let end = start + len;
+        if end <= period { vec![(start, end)] } else { vec![(start, period), (0.0, end - period)] }
+    };
+    let columns = spans(filled.x0, filled.x1, w);
+    let rows = spans(filled.y0, filled.y1, h);
+    rows.iter().flat_map(|&(y0, y1)| columns.iter().map(move |&(x0, x1)| Rect::new(x0, y0, x1, y1))).collect()
 }
 
 /// Whether pattern `def`, placed by `at`, is written as a PDF tiling pattern. One with a period or
@@ -526,6 +544,79 @@ impl Exporter<'_> {
         }
     }
 
+    /// Whether paint `p` at `opacity` shows anything: it isn't clear, a gradient whose stops (a freeform
+    /// one's own points, when it has them) are all clear, or a pattern whose tile paints nothing
+    /// ([`vectorcraft_doc::PatternDef::stand_in_draws`]). Without stops, only a freeform gradient shows.
+    pub(super) fn paint_shows(&self, p: &Paint, opacity: f32) -> bool {
+        let draws = match p {
+            Paint::Gradient(g) if g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Freeform => false,
+            Paint::Pattern { pattern, .. } => {
+                // A brush without art of its own draws nothing in a clear paint.
+                let brushed = |st: &StrokeLayer| {
+                    self.brushes.stroke(self.doc, st).is_some_and(|brush| brush.has_art() || vectorcraft_doc::coverage::draws_color(&st.paint))
+                };
+                self.doc.pattern(pattern).is_none_or(|def| def.stand_in_draws(&brushed))
+            }
+            _ => vectorcraft_doc::coverage::draws_color(p),
+        };
+        opacity > 0.0 && draws
+    }
+
+    /// Whether fill or stroke `item` shows anything where its path is. Brush art can have colors of its
+    /// own, whatever the paint of the stroke. A brush without art, or one that the document lacks, draws
+    /// with that paint.
+    pub(super) fn item_shows(&self, item: &AppearanceItem) -> bool {
+        let (brushed, drawn) = match item {
+            AppearanceItem::Fill(_) => (false, true),
+            AppearanceItem::Stroke(st) => (self.brushes.stroke(self.doc, st).is_some_and(|brush| brush.has_art()), st.width > 0.0),
+        };
+        let shows = || self.paint_shows(item.paint(), item.opacity()) || (brushed && !item.paint().is_none() && item.opacity() > 0.0);
+        item.visible() && drawn && shows()
+    }
+
+    /// Note that art painting in `painted` is not written, as a coordinate of it is past
+    /// [`super::exporter::MAX_COORD`]. In opacity mask art, the mask then can't be drawn whole.
+    /// Elsewhere, and where `shown` (what the page shows, `None` for art that is clear) shows none of
+    /// it, nothing is noted. Art that only touches the edge of `shown` shows nothing, and neither does
+    /// art between the parts of a pattern tile that show, beside the masked object, or in a clipping
+    /// path only outside its outline ([`Self::clipped_parts`]). Both boxes are in the drawing space of
+    /// `s`.
+    #[inline(never)]
+    pub(super) fn past_limits(&mut self, s: &Surface, painted: Rect, shown: Option<Rect>) {
+        if self.image_left_out.is_some() && shown.is_some_and(|page| !self.clipped_parts(s, painted.intersect(page)).is_empty()) {
+            self.image_left_out = Some(true);
+            self.warn(UNWRITABLE_MASK_ART);
+        }
+    }
+
+    /// [`Self::past_limits`] for paint `p` over `painted`, which [`Self::paint`] gave no paint for.
+    #[inline(never)]
+    pub(super) fn paint_past_limits(&mut self, s: &Surface, p: &Paint, painted: Rect, shown: Option<Rect>) {
+        if self.paint_shows(p, 1.0) {
+            self.past_limits(s, painted, shown);
+        }
+    }
+
+    /// [`Self::past_limits`] for outline `bp`, painted up to `reach` around it, when `s` can't hold
+    /// it. An empty outline is not noted.
+    #[inline(never)]
+    pub(super) fn outline_past_limits(&mut self, s: &Surface, bp: &BezPath, reach: f64, shown: Option<Rect>) {
+        let b = bp.control_box();
+        if self.image_left_out.is_some() && !bp.elements().is_empty() && !writable(s, Affine::IDENTITY, b) {
+            self.past_limits(s, b.inflate(reach, reach), shown);
+        }
+    }
+
+    /// [`to_path`] of outline `bp`, which paints up to `reach` around it. One that can't be written is
+    /// noted ([`Self::outline_past_limits`]).
+    pub(super) fn art_path(&mut self, s: &Surface, bp: &BezPath, reach: f64, shown: Option<Rect>) -> Option<Path> {
+        let path = to_path(s, bp);
+        if path.is_none() {
+            self.outline_past_limits(s, bp, reach, shown);
+        }
+        path
+    }
+
     /// Convert a paint to draw on `s`. `bounds` resolves unset gradient geometry (like the
     /// renderer). A gradient placed beyond [`MAX_COORD`] there gives no paint.
     pub(super) fn paint(&mut self, s: &Surface, p: &Paint, bounds: Rect) -> Option<krilla::paint::Paint> {
@@ -719,7 +810,9 @@ impl Exporter<'_> {
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
     /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
-    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
+    /// `shown`: in opacity mask art, the boxes in the current space that show of the fill. What can't be
+    /// written is noted where the fill shows it ([`Self::tile_instances`]).
+    pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine, shown: Option<&[Rect]>) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
         if !writes_tiling(def, at) {
@@ -749,7 +842,13 @@ impl Exporter<'_> {
         let placement = self.tile_placement;
         self.tile_placement = placement * at;
         let tagging = std::mem::take(&mut self.tagging);
-        self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
+        let to_art = at.inverse();
+        let parts: Option<Vec<Rect>> =
+            shown.map(|shown| shown.iter().flat_map(|part| cell_parts(to_art.transform_rect_bbox(*part), (pw, ph))).collect());
+        // The cell is a space of its own.
+        let outer = (std::mem::replace(&mut self.art_parts, parts.clone().unwrap_or_default()), std::mem::take(&mut self.art_clips));
+        self.tile_instances(&mut cs, def, Affine::IDENTITY, cell, parts.as_deref());
+        (self.art_parts, self.art_clips) = outer;
         self.tagging = tagging;
         self.tile_placement = placement;
         self.knockout = knockout;
@@ -987,10 +1086,12 @@ impl Exporter<'_> {
         {
             return;
         }
-        if let Some(incomplete) = &mut self.image_left_out {
-            *incomplete = true;
-            self.warn("a contour gradient could not be rasterized in an opacity mask");
-        } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0) {
+        if self.image_left_out.is_some() {
+            let reach = paint.contour_outset();
+            if self.left_out_of_mask(s, geometry.bounding_box().inflate(reach, reach)) {
+                self.warn("a contour gradient could not be rasterized in an opacity mask");
+            }
+        } else if let Some(stop) = stops.first().filter(|stop| stop.opacity > 0.0 && !self.unseen_art) {
             if self.pdf13 && stop.opacity < 1.0 {
                 self.translucent_contour = true;
                 return;
