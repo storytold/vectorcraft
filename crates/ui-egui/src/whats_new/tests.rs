@@ -69,6 +69,18 @@ fn show_me_opens_a_minimized_panel() {
     }
 }
 
+/// The material library lists a drawing's materials, so with no drawing open Show Me says to open one.
+#[test]
+fn show_me_for_the_material_library_with_no_drawing_says_to_open_one() {
+    crate::i18n::set_current(Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert!(app.session.active().is_none());
+    assert!(show_me(&mut app, Shows::Command("ui.threeDMaterials")).is_ok());
+    let panel = Panel::new(app, panels::three_d::show);
+    let texts = panel.texts();
+    assert!(texts.iter().any(|(text, _)| text == "No document"), "{texts:?}");
+}
+
 /// Presentation Mode shows no panels, so Show Me ends it.
 #[test]
 fn show_me_ends_presentation_mode() {

@@ -9332,7 +9332,8 @@ On mark.
 The bell has a dot while there are entries the list has not shown. Opening the list removes it. The
 list's "Show a dot when there is something new" check box turns the dot off for later versions. The
 first start with no saved interface state has nothing unread. The web build saves none, so there the
-list opens from the menu, the bell and Home, and the bell has no dot. The entries and their pictures are
+list opens from the menu, the bell and Home, and the bell has no dot. The web build has no Fonts panel,
+so its list leaves that entry out. The entries and their pictures are
 part of the app, so the list needs no network; its Release Notes link opens a web page.
 
 ## Learn panel

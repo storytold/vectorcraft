@@ -60,15 +60,12 @@ const FEATURES: &[Feature] = &[
         dark: include_bytes!("../../../assets/whats-new/material-library-dark.png"),
         shows: Shows::Command("ui.threeDMaterials"),
     },
+    // The web build has no Fonts panel.
+    #[cfg(not(target_arch = "wasm32"))]
     Feature {
         id: "0.28.fontsPanel",
         name: tl_later!("Fonts Panel"),
-        // The web build installs no fonts.
-        line: if cfg!(target_arch = "wasm32") {
-            tl_later!("Browse free fonts with your own text as the sample.")
-        } else {
-            tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app.")
-        },
+        line: tl_later!("Browse free fonts with your own text as the sample, and install them without leaving the app."),
         light: include_bytes!("../../../assets/whats-new/fonts-panel-light.png"),
         dark: include_bytes!("../../../assets/whats-new/fonts-panel-dark.png"),
         shows: Shows::Panel(panels::FONTS_ID),
