@@ -71,7 +71,7 @@
 //! moves its anchors.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, LazyCell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -81,7 +81,8 @@ use vectorcraft_doc::hit::{
     AncestorClips, Hit, HitKind, HitOptions, WHOLE_SEGMENT, compound_part_hit, drawn_object, drawn_transform, hit_test, painted_stroke_hit,
     selected_hidden_at, symbol_part_at, symbol_part_outline_in_view, walk_drawn,
 };
-use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, symbol_overrides};
+use vectorcraft_doc::segment_length::segment_length;
+use vectorcraft_doc::{AnchorRef, Dash, LineCap, Node, NodeId, NodeKind, Selection, StrokeAlign, StrokeLayer, WidthProfile, symbol_overrides};
 
 use crate::bbox::move_delta;
 use crate::corners::{self, CornerDrag};
@@ -869,14 +870,19 @@ impl<'a, 'd> Masks<'a, 'd> {
     }
 
     /// The segment of `path`, the drawn path of object `id`, whose shown part comes nearest to `p`,
-    /// within `tol`, and the nearest point's place on it: (subpath, segment, t). Of segments at the
-    /// same distance, the first one wins.
-    pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64)> {
-        let (si, seg, t, ..) = path.nearest(p).filter(|(.., d)| *d <= tol)?;
-        let Some(masks) = self.around(id) else { return Some((si, seg, t)) };
+    /// within `tol`, with the nearest point's place on it and its distance from `p`: (subpath,
+    /// segment, t, distance). Of segments at the same distance, the first one wins.
+    pub(crate) fn nearest_segment(&self, id: NodeId, path: &PathData, p: Point, tol: f64) -> Option<(usize, usize, f64, f64)> {
+        let nearest @ (si, seg, t, _) = path.nearest(p).map(|(si, seg, t, _, d)| (si, seg, t, d)).filter(|(.., d)| *d <= tol)?;
+        let Some(masks) = self.around(id) else { return Some(nearest) };
+        // The nearest point of the whole path is the nearest shown one when its segment shows there.
+        let c = path.subpaths.get(si)?.segment(seg);
+        if masks.shown_ranges(&PathSeg::Cubic(c)).iter().any(|(from, to)| (*from..=*to).contains(&t)) {
+            return Some(nearest);
+        }
         let segments = path.subpaths.iter().enumerate().flat_map(|(si, sp)| (0..sp.segment_count()).map(move |seg| (si, seg, sp.segment(seg))));
         let shown = segments.filter_map(|(si, seg, c)| nearest_shown(Some(&masks), c, p, tol).map(|(t, d)| (si, seg, t, d)));
-        shown.min_by(|a, b| a.3.total_cmp(&b.3)).map(|(si, seg, t, _)| (si, seg, t))
+        shown.min_by(|a, b| a.3.total_cmp(&b.3))
     }
 }
 
@@ -1199,7 +1205,7 @@ fn hit_frame_edge(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, Vec<A
     let masks = Masks::new(cx);
     anchor_owners(cx, is_area_type).into_iter().find_map(|id| {
         let frame = drawn_editable_path(cx, id)?;
-        let (si, seg, _) = masks.nearest_segment(id, &frame, p, tol)?;
+        let (si, seg, ..) = masks.nearest_segment(id, &frame, p, tol)?;
         let n = frame.subpaths.get(si)?.anchors.len();
         (n > 0).then(|| (id, vec![(si, seg % n), (si, (seg + 1) % n)]))
     })
@@ -1588,7 +1594,7 @@ fn segment_at(cx: &ToolContext, id: NodeId, p: Point) -> Option<SegmentHit> {
     if hidden && shown.is_none() && !stroke_paints(cx, id, p, (&pd, si, seg, at)) {
         return None;
     }
-    let (si, seg, t) = shown.unwrap_or((si, seg, t));
+    let (si, seg, t) = shown.map_or((si, seg, t), |(si, seg, t, _)| (si, seg, t));
     let sp = pd.subpaths.get(si)?;
     let n = sp.anchors.len();
     let (i0, i1) = (seg.checked_rem(n)?, (seg + 1).checked_rem(n)?);
@@ -1612,9 +1618,10 @@ fn segment_still_held(shown: &ToolContext, now: &ToolContext, p: Point) -> bool 
 }
 
 /// Whether a stroke of path `id`, or of the compound path it is a part of, paints `p` itself. Segment
-/// `seg` of subpath `si` of its path `pd` comes nearest to `p`, at `at`: past an open end, which a butt
-/// cap leaves bare, the stroke along that segment alone has to paint `p`, and not only one along
-/// another segment.
+/// `seg` of subpath `si` of its path `pd` comes nearest to `p`, at `at`. The stroke along that segment,
+/// and along those that meet it at a corner at `at`, has to paint `p`, and not only the stroke along
+/// another part of the path: a butt cap leaves the spot past an open end bare, and a width profile can
+/// make the stroke too narrow to reach `p` there.
 fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&PathData, usize, usize, Point)) -> bool {
     /// How far the nearest point and the end may be apart, and `p` and the paint (document units).
     const NEAR: f64 = 1e-6;
@@ -1623,12 +1630,20 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
         return false;
     };
     let Some(sp) = pd.subpaths.get(si) else { return false };
-    let c = sp.segment(seg);
-    let (first, last) = (seg == 0, seg + 1 == sp.segment_count());
-    let at_end = first && at.distance(c.p0) <= NEAR || last && at.distance(c.p3) <= NEAR;
-    if sp.closed || !at_end {
-        return true;
+    // The part of the subpath around `at`: segment `seg` and, where `at` is a corner, the segments that
+    // meet it there. It is `len` segments from `start`, past the last one round a closed subpath.
+    let segments = sp.segment_count();
+    let meets = |a: Point| at.distance(a) <= NEAR;
+    let (mut start, mut len) = (seg, 1);
+    while len < segments && (sp.closed || start > 0) && meets(sp.segment(start).p0) {
+        start = (start + segments - 1) % segments;
+        len += 1;
     }
+    while len < segments && (sp.closed || start + len < segments) && meets(sp.segment((start + len - 1) % segments).p3) {
+        len += 1;
+    }
+    // Which of the part's two ends are open ends of the subpath, with a cap of their own.
+    let open_ends = [!sp.closed && start == 0, !sp.closed && start + len == segments];
     let Some(n) = drawn_object(cx.doc, hit.leaf) else { return false };
     // The stroke runs along every path of a compound path, one after another.
     let (paths, rule): (Vec<(NodeId, &PathData)>, _) = match &n.kind {
@@ -1643,8 +1658,18 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     let index = paths[..before].iter().map(|(_, path)| lines(&path.subpaths)).sum::<usize>() + lines(&pd.subpaths[..si]);
     let count = paths.iter().map(|(_, path)| lines(&path.subpaths)).sum();
     let closed = paths.iter().flat_map(|(_, path)| &path.subpaths).rfind(|sp| !sp.anchors.is_empty()).is_some_and(|sp| sp.closed);
-    let bez = |sp: craft_geom::SubPath| PathData::single(sp).to_bezpath();
-    let segment = bez(craft_geom::SubPath::new(vec![sp.anchors[seg], sp.anchors[seg + 1]], false));
+    // All of a closed subpath keeps the join where it closes.
+    let round = sp.closed && len == segments;
+    let own =
+        if round { sp.clone() } else { craft_geom::SubPath::new((0..=len).map(|k| sp.anchors[(start + k) % sp.anchors.len()]).collect(), false) };
+    let own = PathData::single(own).to_bezpath();
+    // Where the part starts and ends along the subpath, as fractions of its length.
+    let span = LazyCell::new(|| {
+        let lengths: Vec<f64> = (0..segments).map(|k| segment_length(&PathSeg::Cubic(sp.segment(k)), NEAR)).collect();
+        let total = lengths.iter().sum::<f64>().max(1e-12);
+        let from = lengths[..start].iter().sum::<f64>() / total;
+        (from, from + (start..start + len).map(|k| lengths[k % segments]).sum::<f64>() / total)
+    });
     let paints = |s: &StrokeLayer, path: &BezPath| painted_stroke_hit(s, path, rule, p, NEAR);
     // A live effect can draw the stroke elsewhere: then no stroke along the path itself paints `p`.
     let Some(whole) = n.stroke_path() else { return true };
@@ -1652,28 +1677,100 @@ fn stroke_paints(cx: &ToolContext, id: NodeId, p: Point, (pd, si, seg, at): (&Pa
     if painting.peek().is_none() {
         return true;
     }
+    // Does `s`, which is the stroke `of` the path as the part has it, paint `p` along the part?
+    let along_part = |s: &StrokeLayer, of: &StrokeLayer| {
+        // Two anchors in one place at an end give it no direction: the next segment does.
+        let drawn = |k: &usize| craft_geom::bez::has_length(&PathSeg::Cubic(sp.segment(*k % segments)));
+        let ends = [(start..start + len).find(drawn), (start..start + len).rfind(drawn)];
+        let capped = |((end, open), at_start): ((Option<usize>, bool), bool)| {
+            let line = end.filter(|_| open).and_then(|k| end_cap_line(s, of.cap, sp.segment(k % segments), at_start, p));
+            line.is_some_and(|(s, line)| paints(&s, &line))
+        };
+        paints(s, &own) || s.cap != of.cap && ends.into_iter().zip(open_ends).zip([true, false]).any(capped)
+    };
     painting.any(|s| {
-        // A width profile, dashes and a brush run along the whole subpath, and the cap at a doubled
-        // end anchor points along the segment past it, so there the subpath is measured whole.
-        let along = s.profile.is_some() || s.dash.is_some() || s.brush.is_some() || c.p0.distance(c.p3) <= NEAR;
-        let own = if along { Cow::Owned(bez(sp.clone())) } else { Cow::Borrowed(&segment) };
         let mut alone = s.clone();
-        if !(first || along) || index != 0 {
+        if !round {
+            alone.profile = s.profile.as_ref().map(|profile| profile_of_part(s, profile, sp.closed, *span));
+        }
+        // The hit test takes the gaps between dashes for paint, and a dash can end anywhere along the part.
+        // Only the projecting caps of the dashes make a difference, so without them the stroke is solid.
+        if s.cap == LineCap::Butt || !s.dash.as_ref().is_some_and(Dash::is_dashed) {
+            alone.dash = None;
+            // Where the part is cut from the rest of the path it has no cap, so a cap is tested by itself.
+            if open_ends != [true; 2] {
+                alone.cap = LineCap::Butt;
+            }
+        }
+        if sp.closed || start > 0 || index != 0 {
             alone.start_arrow = None;
         }
-        if !(last || along) || index != s.end_arrow_index(count) {
+        if sp.closed || start + len < segments || index != s.end_arrow_index(count) {
             alone.end_arrow = None;
         }
         alone.end_arrow_subpath = None;
-        let mut on_own = paints(&alone, &own);
-        if !on_own && s.brush.is_none() && s.body(closed).1.is_some() {
+        let mut on_own = along_part(&alone, s);
+        if !on_own && s.brush.is_none() && s.body(closed || sp.closed).1.is_some() {
             // The body is drawn twice as wide and cut to one side by the fill of the whole path.
             (alone.start_arrow, alone.end_arrow) = (None, None);
             (alone.align, alone.width) = (StrokeAlign::Center, 2.0 * s.width);
-            on_own = paints(&alone, &own);
+            on_own = along_part(&alone, s);
         }
         on_own
     })
+}
+
+/// Stroke `s` with the cap `cap` and the line to draw it along so that past the line's end it paints only
+/// the cap of an open path at one end: the start (`at_start`) or the end of its first or last segment
+/// `seg`. The cap is as wide as `s` is at that end. `None` where `p` is not past that end.
+fn end_cap_line(s: &StrokeLayer, cap: LineCap, seg: CubicBez, at_start: bool, p: Point) -> Option<(StrokeLayer, BezPath)> {
+    /// How long the line is (document units).
+    const LINE: f64 = 1e-3;
+    let (at, t) = if at_start { (seg.p0, 0.0) } else { (seg.p3, 1.0) };
+    let along = craft_geom::bez::tangent(&PathSeg::Cubic(seg), t);
+    let out = if at_start { -along } else { along };
+    if (p - at).dot(out) < 0.0 {
+        return None;
+    }
+    let inner = at - out * LINE;
+    let line = craft_geom::SubPath::polyline(&if at_start { [at, inner] } else { [inner, at] }, false);
+    let profile = s.profile.as_ref().map(|profile| {
+        let (l, r) = if at_start { profile.drawn_around(0.0).1 } else { profile.drawn_around(1.0).0 };
+        WidthProfile { points: vec![(0.0, l, r), (1.0, l, r)] }
+    });
+    Some((StrokeLayer { cap, profile, start_arrow: None, end_arrow: None, ..s.clone() }, PathData::single(line).to_bezpath()))
+}
+
+/// The width profile that draws an open path, which is the part of a subpath between the fractions
+/// `from` and `to` of its length, as wide as `profile` of stroke `s` draws that part of the subpath.
+/// `to` is above 1 for a part that runs past the start of a `closed` subpath.
+fn profile_of_part(s: &StrokeLayer, profile: &WidthProfile, closed: bool, (from, to): (f64, f64)) -> WidthProfile {
+    /// How close two points of a profile are to make a step.
+    const STEP: f64 = 1e-7;
+    let points = &profile.points;
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return profile.clone() };
+    let looped = profile.smooth_seam();
+    let mut lap: Vec<(f64, f64, f64)> = if looped {
+        // The seam pair only follows the curve through the other points.
+        points[1..points.len() - 1].to_vec()
+    } else {
+        // The width stays the same before the first point and after the last. Each point given twice is a
+        // step, so the curve between the points keeps its shape.
+        let (start, end) = ((0.0, first.1, first.2), (1.0, last.1, last.2));
+        [start, first].into_iter().chain(points.iter().copied()).chain([last, end]).collect()
+    };
+    // On a short part the points move apart, so the two points of a step go to one place first.
+    for i in 1..lap.len() {
+        if lap[i].0 - lap[i - 1].0 <= STEP {
+            lap[i].0 = lap[i - 1].0;
+        }
+    }
+    let seam = if closed { s.profile_start_norm() } else { 0.0 };
+    // Round a closed subpath, the turns before and after it as well.
+    let turns = if closed || looped { -2..=2 } else { 0..=0 };
+    let place = |t: f64, turn: i32| (t + f64::from(turn) + seam - from) / (to - from).max(1e-12);
+    let points = turns.flat_map(|turn| lap.iter().map(move |&(t, l, r)| (t, turn, l, r))).map(|(t, turn, l, r)| (place(t, turn), l, r)).collect();
+    WidthProfile { points }
 }
 
 /// With General › Double-Click Adds Anchor Points on, a plain
