@@ -634,11 +634,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let count = st.selection.objects.len();
     let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
-    let live_count = if app.session.prefs.show_selection_count_in_control_bar && st.selection.target.is_none() && count > 1 {
-        st.selection.objects.iter().filter(|id| st.doc.node(**id).is_some()).count()
-    } else {
-        0
-    };
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
     if group_on(app, "snapping") {
         snapping_menu(app, ui);
     }
@@ -646,8 +642,15 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (label, image): (Label, bool) = match object_name(app, anchors) {
         Some((name, image)) => (name.into(), image),
         None => {
-            let name = tl!(crate::panels::appearance::summary(app).map_or("No Selection", |s| s.label));
-            if live_count > 1 { (format!("({live_count}) {name}").into(), false) } else { (name.into(), false) }
+            let summary = crate::panels::appearance::summary(app);
+            let name = tl!(summary.as_deref().map_or("No Selection", |s| s.label));
+            let selected = summary.as_deref().map_or(0, |s| s.count);
+            if show_count && selected > 1 {
+                let count = selected.to_string();
+                (crate::i18n::fmt(tl!("({count}) {name}"), &[("count", &count), ("name", name)]).into(), false)
+            } else {
+                (name.into(), false)
+            }
         }
     };
     object_label(app, ui, label, image);

@@ -3694,12 +3694,21 @@ fn the_control_bar_shows_selected_object_count_only_when_enabled_for_multiple_ob
     assert!(has(&bar, "Layer") && !has(&bar, "(2) Layer"), "{bar:?}");
     app.session.active_mut().unwrap().selection.target = None;
 
-    // A group counts as one object (no count), and a group + another object counts as two.
+    // A group counts as one object (no count), even if one of its own children is also in the
+    // selection; a group + another separate object counts as two.
     app.run("select.set", json!({ "ids": [polys[0], polys[1]] })).unwrap();
     let group_id = id(app.run("object.group", json!({})).unwrap());
     app.run("select.set", json!({ "ids": [group_id] })).unwrap();
     let bar = control_frame(&mut app, &ctx, vec![]);
     assert!(has(&bar, "Group") && !has(&bar, "(1) Group") && !has(&bar, "(2) Group"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, polys[0]] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "Group") && !has(&bar, "(2) Group"), "{bar:?}");
+
+    app.run("select.set", json!({ "ids": [group_id, polys[0], t] })).unwrap();
+    let bar = control_frame(&mut app, &ctx, vec![]);
+    assert!(has(&bar, "(2) Mixed Objects") && !has(&bar, "(3) Mixed Objects"), "{bar:?}");
 
     app.run("select.set", json!({ "ids": [group_id, t] })).unwrap();
     let bar = control_frame(&mut app, &ctx, vec![]);

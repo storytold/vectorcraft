@@ -1423,13 +1423,23 @@ fn type_path_node(n: &Node) -> Option<Node> {
 /// "Type", "Layer"…) of the object, or targeted layer, the panel lists, or of every selected
 /// object when they are all of one kind, else "Mixed Objects".
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
+    object_label_and_count(app).0
+}
+
+fn object_label_and_count(app: &VectorcraftApp) -> (&'static str, usize) {
     // A selected type path reads as a path.
     if type_paths_selected(app) {
-        return "Path";
+        return ("Path", app.session.appearance_selection().count());
     }
     let mut kinds = app.session.appearance_selection().map(Node::kind_label);
-    let Some(first) = kinds.next() else { return "No Selection" };
-    if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
+    let Some(first) = kinds.next() else { return ("No Selection", 0) };
+    let mut count = 1;
+    let mut all_same = true;
+    for kind in kinds {
+        count += 1;
+        all_same &= kind == first;
+    }
+    (if all_same { first } else { "Mixed Objects" }, count)
 }
 
 /// The selected objects the panel lists (several, at least one differing from the first in
@@ -1489,6 +1499,9 @@ pub(crate) struct Summary {
     type_paths: bool,
     /// [`object_label`] of these subjects.
     pub(crate) label: &'static str,
+    /// Number of appearance subjects represented by [`Self::label`] (outermost selected objects,
+    /// with a group counting as one).
+    pub(crate) count: usize,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
     mixed: OnceLock<Option<Mixed>>,
 }
@@ -1516,13 +1529,15 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
     {
         return Some(s.clone());
     }
+    let (label, count) = object_label_and_count(app);
     let s = Arc::new(Summary {
         uid: st.uid,
         revision: st.revision,
         subjects: subjects.to_vec(),
         target: st.selection.target,
         type_paths,
-        label: object_label(app),
+        label,
+        count,
         mixed: OnceLock::new(),
     });
     app.canvas.appearance_summary = Some(s.clone());
