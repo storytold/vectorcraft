@@ -1626,7 +1626,7 @@ fn srgba(c: &Color, opacity: f32) -> Srgba {
 fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let shown = indicator_gradient(app, g);
     let first = shown.gradient.stops.first().map_or(Srgba::BLACK, |s| srgba(&s.color, s.opacity));
-    let source = app.session.active().map(|st| st.uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let thumb = Swatch::new(tl!("Gradient Fill"), first)
         .face(paint_face(&shown))
         .tooltip(tl!("Gradient Fill: click to apply, drag onto art"))

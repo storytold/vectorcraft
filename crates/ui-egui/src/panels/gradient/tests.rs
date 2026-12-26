@@ -4417,7 +4417,7 @@ fn a_dropped_swatch_adds_or_recolours_a_stop() {
 fn a_linked_color_from_another_document_links_no_stop() {
     let mut app = app(json!({"gradient": {}}));
     app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "spot": true})).unwrap();
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let red = Color::from_hex("#ff0000").unwrap();
     let drag = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
     assert_eq!(drag_link(&app, &drag), Some(("Ink".to_string(), 1.0)), "linked in its own document");

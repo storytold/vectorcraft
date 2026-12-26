@@ -765,7 +765,7 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     let Paint::Gradient(g) = crate::panels::current_paints(&app).0 else { panic!("a gradient fill") };
     assert_eq!(g.gradient.stops[0].swatch.as_deref(), Some("Ink"), "the stop is linked");
     let red = g.gradient.stops[0].color;
-    let source = Some(app.session.active().unwrap().uid);
+    let source = app.session.active().map(|st| (st.uid, st.reverts));
     let gradient = PanelDrag::paint_from(Paint::Gradient(g), source);
     let solid = PanelDrag::paint_from(Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }, source);
 
@@ -786,6 +786,94 @@ fn a_linked_paint_drag_keeps_its_colors_in_another_document() {
     // Registration is in every document, so it stays linked.
     drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(Paint::registration(), source)), at, DropOperation::Move).unwrap();
     assert!(fill(&app, target).is_registration(), "Registration stays linked");
+}
+
+/// Makes pattern "Checks" of one square of `color` in the active document.
+fn make_checks(app: &mut VectorcraftApp, color: &str) {
+    let tile = app.run("shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"ids": [tile], "color": color})).unwrap();
+    app.run("object.pattern.make", json!({"ids": [tile], "name": "Checks", "edit": false})).unwrap();
+}
+
+/// A pattern dragged from the Fill/Stroke proxy, or a pattern swatch dragged from another document's Swatches panel,
+/// fills art of a document that has a different pattern of its name with the dragged pattern, added there in the same
+/// undo step; off the art, the swatch places the dragged pattern's tile art. In its own document the proxy's pattern
+/// fills the art and adds nothing.
+#[test]
+fn a_dragged_pattern_brings_its_own_art_to_another_document() {
+    let (mut app, ctx) = app_with_canvas();
+    let (at, off) = (Point::new(250.0, 70.0), Point::new(100.0, 220.0));
+    let add_target = |app: &mut VectorcraftApp| {
+        NodeId(app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap())
+    };
+    // The color of the first tile object of the pattern that `target` is filled with, and that pattern's name.
+    let filled = |app: &VectorcraftApp, target| {
+        let d = &app.session.active().unwrap().doc;
+        let Paint::Pattern { pattern, .. } = d.node(target).unwrap().appearance.fill_paint() else { panic!("a pattern fill") };
+        let color = d.pattern(&pattern).unwrap().art[0].appearance.fill_paint().color().unwrap().to_hex();
+        (pattern, color)
+    };
+    let paint = vectorcraft_doc::pattern::pattern_paint("Checks");
+    make_checks(&mut app, "#ff0000");
+    let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+    let proxy = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts))));
+    let rows = SwatchRows {
+        document: uid,
+        reverts,
+        grabbed: "Checks".into(),
+        names: vec!["Checks".into()],
+        groups: false,
+        unlinked_process_color: false,
+        held: Default::default(),
+    };
+    let row = |rows| {
+        Payload::Panel(PanelDrag::Paint { paint: paint.clone(), params: json!({"swatch": "Checks"}), rows: Some(rows), library: None, source: None })
+    };
+    let own = add_target(&mut app);
+    app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+    drop_at(&mut app, proxy.clone(), at, DropOperation::Move).unwrap();
+    assert_eq!(filled(&app, own), ("Checks".to_string(), "#ff0000".to_string()), "a drop in its own document");
+    assert_eq!(app.session.active().unwrap().doc.patterns.len(), 1);
+
+    for payload in [proxy, row(rows.clone())] {
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        make_checks(&mut app, "#0000ff");
+        let target = add_target(&mut app);
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        frame(&mut app, &ctx, vec![]);
+        let n = undo_len(&app);
+        drop_at(&mut app, payload.clone(), at, DropOperation::Move).unwrap();
+        let (name, color) = filled(&app, target);
+        assert_eq!(color, "#ff0000", "the dragged pattern, not this document's Checks");
+        assert_ne!(name, "Checks");
+        assert_eq!(undo_len(&app), n + 1, "added and applied in one step");
+        drop_at(&mut app, payload, at, DropOperation::Move).unwrap();
+        assert_eq!(app.session.active().unwrap().doc.patterns.len(), 2, "a second drop uses the pattern it added");
+        app.run("select.none", json!({})).unwrap();
+    }
+    // The tile art of the dragged swatch, off the art.
+    drop_at(&mut app, row(rows.clone()), off, DropOperation::Move).unwrap();
+    let st = app.session.active().unwrap();
+    let NodeKind::Group { children, .. } = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("the placed tile") };
+    assert_eq!(children[1].appearance.fill_paint().color().unwrap().to_hex(), "#ff0000");
+    // Rows, and a proxy's pattern, of contents that File › Revert replaced in the source place and paint nothing.
+    let n = undo_len(&app);
+    drop_at(&mut app, row(SwatchRows { reverts: reverts + 1, ..rows }), off, DropOperation::Move).unwrap();
+    let stale = Payload::Panel(PanelDrag::paint_from(paint.clone(), Some((uid, reverts + 1))));
+    drop_at(&mut app, stale, at, DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n);
+}
+
+/// A pattern whose document was closed before the drop is refused, and the art keeps its fill.
+#[test]
+fn a_dragged_pattern_of_a_closed_document_changes_nothing() {
+    let (mut app, _ctx) = app_with_canvas();
+    make_checks(&mut app, "#0000ff");
+    app.run("shape.rectangle", json!({"x": 200, "y": 20, "width": 100, "height": 100})).unwrap();
+    let before = (undo_len(&app), app.session.active().unwrap().doc.clone());
+    let gone = PanelDrag::paint_from(vectorcraft_doc::pattern::pattern_paint("Checks"), Some((u64::MAX, 0)));
+    assert!(drop_at(&mut app, Payload::Panel(gone), Point::new(250.0, 70.0), DropOperation::Move).is_err());
+    assert_eq!((undo_len(&app), &app.session.active().unwrap().doc), (before.0, &before.1));
 }
 
 #[test]
@@ -920,7 +1008,7 @@ fn a_color_dropped_on_a_selected_mesh_recolors_the_point_or_patch_under_it() {
     drop_at(&mut app, Payload::Panel(PanelDrag::paint(gold.clone())), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), gold);
     let foreign = app.session.active().unwrap().uid + 1;
-    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some(foreign))), m.points[4].p, DropOperation::Move).unwrap();
+    drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(gold.clone(), Some((foreign, 0)))), m.points[4].p, DropOperation::Move).unwrap();
     assert_eq!(mesh(&app).unwrap().points[4].paint(), Paint::solid(gold.color().unwrap()), "foreign proxy links are removed");
 }
 
@@ -1031,7 +1119,7 @@ fn mesh_drops_keep_only_the_destination_documents_links() {
         let linked = mesh(&app).points[4].paint();
         let source = app.session.active().unwrap().uid;
         // A proxy from another drawing must not attach to a same-name, same-color swatch.
-        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some(source + 1))), at, DropOperation::Move).unwrap();
+        drop_at(&mut app, Payload::Panel(PanelDrag::paint_from(linked, Some((source + 1, 0)))), at, DropOperation::Move).unwrap();
         assert!(mesh(&app).points[4].swatch.is_none());
         let before = mesh(&app);
         let mut stale = row.clone();
