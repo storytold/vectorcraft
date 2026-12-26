@@ -8411,6 +8411,19 @@ together with a group or compound path that holds it is not checked, and neither
 art on a locked artboard is accepted while it stays selected. `object.pattern.make` and `object.pattern.replaceArt`
 copy the art and leave the objects in place, so they also take hidden and locked objects.
 
+The same rule holds for an object that these commands are given in `ids`, `id` or `group` and replace or change:
+`symbol.new`, `symbol.update`, `object.mesh.create`, `perspective.attach`, `perspective.release`, `perspective.move`,
+`perspective.transform`, `perspective.editText`, `livePaint.fill`, `livePaint.strokeEdge`, `livePaint.release`,
+`livePaint.expand`, `imageTrace.make`, `imageTrace.makeAndExpand`, `imageTrace.release` and `imageTrace.expand`. The
+objects stay as they are in `symbol.new` and `symbol.update` with `keepArt: true` and in `perspective.move` and
+`perspective.transform` with `copy: true`, so these also take hidden and locked objects. When a perspective command
+changes a named layer in place, `perspective.release` checks only the layer itself, and the other commands also check
+the objects directly in it or in its sublayers, treating each group or compound path as one object.
+`perspective.attach` and `perspective.move` accept `onLockedArtboard: true`
+(default false) for a named object on a locked artboard if it and its ancestors are visible and unlocked.
+`bringInPerspective` sets it because its first step can put the object on a locked artboard. The Live Paint Bucket
+paints no Live Paint group that is hidden or locked, or on a locked artboard: a click goes to the group behind it.
+
 Knockout Group has three states: `transparency.set {knockout: "on"|"off"|"neutral"}` (`true` = on, `false` =
 neutral, the default). In a knockout group each child hides what it covers of the children below it; neutral groups
 pass the enclosing group's setting to their children, off groups never knock out. `knockoutShape: true` makes the
@@ -27620,8 +27633,9 @@ Ctrl/Cmd ÷10 (`fine`), Shift+Ctrl/Cmd one increment, Alt copies); Snap to Grid 
 
 The perspective, width point, Liquify and Puppet Warp commands refuse a string, a number or another value that is not
 true or false with `` `copy` must be true or false ``, naming the key, and leave the document and its undo history as
-they were: `copy`, `perpendicular` and `snap` in `perspective.move`; `copy` in `perspective.transform`; `big`, `fine`
-and `copy` in `perspective.nudge`; `snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
+they were: `onLockedArtboard` in `perspective.attach`; `copy`, `onLockedArtboard`, `perpendicular` and `snap` in
+`perspective.move`; `copy` in `perspective.transform`; `big`, `fine` and `copy` in `perspective.nudge`;
+`snap` in `perspective.draw`; `reproject` in `perspective.grid.set`; `visible` in
 `perspective.grid.show`; `adjustAdjoining` in `stroke.widthPoint.set`; `usePressure`, `simplifyOn`, `affectAnchors`,
 `affectIn` and `affectOut` in `object.liquify`, with any `tool`; and `rest` in `object.puppetWarp`. A null is read as
 a key left out.

@@ -15,7 +15,7 @@ use vectorcraft_brush::{self as brush, Bristle, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration};
 
-use super::edit::{outermost, roots_in_paint_order, selected_roots};
+use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
@@ -229,7 +229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Symbol…",
             [],
             None,
-            "{name?, ids?|id?, registration?: 0..8 (9-point grid, 4 = centre; Symbol Options › Registration), exportType?: movieClip (default)|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static (default)|dynamic (Symbol Options › Symbol Type), alignToPixelGrid?: bool (default false; Symbol Options › Align to Pixel Grid), keepArt?: false} make a symbol from the selection and replace it with an instance, or with keepArt: true leave the selection as ordinary art where it is, still selected, with id null; the objects keep their stacking order in the symbol whatever the order ids list them in, each is taken once, and the instance goes where the frontmost one was; a path in a compound path stands for the outermost compound path it is in; an id that names no object is an error, and so is a clipping path without its clip group unless keepArt is true; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; nineSlice is Symbol Options › Enable Guides for 9-Slice Scaling, nineSliceGuides [left, top, right, bottom] as fractions of the natural size in from each edge, each -16..16 (below 0 or above 1 puts a guide outside the art), with left + right < 1 and top + bottom < 1 (default a quarter each); an instance of a symbol with guides keeps its corners' size when scaled, its edges stretch along their length and its center in both directions; alignToPixelGrid keeps the symbol's instances on the pixel grid as symbol.options describes → {name, id, registration, exportType, nineSlice, type, alignToPixelGrid}",
+            "{name?, ids?|id?, registration?: 0..8 (9-point grid, 4 = centre; Symbol Options › Registration), exportType?: movieClip (default)|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static (default)|dynamic (Symbol Options › Symbol Type), alignToPixelGrid?: bool (default false; Symbol Options › Align to Pixel Grid), keepArt?: false} make a symbol from the selection and replace it with an instance, or with keepArt: true leave the selection as ordinary art where it is, still selected, with id null; the objects keep their stacking order in the symbol whatever the order ids list them in, each is taken once, and the instance goes where the frontmost one was; a path in a compound path stands for the outermost compound path it is in; an id that names no object is an error, and so are a clipping path without its clip group and an object that is hidden, locked or on a locked artboard unless keepArt is true; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; nineSlice is Symbol Options › Enable Guides for 9-Slice Scaling, nineSliceGuides [left, top, right, bottom] as fractions of the natural size in from each edge, each -16..16 (below 0 or above 1 puts a guide outside the art), with left + right < 1 and top + bottom < 1 (default a quarter each); an instance of a symbol with guides keeps its corners' size when scaled, its edges stretch along their length and its center in both directions; alignToPixelGrid keeps the symbol's instances on the pixel grid as symbol.options describes → {name, id, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_selection,
             symbol_new
         ),
@@ -292,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redefine Symbol",
             [],
             None,
-            "{name, ids?|id?, keepArt?: false} replace the symbol's art with the selection (instances update, keeping their appearance changes to the objects at paths the new art still has; the selection becomes an instance, or with keepArt: true stays ordinary art where it is, still selected, and id is null; the objects are taken as in symbol.new: in stacking order, each once, a path in a compound path as that compound path, and a clipping path without its clip group refused unless keepArt is true; an id that names no object is an error; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; art that holds an instance of the symbol (opacity masks included), directly or through the symbols it nests, is refused) → {name, id}",
+            "{name, ids?|id?, keepArt?: false} replace the symbol's art with the selection (instances update, keeping their appearance changes to the objects at paths the new art still has; the selection becomes an instance, or with keepArt: true stays ordinary art where it is, still selected, and id is null; the objects are taken as in symbol.new: in stacking order, each once, a path in a compound path as that compound path, and a clipping path without its clip group, or an id of an object that is hidden, locked or on a locked artboard, refused unless keepArt is true; an id that names no object is an error; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; art that holds an instance of the symbol (opacity masks included), directly or through the symbols it nests, is refused) → {name, id}",
             has_selection,
             symbol_update
         ),
@@ -458,6 +458,15 @@ fn art_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     let objects = listed.iter().filter(|id| d.node(**id).is_some_and(|n| !n.is_layer()));
     let whole: Vec<NodeId> = objects.map(|id| paths.get(id).and_then(compound).unwrap_or(*id)).collect();
     Ok(roots_in_paint_order(d, &whole))
+}
+
+/// The objects `cmd` makes a symbol's art from ([`art_roots`]). Unless `keep_art`, an instance takes their
+/// place, so a named object that is hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result<Vec<NodeId>> {
+    if !keep_art && let Some(ids) = given_objects(s, p, cmd)? {
+        editable_roots(&s.doc()?.doc, &ids, cmd)?;
+    }
+    art_roots(s, p, cmd)
 }
 
 /// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.

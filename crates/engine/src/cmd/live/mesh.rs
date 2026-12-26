@@ -11,6 +11,7 @@ use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, i
 use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
 use super::common::{fix_ids, ids_json, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
@@ -39,6 +40,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
+    check_named_editable(s, p, &roots, C)?;
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();

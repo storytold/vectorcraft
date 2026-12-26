@@ -4,6 +4,7 @@ use super::{
     fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from, replace_roots,
     root_ids, source_nodes, source_shapes, switch_or, whole_root_ids,
 };
+use crate::cmd::edit::{check_editable, check_named_editable};
 use crate::cmd::shaper::editing_layer;
 use crate::cmd::textwrap::taken_to;
 
@@ -605,6 +606,7 @@ fn live_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 pub(super) fn lp_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
+    check_named_editable(s, p, &targets, "livePaint.release")?;
     let ids = s.edit("Release Live Paint", |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
@@ -632,6 +634,7 @@ fn draws(n: &Node) -> bool {
 
 pub(super) fn lp_expand(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = live_targets(s, p)?;
+    check_named_editable(s, p, &targets, "livePaint.expand")?;
     s.edit("Expand Live Paint", |d, sel| {
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
@@ -943,6 +946,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
                 if !d.node(g).is_some_and(is_live_paint) {
                     return Err(bad(C, format!("{g} is not a Live Paint group")));
                 }
+                check_editable(d, &[g], C)?;
                 Some(g)
             }
             None => {
@@ -1024,6 +1028,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
     let (eid, count, changed) = {
         let d = &s.doc()?.doc;
         let n = d.node(g).filter(|n| is_live_paint(n)).ok_or_else(|| bad(C, format!("{g} is not a Live Paint group")))?;
+        check_editable(d, &[g], C)?;
         // Each id in `through` is an edge of the group, given once.
         let group_edges: std::collections::HashSet<NodeId> = b::edges(n).iter().map(|e| e.id).collect();
         let mut seen = std::collections::HashSet::new();

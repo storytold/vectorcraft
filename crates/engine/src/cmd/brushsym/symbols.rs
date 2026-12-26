@@ -2,9 +2,9 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FillLayer, HALF, Node, NodeId, NodeKind, Paint, Point, Result,
-    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, art_roots, as_one_art, bad,
-    brush, color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
-    switch_or,
+    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, as_one_art, bad, brush,
+    color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
+    switch_or, symbol_art_roots,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::VariantBases;
@@ -423,9 +423,9 @@ fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<Node> {
 
 pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.new";
-    let ids = art_roots(s, p, C)?;
     // `keepArt` leaves the art as ordinary art instead of replacing it with an instance.
     let keep_art = switch_or(p, "keepArt", false, C)?;
+    let ids = symbol_art_roots(s, p, keep_art, C)?;
     if !keep_art {
         refuse_clipping_path(&s.doc()?.doc, &ids, C, "a symbol instance")?;
     }
@@ -976,10 +976,13 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     // `keepArt` leaves the art as ordinary art instead of replacing it with an instance.
     let keep_art = switch_or(p, "keepArt", false, C)?;
     if session.is_some() {
+        if !keep_art && (crate::cmd::given(p, "ids").is_some() || crate::cmd::given(p, "id").is_some()) {
+            symbol_art_roots(s, p, keep_art, C)?;
+        }
         crate::cmd::settle_interaction(s)?;
         s.end_text_edit();
     }
-    let ids = art_roots(s, p, C)?;
+    let ids = symbol_art_roots(s, p, keep_art, C)?;
     if !keep_art {
         refuse_clipping_path(&s.doc()?.doc, &ids, C, "a symbol instance")?;
     }

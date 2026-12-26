@@ -1325,16 +1325,28 @@ pub(crate) fn not_editable(cmd: &str, id: NodeId) -> EngineError {
     bad(cmd, format!("object {} is hidden or locked, or on a locked artboard", id.0))
 }
 
+/// An error ([`not_editable`]) when one of `ids`, which a caller names for `cmd`, is in `doc` and can't be edited.
+pub(crate) fn check_editable(doc: &Document, ids: &[NodeId], cmd: &str) -> Result<()> {
+    let editable = doc.editable();
+    match ids.iter().find(|id| doc.node(**id).is_some() && !editable(**id)) {
+        Some(id) => Err(not_editable(cmd, *id)),
+        None => Ok(()),
+    }
+}
+
+/// [`check_editable`] of `targets`, the objects `cmd` acts on, when its params `p` name objects. Objects taken from the
+/// selection are not checked.
+pub(crate) fn check_named_editable(s: &Session, p: &Value, targets: &[NodeId], cmd: &str) -> Result<()> {
+    if super::named_ids(p)?.is_some() { check_editable(&s.doc()?.doc, targets, cmd) } else { Ok(()) }
+}
+
 /// [`roots_in_paint_order`] of the objects that a caller names in `ids` for `cmd`, a command that takes them out of
 /// their places to make a new object: an error when one of them can't be edited. An object listed with one that holds it
 /// is not checked, since it goes along with that one. Layers are not objects, so an object listed with its layer is
 /// checked.
 pub(crate) fn editable_roots(doc: &Document, ids: &[NodeId], cmd: &str) -> Result<Vec<NodeId>> {
-    let editable = doc.editable();
     let objects = ids.iter().copied().filter(|id| doc.node(*id).is_some_and(|n| !n.is_layer())).collect();
-    if let Some(id) = outermost(doc, objects).into_iter().find(|id| !editable(*id)) {
-        return Err(not_editable(cmd, id));
-    }
+    check_editable(doc, &outermost(doc, objects), cmd)?;
     Ok(roots_in_paint_order(doc, ids))
 }
 

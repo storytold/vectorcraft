@@ -10,6 +10,7 @@ use super::{
     Appearance, AppearanceItem, Arc, Beside, Color, Document, EngineError, LineCap, LineJoin, LiveShape, Node, NodeId, NodeKind, Paint, Point, Rect,
     Result, Session, StrokeLayer, TRACE_NAME, TraceView, Value, bad, fill_only, ids_json, json, root_ids, shape_node, str_param, switch_or, tr,
 };
+use crate::cmd::edit::check_named_editable;
 
 #[cfg(test)]
 thread_local! {
@@ -1840,6 +1841,7 @@ impl TraceRun {
             other => return Err(EngineError::Other(format!("`{other}` doesn't trace an image"))),
         };
         let prepared = prepare(s, command, p)?;
+        check_named_editable(s, p, &[prepared.inputs.target], command)?;
         // The object traced is named, so the command applies the trace to it whatever is
         // selected by then.
         let mut params = if p.is_object() { p.clone() } else { json!({}) };
@@ -1922,7 +1924,10 @@ impl TraceRun {
 /// Apply a trace, looking up library paints with the very keys the worker matched against.
 pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Value> {
     let c = if expand { "imageTrace.makeAndExpand" } else { "imageTrace.make" };
+    let handed_in = s.trace_hand_off.take();
     let Prepared { inputs, trace, view, params_json, preset_label, library } = prepare(s, c, p)?;
+    // A trace handed in names its object, which may have been hidden or locked while it ran.
+    check_named_editable(s, p, &[inputs.target], c)?;
     let group_by_color = expand && by_color_param(c, p)?;
     // A saved preset's settings join the journal entry, so a replay traces as this run did after
     // the preset is changed, renamed or deleted.
@@ -1935,7 +1940,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     // stops when the script is asked to stop.
     let stop = s.script_in_run.then(|| s.script_interrupt());
     let Traced { raster, res, swatches, seams: seam_fills, inks, display, exceeded_ink_cap, ink_cap, mut warnings, enlarge, .. } =
-        match s.trace_hand_off.take() {
+        match handed_in {
             Some(traced) if traced.inputs == inputs => traced,
             _ => {
                 let go_on = |_: u64, _: u64| stop.as_ref().is_none_or(|i| !i.is_set());
@@ -2276,6 +2281,7 @@ pub(super) fn trace_set_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn trace_release(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, "imageTrace.release")?;
     let ids = s.edit("Release Image Trace", |d, sel| {
         let mut out = vec![];
         let mut released = Beside::replacing(d, &targets);
@@ -2298,6 +2304,7 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "imageTrace.expand";
     let by_color = by_color_param(C, p)?;
     let targets = trace_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     if by_color {
         // A trace made with Auto Grouping is refused even when none of its paths were grouped.
         let d = &s.doc()?.doc;
