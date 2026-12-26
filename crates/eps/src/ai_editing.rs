@@ -281,7 +281,8 @@
 //! its shape left out, gradient meshes the reader wouldn't read back as
 //! they are, folded meshes mostly turned over, meshes with a point in a Lab spot color or
 //! in a Lab swatch's color that RGB can't show, and meshes in pattern tiles as their drawn look,
-//! blends the reader wouldn't read back live as their steps, other live objects (placed
+//! blends the reader wouldn't read back live and blends that make another number of steps at a large
+//! canvas's scale as their steps, other live objects (placed
 //! documents included) as their art, strokes a plain line can't draw and the object's art style doesn't hold
 //! as their filled outlines, several fills or strokes, and a fill or stroke with an opacity or a
 //! blending mode of its own beside another, as a group of a path for each with its transparency, freeform
@@ -621,6 +622,12 @@ fn export_held_inner(
         }
         d
     });
+    let mut file_blends = writer::FileBlends::default();
+    let (mut blend_symbols, mut full_size) = (HashSet::new(), HashMap::new());
+    if scale != 1.0 {
+        blend_symbols = writer::symbols_with_blends(doc, &mut file_blends);
+        full_size = writer::counted_at_full_size(doc, &doc.layers, &blend_symbols, &mut file_blends, 1.0 / scale);
+    }
     // Symbols are defined at their own size, whatever the canvas.
     let symbol_doc = doc;
     let doc = reduced.as_ref().unwrap_or(doc);
@@ -635,7 +642,10 @@ fn export_held_inner(
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
-    w.blends_live = scale == 1.0;
+    w.canvas_scale = scale;
+    w.full_size = full_size;
+    w.blend_symbols = blend_symbols;
+    w.file_blends = file_blends;
     w.designs_live = designs_live && scale == 1.0;
     w.symbols_ahead = designs_live;
     w.meshes_live = scale == 1.0;

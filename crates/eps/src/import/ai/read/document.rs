@@ -948,10 +948,10 @@ pub struct Symbols {
     /// The global and spot colors the symbols' art is linked to, as swatches, as [`read`] adds
     /// them to a document read from the layers.
     pub swatches: Vec<Swatch>,
-    /// The data's declared large canvas scale (1 when it declares none), not applied to the art.
-    pub canvas_scale: f64,
-    /// [`Structure::symbols_own_size`].
-    pub own_size: bool,
+    /// How many times as large the art is to be drawn, which it isn't yet; `None`: it is at its size.
+    pub scale: Option<f64>,
+    /// A symbol holds a blend that kept its drawn steps.
+    pub blends_drawn: bool,
 }
 
 /// The symbols of the editing data `data`, for a file whose layers aren't read (a symbol library
@@ -959,8 +959,11 @@ pub struct Symbols {
 /// instance of a symbol the data doesn't define, and with links to graphic styles kept in `visible`.
 /// The symbols are those defined before reading stops and before the first layer; `None` when there
 /// are none. Art they give no color is black in the color mode the header gives, or else in that of
-/// `visible`. `names` reads their names and keeps the notes on those it brings in.
-pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Option<Symbols> {
+/// `visible`. `names` reads their names and keeps the notes on those it brings in. `scale`: how many
+/// times as large their art is to be drawn, from the data's declared large canvas scale (1 when it
+/// declares none); their blends that would then make another number of steps are their drawn steps.
+/// It isn't asked for data VectorCraft wrote, whose symbols are at their own size.
+pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names, scale: impl FnOnce(f64) -> Option<f64>) -> Option<Symbols> {
     crate::import::ai::find(data, b"BeginSymbol")?;
     let mut r = read_definitions(data, visible.color_mode, names.encoding, false, SymbolPdfs::default);
     r.check_symbols();
@@ -968,6 +971,9 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
     if r.doc.symbols.is_empty() {
         return None;
     }
+    let scale = if r.symbols_own_size { None } else { scale(r.canvas_scale) };
+    let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
+    let steps_back = scale.is_some_and(|k| crate::import::put_back_in_symbols(&mut r.doc, &r.drawn_steps, k, &mut left));
     let guides_warning = crate::symbol_guides::settle(&mut r.doc, &r.symbol_guides);
     let space = r.ensure_space();
     let (styles, mut ids, _) = r.graphic_styles(space);
@@ -1010,7 +1016,8 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
         .chain(art_names(symbols.iter().map(|(s, _)| &*s.art)))
         .collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    Some(Symbols { symbols, guides_warning, images, swatches, canvas_scale: r.canvas_scale, own_size: r.symbols_own_size })
+    let blends_drawn = steps_back || symbols.iter().any(|(s, _)| r.symbol_blends_drawn.contains(&s.name));
+    Some(Symbols { symbols, guides_warning, images, swatches, scale, blends_drawn })
 }
 
 impl Reader<'_> {
@@ -1636,6 +1643,20 @@ impl<'a> Reader<'a> {
         if k.is_finite() && k > 0.0 { k } else { 1.0 }
     }
 
+    /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
+    /// blends of the symbols that would then make another number of steps are their drawn steps again.
+    fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
+        let mut left = crate::import::ai::MAX_RESCALED_OBJECTS;
+        let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut left);
+        if crate::import::scale_read_symbols(doc, k) || back {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+        for step in self.drawn_steps.objects_mut() {
+            crate::import::place_instances_by(step, Affine::scale(1.0 / k));
+        }
+    }
+
     /// The space an image's matrix is in → where the art being read goes: [`Self::space`], and in a
     /// symbol's art (outside a pattern's definition) the canvas's space turned y up about art space's
     /// origin there, as an instance's matrix in it is; `None` there without a template box. In a
@@ -2010,7 +2031,7 @@ impl<'a> Reader<'a> {
 
     /// The art read that isn't in the document: the art of the brushes `lib`, the looks of warped
     /// type, the type with dashes aligned to corners in its style, the parts of the envelopes that
-    /// wait for their type and the drawn art of the live ones.
+    /// wait for their type, the drawn art of the live ones and the remembered drawn steps of blends.
     fn art_apart<'s>(&'s mut self, lib: Option<&'s mut Vec<vectorcraft_brush::Brush>>) -> impl Iterator<Item = &'s mut Node> {
         lib.into_iter()
             .flatten()
@@ -2019,6 +2040,7 @@ impl<'a> Reader<'a> {
             .chain(self.dashed_type.iter_mut().map(|d| Arc::make_mut(&mut d.styled)))
             .chain(self.typed_envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner)))
             .chain(self.envelopes_drawn.iter_mut().map(|(_, drawn)| drawn))
+            .chain(self.drawn_steps.objects_mut().map(Arc::make_mut))
     }
 
     /// Settle the objects that the data never closed, each with a warning.
@@ -2070,6 +2092,7 @@ impl<'a> Reader<'a> {
             n.children().into_iter().flatten().for_each(|c| hold(c, held));
         }
         self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        self.drawn_steps.objects().for_each(|n| hold(n, &mut held));
         if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
@@ -2077,7 +2100,7 @@ impl<'a> Reader<'a> {
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
         if let Some(s) = self.symbol_scale() {
-            crate::import::scale_symbols(&mut doc, s);
+            self.scale_symbols(&mut doc, s);
             crate::symbol_guides::scale(&mut self.symbol_guides, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -2213,8 +2236,8 @@ impl<'a> Reader<'a> {
             let links: HashMap<NodeId, u32> = self.style_links.iter().filter_map(|(node, name)| Some((*node, *ids.get(name)?))).collect();
             if !links.is_empty() {
                 link_styles(&mut doc.layers, &links, &styles, 0);
-                for symbol in &mut doc.symbols {
-                    link_styles(std::slice::from_mut(&mut symbol.art), &links, &styles, 0);
+                for art in doc.symbols.iter_mut().map(|s| &mut s.art).chain(self.drawn_steps.objects_mut()) {
+                    link_styles(std::slice::from_mut(art), &links, &styles, 0);
                 }
                 for pattern in doc.patterns.iter_mut().chain(graph_labels.patterns.iter_mut().map(|(_, p)| p)) {
                     link_styles(&mut pattern.art, &links, &styles, 0);
@@ -2268,7 +2291,7 @@ impl<'a> Reader<'a> {
             // Merging objects would leave the own art of a blend that waits for its type, hidden, among
             // the art round it: that art leaves first, and the blends keep their drawn steps.
             if !self.typed_blends.is_empty() && doc.layers_too_deep() {
-                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0 };
+                let waiting = super::super::blend::TypedBlends { blends: std::mem::take(&mut self.typed_blends), budget: 0, grown: None };
                 let slots = waiting.slots();
                 doc.walk(|n| {
                     let name = n.name.as_deref().filter(|_| slots.contains(&n.id));
@@ -2329,7 +2352,8 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
-            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget, grown: None },
+            drawn_steps: self.drawn_steps,
             frames_of_left_keys,
             styles_read,
             text_paints,
