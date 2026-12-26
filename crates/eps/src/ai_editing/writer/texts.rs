@@ -1204,6 +1204,8 @@ fn loses(
             // Key 11 holds a kerning of 0 without optical kerning, key 8 of the story the others.
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
+            // Not part of the look, so losing it isn't reported.
+            new_type: s.new_type,
             ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
         };
         s != held || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)

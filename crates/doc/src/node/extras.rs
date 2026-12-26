@@ -665,25 +665,27 @@ impl Node {
     /// source without options of its own that is a group counts with those its shown members share.
     /// Nothing changes when the options differ, when a shown source has none, or when the outline
     /// of this object is over [`crate::text::MAX_TAKEN_WRAP`] and larger than those of the sources
-    /// together.
-    pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) {
+    /// together. Returns whether that limit drops the options.
+    pub fn take_shared_text_wrap(&mut self, sources: &[&Node]) -> bool {
         let shared = same_text_wrap(sources.iter().filter(|n| n.visible).map(|n| n.found_text_wrap()));
         if shared.is_none() {
-            return;
+            return false;
         }
         let units = crate::text::wrap_outline_units(self);
         // The sources can be in different layers, so each is measured on its own. Measuring one can
         // take the overlap of its clipping path, so it waits until the size matters.
         let shown = sources.iter().filter(|n| n.visible);
         let from = || shown.fold(0, |all: usize, n| all.saturating_add(crate::text::wrap_outline_units(n)));
-        if units <= crate::text::MAX_TAKEN_WRAP || units <= from() {
+        let fits = units <= crate::text::MAX_TAKEN_WRAP || units <= from();
+        if fits {
             self.extras_mut().wrap = shared;
         }
+        !fits
     }
 
     /// The text wrap options of this object, else those that the shown members of a group share. The
     /// clipping path of a clip group, its first member, does not count.
-    fn found_text_wrap(&self) -> Option<crate::TextWrap> {
+    pub fn found_text_wrap(&self) -> Option<crate::TextWrap> {
         self.extras().wrap.or_else(|| match &self.kind {
             NodeKind::Group { children, clip } => {
                 same_text_wrap(children.iter().skip(usize::from(*clip)).filter(|c| c.visible).map(|c| c.found_text_wrap()))

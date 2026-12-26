@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
-use vectorcraft_doc::text::{TypeChanges, TypeStyles, font_change, keep_file_font, same_attr, same_attrs};
+use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
 use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
 use vectorcraft_text::edit::restyle_paragraphs;
 
@@ -97,6 +97,10 @@ const PARAGRAPH_SETS: [[&str; 2]; 2] = [KINSOKU, MOJIKUMI];
 
 /// The key of the PostScript name an opened file gave a font ([`CharStyle::font_postscript`]).
 const FONT_POSTSCRIPT: &str = "font_postscript";
+
+/// The key of the values type was made with that neither a style nor a person set
+/// ([`CharStyle::new_type`]), which belong to the type and never to a style.
+const NEW_TYPE: &str = "newType";
 
 /// The keys that name a font: its family and style.
 const FONT: [&str; 2] = ["font_family", "font_style"];
@@ -292,6 +296,7 @@ fn to_map<T: Serialize>(v: &T) -> Option<Map<String, Value>> {
 fn to_attrs<T: Serialize>(v: &T) -> Map<String, Value> {
     let mut m = to_map(v).unwrap_or_default();
     m.remove("style_name");
+    m.remove(NEW_TYPE);
     m
 }
 
@@ -371,7 +376,7 @@ pub fn para_attrs(v: &ParaStyle) -> Map<String, Value> {
 
 /// Every attribute name `T` reads, including those its JSON leaves out at their defaults (Auto
 /// leading and kerning, no mojikumi…): the field names serde's derive hands `deserialize_struct`.
-/// Not `justify_auto`, which [`to_map`] turns into `"justify": "Auto"`.
+/// Not `justify_auto`, which [`to_map`] turns into `"justify": "Auto"`, nor [`NEW_TYPE`].
 fn attr_names<T: DeserializeOwned>() -> Vec<&'static str> {
     use serde::de::{Error as _, Visitor, value::Error};
 
@@ -394,19 +399,20 @@ fn attr_names<T: DeserializeOwned>() -> Vec<&'static str> {
     let mut fields: &'static [&'static str] = &[];
     // Always an error: the probe only records the names.
     let _ = T::deserialize(Names(&mut fields));
-    fields.iter().copied().filter(|&f| f != "justify_auto").collect()
+    fields.iter().copied().filter(|&f| f != "justify_auto" && f != NEW_TYPE).collect()
 }
 
 /// `base` with `attrs` written over it (unknown or ill-typed attributes are an error).
 pub(crate) fn with_attrs<T: Serialize + DeserializeOwned>(base: &T, attrs: &Map<String, Value>, cmd: &str) -> Result<T> {
     let mut m = to_attrs(base);
-    if let Some(full) = to_map(base) {
-        m.insert("style_name".into(), full.get("style_name").cloned().unwrap_or(Value::Null));
+    if let Some(mut full) = to_map(base) {
+        m.insert("style_name".into(), full.remove("style_name").unwrap_or(Value::Null));
+        m.extend(full.remove(NEW_TYPE).map(|v| (NEW_TYPE.to_string(), v)));
     }
     let names = attr_names::<T>();
     for (k, v) in attrs {
         // Not only the keys `base` writes: those at their defaults (Auto leading…) are left out.
-        if !m.contains_key(k) && !names.contains(&k.as_str()) {
+        if k == NEW_TYPE || (!m.contains_key(k) && !names.contains(&k.as_str())) {
             return Err(bad(cmd, format!("unknown attribute `{k}`")));
         }
         m.insert(k.clone(), v.clone());
@@ -560,36 +566,52 @@ fn restyle_run(cur: &CharStyle, block: Option<(f64, f64)>, [old, new, base, old_
     (next, leading)
 }
 
-/// [`restyle_run`] for a run in a paragraph in style `para`, with language updates when the
-/// language entry changes and the run follows the old layer. Every run keeps its language when
-/// both sets of styles inherit the document language.
+/// [`restyle_run`] for a run in a paragraph in style `para`, whose language and Character Alignment
+/// also follow the styles where no style and no person set them ([`follow_unstyled`]).
 fn restyle_styled(
-    [was, now]: [&TypeStyles; 2],
+    styles: [&TypeStyles; 2],
     para: Option<&str>,
     cur: &CharStyle,
     block: Option<(f64, f64)>,
-    [old, new, base, old_base, given]: [&Map<String, Value>; 5],
+    maps: [&Map<String, Value>; 5],
 ) -> (CharStyle, bool) {
-    let (mut next, leading) = restyle_run(cur, block, [old, new, base, old_base, given]);
-    let [old, new] = [old.get("language"), new.get("language")];
-    next.language = cur.language.clone();
-    if old == new {
-        return (next, leading);
-    }
-
-    let name = cur.style_name.as_deref();
-    let old_document_language = was.document_language(para, name);
-    let new_document_language = now.document_language(para, name);
-    if old_document_language.is_some() && new_document_language.is_some() {
-        return (next, leading);
-    }
-
-    let old_language = old.or_else(|| old_base.get("language")).unwrap_or(&Value::Null);
-    if json!(cur.language) == *old_language || old_document_language.is_some_and(|language| cur.language.as_deref() == Some(language)) {
-        let inherited = || new_document_language.or_else(|| base.get("language").and_then(Value::as_str));
-        next.language = new.map_or_else(inherited, Value::as_str).map(str::to_string);
-    }
+    let (mut next, leading) = restyle_run(cur, block, maps);
+    follow_unstyled(&mut next, cur, para, styles, maps);
     (next, leading)
+}
+
+/// Give `next`, which [`restyle_run`] made of `cur` with `maps`, the language and Character Alignment
+/// of `cur`'s styles where `cur` has them from no style and no person ([`TypeStyles::unstyled`]) under
+/// the styles `was`, and those values back where no style of `now` sets the attribute anymore. A run
+/// keeps its own when neither set of styles sets the attribute. The default language that the new
+/// definition names replaces another one that the old definition gave.
+fn follow_unstyled(next: &mut CharStyle, cur: &CharStyle, para: Option<&str>, [was, now]: [&TypeStyles; 2], maps: [&Map<String, Value>; 5]) {
+    let [old, new, base, old_base, _] = maps;
+    for key in UNSTYLED {
+        let [had, gets] = [was, now].map(|s| s.unstyled(para, cur.style_name.as_deref(), key, &cur.new_type));
+        if had.is_some() == gets.is_some() {
+            continue;
+        }
+        let had = had.or_else(|| old.get(key).or_else(|| old_base.get(key)).cloned());
+        let gets = new.get(key).cloned().or(gets).or_else(|| base.get(key).cloned());
+        if let Some(v) = gets
+            && same_attr(key, Some(&cur.unstyled_attr(key)), had.as_ref())
+        {
+            next.set_unstyled_attr(key, &v);
+        }
+    }
+}
+
+/// Give `st`, which applying a character style made of `cur`, the language and Character Alignment
+/// `cur` was made with, or the document's language ([`TypeStyles::unstyled`]), where that changed the
+/// attribute (`replaced`) and no style sets it.
+fn restore_unstyled(st: &mut CharStyle, cur: &CharStyle, styles: &TypeStyles, para: Option<&str>, replaced: impl Fn(&str) -> bool) {
+    st.new_type = cur.new_type;
+    for key in UNSTYLED.into_iter().filter(|k| replaced(k)) {
+        if let Some(v) = styles.unstyled(para, st.style_name.as_deref(), key, &cur.new_type) {
+            st.set_unstyled_attr(key, &v);
+        }
+    }
 }
 
 /// A paragraph's old style and its new one (`None`: `[Normal Paragraph Style]`).
@@ -1523,6 +1545,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let char_default = d.default_char_style();
     let styles = TypeStyles::of(d);
     struct Layer {
+        para: Option<String>,
         base: CharStyle,
         attrs: Map<String, Value>,
         /// For Normal under a paragraph style that sets a font or its settings: text in that font has
@@ -1532,12 +1555,13 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         leading: bool,
     }
     let layer = |para: Option<&str>| -> Result<Layer> {
+        let name = para.map(str::to_string);
         if !styles.holds_chars() {
             let base = match with_attrs(&char_default, &normal, &c) {
                 Err(e) if clear => return Err(e),
                 base => base.unwrap_or_else(|_| char_default.clone()),
             };
-            return Ok(Layer { base, attrs: attrs.clone(), own_font: false, leading: false });
+            return Ok(Layer { para: name, base, attrs: attrs.clone(), own_font: false, leading: false });
         }
         let (over, mut attrs) = (styles.para_attrs(para), attrs.clone());
         let leading = clear && over.contains_key("leading");
@@ -1550,7 +1574,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
                 }
             }
         }
-        Ok(Layer { base: styles.base(para), attrs, own_font, leading })
+        Ok(Layer { para: name, base: styles.base(para), attrs, own_font, leading })
     };
     let char_fn = |cur: &CharStyle, layer: &Layer| -> Result<CharStyle> {
         let base = if clear { &layer.base } else { cur };
@@ -1595,6 +1619,7 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
             }
         }
         st.style_name = style_name.clone();
+        restore_unstyled(&mut st, cur, &styles, layer.para.as_deref(), |k| clear || layer.attrs.contains_key(k));
         Ok(st)
     };
     let para_fn = |cur: &ParaStyle| -> Result<ParaStyle> {

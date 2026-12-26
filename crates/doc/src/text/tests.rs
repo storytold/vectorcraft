@@ -85,6 +85,54 @@ fn a_character_takes_what_its_paragraph_style_gives_under_its_own_style() {
     assert_eq!(TypeChanges::new(none.clone(), none).follow(None, Some("Body"), &base), None);
 }
 
+/// What new type was given by neither a style nor a person is saved only when there is such a value.
+/// A character saved without it reads as one that has none, and an unknown language as no value.
+#[test]
+fn the_values_new_type_was_made_with_are_saved_only_when_set() {
+    use serde_json::json;
+    let plain = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, ..CharStyle::default() };
+    let mut saved = serde_json::to_value(&plain).unwrap();
+    assert_eq!(saved.get("newType"), None);
+    assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap().new_type, NewTypeDefaults::default());
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    assert_eq!(
+        serde_json::to_value(CharStyle { new_type: made, ..plain.clone() }).unwrap()["newType"],
+        json!({"language": "de", "charAlign": "emBoxCenter"})
+    );
+    for (file, read) in [
+        (json!({"language": "de", "charAlign": "emBoxCenter"}), made),
+        (json!({"language": "de"}), NewTypeDefaults { language: Some("de"), char_align: None }),
+        (json!({"language": "no such language"}), NewTypeDefaults::default()),
+    ] {
+        saved["newType"] = file;
+        assert_eq!(serde_json::from_value::<CharStyle>(saved.clone()).unwrap(), CharStyle { new_type: read, ..plain.clone() });
+    }
+}
+
+/// Type that still has the language and the Character Alignment it was made with takes a paragraph
+/// style's, and gets its own back from a style that sets none. Without a record of them, or once a
+/// person set the same values, both are overrides.
+#[test]
+fn values_nobody_set_follow_the_paragraph_style() {
+    use serde_json::json;
+    let mut d = crate::Document::new(100.0, 100.0);
+    let chars = attrs(json!({"language": "fr", "charAlign": "icfTop"}));
+    d.para_styles.push(TextStyleDef { char_attrs: chars, ..TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let made = NewTypeDefaults { language: Some("de"), char_align: Some(CharAlign::EmBoxCenter) };
+    let new = CharStyle { language: Some("de".into()), char_align: CharAlign::EmBoxCenter, new_type: made, ..CharStyle::default() };
+    let body = changes.follow(None, Some("Body"), &new).unwrap();
+    assert_eq!((body.language.as_deref(), body.char_align, body.new_type), (Some("fr"), CharAlign::IcfTop, made));
+    assert_eq!(changes.follow(Some("Body"), None, &body), Some(new.clone()));
+    assert_eq!(changes.clear(Some("Body"), None, &CharStyle { language: Some("tr".into()), ..body }), Some(new.clone()));
+    let mut set = new.clone();
+    set.choose_language(Some("de".into()));
+    set.choose_char_align(CharAlign::EmBoxCenter);
+    assert_eq!(set, CharStyle { new_type: NewTypeDefaults::default(), ..new });
+    assert_eq!(changes.follow(None, Some("Body"), &set), None);
+}
+
 /// New type is in the document's language where no style sets one: it takes a paragraph style's
 /// language, as type in the default language does, and goes back to the document's. A language set on
 /// the character, or given by the Normal character style, is another matter.
