@@ -11976,7 +11976,8 @@ Appearance keeps that place too. A stroke with a weight of 0 draws nothing itsel
 other than None, a Rasterize on it with a white background and without Create Clipping Mask still draws, and so does an
 SVG filter that can be read and that creates pixels without painted input, such as a flood or turbulence. A filter that
 only blurs what it is given shows nothing when no effect before it draws. This applies to a path, to type and to the
-frame of area type, also when that object is a clipping path.
+frame of area type, also when that object is a clipping path, and to a group, a layer and the strokes in the art of a
+symbol instance.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
