@@ -3,7 +3,7 @@
 //! writer's walk, without transparency.
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use kurbo::Shape;
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::inks::{process_plate, spot_color, stop_inks};
 use vectorcraft_doc::pattern::{NESTED_OFF_PLATE_WARNING, NESTED_WARNING};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{
@@ -53,7 +54,7 @@ const IMAGE_PARTLY: &str = "partly transparent image pixels are written over whi
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
 const SPOT_GRADIENTS_RGB: &str =
-    "gradients mixing a spot color with RGB or Lab colors are written without the spot ink along or across strokes and in composite print jobs";
+    "gradients mixing a spot color with RGB or Lab colors, or with a spot color named for a process ink, are written without the spot ink along or across strokes and in composite print jobs";
 const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
 const SPOT_GRADIENTS_L2: &str =
     "gradients mixing a spot color with other inks are written in process colors at PostScript Level 2 (Level 3 keeps the spot inks)";
@@ -478,6 +479,24 @@ pub(crate) fn colorant_name(doc: &Document, name: &str, in_rip: bool) -> String 
     colorant
 }
 
+/// The spot swatch of `doc` that gradient stop `s` is linked to.
+fn spot_link<'s>(doc: &Document, s: &'s vectorcraft_color::GradientStop) -> Option<&'s str> {
+    s.swatch.as_deref().filter(|n| doc.swatch(n).is_some_and(|w| w.spot))
+}
+
+/// Whether a spot stop contributes its tint or process plates.
+fn spot_stop_has_ink(s: &vectorcraft_color::GradientStop) -> bool {
+    s.tint > 0.0 || s.plates.is_some()
+}
+
+/// Whether each stop of `g` with ink is a tint of swatch `name` alone. `inks` holds the ink coverage
+/// of each stop.
+fn in_one_swatch(g: &vectorcraft_color::Gradient, inks: &[Vec<f32>], name: &str) -> bool {
+    let bare = |inks: &[f32]| inks.iter().all(|t| unit(*t) <= 0.0);
+    let alone = |s: &vectorcraft_color::GradientStop| s.swatch.as_deref() == Some(name) && s.plates.is_none_or(|p| bare(&p));
+    g.stops.iter().zip(inks).all(|(s, v)| alone(s) || bare(v))
+}
+
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
@@ -561,8 +580,8 @@ pub(crate) struct Scene<'a> {
     /// plate below it is left as it is ([`Self::inked_spans`]).
     keep_below: bool,
     /// While a gradient along or across a stroke or a composite print job is written: a gradient
-    /// that mixes a spot ink with colors written in RGB is written in process colors, without the
-    /// ink ([`Self::ink_stops`]).
+    /// that mixes a spot ink with colors written in RGB, or with one named for a process ink, is
+    /// written in the colors it shows, without the ink ([`Self::ink_stops`]).
     process_rgb_mixes: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
@@ -642,7 +661,8 @@ impl<'a> Scene<'a> {
     }
 
     /// This scene drawing a sheet of a composite print job when `composite` is true: a gradient that
-    /// mixes a spot ink with colors written in RGB is in process colors, as no plate is made of it.
+    /// mixes a spot ink with colors written in RGB, or with one named for a process ink, is in the
+    /// colors it shows, as no plate is made of it.
     pub fn on_composite(mut self, composite: bool) -> Self {
         self.process_rgb_mixes = composite;
         self
@@ -1784,11 +1804,15 @@ impl<'a> Scene<'a> {
     }
 
     /// The stops of a gradient with a spot ink as tints of its inks: a Separation space when every
-    /// stop is a tint of one spot ink or paper white, else (at Level 3) a DeviceN space of the
-    /// process inks the stops use, in CMYK order, and the spot inks, in the order the stops name
-    /// them. Paper white adds no ink, a gray stop is black ink, and a spot stop's process plates
-    /// print with its ink. A stop whose color is otherwise written in RGB is separated into the
-    /// process inks, with a warning, except where such mixes are written in process colors
+    /// stop is a tint of one spot ink or paper white, or (at Level 3) a DeviceN space for other
+    /// mixes with spot plates. DeviceN lists process inks in CMYK order, then spot inks in the order
+    /// the stops name them. Paper white adds no ink, a gray stop is black ink, and a spot stop's
+    /// process plates print with its ink. A spot ink named for a process plate is that process ink in a gradient
+    /// with other inks, its tint layered over the stop's amount of it
+    /// ([`vectorcraft_doc::inks::stop_inks`]); a mix of it with process inks alone is in CMYK at
+    /// both levels. A stop whose color is otherwise written in RGB is separated into the
+    /// process inks, with a warning, except where the colors shown are kept, with a warning for a
+    /// gradient that mixes such a color or an ink named for a process plate
     /// ([`Self::process_rgb_mixes`]). An off-center midpoint is a stop
     /// with the inks halfway between its two stops. Stop opacity is left out, so the stops that
     /// color a stretch ([`vectorcraft_color::Gradient::reached_stops`]) name the inks, a spot ink
@@ -1798,18 +1822,72 @@ impl<'a> Scene<'a> {
     /// also with a warning, spot inks that would share an RGB alternate at Level 3 give their tints
     /// to be written in RGB ([`GradientSpace::Overprint`]), so both levels have the same colors.
     fn ink_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<(GradientSpace, RawStops)> {
-        let doc = self.doc;
-        let spot_of = |s: &vectorcraft_color::GradientStop| -> Option<String> {
-            s.swatch.as_deref().filter(|n| doc.swatch(n).is_some_and(|w| w.spot)).map(str::to_string)
-        };
         let reached = g.reached_stops();
-        // The spot inks, collected up to one more than a DeviceN space can hold.
-        let mut names: Vec<String> = vec![];
-        for (s, &r) in g.stops.iter().zip(&reached) {
-            if let Some(n) = spot_of(s).filter(|_| r && (s.tint > 0.0 || s.plates.is_some()))
-                && !names.contains(&n)
+        let (names, plate_named) = self.gradient_spots(g, &reached);
+        if names.is_empty() && !plate_named.contains(&true) {
+            return None;
+        }
+        if !g.method.is_classic() {
+            self.warn(if g.method.is_hue() { SPOT_GRADIENTS_HUE } else { SPOT_GRADIENTS_PERCEPTUAL });
+            return None;
+        }
+        // Without a solid color, a swatch named for a process plate is no ink.
+        let no_ink = |(name, linked): (&&str, bool)| linked && self.doc.swatch(name).is_none_or(|w| w.paint.color().is_none());
+        if names.len() > MAX_DEVICE_N || PROCESS_PLATES.iter().zip(plate_named).any(no_ink) {
+            self.warn(SPOT_GRADIENTS_SHARED);
+            return None;
+        }
+        let (inks, separated) = self.stop_coverage(g, &reached, &names)?;
+        let mut process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|v| v[i] > 0.0)).collect();
+        if names.is_empty() && process.is_empty() {
+            // Tints of 0% alone print no ink, whatever colors the stops store.
+            return Some((GradientSpace::Process(Space::Cmyk), g.stops.iter().map(|s| (s.offset, vec![0.0; 4])).collect()));
+        }
+        // The one spot ink of a gradient that prints nothing else.
+        let one = match (names.as_slice(), process.as_slice()) {
+            ([], &[i]) if plate_named[i] && in_one_swatch(g, &inks, PROCESS_PLATES[i]) => Some(PROCESS_PLATES[i]),
+            ([name], []) => Some(name.as_str()),
+            _ => None,
+        };
+        if one.is_none() && self.process_rgb_mixes && plate_named.contains(&true) {
+            self.warn(SPOT_GRADIENTS_RGB);
+            return None;
+        }
+        let space = self.mix_space(one, &process, &names)?;
+        if separated {
+            self.warn(SPOT_GRADIENTS_CMYK);
+        }
+        if let GradientSpace::Process(_) = space {
+            process = vec![0, 1, 2, 3];
+        }
+        let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
+        let mut out = vec![];
+        for (i, s) in g.stops.iter().enumerate() {
+            out.push((s.offset, pick(&inks[i])));
+            if let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1))
+                && (s.midpoint - 0.5).abs() > 1e-3
             {
-                names.push(n);
+                let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
+                out.push((s.half_mix_offset(n), pick(&half)));
+            }
+        }
+        Some((space, out))
+    }
+
+    /// The spot inks with a plate of their own that the stops of `g` use, in the order the stops
+    /// name them, up to one more than a DeviceN space can hold, and for each process ink whether a
+    /// stop is in a spot ink of its name. `reached` tells which stops color a stretch.
+    fn gradient_spots(&self, g: &vectorcraft_color::Gradient, reached: &[bool]) -> (Vec<String>, [bool; 4]) {
+        let doc = self.doc;
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut names: Vec<String> = vec![];
+        let mut plate_named = [false; 4];
+        for (s, _) in g.stops.iter().zip(reached).filter(|(s, r)| **r && spot_stop_has_ink(s)) {
+            let Some(n) = spot_link(doc, s) else { continue };
+            if let Some(i) = process_plate(n) {
+                plate_named[i] = true;
+            } else if seen.insert(n) {
+                names.push(n.to_string());
                 if names.len() > MAX_DEVICE_N {
                     break;
                 }
@@ -1820,24 +1898,20 @@ impl<'a> Scene<'a> {
         // ink's plate.
         let registration =
             |s: &vectorcraft_color::GradientStop| self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) && s.tint > 0.0;
-        if g.stops.iter().zip(&reached).any(|(s, &r)| r && registration(s)) {
-            for n in doc.spot_ink_names() {
-                if !names.contains(&n) && vectorcraft_doc::inks::spot_color(doc, &n).is_some() {
-                    names.push(n);
-                }
-            }
+        if g.stops.iter().zip(reached).any(|(s, &r)| r && registration(s)) {
+            names.extend(doc.spot_ink_names().into_iter().filter(|n| !seen.contains(n.as_str()) && spot_color(doc, n).is_some()));
         }
-        if names.is_empty() {
-            return None;
-        }
-        if !g.method.is_classic() {
-            self.warn(if g.method.is_hue() { SPOT_GRADIENTS_HUE } else { SPOT_GRADIENTS_PERCEPTUAL });
-            return None;
-        }
-        if names.len() > MAX_DEVICE_N {
-            self.warn(SPOT_GRADIENTS_SHARED);
-            return None;
-        }
+        (names, plate_named)
+    }
+
+    /// The ink coverage of each stop of `g`: the four process inks, then a tint of each spot ink in
+    /// `names`. `reached` tells which stops color a stretch; the others have no ink. The flag tells
+    /// whether a color otherwise written in RGB was separated into the process inks. `None`, with a
+    /// warning, for a gradient with such a color where the colors shown are kept
+    /// ([`Self::process_rgb_mixes`]).
+    fn stop_coverage(&mut self, g: &vectorcraft_color::Gradient, reached: &[bool], names: &[String]) -> Option<(Vec<Vec<f32>>, bool)> {
+        let doc = self.doc;
+        let intent = self.cms.settings().intent;
         // Paper white exactly: any ink at all, however little, is kept.
         let paper = |c: &Color| match *c {
             Color::Gray { k } => k <= 0.0,
@@ -1845,14 +1919,17 @@ impl<'a> Scene<'a> {
             Color::Rgb { r, g, b } => [r, g, b].iter().all(|&v| v >= 1.0),
             Color::Lab { l, a, b } => l >= 100.0 && a == 0.0 && b == 0.0,
         };
-        // Each stop's ink coverage: the four process inks, then one tint per spot ink.
         let mut separated = false;
         let mut inks: Vec<Vec<f32>> = Vec::with_capacity(g.stops.len());
-        for (s, &r) in g.stops.iter().zip(&reached) {
+        for (s, &r) in g.stops.iter().zip(reached) {
             let mut v = vec![0.0; 4 + names.len()];
-            match spot_of(s) {
+            match spot_link(doc, s) {
                 _ if !r => {}
                 _ if self.in_rip && s.swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION) => v.fill(unit(s.tint)),
+                Some(_) if !spot_stop_has_ink(s) => {}
+                Some(n) if process_plate(n).is_some() => {
+                    v[..4].copy_from_slice(&stop_inks(doc, &self.cms, &s.color, Some((n, s.tint)), s.plates, intent).cmyk);
+                }
                 Some(n) => {
                     if let Some(i) = names.iter().position(|m| *m == n) {
                         v[4 + i] = unit(s.tint);
@@ -1872,47 +1949,38 @@ impl<'a> Scene<'a> {
                     }
                     _ => {
                         separated = true;
-                        v[..4].copy_from_slice(&self.cms.to_cmyk(&s.color, self.cms.settings().intent).map(unit));
+                        v[..4].copy_from_slice(&self.cms.to_cmyk(&s.color, intent).map(unit));
                     }
                 },
             }
             inks.push(v);
         }
-        let process: Vec<usize> = (0..4).filter(|&i| inks.iter().any(|v| v[i] > 0.0)).collect();
-        let space = if let ([name], true) = (names.as_slice(), process.is_empty()) {
-            let Some(i) = self.spot_space(name) else {
-                self.warn(SPOT_GRADIENTS_SHARED);
-                return None;
-            };
-            GradientSpace::Inks(format!("VCsp{i}"), 1)
-        } else if self.o.level != Level::Three {
+        Some((inks, separated))
+    }
+
+    /// The space of a gradient's inks: the Separation space of `one` when the gradient is in that
+    /// spot ink alone, or CMYK for process inks alone at both levels. Other mixes use a DeviceN
+    /// space of process inks `process` (indices into CMYK) and spot inks `names` at Level 3.
+    /// At Level 2, mixes of spot inks alone use their RGB colors ([`GradientSpace::Overprint`]).
+    /// `None`, with a warning, when no space holds the inks.
+    fn mix_space(&mut self, one: Option<&str>, process: &[usize], names: &[String]) -> Option<GradientSpace> {
+        let space = if let Some(name) = one {
+            self.spot_space(name).map(|i| GradientSpace::Inks(format!("VCsp{i}"), 1))
+        } else if names.is_empty() {
+            Some(GradientSpace::Process(Space::Cmyk))
+        } else if self.o.level == Level::Three {
+            self.device_n_space(process, names)
+        } else {
             self.warn(SPOT_GRADIENTS_L2);
             if !process.is_empty() {
                 return None;
             }
-            GradientSpace::Overprint(names.iter().map(|n| self.spot_rgb(n)).collect::<Option<_>>()?)
-        } else {
-            let Some(space) = self.device_n_space(&process, &names) else {
-                self.warn(SPOT_GRADIENTS_SHARED);
-                return None;
-            };
-            space
+            return Some(GradientSpace::Overprint(names.iter().map(|n| self.spot_rgb(n)).collect::<Option<_>>()?));
         };
-        if separated {
-            self.warn(SPOT_GRADIENTS_CMYK);
+        if space.is_none() {
+            self.warn(SPOT_GRADIENTS_SHARED);
         }
-        let pick = |v: &[f32]| -> Vec<f32> { process.iter().map(|&i| v[i]).chain(v[4..].iter().copied()).collect() };
-        let mut out = vec![];
-        for (i, s) in g.stops.iter().enumerate() {
-            out.push((s.offset, pick(&inks[i])));
-            if let (Some(n), Some(next)) = (g.stops.get(i + 1), inks.get(i + 1))
-                && (s.midpoint - 0.5).abs() > 1e-3
-            {
-                let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.half_mix_offset(n), pick(&half)));
-            }
-        }
-        Some((space, out))
+        space
     }
 
     /// A DeviceN color space of process inks `process` (indices into CMYK) and spot inks `names`,
