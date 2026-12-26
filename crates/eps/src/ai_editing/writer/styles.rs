@@ -1638,13 +1638,21 @@ impl Writer<'_> {
     /// aligned to corners and path ends, when the reader keeps the object with that style: it draws as
     /// its drawn look, by the comparison the reader makes ([`crate::import::dashed_path_opens_live`]).
     /// The look leaves out shadows, glows and feathers, so an object with one never does, and the
-    /// reader takes Zig Zag only where the look has the path's own outline. An object that isn't
-    /// written so leaves nothing of its style behind.
+    /// reader takes Zig Zag and Pucker & Bloat only where the look has the path's own outline. One
+    /// whose Transform's copies don't fit ([`Self::copies_after`]) isn't compared, and one that fails
+    /// has taken its share of [`Self::copy_draws`]. An object that isn't written so leaves nothing of
+    /// its style behind.
     fn dashed_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         let effects = || orig.appearance.effects.iter().chain(orig.appearance.items.iter().flat_map(AppearanceItem::effects));
-        let unread = |e: &Effect| e.id == "distort.zigZag" || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
+        let outlined = |e: &Effect| e.id == "distort.zigZag" || (e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+        let unread = |e: &Effect| outlined(e) || (e.visible && !vectorcraft_effects::is_geometry(&e.id));
         if !dashed_path(orig) || !self.may_compare_dashes(orig) || effects().any(unread) {
             return None;
+        }
+        let mut draws = self.copy_draws;
+        if crate::import::transform_copies(&orig.appearance) > 0 {
+            self.copies_left.after_written(orig)?;
+            draws = draws.after_written(orig)?;
         }
         let mark = self.definitions_mark();
         let name = self.object_style(n, orig)?;
@@ -1655,6 +1663,7 @@ impl Writer<'_> {
         if crate::import::dashed_path_opens_live(self.doc, &live, strokes_as_written(n)) {
             return Some(name);
         }
+        self.copy_draws = draws;
         self.definitions_rollback(mark);
         None
     }

@@ -3659,7 +3659,8 @@ symbols and Calligraphic and Scatter brushes stay as they are in the newer form.
 are embedded (one that can't be decoded or has more than 33,554,432 pixels is written as its outline filled mid gray).
 In `"15"` and `"14"`, strokes with a gradient are written as filled outlines. In `"14"`, artboard names of your own are
 left out too, strokes with a width profile are written as filled outlines, strokes with an Art brush as the brush's art,
-type with a stroke of its own whose dashes are aligned to corners as its outlines,
+type with a stroke of its own whose dashes are aligned to corners as its outlines, such strokes on paths and compound
+paths as filled outlines (in the newer forms too where VectorCraft would not open the path with that stroke),
 and gradient meshes with see-through points as their drawn look. Each of these gives a warning. An older version is refused with
 `editingData: false`, for a `.ait` file, and for more than 100 artboards or artboards that don't fit together in
 16,381 pt by 16,381 pt. An export and `serialize` also refuse a choice that leaves artboards out; a save writes

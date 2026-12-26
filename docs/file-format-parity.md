@@ -448,7 +448,7 @@ private editing data. VectorCraft:
   variable-width profile, in an art style of the same kind. VectorCraft opens it with that stroke only where it draws
   as its drawn look, for up to 256 paths and type objects in all in a file; the save makes the same comparison and
   keeps the same count, and writes the stroke as its filled outline, with a warning, on an object that would not open
-  so: with a brushed stroke, shadow, glow or feather beside it, an arrowhead, overprint, a gradient, a pattern or an
+  so: with a brushed stroke, shadow, glow, feather, Zig Zag or Pucker & Bloat beside it, an arrowhead, overprint, a gradient, a pattern or an
   alignment inside or outside the path on it, a list of five or more than six lengths, in version 14 data, past the
   256, or after 512 comparisons in one save. Other
   paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,

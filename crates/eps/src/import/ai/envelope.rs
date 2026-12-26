@@ -104,20 +104,20 @@ impl CopyChecks {
     /// Take what drawing `object` with `appearance` needs, its Transform's copies included. Returns
     /// whether that was left; when it wasn't, nothing is taken.
     pub(crate) fn take(&mut self, object: &Node, appearance: &Appearance) -> bool {
-        let Some(left) = self.after(object, appearance, |pattern| pattern) else { return false };
+        let Some(left) = self.after(object, appearance, |dash| &dash.pattern) else { return false };
         *self = left;
         true
     }
 
     /// What is left once an import has drawn `object` as a file written from it holds it: with its
-    /// dash patterns as they are written ([`crate::ai_ops::dash_pattern`]). `None` when it doesn't fit.
+    /// dash patterns as they are written ([`crate::ai_ops::written_dashes`]). `None` when it doesn't fit.
     pub(crate) fn after_written(self, object: &Node) -> Option<Self> {
-        self.after(object, &object.appearance, |pattern| crate::ai_ops::dash_pattern(pattern).unwrap_or(pattern))
+        self.after(object, &object.appearance, |dash| crate::ai_ops::written_dashes(dash).unwrap_or(&dash.pattern))
     }
 
     /// What is left after drawing `object` with `appearance`, its dash patterns as `list` gives them.
     /// With no object left, its parts aren't counted.
-    fn after(self, object: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> Option<Self> {
+    fn after(self, object: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> Option<Self> {
         let objects = self.objects.checked_sub(1)?;
         let parts = painted_parts(object, appearance, list).saturating_mul(copies(appearance).saturating_add(1));
         Some(Self { objects, parts: self.parts.checked_sub(parts)? })
@@ -151,13 +151,13 @@ pub(crate) fn copies(appearance: &Appearance) -> usize {
 /// for more than any import draws: [`Shared`] has no brushes to compare it with. A compound path's
 /// subpaths are painted by its own appearance, and a group's members by theirs. Every object counts
 /// for at least 1. A dash pattern is counted as `list` gives it.
-fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&[f64]) -> &[f64]) -> usize {
+fn painted_parts(n: &Node, appearance: &Appearance, list: fn(&vectorcraft_doc::Dash) -> &[f64]) -> usize {
     let parts = match &n.kind {
         NodeKind::Path { path, .. } => appearance.items.iter().filter(|i| !i.paint().is_none()).fold(0usize, |all, i| {
             let painted = match i {
                 AppearanceItem::Stroke(s) if s.brush.is_some() => usize::MAX,
                 AppearanceItem::Stroke(s) => {
-                    let dashes = s.dash.as_ref().filter(|d| d.is_dashed()).map_or(0, |d| dash_entries(path, list(&d.pattern), d.align_corners));
+                    let dashes = s.dash.as_ref().filter(|d| d.is_dashed()).map_or(0, |d| dash_entries(path, list(d), d.align_corners));
                     let heads = [&s.start_arrow, &s.end_arrow].into_iter().flatten().fold(0usize, |all, head| match head {
                         Arrowhead::Custom(head) => all.saturating_add(head.path.anchor_count()),
                         _ => all,
@@ -1856,12 +1856,12 @@ pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
 }
 
 /// Give the strokes of `n`, and of everything in it, their dash patterns as they are written
-/// ([`crate::ai_ops::dash_pattern`]).
+/// ([`crate::ai_ops::written_dashes`]).
 fn write_dashes(n: &mut Node) {
     let shorter = |i: &AppearanceItem| {
         let AppearanceItem::Stroke(s) = i else { return None };
-        let list = &s.dash.as_ref()?.pattern;
-        crate::ai_ops::dash_pattern(list).filter(|short| short.len() < list.len()).map(<[f64]>::to_vec)
+        let dash = s.dash.as_ref()?;
+        crate::ai_ops::written_dashes(dash).filter(|short| short.len() < dash.pattern.len()).map(<[f64]>::to_vec)
     };
     let lists: Vec<Option<Vec<f64>>> = n.appearance.items.iter().map(shorter).collect();
     if lists.iter().any(Option::is_some) {
@@ -2164,6 +2164,22 @@ mod tests {
         let mut read = CopyChecks::ALL;
         assert!(read.take(member, &member.appearance));
         assert_eq!(CopyChecks::ALL.after_written(&long), Some(read));
+    }
+
+    /// Dashes aligned to corners are written with their whole list, so they count and are drawn with it.
+    #[test]
+    fn an_aligned_dash_list_counts_as_long_as_it_is() {
+        let dash = vectorcraft_doc::Dash { pattern: vec![6.0, 4.0, 6.0, 4.0], offset: 0.0, align_corners: true };
+        let stroke = StrokeLayer { dash: Some(dash), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) };
+        let mut n = square_node(1, None);
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 1}), visible: true }];
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], effects, ..Appearance::default() }.into();
+        let mut read = CopyChecks::ALL;
+        assert!(read.take(&n, &n.appearance));
+        assert_eq!(CopyChecks::ALL.after_written(&n), Some(read));
+        let mut drawn = n.clone();
+        write_dashes(&mut drawn);
+        assert_eq!(drawn.appearance, n.appearance);
     }
 
     /// The number of copies is read from a whole or a decimal number, as the effect draws it. A

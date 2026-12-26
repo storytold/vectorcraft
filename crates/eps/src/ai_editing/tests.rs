@@ -14068,9 +14068,9 @@ fn paths_keep_dashes_aligned_to_corners() {
 }
 
 /// A path's stroke of dashes aligned to corners is written as its filled outline, with a warning,
-/// where the reader would keep the drawn look or an art style doesn't hold the object: under a shadow
-/// or Zig Zag, beside a brushed stroke, with an arrowhead, inside the path, overprinted, painted with a
-/// gradient, with a list of five or eight lengths, on a knockout shape and in a symbol's own art.
+/// where the reader would keep the drawn look or an art style doesn't hold the object: under a shadow,
+/// Zig Zag or Pucker & Bloat, beside a brushed stroke, with an arrowhead, inside the path, overprinted,
+/// painted with a gradient, with a list of five or eight lengths, on a knockout shape and in a symbol's own art.
 #[test]
 fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
     type Make = fn(&mut Document) -> Node;
@@ -14082,8 +14082,9 @@ fn paths_whose_aligned_dashes_a_style_cant_hold_are_written_as_outlines() {
         with(doc, vec![AppearanceItem::Stroke(stroke)], vec![])
     }
     const LIST: [f64; 2] = [6.0, 4.0];
-    let cases: [(&str, Make); 11] = [
+    let cases: [(&str, Make); 12] = [
         ("a shadow", |doc| with(doc, dashed_alone(2.0, &LIST).items, vec![drop_shadow()])),
+        ("Pucker & Bloat", |doc| with(doc, dashed_alone(2.0, &LIST).items, vec![fx("distort.puckerBloat", serde_json::json!({"amount": 20.0}))])),
         ("Zig Zag", |doc| with(doc, dashed_alone(2.0, &LIST).items, vec![fx("distort.zigZag", serde_json::json!({}))])),
         ("a brushed stroke", |doc| {
             vectorcraft_brush::store(doc, &nibs());
