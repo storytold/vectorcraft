@@ -713,11 +713,16 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
         ("object.nudge", json!([{"id": ids[1], "segment": 3}]), "unknown parameter `with[0].segment`"),
     ] {
         let p = json!({"id": ids[0], "segment": 1, "with": with});
-        let p = if command == "object.nudge" { json!({"dx": 1, "dy": 0, "with": p["with"]}) } else { p };
-        let error = s.execute(command, &p).unwrap_err().to_string();
-        assert!(error.contains(message), "{p}: {error}");
-        assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{p}");
+        // A nudge by 0 checks the list too.
+        let nudges = [1, 0].map(|dx| json!({"dx": dx, "dy": 0, "with": p["with"]}));
+        for p in if command == "object.nudge" { nudges.to_vec() } else { vec![p] } {
+            let error = s.execute(command, &p).unwrap_err().to_string();
+            assert!(error.contains(message), "{p}: {error}");
+            assert_eq!((document(&s), undo_len(&s)), (before.clone(), undo), "{p}");
+        }
     }
+    run(&mut s, "object.nudge", json!({"dx": 0, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
+    assert_eq!((document(&s), undo_len(&s)), (before, undo), "a nudge by 0 changes nothing");
     run(&mut s, "select.none", json!({}));
     run(&mut s, "select.add", json!({"ids": [ids[0]]}));
     let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
@@ -958,6 +963,19 @@ fn move_anchors_moves_the_anchors_listed_with_it() {
     }
     assert_eq!(picked(&s, &ids), [vec![(0, 2)], vec![(0, 0), (0, 3)], vec![]]);
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// A path that `with` of `path.moveAnchors` lists without anchors keeps its picked segment.
+#[test]
+fn a_path_listed_without_anchors_keeps_its_selection() {
+    let (mut s, ids) = map();
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 1]]}));
+    run(&mut s, "select.anchorsMany", json!({"items": [{"id": ids[0], "anchors": [[0, 0]]}], "mode": "add"}));
+    let picks = |s: &Session| s.doc().unwrap().selection.segments.clone();
+    let before = picks(&s);
+    assert!(before.contains_key(&ids[1]));
+    run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": [{"id": ids[1], "anchors": []}]}));
+    assert_eq!(picks(&s), before);
 }
 
 /// A bad `with` of `path.moveAnchors` is refused, and nothing changes.

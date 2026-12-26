@@ -1061,16 +1061,18 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         (along_constrain_angle(dx, dy, s.prefs.constrain_angle), (dx, dy))
     };
     let objects = transforms_objects(p);
+    let with = p.get("with").is_some_and(|v| !v.is_null());
     if objects && !s.doc()?.selection.anchors.is_empty() {
-        // When the anchors move by 0, the document and its undo history stay as they are.
-        if dx == 0.0 && dy == 0.0 {
+        // When the anchors move by 0, the document and its undo history stay as they are. The anchors
+        // `with` lists are checked all the same.
+        if dx == 0.0 && dy == 0.0 && !with {
             return ok();
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with"]);
         (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
     }
-    if p.get("with").is_some_and(|v| !v.is_null()) {
+    if with {
         return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
     }
     if objects && s.doc()?.selection.is_empty() {

@@ -500,7 +500,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         path.zip(selection.segments.get(&id)).is_some_and(|(path, refs)| refs.iter().any(|r| is_curved(path, r)))
     };
     let mut listed: BTreeMap<NodeId, BTreeSet<AnchorRef>> = BTreeMap::new();
-    for (id, set) in with {
+    // A path listed without anchors keeps its selection.
+    for (id, set) in with.into_iter().filter(|(_, set)| !set.is_empty()) {
         listed.entry(id).or_default().extend(set);
     }
     let (beside, mut with): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(id, _)| bend && bent(*id));
@@ -3357,7 +3358,7 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         // added before on its subpath go up by one.
         for (&(on, sub, split), &t) in at.iter().rev() {
             let (new, plain) = insert_on_segment(d, sel, on, (sub, split), t)?;
-            for (_, later) in added.iter_mut().filter(|((other, s, _), _)| (*other, *s) == (on, sub)) {
+            for (_, later) in added.range_mut((on, sub, 0)..=(on, sub, usize::MAX)) {
                 *later += 1;
             }
             added.insert((on, sub, split), new);
