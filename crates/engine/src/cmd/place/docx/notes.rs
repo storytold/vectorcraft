@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 use vectorcraft_doc::text::NumberStyle;
 
+use super::alternate::field_in_form;
 use super::{Archive, El, Reader, Room, attr, local, pictures, reason, relationship};
 
 /// The names and the numbering of footnotes or endnotes.
@@ -187,23 +188,30 @@ impl<'a> Reader<'a> {
     /// The kinds of notes that `body`, the main text, refers to where it is read: not in hidden or
     /// deleted text or in a field's instructions, for example. The text is read for this in a reader of
     /// its own with these styles, which tell the hidden text, and with these fonts, so that it has no
-    /// more runs of one formatting than the text placed. Pictures are read there only when they can
-    /// decide which form of a drawing is placed, and so which text boxes are, and when the document
-    /// shows no others (`alone`): with those of its theme or its picture bullets, the text placed can
-    /// come to a limit on pictures before this reading does. When they aren't read, a reference in a
-    /// form that a picture takes the place of counts too.
+    /// more runs of one formatting than the text placed. The font table tells which symbols can be read,
+    /// and so which form of one is placed. Pictures are read there only when they can decide which text
+    /// boxes or references are, in the forms after theirs, and when the document shows no others
+    /// (`alone`): with those of its theme or its picture bullets, the text placed can come to a limit on
+    /// pictures before this reading does. When they aren't read then, a reference in a form that a
+    /// picture takes the place of counts too, and every reference counts when a form in a run holds a
+    /// field character, since the form taken tells which text is a field's instructions.
     pub(super) fn refers(&self, body: &'a El, alone: bool) -> Referred {
         let held = KINDS.map(|kind| body.descendants().any(|n| local(n) == Some(kind.reference)));
         if held == Referred::default() {
             return held;
         }
-        let drawn = alone && pictures::decide_text_boxes(body);
+        let drawn = pictures::decide_references(body);
+        if drawn && !alone && field_in_form(body) {
+            return held;
+        }
+        let drawn = drawn && alone;
         let mut text = Reader {
             theme: self.theme.clone(),
             fonts: self.fonts.clone(),
             font_numbers: self.font_numbers.clone(),
             styles: self.styles.clone(),
             pictures: if drawn { self.pictures.unread(body) } else { pictures::Drawings::default() },
+            symbols: self.symbols.unplaced(),
             default_run: self.default_run,
             default_style: self.default_style.clone(),
             default_char_style: self.default_char_style.clone(),
@@ -355,8 +363,6 @@ mod tests {
         let hidden = |vanish: &str| format!("<w:p>{}</w:p>", run(&format!("<w:rPr>{vanish}</w:rPr>")));
         let field = |kind: &str| format!(r#"<w:r><w:fldChar w:fldCharType="{kind}"/></w:r>"#);
         let boxed = |props: &str, p: &str| format!("<w:p><w:r>{props}<w:pict><w:txbxContent>{p}</w:txbxContent></w:pict></w:r></w:p>");
-        let forms =
-            |choice: &str| format!("<w:p><w:r><mc:AlternateContent><mc:Choice>{choice}</mc:Choice><mc:Fallback/></mc:AlternateContent></w:r></w:p>");
         let styles = format!(
             r#"<w:styles xmlns:w="{}"><w:style w:type="character" w:styleId="Hidden"><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Note"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>"#,
             W[0]
@@ -364,10 +370,8 @@ mod tests {
         let mut reader = Reader::default();
         reader.styles(&parse(&styles, "word/styles.xml", "test").unwrap());
         let opened = |body: &str| {
-            let main = format!(
-                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>{body}<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#,
-                W[0]
-            );
+            let main =
+                format!(r#"<w:document xmlns:w="{}"><w:body>{body}<w:p><w:r><w:endnoteReference w:id="1"/></w:r></w:p></w:body></w:document>"#, W[0]);
             let [foot, end] = KINDS.map(|k| format!(r#"<w:{0} xmlns:w="{1}"><w:{2} w:id="1"><w:p/></w:{2}></w:{0}>"#, k.notes, W[0], k.note));
             let zip = zip::store(&[("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)]).unwrap();
             let zip = Archive::open(&zip, MAX_FILES).unwrap();
@@ -393,8 +397,6 @@ mod tests {
             format!("<w:p>{}{}{}{}</w:p>", field("begin"), run(""), field("separate"), field("end")),
             boxed("<w:rPr><w:vanish/></w:rPr>", &format!("<w:p>{}</w:p>", run(""))),
             boxed("", &hidden("<w:vanish/>")),
-            // Text in a form of alternate content isn't read.
-            forms(r#"<w:footnoteReference w:id="1"/>"#),
         ] {
             assert!(!opened(&left_out), "{left_out}");
         }
@@ -408,10 +410,87 @@ mod tests {
             hidden(r#"<w:rStyle w:val="Hidden"/><w:vanish w:val="0"/>"#),
             format!("<w:p>{}{}{}{}</w:p>", field("begin"), field("separate"), run(""), field("end")),
             boxed("", &format!("<w:p>{}</w:p>", run(""))),
-            forms(&format!("<w:pict><w:txbxContent><w:p>{}</w:p></w:txbxContent></w:pict>", run(""))),
         ] {
             assert!(opened(&kept), "{kept}");
         }
+    }
+
+    /// A reference in a form of alternate content that isn't taken doesn't open a notes part. One in a
+    /// text box does, and so does one in a form that is taken when the symbols or pictures before it
+    /// can't be read, as none can here.
+    #[test]
+    fn references_in_forms_that_are_not_taken_do_not_open_a_notes_part() {
+        let refers = |inside: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:new="urn:new"><w:body>{inside}</w:body></w:document>"#,
+                W[0]
+            );
+            let doc = parse(&xml, "word/document.xml", "test").unwrap();
+            Reader::default().refers(child(&doc, "body").unwrap(), true)
+        };
+        let forms = |forms: &[(&str, &str)]| {
+            let form = |(prefix, inside): &(&str, &str)| match *prefix {
+                "" => format!("<mc:Fallback>{inside}</mc:Fallback>"),
+                prefix => format!(r#"<mc:Choice Requires="{prefix}">{inside}</mc:Choice>"#),
+            };
+            format!("<mc:AlternateContent>{}</mc:AlternateContent>", forms.iter().map(form).collect::<String>())
+        };
+        let (foot, end) = (r#"<w:footnoteReference w:id="1"/>"#, r#"<w:endnoteReference w:id="1"/>"#);
+        let run = |inside: &str| format!("<w:p><w:r>{inside}</w:r></w:p>");
+        let (foot_run, end_run) = (run(foot), run(end));
+        let symbol = format!("<w:sym/>{foot}");
+        let boxed = format!("<w:pict><w:txbxContent>{foot_run}</w:txbxContent></w:pict>");
+        // A field that starts in the Fallback of a picture, and a reference after it.
+        let field =
+            [forms(&[("w", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", r#"<w:fldChar w:fldCharType="begin"/>"#)]), foot.to_string()]
+                .concat();
+        let unused_field = forms(&[("w", "<w:t>a</w:t>"), ("", r#"<w:fldChar w:fldCharType="begin"/>"#)]);
+        let hidden = |vanish: &str| format!("<w:p><w:r><w:rPr><w:vanish/>{vanish}</w:rPr>{foot}</w:r></w:p>");
+        let cases = [
+            ("the first of two that are read", run(&forms(&[("w", foot), ("", end)])), [true, false]),
+            ("one with other namespaces", run(&forms(&[("new", foot), ("", "")])), [false, false]),
+            ("the Fallback after it", run(&forms(&[("new", foot), ("", end)])), [false, true]),
+            ("an empty one", run(&forms(&[("w", ""), ("", end)])), [false, false]),
+            ("after a symbol", run(&forms(&[("w", "<w:sym/>"), ("", end)])), [false, true]),
+            ("after an empty one after a symbol", run(&forms(&[("w", "<w:sym/>"), ("w", ""), ("", end)])), [false, true]),
+            ("with a symbol", run(&forms(&[("w", &symbol), ("", end)])), [true, false]),
+            ("a drawing of other namespaces", run(&forms(&[("new", &boxed), ("", end)])), [true, false]),
+            ("after a picture", run(&forms(&[("new", "<w:pict><v:shape><v:imagedata/></v:shape></w:pict>"), ("", end)])), [false, true]),
+            ("in a field that starts in the form taken after a picture", run(&field), [false, false]),
+            ("hidden, and a field character of a form that isn't taken", [hidden(""), run(&unused_field)].concat(), [false, false]),
+            ("a drawing without a list of prefixes", run(&forms(&[(" ", &boxed), ("", end)])), [false, true]),
+            ("a form in a form", run(&forms(&[("w", &forms(&[("new", foot), ("", end)]))])), [false, true]),
+            ("forms of a drawing", run(&format!("<w:pict>{}</w:pict>", forms(&[("new", &boxed), ("", end)]))), [true, false]),
+            ("paragraphs", forms(&[("new", &foot_run), ("w", &end_run), ("", &foot_run)]), [false, true]),
+            ("paragraphs of a text box", run(&boxed.replace(&foot_run, &forms(&[("new", &foot_run), ("", &end_run)]))), [false, true]),
+            ("a run shown by a form of its properties", hidden(&forms(&[("w", r#"<w:vanish w:val="0"/>"#)])), [true, false]),
+            ("one hidden aside from a form that isn't taken", hidden(&forms(&[("new", r#"<w:vanish w:val="0"/>"#)])), [false, false]),
+        ];
+        for (case, inside, expected) in cases {
+            assert_eq!(refers(&inside), expected, "{case}");
+        }
+    }
+
+    /// The font table tells whether a symbol can be read, and so whether the reference in the form after
+    /// it counts.
+    #[test]
+    fn references_after_a_symbol_of_the_font_table_do_not_open_a_notes_part() {
+        let table = format!(r#"<w:fonts xmlns:w="{}"><w:font w:name="Marks"><w:charset w:val="02"/></w:font></w:fonts>"#, W[0]);
+        let zip = zip::store(&[("word/fontTable.xml", &table)]).unwrap();
+        let zip = Archive::open(&zip, MAX_FILES).unwrap();
+        let refers = |font: &str| {
+            let forms = format!(
+                r#"<mc:AlternateContent><mc:Choice Requires="w"><w:sym w:font="{font}" w:char="85"/></mc:Choice><mc:Fallback><w:footnoteReference w:id="1"/></mc:Fallback></mc:AlternateContent>"#
+            );
+            let main = format!(
+                r#"<w:document xmlns:w="{}" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body><w:p><w:r>{forms}</w:r></w:p></w:body></w:document>"#,
+                W[0]
+            );
+            let reader = Reader { symbols: super::super::symbols::Symbols::new(&zip, "word/document.xml", "test"), ..Reader::default() };
+            reader.refers(child(&parse(&main, "part", "test").unwrap(), "body").unwrap(), true)
+        };
+        assert_eq!(refers("Marks"), [false, false]);
+        assert_eq!(refers("Arial"), [true, false]);
     }
 
     /// The references after the place where reading the text for them comes to a limit count too.
@@ -456,7 +535,7 @@ mod tests {
         let picture = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><pic:pic><pic:blipFill><a:blip r:embed="a"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
         let boxed = r#"<w:pict><w:txbxContent><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p></w:txbxContent></w:pict>"#;
         let forms = |first: &str, second: &str| {
-            format!("<mc:AlternateContent><mc:Choice>{first}</mc:Choice><mc:Fallback>{second}</mc:Fallback></mc:AlternateContent>")
+            format!("<mc:AlternateContent><mc:Choice Requires=\"v\">{first}</mc:Choice><mc:Fallback>{second}</mc:Fallback></mc:AlternateContent>")
         };
         let image = png(4, 4, [9, 9, 9]);
         // The references that count, and whether a picture can decide, in a document whose text shows the
@@ -477,16 +556,51 @@ mod tests {
             let reader = Reader { pictures: drawings, ..Reader::default() };
             let doc = parse(&main, "word/document.xml", "test").unwrap();
             let body = child(&doc, "body").unwrap();
-            (reader.refers(body, alone), pictures::decide_text_boxes(body))
+            (reader.refers(body, alone), pictures::decide_references(body))
         };
         let referred = |drawing: &str, image: &[u8]| referred_when(true, drawing, image);
         assert_eq!(referred(&forms(picture, boxed), &image), ([false, false], true));
         assert_eq!(referred(&forms(picture, boxed), b"damaged"), ([true, false], true));
+        // So is one in the run itself.
+        let reference = r#"<w:t>a</w:t><w:endnoteReference w:id="1"/>"#;
+        assert_eq!(referred(&forms(picture, reference), &image), ([false, false], true));
+        assert_eq!(referred(&forms(picture, reference), b"damaged"), ([false, true], true));
+        assert_eq!(referred(&forms(&format!("{picture}{reference}"), reference), &image), ([false, true], false));
+        // A form before the picture that is never taken decides nothing.
+        let untaken = |form: &str| forms(picture, reference).replacen("<mc:Choice", &format!("{form}<mc:Choice"), 1);
+        for requires in ["", r#" Requires="undeclared""#, r#" xmlns:new="urn:new" Requires="new""#] {
+            let three = untaken(&format!("<mc:Choice{requires}>{reference}</mc:Choice>"));
+            assert_eq!(referred(&three, &image), ([false, false], true), "{requires}");
+            assert_eq!(referred(&three, b"damaged"), ([false, true], true), "{requires}");
+        }
+        // The picture tells whether the text after the forms is in a field that starts in the second.
+        let field = format!("{}{reference}", forms(picture, r#"<w:fldChar w:fldCharType="begin"/>"#));
+        assert_eq!(referred(&field, &image), ([false, true], true));
+        assert_eq!(referred(&field, b"damaged"), ([false, false], true));
+        for image in [&image[..], b"damaged"] {
+            assert_eq!(referred_when(false, &field, image), ([false, true], true));
+        }
+        // So does one next to a reference that isn't read: in a form that isn't taken, or in ruby text.
+        for unread in [forms("", reference), format!("<w:ruby><w:rt><w:r>{reference}</w:r></w:rt></w:ruby>")] {
+            let next_to = field.replacen(picture, &format!("{picture}{unread}"), 1);
+            assert_eq!(referred(&next_to, &image), ([false, true], true), "{unread}");
+            assert_eq!(referred(&next_to, b"damaged"), ([false, false], true), "{unread}");
+        }
         // The pictures of the theme or of picture bullets could keep that picture out.
         assert_eq!(referred_when(false, &forms(picture, boxed), &image), ([true, false], true));
         // A picture that fills a shape shows with the text boxes of the next form.
         let filled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:spPr><a:xfrm><a:ext cx="12700" cy="12700"/></a:xfrm><a:blipFill><a:blip r:embed="a"/></a:blipFill></a:spPr></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
         assert_eq!(referred(&forms(filled, boxed), &image), ([true, false], false));
+        // Not with those of a form with text.
+        let with_text = forms(filled, &format!("<w:t>a</w:t>{boxed}"));
+        assert_eq!(referred(&with_text, &image), ([false, false], true));
+        assert_eq!(referred(&with_text, b"damaged"), ([true, false], true));
+        // It takes the place of a reference in the run.
+        assert_eq!(referred(&forms(filled, reference), &image), ([false, false], true));
+        assert_eq!(referred(&forms(filled, reference), b"damaged"), ([false, true], true));
+        // So can a picture of the theme, which isn't read here: every reference counts.
+        let styled = r#"<w:drawing><wp:inline><a:graphic><a:graphicData><a:sp><a:style><a:fillRef idx="1"/></a:style></a:sp></a:graphicData></a:graphic></wp:inline></w:drawing>"#;
+        assert_eq!(referred_when(false, &field.replacen(picture, styled, 1), &image), ([false, true], true));
         let object = format!(r#"<w:object><v:shape><v:imagedata r:id="a"/></v:shape>{}</w:object>"#, forms(boxed, ""));
         assert_eq!(referred(&object, &image), ([false, false], true));
         assert_eq!(referred(&object, b"damaged"), ([true, false], true));

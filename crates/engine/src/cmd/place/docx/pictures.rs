@@ -29,11 +29,12 @@
 //! - A picture bullet (`w:numPicBullet`, §17.9.20) is the first picture of its drawing that can be
 //!   placed, at the size it has there ([`Drawings::bullet`]). The text in its drawing isn't placed, and
 //!   a form of it with only text is passed over.
-//! - `mc:AlternateContent` holds one drawing in several forms (ECMA-376 Part 3): the first form with
-//!   a text box or a picture that can be read is the one placed, and a form with something hidden, or
-//!   shown in a way that isn't placed, is not replaced by another. When its only pictures fill
-//!   shapes, what it lacks can be in the next form: the text boxes when it has none, and the fills
-//!   when none of its own can be read.
+//! - `mc:AlternateContent` holds a drawing, or a part of one, in several forms (ECMA-376 Part 3): the
+//!   first form with a text box or a picture that can be read is the one placed, and a form with
+//!   something hidden, or shown in a way that isn't placed, is not replaced by another. When its only
+//!   pictures fill shapes, what it lacks can be in the next form: the text boxes when it has none, and
+//!   the fills when none of its own can be read. [`super::alternate`] tells which forms of whole
+//!   drawings can be placed.
 //! - An embedded object (`w:object`, Part 1 §17.3.3.19) holds a picture of what it looks like, as
 //!   VML shapes or drawings. Its shapes together are read as one form of that picture, then each
 //!   drawing as another, then those in alternate content, and the object itself never is.
@@ -133,7 +134,7 @@ impl LeftOut {
 type Shown = std::result::Result<Picture, LeftOut>;
 
 /// How many pictures are left out for each reason, in the order of [`LeftOut::ALL`].
-type LeftOutCounts = [usize; LeftOut::ALL.len()];
+pub(super) type LeftOutCounts = [usize; LeftOut::ALL.len()];
 
 /// What is read of a form of a drawing, each one less than the one before: the rest is that of
 /// another form.
@@ -165,6 +166,13 @@ pub(super) struct Found<'e> {
 }
 
 impl Found<'_> {
+    /// Is nothing of it placed, though the document shows something of it? Something else can be in its
+    /// place in another form then.
+    pub(super) fn unread(&self) -> bool {
+        let shows_nothing = self.unseen || (self.unplaced && self.left_out == LeftOutCounts::default());
+        self.pictures.is_empty() && self.boxes.is_empty() && !shows_nothing
+    }
+
     /// Does it say which pictures the drawing shows? Those of another form aren't placed then. One
     /// that can't be read can be in another form.
     fn settles_pictures(&self) -> bool {
@@ -355,7 +363,7 @@ pub(in crate::cmd::place) struct Drawings<'a> {
     /// Whether the shapes of each VML shape type of the part being read that says so are filled, by the
     /// type's id.
     filled: HashMap<String, bool>,
-    left_out: LeftOutCounts,
+    pub(super) left_out: LeftOutCounts,
     notes: Vec<String>,
     pub(in crate::cmd::place) found: Pictures,
 }
@@ -521,15 +529,34 @@ impl<'a> Drawings<'a> {
         }
     }
 
-    /// What the drawing `n` (`w:drawing`, `w:pict`, `w:object` or `mc:AlternateContent`) holds. The
-    /// pictures that are left out are counted.
+    /// What the drawing `n` (`w:drawing`, `w:pict` or `w:object`) holds. The pictures that are left out
+    /// are counted.
     pub(super) fn read<'e>(&mut self, n: &'e El) -> Found<'e> {
         let mut found = Found::default();
-        if matches!(n.name.as_str(), "w:drawing" | "w:pict" | "w:object" | "mc:AlternateContent") {
-            self.shape(n, Space::DRAWING, &mut found);
-            add(&mut self.left_out, found.left_out);
-        }
+        self.shape(n, Space::DRAWING, &mut found);
+        add(&mut self.left_out, found.left_out);
         found
+    }
+
+    /// What `forms`, the forms of one drawing in a run, hold together ([`Self::first`]). The pictures
+    /// that are left out are counted.
+    pub(super) fn read_forms<'e>(&mut self, forms: Vec<&'e El>) -> Found<'e> {
+        let mut found = Found::default();
+        self.first(forms.into_iter(), Self::form, &mut found);
+        add(&mut self.left_out, found.left_out);
+        found
+    }
+
+    /// Adds what the drawings of the form `form` of a run hold to `found`, those of the alternate content
+    /// in it included.
+    fn form<'e>(&mut self, form: &'e El, found: &mut Found<'e>) {
+        for c in form.elements() {
+            match c.name.as_str() {
+                "w:drawing" | "w:pict" | "w:object" => self.shape(c, Space::DRAWING, found),
+                "mc:AlternateContent" => self.first(super::alternate::drawn_forms(c).into_iter(), Self::form, found),
+                _ => {}
+            }
+        }
     }
 
     /// Adds what the drawing, group, canvas or shape `n` in `space` holds to `found`. The text of a
@@ -545,8 +572,7 @@ impl<'a> Drawings<'a> {
             "a:txSp" => found.boxes.extend(get(n, "a:txBody").filter(|body| has_text(body))),
             "a:tbl" => found.boxes.extend(Some(n).filter(|table| table_has_text(table))),
             "mc:AlternateContent" => {
-                let forms = n.elements().filter(|c| matches!(c.name.as_str(), "mc:Choice" | "mc:Fallback"));
-                self.first(forms, |d, form, held| d.shapes(form, space, held), found);
+                self.first(super::alternate::forms(n), |d, form, held| d.shapes(form, space, held), found);
             }
             "w:object" => {
                 // The VML shapes are the parts of one form.
@@ -1040,37 +1066,79 @@ pub(super) fn shown_in_other_parts(doc: &El) -> bool {
     doc.descendants().any(|n| n.name == "a:blipFill" || local(n) == Some("numPicBullet"))
 }
 
-/// Can a picture in `body` decide whether a text box is read ([`Drawings::first`])? One in a form of a
-/// drawing can when the text box is in a later form and no form up to the picture's has one: the text
-/// boxes of the first form that has any are placed whatever its pictures are. A picture that fills a
-/// shape doesn't decide ([`Found::settles_boxes`]). What a text box holds is in drawings of its own.
-pub(super) fn decide_text_boxes(body: &El) -> bool {
-    /// Whether `n` holds a picture that isn't a fill, and a text box with WordprocessingML text; None: a
-    /// picture in it decides on such a text box.
-    fn held(n: &El) -> Option<(bool, bool)> {
+/// Can a picture in `body` decide whether a text box ([`Drawings::first`]), or a reference to a note or
+/// a field character ([`super::alternate`]), is read? One in a form can when the text box, reference or
+/// field character is in a later form and no form up to the picture's is sure to have one: the text
+/// boxes of the first form that has any are placed whatever its pictures are, and a form with a
+/// reference or a field character is taken whatever they are. One in another element of that form, such
+/// as alternate content, isn't sure to be read. A picture that fills a shape decides on these two, but
+/// not on a text box ([`Found::settles_boxes`]), unless something other than drawings is next to it.
+/// What a text box holds is in drawings of its own. The forms of a run that are never taken decide on
+/// nothing; those in a drawing are all read.
+pub(super) fn decide_references(body: &El) -> bool {
+    #[derive(Clone, Copy, Default)]
+    struct Holds {
+        /// A picture that isn't a fill.
+        picture: bool,
+        fill: bool,
+        /// A text box with WordprocessingML text.
+        text_box: bool,
+        /// A reference to a note or a field character, in a run of the text.
+        reference: bool,
+        /// One of these last two is sure to be read where the element is.
+        settled: bool,
+    }
+    /// What `n`, which is in a drawing or not (`drawing`), holds; None: a picture in it decides on such
+    /// a text box, reference or field character.
+    fn held(n: &El, drawing: bool) -> Option<Holds> {
+        // What a text box holds is text again.
+        let drawing = n.name != "w:txbxContent" && (drawing || matches!(n.name.as_str(), "w:drawing" | "w:pict" | "w:object"));
+        let alternate = n.name == "mc:AlternateContent";
         // Only what [`Drawings::shape`] reads of a drawing counts.
         let read = match n.name.as_str() {
-            "v:shapetype" => return Some((false, false)),
+            "v:shapetype" => return Some(Holds::default()),
             "w:drawing" => shown_frame(n).and_then(graphic),
             _ => Some(n),
         };
-        let mut all = (matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"), false);
+        let mut all = Holds {
+            picture: matches!(n.name.as_str(), "pic:pic" | "a:pic" | "v:imagedata"),
+            // The theme's fill can be a picture.
+            fill: matches!(n.name.as_str(), "a:blipFill" | "v:fill" | "a:fillRef"),
+            ..Holds::default()
+        };
         for c in read.into_iter().flat_map(El::elements) {
-            let (picture, text_box) = held(c)?;
+            if alternate && !drawing && !super::alternate::can_be_taken(c) {
+                continue;
+            }
+            let next = held(c, drawing)?;
             // The forms are the children, in their order.
-            if n.name == "mc:AlternateContent" && all == (true, false) && text_box {
+            // A form with something other than drawings isn't one of the shape's.
+            let shares = || drawing || !super::alternate::is_content(c);
+            let decides = ((all.picture || all.fill) && next.reference) || (next.text_box && (all.picture || (all.fill && !shares())));
+            if alternate && !all.settled && decides {
                 return None;
             }
-            all = (all.0 | picture, all.1 | text_box);
+            all = Holds {
+                picture: all.picture || next.picture,
+                fill: all.fill || next.fill,
+                text_box: all.text_box || next.text_box,
+                reference: all.reference || next.reference,
+                settled: all.settled || next.settled,
+            };
         }
         match n.name.as_str() {
-            "w:txbxContent" => Some((false, true)),
+            "w:txbxContent" => Some(Holds { text_box: true, settled: true, ..Holds::default() }),
+            "w:footnoteReference" | "w:endnoteReference" | "w:fldChar" => Some(Holds { reference: true, settled: true, ..Holds::default() }),
             // Its forms aren't in the order of its children.
-            "w:object" if all == (true, true) => None,
-            _ => Some(all),
+            "w:object" if all.picture && all.text_box => None,
+            // The forms of a drawing are all read, unless they are hidden, and so is what a form of a run holds itself.
+            _ if drawing && !hidden(n) && !shown_frame(n).is_some_and(hidden) => Some(all),
+            "mc:Choice" | "mc:Fallback" if !drawing => Some(all),
+            // Another form can be the one taken, and an element that isn't read can hold others.
+            _ => Some(Holds { settled: false, ..all }),
         }
     }
-    held(body).is_none()
+    held(body, false).is_none()
 }
 
 /// The images of `fill` (`a:blipFill`) that name a file. They can be in alternate content too.

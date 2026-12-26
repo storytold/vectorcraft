@@ -19897,13 +19897,13 @@ level is `1.2`, and in a list that starts at `1.1`, the next number of the first
 table rows and cells deleted with Track Changes, field instructions, shapes, charts and comments are left
 out. A package with more than 10,000 files, an XML part that unpacks to more than 16 MiB or nests elements more than 256
 deep, and a document with more than 4 MiB of text (markers placed as text included; those a list draws are not text),
-100,000 paragraphs or runs (those of its text boxes, notes, headers and footers and blank ones that are left out
-included) or 10,000 text boxes are refused, except that a document whose numbering part is too large, nested too deep or
-damaged is placed without its lists, with a warning, one whose notes, headers or footers can't be read is placed
-without them, and one whose font table can't be read has its symbols and list numbers placed without it, as below. One
-whose settings part can't be read is placed too, with a warning when a section has a header or footer for even pages,
-which then have none of their own, and one when the document has a page background other than plain white, which its
-pages may show. A document that names a numbering,
+100,000 paragraphs or stretches of text in one formatting (those of its text boxes, notes, headers and footers and blank
+ones that are left out included) or 10,000 text boxes are refused, except that a document whose numbering part is too
+large, nested too deep or damaged is placed without its lists, with a warning, one whose notes, headers or footers can't
+be read is placed without them, and one whose font table can't be read has its symbols and list numbers placed without
+it, as below. One whose settings part can't be read is placed too, with a warning when a section has a header or footer
+for even pages, which then have none of their own, and one when the document has a page background other than plain
+white, which its pages may show. A document that names a numbering,
 styles or theme part its package doesn't have is placed without its lists, its styles or its theme's fonts, with a warning for
 each. List definitions past 16 MiB of them are ignored, with a warning, and a marker is cut to 256 bytes. `file.place`
 answers `format: "docx"`.
@@ -19916,17 +19916,27 @@ available). The number of a list paragraph whose line starts with a character at
 one of those symbol fonts, is text unless the number is in the same font. A symbol without a font, or whose code isn't
 one to four hexadecimal digits or is a control character or half of a surrogate pair, is left out, and `warnings` says so;
 it also says when a symbol or the number of a list that needs the font table was placed without it, because it can't be
-read. A symbol in alternate content (`mc:AlternateContent`) that is not in a text box there is not read. These rules are
-VectorCraft's own.
+read. These rules are VectorCraft's own. An extended symbol (`w16se:symEx`), which an emoji can be held as, places in the same way, and its
+code can have eight digits.
+
+Of content that a Word document holds in several forms (`mc:AlternateContent`), among its paragraphs, table rows and
+cells, runs, paragraph, section or run properties or what a run holds, one form is read, in the formatting around it:
+the first `mc:Choice` whose `Requires` names only namespaces that are read, else the `mc:Fallback`. Those are the namespaces of the document's
+text and drawings, of its shapes, groups and drawing canvases, locked ones included, and of extended symbols. When there is no such form, or
+it is empty, nothing is placed. In a run, a form that holds only drawings or symbols that can't be placed leaves its place
+to the next form, and a Choice of other namespaces that holds only drawings is taken when one of them can be read.
+Alternate content inside such a Choice counts by the forms that would be taken there: text in a later one, which stands
+for its pictures, neither rules the Choice out nor is placed from it. These rules are VectorCraft's own. A Choice is
+never taken when its `Requires` names no prefix, more than 16 or one that isn't declared.
 
 The text of a Word document's text boxes, those in groups and drawing canvases included, is placed after the main text
 with its formatting, in the order of their anchors: each text box starts a new paragraph, a text box inside another
 comes right after it, and blank paragraphs at its end are left out. Where the text goes is VectorCraft's own rule, and
 `warnings` says that text boxes were placed after the text. A text box anchored in hidden or deleted text or in a
-field's instructions is left out with that text, and so is a hidden one. A text box or picture that the file holds in two
-forms (`mc:AlternateContent`) is placed once. When a form's only pictures fill
-shapes, the text of the next form that has some is placed if it has none, and the fills of the next form that has one are
-placed if none of its own can be read.
+field's instructions is left out with that text, and so is a hidden one. Of a text box or picture that the file holds in
+several forms (`mc:AlternateContent`), at most one form is placed. A drawing can take its fills and its text from two
+forms: when a form's only pictures fill shapes, the text of the next form that has some is placed if it has none, and the
+fills of the next form that has one are placed if none of its own can be read.
 
 The text of a shape in a locked canvas (`lc:lockedCanvas`), which is DrawingML, is placed as that of a text box, in the
 same order and within the same limits. Its size, font, bold, italic, underline, strikethrough, caps, superscript and
@@ -19955,9 +19965,9 @@ unpacked, in that order, each notes part with its relationships: a notes part th
 it leave is left out. With a main text's part of 4 MiB and notes parts of 7 MiB each, the footnotes are placed and the
 endnotes are left out. A notes part that the text doesn't refer to, or that is itself left out for its size, takes none
 of the 16 MiB. References in hidden or deleted text, in a field's instructions and in a cell merged into another don't
-count here, nor does one in a form of a drawing (`mc:AlternateContent`) that isn't placed because an earlier form is. In a
-document with picture bullets, or whose theme has pictures, one in a form that a picture in an earlier form takes the
-place of does count.
+count here, nor does one in a form of `mc:AlternateContent` that isn't taken. In a document with picture bullets, or whose
+theme has pictures, one in a form that a picture in an earlier form takes the place of does count. Every reference counts
+in a document that holds a field character in a form of what is in a run.
 
 The headers and footers of a Word document come after its notes with their formatting, each from a new paragraph and each
 one once, not once for each page: for each section its headers and then its footers, those of the first page, of odd

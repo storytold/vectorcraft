@@ -13,19 +13,24 @@
 //!   read, the document is placed without it, with a warning if a symbol placed or a list number
 //!   needed it.
 //! - A symbol without a font, or whose code isn't one to four hexadecimal digits or is a control
-//!   character or half of a surrogate pair, is left out with a warning.
+//!   character or half of a surrogate pair, is left out with a warning, unless another form of it is
+//!   read.
 //! - The number of a list paragraph whose line starts with a character at U+F000 to U+F0FF, or with
 //!   any text in a font that [`symbol_font`] knows or that the font table part gives the symbol
 //!   character set, is placed as text, since a list draws it in the font of the line's first
 //!   character. The list draws it when that is also the number's own font: the one its list level
 //!   names, or the paragraph mark's when the level names none.
 //!
-//! A symbol in `mc:AlternateContent` is not read: [`super::pictures`] reads only the drawings there.
+//! An extended symbol (`w16se:symEx`, [MS-DOCX] §2.7.1.1,
+//! <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-docx/c2aa01cb-206d-4875-afef-5feabb8f124d>)
+//! is read as a symbol whose code can have eight digits, for the characters past U+FFFF. An emoji can
+//! be held so, with its text as another form ([`super::alternate`]).
 
 use std::collections::HashSet;
 
 use craft_xml::El;
 
+use super::alternate::Held;
 use super::lists::symbol_font;
 use super::{Archive, Chars, MAX_FONTS, Reader, attr, child, font_name, local, parse, part, reason, relationship};
 
@@ -41,13 +46,18 @@ pub(super) struct Symbols<'a> {
     /// A symbol or a list number that needed the font table has been placed without it.
     without_table: bool,
     /// A symbol has been left out.
-    left_out: bool,
+    pub(super) left_out: bool,
 }
 
 impl<'a> Symbols<'a> {
     /// The symbols of the document whose main part is `main` in the package `zip`.
     pub(super) fn new(zip: &'a Archive<'a>, main: &'a str, cmd: &'a str) -> Self {
         Self { package: Some((zip, main, cmd)), ..Self::default() }
+    }
+
+    /// The symbols of the same document, with the same font table, with none placed or left out.
+    pub(super) fn unplaced(&self) -> Self {
+        Self { package: self.package, fonts: self.fonts.clone(), unread: self.unread.clone(), ..Self::default() }
     }
 
     /// Does the font table part give `font` the symbol character set?
@@ -96,22 +106,26 @@ fn marked_fonts(zip: &Archive, main: &str, cmd: &str) -> Result<HashSet<String>,
 }
 
 impl Reader<'_> {
-    /// The symbol `n` (`w:sym`) of a run in formatting `chars`.
-    pub(super) fn symbol(&mut self, n: &El, chars: Chars) {
+    /// The symbol `n` (`w:sym` or `w16se:symEx`) of a run in formatting `chars`.
+    pub(super) fn symbol(&mut self, n: &El, chars: Chars) -> Held {
         if self.skipped(&chars) {
-            return;
+            return Held::Read;
         }
-        match self.symbol_char(n) {
-            // Capitals would draw another character of the font.
-            Some((font, c)) => self.put(c, Chars { font: Some(font), caps: false, small_caps: false, ..chars }),
-            None => self.symbols.left_out = true,
-        }
+        let Some((font, c)) = self.symbol_char(n) else {
+            self.symbols.left_out = true;
+            return Held::Unread;
+        };
+        // Capitals would draw another character of the font.
+        self.put(c, Chars { font: Some(font), caps: false, small_caps: false, ..chars });
+        Held::Read
     }
 
     /// The font's number and the character of the symbol `n`; None: one of them can't be read.
     fn symbol_char(&mut self, n: &El) -> Option<(usize, char)> {
-        let font = attr(n, "font").map(font_name).filter(|f| !f.is_empty())?;
-        let digits = attr(n, "char").map(str::trim).filter(|v| v.len() <= 4 && v.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let extended = n.name == "w16se:symEx";
+        let (font, code, most) = if extended { (n.attr("w16se:font"), n.attr("w16se:char"), 8) } else { (attr(n, "font"), attr(n, "char"), 4) };
+        let font = font.map(font_name).filter(|f| !f.is_empty())?;
+        let digits = code.map(str::trim).filter(|v| v.len() <= most && v.bytes().all(|b| b.is_ascii_hexdigit()))?;
         let code = u32::from_str_radix(digits, 16).ok()?;
         let low = (0x20..=0xFF).contains(&code);
         let known = symbol_font(&font).is_some();
@@ -164,12 +178,16 @@ mod tests {
         r.put('a', Chars::default());
         // Each symbol takes three bytes.
         let most = (text::MAX_TEXT - 1) / 3;
-        (0..most).for_each(|_| r.symbol(&square, Chars::default()));
+        for _ in 0..most {
+            r.symbol(&square, Chars::default());
+        }
         assert_eq!((r.spans.len(), r.len, r.full), (2, 1 + 3 * most, false));
         r.symbol(&square, Chars::default());
         assert!(r.full);
         let mut r = Reader::default();
-        (0..MAX_RUNS / 2).for_each(|_| [&square, &dot].into_iter().for_each(|n| r.symbol(n, Chars::default())));
+        for n in [&square, &dot].into_iter().cycle().take(MAX_RUNS) {
+            r.symbol(n, Chars::default());
+        }
         assert_eq!((r.spans.len(), r.full), (MAX_RUNS, false));
         r.symbol(&square, Chars::default());
         assert!(r.full);

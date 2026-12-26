@@ -23,6 +23,7 @@ pub(super) mod dcs;
 mod docsetup;
 mod document_close;
 mod document_move;
+mod docx_alternate;
 mod docx_backgrounds;
 mod docx_headers;
 mod docx_merged_cells;
