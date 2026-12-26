@@ -1,6 +1,6 @@
 use super::access::file_list;
 use super::formats::formats;
-use super::{CommandSpec, action_batch, always, batch, cmd, export, has_doc, has_selection, load, pdfimport, psdlayers, save, screens};
+use super::{CommandSpec, action_batch, always, batch, cmd, export, has_doc, has_selection, load, pdfimport, psdinfo, save, screens};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -317,7 +317,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{path} or {name?, dataBase64} what a PSD or PSB file holds, read from its header, slices, layer comps and layer records without decoding pixels → {format: psd|psb, width, height (the canvas, px), layers (group markers not counted), hiddenLayers (the hidden ones among them), groups, slices (those importSlices brings in; 0 when the file has none or they can't be read), layerComps: [{id, name, comment}] (the layer comps it lists, for layerComp; empty when it has none or they can't be read), layerCompsError?: string (the error when the layer comps can't be read)}. A file without layer records, or whose layer records can't be read, has layers: 0. Without layerComp, the file opens and places as its merged image. Opening or placing the file with layerComp returns an error. A file that is not a PSD or PSB file is an error",
             always,
-            psdlayers::psd_info
+            psdinfo::psd_info
         ),
         cmd!(
             "document.exportForOffice",
