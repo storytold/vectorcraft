@@ -803,7 +803,7 @@ fn encode_carrying_at(
         &art,
         &shown,
         hidden,
-        || write_pages(cmd, &art, &opts, p, &regions),
+        || write_pages(cmd, &art, &opts, p, &regions, hidden),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
             let (flat, ..) = flatten_for(cmd, art, &opts.settings, p, &regions).ok()?;
@@ -874,13 +874,14 @@ fn encode_carrying_at(
 /// transparency flattened when the file needs that ([`flatten_for`]), then its raster effects drawn
 /// and the pages written. → the written file, the flattener's options when it flattened, what the
 /// flattening reports ([`OutputNotes`]), and whether the flattening drew a complex stroke without
-/// trimming it.
+/// trimming it. `hidden` names the hidden objects the pages hold.
 fn write_pages(
     cmd: &str,
     doc: &Document,
     opts: &PdfOptions,
     p: &Value,
     regions: &[craft_geom::Rect],
+    hidden: super::export::HiddenArtwork,
 ) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
     // The pages are drawn without template sublayers; the editing data keeps them.
     let doc = &*doc.without_template_sublayers();
@@ -890,7 +891,9 @@ fn write_pages(
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let artwork = super::export::trim_raster_export_source(flat.as_ref().unwrap_or(doc), regions);
-    let r = super::super::rasterfx::export_pdf_with_report(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    let (mut r, lost) = super::super::rasterfx::export_pdf_noting(&artwork, opts).map_err(|e| pdf_error(cmd, e))?;
+    // The PDF writer finds only the finished pixels of raster effects.
+    lost.note_over(&artwork, Some(regions), hidden, &mut r.warnings);
     Ok((r, flattened, flat_notes, fallback))
 }
 

@@ -664,6 +664,68 @@ fn flattened_pdf_notes_only_images_missing_on_its_pages() {
     }
 }
 
+/// Puts placed image `id` with its top left corner at `at` (document space), groups it with a small
+/// square under it and applies `effect` (the params of `effect.apply` but `ids`) to the group. →
+/// the group.
+pub(super) fn image_in_effect(s: &mut Session, id: vectorcraft_doc::NodeId, at: (f64, f64), effect: &Value) -> u64 {
+    let b = s.doc().unwrap().doc.node(id).and_then(|n| n.geometric_bounds()).unwrap();
+    s.execute("object.move", &json!({"ids": [id.0], "dx": at.0 - b.x0, "dy": at.1 - b.y0})).unwrap();
+    let square = json!({"x": at.0, "y": at.1 + b.height() + 4.0, "width": 8, "height": 8});
+    let square = s.execute("shape.rectangle", &square).unwrap()["id"].clone();
+    let group = s.execute("object.group", &json!({"ids": [id.0, square]})).unwrap()["id"].as_u64().unwrap();
+    let mut p = effect.clone();
+    p["ids"] = json!([group]);
+    s.execute("effect.apply", &p).unwrap();
+    group
+}
+
+/// The raster effects of a PDF become images before the writer sees the art. An image that they
+/// draw and that can't be decoded gives the note raster exports give, once, also beside another
+/// damaged image, and only where a page shows it.
+#[test]
+fn pdf_notes_an_image_missing_from_a_raster_effect() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(2);
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let blur = json!({"effect": "blur.gaussian", "params": {"radius": 2}});
+    let notes = |s: &mut Session, cmd: &str, p: Value| {
+        let v = s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+        warnings(&v).iter().filter(|w| *w == NOTE).count()
+    };
+    // An image that decodes, blurred on the first artboard.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([46, 112, 171, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let r = s.execute("file.place", &json!({"name": "good.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let good = vectorcraft_doc::NodeId(r["ids"][0].as_u64().unwrap());
+    image_in_effect(&mut s, good, (boards[0].x0 + 60.0, boards[0].y0 + 20.0), &blur);
+    assert_eq!(notes(&mut s, "document.exportPdf", json!({})), 0, "the image decodes");
+    // A damaged one, blurred on the second.
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 24, 12);
+    let group = image_in_effect(&mut s, cut, (boards[1].x0 + 20.0, boards[1].y0 + 20.0), &blur);
+    for (cmd, p) in [
+        ("document.exportPdf", json!({})),
+        ("document.exportPdf", json!({"compatibility": "1.3", "thumbnails": false})),
+        ("document.export", json!({"format": "pdf"})),
+        ("file.saveCopy", json!({"format": "ai"})),
+    ] {
+        assert_eq!(notes(&mut s, cmd, p.clone()), 1, "{cmd} {p}");
+    }
+    for (range, count) in [("1", 0), ("2", 1), ("1-2", 1)] {
+        assert_eq!(notes(&mut s, "document.exportPdf", json!({"range": range})), count, "range {range}");
+    }
+    // The PDF writer misses this one on the page itself.
+    let plain = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 40, 10);
+    let at = s.doc().unwrap().doc.node(plain).and_then(|n| n.geometric_bounds()).unwrap();
+    let (dx, dy) = (boards[1].x0 + 50.0 - at.x0, boards[1].y0 + 60.0 - at.y0);
+    s.execute("object.move", &json!({"ids": [plain.0], "dx": dx, "dy": dy})).unwrap();
+    assert_eq!(notes(&mut s, "document.exportPdf", json!({})), 1, "with a second damaged image");
+    s.execute("select.set", &json!({"ids": [group, plain.0]})).unwrap();
+    s.execute("object.hide", &json!({})).unwrap();
+    assert_eq!(notes(&mut s, "document.exportPdf", json!({})), 0, "the damaged images are hidden");
+}
+
 /// A print job whose flattener preset or Print as Bitmap draws an image that can't be decoded into
 /// an image warns once, and only when an artboard it prints shows that image.
 #[test]

@@ -553,14 +553,19 @@ pub(super) fn printed_art(
     walk.skip_overprints = skip_overprints;
     walk.separations = separations;
     walk.children(layers, Some(&PrintAreas::Sheet(areas)));
-    PrintedArt {
-        fonts: walk.fonts,
-        overflow: walk.overflow,
-        fallbacks: walk.fallbacks.unwrap_or_default(),
-        images: walk.images.unwrap_or_default().into_values().collect(),
-        missing_image: walk.missing_image,
-        objects: walk.objects,
-    }
+    walk.into_art()
+}
+
+/// The images and objects of `d` that an export of `areas` (document space; `None`: the whole of
+/// the art) writes, found on all layers as [`printed_art`] finds them for Print. `hidden` names the
+/// hidden objects the export writes anyway.
+pub(super) fn exported_art(d: &Document, areas: Option<&[Rect]>, hidden: HiddenArtwork) -> PrintedArt {
+    let mut walk = Printed::new(d);
+    walk.fallbacks = Some(PrintedFallbacks::default());
+    walk.images = Some(BTreeMap::new());
+    walk.hidden = hidden;
+    walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
+    walk.into_art()
 }
 
 pub(super) struct PrintedArt {
@@ -927,6 +932,18 @@ impl<'a> Printed<'a> {
             raster_inputs: None,
             owner: None,
             hidden: HiddenArtwork::Omitted,
+        }
+    }
+
+    /// What the walk found.
+    fn into_art(self) -> PrintedArt {
+        PrintedArt {
+            fonts: self.fonts,
+            overflow: self.overflow,
+            fallbacks: self.fallbacks.unwrap_or_default(),
+            images: self.images.unwrap_or_default().into_values().collect(),
+            missing_image: self.missing_image,
+            objects: self.objects,
         }
     }
 
