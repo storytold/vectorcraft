@@ -1,3 +1,5 @@
+use craft_geom::{BezPath, FillRule, PathData};
+use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
 
 use super::*;
@@ -11,7 +13,7 @@ fn ramp(plain: bool, opacity: f32, art: Vec<Point>) -> MeshPaint {
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, red), stop(1.0, end)]));
     let fit = Rect::new(0.0, 0.0, 100.0, 100.0);
     g.pin(fit);
-    MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, art, opacity: 1.0, object: 1.0, far_edges: (false, false) }
+    MeshPaint { paint: Paint::Gradient(Box::new(g)), fit: Some(fit), traced: None, area: None, art, opacity: 1.0, object: 1.0 }
 }
 
 /// The corners of a `w` × `h` rectangle at the origin, clockwise from its top left.
@@ -37,7 +39,7 @@ fn pixels(layout: &Layout, side: (f64, f64), budget: &mut TextureBudget) -> Opti
 
 /// Each triangle over the whole side counts the pixels it covers. More of them than one export may
 /// take are refused before anything is drawn, and the budget tells that a picture was left out. The
-/// lines of the outline that a refused gradient follows are not counted either.
+/// lines of a refused outline are not counted either.
 #[test]
 fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     let on = corners(100.0, 100.0);
@@ -51,13 +53,21 @@ fn triangles_past_the_step_limit_are_refused_before_they_are_drawn() {
     assert!((128 * 128..2 * 128 * 128).contains(&budget.steps), "{}", budget.steps);
     let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
     let outline = Node::path(NodeId(0), square, Appearance::basic(paint.paint.clone(), Paint::None, 0.0));
-    let paint = MeshPaint { traced: Some(Arc::new(outline)), ..paint };
+    let outline = Arc::new(outline);
     let many = both.repeat(1 << 13);
+    let covered = MeshPaint { area: Some(outline.clone()), ..paint.clone() };
+    let traced = MeshPaint { traced: Some(outline), ..paint };
     let mut budget = TextureBudget::default();
-    let laid = pixels(&layout(&on, &paint, &many), (100.0, 100.0), &mut budget);
-    assert!(laid.is_none());
-    assert_eq!((budget.painted.0, budget.steps, budget.lines), (0, 0, 0));
-    assert!(budget.plain && !budget.averaged);
+    assert!(layout(&on, &covered, &both).take(&mut budget, (Rect::new(0.0, 0.0, 100.0, 100.0), 1.28), (128, 128)));
+    assert_eq!(budget.painted.0, 3 * 128 * 128);
+    assert!(budget.lines > 0);
+    for paint in [covered, traced] {
+        let mut budget = TextureBudget::default();
+        let laid = pixels(&layout(&on, &paint, &many), (100.0, 100.0), &mut budget);
+        assert!(laid.is_none());
+        assert_eq!((budget.painted.0, budget.steps, budget.lines), (0, 0, 0));
+        assert!(budget.plain && !budget.averaged);
+    }
 }
 
 /// A side thinner than a pixel of its picture shows its gradient from end to end.
@@ -74,37 +84,109 @@ fn a_side_thinner_than_a_pixel_shows_its_gradient() {
     assert!((100..=155).contains(&middle[0]) && (100..=155).contains(&middle[2]), "{middle:?}");
 }
 
-/// A wall made of the right edge of the art takes the last whole pixel inside the art, when a pixel
-/// beside it lies partly past the edge.
-#[test]
-fn a_wall_at_the_edge_of_the_art_takes_no_paint_past_it() {
-    let on = corners(4.0, 1.0);
-    let paint = ramp(true, 1.0, [(2.5, 0.0), (2.5, 0.0), (2.5, 1.0), (2.5, 1.0)].map(|(x, y)| Point::new(x, y)).to_vec());
-    let layout = layout(&on, &paint, &[[0, 1, 2], [0, 2, 3]]);
-    // Red over the first two pixels of the flat paint, blue over the third and its margin.
-    let (width, height) = (3 + 2 * MARGIN, 1 + 2 * MARGIN);
-    let row = (0..width).flat_map(|x| if x < MARGIN + 2 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect::<Vec<u8>>();
-    let drawn = TracedPixels { shown: Rendered { width, height, pixels: row.repeat(height as usize) }, opaque: None };
-    let laid = layout.lay(&drawn, (Rect::new(0.0, 0.0, 2.5, 1.0), 1.0), (Rect::new(0.0, 0.0, 4.0, 1.0), 1.0), (4, 1)).unwrap().shown;
-    let found = [0, 1, 2, 3].map(|x| laid.pixel(x + MARGIN, MARGIN));
-    assert_eq!(found, [[255, 0, 0, 255]; 4]);
+const RED: [u8; 4] = [128, 0, 0, 128];
+const OPAQUE_RED: [u8; 4] = [255, 0, 0, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const SIZE: u32 = 16;
+
+/// Draw the outline and extend colors in paint that is blue wherever the outline does not fully
+/// cover a pixel.
+fn masked_paint(outline: &str, fill_rule: FillRule) -> TracedPixels {
+    let path = PathData::from_bezpath(&BezPath::from_svg(outline).unwrap());
+    let mut node = Node::path(NodeId(0), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0));
+    if let NodeKind::Path { rule, .. } = &mut node.kind {
+        *rule = fill_rule;
+    }
+    let mask = Renderer::new().render_node(&Document::new(16.0, 16.0), &Arc::new(node), 16, 16, Affine::IDENTITY).unwrap();
+    let image = |inside| Rendered {
+        width: mask.width,
+        height: mask.height,
+        pixels: mask.pixels.as_chunks::<4>().0.iter().flat_map(|p| if p[3] == 255 { inside } else { BLUE }).collect(),
+    };
+    let mut drawn = TracedPixels { shown: image(RED), opaque: Some(image(OPAQUE_RED)) };
+    extend_edge_colors(&mut drawn, &mask);
+    assert_eq!(drawn.shown.pixels.len(), (4 * SIZE * SIZE) as usize);
+    assert_eq!(drawn.opaque.as_ref().unwrap().pixels.len(), (4 * SIZE * SIZE) as usize);
+    drawn
 }
 
-/// The pixel that a wall made of one edge of the art shows lies inside the art, on whichever edge the
-/// wall is. The walls are those of a 100 × 80 pt solid.
+/// Check the exact color sampled on a wall in both pictures of the paint.
+fn assert_wall_color(drawn: &TracedPixels, at: Point) {
+    assert_eq!(sample(&drawn.shown, at), RED, "{at:?}");
+    assert_eq!(sample(drawn.opaque.as_ref().unwrap(), at), OPAQUE_RED, "{at:?}");
+}
+
+#[test]
+fn a_wall_at_the_edge_of_the_art_takes_no_paint_past_it() {
+    let drawn = masked_paint("M4 4H12V12H4Z", FillRule::NonZero);
+    for (x, y) in [(4.0, 8.0), (12.0, 8.0), (8.0, 4.0), (8.0, 12.0)] {
+        assert_wall_color(&drawn, Point::new(x, y));
+    }
+    assert_eq!(drawn.shown.pixel(1, 8), BLUE);
+    assert_eq!(drawn.opaque.unwrap().pixel(1, 8), BLUE);
+
+    for outline in ["M4 4H12V12Z", "M4 4L12 12H4Z"] {
+        let drawn = masked_paint(outline, FillRule::NonZero);
+        assert_wall_color(&drawn, Point::new(8.0, 8.0));
+    }
+}
+
+#[test]
+fn a_hole_wall_takes_its_color_from_the_ring() {
+    let drawn = masked_paint("M2 2H14V14H2Z M5 5H11V11H5Z", FillRule::EvenOdd);
+    assert_wall_color(&drawn, Point::new(5.0, 8.0));
+    assert_eq!(drawn.shown.pixel(7, 8), BLUE);
+}
+
 #[test]
 fn a_thin_wall_takes_the_pixel_on_the_inner_side_of_its_edge() {
-    let on = corners(1.0, 1.0);
-    for (from, to, far_edges, start) in [
-        ((0.0, 0.0), (0.0, 80.0), (false, false), (0.0, 0.0)),
-        ((100.0, 0.0), (100.0, 80.0), (true, false), (99.0, 0.0)),
-        ((0.0, 0.0), (100.0, 0.0), (false, false), (0.0, 0.0)),
-        ((0.0, 80.0), (100.0, 80.0), (false, true), (0.0, 79.0)),
-    ] {
-        let wall = MeshPaint { far_edges, ..ramp(true, 1.0, vec![Point::new(from.0, from.1), Point::new(to.0, to.1)]) };
-        let flat = layout(&on, &wall, &[]).flat(0.5, 1000).unwrap();
-        assert_eq!((flat.frame.x0, flat.frame.y0, flat.scale), (start.0, start.1, 1.0), "{from:?} {to:?}");
-    }
+    let drawn = masked_paint("M4.25 2H6.75V14H4.25Z", FillRule::NonZero);
+    assert_wall_color(&drawn, Point::new(4.25, 8.0));
+    assert_wall_color(&drawn, Point::new(6.75, 8.0));
+}
+
+#[test]
+fn an_acute_tip_takes_its_color_from_full_pixels_nearby() {
+    let drawn = masked_paint("M8.5 5.5L12 13H5Z", FillRule::NonZero);
+    assert_wall_color(&drawn, Point::new(8.5, 5.5));
+}
+
+#[test]
+fn adjacent_segments_of_a_curved_wall_agree_at_the_join() {
+    let drawn = masked_paint("M2 10C2 6.7 4.7 4 8 4C11.3 4 14 6.7 14 10V14H2Z", FillRule::NonZero);
+    let a = Point::new(3.75, 5.75);
+    let join = Point::new(8.0, 4.0);
+    let b = Point::new(12.25, 5.75);
+    let on = [Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 3.0)];
+    let first = Placed { on, art: [a, join, join] };
+    let second = Placed { on, art: [join, b, b] };
+    assert_wall_color(&drawn, first.art_at(on[1]));
+    assert_wall_color(&drawn, second.art_at(on[0]));
+}
+
+#[test]
+fn a_faint_edge_without_full_coverage_extends_only_one_pixel() {
+    let mask = Rendered { width: 5, height: 1, pixels: [0, 0, 0, 1, 0].map(|alpha| [0, 0, 0, alpha]).concat() };
+    let mut drawn = TracedPixels { shown: Rendered { width: 5, height: 1, pixels: [BLUE, BLUE, BLUE, RED, BLUE].concat() }, opaque: None };
+    extend_edge_colors(&mut drawn, &mask);
+    assert_eq!(drawn.shown.pixels.as_chunks::<4>().0, &[BLUE, BLUE, RED, RED, RED]);
+}
+
+#[test]
+fn an_edge_pixel_uses_full_coverage_only_within_three_pixels() {
+    let mask = Rendered { width: 6, height: 1, pixels: [255, 128, 128, 128, 128, 0].map(|alpha| [0, 0, 0, alpha]).concat() };
+    let mut drawn = TracedPixels { shown: Rendered { width: 6, height: 1, pixels: [RED, BLUE, BLUE, BLUE, BLUE, BLUE].concat() }, opaque: None };
+    extend_edge_colors(&mut drawn, &mask);
+    assert_eq!(drawn.shown.pixels.as_chunks::<4>().0, &[RED, RED, RED, RED, BLUE, BLUE]);
+}
+
+#[test]
+fn a_strip_across_a_gap_keeps_its_own_color() {
+    let green = [0, 255, 0, 255];
+    let mask = Rendered { width: 5, height: 1, pixels: [255, 0, 0, 128, 0].map(|alpha| [0, 0, 0, alpha]).concat() };
+    let mut drawn = TracedPixels { shown: Rendered { width: 5, height: 1, pixels: [RED, BLUE, BLUE, green, BLUE].concat() }, opaque: None };
+    extend_edge_colors(&mut drawn, &mask);
+    assert_eq!(drawn.shown.pixels.as_chunks::<4>().0, &[RED, RED, green, green, green]);
 }
 
 /// Triangles that meet between pixel centers leave no line: under a half opaque paint of one color

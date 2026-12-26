@@ -21989,7 +21989,8 @@ contour gradient is too complex to draw. The outlines that these gradients follo
 one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
 counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
 profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
-exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
+exported in one color and `warnings` says that its picture passes the limits. The outline of the art whose gradient or
+pattern lies under a side's graphics or mapped art counts the same way for each such side. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type is exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
@@ -22017,10 +22018,12 @@ its own, given below. A texture's opacity picture
 counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
 graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. A gradient or pattern under the graphics or the mapped art of a side is first drawn flat and then laid out on the
-side's triangles. The pixels of both count toward the same half and not toward what the graphics may take, and laying out takes
-at most 67,108,864 steps in one export, about one for each pixel that a triangle covers (VectorCraft's own value). Past
-either limit the graphics lie over the side's one color, and `warnings` says so. Graphics on Revolve's side are a texture
-of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
+side's triangles. When the art has a separate outline for the paint, that outline is drawn over the flat paint's pixels to
+mark coverage. The flat paint, its outline picture and the laid-out paint all count toward the gradient and pattern half
+of the pixel limit. Laying out takes at most 67,108,864 steps in one export, about one for each pixel that a triangle
+covers (VectorCraft's own value). Past either limit the graphics lie over the side's one color, and `warnings` says so.
+Graphics on Revolve's side are a texture of the side unrolled as the canvas lays it out (around the axis, the angle
+times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
 texture is cut at the back, where the canvas cuts the graphics. In a group, the graphics go on the side of the member
 with the longest profile. Graphics on Extrude & Bevel's side are a texture of its walls and bevels unrolled as the

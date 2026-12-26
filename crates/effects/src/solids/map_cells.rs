@@ -58,14 +58,28 @@ pub type MappedFacets = (Vec<[u32; 3]>, Vec<Point>, Vec<Point>);
 /// an asset, and what one part that shows its Map Art leaves for the next. `None` for a part without Map
 /// Art on a wall or a bevel, and for one whose facets stay whole.
 pub fn mapped_facets(part: &SolidMesh, art: &[Point], spare: &mut usize) -> Option<MappedFacets> {
-    let g = part.graphics.as_ref().filter(|g| g.map.is_some() && g.face == PlanarFace::Side)?;
+    let flat = mapped_side(part)?;
     if art.len() != part.mesh.positions.len() {
         return None;
     }
     // The texture coordinates of a corner move with its position too.
     let mesh = Mesh { uvs: art.iter().map(|p| [p.x, p.y]).collect(), ..part.mesh.clone() };
-    let (mesh, on, _) = divided(&mesh, &g.art, &mesh.uvs, spare)?;
+    let (mesh, on, _) = divided(&mesh, flat, &mesh.uvs, spare)?;
     Some((mesh.triangles, on, mesh.uvs.into_iter().map(|[x, y]| Point::new(x, y)).collect()))
+}
+
+/// Take from `spare` the triangles that [`divide_mapped`] adds to `part`, which shows its Map Art,
+/// without dividing its facets.
+pub fn spend_mapped(part: &SolidMesh, spare: &mut usize) {
+    if let Some(flat) = mapped_side(part).filter(|flat| flat.len() == part.mesh.positions.len()) {
+        // The number of cells does not depend on the places.
+        let _ = cells(&Source { mesh: &part.mesh, art: flat, places: &vec![[0.0; 2]; flat.len()] }, spare);
+    }
+}
+
+/// The points of the flat surface of `part`, when it is a wall or a bevel with Map Art.
+fn mapped_side(part: &SolidMesh) -> Option<&[Point]> {
+    part.graphics.as_ref().filter(|g| g.map.is_some() && g.face == PlanarFace::Side).map(|g| g.art.as_slice())
 }
 
 /// A corner of a facet: its position, normal, texture coordinates, point of the flat surface and place
@@ -98,23 +112,7 @@ pub(super) fn divided(mesh: &Mesh, art: &[Point], places: &[[f64; 2]], spare: &m
         return None;
     }
     let source = Source { mesh, art, places };
-    let mut quads = vec![];
-    let mut k = 0;
-    while k < mesh.triangles.len() {
-        let quad = source.quad(k);
-        k += if quad.is_some() { 2 } else { 1 };
-        quads.push(quad);
-    }
-    let count = quads.iter().flatten().count();
-    let (mut across, mut along) = quads.iter().flatten().map(Quad::cuts).fold((1, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
-    let added = |across: usize, along: usize| count.saturating_mul(2 * (across * along - 1));
-    while added(across, along) > *spare {
-        if across > along { across = across.div_ceil(2) } else { along = along.div_ceil(2) }
-    }
-    if (across, along) == (1, 1) {
-        return None;
-    }
-    *spare -= added(across, along);
+    let (quads, across, along) = cells(&source, spare)?;
     let (mut out, mut points, mut pictured) = (Mesh::default(), vec![], vec![]);
     let mut k = 0;
     for quad in quads {
@@ -148,6 +146,30 @@ pub(super) fn divided(mesh: &Mesh, art: &[Point], places: &[[f64; 2]], spare: &m
         }
     }
     Some((out, points, pictured))
+}
+
+/// The facets of `source` in order, `None` for a triangle that is not half of one, and the cells each
+/// facet is divided into along its edges and across them, whose triangles are taken from `spare`. `None`
+/// when the facets stay whole.
+fn cells(source: &Source, spare: &mut usize) -> Option<(Vec<Option<Quad>>, usize, usize)> {
+    let mut quads = vec![];
+    let mut k = 0;
+    while k < source.mesh.triangles.len() {
+        let quad = source.quad(k);
+        k += if quad.is_some() { 2 } else { 1 };
+        quads.push(quad);
+    }
+    let count = quads.iter().flatten().count();
+    let (mut across, mut along) = quads.iter().flatten().map(Quad::cuts).fold((1, 1), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+    let added = |across: usize, along: usize| count.saturating_mul(2 * (across * along - 1));
+    while added(across, along) > *spare {
+        if across > along { across = across.div_ceil(2) } else { along = along.div_ceil(2) }
+    }
+    if (across, along) == (1, 1) {
+        return None;
+    }
+    *spare -= added(across, along);
+    Some((quads, across, along))
 }
 
 /// A mesh with the point of the flat surface and the place in the picture of each position.

@@ -7,11 +7,14 @@
 //! then takes the color at the point of the art that its triangle shows there. The side has the
 //! colors under its graphics that it has without them.
 //!
-//! One triangle gives a pixel its whole color, and no pixel is a blend of a triangle and what lies
-//! beside it, so the edges between triangles draw no seam. Two triangles that meet on a pixel's
-//! sample show one point of the art there, and either may draw it. A pixel that no triangle draws,
-//! beside the side or between two triangles after rounding, takes the nearest one drawn
-//! ([`nearest_covered`]).
+//! The color depends only on the point of the art, so triangles that share an edge agree there.
+//! A pixel that no triangle draws takes the nearest one drawn ([`nearest_covered`]).
+//!
+//! A wall is made of the edge of the art, where the four pixels around a point lie half outside it.
+//! Those outside take a color from inside the art's outline ([`extend_edge_colors`]), so a wall shows
+//! nothing that a pattern has past the edge. Where the art is narrower than a pixel or two of the flat
+//! paint, a color may be from up to a pixel beside it. The outline does not show a gap narrower than
+//! a pixel of the flat paint, so a color there may be from up to three pixels away, across the gap.
 //!
 //! [`MeshGraphics::unrolled`]: vectorcraft_render::effects::MeshGraphics::unrolled
 //! [`MeshGraphics::art`]: vectorcraft_render::effects::MeshGraphics::art
@@ -20,7 +23,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, Vec2};
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use vectorcraft_render::effects::{MappedFacets, MeshGraphics, MeshPaint, opaque_paint};
@@ -31,6 +34,9 @@ use super::{MARGIN, TextureBudget, TracedPixels, ground_paint, nearest_covered, 
 /// The pixels of the flat paint for each pixel of the side's picture, along a side of both. The flat
 /// paint is never larger than the picture may be.
 const FLAT_SCALE: f64 = 2.0;
+
+/// The pixels of the flat paint on each side of the bounds of the art's points.
+const AROUND: u32 = 3;
 
 /// The most steps that laying gradients and patterns out on the sides of one export takes: one for
 /// each pixel a triangle covers, and some for each triangle and each row it crosses
@@ -47,8 +53,9 @@ pub(super) struct Layout<'a> {
     triangles: Cow<'a, [[u32; 3]]>,
 }
 
-/// The picture of a paint as it lies on the flat art: the part of the art's plane it covers, its
-/// pixels a point and its size in pixels.
+/// The picture of a paint as it lies on the flat art: the part of the art's plane it covers, which is
+/// [`AROUND`] pixels more on each side than the bounds of the art's points, its pixels a point and its
+/// size in pixels.
 struct Flat {
     frame: Rect,
     scale: f64,
@@ -72,17 +79,21 @@ impl<'a> Layout<'a> {
     }
 
     /// Take from `budget` what [`Self::pixels`] takes for a picture of `w` × `h` pixels over `frame` at
-    /// `scale` pixels a point: the lines of the outline a gradient follows, the pixels of the flat paint
-    /// and of the side, and the steps between them. False past its limits, and when the paint has no
-    /// picture; `budget` holds which of the two it was, and nothing is taken then.
+    /// `scale` pixels a point: the lines of the paint outlines, the pixels of the flat paint and of the
+    /// side, and the steps between them. When `paint.area` is present, its outline is drawn over the
+    /// flat paint's pixels and counts for another picture of the same size. False past the budget's
+    /// limits and when the paint has no picture.
+    /// In either case the budget records the reason and takes nothing.
     pub fn take(&self, budget: &mut TextureBudget, (frame, scale): (Rect, f64), (w, h): (u32, u32)) -> bool {
         let Some(flat) = self.flat(scale, w.max(h)) else {
             budget.averaged = true;
             return false;
         };
-        let pixels = u64::from(w) * u64::from(h) + u64::from(flat.size.0) * u64::from(flat.size.1);
+        let flat_count = u64::from(flat.size.0) * u64::from(flat.size.1);
+        let pixels = u64::from(w) * u64::from(h) + flat_count * (1 + u64::from(self.paint.area.is_some()));
         let lines = budget.lines;
-        let taken = self.paint.traced.as_ref().is_none_or(|art| budget.trace(art, flat.scale)) && budget.lay(self.steps((frame, scale)), pixels);
+        let outlined = self.paint.traced.iter().chain(&self.paint.area).all(|art| budget.trace(art, flat.scale));
+        let taken = outlined && budget.lay(self.steps((frame, scale)), pixels);
         if !taken {
             budget.lines = lines;
         }
@@ -100,14 +111,13 @@ impl<'a> Layout<'a> {
     /// The flat paint under a side whose picture has `scale` pixels a point and is at most `most` long.
     /// `None` when the paint has no picture.
     fn flat(&self, scale: f64, most: u32) -> Option<Flat> {
-        let frame = paint_frame(self.paint)?;
-        let scale = (FLAT_SCALE * scale).min(f64::from(most) / frame.width().max(frame.height()));
-        let fit = |side: f64| ((side * scale).ceil() as u32).clamp(1, most);
-        // A wall made of one line of the art takes the pixel on the art's side of it: the one before the
-        // line where the art lies to the left of it or above it.
-        let past = |edge: bool| if edge { -1.0 / scale } else { 0.0 };
-        let inward = Vec2::new(past(self.paint.far_edges.0), past(self.paint.far_edges.1));
-        Some(Flat { frame: frame + inward, scale, size: (fit(frame.width()), fit(frame.height())) })
+        let art = paint_frame(self.paint)?;
+        let around = 2 * AROUND;
+        // An export's pictures are at least 128 pixels long.
+        let scale = (FLAT_SCALE * scale).min(f64::from(most.saturating_sub(around).max(1)) / art.width().max(art.height()));
+        let fit = |side: f64| ((side * scale).ceil() as u32).saturating_add(around).min(most.max(around + 1));
+        let frame = art.inflate(f64::from(AROUND) / scale, f64::from(AROUND) / scale);
+        Some(Flat { frame, scale, size: (fit(art.width()), fit(art.height())) })
     }
 
     /// The steps of [`Self::lay`]. Counting stops past [`MAX_STEPS`].
@@ -142,9 +152,6 @@ impl<'a> Layout<'a> {
         let (margin, width) = (f64::from(MARGIN), w + 2 * MARGIN);
         let count = width as usize * (h + 2 * MARGIN) as usize;
         let (across, down) = (Samples { count: w, extent: frame.width() * scale }, Samples { count: h, extent: frame.height() * scale });
-        // A point on the edge of the art takes the last whole pixel inside it, and none of the paint past
-        // it. The small part of a pixel added is the rounding of a side that is a whole number of them.
-        let inside = |at: f64, side: f64| (at * flat_scale).clamp(0.5, (side * flat_scale + 1e-6).floor().max(1.0) - 0.5) + margin;
         let mut covered = vec![0u8; count];
         let mut shown = vec![[0u8; 4]; count];
         let mut opaque = drawn.opaque.as_ref().map(|from| (from, vec![[0u8; 4]; count]));
@@ -154,7 +161,7 @@ impl<'a> Layout<'a> {
                 let Some((left, right)) = t.span(down.at(y)) else { continue };
                 for x in across.within(left, right) {
                     let art = t.art_at(Point::new(across.at(x), down.at(y)));
-                    let at = Point::new(inside(art.x - flat.x0, flat.width()), inside(art.y - flat.y0, flat.height()));
+                    let at = Point::new((art.x - flat.x0) * flat_scale + margin, (art.y - flat.y0) * flat_scale + margin);
                     let k = (y + MARGIN) as usize * width as usize + (x + MARGIN) as usize;
                     covered[k] = 255;
                     shown[k] = sample(&drawn.shown, at);
@@ -184,16 +191,92 @@ fn flat_pixels(doc: &Document, renderer: &mut Renderer, paint: &MeshPaint, (flat
     // A pixel more on each side, so that the pixels at the edge are covered whole.
     let reach = (margin + 1.0) / scale;
     let back = Rect::new(flat.x0 - reach, flat.y0 - reach, flat.x0 + f64::from(w) / scale + reach, flat.y0 + f64::from(h) / scale + reach);
-    let (paint, area) = ground_paint((&paint.paint, paint.fit), back);
+    let (ground, area) = ground_paint((&paint.paint, paint.fit), back);
     let mut draw = |paint: Paint| {
         let node = Node::path(NodeId(0), craft_geom::shapes::rectangle(area), Appearance::basic(paint, Paint::None, 0.0));
         renderer.render_node(doc, &Arc::new(node), pw, ph, view)
     };
-    let opaque = match opaque_paint(&paint) {
+    let opaque = match opaque_paint(&ground) {
         (opaque, Some(_)) => Some(draw(opaque)?),
         _ => None,
     };
-    Some(TracedPixels { shown: draw(paint)?, opaque })
+    let mut drawn = TracedPixels { shown: draw(ground)?, opaque };
+    if let Some(mask) = paint.area.as_ref().and_then(|area| renderer.render_node(doc, area, pw, ph, view)) {
+        extend_edge_colors(&mut drawn, &mask);
+    }
+    Some(drawn)
+}
+
+/// Give the pixels of the flat paint at the edge of the art colors from inside it. A partially covered
+/// pixel takes the color of the nearest fully covered pixel within three pixels if every pixel the
+/// line between their centers crosses has coverage in `mask`. Otherwise it keeps its color. Fully
+/// covered pixels keep their colors. An uncovered pixel with a covered neighbor takes the resolved
+/// color of its nearest covered pixel. Diagonal neighbors count. Pixels farther outside keep their
+/// colors for outward bevels.
+fn extend_edge_colors(drawn: &mut TracedPixels, mask: &Rendered) {
+    let (width, height) = (mask.width as usize, mask.height as usize);
+    let pixels = mask.pixels.as_chunks::<4>().0;
+    let coverage: Vec<u8> = pixels.iter().map(|p| if p[3] > 0 { 255 } else { 0 }).collect();
+    let Some(mut source) = nearest_covered(&coverage, width) else { return };
+    let mut offsets = Vec::with_capacity(28);
+    for dy in -3_isize..=3 {
+        for dx in -3_isize..=3 {
+            if (1..=9).contains(&(dx * dx + dy * dy)) {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    offsets.sort_unstable_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+
+    for (k, (pixel, from)) in pixels.iter().zip(&mut source).enumerate() {
+        *from = match pixel[3] {
+            0 => continue,
+            255 => k as u32,
+            _ => {
+                let (x, y) = (k % width, k / width);
+                let full = offsets.iter().find_map(|&(dx, dy)| {
+                    let (col, row) = (x.checked_add_signed(dx)?, y.checked_add_signed(dy)?);
+                    if col >= width || row >= height {
+                        return None;
+                    }
+                    let other = row * width + col;
+                    (pixels[other][3] == 255 && covered_line(&coverage, width, (x, y), (dx, dy))).then_some(other as u32)
+                });
+                full.unwrap_or(k as u32)
+            }
+        };
+    }
+    // Uncovered pixels still point to their nearest covered pixel, where the source is now resolved.
+    for (k, &alpha) in coverage.iter().enumerate() {
+        if alpha == 0 {
+            let nearest = source[k] as usize;
+            let beside = (k % width).abs_diff(nearest % width) <= 1 && (k / width).abs_diff(nearest / width) <= 1;
+            source[k] = if beside { source[nearest] } else { k as u32 };
+        }
+    }
+    for image in std::iter::once(&mut drawn.shown).chain(&mut drawn.opaque) {
+        let pixels = image.pixels.as_chunks::<4>().0;
+        image.pixels = source.iter().flat_map(|&k| pixels[k as usize]).collect();
+    }
+}
+
+/// Check the coverage of each pixel the line crosses between its two pixel centers.
+fn covered_line(coverage: &[u8], width: usize, (x, y): (usize, usize), (dx, dy): (isize, isize)) -> bool {
+    let (cols, rows) = (dx.abs(), dy.abs());
+    let (mut col, mut row) = (0, 0);
+    while (col, row) != (cols, rows) {
+        let next_col = (2 * col + 1) * rows;
+        let next_row = (2 * row + 1) * cols;
+        // At a corner the line enters the diagonal pixel directly.
+        col += isize::from(next_col <= next_row);
+        row += isize::from(next_row <= next_col);
+        let x = x.wrapping_add_signed(col * dx.signum());
+        let y = y.wrapping_add_signed(row * dy.signum());
+        if coverage[y * width + x] == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// The color of `from` at `at`, between the centers of the four pixels around it.

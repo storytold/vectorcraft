@@ -642,38 +642,57 @@ fn each_mapped_surface_is_a_mesh_of_its_own() {
     assert_eq!(hollow[1].graphics.as_ref().map(|g| g.face), Some(PlanarFace::Side));
 }
 
-/// The box in the art and the [`crate::MeshPaint::far_edges`] of a wall.
-type WallEdges = ([i32; 4], (bool, bool));
-
-/// A mapped wall tells on which side of its line of the art the art lies: on an outer edge, on the edge
-/// of a hole, without the caps, and with the solid turned.
+/// The walls of a mapped ring share the full painted outline, including the hole. The caps take
+/// their paint in the plane of the art.
 #[test]
-fn a_mapped_wall_tells_on_which_side_of_it_the_art_lies() {
-    let expected: [WallEdges; 8] = [
-        ([0, 0, 0, 100], (false, false)),
-        ([0, 0, 100, 0], (false, false)),
-        ([0, 100, 100, 100], (false, true)),
-        ([30, 30, 30, 70], (true, false)),
-        ([30, 30, 70, 30], (false, true)),
-        ([30, 70, 70, 70], (false, false)),
-        ([70, 30, 70, 70], (false, false)),
-        ([100, 0, 100, 100], (true, false)),
-    ];
-    let ring = craft_geom::BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z").unwrap();
-    let pattern = Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY };
-    let all: Vec<usize> = (1..=10).collect();
-    for (cap, turn) in [(true, 0), (false, 0), (false, 25)] {
-        let mut n = object(CLASSIC_EXTRUDE, json!({"cap": cap, "rotationX": turn, "rotationY": -turn, "mapArt": corners_on(&all)}));
-        *n.path_data_mut().unwrap() = PathData::from_bezpath(&ring);
-        n.appearance.set_fill(pattern.clone());
-        let mut walls: Vec<WallEdges> = vec![];
-        for m in meshes(&n).iter().filter(|m| m.graphics.as_ref().is_some_and(|g| g.unrolled)) {
-            let paint = m.paint.as_ref().unwrap();
-            let b = paint.art_bounds().unwrap();
-            walls.push(([b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i32), paint.far_edges));
+fn the_unrolled_walls_of_a_ring_share_its_outline() {
+    let all: Vec<_> = (1..=10).collect();
+    let mut n = object(CLASSIC_EXTRUDE, json!({"cap": true, "mapArt": corners_on(&all)}));
+    let outline = craft_geom::BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z").unwrap();
+    *n.path_data_mut().unwrap() = PathData::from_bezpath(&outline);
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+
+    let mut walls = 0;
+    let mut caps = 0;
+    let mut shared = None;
+    for mesh in meshes(&n) {
+        let Some(graphics) = mesh.graphics else { continue };
+        let paint = mesh.paint.unwrap();
+        if graphics.unrolled {
+            let area = paint.area.unwrap();
+            let path = area.path_data().unwrap();
+            assert_eq!(path.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            assert_eq!(path.to_bezpath().elements().iter().filter(|el| matches!(el, craft_geom::PathEl::MoveTo(_))).count(), 2);
+            assert!(std::sync::Arc::ptr_eq(&area, shared.get_or_insert_with(|| area.clone())));
+            walls += 1;
+        } else {
+            assert!(matches!(graphics.face, PlanarFace::Front | PlanarFace::Back));
+            assert!(paint.area.is_none());
+            caps += 1;
         }
-        walls.sort_unstable();
-        assert_eq!(walls, expected, "caps {cap}, turned {turn}");
+    }
+    assert_eq!((walls, caps), (8, 2));
+}
+
+/// The triangles that a bevel's facets take are counted without dividing them, with room for all of
+/// them, for some and for none, and the paint is laid out on that many.
+#[test]
+fn the_triangles_of_a_divided_bevel_are_counted_as_they_are_added() {
+    let mut n = object(CLASSIC_EXTRUDE, json!({"bevel": "classic", "bevelHeight": 10, "mapArt": corners_on(&[7])}));
+    n.appearance.set_fill(Paint::Pattern { pattern: "x".into(), xf: craft_geom::Affine::IDENTITY });
+    let split = meshes(&n);
+    let part = split.iter().find(|m| m.graphics.as_ref().is_some_and(|g| g.unrolled)).unwrap();
+    for (room, divides) in [(65_536, true), (7, true), (0, false)] {
+        let (mut spent, mut left) = (room, room);
+        crate::spend_mapped(part, &mut spent);
+        let facets = crate::mapped_facets(part, &part.paint.as_ref().unwrap().art, &mut left);
+        assert_eq!((facets.is_some(), spent < room), (divides, divides), "{room}");
+        let triangles = facets.as_ref().map_or(part.mesh.triangles.len(), |(triangles, _, _)| triangles.len());
+        assert_eq!(triangles - part.mesh.triangles.len(), room - spent, "{room}");
+        assert_eq!(spent, left, "{room}");
+        if let Some((_, on, art)) = facets {
+            assert_eq!((on.len(), art.len()), (3 * triangles, 3 * triangles));
+        }
     }
 }
 

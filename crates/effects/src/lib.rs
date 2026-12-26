@@ -154,7 +154,7 @@ pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MAX_REACH_STEPS, MapSurface, MeshMap, SurfaceKind, SurfaceMap,
     divide_mapped, graphics_work, map_surfaces_at, map_surfaces_with, paths_reach, surface_maps, takes_map_art, with_surface_map,
 };
-pub use solids::{MappedFacets, mapped_facets, mapped_spare};
+pub use solids::{MappedFacets, mapped_facets, mapped_spare, spend_mapped};
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
 pub use trap::TRAP;

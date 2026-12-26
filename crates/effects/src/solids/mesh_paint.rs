@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect, Vec2};
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::color::{BlendMode, ContourGradient, GradientKind, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_three_d::Mesh;
@@ -214,15 +214,16 @@ pub struct MeshPaint {
     /// across a stroke: a path with one opaque fill or stroke. The solid takes the colors that this
     /// art draws.
     pub traced: Option<Arc<Node>>,
+    /// The area of the art that the paint covers, as an opaque path, on a side that shows its graphics
+    /// laid out flat ([`super::MeshGraphics::unrolled`]). `None` for other meshes, and with
+    /// [`Self::traced`] art, which has the outline itself.
+    pub area: Option<Arc<Node>>,
     /// One for each position of the mesh.
     pub art: Vec<Point>,
     /// The opacity of the fill or stroke, without the gradient's own or the object's.
     pub opacity: f32,
     /// The opacity of the object.
     pub object: f32,
-    /// Is the mesh a wall made of a vertical line of the art, with the solid's art to the left of it,
-    /// and is it one made of a horizontal line, with the art above it?
-    pub far_edges: (bool, bool),
 }
 
 impl MeshPaint {
@@ -231,11 +232,13 @@ impl MeshPaint {
     /// gradient follows ([`Self::outline_art`]). `None` for a solid color, a gradient without stops, a
     /// gradient that follows an outline without such art, a paint without a place after the effects
     /// before the 3D effect ([`Profile::in_one_color`]), and art without bounds: those solids take one
-    /// color ([`super::SolidMesh::color`]).
+    /// color ([`super::SolidMesh::color`]). `area` caches the paint's outline across the unrolled meshes
+    /// of this item.
     pub(crate) fn of(
         item: &AppearanceItem,
         shape: &Profile,
         traced: Option<&Arc<Node>>,
+        area: Option<&mut Option<Arc<Node>>>,
         opacity: f32,
         mesh: &Mesh,
         art: impl Fn(&Mesh) -> Vec<Point>,
@@ -261,9 +264,8 @@ impl MeshPaint {
             }
             _ => return None,
         };
-        let shown = art(mesh);
-        let far_edges = far_edges(mesh, &shown, art);
-        Some(Self { paint, fit, traced: traced.cloned(), art: shown, opacity, object: 1.0, far_edges })
+        let area = area.filter(|_| traced.is_none()).map(|area| area.get_or_insert_with(|| super::paint_area(shape, item)).clone());
+        Some(Self { paint, fit, traced: traced.cloned(), area, art: art(mesh), opacity, object: 1.0 })
     }
 
     /// The art whose outline the gradient of `item`, a fill or stroke of `shape`, follows
@@ -276,23 +278,4 @@ impl MeshPaint {
     pub fn art_bounds(&self) -> Option<Rect> {
         super::graphics::points_bounds(&self.art)
     }
-}
-
-/// The [`MeshPaint::far_edges`] of `mesh`, whose corners show the points `shown` of the art. Both are
-/// false for a mesh that shows more of the art than such a line. The normals point out of the solid, so
-/// the points that `art` gives for the mesh moved a little against them lie on the art's side of it.
-fn far_edges(mesh: &Mesh, shown: &[Point], art: impl Fn(&Mesh) -> Vec<Point>) -> (bool, bool) {
-    /// How far apart two points of one line may lie, in points.
-    const NEAR: f64 = 1e-6;
-    /// How far the mesh is moved, in points.
-    const STEP: f64 = 1e-3;
-    let own = super::graphics::points_bounds(shown).unwrap_or_default();
-    let (upright, level) = (own.width() < NEAR, own.height() < NEAR);
-    if !upright && !level {
-        return (false, false);
-    }
-    let back = |(p, n): (&[f64; 3], &[f64; 3])| std::array::from_fn::<f64, 3, _>(|k| p[k] - n[k] * STEP);
-    let moved = art(&Mesh { positions: mesh.positions.iter().zip(&mesh.normals).map(back).collect(), ..mesh.clone() });
-    let toward = moved.iter().zip(shown).fold(Vec2::ZERO, |sum, (to, from)| sum + (*to - *from));
-    (upright && toward.x < -NEAR, level && toward.y < -NEAR)
 }

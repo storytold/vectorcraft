@@ -607,8 +607,10 @@ pub(crate) fn textures<'a>(
 ) -> Result<Vec<Option<Texture>>, String> {
     let mut renderer: Option<vectorcraft_render::Renderer> = None;
     let mut drawn: Vec<Drawn> = vec![];
-    // The triangles that dividing the facets under Map Art may still add to the parts.
+    // The triangles that dividing the facets under Map Art may still add to the parts, and the parts
+    // whose own are not taken from them yet. They are counted when a later part has paint to lay out.
     let mut spare = vectorcraft_render::effects::mapped_spare(parts);
+    let mut undivided: Vec<&SolidMesh> = vec![];
     let mut out = vec![];
     for part in parts {
         cancel::check().map_err(|e| e.to_string())?;
@@ -631,10 +633,16 @@ pub(crate) fn textures<'a>(
                 g = None;
             }
         }
-        let mut left = spare;
-        let on_map = g.filter(|g| mapped(g).is_some());
-        let facets = on_map.and_then(|g| vectorcraft_render::effects::mapped_facets(part, paint.map_or(&g.art, |p| &p.art), &mut left));
-        let mut layout = g.zip(paint).filter(|(g, _)| g.unrolled).map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets));
+        // Where a side's paint lies on it. Only this needs the facets that the export divides.
+        let under = g.zip(paint).filter(|(g, _)| g.unrolled);
+        let mut left = None;
+        let facets = under.filter(|(g, _)| mapped(g).is_some() && !budget.colors_only).and_then(|(_, p)| {
+            for part in std::mem::take(&mut undivided) {
+                vectorcraft_render::effects::spend_mapped(part, &mut spare);
+            }
+            vectorcraft_render::effects::mapped_facets(part, &p.art, left.insert(spare))
+        });
+        let mut layout = under.map(|(g, p)| Layout::of((g, p), &part.mesh.triangles, facets));
         budget.averaged |= part.averaged;
         let frame = match (g, paint) {
             (Some(g), _) => texture_frame(g),
@@ -690,8 +698,10 @@ pub(crate) fn textures<'a>(
                 made
             }
         };
-        if png.is_some() {
-            spare = left;
+        match left {
+            Some(left) if png.is_some() => spare = left,
+            None if png.is_some() && map_art => undivided.push(part),
+            _ => {}
         }
         let art = g.map(|g| &g.art).or(part.paint.as_ref().map(|p| &p.art));
         out.push(png.zip(art).map(|((png, opacity), art)| {
@@ -820,9 +830,9 @@ impl TextureBudget {
         made.map(|made| (made, budget))
     }
 
-    /// Take the lines of the outline of `art`, which a gradient follows ([`MeshPaint::traced`]), drawn
-    /// at `scale` pixels a point: a gradient along or across a stroke is drawn in slices, one or more
-    /// for each. False, taking none, past [`MAX_TRACED_LINES`], as soon as the count passes it.
+    /// Take the lines of the outline of `art` drawn at `scale` pixels a point. A gradient along or
+    /// across a stroke is drawn in slices, one or more for each line. False, taking none, past
+    /// [`MAX_TRACED_LINES`], as soon as the count passes it.
     fn trace(&mut self, art: &Node, scale: f64) -> bool {
         let steps = match art.appearance.items.first() {
             Some(AppearanceItem::Stroke(s)) => s.profile.as_ref().map_or(0, |p| p.points.len()),

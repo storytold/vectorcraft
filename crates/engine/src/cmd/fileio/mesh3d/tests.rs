@@ -446,7 +446,7 @@ fn a_freeform_gradients_points_spread_by_the_box_it_fits() {
         // The corners of the 100 × 100 square at the top left of the box.
         let art = [(0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0), (100.0, 0.0), (0.0, 0.0)].map(|(x, y)| craft_geom::Point::new(x, y));
         let paint = Paint::Gradient(Box::new(g));
-        let paint = MeshPaint { paint, fit: Some(fit), traced: None, art: art.to_vec(), opacity: 1.0, object: 1.0, far_edges: (false, false) };
+        let paint = MeshPaint { paint, fit: Some(fit), traced: None, area: None, art: art.to_vec(), opacity: 1.0, object: 1.0 };
         SolidMesh { paint: Some(paint), ..square(RED) }
     };
     let made = |parts: &[SolidMesh]| textures(&doc, parts, 100, &mut TextureBudget::default(), &mut TextureReads::default()).unwrap();
