@@ -20,19 +20,11 @@ use super::renderer::SymbolRepeats;
 #[cfg(test)]
 mod tests;
 
-/// How many objects with shadows or glows, one in another, each charge the symbols in them once. The
-/// ones nested deeper charge the frame for every draw. Each level can take one draw past the repeat
-/// allowance, so this bounds the work of a frame.
+/// How many objects with shadows or glows, one in another or in the art of a symbol that another one
+/// shows, each charge the symbols in them once ([`Renderer::repeat_levels`]). The ones nested deeper
+/// charge the frame for every draw. Each level can take one draw past the repeat allowance, so this
+/// bounds the symbol objects that one pass over the art counts.
 pub(super) const MAX_REPEAT_LEVELS: usize = 4;
-
-/// Where an object is drawn whose shadows, glows and own draw charge the symbols in it once.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RepeatLevel {
-    /// The length of `open_symbols` there.
-    pub(super) open: usize,
-    /// How many such objects are drawn there, one in another, this one included.
-    pub(super) depth: usize,
-}
 
 /// Frame charges for the raster effects of the object being drawn.
 #[derive(Clone, Copy, Debug, Default)]
@@ -296,41 +288,47 @@ impl Renderer {
         WorkStart { now, room, shared: first.is_some(), repeats: self.repeat_charge }
     }
 
-    /// The [`RepeatLevel::depth`] of what is being drawn. `None` outside every such object, and in the
-    /// art of a symbol that one of them shows.
-    pub(super) fn repeat_depth(&self) -> Option<usize> {
-        self.symbols_once.filter(|level| level.open == self.open_symbols.len()).map(|level| level.depth)
-    }
-
-    /// What decides how often the symbols in the content being drawn are charged, for the inputs of its
-    /// kept rasters.
-    pub(super) fn repeat_context(&self) -> (bool, Option<usize>) {
-        (self.symbols_once.is_some(), self.repeat_depth())
-    }
-
     /// Whether a shadow or glow needs room for symbols that the repeat allowance does not have.
-    pub(super) fn passes_repeat_limit(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats) -> bool {
+    pub(super) fn passes_repeat_limit(&self, repeats: &SymbolRepeats) -> bool {
         let need = repeats.own.saturating_add(self.repeat_charge.expected());
-        // What the first draw of a group takes is not known before it, so it needs some room.
-        self.repeat_symbol_nodes.saturating_add(need.max(1)) > MAX_SYMBOL_NODES && (need > 0 || repeats.can_draw_symbols(self, doc))
+        // What the first draw of a group takes is not known before it, so it needs some room. One that
+        // draws no symbols shows and charges the same without it.
+        self.repeat_symbol_nodes.saturating_add(need.max(1)) > MAX_SYMBOL_NODES
     }
 
-    /// Whether a shadow or glow is left out whole: it passes the repeat allowance, and either the object
-    /// is in the draws of another one with shadows or glows, or the frame has no room for its own
-    /// objects.
-    pub(super) fn leaves_out_symbol_repeat(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats) -> bool {
-        (repeats.nested || self.symbol_nodes.saturating_add(repeats.own) > MAX_SYMBOL_NODES) && self.passes_repeat_limit(doc, repeats)
+    /// Whether a shadow or glow of a symbol instance is left out whole: it passes the repeat allowance,
+    /// and either the instance is in the draws of another object with shadows or glows, or the frame has
+    /// no room for the instance's own objects.
+    pub(super) fn leaves_out_symbol_repeat(&self, repeats: &SymbolRepeats) -> bool {
+        let no_room = repeats.nested || self.symbol_nodes.saturating_add(repeats.own) > MAX_SYMBOL_NODES;
+        repeats.own > 0 && no_room && self.passes_repeat_limit(repeats)
     }
 
-    /// Notes that a shadow or glow is charged to the frame for lack of room among the repeats.
-    pub(super) fn note_repeat_past_limit(&mut self) {
-        self.work_asked.left_out = true;
+    /// Runs `draw`, a shadow or glow past the repeat allowance, with no room for symbols: it shows the
+    /// other art of the object. One of a symbol instance, which has `own` objects, is left out whole.
+    pub(super) fn draw_without_symbol_room(&mut self, own: u64, draw: impl FnOnce(&mut Self)) {
+        if own > 0 {
+            self.note_symbol_left_out();
+            return;
+        }
+        let (symbols, asked) = (self.symbol_nodes, self.work_asked.most.symbols);
+        self.symbol_nodes = MAX_SYMBOL_NODES;
+        draw(self);
+        self.symbol_nodes = symbols;
+        // It admitted no symbols, so it needs none of the frame's room.
+        self.work_asked.most.symbols = asked;
+    }
+
+    /// Notes that a shadow or glow past the repeat allowance charged `charged` objects to the frame. The
+    /// room that one with symbols finds depends on the draws before it.
+    pub(super) fn charge_repeat_past_limit(&mut self, charged: u64) {
+        self.repeat_charge.past_limit = self.repeat_charge.past_limit.saturating_add(charged);
+        self.work_asked.left_out |= charged > 0;
     }
 
     /// Counts `drawn` objects that a shadow or glow, admitted at the repeat total `before`, drew again.
-    /// One that drew none, of content that can show symbols, needed the room for one too.
-    pub(super) fn count_symbol_repeat(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats, before: u64, drawn: u64) {
-        if drawn > 0 || repeats.can_draw_symbols(self, doc) {
+    pub(super) fn count_symbol_repeat(&mut self, before: u64, drawn: u64) {
+        if drawn > 0 {
             let asked = WorkCounts { repeat_symbols: before.saturating_add(1), ..Default::default() };
             self.work_asked.most = self.work_asked.most.max(asked);
             self.repeat_symbol_nodes = self.repeat_symbol_nodes.saturating_add(drawn);

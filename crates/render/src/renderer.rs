@@ -167,7 +167,7 @@ impl Renderer {
             fx_placed: None,
             fx_places: None,
             fx_stage_instance: None,
-            symbols_once: None,
+            repeat_levels: 0,
             fx_reach: PtrMap::default(),
             fx_place: 0,
             stamp: 0,
@@ -686,7 +686,7 @@ impl Renderer {
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
-        self.symbols_once = None;
+        self.repeat_levels = 0;
         self.symbol_nodes = 0;
         self.work_asked = Default::default();
         self.rasterize_band = None;

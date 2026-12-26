@@ -109,7 +109,7 @@ pub use raster::{
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::{PLACED_MEASURES, PLACED_OUTLINES, shape_bounds_measures};
-pub(crate) use work::{RepeatCharge, RepeatLevel, WorkAsked};
+pub(crate) use work::{RepeatCharge, WorkAsked};
 #[cfg(test)]
 pub(crate) use {bounds::geometry_evaluations, renderer::FX_ARTS_MADE};
 

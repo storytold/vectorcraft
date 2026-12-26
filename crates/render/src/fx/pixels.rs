@@ -477,7 +477,7 @@ impl Renderer {
                 f.coarser.to_bits(),
                 tile_side.filter(|_| crop_margin.is_some()),
                 // What the symbols in it charged depends on this.
-                reads.can_draw_symbols().then(|| self.repeat_context()),
+                reads.can_draw_symbols().then_some(self.repeat_levels),
             ))
         });
         let interacting = f.opts.interacting;

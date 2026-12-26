@@ -21,7 +21,7 @@ pub(super) struct Content<'a> {
     pub(super) owner: Option<&'a Arc<Node>>,
     /// How the shadows and glows of the object charge the symbols they draw again. `None` when there
     /// are no shadows or glows to charge.
-    pub(super) instance: Option<SymbolRepeats<'a>>,
+    pub(super) instance: Option<SymbolRepeats>,
     /// First shadow-cache slot of these effects (`None`: don't cache).
     pub(super) cache: Option<usize>,
     /// Document-space bounds of the painted content.
@@ -587,18 +587,6 @@ impl Reads {
     /// its own.
     pub(super) fn can_draw_symbols(self) -> bool {
         self.symbols || self.holds_placed_documents
-    }
-
-    /// What the node and its descendants read directly.
-    pub(crate) fn of_art(n: &Node) -> Self {
-        let mut reads = Self::default();
-        reads.add(n, n.visible, false);
-        reads
-    }
-
-    /// Whether the art can charge symbols to the frame. Pattern tiles use their own allowances.
-    pub(crate) fn art_can_draw_symbols(self, brush_art_can_draw: impl FnOnce() -> bool) -> bool {
-        self.can_draw_symbols() || (self.brushes && brush_art_can_draw())
     }
 
     /// What content that reads `self` and shows pattern art reads: the patterns, symbols, images,

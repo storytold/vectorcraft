@@ -1,4 +1,3 @@
-use std::cell::OnceCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
@@ -22,7 +21,7 @@ use super::raster::{
     pan_margin, rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, split_window, tile_raster_side, tile_scale,
     transparent_bitmap,
 };
-use super::work::{MAX_REPEAT_LEVELS, RepeatLevel, ShortShadow};
+use super::work::{MAX_REPEAT_LEVELS, ShortShadow};
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
     blend_mode, effects, fill_rule, peniko,
@@ -55,11 +54,7 @@ struct GroupImages {
 /// The draws of an object and of the shadows and glows around it, which show the symbols in it again
 /// ([`Renderer::draw_symbol_repeat`]).
 #[derive(Clone, Copy)]
-pub(super) struct SymbolRepeats<'a> {
-    /// The object.
-    node: &'a Node,
-    /// What the object reads directly, found on the first symbol check.
-    reads: &'a OnceCell<Reads>,
+pub(super) struct SymbolRepeats {
     /// Whether they charge the symbols in the object to the frame once.
     pub(super) once: bool,
     /// Whether the object is in the draws of another one whose symbols are charged once.
@@ -71,13 +66,6 @@ pub(super) struct SymbolRepeats<'a> {
     pub(super) start: u64,
     /// Whether all of them are in one band of a Rasterize image.
     in_band: bool,
-}
-
-impl SymbolRepeats<'_> {
-    /// Whether drawing the object can charge symbols to the frame.
-    pub(super) fn can_draw_symbols(&self, r: &mut Renderer, doc: &vectorcraft_doc::Document) -> bool {
-        self.reads.get_or_init(|| Reads::of_art(self.node)).art_can_draw_symbols(|| r.brushes.can_draw_symbols(doc, r.stamp))
-    }
 }
 
 /// What [`Renderer::draw_fx_group`] draws.
@@ -268,8 +256,8 @@ impl Renderer {
         // What the silhouette reads: as the raster kept for `n` found it, else found now.
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         // The least stroke width in the silhouette follows the full-size frame's pixels, and what the
-        // symbols in it charged depends on whether the draws around them are charged once.
-        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.can_draw_symbols().then(|| self.repeat_context())));
+        // symbols in it charged depends on how many objects around it share a charge between their draws.
+        let inputs = self.raster_inputs(f, n, reads).with((f.coarser.to_bits(), reads.can_draw_symbols().then_some(self.repeat_levels)));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
         let work = self.work_state(content);
         let tile_side = self.tile_side;
@@ -1344,8 +1332,7 @@ impl Renderer {
                     None if measured.is_some() => reach,
                     None => with_brush_art(f.symbols, art, reach),
                 };
-                let reads = OnceCell::new();
-                let repeats = self.symbol_repeats(f.symbols, a, &rfx, &reads);
+                let repeats = self.symbol_repeats(f.symbols, a, &rfx);
                 let content = Content {
                     node: a,
                     owner: Some(a),
@@ -1364,7 +1351,7 @@ impl Renderer {
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
                     match &repeats {
-                        Some(repeats) => r.draw_symbol_repeat(fr.doc, repeats, |r| r.draw_fx_art(c, fr, a, art)),
+                        Some(repeats) => r.draw_symbol_repeat(repeats, |r| r.draw_fx_art(c, fr, a, art)),
                         None => r.draw_fx_art(c, fr, a, art),
                     }
                     r.fx_placed = None;
@@ -1410,21 +1397,16 @@ impl Renderer {
     }
 
     /// The draws of `a` that the shadows and glows in `rfx` repeat ([`Self::draw_symbol_repeat`]).
-    /// Returns `None` when there are no shadows or glows to charge. The draws share a symbol charge
-    /// outside the art of a symbol that another such object shows and within [`MAX_REPEAT_LEVELS`]
-    /// nested objects. Each level doubles the draws that share a charge.
-    pub(super) fn symbol_repeats<'a>(
-        &self,
-        symbols: &SymbolBoxes,
-        a: &'a Node,
-        rfx: &[RasterFx],
-        reads: &'a OnceCell<Reads>,
-    ) -> Option<SymbolRepeats<'a>> {
-        if !rfx.iter().any(|fx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. })) {
+    /// Returns `None` without a Drop Shadow or an Outer Glow. An Inner Glow follows the outline of `a`
+    /// and draws none of its symbols. The draws share a symbol charge within [`MAX_REPEAT_LEVELS`]
+    /// nested objects, also when `a` is in the art of a symbol that another such object shows. Each
+    /// level doubles the draws that share a charge.
+    pub(super) fn symbol_repeats(&self, symbols: &SymbolBoxes, a: &Node, rfx: &[RasterFx]) -> Option<SymbolRepeats> {
+        if !rfx.iter().any(RasterFx::is_below) {
             return None;
         }
-        let nested = self.repeat_depth().is_some_and(|depth| depth < MAX_REPEAT_LEVELS);
-        let once = nested || self.symbols_once.is_none();
+        let once = self.repeat_levels < MAX_REPEAT_LEVELS;
+        let nested = once && self.repeat_levels > 0;
         // The member of the group of a placed image has the id of the instance.
         let staged = || {
             let instance = self.fx_stage_instance?;
@@ -1432,53 +1414,47 @@ impl Renderer {
         };
         let own = fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0);
         let (start, in_band) = (self.symbol_nodes, self.rasterize_band.is_some());
-        Some(SymbolRepeats { node: a, reads, once, nested, own, start, in_band })
+        Some(SymbolRepeats { once, nested, own, start, in_band })
     }
 
     /// Run `draw`, one of `repeats`: the object itself, or, while [`Self::fx_casting`], its art again for a
     /// shadow or glow. The own objects of an instance are charged before the first of them. What a shadow
     /// or glow draws is counted in [`Self::repeat_symbol_nodes`], also in the bands of a Rasterize image.
     /// One without room there is charged to the frame as other art is, and leaves out what does not fit.
-    /// With [`SymbolRepeats::nested`] it is left out instead, since every level could spend the room of
-    /// the frame twice.
+    /// With [`SymbolRepeats::nested`] it shows no symbols instead, since every level could spend the
+    /// room of the frame twice.
     ///
     /// With [`SymbolRepeats::once`], the other draws start from the symbol total before the first of
     /// them: they all find the same room for symbols, and the frame is charged for the one that takes
     /// the most. Draws culled to different areas, as the one an offset shadow is cast by, can each hold
     /// a symbol that the others leave out.
-    fn draw_symbol_repeat(&mut self, doc: &vectorcraft_doc::Document, repeats: &SymbolRepeats, draw: impl FnOnce(&mut Self)) {
+    fn draw_symbol_repeat(&mut self, repeats: &SymbolRepeats, draw: impl FnOnce(&mut Self)) {
         let casting = self.fx_casting;
         if !repeats.once && (!casting || repeats.own == 0) {
             draw(self);
             return;
         }
-        let past_limit = casting && self.passes_repeat_limit(doc, repeats);
-        if past_limit && repeats.nested {
-            self.note_symbol_left_out();
-            return;
-        }
+        let past_limit = casting && self.passes_repeat_limit(repeats);
         let now = self.symbol_nodes;
-        let outer = self.symbols_once;
-        if repeats.once {
-            self.symbols_once = Some(RepeatLevel { open: self.open_symbols.len(), depth: self.repeat_depth().map_or(1, |depth| depth + 1) });
-        }
+        let outer = self.repeat_levels;
+        self.repeat_levels += usize::from(repeats.once);
         let counted = self.repeat_symbol_nodes;
         if casting && !past_limit {
             self.hold_symbol_repeat(repeats.own);
         }
-        // Past the limit, the room that is left depends on the draws before it.
-        if past_limit {
-            self.note_repeat_past_limit();
+        if past_limit && repeats.nested {
+            self.draw_without_symbol_room(repeats.own, draw);
+        } else if past_limit {
             if self.charge_fx_objects(repeats.own) {
                 draw(self);
             }
-            self.repeat_charge.past_limit = self.repeat_charge.past_limit.saturating_add(self.symbol_nodes.saturating_sub(now));
+            self.charge_repeat_past_limit(self.symbol_nodes.saturating_sub(now));
         } else if repeats.once {
             self.symbol_nodes = repeats.start;
             draw(self);
             let drawn = self.symbol_nodes.saturating_sub(repeats.start);
             if casting {
-                self.count_symbol_repeat(doc, repeats, counted, drawn);
+                self.count_symbol_repeat(counted, drawn);
             }
             self.repeat_charge.most = self.repeat_charge.most.max(drawn);
             // The bands of an image are limited by what each of them draws ([`Self::rasterize_bands`]).
@@ -1489,7 +1465,7 @@ impl Renderer {
         } else {
             draw(self);
         }
-        self.symbols_once = outer;
+        self.repeat_levels = outer;
     }
 
     /// Makes the 3D effects' rendered images at Low quality from now on when `draft` is set
@@ -2068,7 +2044,7 @@ impl Renderer {
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
-                            if r.fx_casting && inner.instance.is_some_and(|repeats| r.leaves_out_symbol_repeat(frame.doc, &repeats)) {
+                            if r.fx_casting && inner.instance.is_some_and(|repeats| r.leaves_out_symbol_repeat(&repeats)) {
                                 r.note_symbol_left_out();
                                 return;
                             }

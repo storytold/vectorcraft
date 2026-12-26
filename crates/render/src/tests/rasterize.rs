@@ -1508,8 +1508,9 @@ fn the_draws_that_stacked_shadows_add_to_a_symbol_instance_are_limited() {
     assert!(beside(&admitted) > 0, "the shadow shows when it has room");
 }
 
-/// Symbols nested in each other, each instance with a shadow, are charged for the draws that the shadows
-/// add: every level doubles the draws of the levels in it.
+/// Symbols nested in each other, each instance with a shadow: every level doubles the draws of the levels
+/// in it. The outermost four levels share a charge between their draws and count the ones that the
+/// shadows add, and the levels in them charge the frame for every draw.
 #[test]
 fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
     use vectorcraft_doc::{NodeKind, Symbol};
@@ -1531,7 +1532,11 @@ fn shadows_at_every_level_of_nested_symbols_are_charged_for_their_draws() {
         let mut renderer = Renderer::new();
         renderer.threads = 1;
         draw_with(&mut renderer, &d);
-        assert!(renderer.symbol_nodes >= 1 << levels, "{what}: {} objects charged", renderer.symbol_nodes);
+        let (charged, repeated) = (renderer.symbol_nodes, renderer.repeat_symbol_nodes);
+        assert!(charged + repeated >= 1 << levels, "{what}: {charged} objects charged and {repeated} counted as repeated");
+        // Each of the six symbols holds a group and an instance, and "Mark" a group of two boxes.
+        let once = 2 * levels + 3;
+        assert!(charged > once && charged < 1 << levels, "{what}: {charged} objects charged, {once} of them in one draw");
     }
 }
 
