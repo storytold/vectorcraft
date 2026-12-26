@@ -200,7 +200,9 @@ pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
 pub(crate) use ops::show_look_members;
-pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub(crate) use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list,
+};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;

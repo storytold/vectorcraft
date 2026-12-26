@@ -2054,7 +2054,7 @@ fn look_box(object: &Node, look: &Node) -> Option<Rect> {
 
 /// Add `object`, read with its art style, to `instances` ([`super::Structure::restyled_instances`]) when
 /// it is a visible symbol instance whose look `shows`: the look may hold the instance itself, whose box
-/// is known only with its symbol's art.
+/// is known only with its symbol's art, or leave out effects that reach past what it draws.
 fn note_instance(instances: &mut Vec<NodeId>, object: &Node, shows: bool) {
     if shows && object.visible && matches!(object.kind, NodeKind::SymbolInstance { .. }) {
         instances.push(object.id);
@@ -2383,7 +2383,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
     // Pucker & Bloat are kept only where they draw the outlines the drawn look has. Zig Zag on a
     // group keeps the drawn look. With Zig Zag alone, what the look doesn't draw isn't compared, and
     // a look that draws nothing is compared by its hidden objects only: it needn't show the object.
-    let puckers = st.effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0));
+    let puckers = puckers_outline(&st.effects);
     if zig_zag || (!slot && puckers) {
         let read = if puckers { puckers_whole(object, &appearance) } else { !matches!(object.kind, NodeKind::Group { .. }) };
         let compared = |n: &Node| puckers || if as_look { paints.drawn_in(look, n) } else { !paints.copied(n) };
@@ -2392,6 +2392,12 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         }
     }
     heads_placed(object, look, appearance, paints.space)
+}
+
+/// Is one of `effects` a Pucker & Bloat that moves the outline, read only on the objects
+/// [`puckers_whole`] names?
+pub(crate) fn puckers_outline(effects: &[vectorcraft_doc::Effect]) -> bool {
+    effects.iter().any(|e| e.id == "distort.puckerBloat" && e.params["amount"].as_f64() != Some(0.0))
 }
 
 /// Does everything `object` paints with `appearance` move with its outline under Pucker & Bloat: is

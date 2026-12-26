@@ -2339,8 +2339,8 @@ fn may_lose_strokes(n: &Node) -> bool {
 /// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group or symbol instance
 /// with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
 /// of a path or compound path), with effects that move the outline only where the reader reads them
-/// ([`crate::import::parsed_moves_with`]) and Pathfinder effects only on a group that doesn't clip,
-/// or an image with a style of one Warp ([`warped_image`]), of Transforms or a Warp with other effects
+/// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
+/// that doesn't clip, or an image with a style of one Warp ([`warped_image`]), of Transforms or a Warp with other effects
 /// ([`shaped_image`]) or of shadows, glows, feathers and blurs ([`raster_effects_image`]) it reads on
 /// any object?
 /// The reader takes an image's Warp and Transforms where it draws with them as its drawn look. A path
@@ -2369,6 +2369,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     if (image && !image_reads)
         || (!image && !(read.simple || read.stacked && paint_stack(n)))
         || ((group || instance) && (!read.appearance.items.is_empty() || zig_zag()))
+        || ((instance || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::import::puckers_outline(&read.appearance.effects))
         || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)
         || (group && may_lose_strokes(n))
         || !crate::import::parsed_moves_with(st, n)

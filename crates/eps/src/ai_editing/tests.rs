@@ -14822,7 +14822,8 @@ fn a_dynamic_symbols_changed_instance_keeps_its_live_effects() {
 }
 
 /// A symbol instance and a clipping group linked to a graphic style of effects keep the link; a
-/// group linked to one with a Zig Zag, which the reader reads on paths only, is written as drawn.
+/// group linked to one with a Zig Zag, which the reader reads on paths only, is written as drawn, as
+/// are an instance and a clipping group linked to one with a Pucker & Bloat.
 #[test]
 fn links_to_graphic_styles_of_effects_are_kept_on_what_the_reader_reads() {
     let style = |effects: Vec<vectorcraft_doc::Effect>| {
@@ -14856,6 +14857,17 @@ fn links_to_graphic_styles_of_effects_are_kept_on_what_the_reader_reads() {
     n.appearance = Appearance { effects: vec![zig_zag], ..Appearance::default() }.into();
     link(&mut n);
     put(&mut doc, n);
+    let (program, _, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::STYLE_LINKS), "{warnings:?}");
+    assert!(!program.contains("\n1 (Listed) XW\n"));
+
+    // GUARDS: the links were written with no warning, and the reader left them off with the style.
+    let pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 40.0}));
+    let mut doc = placed_and_cut(std::slice::from_ref(&pucker));
+    doc.graphic_styles.push(style(vec![pucker]));
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+        link(doc.node_mut(id).unwrap());
+    }
     let (program, _, warnings) = saved_as(&doc, AiVersion::default());
     assert!(warnings.iter().any(|w| w == writer::STYLE_LINKS), "{warnings:?}");
     assert!(!program.contains("\n1 (Listed) XW\n"));
