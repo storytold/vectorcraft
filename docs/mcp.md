@@ -4074,7 +4074,13 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   again when the working CMYK space or the black point compensation those inks went through changed, or
   opens in the colors it was read with, with a warning, when that fails. A CDR, FreeHand or Affinity drawing with
   bitmaps whose inks were converted to RGB when it was read is decoded again the same way, and the linked files of a
-  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. The policies also apply
+  document are read again when the settings their inks went through changed. That is VectorCraft's own rule. It does not
+  cover a CMYK image with transparency in an SVG or Word file (one that the SVG file links to included), or one that a
+  placed document links to: such an image keeps the colors it was first read in. The inks of a file that a document
+  links to go through that document's own settings also when `file.recovery.restore` opens it, or when it is the New
+  Document profile `file.new` starts with, whatever document is in front. The inks of a file that a placed document
+  links to, or that the defaults `file.newProfiles.applyDefaults` takes use, go through the settings of the document
+  that takes them in. The policies also apply
   when a document takes in an RGB or CMYK image as an embedded one (`file.place` without a link,
   `clipboard.importImage`, `links.replaceEmbedded` and `links.embed`) and its file embeds a profile other than the
   document's (the profile it is assigned, else the working space). `off` and
