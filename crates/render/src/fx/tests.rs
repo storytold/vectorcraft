@@ -2935,6 +2935,8 @@ fn a_transparent_member_only_requires_whole_effects_in_a_knockout_group() {
         group.knockout = knockout;
         let measured = crate::effects::try_whole_effects(|| Renderer::new().bounds_of(&d.symbol_boxes(), &Arc::new(group.clone())));
         assert_eq!(measured.is_err(), fails, "bounds with {knockout:?}");
+        let measured = crate::effects::try_whole_effects(|| super::cull_bounds(&d.symbol_boxes(), &group));
+        assert_eq!(measured.is_err(), fails, "direct cull bounds with {knockout:?}");
         d.insert(Some(d.layers[0].id), 0, group).unwrap();
 
         let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));

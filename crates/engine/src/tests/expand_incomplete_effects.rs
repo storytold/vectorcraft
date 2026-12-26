@@ -474,9 +474,9 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_a_fill_and_a_failing_plu
 }
 
 /// The art a see-through object draws from elsewhere counts too: a member of a group, the art of a
-/// symbol, the tile of a pattern and an opacity mask. A member that is hidden or at 0% opacity counts
-/// only where it still removes the art below it, in a knockout group. A fill at 0% opacity does not
-/// count either.
+/// symbol, the tile of a pattern and an opacity mask. Hidden members do not count. A visible member at
+/// 0% opacity counts in a knockout group, where it removes the art below it. A fill at 0% opacity does
+/// not count either.
 #[test]
 fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
     use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
@@ -777,8 +777,8 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
     }
 }
 
-/// Convert All Text to Outlines refuses clipping type with a paint of its own when an effect on it
-/// can't be applied in full, also when all the art it clips is hidden.
+/// When all the clipped art is hidden, Convert All Text to Outlines counts an incomplete effect on
+/// clipping type that paints. At 0% opacity its paint does not count.
 #[test]
 fn flatten_transparency_counts_paint_on_clipping_type_when_outlining_it() {
     use vectorcraft_color::{Color, Paint};
@@ -801,7 +801,11 @@ fn flatten_transparency_counts_paint_on_clipping_type_when_outlining_it() {
             }
             n.appearance.effects.push(missing_plugin());
         });
-        refuses(&mut s, FLATTEN, json!({"ids": [group.0], "textToOutlines": true}), FLATTEN_ERROR, if fill { "fill" } else { "stroke" });
+        let params = json!({"ids": [group.0], "textToOutlines": true});
+        refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, if fill { "fill" } else { "stroke" });
+
+        edit(&mut s, text, |n| n.opacity = 0.0);
+        s.execute(FLATTEN, &params).unwrap();
     }
 }
 

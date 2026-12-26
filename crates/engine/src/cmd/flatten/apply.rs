@@ -325,6 +325,22 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
     incomplete
 }
 
+/// Bake whole roots first to preserve their share of the bake budget, then restore paint order.
+fn bake_whole_roots_first(mut d: Document, faces: &[bool], incomplete: &[bool]) -> Document {
+    let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return d };
+    let mut order: Vec<_> = (0..children.len()).collect();
+    order.sort_by_key(|&i| incomplete[i]);
+    let faces: Vec<_> = order.iter().map(|&i| faces[i]).collect();
+    *children = order.iter().map(|&i| children[i].clone()).collect();
+    let mut d = effects::bake_isolated_document(&d, &faces).unwrap_or(d);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        let mut restored: Vec<_> = order.into_iter().zip(std::mem::take(children)).collect();
+        restored.sort_unstable_by_key(|&(i, _)| i);
+        children.extend(restored.into_iter().map(|(_, child)| child));
+    }
+    d
+}
+
 /// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
 /// the flat art of the object, has a geometry effect that could not be applied in full. `known` keeps
 /// what each path gave.
@@ -363,15 +379,16 @@ fn plan_keeping(
     // Geometry effects first: what is left on the art are raster effects. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let (mut baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
     // Stop here when canceled: a bake that stopped early is not an effect that failed.
     vectorcraft_doc::cancel::check()?;
     let mut incomplete = vec![false; roots.len()];
-    if failed {
+    let baked = if failed {
         incomplete = incomplete_roots(&mut tmp, src, roots, &faces);
-        baked = effects::bake_isolated_document(&tmp, &faces);
-    }
-    let baked = baked.unwrap_or(tmp);
+        bake_whole_roots_first(tmp, &faces, &incomplete)
+    } else {
+        baked.unwrap_or(tmp)
+    };
     let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
@@ -4701,6 +4718,33 @@ mod tests {
 
     use super::*;
     use crate::Session;
+
+    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
+    /// when it is above the other. The objects keep their order.
+    #[test]
+    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |side| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.distorted = true;
+        let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let second = d.reid(&first);
+        let (first_id, second_id) = (first.id, second.id);
+        let cost = effects::bake_art(&mut d, &second).unwrap().count_with_masks();
+        let tmp = isolated_doc(&d, vec![first, second]);
+
+        let baked = effects::with_repeater_allowance(cost, || bake_whole_roots_first(tmp, &[false, false], &[true, false]));
+        let children = baked.layers[0].children().unwrap();
+        assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [first_id, second_id]);
+        assert!(matches!(children[0].kind, NodeKind::Repeat(_)));
+        assert!(matches!(children[1].kind, NodeKind::Group { .. }));
+    }
 
     /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
     /// type path, as when the brush is on the type itself.

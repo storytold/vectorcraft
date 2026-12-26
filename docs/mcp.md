@@ -12767,8 +12767,10 @@ a clipping path hides entirely counts too, since the effect could have drawn it 
 art does not count when it paints nothing and everything it clips is hidden or at 0% opacity, unless a knockout group or
 a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
-for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten
-transparency draw the art as the canvas does.
+for one on a path whose strokes it outlines. Type on a perspective plane stays type when hidden or in a group at 0%
+opacity, and a hidden path or a path in a group at 0% opacity keeps its strokes.
+A hidden clipping path still counts where it clips art that shows. An object that the command leaves as it is keeps its
+effects. Exports that flatten transparency draw the art as the canvas does.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a

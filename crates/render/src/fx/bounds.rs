@@ -1808,11 +1808,19 @@ fn measured_cull_bounds_in(
             Some(with_own_raster_reach(symbols, n, b))
         }
         NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
+            // Inherited knockout can be on when measuring a subtree on its own.
+            let can_ignore_clear = effects::requires_whole_effects()
+                && !outline_view()
+                && !n.knocks_out(true)
+                && !has_object_fx(n)
+                && !effects::has_pathfinder(n)
+                && n.extras().shaper.is_none();
             // Culling keeps the source art of a Shaper group, which paints nothing.
-            let members = children
-                .iter()
-                .skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some()))
-                .fold(None, |acc, c| craft_geom::union_opt(acc, member(c)));
+            let members =
+                children.iter().skip(usize::from((painted_results || work.letters.get()) && n.extras().shaper.is_some())).fold(None, |acc, c| {
+                    let bounds = if can_ignore_clear && c.opacity <= 0.0 { effects::measuring_effects(|| member(c)) } else { member(c) };
+                    craft_geom::union_opt(acc, bounds)
+                });
             // A group with a Pathfinder effect also takes in the effect's result, which can draw past
             // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
             // and a placed document's file art can reach past its box.
