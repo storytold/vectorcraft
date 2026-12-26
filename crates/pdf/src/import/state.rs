@@ -492,15 +492,7 @@ impl KeptGlyphs {
         run.path.truncate(from);
         let (paint, stroke) = (run.paint.clone(), run.stroke.clone());
         let own = GlyphRun { path, paint, opacity: run.opacity, stroke, ctm: run.ctm, overprint: run.overprint, text: run.text };
-        let part = TextElement {
-            id: e.id + 1,
-            runs: vec![own],
-            mixed: None,
-            multiple_objects: false,
-            turns: e.turns,
-            line: e.line,
-            below: None,
-        };
+        let part = TextElement { id: e.id + 1, runs: vec![own], mixed: None, multiple_objects: false, turns: e.turns, line: e.line, below: None };
         self.started = self.started.max(part.id + 2);
         self.paths += 1;
         self.elements.insert(at + 1, part);

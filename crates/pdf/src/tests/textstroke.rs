@@ -1181,9 +1181,8 @@ fn a_see_through_glyph_over_one_of_its_text_object_in_a_span_replaces_it() {
 fn a_see_through_glyph_over_type_of_two_text_objects_is_told_with_a_warning() {
     let b = "1 0 0 1 60 80 Tm (B) Tj";
     for (state, told) in [("/G gs", true), ("", false)] {
-        let content = format!(
-            "/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} {state} 1 0 0 rg {b} ET EMC"
-        );
+        let content =
+            format!("/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} {state} 1 0 0 rg {b} ET EMC");
         let report = report_with_states("/G << /ca 0.5 >>", &content);
         let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
         assert_eq!(text, ["AB"], "{content}");
@@ -1197,9 +1196,8 @@ fn a_see_through_glyph_over_type_of_two_text_objects_is_told_with_a_warning() {
 #[test]
 fn redraws_over_type_of_two_text_objects_form_a_group_with_a_warning() {
     let b = "1 0 0 1 60 80 Tm (B) Tj";
-    let content = format!(
-        "/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} 1 0 0 rg {b} /M gs 0 0 1 rg {b} ET EMC"
-    );
+    let content =
+        format!("/Span << /ActualText (AB) >> BDC BT /F1 48 Tf 1 0 0 1 20 80 Tm (A) Tj ET BT /F1 48 Tf {b} 1 0 0 rg {b} /M gs 0 0 1 rg {b} ET EMC");
     let report = report_with_states("/M << /BM /Multiply >>", &content);
     let text: Vec<String> = type_looks(&report.document).into_iter().map(|look| look.0).collect();
     assert_eq!(text, ["AB"], "{content}");
