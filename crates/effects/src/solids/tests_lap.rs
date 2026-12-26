@@ -613,6 +613,74 @@ fn laps_only_cover_the_shared_spans_of_cut_faces() {
 }
 
 #[test]
+fn a_lap_stays_inside_a_neighbor_cut_along_a_slant() {
+    let (square, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    // It keeps the whole of the shared edge.
+    let slant = PathData::from_bezpath(&BezPath::from_svg("M10 0L20 10H10Z").unwrap());
+    let edges = edges_of(&[face(0, &square), Face { outline: Some(&slant), ..face(0, &right) }]);
+    for reach in edges.reach(face(0, &square), SEAM) {
+        let lap = reach.most();
+        let grown = reach.page.unwrap();
+        assert!(lap > 0.0 && near(grown.iter().map(|p| p.x).fold(0.0, f64::max), 10.0 + lap), "{grown:?}");
+        assert!(!grown.iter().any(|p| p.x > 10.0 && p.y < p.x - 10.0 - 1e-9), "{grown:?}");
+    }
+}
+
+#[test]
+fn a_tip_of_a_neighbor_off_the_shared_span_does_not_shrink_the_lap() {
+    let (square, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let [plain, tipped] = ["M10 2H20V8H10Z", "M10 2H20V8H10Z M10 0L10.001 1L10.1 1Z"].map(|d| PathData::from_bezpath(&BezPath::from_svg(d).unwrap()));
+    let [want, lap] = [&plain, &tipped].map(|outline| {
+        let edges = edges_of(&[face(0, &square), Face { outline: Some(outline), ..face(0, &right) }]);
+        edges.reach(face(0, &square), SEAM)[0].most()
+    });
+    assert!(near(want, MAX_PARTIAL_LAP) && near(lap, want), "{lap} {want}");
+
+    // Nor does a corner that the face itself does not reach, where the neighbor is narrow.
+    let own = PathData::from_bezpath(&BezPath::from_svg("M0 2H10V8H0Z").unwrap());
+    let narrow = PathData::from_bezpath(&BezPath::from_svg("M10 0L10.02 1.5L20 1.6V10H10Z").unwrap());
+    let own = Face { outline: Some(&own), ..face(0, &square) };
+    let edges = edges_of(&[own, Face { outline: Some(&narrow), ..face(0, &right) }]);
+    let [reach, _] = edges.reach(own, SEAM);
+    assert!(near(reach.most(), MAX_PARTIAL_LAP), "{}", reach.most());
+
+    // Nor does a bevel at the end of the edge that goes out less than the lap.
+    for bevel in ["M10 0L10.002 0.2H20V10H10Z", "M10 0L10.02 2H20V10H10Z"] {
+        let bevel = PathData::from_bezpath(&BezPath::from_svg(bevel).unwrap());
+        let edges = edges_of(&[face(0, &square), Face { outline: Some(&bevel), ..face(0, &right) }]);
+        let lap = edges.reach(face(0, &square), SEAM)[0].most();
+        assert!(lap >= SEAM / 2.0 - 1e-9, "{lap}");
+    }
+}
+
+#[test]
+fn a_cut_face_goes_on_along_the_contour_that_has_the_edge() {
+    let [edge, hole] = ["M10 0L20 10H10Z", "M10 0L11 5L12 5Z"].map(|d| BezPath::from_svg(d).unwrap());
+    for contours in [[&edge, &hole], [&hole, &edge]] {
+        let outline = PathData::from_bezpath(&contours.into_iter().flat_map(|c| c.iter()).collect());
+        let way = leaving(&outline, Point::new(10.0, 0.0), Vec2::new(0.0, 1.0)).unwrap();
+        assert!(near(way.x, way.y) && way.x > 0.0, "{way:?}");
+        // No contour has an edge along the page's top there.
+        assert_eq!(leaving(&outline, Point::new(10.0, 0.0), Vec2::new(1.0, 0.0)), None);
+    }
+}
+
+#[test]
+fn a_lap_past_more_faces_than_are_looked_at_stays_on_them() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let rows = |count: u32, width: f64| -> Vec<Vec<Point>> {
+        (0..count).map(|k| corners(Rect::new(10.0 + f64::from(k) * width, 0.0, 10.0 + f64::from(k + 1) * width, 10.0))).collect()
+    };
+    for (count, width, least, most) in [(40, 0.005, 0.1, 0.2), (20, 0.02, SEAM / 2.0 - 1e-9, 0.4)] {
+        let pages = rows(count, width);
+        let mut edges = edges_of(&[face(0, &square)]);
+        pages.iter().for_each(|page| edges.add(face(0, page)));
+        let lap = edges.reach(face(0, &square), SEAM)[0].most();
+        assert!(lap >= least && lap <= most, "{count} faces: {lap}");
+    }
+}
+
+#[test]
 fn a_part_past_the_sweep_budget_is_still_cut_to_the_outline_of_its_face() {
     let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
     let own = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 8.0).to_path(0.1));

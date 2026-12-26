@@ -889,7 +889,7 @@ These rules are VectorCraft's own:
   graphics go once, on the side of the member with the longest profile. Curves
   are cut into straight pieces within 0.05 pt before they are mapped, and an opaque part is cut up to 0.875 pt
   past each edge its face shares with another face, so the later face's art covers the seam between them; a
-  translucent part, one filled with a pattern, or one whose gradient has a transparent stop or point, is cut at the
+  translucent part, one with a blending mode other than Normal, one filled with a pattern, or one whose gradient has a transparent stop or point, is cut at the
   edge. A graphic larger than the half of the side seen from the front starts
   scaled to fit it. The panel shows no handle for a Revolve's graphics; X and Y move them. Expand Appearance keeps
   every face of a surface with graphics.
@@ -904,7 +904,7 @@ These rules are VectorCraft's own:
   with several solids (a fill and its stroke's outline, or the members of a group or layer) they go once, on the
   side of the solid with the longest outline. Each piece of the side that shows its outside to the viewer draws the
   part of the graphic that falls on it, shaded as the piece is, cut as on Revolve; a
-  piece of a stroke's face cut where it passes through a wall draws the part within its own outline. A graphic larger than the
+  piece of a stroke's face cut where it passes through a wall draws the part within its own outline, and an opaque part also over the edges it shares. A graphic larger than the
   part of the side unrolled about X = 0 that does not reach its cut starts scaled to fit it. The blue handle sits on the graphic's center while that point is on a
   piece the viewer sees, and dragging it moves the graphic over the visible part of the side. Export 3D Object writes
   the side as a texture laid out the same way ([3D assets in mcp.md](mcp.md#3d-assets)).

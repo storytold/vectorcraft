@@ -594,6 +594,19 @@ fn a_part_past_the_sweep_limit_ends_at_its_face_beside_a_cut_neighbor() {
         assert!(covers(9.9, 1.5) && covers(9.9, 9.0), "{symbol}");
         assert!(!covers(10.1, 5.0) && !covers(10.1, 9.0), "{symbol}");
     }
+
+    // The face's own outline, with a few points or too many, along its lower edge.
+    for (count, laps) in [(2, true), (8200, false)] {
+        let mut outline = BezPath::from_svg("M0 0H10V10").unwrap();
+        (0..count).for_each(|k| outline.line_to((9.0 - 8.0 * f64::from(k) / f64::from(count), if k % 2 == 0 { 9.0 } else { 9.5 })));
+        outline.line_to((0.0, 10.0));
+        outline.close_path();
+        let faces = [cell_face(square(0.0), Some(PathData::from_bezpath(&outline))), cell_face(square(10.0), None)];
+        let drawn = red_on_first(&doc, "Plain", &faces);
+        let covers = |x: f64, y: f64| drawn.iter().any(|path| path.winding(Point::new(x, y)) != 0);
+        assert_eq!(covers(10.1, 5.0), laps, "{count} points");
+        assert!(covers(9.9, 5.0) && covers(5.0, 8.0) && !covers(5.0, 9.8), "{count} points");
+    }
 }
 
 #[test]

@@ -22,7 +22,8 @@ pub(super) const SURFACE_LAP: f64 = 0.5;
 /// edge of the face, so the part covers that art on the face beside it for as far as it reaches.
 pub(super) const UNDER_LAP: f64 = 0.15;
 
-/// The most a partial shared span laps, in points.
+/// The most a partial shared span laps, in points. Its strip is a rectangle, which may pass a face
+/// beside it that draws in there by up to this much.
 const MAX_PARTIAL_LAP: f64 = 0.15;
 
 /// A quantized corner, in steps of a hundred-thousandth of a point.
@@ -67,7 +68,8 @@ const EDGE_TOLERANCE: f64 = 1e-6;
 
 /// The maximum number of faces stored on each side of a page edge.
 const MAX_FACES_PER_SIDE: usize = 16;
-const MAX_ROOM_FACES: usize = 8;
+/// The most faces in a row that a lap is measured across, and the most looked at for one lap.
+const MAX_ROOM_FACES: usize = 32;
 const MAX_ROOM_STEPS: usize = 64;
 
 /// What lies along one side of an edge.
@@ -138,12 +140,15 @@ impl Edges {
                 (length > 1e-9).then(|| v / length)
             })
         };
-        let mut ends = [way(from, k, true), way(to, next, false)];
+        let side = (sign > 0.0) == forward;
+        let along = (to - from) / from.distance(to);
+        // A cut face goes on along its outline from an end of the edge that it keeps.
+        let kept = |p: Point| if p == low { spans.first().is_some_and(|s| s[0] <= 0.0) } else { spans.last().is_some_and(|s| s[1] >= 1.0) };
+        let cut_way = |p: Point| face.outline.filter(|_| curve.is_none() && kept(p)).and_then(|o| leaving(o, p, along));
+        let mut ends = [cut_way(from).or_else(|| way(from, k, true)), cut_way(to).or_else(|| way(to, next, false))];
         if !forward {
             ends.reverse();
         }
-        let side = (sign > 0.0) == forward;
-        let along = (to - from) / from.distance(to);
         // How far from the edge, or from its curve, the far corners are.
         let far = [(k + 2) % n, (k + 3) % n].map(|i| {
             let Some(p) = face.page.get(i) else { return 0.0 };
@@ -213,8 +218,12 @@ impl Edges {
     fn room_past(&self, (a, b): Edge, face: &Beside, limit: f64, whole: bool, path: &mut Vec<usize>, steps: &mut usize) -> f64 {
         let id = face.boundary.start;
         let across = if whole { face.depth } else { face.across };
-        if across >= limit || path.contains(&id) || path.len() >= MAX_ROOM_FACES || *steps == 0 {
+        if across >= limit || path.contains(&id) {
             return limit;
+        }
+        // Only the faces looked at are known to go on.
+        if path.len() >= MAX_ROOM_FACES || *steps == 0 {
+            return across;
         }
         *steps -= 1;
         path.push(id);
@@ -314,8 +323,13 @@ impl Edges {
                         (*start, *end) = (1.0 - *end, 1.0 - *start);
                     }
                 }
+                let shared = merge_spans(shared);
                 let along = (*to - *from) / length;
                 let out = Vec2::new(along.y, -along.x) * sign;
+                // The corners limit only a span that reaches them: the strip along another ends with it.
+                let [start, end] = ends;
+                let ends =
+                    [start.filter(|_| shared.first().is_some_and(|s| s[0] <= 0.0)), end.filter(|_| shared.last().is_some_and(|s| s[1] >= 1.0))];
                 // How far the face beside draws in at the open ends, for each point across it.
                 let open = ends.into_iter().zip(limits).map(|(v, limit)| v.filter(|_| limit.is_some()));
                 let cutback: f64 = open.zip([-along, along]).filter_map(|(v, along)| v.map(|v| (-slope(v, along, out)).max(0.0))).sum();
@@ -338,7 +352,6 @@ impl Edges {
                     curves.push((curve, if corner(*from) == a { past } else { past.reversed() }));
                     return (Past::default(), vec![]);
                 }
-                let shared = merge_spans(shared);
                 let partial = if shared == [WHOLE] { vec![] } else { shared };
                 let past = if partial.is_empty() { past } else { Past { lap: past.lap.min(MAX_PARTIAL_LAP), ..past } };
                 (past, partial)
@@ -384,7 +397,7 @@ impl Past {
 #[derive(Default)]
 pub(super) struct Reach {
     /// The face's corners on the page, with the edges it reaches past moved out. `None` when they
-    /// do not make a convex polygon: the art then ends at the face.
+    /// do not make a convex polygon: each of the face's triangles is then moved out on its own.
     pub(super) page: Option<Vec<Point>>,
     /// How far it reaches past each edge.
     pub(super) past: Vec<Past>,
@@ -556,6 +569,32 @@ fn turns(outline: &PathData) -> Vec<Point> {
         }
     }
     out
+}
+
+/// The least distance in points that a segment goes out from an edge for its direction to limit a lap
+/// there. One that goes out less may end before the lap does, and does not show where the face goes on.
+const MIN_LEAVING: f64 = 2.0 * SURFACE_LAP;
+
+/// The direction in which `outline` leaves its corner `p`, the end of an edge in direction `along`,
+/// on a straight segment after that edge. `None` where no contour has both the edge and a segment
+/// that goes out at least [`MIN_LEAVING`] from it.
+fn leaving(outline: &PathData, p: Point, along: Vec2) -> Option<Vec2> {
+    outline.subpaths.iter().find_map(|sp| {
+        let mut at_corner = (0..sp.segment_count()).filter(|&i| sp.segment_is_line(i)).filter_map(|i| {
+            let s = sp.segment(i);
+            let v = if s.p0.distance(p) <= EDGE_TOLERANCE {
+                s.p3 - s.p0
+            } else if s.p3.distance(p) <= EDGE_TOLERANCE {
+                s.p0 - s.p3
+            } else {
+                return None;
+            };
+            (v.hypot() > EDGE_TOLERANCE).then_some(v)
+        });
+        let follows = at_corner.clone().any(|v| along.cross(v).abs() <= EDGE_TOLERANCE);
+        let v = at_corner.find(|v| along.cross(*v).abs() >= MIN_LEAVING).filter(|_| follows)?;
+        Some(v / v.hypot())
+    })
 }
 
 /// The spans of the edge from `a` to `b` that straight segments of `outline` follow.

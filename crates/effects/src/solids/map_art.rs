@@ -803,7 +803,7 @@ pub(super) fn grown_window(window: &[Point], by: f64, moves: &dyn Fn(Point, Poin
 /// Is the outline of facet `f` the polygon of the corners of `cell`, its cell? It is not for a facet
 /// cut after it was built, or one whose edges follow the profile's curves.
 fn is_whole(f: &Facet, cell: &MapCell) -> bool {
-    f.outline.is_none() && f.contours.first() == Some(&cell.page)
+    f.outline.is_none() && f.contours.len() == 1 && f.contours.first() == Some(&cell.page)
 }
 
 /// The outline of facet `f` when it is not the polygon of its cell's corners ([`is_whole`]).

@@ -1278,19 +1278,32 @@ pub(crate) fn surface_parts<F: SurfaceFace>(
             };
             let exact_rim = curved.as_deref().map(|outline| half_of(outline, 0.0).unwrap_or_default());
             // The pieces before the last one that is not opaque lie under clear art.
-            let clear = near.iter().rposition(|k| pieces.get(*k).is_some_and(|p| !takes_lap(p)));
-            let used = [clear.is_none_or(|c| c + 1 < near.len()), clear.is_some_and(|c| c > 0)];
+            let opaque = |k: &usize| pieces.get(*k).is_some_and(takes_lap);
+            let clear = near.iter().rposition(|k| !opaque(k));
+            let used = [clear.is_none_or(|c| c + 1 < near.len()), clear.is_some_and(|c| near.iter().take(c).any(opaque))];
             let mut rims = [None, None];
-            for (rim, (reach, used)) in rims.iter_mut().zip(reaching.iter().zip(used)) {
-                if used && (reach.page.is_some() || !reach.curves.is_empty()) {
-                    *rim = lap::with_strips(curved.as_deref(), &cell.page, reach).and_then(|outline| half_of(&outline, reach.diagonal));
+            // Whether the windows need no outline, or have one.
+            let mut kept = [true, true];
+            for ((rim, kept), (reach, used)) in rims.iter_mut().zip(&mut kept).zip(reaching.iter().zip(used)) {
+                if used
+                    && (reach.page.is_some() || !reach.curves.is_empty())
+                    && let Some(outline) = lap::with_strips(curved.as_deref(), &cell.page, reach)
+                    // With nothing moved, `exact_rim` is the cut.
+                    && (past(reach.diagonal) > 0.0 || curved.as_deref() != Some(&outline))
+                {
+                    // The cut along the diagonal counts as a sweep of the outline and four corners.
+                    if diagonal.is_none() || lap::charge_sweep(anchors(&outline).saturating_add(4), &mut clear_work) {
+                        *rim = half_of(&outline, reach.diagonal);
+                    }
+                    *kept = rim.is_some();
                 }
             }
             for (place, k) in near.into_iter().enumerate() {
                 let Some(piece) = pieces.get(k) else { continue };
                 let level = takes_lap(piece).then(|| usize::from(clear.is_some_and(|c| place < c)));
                 let own = window.as_slice();
-                let window = level.and_then(|l| windows.get(l)).map_or(own, Vec::as_slice);
+                let lapped = level.filter(|l| kept.get(*l).is_some_and(|kept| *kept));
+                let window = lapped.and_then(|l| windows.get(l)).map_or(own, Vec::as_slice);
                 let rim = level.and_then(|l| rims.get(l)).and_then(Option::as_ref).or(exact_rim.as_ref());
                 // Each contour is cut only where its own bounds reach the triangle. Each bounds test
                 // counts as one point cut, whether or not the contour reaches it.

@@ -297,6 +297,13 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
     let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
 
+    // A facet that has its cell's corners and a hole leaves the art out of the hole.
+    let hole = [(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 4.0)].map(Point::from).to_vec();
+    let pierced = Facet { contours: vec![cell.page.clone(), hole], outline: None, ..facet.clone() };
+    let out = cell_art(NodeId(1), std::slice::from_ref(&art), (&cell, &Default::default()), &pierced, &|c| c, &mut budget, &mut copies).unwrap();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    assert!((area - 96.0).abs() < 1e-6, "{area} drawn");
+
     // The projective cell maps normalized u to x = 8u / (1 + u). The outline reaches x = 5.
     let page = [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 8.0)].map(Point::from);
     let uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(Point::from);
