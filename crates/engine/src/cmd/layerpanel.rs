@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer. A clipping path stays the bottom object of the clipping layer merged into. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, or for a sublayer that is a clipping path. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id}",
             has_doc,
             merge
         ),
@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. A clipping path stays the bottom object of the clipping layer merged into. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
             has_doc,
             flatten
         ),
@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. Refused for a group that is a clipping path or is inside one, until its clipping mask is released. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reverse Order",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group; each keeps the places the others held. One undo step",
+            "{ids?|id?} (default: the highlighted rows) reverse the stacking order of two or more rows that share a layer or group; each keeps the places the others held. A clipping path keeps its place and does not count as one of the rows. One undo step",
             has_doc,
             reverse
         ),
@@ -242,20 +242,24 @@ fn in_clipping_path(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|chain| chain.into_iter().rev().take_while(|a| Some(*a) != layer).any(|a| is_clipping_path(d, a)))
 }
 
-/// Whether `id` is a layer or group that `layer.releaseToLayers` takes: not a group in a clipping path.
+/// Objects released from a layer or group, from bottom to top. A clipping layer keeps its first child.
+fn releasable_objects(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    let first_object = usize::from(n.is_layer() && n.clips());
+    n.children().into_iter().flatten().skip(first_object).filter(|c| !c.is_layer() && !c.is_ruler_guide())
+}
+
+/// Whether `id` is a layer or group with objects to release. A group that is or is inside a clipping path is excluded.
 pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
-    d.node(id).is_some_and(|n| match n.kind {
-        NodeKind::Layer { .. } => true,
-        NodeKind::Group { .. } => !in_clipping_path(d, id),
-        _ => false,
+    d.node(id).is_some_and(|n| {
+        (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && !in_clipping_path(d, id)) && releasable_objects(n).next().is_some()
     })
 }
 
 /// Move the contents of `others` (layers give their children, anything else itself; none inside
 /// another) into layer `into`, keeping the document's stacking order, then delete the emptied
-/// layers.
+/// layers. Their clipping masks are released, and so is that of `into` when an object or
+/// sublayer comes in from outside it.
 fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
-    let clipping_path = d.node(into).filter(|n| n.clips()).and_then(|n| n.children()?.iter().find(|c| !c.is_ruler_guide())).map(|c| c.id);
     let listed: HashSet<NodeId> = others.iter().copied().collect();
     let own: Vec<NodeId> =
         d.node(into).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).filter(|c| !listed.contains(c)).collect()).unwrap_or_default();
@@ -269,6 +273,13 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
             moved.push(*id);
         }
     }
+    // The emptied layers' clipping masks go with them. The target's goes when an object or sublayer
+    // comes in from outside it: the mask would clip it, or it would clip in place of the clipping path.
+    let outside = |id: &NodeId| d.node(*id).is_some_and(|n| !n.is_ruler_guide()) && !d.ancestry(*id).is_some_and(|above| above.contains(&into));
+    let released = moved.iter().any(outside).then_some(into);
+    for id in emptied.iter().copied().chain(released) {
+        super::object::release_clip(d, id);
+    }
     // Where everything is now: the merged layer stacks its contents in this order.
     let keys: HashMap<NodeId, Vec<usize>> = own.iter().chain(&moved).filter_map(|id| Some((*id, d.index_path(*id)?))).collect();
     let taken = d.remove_many(&moved)?;
@@ -277,8 +288,8 @@ fn merge_into(d: &mut Document, into: NodeId, others: &[NodeId]) -> Result<()> {
     let mut all = std::mem::take(ch);
     all.extend(taken);
     all.sort_by(|a, b| keys.get(&a.id).cmp(&keys.get(&b.id)));
-    // The clipping path stays at the bottom and ruler guides stay above the art.
-    all.sort_by_key(|c| (Some(c.id) != clipping_path, c.is_ruler_guide()));
+    // Ruler guides (the merged layers' among them) stay above the art, each kind in that order.
+    all.sort_by_key(|c| c.is_ruler_guide());
     *ch = all;
     Ok(())
 }
@@ -312,34 +323,43 @@ fn merge_plan(d: &Document, ids: Vec<NodeId>) -> Result<(NodeId, Vec<NodeId>)> {
     if others.iter().any(|o| around.contains(o)) {
         return Err(bad(C, "a layer can't be merged into its own sublayer"));
     }
-    // Without its clipping path, a clip group or clipping layer would clip by the next object up. In the
-    // target layer, the path keeps its place.
-    if others.iter().any(|o| is_clipping_path(d, *o) && d.parent_of(*o) != Some(into)) {
+    // Keep clipping paths in their containers. The target layer's own path can be included if it
+    // stays in place. Merging a sublayer moves its children up and removes the sublayer.
+    if others.iter().any(|o| is_clipping_path(d, *o) && (d.parent_of(*o) != Some(into) || is_layer(o))) {
         return Err(bad(C, "a clipping path stays in its layer or clip group; release the clipping mask first"));
     }
     Ok((into, others))
 }
 
-/// Checks whether `layer.merge` accepts the first [`MAX_ROWS`] highlighted rows in order.
-pub fn can_merge_rows(d: &Arc<Document>, ids: &[NodeId]) -> bool {
-    MERGES.with_borrow_mut(|kept| {
-        if let Some((doc, rows, merges)) = kept.as_ref()
+/// Whether `layer.merge` and `layer.reverse` take the highlighted rows `ids` (their first [`MAX_ROWS`]).
+#[derive(Clone, Copy)]
+pub struct RowsTaken {
+    pub merge: bool,
+    pub reverse: bool,
+}
+
+/// Checks the highlighted rows `ids`, in order, for `layer.merge` and `layer.reverse`.
+pub fn rows_taken(d: &Arc<Document>, ids: &[NodeId]) -> RowsTaken {
+    TAKEN.with_borrow_mut(|kept| {
+        if let Some((doc, rows, taken)) = kept.as_ref()
             && std::ptr::eq(doc.as_ptr(), Arc::as_ptr(d))
             && rows == ids
         {
-            return *merges;
+            return *taken;
         }
-        let merges = merge_plan(d, ids.iter().copied().take(MAX_ROWS).collect()).is_ok();
-        *kept = Some((Arc::downgrade(d), ids.to_vec(), merges));
-        merges
+        let first: Vec<NodeId> = ids.iter().copied().take(MAX_ROWS).collect();
+        let reverse = reverse_plan(d, &first).is_ok();
+        let taken = RowsTaken { merge: merge_plan(d, first).is_ok(), reverse };
+        *kept = Some((Arc::downgrade(d), ids.to_vec(), taken));
+        taken
     })
 }
 
-/// Holds the last document version weakly, along with its ordered rows and merge eligibility.
-type KeptMerges = Option<(std::sync::Weak<Document>, Vec<NodeId>, bool)>;
+/// Holds the last document version weakly, along with its ordered rows and what takes them.
+type KeptRows = Option<(std::sync::Weak<Document>, Vec<NodeId>, RowsTaken)>;
 
 thread_local! {
-    static MERGES: std::cell::RefCell<KeptMerges> = const { std::cell::RefCell::new(None) };
+    static TAKEN: std::cell::RefCell<KeptRows> = const { std::cell::RefCell::new(None) };
 }
 
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -405,8 +425,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         NodeKind::Group { .. } => true,
         _ => return Err(bad(C, "release a layer or a group")),
     };
-    // Its objects, bottom first (sublayers and ruler guides stay as they are).
-    let objects: Vec<NodeId> = n.children().into_iter().flatten().filter(|c| !c.is_layer() && !c.is_ruler_guide()).map(|c| c.id).collect();
+    let layer_insert_index = usize::from(n.clips());
+    let objects: Vec<NodeId> = releasable_objects(n).map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
@@ -417,7 +437,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             let (par, i, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
             if par == Some(layer) { (layer, i) } else { (layer, usize::MAX) }
         } else {
-            (id, 0)
+            (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
             let originals = d.remove_many(&objects)?;
@@ -459,24 +479,26 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "ids": new.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
 
-fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "layer.reverse";
-    let ids = rows_param(s, p, C)?;
-    let d = &s.doc()?.doc;
-    let ids = row_roots(d, &ids);
-    // Rows grouped by the layer or group holding them (None: top-level layers).
-    let mut by_parent: Vec<(Option<NodeId>, Vec<usize>)> = vec![];
-    for id in &ids {
-        let Some((par, i, _)) = d.position(*id) else { continue };
-        match by_parent.iter_mut().find(|(p, _)| *p == par) {
-            Some((_, v)) => v.push(i),
-            None => by_parent.push((par, vec![i])),
+/// The places that Reverse Order turns around among the rows `ids`, for each layer or group holding two
+/// or more of them (None: the top-level layers), or why `layer.reverse` does not take them. A clipping
+/// path is left out: in its place, another object would clip.
+fn reverse_plan(d: &Document, ids: &[NodeId]) -> Result<HashMap<Option<NodeId>, Vec<usize>>> {
+    let mut by_parent: HashMap<Option<NodeId>, Vec<usize>> = HashMap::new();
+    for id in row_roots(d, ids).into_iter().filter(|id| !is_clipping_path(d, *id)) {
+        if let Some((parent, i, _)) = d.position(id) {
+            by_parent.entry(parent).or_default().push(i);
         }
     }
-    by_parent.retain(|(_, v)| v.len() >= 2);
+    by_parent.retain(|_, slots| slots.len() >= 2);
     if by_parent.is_empty() {
-        return Err(bad(C, "highlight two or more rows in one layer or group"));
+        return Err(bad("layer.reverse", "highlight two or more rows in one layer or group, not counting its clipping path"));
     }
+    Ok(by_parent)
+}
+
+fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = rows_param(s, p, "layer.reverse")?;
+    let by_parent = reverse_plan(&s.doc()?.doc, &ids)?;
     s.edit("Reverse Order", |d, _| {
         for (par, mut slots) in by_parent {
             slots.sort_unstable();

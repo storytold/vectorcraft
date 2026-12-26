@@ -1647,12 +1647,13 @@ fn panel_menu_on(app: &VectorcraftApp, prefix: &str) -> Vec<bool> {
     commands.map(|c| states.get(&c).is_some_and(CommandState::is_enabled)).collect()
 }
 
-/// The Release to Layers entries of the panel menu are on for a layer and a group, and off for an object
-/// and for a group that is the clipping path of its layer. Merge Selected is on for a row and another
-/// layer, and off when the row is that clipping path or no layer is highlighted.
+/// Both Release to Layers entries are on for layers and groups with objects to release. They are off for
+/// individual objects, empty layers, a group that serves as a clipping path, and a layer holding only its clipping path.
+/// Merge Selected is on for a row and another layer, and off when the row is that clipping path or no layer is highlighted.
+/// Reverse Order is on for two objects of one layer, and off when they are in different layers or one is that clipping path.
 #[test]
-fn release_and_merge_are_off_for_a_group_that_clips() {
-    let (mut app, [layer, sub, g, b, a, _]) = nested();
+fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
     let highlight = |app: &mut VectorcraftApp, rows: &[NodeId]| {
         let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
         app.session.execute("layer.highlight", &json!({ "ids": ids })).unwrap();
@@ -1662,9 +1663,15 @@ fn release_and_merge_are_off_for_a_group_that_clips() {
         assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
     }
     let top = NodeId(app.session.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    highlight(&mut app, &[top]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
     for (rows, on) in [([g, top], true), ([a, top], true), ([a, g], false)] {
         highlight(&mut app, &rows);
         assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    for (rows, on) in [([a, g], true), ([a, c], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.reverse"), [on], "{rows:?}");
     }
     // With the group below the other object, the sublayer clips by it.
     app.session
@@ -1682,6 +1689,17 @@ fn release_and_merge_are_off_for_a_group_that_clips() {
         highlight(&mut app, &rows);
         assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
     }
+    highlight(&mut app, &[a, g]);
+    assert_eq!(panel_menu_on(&app, "layer.reverse"), [false]);
+
+    app.session
+        .edit("t", |d, _| {
+            d.remove(a)?;
+            Ok(())
+        })
+        .unwrap();
+    highlight(&mut app, &[sub]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
 }
 
 /// Collect in New Layer is on for layers, sublayers, groups and objects, locked and hidden ones included. In isolation

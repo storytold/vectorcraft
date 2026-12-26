@@ -82,7 +82,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         _ => false,
     };
     let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
-    let merge_ok = rows.len() >= 2 && vectorcraft_engine::cmd::can_merge_rows(&st.doc, &st.highlighted_rows());
+    let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
     // The top-level layers holding the rows, and the others.
@@ -143,7 +143,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         command("layer.selectHighlighted", json!({}), tl!("Select Art of Highlighted Rows"), !rows.is_empty()),
         save_selection(app),
         Item::Separator,
-        command("layer.merge", json!({}), tl!("Merge Selected"), merge_ok),
+        command("layer.merge", json!({}), tl!("Merge Selected"), taken.is_some_and(|t| t.merge)),
         command("layer.flatten", json!({}), tl!("Flatten Artwork"), true),
         command("layer.collectInNew", collect, tl!("Collect in New Layer"), collect_ok),
         Item::Submenu(
@@ -155,7 +155,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
         command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
-        command("layer.reverse", json!({}), tl!("Reverse Order"), rows.len() >= 2),
+        command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),
     ];
