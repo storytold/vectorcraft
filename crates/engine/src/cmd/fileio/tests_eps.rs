@@ -624,6 +624,60 @@ fn a_sheet_in_the_hole_of_a_complex_shape_shows_no_flattened_art() {
     }
 }
 
+/// An expanded see-through pattern in a ring-shaped clip group or clipping layer gives no warning on
+/// a sheet in the hole of the ring, also when the sheets are laid out after the flattening. It gives
+/// one on a sheet over the ring, and also when a second clip group shows only the lower half.
+#[test]
+fn an_expanded_pattern_counts_only_where_the_clips_around_it_show_it() {
+    use std::sync::Arc;
+
+    use crate::cmd::flatten::{FlattenOptions, FlattenedArt, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::{FillRule, Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node, NodeKind};
+
+    let square = r##"<rect x="0" y="0" width="200" height="200" fill="url(#p)"/>"##;
+    let hole = Rect::new(80.0, 80.0, 120.0, 120.0);
+    let (above, below) = (Rect::new(20.0, 10.0, 60.0, 30.0), Rect::new(20.0, 170.0, 60.0, 190.0));
+    // The ring meets this one at its top and the lower half at its bottom, in the hole.
+    let apart = Rect::new(80.0, 40.0, 120.0, 110.0);
+    for (in_layer, halved) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut doc = with_a_see_through_pattern_tile(square);
+        let mut ids = || doc.alloc_id();
+        let path = |id, r: Rect| Node::path(id, shapes::rectangle(r), Appearance::default());
+        let rings = [Rect::new(0.0, 0.0, 200.0, 200.0), Rect::new(50.0, 50.0, 150.0, 150.0)].map(|r| Arc::new(path(ids(), r)));
+        let ring = Node::new(ids(), NodeKind::Compound { children: rings.to_vec(), rule: FillRule::EvenOdd });
+        let half = path(ids(), Rect::new(0.0, 100.0, 200.0, 200.0));
+        let (inner, outer) = (ids(), ids());
+        let layer = Arc::make_mut(&mut doc.layers[0]);
+        let mut art = std::mem::take(layer.children_mut().unwrap());
+        if halved {
+            art.insert(0, Arc::new(half));
+            let mut group = Node::group(inner, art);
+            group.set_clips(true);
+            art = vec![Arc::new(group)];
+        }
+        art.insert(0, Arc::new(ring));
+        if in_layer {
+            *layer.children_mut().unwrap() = art;
+            layer.set_clips(true);
+        } else {
+            let mut group = Node::group(outer, art);
+            group.set_clips(true);
+            *layer.children_mut().unwrap() = vec![Arc::new(group)];
+        }
+        let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+        for (sheet, expected) in [(hole, false), (above, !halved), (below, true), (apart, !halved)] {
+            let name = format!("layer {in_layer}, halved {halved}, {sheet:?}");
+            let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+            assert!(notes.flattened, "{name}");
+            assert_eq!(notes.flattened_on_pages, expected, "{name}");
+            let mut art = FlattenedArt::default();
+            flatten_document_noting_undecoded(&doc, &options, Some(&[]), Some(&mut art)).unwrap();
+            assert_eq!(art.shows_on(Some(&[sheet])), expected, "{name}, laid out later");
+        }
+    }
+}
+
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
 /// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
 /// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written

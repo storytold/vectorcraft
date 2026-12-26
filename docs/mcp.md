@@ -21487,7 +21487,7 @@ each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) a
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning when
 art on the printed pages is flattened (art at 0% opacity over bare paper, opaque parts that stay paths and gaps in
-the art give none). An image
+the art give none, nor does art that clip groups and clipping layers without effects hide there). An image
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
 
