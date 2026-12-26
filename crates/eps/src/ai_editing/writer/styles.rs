@@ -1625,7 +1625,7 @@ impl Writer<'_> {
     /// Does group `n` hold some of the frames of a thread and not all of them? The reader leaves out a
     /// text object on `%_` lines whose story a text object on plain lines names too
     /// ([`crate::import`]'s `drop_commented_copies`), so a group's `%_` lines hold whole threads.
-    fn splits_thread(&self, n: &Node) -> bool {
+    fn splits_thread(&mut self, n: &Node) -> bool {
         fn type_in(n: &Node, ids: &mut HashSet<NodeId>) {
             match &n.kind {
                 NodeKind::Group { children, .. } => children.iter().for_each(|c| type_in(c, ids)),
@@ -1635,13 +1635,14 @@ impl Writer<'_> {
                 _ => {}
             }
         }
-        let threads = &self.doc.text_threads;
-        if threads.is_empty() {
+        if self.doc.text_threads.is_empty() {
             return false;
         }
         let mut ids = HashSet::new();
         type_in(n, &mut ids);
-        !ids.is_empty() && threads.iter().any(|t| t.iter().any(|id| ids.contains(id)) && !t.iter().all(|id| ids.contains(id)))
+        // The thread each frame is written in, looked at once.
+        let mut seen: HashSet<*const Vec<NodeId>> = HashSet::new();
+        ids.iter().filter_map(|id| self.thread_of(*id)).any(|t| seen.insert(std::ptr::from_ref(t)) && !t.iter().all(|id| ids.contains(id)))
     }
 
     /// Write object `n` (as baking left it; `orig` before baking), whose style was taken out again
