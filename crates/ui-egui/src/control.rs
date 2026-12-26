@@ -1817,10 +1817,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let mut held_set = None;
             let reply = dialogs.with(|host| {
                 // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
-                // it was open. Missing Fonts refuses a download that can't start and a document's Fonts folder that can't be
-                // read, and Save for Web a background the request may not see.
+                // it was open. The Edit or Add New question refuses Edit of an effect that changed. Missing Fonts refuses a
+                // download that can't start and a document's Fonts folder that can't be read, and Save for Web a background
+                // the request may not see.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::effect::check_confirm(app, host, &params))
                         .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                         .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                 {
@@ -1869,7 +1871,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         if answer == "ui.dialog.confirm"
-                            && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                            && let Err(reason) = crate::dialogs::effect::check_confirm(app, host, &params)
+                                .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                                 .and_then(|()| crate::dialogs::save_for_web::check_confirm(app, host, &params))
                         {
                             return Some(err(reason));

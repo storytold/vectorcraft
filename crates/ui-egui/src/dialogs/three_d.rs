@@ -35,6 +35,8 @@ pub(crate) struct Session {
     index: Option<usize>,
     edit_target: Value,
     aligned: bool,
+    /// The effects of the edit's objects as the effect dialog read them, when it edits an applied effect.
+    effects: Option<super::effect::ReadEffects>,
     preview: LivePreview,
     preview_owner: Option<PreviewOwner>,
     /// The command params of the last Preview-off try; `None` while Preview is on, so turning it off tries again.
@@ -200,7 +202,10 @@ fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
 
 /// Opens the dialog for the record `effect::open` resolved: `effect`, `item`, `index`, `aligned`, `editTarget` and the
 /// `params` to start from.
-pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+///
+/// `effects` is what the effect dialog read for an edit of an applied effect: OK is refused once those effects have
+/// changed ([`super::effect::ReadEffects::check`]).
+pub(crate) fn open(app: &mut VectorcraftApp, p: &Value, effects: Option<super::effect::ReadEffects>) -> Result<Value, String> {
     let effect = p.get("effect").and_then(Value::as_str).ok_or("no effect")?.to_owned();
     let info = vectorcraft_effects::effect_info(&effect).ok_or_else(|| format!("unknown effect `{effect}`"))?;
     let label = info.label.trim_end_matches('…').to_owned();
@@ -265,6 +270,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
         index: p.get("index").and_then(Value::as_u64).and_then(|k| usize::try_from(k).ok()),
         edit_target: p.get("editTarget").cloned().unwrap_or(Value::Null),
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
+        effects,
         preview: LivePreview::default(),
         preview_owner: None,
         tried: None,
@@ -274,11 +280,19 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     Ok(Value::Null)
 }
 
+/// The reason `ui.dialog.confirm` of the dialog `id` fails, when `id` is the 3D dialog and the effects it read have
+/// changed: the reply comes at once, as the question's does, and not after the held OK.
+pub(crate) fn check_confirm(app: &VectorcraftApp, id: DialogId) -> Result<(), String> {
+    let Some(s) = app.three_d_dialog.as_ref().filter(|s| s.id == id) else { return Ok(()) };
+    s.check_source(app).and_then(|()| super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target))
+}
+
 /// OK: the preview becomes one undo step. A refusal keeps the dialog, and the session, open.
 fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
     let mut s = app.three_d_dialog.take().ok_or_else(|| "the 3D dialog is gone".to_string())?;
     let ready = s
         .check_source(app)
+        .and_then(|()| super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target))
         .and_then(|()| if s.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effect").into()) });
     if let Err(why) = ready {
         app.three_d_dialog = Some(s);
@@ -451,7 +465,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         app.three_d_dialog = Some(s);
         return;
     }
-    let verdict = if previewing {
+    let verdict = if super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target).is_err() {
+        // Nothing previews on, or is tried against, an effect that is not the one the dialog read. OK stays on, as in
+        // the other effect dialogs: a refusal here would outlast a change that is taken back before OK, which OK
+        // checks itself.
+        s.cancel_preview(app);
+        s.tried = None;
+        None
+    } else if previewing {
         s.tried = None;
         s.run_preview(app, cmd, &p)
     } else {

@@ -346,7 +346,7 @@ mod tests {
 
         let mut panel = Panel::new(app, draw_graphics);
         panel.room(egui::vec2(800.0, 820.0));
-        super::super::three_d::open(&mut panel.app(), &json!({"effect": INFLATE})).unwrap();
+        super::super::three_d::open(&mut panel.app(), &json!({"effect": INFLATE}), None).unwrap();
         panel.frame();
         let from = panel.rect("Dragged artwork").center();
         let to = panel.rect("Opening Graphic").center();

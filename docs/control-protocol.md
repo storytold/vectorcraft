@@ -349,10 +349,25 @@ anchors, edges and smart guides; Shift constrains them to 45° steps from the `c
 Effect dialogs: `engine.execute {command: "effect.dialog", params: {effect, index?, item?}}` opens the `effect` dialog
 (fields: the effect's parameters, `preview`). With `index` it edits that applied effect of `item` (null: the object's
 effects) prefilled with its values, and `ui.dialog.confirm` runs `effect.setParams`; otherwise confirm runs
-`effect.apply`. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and opens a
-question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add New):
-`ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. With several objects selected, the list is
+`effect.apply`. A dialog that edits an applied effect (the 3D dialogs too, Apply SVG Filter not) keeps what it
+read in the objects it edits when it opens, or when the question below opens: their own effects for an edit of an
+object's effects, their fills and strokes with their effects for an edit of a fill's or stroke's effect.
+`ui.dialog.confirm` compares that with the confirmed drawing, which is the drawing without a preview in progress. When
+they differ, or an object is gone, it fails with "The effects of the artwork changed while this dialog was open. Reopen
+this dialog to continue.": the dialog stays open, changes nothing and records no undo step, and it previews nothing
+while they differ. Only the state at OK counts: a change that was taken back before OK refuses nothing, and neither
+does a change to what the edit does not read. A command that runs inside the dialog's preview leaves the confirmed
+drawing as it was, so it does not refuse OK, and OK drops what that command did; `undo` and `redo` cancel the preview
+and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and
+opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
+New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed,
+`ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add New or
+`ui.dialog.cancel`. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
+After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
+answer fails with that reason and the question stays open. Pressing Edit or Add New then closes the question and shows
+the reason in the status bar.
+With several objects selected, the list is
 the backmost object's, or the first selected object's when `aligned` is true or `item` is omitted and a row is active,
 and, without `index`, the applied effect's dialog edits the effect found and its match in each other object, as
 `effect.setParams` with `aligned: true` does, and not another effect at the same place in their lists. For a row named
