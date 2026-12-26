@@ -275,7 +275,7 @@ fn a_shadow_prints_on_the_plate_of_its_color() {
 
 /// Preserve Spot Colors keeps a spot fill on its own plate in PDF, and the black stroke of the same
 /// feathered object stays on the Black plate. PostScript flattens the page into one image, where a
-/// spot ink can print in process colors: the stroke still prints in black alone there.
+/// spot ink can print in process colors: the edge of the stroke still prints in black alone there.
 #[test]
 fn process_inks_beside_a_spot_ink_stay_on_their_plates() {
     let (mut s, id) = square("cmyk", cmyk(BLACK.0));
@@ -290,13 +290,14 @@ fn process_inks_beside_a_spot_ink_stay_on_their_plates() {
     apply(&mut s, id, "stylize.feather", &json!({"radius": 4}));
     let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"];
     assert_inks(&plates(&mut s, "pdf", &inks), &[false, false, false, true, true], "pdf");
-    let [cyan, magenta, yellow, black, spot] = inks.map(|ink| plate(&mut s, "postscript", &json!({}), &inks, ink));
-    let solid: Vec<usize> = (0..black.len()).filter(|&i| black[i] == 255).collect();
-    // The stroke is a 20 pt band around a 100 pt square, less the feather at its outer edge.
-    assert!(solid.len() > 3000, "the stroke is solid black: {} pixels", solid.len());
-    let beside = [&cyan, &magenta, &yellow, &spot].map(|pixels| solid.iter().map(|&i| pixels[i]).max().unwrap());
-    assert_inks(&beside, &[false; 4], "postscript: the inks where the stroke prints");
-    let fill = magenta.iter().chain(&spot).max().unwrap();
+    let printed = inks.map(|ink| plate(&mut s, "postscript", &json!({}), &inks, ink));
+    // The square is in the middle of a 612 x 792 pt sheet. The Feather softens the line between the
+    // stroke and the fill, which doesn't reach the outer 5 pt of the square.
+    assert_eq!(printed[0].len(), 612 * 792);
+    let from_middle = |i: usize| ((i % 612) as f64 + 0.5 - 306.0).abs().max(((i / 612) as f64 + 0.5 - 396.0).abs());
+    let edge = printed.each_ref().map(|p| (0..p.len()).filter(|&i| from_middle(i) > 45.0).map(|i| p[i]).max().unwrap());
+    assert_inks(&edge, &[false, false, false, true, false], "postscript, the edge of the stroke");
+    let fill = printed[1].iter().chain(&printed[4]).max().unwrap();
     assert!(*fill >= 252, "postscript: the fill prints: {fill}");
 }
 

@@ -70,9 +70,37 @@ impl InkPixels {
         self.inks.as_chunks::<4>().0.iter().zip(&self.alpha).all(|(px, a)| px.iter().all(|v| u32::from(*v) * u32::from(*a) / 255 <= 2))
     }
 
-    /// The inks as an opaque CMYK image; `None` when it can't be made.
+    /// The inks as an opaque CMYK image; `None` when it can't be made. A clear pixel beside covered
+    /// ones holds their inks: the image is smoothed apart from its opacity mask, and without ink
+    /// there its edge would come out lighter than the art.
     pub fn image(&self) -> Option<ImageBlob> {
-        Inks::new(self.width, self.height, self.inks.clone())?.into_cmyk_tiff(None, None)
+        let mut inks = self.inks.clone();
+        let clear = self.alpha.iter().enumerate().filter(|(_, a)| **a == 0);
+        for (i, px) in clear.filter_map(|(i, _)| self.inks_around(i).map(|px| (i, px))) {
+            if let Some(out) = inks.as_chunks_mut::<4>().0.get_mut(i) {
+                *out = px;
+            }
+        }
+        Inks::new(self.width, self.height, inks)?.into_cmyk_tiff(None, None)
+    }
+
+    /// The mean inks of the pixels around pixel `i`, each counted by how much of it the art covers;
+    /// `None` when the art covers none of them.
+    fn inks_around(&self, i: usize) -> Option<[u8; 4]> {
+        let width = self.width as usize;
+        let (x, y) = (i.checked_rem(width)?, i / width);
+        let (mut sum, mut covered) = ([0u32; 4], 0u32);
+        for y in y.saturating_sub(1)..=y + 1 {
+            for x in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                let at = y * width + x;
+                let Some((a, px)) = self.alpha.get(at).zip(self.inks.as_chunks::<4>().0.get(at)).filter(|(a, _)| **a > 0) else { continue };
+                covered += u32::from(*a);
+                for (s, v) in sum.iter_mut().zip(px) {
+                    *s += u32::from(*v) * u32::from(*a);
+                }
+            }
+        }
+        (covered > 0).then(|| sum.map(|s| ((s + covered / 2) / covered).min(255) as u8))
     }
 
     /// The coverage as a grayscale PNG for an opacity mask, as a CMYK image keeps no alpha of its
@@ -100,12 +128,52 @@ mod tests {
 
     #[test]
     fn a_partly_covered_pixel_holds_the_inks_of_its_art() {
-        // Black over half of a pixel, over all of one and over none.
-        let px = InkPixels::new(3, 1, vec![0, 0, 0, 128, 0, 0, 0, 255, 0, 0, 0, 0], vec![128, 255, 0]);
-        assert_eq!(px.image().unwrap().cmyk().unwrap().data, [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0]);
+        // Black over half of a pixel and over all of one.
+        let px = InkPixels::new(2, 1, vec![0, 0, 0, 128, 0, 0, 0, 255], vec![128, 255]);
+        assert_eq!(px.image().unwrap().cmyk().unwrap().data, [0, 0, 0, 255, 0, 0, 0, 255]);
         let mask = px.mask(PngCompression::default()).unwrap().expect("part of the image is see-through");
         let back = InkPixels::read(&px.image().unwrap(), Some(&mask)).unwrap();
         assert_eq!((back.inks, back.alpha), (px.inks, px.alpha));
+    }
+
+    /// Clear pixels beside the art hold its inks, weighted by its coverage, and the next ones none.
+    /// The mask still hides them all.
+    #[test]
+    fn a_clear_pixel_beside_the_art_holds_its_inks() {
+        // Black over all of a pixel and cyan over a third of the one below it, at the left edge.
+        let (black, cyan, clear) = ([0, 0, 0, 255], [85, 0, 0, 0], [0; 4]);
+        let px = InkPixels::new(3, 2, [black, clear, clear, cyan, clear, clear].concat(), vec![255, 0, 0, 85, 0, 0]);
+        let shown = px.image().unwrap().cmyk().unwrap().data;
+        let mixed = [64, 0, 0, 191];
+        assert_eq!(shown.as_chunks::<4>().0, [black, mixed, clear, [255, 0, 0, 0], mixed, clear]);
+        let mask = px.mask(PngCompression::default()).unwrap().unwrap();
+        assert_eq!(craft_image_codecs::decode(&mask).unwrap().into_data(), px.alpha);
+    }
+
+    /// An image drawn between its pixels is smoothed apart from its mask. Halfway from black to
+    /// clear, it still puts down half of the black.
+    #[test]
+    fn a_smoothed_edge_is_as_dark_as_its_art() {
+        use vectorcraft_doc::{ImageObject, Node, NodeKind, OpacityMask};
+        let px = InkPixels::new(2, 1, vec![0, 0, 0, 255, 0, 0, 0, 0], vec![255, 0]);
+        let mut d = Document::new(40.0, 20.0);
+        d.color_mode = ColorMode::Cmyk;
+        let mut placed = |key: &str, blob: ImageBlob| {
+            d.images.insert(key.into(), blob);
+            let xf = craft_geom::Affine::scale(20.0);
+            let object = ImageObject { key: key.into(), width: 2, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)))
+        };
+        let mask = placed("mask", ImageBlob::png(px.mask(PngCompression::default()).unwrap().unwrap()));
+        let art = placed("art", px.image().unwrap()).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        d.insert(d.default_layer(), 0, art).unwrap();
+        let page = craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0);
+        let inks = vectorcraft_render::Renderer::new().render_region_inks(&d, page, 1.0, &Default::default());
+        let black: Vec<u8> = inks.as_chunks::<4>().0[10 * 40..][..40].iter().map(|p| p[3]).collect();
+        // The mask's own fade alone sets how dark each pixel is: it is halfway at the middle.
+        assert!(black[2] >= 252 && black[37] <= 3, "{black:?}");
+        assert!(black[19].abs_diff(black[20]) < 40, "the edge is smoothed: {black:?}");
+        assert!((110..=145).contains(&black[19].midpoint(black[20])), "half of the black at the middle: {black:?}");
     }
 
     #[test]
