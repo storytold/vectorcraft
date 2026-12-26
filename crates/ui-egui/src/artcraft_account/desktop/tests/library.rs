@@ -2,8 +2,7 @@
 
 use craft::automation::{ControlRequest, Reply as Answered};
 use craft::keymap::CommandRef;
-use craft::ui::runtime::commands::{FirePhase, FireSource, Fired};
-use craft::ui::runtime::frame::FrameOutput;
+use craft::ui::runtime::commands::{FireSource, fire};
 use vectorcraft_doc::{Node, NodeKind};
 
 use super::super::library::no_side_over;
@@ -743,6 +742,26 @@ fn a_panel_that_closes_while_refresh_reads_the_sign_in_forgets_its_pictures() {
 }
 
 #[test]
+fn a_panel_that_closes_while_refresh_reads_an_empty_list_opens_with_all_pictures() {
+    let mut rig = Rig::with_lakes(1);
+    rig.service.always(LOOSE, marked(&[]));
+    rig.service.always(FOLDERS, status(500, json!({"success": false})));
+    rig.open_library();
+    rig.see("Lake 1");
+    rig.until(|rig| rig.app.artcraft_account.library.folders_failed());
+    rig.list("Not in a Folder");
+    rig.until(|rig| rig.app.artcraft_account.library.is_listed());
+    let sign_in = rig.kept.hold();
+    rig.click("Refresh");
+    rig.app.run("window.panel.close", json!({"panel": ARTCRAFT_LIBRARY_ID})).unwrap();
+    rig.settle();
+    rig.open_library();
+    drop(sign_in);
+    rig.see("Lake 1");
+    assert_eq!(rig.service.count(LOOSE), 1);
+}
+
+#[test]
 fn a_renewed_sign_in_of_the_same_account_does_not_stop_a_picture_that_is_being_placed() {
     let mut rig = Rig::library(1);
     let file = rig.service.hold_at(WHOLE);
@@ -1087,13 +1106,17 @@ fn a_menu_item_that_injected_input_picks_does_not_open_the_library() {
             let (request, _reply) = ControlRequest::new("ui.move", json!({"x": 600, "y": 400}));
             let answered = rig.app.with_control_origin(|app| crate::control::handle(app, &ctx, &request));
             assert!(matches!(answered, Ok(Answered::AfterInput)));
-            rig.frame(0.05, true, vec![]);
         }
-        // A menu's command runs before the next frame.
-        let command = CommandRef::with_params("window.panel", json!({"panel": ARTCRAFT_LIBRARY_ID}));
-        let mut output = FrameOutput::default();
-        output.fired.push(Fired::new(command, FireSource::Menu, FirePhase::Press, 0.0));
-        rig.app.frame_input(output);
+        // The pass of the input fires the menu's command, which runs after it.
+        let ctx = rig.app.ui_ctx.clone().unwrap();
+        let place = Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let raw = RawInput { time: Some(ctx.input(|input| input.time) + 0.05), screen_rect: Some(place), focused: true, ..Default::default() };
+        crate::testing::part_frame(&mut rig.app, &ctx, raw, |app, ui| {
+            app.tick(ui.ctx());
+            app.ui(ui);
+            let command = CommandRef::with_params("window.panel", json!({"panel": ARTCRAFT_LIBRARY_ID}));
+            assert!(fire(ui.ctx(), command, FireSource::Menu));
+        });
         rig.settle();
         assert_eq!(rig.library_open(), !injected);
         // The next one is the person's.

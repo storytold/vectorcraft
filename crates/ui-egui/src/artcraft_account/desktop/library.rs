@@ -768,6 +768,7 @@ pub(super) fn forget_closed(app: &mut VectorcraftApp) {
         || shelf.view.stage != LibraryStage::Loading
         || !shelf.view.pictures.is_empty()
         || shelf.view.unreadable != 0
+        || !matches!(shelf.view.shown, LibraryShown::AllPictures)
         || matches!(shelf.view.folders, LibraryFolders::Ready(_));
     let told = shelf.placing.is_none() && shelf.view.placing != LibraryPlacing::No;
     if told {
