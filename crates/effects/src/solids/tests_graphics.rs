@@ -1387,7 +1387,7 @@ fn a_line_that_reaches_farther_than_any_surface_is_not_cut() {
 }
 
 #[test]
-fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
+fn only_an_opaque_part_reaches_over_the_faces_beside_its_own() {
     let piece = |paint: Paint, opacity: f32, blend: BlendMode| Unrolled {
         polygons: vec![],
         boxes: vec![],
@@ -1398,11 +1398,11 @@ fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
         blend,
         place: Affine::IDENTITY,
     };
-    assert!(takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
+    assert!(takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
     // A pattern's tile may hold transparent art, which the overlap would show.
-    assert!(!takes_seam(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
 }
 
 /// The paths in `art` filled in a shade of red: the parts of the "Mark" graphic.

@@ -1,0 +1,456 @@
+use craft_geom::{ParamCurve, Rect, Shape};
+
+use super::*;
+
+/// The corners of `r`, from its top left, clockwise on the page.
+fn corners(r: Rect) -> Vec<Point> {
+    vec![Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)]
+}
+
+const SEAM: f64 = 0.75;
+
+/// The face of surface `surface` with corners `page`, whose unrolled surface is the page.
+fn face(surface: usize, page: &[Point]) -> Face<'_> {
+    Face { surface, uv: page, page, outline: None }
+}
+
+fn edges_of(faces: &[Face<'_>]) -> Edges {
+    let mut edges = Edges::default();
+    faces.iter().for_each(|f| edges.add(*f));
+    edges
+}
+
+fn laps(reach: &Reach) -> Vec<f64> {
+    reach.past.iter().map(|p| p.lap).collect()
+}
+
+/// Edges that move out by `laps`, with nothing known of the faces beside them.
+fn by<const N: usize>(laps: [f64; N]) -> [Past; N] {
+    laps.map(|lap| Past { lap, ..Past::default() })
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+#[test]
+fn each_of_two_faces_reaches_past_the_edge_they_share() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let edges = edges_of(&[face(0, &left), face(0, &right)]);
+    for (page, shared) in [(&left, 1), (&right, 3)] {
+        for (seam, under_lap) in [(SEAM, SEAM / 2.0), (0.0, UNDER_LAP)] {
+            let [alone, under] = edges.reach(face(0, page), seam);
+            assert_eq!(under.diagonal, UNDER_LAP);
+            for (reach, lap) in [(alone, seam / 2.0 + SURFACE_LAP), (under, under_lap)] {
+                let mut want = [0.0; 4];
+                want[shared] = lap;
+                assert_eq!(laps(&reach), want);
+                assert!(near(turn(&reach.page.unwrap()), 2.0 * 10.0 * (10.0 + lap)));
+            }
+        }
+    }
+}
+
+#[test]
+fn retraced_edges_keep_the_lap_with_the_opposite_face() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let (left_face, right_face) = (face(0, &left), face(0, &right));
+    let mut edges = Edges::default();
+    for _ in 0..2 * MAX_FACES_PER_SIDE {
+        edges.add(left_face);
+    }
+    edges.add(right_face);
+
+    let shared = (corner(left[1]), corner(left[2]));
+    assert_eq!(edges.edges[&shared].len(), MAX_FACES_PER_SIDE + 1);
+    let lap = SEAM / 2.0 + SURFACE_LAP;
+    assert_eq!(laps(&edges.reach(left_face, SEAM)[0]), [0.0, lap, 0.0, 0.0]);
+    assert_eq!(laps(&edges.reach(right_face, SEAM)[0]), [0.0, 0.0, 0.0, lap]);
+}
+
+#[test]
+fn an_edge_between_surfaces_limits_the_lap() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let faces = [face(0, &left), face(1, &right)];
+    let edges = edges_of(&faces);
+    for (seam, lap) in [(SEAM, SEAM / 2.0), (0.0, 0.0)] {
+        for reach in edges.reach(faces[0], seam) {
+            assert_eq!(laps(&reach), [0.0, lap, 0.0, 0.0]);
+        }
+        for reach in edges.reach(faces[1], seam) {
+            assert_eq!(laps(&reach), [0.0, 0.0, 0.0, lap]);
+        }
+    }
+}
+
+#[test]
+fn a_cut_in_the_unrolled_surface_limits_the_lap_on_the_page() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let unrolled = corners(Rect::new(-10.0, 0.0, 0.0, 10.0));
+    for (uv, lap) in [(&right, SEAM / 2.0 + SURFACE_LAP), (&unrolled, SEAM / 2.0)] {
+        let faces = [face(0, &left), Face { uv, ..face(0, &right) }];
+        let edges = edges_of(&faces);
+        assert_eq!(laps(&edges.reach(faces[0], SEAM)[0]), [0.0, lap, 0.0, 0.0]);
+        assert_eq!(laps(&edges.reach(faces[1], SEAM)[0]), [0.0, 0.0, 0.0, lap]);
+    }
+}
+
+#[test]
+fn a_face_with_faces_all_around_reaches_past_every_edge() {
+    let at = |k: u32| f64::from(k) * 10.0;
+    let grid: Vec<Vec<Point>> = (0..9).map(|k| corners(Rect::new(at(k % 3), at(k / 3), at(k % 3) + 10.0, at(k / 3) + 10.0))).collect();
+    let edges = edges_of(&grid.iter().map(|page| face(0, page)).collect::<Vec<_>>());
+    let [reach, _] = edges.reach(face(0, &grid[4]), SEAM);
+    assert_eq!(laps(&reach), [SEAM / 2.0 + SURFACE_LAP; 4]);
+    let side = 10.0 + 2.0 * reach.most();
+    assert!(near(turn(&reach.page.unwrap()), 2.0 * side * side));
+}
+
+#[test]
+fn a_seam_sets_a_minimum_lap_for_thin_faces() {
+    let left = corners(Rect::new(0.0, 0.0, 0.125, 0.5));
+    let right = corners(Rect::new(0.125, 0.0, 0.25, 0.5));
+    let edges = edges_of(&[face(0, &left), face(0, &right)]);
+    for (page, shared) in [(&left, 1), (&right, 3)] {
+        assert!(near(thickness(page), 0.1));
+        for reach in edges.reach(face(0, page), SEAM) {
+            assert!(near(reach.past[shared].lap, SEAM / 2.0));
+        }
+        for reach in edges.reach(face(0, page), 0.0) {
+            assert!(near(reach.past[shared].lap, thickness(page) / 2.0));
+        }
+    }
+}
+
+#[test]
+fn the_lap_at_an_open_corner_ends_at_the_seam() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let right = corners(Rect::new(10.0, 0.0, 20.0, 10.0));
+    let below = corners(Rect::new(0.0, 10.0, 10.0, 20.0));
+    let far = corners(Rect::new(10.0, 10.0, 20.0, 20.0));
+    let corner = square[2];
+    let page = face(0, &square);
+    let cuts = [Rect::new(10.0, 0.0, 20.0, 5.0), Rect::new(10.0, 5.0, 20.0, 10.0)].map(|r| PathData::from_bezpath(&r.to_path(0.1)));
+    let [top, bottom] = cuts.each_ref().map(|outline| Face { outline: Some(outline), ..face(0, &right) });
+    let mut edges = edges_of(&[page, top, bottom, face(0, &below)]);
+    for seam in [0.0, SEAM] {
+        let [reach, _] = edges.reach(page, seam);
+        let triangle = lapped(&square[..3], &[reach.past[0], reach.past[1], Past::default()]).unwrap();
+        let grown_triangle = reach.clip_corners(triangle, &square);
+        let grown_face = reach.page.unwrap();
+        assert!(turn(&grown_triangle) > turn(&square[..3]));
+        assert!(turn(&grown_face) > turn(&square));
+        for grown in [grown_triangle, grown_face] {
+            assert!(!grown.iter().any(|p| (p.x - corner.x) + (p.y - corner.y) > seam / 2.0 + 1e-9), "{grown:?}");
+        }
+    }
+    edges.add(face(1, &far));
+    for seam in [0.0, SEAM] {
+        let [reach, _] = edges.reach(page, seam);
+        let lap = reach.most();
+        // Each of the two triangles of the face reaches over all four faces at the corner too.
+        let first = lapped(&square[..3], &[reach.past[0], reach.past[1], Past::default()]).unwrap();
+        let second = lapped(&[square[0], square[2], square[3]], &[Past::default(), reach.past[2], reach.past[3]]).unwrap();
+        for grown in [reach.page.unwrap(), first, second] {
+            assert!(grown.iter().any(|p| near(p.x - corner.x, lap) && near(p.y - corner.y, lap)), "{grown:?}");
+        }
+    }
+}
+
+#[test]
+fn a_lap_stays_within_the_faces_on_either_side() {
+    let (thin, wide) = (corners(Rect::new(10.0, 0.0, 10.4, 10.0)), corners(Rect::new(0.0, 0.0, 10.0, 10.0)));
+    // Twice its area over its perimeter.
+    let across = 8.0 / 20.8;
+    let edges = edges_of(&[face(0, &wide), face(0, &thin)]);
+    let of = edges.reach(face(0, &thin), SEAM / 2.0)[0].most();
+    assert!(near(of, across / 2.0), "half of the thin face itself: {of}");
+    let of = edges.reach(face(0, &wide), SEAM)[0].most();
+    assert!(near(of, across), "all of the thin face beside it: {of}");
+}
+
+#[test]
+fn a_lap_respects_the_width_of_a_split_faces_outline() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let outline = PathData::from_bezpath(&Rect::new(10.0, 0.0, 10.4, 10.0).to_path(0.1));
+    let faces = [face(0, &left), Face { outline: Some(&outline), ..face(0, &right) }];
+    let edges = edges_of(&faces);
+    let across: f64 = 8.0 / 20.8;
+    for seam in [SEAM / 2.0, SEAM] {
+        for (face, width_limit) in faces.into_iter().zip([across, across / 2.0]) {
+            let [reach, _] = edges.reach(face, seam);
+            let lap = reach.most();
+            assert!(near(lap, width_limit.max(seam / 2.0)), "{lap}");
+        }
+    }
+}
+
+#[test]
+fn a_lap_ends_where_the_face_beside_it_draws_in() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    // Its top and bottom edges draw in by 1 for each 2 from the edge the faces share.
+    let beside = [(10.0, 0.0), (18.0, 4.0), (18.0, 6.0), (10.0, 10.0)].map(Point::from);
+    let mut back = square.clone();
+    back.reverse();
+    for page in [&square, &back] {
+        let [reach, _] = edges_of(&[face(0, page), face(0, &beside)]).reach(face(0, page), SEAM);
+        let grown = reach.page.unwrap();
+        let out = |p: &Point| p.x > 10.0 && ((p.y - 5.0).abs() > 5.0 - (p.x - 10.0) / 2.0 + 1e-9);
+        assert!(!grown.iter().any(out), "{grown:?}");
+        let far = grown.iter().map(|p| p.x).fold(0.0, f64::max);
+        assert!(near(far, 10.0 + SEAM / 2.0 + SURFACE_LAP), "{grown:?}");
+    }
+}
+
+#[test]
+fn a_lap_stays_inside_a_sharply_tapered_neighbor() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let neighbor = [(10.0, 0.0), (10.5, 7.5), (10.0, 10.0)].map(Point::from);
+    let repeated = [(10.0, 0.0), (10.0, 0.0), (18.0, 8.0), (10.0, 10.0)].map(Point::from);
+    for neighbor in [neighbor.as_slice(), repeated.as_slice()] {
+        let edges = edges_of(&[face(0, &square), face(0, neighbor)]);
+        for reach in edges.reach(face(0, &square), SEAM) {
+            let lap = reach.most();
+            assert!(lap > 0.0);
+            let triangle = lapped(&square[..3], &[reach.past[0], reach.past[1], Past::default()]).unwrap();
+            for grown in [reach.page.unwrap(), triangle] {
+                let outside =
+                    |p: &Point| p.x > 10.0 && neighbor.iter().zip(neighbor.iter().cycle().skip(1)).any(|(&a, &b)| (b - a).cross(*p - a) < -1e-9);
+                assert!(!grown.iter().any(outside), "{grown:?}");
+                let far = grown.iter().map(|p| p.x).fold(0.0, f64::max);
+                assert!(near(far, 10.0 + lap), "{grown:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lap_leaves_room_for_cutbacks_along_the_shared_edge() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let neighbor = [(10.0, 0.0), (11.0, 20.0), (11.0, 50.0), (10.0, 10.0)].map(Point::from);
+    let [reach, _] = edges_of(&[face(0, &square), face(0, &neighbor)]).reach(face(0, &square), SEAM);
+    let cutback = 20.0 * reach.most();
+    assert!(cutback > 0.0 && cutback <= 5.0 + 1e-9, "{cutback}");
+}
+
+#[test]
+fn a_small_face_far_from_the_origin_keeps_its_thickness_and_lap() {
+    let at = 99_000_000.0;
+    let left = corners(Rect::new(at, at, at + 1.0, at + 1.0));
+    let right = corners(Rect::new(at + 1.0, at, at + 2.0, at + 1.0));
+    assert!(near(turn(&left), 2.0));
+    assert!(near(thickness(&left), 0.5));
+    let [reach, _] = edges_of(&[face(0, &left), face(0, &right)]).reach(face(0, &left), SEAM);
+    assert!(reach.most() > 0.0);
+    assert!(turn(&reach.page.unwrap()) > turn(&left));
+}
+
+#[test]
+fn outlines_share_only_edges_that_coincide() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    // Outlines whose shared side is the straight edge, a curve and a line cut back from it.
+    let side = |d: &str| PathData::from_bezpath(&BezPath::from_svg(d).unwrap());
+    for (outline, shared) in
+        [(side("M10 0L20 0L20 10L10 10Z"), true), (side("M10 0L20 0L20 10L10 10C12 7 12 3 10 0Z"), false), (side("M11 0L20 0L20 10L11 10Z"), false)]
+    {
+        let cut = Face { outline: Some(&outline), ..face(0, &right) };
+        let edges = edges_of(&[face(0, &left), cut]);
+        assert_eq!(edges.reach(face(0, &left), SEAM)[0].most() > 0.0, shared, "{outline:?}");
+        assert_eq!(edges.reach(cut, SEAM)[0].most() > 0.0, shared, "{outline:?}");
+    }
+
+    let left_outline = side("M0 0L10 0C11 3 11 7 10 10L0 10Z");
+    let right_outline = side("M10 0L20 0L20 10L10 10C12 7 12 3 10 0Z");
+    let faces = [Face { outline: Some(&left_outline), ..face(0, &left) }, Face { outline: Some(&right_outline), ..face(0, &right) }];
+    let edges = edges_of(&faces);
+    for face in faces {
+        assert_eq!(edges.reach(face, SEAM)[0].most(), 0.0);
+    }
+}
+
+#[test]
+fn laps_follow_only_the_shared_curve() {
+    let point = |(x, y)| Point::new(x, y);
+    let inner = [(5.0, 0.0), (10.0, 0.0), (0.0, 10.0), (0.0, 5.0)].map(point);
+    let outer = [(10.0, 0.0), (15.0, 0.0), (0.0, 15.0), (0.0, 10.0)].map(point);
+    let outline = |d| BezPath::from_svg(d).unwrap();
+    let paths = [
+        outline("M5 0L10 0C10 5.52285 5.52285 10 0 10L0 5C2.76142 5 5 2.76142 5 0Z"),
+        outline("M10 0L15 0C15 8.28427 8.28427 15 0 15L0 10C5.52285 10 10 5.52285 10 0Z"),
+    ];
+    let data = paths.each_ref().map(PathData::from_bezpath);
+    let faces = [Face { outline: Some(&data[0]), ..face(0, &inner) }, Face { outline: Some(&data[1]), ..face(0, &outer) }];
+    let edges = edges_of(&faces);
+    let all = Rect::new(-2.0, -2.0, 17.0, 17.0).to_path(0.1);
+    for (k, face) in faces.into_iter().enumerate() {
+        let [reach, _] = edges.reach(face, SEAM);
+        let lap = SEAM / 2.0 + SURFACE_LAP;
+        assert!(near(reach.most(), lap));
+        assert_eq!(laps(&reach), [0.0; 4]);
+        let area = with_strips(face.outline, face.page, &reach).unwrap();
+        let across = inside(&paths[1 - k], FillRule::NonZero, &area).unwrap().area().abs();
+        // The quarter arc is 5π long. Its offset changes the strip area by about π · lap² / 4.
+        let expected = std::f64::consts::FRAC_PI_4 * lap * (20.0 + if k == 0 { lap } else { -lap });
+        let flatten_error = SURFACE_TOLERANCE * std::f64::consts::FRAC_PI_2 * (10.0 + lap);
+        assert!((across - expected).abs() < 0.5 + flatten_error, "{across} versus {expected}");
+        let added = inside(&all, FillRule::NonZero, &area).unwrap().area().abs() - paths[k].area().abs();
+        assert!((added - across).abs() < 0.05, "{added} versus {across}");
+
+        let [alone, _] = edges_of(&[face]).reach(face, SEAM);
+        assert_eq!(alone.most(), 0.0);
+        assert_eq!(with_strips(face.outline, face.page, &alone).as_ref(), face.outline);
+    }
+}
+
+#[test]
+fn a_curved_lap_ends_at_the_neighbors_outer_edges() {
+    let left = [(10.0, 0.0), (10.0, 10.0), (2.0, 6.0), (2.0, 4.0)].map(Point::from);
+    let right = [(10.0, 0.0), (18.0, 4.0), (18.0, 6.0), (10.0, 10.0)].map(Point::from);
+    let outlines = ["M10 0C10.5 3 10.5 7 10 10L2 6L2 4Z", "M10 0L18 4L18 6L10 10C10.5 7 10.5 3 10 0Z"]
+        .map(|d| PathData::from_bezpath(&BezPath::from_svg(d).unwrap()));
+    let faces = [Face { outline: Some(&outlines[0]), ..face(0, &left) }, Face { outline: Some(&outlines[1]), ..face(0, &right) }];
+    let edges = edges_of(&faces);
+    for (face, direction) in [(faces[0], 1.0), (faces[1], -1.0)] {
+        let [reach, _] = edges.reach(face, SEAM);
+        assert!(near(reach.most(), SEAM / 2.0 + SURFACE_LAP));
+        let area = with_strips(face.outline, face.page, &reach).unwrap();
+        assert_ne!(Some(&area), face.outline);
+        for subpath in &area.subpaths {
+            assert!(!subpath.anchors.iter().any(|a| {
+                let cutback = direction * (a.p.x - 10.0) / 2.0;
+                a.p.y < cutback - 1e-9 || a.p.y > 10.0 - cutback + 1e-9
+            }));
+        }
+    }
+}
+
+#[test]
+fn laps_only_cover_the_shared_spans_of_cut_faces() {
+    let (left, right) = (corners(Rect::new(0.0, 0.0, 10.0, 10.0)), corners(Rect::new(10.0, 0.0, 20.0, 10.0)));
+    let left_cut = PathData::from_bezpath(&Rect::new(0.0, 2.0, 10.0, 7.0).to_path(0.1));
+    let right_cut = PathData::from_bezpath(&BezPath::from_svg("M10 1H20V5H10Z M10 6H20V9H10Z").unwrap());
+    let reach_left = Rect::new(10.0, -5.0, 25.0, 15.0).to_path(0.1);
+    let reach_right = Rect::new(-5.0, -5.0, 10.0, 15.0).to_path(0.1);
+    for (outline, spans) in [(None, [(1.0, 5.0), (6.0, 9.0)]), (Some(&left_cut), [(2.0, 5.0), (6.0, 7.0)])] {
+        let left = Face { outline, ..face(0, &left) };
+        let right = Face { outline: Some(&right_cut), ..face(0, &right) };
+        let edges = edges_of(&[left, right]);
+        let length: f64 = spans.iter().map(|(a, b)| b - a).sum();
+        for (face, outside) in [(left, &reach_left), (right, &reach_right)] {
+            for reach in edges.reach(face, SEAM) {
+                assert!(near(reach.most(), MAX_PARTIAL_LAP));
+                let area = with_strips(face.outline, face.page, &reach).unwrap();
+                let strips = inside(outside, FillRule::NonZero, &area).unwrap();
+                assert!((strips.area().abs() - MAX_PARTIAL_LAP * length).abs() < 1e-6, "{strips:?}");
+                assert!(
+                    !strips.segments().any(|s| {
+                        let (a, b) = (s.start().y, s.end().y);
+                        !spans.iter().any(|&(lo, hi)| a.min(b) >= lo - 1e-6 && a.max(b) <= hi + 1e-6)
+                    }),
+                    "{strips:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn half_of_a_lapped_face_ends_at_the_moved_diagonal_and_at_the_face() {
+    let face = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let toward = face[3];
+    let line = moved((face[0], face[2], toward), 0.5f64.sqrt());
+    let half = beside(&face, line);
+    // The diagonal moves by 1 along each side: the triangle it cuts off has sides of 9.
+    assert!(near(turn(&half).abs(), 200.0 - 81.0), "{half:?}");
+    assert!(!half.iter().any(|p| p.x < 0.0 || p.y < 0.0 || p.x > 10.0 || p.y > 10.0), "{half:?}");
+    // The other half, from the other side of the line as it was, meets it there.
+    let other = beside(&face, moved((face[0], face[2], face[1]), 0.0));
+    assert!(near(turn(&other).abs(), 100.0), "{other:?}");
+}
+
+#[test]
+fn a_lapped_polygon_moves_its_edges_out_and_cuts_off_its_sharp_corners() {
+    let square = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(lapped(&square, &by([0.0; 4])), None);
+    // Either way round, the last edge is the left one, and it moves out by 1.
+    let mut back = square.clone();
+    back.reverse();
+    for page in [&square, &back] {
+        let grown = lapped(page, &by([0.0, 0.0, 0.0, 1.0])).unwrap();
+        assert!(near(turn(&grown), turn(page) * 1.1), "{grown:?}");
+        assert!(!grown.iter().any(|p| p.x < -1.0 - 1e-9 || p.x > 10.0 + 1e-9), "{grown:?}");
+    }
+    // The long edges of a wedge of 1 in 10 would meet 20 past its tip.
+    let wedge = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 10.0)];
+    let grown = lapped(&wedge, &by([1.0, 0.0, 1.0])).unwrap();
+    let reach = grown.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    assert!(reach < 0.0 && reach > -2.0, "{grown:?}");
+}
+
+#[test]
+fn the_strips_join_the_outline_they_lie_beside() {
+    let page = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let reach = Reach { page: lapped(&page, &by([0.0, 0.0, 0.0, 1.0])), ..Reach::default() };
+    // The right side of the outline bows out of the polygon by an area of its own.
+    let bowed = BezPath::from_svg("M0 0L10 0C12 3 12 7 10 10L0 10Z").unwrap();
+    let all = Rect::new(-5.0, -5.0, 20.0, 20.0).to_path(0.1);
+    for outline in [&bowed, &bowed.reverse_subpaths()] {
+        let area = with_strips(Some(&PathData::from_bezpath(outline)), &page, &reach).unwrap();
+        let filled = inside(&all, FillRule::NonZero, &area).unwrap().area().abs();
+        assert!((filled - bowed.area().abs() - 10.0).abs() < 1e-3, "{filled}");
+    }
+}
+
+#[test]
+fn edges_with_nothing_beside_them_are_found_and_cleared() {
+    let window = corners(Rect::new(0.0, 0.0, 10.0, 10.0));
+    // A band across the window that is a hole in it, one way round and the other.
+    let hole = corners(Rect::new(0.0, 3.0, 10.0, 7.0));
+    let mut back = hole.clone();
+    back.reverse();
+    let ring = [window.clone(), back];
+    assert!(bridged(&ring, &window, FillRule::NonZero));
+    assert!(bridged(&[window.clone(), hole.clone()], &window, FillRule::EvenOdd));
+    // Under Non-zero the same band the same way round is filled, and one contour has no hole.
+    assert!(!bridged(&[window.clone(), hole], &window, FillRule::NonZero));
+    assert!(!bridged(std::slice::from_ref(&window), &window, FillRule::EvenOdd));
+    // One contour with two arms that meet outside the window runs over itself along the side.
+    let arms = [(-5.0, 0.0), (10.0, 0.0), (10.0, 3.0), (-2.0, 3.0), (-2.0, 7.0), (10.0, 7.0), (10.0, 10.0), (-5.0, 10.0)].map(Point::from);
+    assert!(bridged(&[super::super::map_art::clip_convex(&arms, &window)], &window, FillRule::NonZero));
+
+    let mut path = BezPath::new();
+    ring.iter().for_each(|c| contour(&mut path, c, turn(c).signum()));
+    let (clear, rule) = cleared(path, FillRule::NonZero);
+    assert_eq!(rule, FillRule::NonZero);
+    assert!((clear.area().abs() - 60.0).abs() < 1e-3);
+    let across = |p: Point| p.y > 3.1 && p.y < 6.9;
+    assert!(!clear.segments().any(|s| (0..=10).any(|i| across(s.eval(f64::from(i) / 10.0)))), "{clear:?}");
+}
+
+#[test]
+fn edges_that_run_back_over_the_one_before_are_left_out() {
+    let of = |d: &str| without_spurs(&PathData::from_bezpath(&BezPath::from_svg(d).unwrap()));
+    for (spurs, plain) in [
+        // From a corner and from the middle of a side, and one in two steps.
+        ("M0 0L10 0L15 0L10 0L10 10Z", "M0 0L10 0L10 10Z"),
+        ("M0 0L10 0L10 5L15 5L10 5L10 10Z", "M0 0L10 0L10 5L10 10Z"),
+        ("M0 0L10 0L15 5L15 9L15 5L10 0L10 10Z", "M0 0L10 0L10 10Z"),
+        // Where the contour starts.
+        ("M-5 0L0 0L10 0L10 10L0 0Z", "M0 0L10 0L10 10Z"),
+        // A curve is no part of a spur.
+        ("M0 0L10 0C12 3 12 7 10 10L15 10L10 10Z", "M0 0L10 0C12 3 12 7 10 10Z"),
+        // Nothing but a spur.
+        ("M0 0L10 0L5 0Z", ""),
+    ] {
+        assert_eq!(of(spurs).to_svg(), of(plain).to_svg(), "{spurs}");
+    }
+    assert_eq!(of("M0 0L10 0L10 10Z").area().abs(), 50.0);
+}
+
+#[test]
+fn a_path_past_working_out_keeps_its_rule() {
+    let mut path = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    path.move_to((0.0, 0.0));
+    path.line_to((f64::NAN, 0.0));
+    assert_eq!(cleared(path, FillRule::EvenOdd).1, FillRule::EvenOdd);
+}

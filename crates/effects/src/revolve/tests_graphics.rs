@@ -262,8 +262,7 @@ fn under_several_lights_a_graphic_takes_each_faces_own_lit_art() {
         count
     };
     assert!(lit(&mapped) > lit(&plain), "{} {}", lit(&mapped), lit(&plain));
-    // An opaque part also draws its lit art clipped to the band of its seam stroke; a translucent
-    // part, whose overlap would show, does not.
+    // An opaque part and a translucent one each draw their lit art once.
     let mut d = d.clone();
     let mut clear = bar(Rect::new(0.0, 0.0, 10.0, 20.0), Color::rgb(1.0, 0.0, 0.0));
     if let Some(AppearanceItem::Fill(f)) = clear.appearance.items.first_mut() {
@@ -277,7 +276,7 @@ fn under_several_lights_a_graphic_takes_each_faces_own_lit_art() {
     };
     let translucent = revolved(&CYLINDER, json!({"shade": true, "lights": lights, "graphics": [{"symbol": "Clear"}]}));
     let (base, opaque, translucent) = (clips(&plain), clips(&mapped), clips(&translucent));
-    assert!(translucent > base && opaque - base == 2 * (translucent - base), "{base} {opaque} {translucent}");
+    assert!(translucent > base && opaque == translucent, "{base} {opaque} {translucent}");
 }
 
 #[test]
@@ -512,6 +511,125 @@ fn contours_away_from_a_face_are_not_cut_at_it() {
 }
 
 #[test]
+fn opaque_parts_that_reach_over_each_other_stay_on_the_surface() {
+    // The bar runs past the silhouette on rows of faces that end in straight edges there.
+    let art = revolve_art_in(Some(&document()), &revolved(&ribbed(), json!({"graphics": [{"symbol": "Wide"}]}))).unwrap();
+    let wide = reach(&parts(&art, false));
+    assert!(wide.x0 > -50.0 - 1e-6 && wide.x1 < 50.0 + 1e-6, "{wide:?}");
+    assert!(wide.x0 < -49.5 && wide.x1 > 49.5, "{wide:?}");
+}
+
+#[test]
+fn an_opaque_part_under_clear_art_covers_less_of_the_face_before() {
+    use craft_geom::kurbo::Shape;
+    let mut d = document();
+    let base = bar(Rect::new(0.0, 0.0, 60.0, 10.0), Color::rgb(1.0, 0.0, 0.0));
+    let mut clear = bar(Rect::new(0.0, 0.0, 60.0, 10.0), Color::rgb(0.0, 0.0, 1.0));
+    if let Some(AppearanceItem::Fill(f)) = clear.appearance.items.first_mut() {
+        f.opacity = 0.5;
+    }
+    d.symbols.push(Symbol { dynamic: false, name: "Base".into(), art: Arc::new(base.clone()) });
+    let both = Node::group(NodeId(0), vec![Arc::new(base), Arc::new(clear)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Both".into(), art: Arc::new(both) });
+    let area = |symbol: &str| {
+        let art = revolve_art_in(Some(&d), &revolved(&CYLINDER, json!({"graphics": [{"symbol": symbol}]}))).unwrap();
+        parts(&art, false).iter().map(|(p, _)| p.to_bezpath().area().abs()).sum::<f64>()
+    };
+    let whole = 2.0 * 50.0 * 0.6f64.sin() * 10.0;
+    let (alone, under) = (area("Base") - whole, area("Both") - whole);
+    assert!(under > 5.0 && under < alone * 0.8, "{under} {alone}");
+}
+
+#[test]
+fn surface_cells_use_their_outlines_and_valid_lapped_windows() {
+    use vectorcraft_three_d::{Face, SurfaceCell};
+
+    let [a, b, c, d, e] = [(10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (20.0, 10.0)].map(Point::from);
+    let face = |page: [Point; 4], outline| Face {
+        points: page.to_vec(),
+        depth: 0.0,
+        normal: [0.0, 0.0, 1.0],
+        brightness: 1.0,
+        gradient: None,
+        illumination: [1.0; 3],
+        light_gradient: None,
+        rgb_gradient: None,
+        highlight: None,
+        outline,
+        cap: false,
+        visibility_pieces: None,
+        surface: Some(SurfaceCell { page: page.to_vec(), uv: page.to_vec(), outward: true }),
+        plane: None,
+    };
+    let rect = Rect::new(-20.0, -20.0, 20.0, 20.0);
+    let red = bar(rect, Color::rgb(1.0, 0.0, 0.0));
+    let mut blue = bar(rect, Color::rgb(0.0, 0.0, 1.0));
+    if let Some(AppearanceItem::Fill(fill)) = blue.appearance.items.first_mut() {
+        fill.opacity = 0.5;
+    }
+    let mut doc = document();
+    let art = Node::group(NodeId(0), vec![Arc::new(red), Arc::new(blue)]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Layers".into(), art: Arc::new(art) });
+    doc.symbols.push(Symbol { dynamic: false, name: "Opaque".into(), art: Arc::new(bar(rect, Color::rgb(1.0, 0.0, 0.0))) });
+    // The thin triangle's tripled window reaches x = 10.2 before it grows for the lap.
+    let thin = Point::new(9.7, 0.0);
+    let notch = Point::new(8.0, 5.0);
+    for (page, curved, symbol, lap) in [
+        ([a, b, c, a], false, "Layers", 0.375),
+        ([a, b, c, a], true, "Layers", 0.375),
+        ([a, thin, c, a], true, "Opaque", 0.375),
+        // The shared edge can move, but the quad stays concave at the notch.
+        ([c, a, notch, b], false, "Opaque", 0.0),
+    ] {
+        let graphics = crate::solids::mapped_graphics(&json!({"graphics": [{"symbol": symbol}]}));
+        let outline = curved.then(|| {
+            let b = page[1];
+            let mut outline = BezPath::new();
+            outline.move_to(b);
+            outline.quad_to((b.midpoint(c).x, -0.2 * (c.x - b.x)), c);
+            outline.line_to(a);
+            outline.close_path();
+            PathData::from_bezpath(&outline)
+        });
+        let faces = [face(page, outline), face([c, d, e, a], None)];
+        let mut copies = 0;
+        let drawn = graphics::surface_parts(
+            &mut SymbolArt::new(Some(&doc)),
+            NodeId(0),
+            (&graphics, PlanarFace::Front),
+            &faces,
+            &|_, c| Paint::solid(c),
+            &mut copies,
+        )
+        .unwrap();
+        let art = Node::group(NodeId(0), drawn[0].clone());
+        let red = reach(&parts(&art, false));
+        assert!(near(red.x1, 10.0 + lap, 1e-5), "{red:?}");
+        if symbol == "Layers" {
+            let blue = reach(&parts(&art, true));
+            assert!(near(blue.x1, 10.0, 1e-5), "{blue:?}");
+        }
+    }
+}
+
+#[test]
+fn no_edge_of_a_ring_crosses_its_hole() {
+    use craft_geom::kurbo::ParamCurve;
+    let square = |a: f64, b: f64| vec![Point::new(a, a), Point::new(b, a), Point::new(b, b), Point::new(a, b)];
+    let mut hole = square(8.0, 32.0);
+    hole.reverse();
+    let mut d = document();
+    d.symbols.push(contours_symbol("Ring", &[square(0.0, 40.0), hole]));
+    // The side is cut into rows of 1 and columns of about 5 at its middle.
+    let art = revolve_art_in(Some(&d), &revolved(&ribbed(), json!({"graphics": [{"symbol": "Ring"}]}))).unwrap();
+    let ring = parts(&art, false);
+    assert!(near(reach(&ring).width(), 2.0 * 50.0 * 0.4f64.sin(), 0.1));
+    let hole = Rect::from_center_size(reach(&ring).center(), (16.0, 16.0));
+    let inside = |s: craft_geom::PathSeg| (0..=20).any(|k| hole.contains(s.eval(f64::from(k) / 20.0)));
+    assert!(!ring.iter().any(|(p, _)| p.to_bezpath().segments().any(inside)));
+}
+
+#[test]
 fn a_contour_that_reaches_every_face_and_draws_on_none_is_refused() {
     // One contour of 10,000 points: a thin frame around the whole side, past its ends and on the
     // back, so it is cut at every face and keeps nothing.
@@ -558,13 +676,12 @@ fn the_copies_of_a_graphics_paint_have_a_budget_of_their_own() {
         graphics::surface_parts(&mut SymbolArt::new(Some(&d)), NodeId(0), (&graphics, PlanarFace::Front), &faces, &|_, c| Paint::solid(c), copies)
             .map(|p| p.concat().len())
     };
-    // Each opaque part copies the paint into its fill and its seam stroke; a part with
-    // transparent stops takes no seam stroke and copies it once.
+    // Each part copies the paint once, into its fill.
     let (opaque, clear) = (paint_bytes(&ramp(4096, 1.0)), paint_bytes(&ramp(4096, 0.5)));
     let mut used = 0;
     let count = parts_of("Ramp", &mut used).unwrap();
     assert!(count >= 2, "the graphic draws on several faces");
-    assert_eq!(used, 2 * count * opaque);
+    assert_eq!(used, count * opaque);
     let mut used = 0;
     assert_eq!(parts_of("Clear ramp", &mut used), Some(count));
     assert_eq!(used, count * clear);
@@ -601,31 +718,25 @@ fn the_copies_of_a_graphics_paint_have_a_budget_of_their_own() {
     assert_eq!(validate_in(Some(&d), &group, REVOLVE, &p), Ok(()));
 }
 
-/// Whether each part of `art` filled with a gradient has a stroke over its seams.
-fn gradient_seams(art: &Node) -> Vec<bool> {
-    let mut out = vec![];
-    art.walk(&mut |n| {
-        let items = &n.appearance.items;
-        let red = |p: &Paint| matches!(p, Paint::Gradient(_)) && shade_of(p, false).is_some();
-        if n.path_data().is_some() && matches!(items.first(), Some(AppearanceItem::Fill(f)) if red(&f.paint)) {
-            out.push(items.iter().any(|i| matches!(i, AppearanceItem::Stroke(_))));
-        }
-    });
-    out
-}
-
 #[test]
-fn a_gradient_with_transparent_stops_takes_no_stroke_over_its_seams() {
+fn the_parts_of_a_gradient_with_transparent_stops_do_not_overlap() {
+    use craft_geom::kurbo::Shape;
     let mut d = document();
     for (name, opacity) in [("Opaque", 1.0), ("Clear", 0.5)] {
         let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 10.0)), Appearance::basic(ramp(2, opacity), Paint::None, 0.0));
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
     }
-    let seams = |symbol: &str| gradient_seams(&revolve_art_in(Some(&d), &revolved(&CYLINDER, json!({"graphics": [{"symbol": symbol}]}))).unwrap());
-    let opaque = seams("Opaque");
-    assert!(!opaque.is_empty() && opaque.iter().all(|s| *s), "{opaque:?}");
-    let clear = seams("Clear");
-    assert!(!clear.is_empty() && clear.iter().all(|s| !*s), "{clear:?}");
+    // The areas of the parts together. The 60 wide bar runs 0.6 radians each way around a radius of
+    // 50, so it draws nearly 56.5 by 10.
+    let area = |symbol: &str| {
+        let art = revolve_art_in(Some(&d), &revolved(&CYLINDER, json!({"graphics": [{"symbol": symbol}]}))).unwrap();
+        parts(&art, false).iter().map(|(p, _)| p.to_bezpath().area().abs()).sum::<f64>()
+    };
+    let whole = 2.0 * 50.0 * 0.6f64.sin() * 10.0;
+    let (opaque, clear) = (area("Opaque"), area("Clear"));
+    assert!(near(clear, whole, 2.0), "{clear} {whole}");
+    // Each opaque part reaches over the ones on the faces beside its own.
+    assert!(opaque > whole + 20.0, "{opaque} {whole}");
 }
 
 /// Does node `n` screen its fills, as a material's highlight does?

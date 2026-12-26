@@ -93,13 +93,15 @@ pub(crate) fn gradient_art(
     composed_art(id, path, paint, Ramp::Single(light), 0.75)
 }
 
+/// [`gradient_art`] under a light with a ramp for each channel, with a seam `seam` wide.
 pub(crate) fn rgb_gradient_art(
     id: vectorcraft_doc::NodeId,
     path: &craft_geom::PathData,
     paint: &Paint,
     light: vectorcraft_three_d::RgbGradient,
+    seam: f64,
 ) -> vectorcraft_doc::Node {
-    composed_art(id, path, paint, Ramp::Rgb(light), 0.75)
+    composed_art(id, path, paint, Ramp::Rgb(light), seam)
 }
 
 /// The narrow stroke of a facet's own `paint`, `width` wide, that closes the hairline seam between
