@@ -51,7 +51,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     desktop::show(app, ui);
     #[cfg(target_arch = "wasm32")]
     {
-        use craft::ui::contract::ShowContainer as _;
+        use craft::ui::contract::{Props as _, ShowContainer as _};
         craft::ui::sections::Panel::new(tl!("Generate Image")).id_salt("generate image").show(ui, |ui, _| {
             crate::artcraft_account::web_page(app, ui);
         });
