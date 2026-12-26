@@ -38,6 +38,7 @@ use craft::ui::runtime::focus;
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::chrome_state;
+use craft::ui::style::StyleCx;
 use craft::ui::tabs::PanelTabLook;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1732,6 +1733,14 @@ pub(crate) struct Specs {
     grids: Vec<(String, DockGrid)>,
     /// How much taller than its rows the Color panel's flyout may be made under the theme: what its spectrum grows by.
     color_growth: f32,
+    /// The Swatch Strip's least `[width, height]` under the theme ([`crate::panels::swatch_strip::least_size`]).
+    strip_least: [f32; 2],
+    /// The widest minimum of the panels that share the Swatch Strip's floating window, 0 where there are none and while
+    /// the window is collapsed to icons: a flyout shows one group.
+    strip_beside: f32,
+    /// The panels of the Swatch Strip's group, the strip included, while its column is collapsed to icons: their flyout
+    /// may have kept the width of a slim strip.
+    strip_flyout: Vec<String>,
     /// Each panel that does not float now and has a [`remembered_float_rect`]: its id and the `[width, height]` it
     /// floats at when undocked. During a drag, each panel with a usable saved rect: the dock caps the size of a drop to
     /// its area.
@@ -1767,12 +1776,22 @@ impl Specs {
                 Some((panel.clone(), [rect.width(), rect.height()]))
             })
             .collect();
+        let strip = crate::panels::swatch_strip::ID;
+        let strip_beside = floating_window(layout, strip)
+            .filter(|window| !window.column.iconic)
+            .map_or(0.0, |window| window.panels().filter(|panel| *panel != strip).fold(0.0, |widest: f32, panel| widest.max(least_width(panel))));
+        let strip_id = strip.to_owned();
+        let strip_group = layout.place(&strip_id).filter(|_| layout.opens_in_flyout(&strip_id)).and_then(|place| layout.group(&place));
+        let strip_flyout = strip_group.map(|group| group.panels.clone()).unwrap_or_default();
         Specs {
             lang: crate::i18n::current().code(),
             toolbars: app.ui.custom_toolbars.iter().map(|bar| (bar.id, bar.name.clone())).collect(),
             libraries,
             grids,
             color_growth: 0.0,
+            strip_least: [0.0; 2],
+            strip_beside,
+            strip_flyout,
             float_sizes,
         }
     }
@@ -1797,6 +1816,11 @@ impl Specs {
     }
 }
 
+/// The minimum width of a panel other than the Swatch Strip.
+fn least_width(panel: &str) -> f32 {
+    if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH }
+}
+
 impl PanelSpecs<String> for Specs {
     fn spec(&self, panel: &String) -> PanelSpec {
         let spec = PanelSpec::new(self.label(panel));
@@ -1810,10 +1834,13 @@ impl PanelSpecs<String> for Specs {
             GLYPHS_MIN_HEIGHT
         } else if LIST_PANELS.contains(&panel.as_str()) {
             LIST_PANEL_MIN_HEIGHT
+        } else if panel == crate::panels::swatch_strip::ID {
+            self.strip_least[1]
         } else {
             0.0
         };
-        let width = if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH };
+        // A dock column takes the widest minimum of its panels, a floating window that of its first panel.
+        let width = if panel == crate::panels::swatch_strip::ID { self.strip_least[0].max(self.strip_beside) } else { least_width(panel) };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
@@ -1823,6 +1850,8 @@ impl PanelSpecs<String> for Specs {
         // The Fonts panel pads its own parts and draws its rules to the group's edges.
         let spec = if panel == crate::panels::FONTS_ID { spec.body_pad(Pad::None) } else { spec };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
+        // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.
+        let spec = if self.strip_flyout.contains(panel) { spec.flyout_width(width) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
             None => spec,
@@ -1851,8 +1880,10 @@ fn dock_drag(ctx: &egui::Context) -> bool {
 /// Brings the dock's spec model and rail set up to date: each edited, which moves its revision,
 /// only when it changed. `dragging` is as for [`Specs::of`].
 fn refresh_specs(app: &mut VectorcraftApp, ui: &egui::Ui, dragging: bool) {
-    let color_growth = ColorPanel::growth(Env::of(ui).tokens.tokens());
-    let now = Specs { color_growth, ..Specs::of(app, dragging) };
+    let env = Env::of(ui);
+    let color_growth = ColorPanel::growth(env.tokens.tokens());
+    let strip_least = crate::panels::swatch_strip::least_size(&StyleCx::of_env(ui.ctx(), &env)).into();
+    let now = Specs { color_growth, strip_least, ..Specs::of(app, dragging) };
     if *app.dock_rt.specs != now {
         app.dock_rt.specs.edit(|specs| *specs = now);
     }
