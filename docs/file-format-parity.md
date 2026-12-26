@@ -278,7 +278,7 @@ private editing data. VectorCraft:
   with their options, and an Art brush whose art holds one is written with its strokes as their drawn look. Other
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
-  out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
+  out with a warning. A path or compound path with a Calligraphic brush, or
   with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
   on its stroke; other brushed strokes are
   written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on

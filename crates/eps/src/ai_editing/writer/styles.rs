@@ -1347,10 +1347,11 @@ impl Writer<'_> {
     }
 
     /// Warns that object `id` is written without its art style, when it is one of the
-    /// [`styled_objects`] of a large canvas with live effects, a paint stack or a brush. Type has
-    /// warnings of its own.
+    /// [`styled_objects`] of a large canvas with live effects or a paint stack. Type has warnings of its
+    /// own, and a brushed stroke written as its brush's art has the one it has on any canvas
+    /// ([`super::STROKES`]).
     fn lost_large_style(&mut self, id: NodeId) {
-        let lost = |n: &Arc<Node>| !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n) || brushed(n));
+        let lost = |n: &Arc<Node>| !is_type(n) && (!n.appearance.effects.is_empty() || paint_stack(n));
         if self.mask_canvas_scale != 1.0 && self.styled.get(&id).is_some_and(lost) {
             self.warn(LARGE_CANVAS_STYLES);
         }

@@ -22884,18 +22884,132 @@ fn a_new_documents_brush_on_a_path_past_the_object_limit_writes_no_brushes() {
     assert!(!String::from_utf8(out.program).unwrap().contains("%AI8_BeginPluginObject"));
 }
 
-/// On a large canvas the brushes are left out with a warning, and brushed paths come back as their
-/// drawn look.
+/// Brush `b` as a tree to compare with [`same_tree`]: its settings, its modes as it draws with them, and
+/// its art ([`art_tree`]).
+fn brush_tree(b: &vectorcraft_brush::Brush) -> serde_json::Value {
+    use vectorcraft_brush::BrushKind;
+    let art: Vec<serde_json::Value> = b.art().into_iter().map(art_tree).collect();
+    let none = || Node::group(vectorcraft_doc::NodeId(0), vec![]);
+    let mut settings = b.clone();
+    match &mut settings.kind {
+        BrushKind::Calligraphic(c) => c.modes = Some(c.modes()),
+        BrushKind::Scatter(s) => {
+            s.modes = Some(s.modes());
+            s.art = none();
+        }
+        BrushKind::Art(a) => a.art = none(),
+        BrushKind::Pattern(_) | BrushKind::Bristle(_) => {}
+    }
+    serde_json::json!({"settings": settings, "art": art})
+}
+
+/// The bounds of what the stroke of path `n` draws with its brush in `doc`.
+fn brushed_bounds(doc: &Document, n: &Node) -> Rect {
+    let st = n.appearance.stroke().unwrap();
+    let brush = vectorcraft_brush::find(doc, st.brush.as_deref().unwrap()).unwrap();
+    let path = n.path_data().unwrap().to_bezpath();
+    let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+    pieces.iter().filter_map(|p| p.visual_bounds()).reduce(|a, b| a.union(b)).unwrap()
+}
+
+/// On a large canvas, as on an ordinary one, the brushes come back with their settings and art, and
+/// paths with Calligraphic and Art brushes come back with their brush, at their stroke's weight and as
+/// large as they were drawn, read from the editing data alone and beside the page.
 #[test]
-fn a_large_canvas_leaves_the_brushes_out() {
-    let mut doc = Document::new(20000.0, 100.0);
-    vectorcraft_brush::store(&mut doc, &brush_library());
-    brushed(&mut doc, "Nib", (20.0, 50.0), (280.0, 60.0), 2.0);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::BRUSHES), "{:?}", out.warnings);
-    assert!(!program(&doc).contains("%AI8_BeginPluginObject"));
-    assert!(matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }));
-    // An empty panel is kept, without a warning.
+fn a_large_canvas_keeps_the_brushes_and_brushed_paths() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    let mut lib = brush_library();
+    let guides = ArtBrush { art: brush_art_node(), scale: ArtScale::BetweenGuides { start: 0.25, end: 0.5 }, width: 250.0, ..ArtBrush::default() };
+    lib.push(Brush { name: "Guides".into(), kind: BrushKind::Art(guides) });
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &lib);
+        let strokes = [("Nib", 2.0), ("Ribbon", 1.5), ("Plain ribbon", 1.0), ("Guides", 0.5), ("Nib", 0.75)];
+        for (i, (brush, width)) in strokes.into_iter().enumerate() {
+            let y = 10.0 + 15.0 * i as f64;
+            brushed(&mut doc, brush, (20.0, y), (280.0, y + 10.0), width);
+        }
+        // A width profile the last path's brush doesn't follow.
+        let last = doc.layers[0].children().unwrap()[4].id;
+        let st = doc.node_mut(last).unwrap().appearance.stroke_mut().unwrap();
+        st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 4.0, 4.0), (1.0, 1.0, 1.0)] });
+        st.brush_uses_width_profile = false;
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        for lost in [writer::BRUSHES, writer::STROKES, writer::LARGE_CANVAS_STYLES] {
+            assert!(!out.warnings.iter().any(|w| w == lost), "large canvas: {large}, {:?}", out.warnings);
+        }
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        let got = vectorcraft_brush::library(&back);
+        assert_eq!(got.len(), lib.len(), "large canvas: {large}");
+        for (g, w) in got.iter().zip(&lib) {
+            let (g, w) = (brush_tree(g), brush_tree(w));
+            assert!(same_tree(&g, &w), "large canvas: {large}, {g:#} for {w:#}");
+        }
+        let alone = back.layers[0].children().unwrap().clone();
+        for (route, art) in [("alone", alone), ("beside its page", read_with_page(&doc).0)] {
+            assert_eq!(art.len(), strokes.len(), "large canvas: {large}, {route}");
+            for ((n, ours), (brush, width)) in art.iter().zip(doc.layers[0].children().unwrap()).zip(strokes) {
+                let what = format!("large canvas: {large}, {route}, {brush} at {width}");
+                assert!(matches!(n.kind, NodeKind::Path { .. }), "{what}: {n:#?}");
+                let st = n.appearance.stroke().unwrap();
+                assert_eq!(st.brush.as_deref(), Some(brush), "{what}");
+                assert!((st.width - width).abs() < 1e-3, "{what}: {}", st.width);
+                let (got, want) = (brushed_bounds(&back, n), brushed_bounds(&doc, ours));
+                let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].map(f64::abs);
+                assert!(off.into_iter().fold(0.0, f64::max) < 0.05, "{what}: {got:?} for {want:?}");
+            }
+        }
+    }
+}
+
+/// A path with a Scatter brush on a large canvas is written as its brush's art with the warning it has on
+/// an ordinary canvas, not the one about art styles at the canvas's scale.
+#[test]
+fn a_scatter_path_on_a_large_canvas_has_the_warning_of_an_ordinary_one() {
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library());
+        brushed(&mut doc, "Spray", (20.0, 50.0), (280.0, 60.0), 1.0);
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "large canvas: {large}, {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::LARGE_CANVAS_STYLES), "large canvas: {large}, {:?}", out.warnings);
+        let names: Vec<String> = vectorcraft_brush::library(&read_back(&doc)).into_iter().map(|b| b.name).collect();
+        assert_eq!(names, ["Nib", "Spray", "Ribbon", "Plain ribbon"], "large canvas: {large}");
+    }
+}
+
+/// A brush used on a layer and in a symbol's art of a large canvas is written once, at its own size: the
+/// path on the layer keeps it, and the symbol's art, written as the brush draws it, is as large as it was.
+#[test]
+fn a_brush_on_a_layer_and_in_a_symbol_of_a_large_canvas_serves_both() {
+    for large in [false, true] {
+        let mut doc = Document::new(300.0, 200.0);
+        vectorcraft_brush::store(&mut doc, &brush_library()[..1]);
+        brushed(&mut doc, "Nib", (20.0, 50.0), (280.0, 60.0), 2.0);
+        let line = shapes::line((0.0, 0.0).into(), (60.0, 10.0).into());
+        let mut mark = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, solid(Color::BLACK), 3.0));
+        mark.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let want = brushed_bounds(&doc, &mark);
+        doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(mark) });
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let back = read_back(&doc);
+        assert_eq!(vectorcraft_brush::library(&back), brush_library()[..1], "large canvas: {large}");
+        let st = back.layers[0].children().unwrap()[0].appearance.stroke().cloned().unwrap();
+        assert_eq!(st.brush.as_deref(), Some("Nib"), "large canvas: {large}");
+        assert!((st.width - 2.0).abs() < 1e-3, "large canvas: {large}, {}", st.width);
+        let art = &back.symbols.iter().find(|s| s.name == "Mark").expect("the symbol").art;
+        let got = art.visual_bounds().unwrap();
+        let off = (got.width() - want.width()).abs().max((got.height() - want.height()).abs());
+        assert!(off < 0.1, "large canvas: {large}, {got:?} for {want:?}");
+    }
+}
+
+/// An empty Brushes panel comes back empty from a large canvas, without a warning.
+#[test]
+fn a_large_canvas_keeps_an_empty_brushes_panel() {
     let mut doc = Document::new(20000.0, 100.0);
     vectorcraft_brush::store(&mut doc, &[]);
     let out = export_ai_editing(&doc, &opts()).unwrap();

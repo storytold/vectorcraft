@@ -293,7 +293,7 @@
 //! large or too small, opacity masks nested too deep, and, on objects written without an art style, live
 //! effects other than geometry effects left out; graphic styles the reader wouldn't read, links to
 //! graphic styles on objects not written with them, brushes the reader wouldn't read back, and, on
-//! a large canvas, every brush and the art styles in symbols and patterns, are left out; art past
+//! a large canvas, the art styles in symbols and patterns, are left out; art past
 //! [`crate::import::MAX_EDITING_OBJECTS`] objects in all (the most the reader reads), counted as the
 //! reader counts them, is left out, and so are copies of the art of symbols, brushes and patterns
 //! (written for an instance, a brushed stroke or a fill that isn't written live) and the copies that
@@ -643,7 +643,6 @@ fn export_held_inner(
     w.template_settings = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
-    w.brushes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.designs_live = designs_live && scale == 1.0;
     w.symbols_ahead = designs_live;

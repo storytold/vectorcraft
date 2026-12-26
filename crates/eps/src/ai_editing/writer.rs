@@ -613,8 +613,6 @@ pub(super) struct Writer<'a> {
     wrap_moved: bool,
     /// The brushes written ([`brushes`]).
     brush_set: brushes::Brushes,
-    /// Brushes may be written; false on a large canvas, where they are left out.
-    pub(super) brushes_live: bool,
     /// Freeform gradients may be written as gradient meshes; false on a large canvas, where they are
     /// their average color.
     pub(super) meshes_live: bool,
@@ -825,7 +823,6 @@ impl<'a> Writer<'a> {
             drawn: 0,
             wrap_moved: false,
             brush_set: brushes::Brushes::default(),
-            brushes_live: true,
             meshes_live: true,
             flat_gradients: false,
             wrote_gradient_art: false,

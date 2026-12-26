@@ -9,6 +9,10 @@
 //! width or height; its end) in a non-printing block before the symbols. Each brush is checked with
 //! the reader's own reading ([`crate::import::read_brush_object`]) before it is written: one the
 //! reader would read as another brush is left out.
+//!
+//! On a large canvas the brushes and their art are written at their own size. A stroke's weight
+//! multiplies its brush's size, and the layers' strokes are written at the canvas's scale, so a
+//! brushed stroke opens at its size, and one brush serves the layers and the art of symbols.
 
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -23,7 +27,7 @@ use super::{Writer, Xy};
 use crate::ai_ops;
 use crate::ps;
 
-pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, brushes past the number or the amount of art one file's brushes can hold, and every brush on a large canvas are left out of the Brushes panel in the editing data for other apps";
+pub(in crate::ai_editing) const BRUSHES: &str = "Pattern and Bristle brushes, Art brushes that don't run their art from left to right, that overlap or whose width follows the pen, Scatter and Art brushes in Hue Shift, brushes whose art or its opacity masks' art holds an empty path or group or more than paths, compound paths and groups with one solid fill and one plain stroke each, or opacity masks on a compound path's members or more than seven deep in one another's art, brushes whose names hold a slash or repeat an earlier brush's name, brushes that would open with other settings, and brushes past the number or the amount of art one file's brushes can hold are left out of the Brushes panel in the editing data for other apps";
 
 /// Most brushes written (the reader's limit).
 const MAX_BRUSHES: usize = 4096;
@@ -384,10 +388,6 @@ impl Writer<'_> {
         self.brush_set.done = true;
         let doc = self.doc;
         let lib = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).clone();
-        if !self.brushes_live {
-            self.brush_set.left_out = !lib.is_empty();
-            return;
-        }
         // A name is taken by a brush written, as the reader takes it by a brush it keeps. A brush after
         // another of its name isn't the one a path of that name is drawn with, so no path is written
         // with it on its stroke.
@@ -627,11 +627,6 @@ impl Writer<'_> {
         }
         if self.brush_set.left_out {
             self.warn(BRUSHES);
-        }
-        // On a large canvas an empty panel is still written: the manager alone, with no art to scale.
-        let empty = self.brushes.as_ref().is_some_and(|l| l.is_empty());
-        if !self.brushes_live && !(stored && empty) {
-            return (String::new(), String::new());
         }
         let art = if sections.is_empty() { String::new() } else { format!("%AI5_Begin_NonPrinting\nNp\n{sections}%AI5_End_NonPrinting--\n") };
         let manager = crate::import::BRUSH_MANAGER;
