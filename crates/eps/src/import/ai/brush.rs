@@ -30,8 +30,9 @@
 //!   the arrays a stroke's variable width has, in a dictionary of the filter's, with `BSWidthSource`
 //!   2: the brush takes its width from them.
 //! - The settings a path gives its brush are the stroke's own where they differ from the brush's
-//!   ([`own_settings`]). A path with settings of its own or a width that varies opens with its brush
-//!   where that draws the path's drawn look ([`as_drawn`]), and keeps its drawn look otherwise.
+//!   ([`own_settings`]). A path with settings of its own, a width that varies or a brush that scales its
+//!   art proportionately opens with its brush where that draws the path's drawn look ([`as_drawn`]), and
+//!   keeps its drawn look otherwise.
 //! - A Scatter, Art or Pattern brush's parameters are fields split by `/`: a number, the art's
 //!   section names (one for Scatter, five for Art and Pattern, empty where there is none, each
 //!   after a space for Art and Pattern), more fields, and last 15 numbers. Older files write
@@ -76,7 +77,7 @@ use std::sync::Arc;
 
 use kurbo::Affine;
 use serde_json::{Map, Value, json};
-use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
+use vectorcraft_brush::{ART_SCALE, ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
 use vectorcraft_brush::{marks_a_point, points_alone, strokes_draw};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, StrokeLayer};
@@ -566,17 +567,16 @@ pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, 
 /// those that differ from the brush's, none when it draws with the brush's own. `None` when no stroke
 /// draws the brush so: its drawn look stays.
 ///
-/// A Calligraphic stroke's values must be within the brush's ranges. An Art stroke has a width, flips
-/// and a colorization of its own. Its settings must be ones the brush would open with
-/// ([`art_options`], [`opens_live`]), and its scale and guides, along the path, the brush's: a stroke
-/// has none of its own. The lowest and highest width (the width is fixed) and the guides' lengths
-/// without Stretch Between Guides don't draw, so they may differ. `art`: [`note_art`].
+/// A Calligraphic stroke's values must be within the brush's ranges. An Art stroke has a width, flips,
+/// a colorization and a scale with its guides of its own ([`own_scale`]). Its settings must be ones the
+/// brush would open with ([`art_options`], [`guides_fit`]). The lowest and highest width (the width is
+/// fixed) and the guides' lengths without Stretch Between Guides don't draw, so they may differ.
+/// `art`: [`note_art`].
 ///
 /// A path with settings of its own opens with them only where the brush draws its drawn look
 /// ([`as_drawn`]). In Tints and Shades, the look must have the brush's colors too
 /// ([`drawn_paints`]), which `read::ops`' `shaded_as_look` checks.
 pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashMap<String, BrushArt>) -> Option<Map<String, Value>> {
-    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0);
     let mut own = Map::new();
     match (&draft.kind, settings) {
         (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
@@ -605,12 +605,11 @@ pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashM
         (DraftKind::Art { settings: Some(d), art: name, .. }, PathBrush::Art(s)) => {
             let options = art_options(s)?;
             let length = art.get(name).and_then(|a| a.length)?;
-            // The guides match as lengths and as fractions of the art's length, so they differ
-            // neither on short art nor near the ends of long art.
-            let (was, is) = (guide_lengths(d), guide_lengths(s));
-            let guided = [(was.0, is.0), (was.1, is.1)].iter().all(|(a, b)| close(*a, *b) && close(a / length, b / length));
-            if d[10] != s[10] || !guided || !opens_live(d, length) || !opens_live(s, length) {
+            if !guides_fit(s, length) {
                 return None;
+            }
+            if let Some(scale) = own_scale(d, s, options.scale, length) {
+                own.insert(ART_SCALE.into(), json!(scale));
             }
             if !close(d[1], s[1]) {
                 own.insert("width".into(), json!(options.width));
@@ -631,6 +630,33 @@ pub(super) fn own_settings(draft: &BrushDraft, settings: &PathBrush, art: &HashM
     Some(own)
 }
 
+/// Is the setting `b` of a path the brush's `a`, as files round them?
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// The scale an Art stroke with settings `s` has of its own on art of length `length`: `scale`, which
+/// [`art_options`] gives `s`, with its guides ([`guides`]) as the art runs along the path. `None` when
+/// the brush's settings `d` have the same scale and guides that fit. When the brush's guides don't
+/// fit, the stroke has its own scale so it is checked against its drawn look. Each guide must match
+/// as a length and as a fraction of the art's length. The two guides' moves together must be at
+/// most 0.1% of the shorter span of art between the guides. If that span is zero or negative, only
+/// unchanged guides match, and the brush's guides must still fit.
+fn own_scale(d: &ArtSettings, s: &ArtSettings, scale: ArtScale, length: f64) -> Option<ArtScale> {
+    let (was, is) = (guide_lengths(d), guide_lengths(s));
+    let between = (length - was.0 - was.1).min(length - is.0 - is.1);
+    let pairs = [(was.0, is.0), (was.1, is.1)];
+    let moved: f64 = pairs.into_iter().map(|(a, b)| (a - b).abs()).sum();
+    let guided = pairs.into_iter().all(|(a, b)| close(a, b) && close(a / length, b / length));
+    if d[6] == s[6] && d[10] == s[10] && guided && moved <= 1e-3 * between.max(0.0) && guides_fit(d, length) {
+        return None;
+    }
+    match scale {
+        ArtScale::BetweenGuides { .. } => guides(s, length).map(|(start, end)| ArtScale::BetweenGuides { start, end }),
+        ArtScale::Stretch | ArtScale::Proportional => Some(scale),
+    }
+}
+
 /// The lengths of the art before and after the guides of Art brush settings `s`, as the art runs along
 /// the path (the settings measure it before it is flipped along the path): 0 without Stretch Between
 /// Guides.
@@ -642,11 +668,20 @@ fn guide_lengths(s: &ArtSettings) -> (f64, f64) {
     }
 }
 
-/// Does stroke `s` draw with a brush at settings of its own ([`own_settings`]) or at a width that
-/// varies along the path? A path with such a stroke opens with it only where the brush draws the
-/// path's drawn look ([`as_drawn`]).
-pub(super) fn drawn_apart(s: &StrokeLayer) -> bool {
-    s.brush.is_some() && (!s.brush_options.is_empty() || (s.brush_uses_width_profile && s.profile.is_some()))
+/// Does stroke `s` draw with a brush at settings of its own ([`own_settings`]), at a width that varies
+/// along the path, or with a brush that scales its art proportionately ([`proportional`]), whose size
+/// at the stroke's weight is VectorCraft's own? A path with such a stroke opens with it only where the
+/// brush draws the path's drawn look ([`as_drawn`]). `brush` gives a brush by its name.
+pub(super) fn drawn_apart<'a>(s: &StrokeLayer, brush: impl Fn(&str) -> Option<&'a BrushDraft>) -> bool {
+    let Some(name) = s.brush.as_deref() else { return false };
+    let varies = s.brush_uses_width_profile && s.profile.is_some();
+    let scales = || matches!(brush(name).map(|d| &d.kind), Some(DraftKind::Art { settings: Some(d), .. }) if proportional(d));
+    !s.brush_options.is_empty() || varies || scales()
+}
+
+/// Do Art brush settings `s` scale the art proportionately?
+fn proportional(s: &ArtSettings) -> bool {
+    s[6] == 1.0
 }
 
 /// The most paths one import draws with their brushes to check them against their drawn looks
@@ -842,17 +877,9 @@ fn guides(s: &ArtSettings, length: f64) -> Option<(f64, f64)> {
 }
 
 /// Do Art brush settings `s` draw art of length `length`: no Stretch Between Guides, or guides with
-/// art between them?
+/// art between them? A path with other guides keeps its drawn look.
 fn guides_fit(s: &ArtSettings, length: f64) -> bool {
     s[10] == 0.0 || guides(s, length).is_some()
-}
-
-/// Does a path with Art brush settings `s` and art of length `length` open with the brush on its
-/// stroke, its colors in Tints and Shades apart ([`shades_compare`])? Its guides must fit
-/// ([`guides_fit`]). Scale Proportionately keeps the drawn look: VectorCraft's Art brush sizes
-/// proportional art by the path's length and not by the stroke's weight.
-fn opens_live(s: &ArtSettings, length: f64) -> bool {
-    s[6] == 0.0 && guides_fit(s, length)
 }
 
 /// For writers: does the reader compare the colors of a path with settings `s` and the art section
@@ -1433,11 +1460,11 @@ pub(crate) const MANAGER_NAME: &str = MANAGER;
 pub(crate) struct BrushRead {
     /// The brush the Brushes panel gets.
     pub brush: Brush,
-    /// A path whose art style names the brush, at the brush's own settings, opens with the brush on
+    /// A path whose art style names the brush, at the brush's own settings, can open with the brush on
     /// its stroke: a Calligraphic brush, or an Art brush whose art an Art brush draws as the file
     /// does ([`art_bends`]) and whose settings VectorCraft draws as the file does ([`art_options`],
-    /// with guides that leave art between them and without Scale Proportionately: [`opens_live`]).
-    /// For a brush in Tints and Shades, [`BrushesRead::style_reads`] also counts what each path
+    /// with guides that leave art between them: [`guides_fit`]). For a brush in Tints and Shades or one
+    /// that scales its art proportionately, [`BrushesRead::style_reads`] also counts what each path
     /// written with it takes to compare; nothing is collected here for a brush no path has.
     pub live: bool,
 }
@@ -1457,7 +1484,7 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
     let live = kept_noted(&drafts, &[], &art).first().copied().unwrap_or(false)
         && match &drafts[0].kind {
             DraftKind::Calligraphic(_) => true,
-            DraftKind::Art { settings: Some(s), art: name, .. } => art.get(name).and_then(|a| a.length).is_some_and(|length| opens_live(s, length)),
+            DraftKind::Art { settings: Some(s), art: name, .. } => art.get(name).and_then(|a| a.length).is_some_and(|length| guides_fit(s, length)),
             _ => false,
         };
     let [draft] = drafts;
@@ -1566,7 +1593,8 @@ impl BrushesRead {
         for item in &st.items {
             let StyleItem::Stroke { brush: Some((name, settings)), profile, .. } = item else { continue };
             let own = own_settings(self.draft(name)?, settings, &self.art)?;
-            let apart = !own.is_empty() || profile.is_some();
+            let scales = matches!(settings, PathBrush::Art(s) if proportional(s));
+            let apart = !own.is_empty() || profile.is_some() || scales;
             if !st.effects.is_empty() && (apart || matches!(settings, PathBrush::Art(_))) {
                 return None;
             }

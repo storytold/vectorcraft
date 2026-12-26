@@ -949,8 +949,8 @@ impl<'a> Reader<'a> {
         // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
         // width array, whose widths between its points are VectorCraft's own, takes one of the same
         // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]). A stroke
-        // with a brush at settings of its own or a width that varies is compared as its brush's pieces,
-        // within checks of its own ([`super::super::brush::ChecksLeft`]).
+        // with a brush at settings of its own, a width that varies or art scaled proportionately is
+        // compared as its brush's pieces, within checks of its own ([`super::super::brush::ChecksLeft`]).
         let mut dashed = None;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
@@ -981,7 +981,7 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if brushes_apart(&ap) => {
+            Some(ap) if brushes_apart(&ap, |name| paints.brush(name)) => {
                 let brush = |name: &str| kept_brush(&self.brush_drafts, &self.brushes_kept.kept, name);
                 let sources = (&self.brush_art, &self.brushes_kept.art);
                 let layer = self.doc.alloc_id();
@@ -1660,10 +1660,10 @@ fn look_alike(
     crate::import::ai::envelope::warped_alike(&live, &plain, varied, layer, shared, pages, spent)
 }
 
-/// Does `appearance` stroke with a brush at settings of the stroke's own or a width that varies
-/// ([`crate::import::ai::brush::drawn_apart`])?
-fn brushes_apart(appearance: &Appearance) -> bool {
-    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if super::super::brush::drawn_apart(s)))
+/// Does `appearance` stroke with a brush at settings of the stroke's own, at a width that varies or
+/// with art scaled proportionately ([`crate::import::ai::brush::drawn_apart`], which takes `brush`)?
+fn brushes_apart<'a>(appearance: &Appearance, brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if super::super::brush::drawn_apart(s, &brush)))
 }
 
 /// `object` as it draws with `appearance` ([`crate::import::ai::brush::as_drawn`], which takes `brush`

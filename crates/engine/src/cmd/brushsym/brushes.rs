@@ -637,6 +637,7 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
     if first.kind.stroke_option_keys().is_empty() {
         return Err(bad(C, "a bristle brush has no options of its own on a path"));
     }
+    first.kind.check_stroke_options_set(&params).map_err(|e| bad(C, e))?;
     let takes_profile = first.kind.takes_width_profile();
     if profile_source.is_some() && !takes_profile {
         return Err(bad(C, "this brush does not take width profiles"));
@@ -651,9 +652,8 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
     let out: Vec<NodeId> = ids.iter().copied().filter(|id| strokes.iter().any(|(s, ..)| s == id)).collect();
     // Without params or reset the settings are only given: nothing is normalized or changed.
     if !reset && params.is_empty() && profile_source.is_none() {
-        let keys = first.kind.stroke_option_keys();
         let own: serde_json::Map<String, Value> =
-            strokes[0].3.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+            strokes[0].3.iter().filter(|(k, _)| first.kind.holds_stroke_option(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         return Ok(
             json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_has_profile && first_profile_source, "canUseWidthProfile": can_use_profile, "canStopUsingWidthProfile": can_stop_using_profile, "mixedWidthProfileSource": mixed_profile_source }),
         );
@@ -667,9 +667,8 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             serde_json::Map::new()
         } else {
             // Settings saved for another type of brush are left out.
-            let keys = b.kind.stroke_option_keys();
             let mut merged: serde_json::Map<String, Value> =
-                own.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+                own.iter().filter(|(k, _)| b.kind.holds_stroke_option(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
             let was = merged.clone();
             // A colorization object changes only the fields it gives, and a null item of an
             // array keeps the stroke's own item (else the brush's).
@@ -687,7 +686,10 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             }
             keep_drawn_modes(b, &was, &params, &mut merged);
             keep_second_value(b, &was, &params, &mut merged);
-            b.stroke_options_that_differ(&merged).map_err(|e| bad(C, e))?
+            let mut next = b.stroke_options_that_differ(&merged).map_err(|e| bad(C, e))?;
+            // An art scale of the stroke's own isn't set here: it stays, also where it is the brush's.
+            next.extend(was.get(brush::ART_SCALE).map(|scale| (brush::ART_SCALE.to_string(), scale.clone())));
+            next
         };
         let use_profile = if reset { false } else { profile_source.unwrap_or(*uses_profile) };
         active_profiles += usize::from(takes_profile && use_profile && *has_profile);

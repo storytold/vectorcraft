@@ -14574,8 +14574,7 @@ fn brushed_paths_are_read_back_brushed() {
 
 /// Art brushes at another width, flipped along or across, scaled proportionately or stretched
 /// between guides (flipped along too, or at guides the written numbers round) are written with those
-/// options, and a path with each comes back as the path with the brush on its stroke, except Scale
-/// Proportionately's, which is written as its brush's art.
+/// options, and a path with each comes back as the path with the brush on its stroke.
 #[test]
 fn art_brushes_with_options_are_read_back_with_them() {
     use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
@@ -14615,10 +14614,6 @@ fn art_brushes_with_options_are_read_back_with_them() {
         }
     }
     for (n, b) in back.layers[0].children().unwrap().iter().zip(&lib) {
-        if b.name == "Proportional" {
-            assert!(matches!(n.kind, NodeKind::Group { .. }), "{}: the brush's art: {n:#?}", b.name);
-            continue;
-        }
         assert!(matches!(n.kind, NodeKind::Path { .. }), "{}: {n:#?}", b.name);
         assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some(b.name.as_str()));
     }
@@ -14845,6 +14840,38 @@ fn own_settings_line(
     let art = back.layers[0].children().unwrap();
     assert_eq!(art.len(), 1);
     (art[0].clone(), out.warnings.iter().any(|w| w == writer::STROKES))
+}
+
+/// A path that scales its Art brush in another way than the brush does, or between guides of its own,
+/// comes back with the brush and that scale, as does one at a proportional brush's own settings in a
+/// thicker stroke. One between guides that leave no art between them is written as the brush's art.
+#[test]
+fn paths_with_their_own_art_scale_are_read_back_with_it() {
+    use serde_json::json;
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind};
+    let kind = |scale: ArtScale| BrushKind::Art(ArtBrush { art: brush_art_node(), scale, ..ArtBrush::default() });
+    let brush = |scale: ArtScale| Brush { name: "Ribbon".into(), kind: kind(scale) };
+    let guided = ArtScale::BetweenGuides { start: 0.25, end: 0.5 };
+    let guides = |start: f64, end: f64| json!({"mode": "betweenGuides", "start": start, "end": end});
+    let board = Rect::new(0.0, 0.0, 300.0, 200.0);
+    let cases = [
+        ("guides", ArtScale::Stretch, json!({"art_scale": guides(0.25, 0.5)})),
+        ("guides, flipped along", ArtScale::Stretch, json!({"art_scale": guides(0.25, 0.5), "flip_along": true})),
+        ("other guides", guided, json!({"art_scale": guides(0.0, 0.75)})),
+        ("in proportion", ArtScale::Stretch, json!({"art_scale": {"mode": "proportional"}})),
+        ("stretched, the brush between guides", guided, json!({"art_scale": {"mode": "stretch"}})),
+        ("stretched, the brush in proportion", ArtScale::Proportional, json!({"art_scale": {"mode": "stretch"}})),
+        ("the brush's proportions", ArtScale::Proportional, json!({})),
+    ];
+    for (why, scale, options) in cases {
+        let (n, warned) = own_settings_line(board, &brush(scale), &options, &|_, line| line.appearance.stroke_mut().unwrap().width = 1.5);
+        assert!(!warned, "{why}");
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), st.width, serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), 1.5, options), "{why}");
+    }
+    let (n, warned) = own_settings_line(board, &brush(ArtScale::Stretch), &json!({"art_scale": guides(0.5, 0.5)}), &|_, _| {});
+    assert!(matches!(n.kind, NodeKind::Group { .. }) && warned, "{n:#?}");
 }
 
 /// A path with brush settings of its own and an opacity mask comes back with both.

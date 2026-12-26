@@ -14817,7 +14817,8 @@ fn ribbon_with(changes: &[(usize, &str)]) -> (String, String) {
 /// fixed), flipped along or across, and Stretch Between Guides, whose guides come in as fractions of
 /// the art as it runs along the path (measured before it is flipped along it, so a flip along swaps
 /// them). Lengths without Stretch Between Guides aren't guides. A brush that scales its art
-/// proportionately comes into the panel with that option, and its path keeps its drawn look.
+/// proportionately comes into the panel with that option, and its path keeps a drawn look that the
+/// brush doesn't draw.
 #[test]
 fn an_art_brush_with_options_comes_in_brushed_with_them() {
     use vectorcraft_brush::{ArtBrush, ArtScale, Colorization};
@@ -15607,11 +15608,123 @@ fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_lo
             assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, {state}: {n:#?}");
         }
     }
-    // Guides elsewhere than the brush's are no setting of a stroke.
-    let (_, style) = ribbon_with(&[(10, "1"), (11, "5"), (12, "10")]);
-    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+}
+
+/// A path that scales its Art brush in another way than the brush does, or between guides of its own,
+/// opens with that scale where the brush then draws its look, and keeps the look where it is drawn at the
+/// brush's scale. Its guides come in as fractions of the art as it runs along the path.
+#[test]
+fn a_path_with_its_own_art_scale_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let guides = |start: f64, end: f64| json!({"mode": "betweenGuides", "start": start, "end": end});
+    let guided = [(10, "1"), (11, "10"), (12, "20")];
+    let cases = [
+        ("guides", vec![], guided.to_vec(), json!({"art_scale": guides(0.25, 0.5)})),
+        ("guides, flipped along", vec![], [&guided[..], &[(4, "1")]].concat(), json!({"art_scale": guides(0.5, 0.75), "flip_along": true})),
+        ("other guides than the brush's", guided.to_vec(), vec![(10, "1"), (12, "20")], json!({"art_scale": guides(0.0, 0.5)})),
+        ("its proportions kept", vec![], vec![(6, "1")], json!({"art_scale": {"mode": "proportional"}})),
+        ("stretched, the brush between guides", guided.to_vec(), vec![], json!({"art_scale": {"mode": "stretch"}})),
+        ("stretched, the brush in proportion", vec![(6, "1")], vec![], json!({"art_scale": {"mode": "stretch"}})),
+    ];
+    for (why, brush, path, own) in cases {
+        let ((def, _), (_, style)) = (ribbon_with(&brush), ribbon_with(&path));
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &own, None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own), "{why}");
+        assert_eq!(checks, 1, "{why}");
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}, drawn at the brush's scale: {n:#?}");
+        assert_eq!(checks, 1, "{why}, drawn at the brush's scale");
+    }
+    // Settings no Art brush draws aren't a path's own either.
+    let (def, _) = ribbon_with(&[]);
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    for (why, path) in [
+        ("guides that leave no art between them", vec![(10, "1"), (11, "25"), (12, "20")]),
+        ("a guide before the art", vec![(10, "1"), (11, "-5"), (12, "10")]),
+        ("in proportion and between guides", vec![(6, "1"), (10, "1"), (11, "10"), (12, "20")]),
+        ("a scale of another value", vec![(6, "2")]),
+    ] {
+        let (n, checks) = brushed_as(&def, &ribbon_with(&path).1, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// A path with usable scale settings can open with a brush whose saved guides leave no art between them.
+#[test]
+fn a_path_can_override_unfit_art_brush_guides() {
+    use serde_json::{Value, json};
+    let (def, brush_style) = ribbon_with(&[(10, "1"), (11, "25"), (12, "20")]);
+    let full_span_style = ribbon_with(&[(10, "1")]).1;
+    let cases = [
+        (ribbon_with(&[(10, "1"), (11, "10"), (12, "20")]).1, json!({"art_scale": {"mode": "betweenGuides", "start": 0.25, "end": 0.5}})),
+        (ribbon_with(&[]).1, json!({"art_scale": {"mode": "stretch"}})),
+        (ribbon_with(&[(6, "1")]).1, json!({"art_scale": {"mode": "proportional"}})),
+        (full_span_style.clone(), json!({"art_scale": {"mode": "betweenGuides", "start": 0.0, "end": 1.0}})),
+    ];
+    for (style, own) in cases {
+        let look = drawn_with(&def, "Ribbon", &own, None);
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{own}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!(checks, 1, "{own}");
+        assert_eq!((st.brush.as_deref(), Value::Object(st.brush_options.clone())), (Some("Ribbon"), own));
+    }
+    let look = drawn_with(&def, "Ribbon", &json!({"art_scale": {"mode": "proportional"}}), None);
+    let (n, checks) = brushed_as(&def, &full_span_style, &look);
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &brush_style, &look);
     assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
     assert_eq!(checks, 0);
+}
+
+/// A path keeps its own guides if either moves too far relative to the shorter span of art between
+/// the guides. This also applies when both guides move together and the span stays the same.
+#[test]
+fn a_paths_own_guides_near_the_brushs_count_by_the_art_between_them() {
+    use serde_json::json;
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.97")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 0.5, "end": 1.0 - 19.98 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    let def = ribbon_with(&[(10, "1"), (11, "20"), (12, "19.98")]).0;
+    let own = json!({"art_scale": {"mode": "betweenGuides", "start": 20.01 / 40.0, "end": 1.0 - 19.97 / 40.0}});
+    let look = drawn_with(&def, "Ribbon", &own, None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "20.01"), (12, "19.97")]).1, &look);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone()), checks), (Some("Ribbon"), own, 1));
+
+    // The same move away from guides that are far apart is within what files round to.
+    let def = ribbon_with(&[(10, "1"), (11, "2"), (12, "19.97")]).0;
+    let look = drawn_with(&def, "Ribbon", &json!({}), None);
+    let (n, checks) = brushed_as(&def, &ribbon_with(&[(10, "1"), (11, "2"), (12, "19.98")]).1, &look);
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 0));
+}
+
+/// A path whose Art brush scales its art proportionately, at the brush's own settings, opens with the
+/// brush where that draws its look, and keeps the look where the art is stretched.
+#[test]
+fn a_path_with_a_proportional_art_brush_opens_with_it_where_it_draws_its_look() {
+    use serde_json::json;
+    let (def, style) = ribbon_with(&[(6, "1")]);
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    let st = n.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.brush_options.len(), checks), (Some("Ribbon"), 0, 1));
+    let stretched = ribbon_with(&[]).0;
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&stretched, "Ribbon", &json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
 }
 
 /// Array `key` of a filter, holding `values`.

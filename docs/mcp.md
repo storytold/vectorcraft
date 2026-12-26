@@ -8704,7 +8704,9 @@ already walks Image Trace. Short agent entry points:
   (counter-clockwise), `modes`,
   `rotation_relative_to_path`, `colorization`, `hue_jitter`, `saturation_jitter` and `brightness_jitter`; art `width`, `width_mode`, `width_max`, `flip_along`, `flip_across`,
   `overlap` and `colorization`; pattern `scale`, `scale_mode`, `scale_max`, `spacing`, `fit`, `flip_along`,
-  `flip_across` and `colorization`.
+  `flip_across` and `colorization`. A path opened from a `.ai` file can also have a scale or guides of its own for its
+  Art brush: the reply's `options` give it as `art_scale` (the form of the brush's `scale`), `params` does not take it,
+  and `reset` clears it.
   For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.

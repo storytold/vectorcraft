@@ -233,9 +233,9 @@ private editing data. VectorCraft:
   brushes,
   Pattern and Bristle brushes among them, and brushes past the number or the art VectorCraft's reader reads are left
   out with a warning; no brush is written on a large canvas. A path or compound path with a Calligraphic brush, or
-  with an Art brush whose art bends along the path and that doesn't scale its art proportionately, keeps the brush
-  on its stroke, with the settings the stroke gives the brush and the width profile an Art brush follows, for as
-  many such paths as one file's reading checks (256); a path whose own Calligraphic settings vary at random or
+  with an Art brush whose art bends along the path, keeps the brush
+  on its stroke, with the settings the stroke gives the brush (an Art brush's scale and guides among them) and the
+  width profile an Art brush follows, for as many such paths as one file's reading checks (256); a path whose own Calligraphic settings vary at random or
   whose stroke is too thin for that check, and other brushed strokes, are
   written as their brush's art. A document that uses a new document's brushes writes none until a path keeps one on
   its stroke; then the brushes are written, and the file opens without the new document's Pattern and Bristle
