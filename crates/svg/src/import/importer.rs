@@ -553,7 +553,7 @@ impl Importer {
         let mut n = self.named(g.id(), NodeKind::SymbolInstance { symbol: name, xf })?;
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
-        n.isolate = g.isolate();
+        n.isolate = g.isolate() || self.limits_blending(g);
         n.extras_mut().mask = mask;
         Some(n)
     }
@@ -912,12 +912,17 @@ impl Importer {
         if art.is_empty() {
             return;
         }
-        let blends = |art: &[Arc<Node>]| Node::children_blend(art, &mut |n| n.blends_through());
-        // With nothing that blends in the layer, its isolation changes nothing.
         let isolate = std::mem::take(&mut l.isolate);
-        let limits = isolate && l.children().is_some_and(|own| blends(own));
-        // Under the layer's own art, `art` would be what that blends with.
-        let apart = limits && (index == 0 || blends(&art));
+        let (own_blends, art_blends) = if isolate {
+            let symbols = self.doc.symbol_boxes();
+            let blends = |art: &[Arc<Node>]| Node::children_blend(art, &mut |n| n.blends_through_in(&symbols));
+            (l.children().is_some_and(|own| blends(own)), blends(&art))
+        } else {
+            (false, false)
+        };
+        // With nothing that blends in the layer, its isolation changes nothing. Under the layer's own
+        // art, `art` would be what that blends with.
+        let apart = own_blends && (index == 0 || art_blends);
         if let NodeKind::Layer { children, clip, .. } = &mut l.kind
             && (*clip || apart)
         {
@@ -930,7 +935,7 @@ impl Importer {
             }
             children.extend(guides);
         } else {
-            l.isolate = isolate && !blends(&art);
+            l.isolate = isolate && !art_blends;
         }
         if let Some(ch) = l.children_mut() {
             let i = index.min(Node::guide_run_start(ch));
