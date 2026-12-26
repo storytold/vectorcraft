@@ -75,6 +75,15 @@ pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
     h.finish()
 }
 
+/// Whether `n` is a CMYK image `doc` shows through the CMYK profile its file embeds, when that one
+/// is usable: an RGB document does with [`vectorcraft_doc::NodeExtras::embedded_profile`], and a
+/// CMYK document draws every image's inks through its own profile. For [`cmyk_rgba`].
+pub fn shows_embedded_profile(doc: &Document, n: &Node) -> bool {
+    n.extras().embedded_profile
+        && doc.color_mode != vectorcraft_doc::ColorMode::Cmyk
+        && matches!(&n.kind, NodeKind::Image(im) if doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_cmyk))
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing), with its warnings.
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>, frame::FxArtWarnings);

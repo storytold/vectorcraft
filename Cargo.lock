@@ -9536,6 +9536,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
+ "vectorcraft-render",
  "vectorcraft-text",
  "web-time",
 ]
@@ -10178,6 +10179,7 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
+ "vectorcraft-render",
  "vectorcraft-text",
 ]
 
