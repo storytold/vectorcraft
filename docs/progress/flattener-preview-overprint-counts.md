@@ -1,0 +1,1 @@
+Flattener Preview counts an object, group or layer that only loses overprints in `allAffected` where one of those overprints shows: the fill or stroke is visible, has a paint and an opacity above 0%, and reaches art. A top layer that holds only a hidden clipping path is counted when its own fill or stroke loses an overprint in the area of that path.

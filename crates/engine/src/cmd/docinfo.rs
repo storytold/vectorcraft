@@ -626,7 +626,7 @@ fn painted_runs<'a>(d: &Document, spots: &HashSet<&str>, n: &'a Node) -> Option<
 
 /// The runs of type `t` that its layout draws: those with a glyph outline (list markers and ruby
 /// included) or an underline or strikethrough bar, laid out as the renderer lays it out.
-fn drawn_runs(d: &Document, t: &vectorcraft_doc::TextObject) -> BTreeSet<usize> {
+pub(super) fn drawn_runs(d: &Document, t: &vectorcraft_doc::TextObject) -> BTreeSet<usize> {
     let db = vectorcraft_text::FontDb::global();
     let resolved = d.inline_resolved(t);
     let lay = vectorcraft_text::layout(db, &resolved);

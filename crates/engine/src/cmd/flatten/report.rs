@@ -7,9 +7,9 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use super::analysis::{has_effects, painted};
 use super::apply::{
-    Plan, apply_with_repeat_placement, flattens_own_look, group_clip_layers, group_flattened_layers, holds_visible_objects, knocks_out_nothing,
-    needs_selected_repeat_placement, normalize_own_transparency, opaque, overprints, place_selected_repeat_sources, plan, plan_placed_sources,
-    see_through_clip_layers, stroked,
+    OverprintReport, Plan, apply_with_repeat_placement, drops_shown_overprint, flattens_own_look, group_clip_layers, group_flattened_layers,
+    holds_visible_objects, knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque, place_selected_repeat_sources,
+    plan, plan_placed_sources, see_through_clip_layers, stroked,
 };
 use super::files::Files;
 use super::options::FlattenOptions;
@@ -143,10 +143,11 @@ fn holds_painted_art<'a>(n: &'a Node, symbols: &SymbolBoxes<'a>, known: &mut Has
 /// ([`flattens_own_look`]) into such groups, those of objects that do not overlap apart: a layer whose
 /// Isolate Blending or Knockout Group can change how its art looks, and one with effects that only
 /// reshape it. The art of a layer moves too when `o` drops the overprint of a fill or stroke of the
-/// layer itself that paints. A layer with transparency of its own ([`composites`]) stays as it is, and so
-/// does one without a targeted object unless it has a targeted clipping path and loses an overprint
-/// of its own. Knockout Group that does not change the art of its layer is turned off. In `targets`,
-/// the groups take the place of the objects in them. → those groups.
+/// layer itself where that shows ([`drops_shown_overprint`]). A layer with transparency of its own
+/// ([`composites`]) stays as it is, and so does one without a targeted object unless it loses an overprint
+/// of its own inside a clipping path that is targeted or hidden. Knockout Group that does not change the
+/// art of its layer is turned off. In `targets`, the groups take the place of the objects in them. →
+/// those groups.
 fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &FlattenOptions) -> HashMap<NodeId, LayerGroup> {
     let brushes = BrushLookup::default();
     let mut objects: HashSet<NodeId> = targets.roots.iter().copied().collect();
@@ -158,14 +159,12 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
         if composites(layer) {
             continue;
         }
-        let drops_overprint = !o.preserve_overprints
-            && layer.visible
-            && !layer.is_template()
-            && layer.appearance.items.iter().any(|i| i.overprint() && effects::paints(i))
-            && holds_painted_art(layer, &art.symbol_boxes(), &mut HashMap::new());
+        let drops_overprint = layer.visible && !layer.is_template() && drops_shown_overprint(art, layer, o);
         if !layer.children().into_iter().flatten().any(|c| objects.contains(&c.id)) {
+            // A hidden clipping path is not a target, but the layer's own fills and strokes paint inside it.
+            let paints_clip = |clip: &Node| targets.clip_layers.contains(&layer.id) || (!clip.visible && all_art_targeted(layer, &objects));
             let clip = layer.children().and_then(|c| c.first());
-            let Some(clip) = clip.filter(|_| drops_overprint && targets.clip_layers.contains(&layer.id) && paints(art, layer)) else {
+            let Some(clip) = clip.filter(|clip| drops_overprint && layer.clips() && paints_clip(clip)) else {
                 continue;
             };
             // The clipping path stands for the group that carries the layer's paint.
@@ -215,7 +214,7 @@ fn group_layer_looks(art: &mut Cow<'_, Document>, targets: &mut Targets, o: &Fla
         let group = groups.entry(g.id).or_insert_with(|| {
             roots.push(g.id);
             paths.insert(g.id, path);
-            let whole = g.clips() || (!o.preserve_overprints && overprints(g));
+            let whole = g.clips() || drops_shown_overprint(art, g, o);
             let only_member = if whole {
                 None
             } else {
@@ -236,7 +235,7 @@ pub(super) struct LayerGroup {
     /// The layer of the live document whose look it has.
     layer: NodeId,
     /// The ID of the group's only non-guide child, if that child is flattened, the group has
-    /// no clipping path, and its overprints are preserved or absent. Otherwise the group is reported
+    /// no clipping path, and it loses no overprint of its own that shows. Otherwise the group is reported
     /// under the layer's ID.
     only_member: Option<NodeId>,
     /// The objects in it that are flattened, in paint order.
@@ -295,8 +294,24 @@ pub(super) fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
     let clipped_by = |id: NodeId| {
         d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
     };
-    // Whether all the visible art in `n` is a target, itself or in a sublayer that is one, on layers
-    // that print alike. Guides are not art, and a hidden sublayer is kept whole.
+    let mut out = Targets { roots: vec![], clip_layers: vec![] };
+    for id in roots.into_iter().filter(|id| targets.contains(id)) {
+        let Some(holder) = clipped_by(id) else {
+            out.roots.push(id);
+            continue;
+        };
+        if all_art_targeted(holder, &targets) {
+            out.clip_layers.push(holder.id);
+        }
+    }
+    out
+}
+
+/// Whether `n` is a layer whose visible art is all among `targets`, itself or in a sublayer that is one,
+/// on layers that print alike, and that holds nothing locked. Guides are not art, and a hidden sublayer
+/// is kept whole. Locked objects are left alone, hidden ones and guide paths too, which would move out
+/// of their containers.
+fn all_art_targeted(n: &Node, targets: &HashSet<NodeId>) -> bool {
     fn all_targets(n: &Node, prints: bool, held: bool, targets: &HashSet<NodeId>) -> bool {
         let held = held || targets.contains(&n.id);
         match &n.kind {
@@ -307,27 +322,11 @@ pub(super) fn flattenable(d: &Document, roots: Vec<NodeId>) -> Targets {
             _ => held,
         }
     }
-    // Locked objects are left alone, hidden ones and guide paths too, which would move out of their
-    // containers.
-    let holds_locked = |n: &Node| {
-        let mut locked = false;
-        n.walk(&mut |c| locked |= c.locked && !c.is_ruler_guide());
-        locked
-    };
-    let mut out = Targets { roots: vec![], clip_layers: vec![] };
-    for id in roots.into_iter().filter(|id| targets.contains(id)) {
-        let Some(holder) = clipped_by(id) else {
-            out.roots.push(id);
-            continue;
-        };
-        if let NodeKind::Layer { children, printable, .. } = &holder.kind
-            && children.iter().all(|c| all_targets(c, *printable, false, &targets))
-            && !holds_locked(holder)
-        {
-            out.clip_layers.push(holder.id);
-        }
-    }
-    out
+
+    let NodeKind::Layer { children, printable, .. } = &n.kind else { return false };
+    let mut locked = false;
+    n.walk(&mut |c| locked |= c.locked && !c.is_ruler_guide());
+    !locked && children.iter().all(|c| all_targets(c, *printable, false, targets))
 }
 
 // ---------- preview ----------
@@ -698,7 +697,8 @@ fn report_plan(doc: &Document, plan: &Plan) -> FlattenReport {
             r.rasterized.push(a.outline());
         }
     }
-    for k in plan.work.iter().filter(|k| k.changes) {
+    let mut overprints = OverprintReport::new(doc);
+    for k in plan.work.iter().filter(|k| k.changes_look(&mut overprints)) {
         r.affected.push(k.id);
         r.text.extend(&k.shown_text);
         r.strokes.extend(&k.shown_strokes);

@@ -812,19 +812,24 @@ fn a_preview_counts_what_the_options_change_on_an_isolated_layer_itself() {
     }
 }
 
-/// Discarding the overprint of a layer's own fill affects the layer even when it has only one child.
+/// Discarding the overprint of a layer's own fill affects the layer even when it has only one child, a
+/// group with a symbol instance, which the fill does not paint, and a square, which it does.
 #[test]
 fn a_preview_counts_an_isolated_layer_with_one_child_when_its_own_overprint_is_discarded() {
     use vectorcraft_doc::{Appearance, Symbol};
     let _settings = settings_lock();
     let mut s = session();
     let square = NodeId(rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000"));
+    let beside = rect(&mut s, 60.0, 20.0, 60.0, 60.0, "#0080ff");
+    run(&mut s, "select.set", json!({"ids": [square.0, beside]}));
+    run(&mut s, "object.group", json!({}));
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let mut art = doc.node(square).unwrap().clone();
     art.id = doc.alloc_id();
     doc.symbols.push(Symbol { name: "Square".into(), art: std::sync::Arc::new(art), dynamic: false });
     *doc.node_mut(square).unwrap() = Node::new(square, NodeKind::SymbolInstance { symbol: "Square".into(), xf: Default::default() });
     let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    assert_eq!(layer.children().map_or(0, |members| members.len()), 1);
     layer.isolate = true;
     let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
     *fill.items[0].overprint_mut() = true;
@@ -976,6 +981,498 @@ fn a_preview_counts_a_layer_with_only_a_clipping_path_when_its_own_overprint_is_
     clip.set_clipping_path(true);
     doc.node_mut(NodeId(layer)).unwrap().children_mut().unwrap().push(std::sync::Arc::new(clip));
     assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0]);
+}
+
+/// The document of `s` flattened without its overprints holds none, those that do not show included.
+fn assert_overprints_dropped(s: &Session, what: &str) {
+    let options = crate::cmd::flatten::FlattenOptions { preserve_overprints: false, ..Default::default() };
+    let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+    assert!(!flat.any_node(|n| n.appearance.items.iter().any(AppearanceItem::overprint)), "{what}");
+}
+
+/// The Flattener Preview counts a path or group that loses an overprint only where that shows: not for a
+/// hidden fill, a fill without a paint or a hidden object in the group. A flattened document holds none of
+/// these overprints.
+#[test]
+fn a_preview_counts_an_object_that_loses_an_overprint_only_where_it_shows() {
+    use vectorcraft_doc::{Appearance, FillLayer};
+    let _settings = settings_lock();
+    let fill =
+        |paint: &Paint, visible: bool, overprint: bool| AppearanceItem::Fill(FillLayer { visible, overprint, ..FillLayer::new(paint.clone()) });
+    let yellow = Paint::solid(Color::rgb8(255, 221, 0));
+    let (hidden, unpainted) = (fill(&yellow, false, true), fill(&Paint::None, true, true));
+    let looks = [
+        ("a hidden fill", vec![hidden.clone(), fill(&yellow, true, false)], false),
+        ("a fill without a paint", vec![unpainted.clone(), fill(&yellow, true, false)], false),
+        ("a visible fill beside them", vec![hidden, unpainted, fill(&yellow, true, true)], true),
+    ];
+    for (kind, items, shows) in looks {
+        for place in ["path", "group", "hidden member"] {
+            let mut s = session();
+            let path = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+            let mut target = path;
+            if place != "path" {
+                let beside = rect(&mut s, 60.0, 20.0, 60.0, 60.0, "#0080ff");
+                run(&mut s, "select.set", json!({"ids": [path, beside]}));
+                target = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+            }
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let n = doc.node_mut(NodeId(if place == "group" { target } else { path })).unwrap();
+            n.appearance = Appearance { items: items.clone(), ..Default::default() }.into();
+            n.visible = place != "hidden member";
+            let want = if shows && place != "hidden member" { vec![target] } else { vec![] };
+            assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "{kind}, {place}");
+            assert_overprints_dropped(&s, &format!("{kind}, {place}"));
+        }
+    }
+}
+
+/// The preview counts a group when a solid overprinting stroke reaches a line entirely in a dashed stroke's gap.
+#[test]
+fn a_preview_counts_a_group_with_a_solid_overprint_and_a_gap_in_a_dashed_overprint() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Dash, StrokeLayer};
+
+    let _settings = settings_lock();
+    let mut s = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let path = craft_geom::shapes::line(Point::new(20.0, 20.0), Point::new(22.0, 20.0));
+    let black = Paint::solid(Color::rgb8(0, 0, 0));
+    let line = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, black.clone(), 0.5));
+    let id = doc.alloc_id();
+    let mut group = Node::group(id, vec![Arc::new(line)]);
+    let solid = StrokeLayer { overprint: true, ..StrokeLayer::new(black, 1.0) };
+    let dashed = StrokeLayer { dash: Some(Dash { pattern: vec![2.0, 10.0], offset: 3.0, align_corners: false }), ..solid.clone() };
+    group.appearance = Appearance { items: vec![AppearanceItem::Stroke(solid), AppearanceItem::Stroke(dashed)], ..Default::default() }.into();
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [id.0]);
+}
+
+/// The preview counts a clipped overprint only where the overprinting path reaches the clip, including when named directly.
+#[test]
+fn a_preview_omits_overprint_outside_a_clipping_path() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Effect;
+
+    let _settings = settings_lock();
+    let cases = [
+        (120.0, false, false, false, None),
+        (120.0, true, false, false, None),
+        (40.0, true, true, false, None),
+        (120.0, true, false, true, None),
+        (40.0, true, false, false, Some(100)),
+        (120.0, true, true, false, Some(-80)),
+    ];
+    for (x, nested, inside, transformed, inner_move) in cases {
+        let mut s = session();
+        let window = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ffffff"));
+        let plain = NodeId(rect(&mut s, 25.0, 25.0, 10.0, 10.0, "#0080ff"));
+        let overprint = NodeId(rect(&mut s, x, 20.0, 40.0, 40.0, "#ff0000"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(window).unwrap().set_clipping_path(true);
+        doc.node_mut(overprint).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let mut children = vec![doc.remove(window).unwrap()];
+        let members = vec![doc.remove(plain).unwrap(), doc.remove(overprint).unwrap()];
+        if nested {
+            let mut inner = Node::group(doc.alloc_id(), members);
+            if let Some(move_h) = inner_move {
+                inner.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": move_h}), visible: true });
+            }
+            children.push(Arc::new(inner));
+        } else {
+            children.extend(members);
+        }
+        let id = doc.alloc_id();
+        let mut group = Node::group(id, children);
+        group.set_clips(true);
+        if transformed {
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true });
+        }
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        let want: Vec<u64> = inside.then_some(id.0).into_iter().collect();
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "inner move {inner_move:?}");
+        if !inside {
+            let named = json!({"overprints": "discard", "ids": [overprint.0]});
+            assert!(previewed(&mut s, "allAffected", named).is_empty());
+        }
+    }
+}
+
+/// A slanted line hides both the group's own overprint and the one it clips. A triangle with the same bounds shows both.
+#[test]
+fn a_preview_omits_overprint_clipped_by_a_line() {
+    use std::sync::Arc;
+
+    use craft_geom::{PathData, SubPath};
+    use vectorcraft_doc::Appearance;
+
+    let _settings = settings_lock();
+    let corners = [Point::new(20.0, 20.0), Point::new(80.0, 80.0), Point::new(80.0, 20.0)];
+    for (points, encloses) in [(&corners[..2], false), (&corners[..], true)] {
+        let mut s = session();
+        let art = NodeId(rect(&mut s, 55.0, 25.0, 20.0, 20.0, "#ff0000"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(art).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let path = PathData::single(SubPath::polyline(points, encloses));
+        let mut clip = Node::path(doc.alloc_id(), path, Appearance::default());
+        clip.set_clipping_path(true);
+        let id = doc.alloc_id();
+        let mut group = Node::group(id, vec![Arc::new(clip), doc.remove(art).unwrap()]);
+        group.set_clips(true);
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        let group_want = if encloses { vec![id.0] } else { vec![] };
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), group_want, "encloses an area: {encloses}");
+        let named = json!({"overprints": "discard", "ids": [art.0]});
+        let want = if encloses { vec![art.0] } else { vec![] };
+        assert_eq!(previewed(&mut s, "allAffected", named), want, "the object by its id, encloses an area: {encloses}");
+
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(art).unwrap().appearance.fill_mut().unwrap().overprint = false;
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        stroke.stroke_mut().unwrap().overprint = true;
+        doc.node_mut(id).unwrap().appearance = stroke.into();
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), group_want, "group stroke, encloses an area: {encloses}");
+    }
+}
+
+/// The preview counts a blend whose hidden key has an overprint only when a step draws that key. The one
+/// step between a group and a group that clips copies the second key.
+#[test]
+fn a_preview_counts_the_overprint_of_a_hidden_blend_key_only_where_a_step_draws_it() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let _settings = settings_lock();
+    for drawn in [false, true] {
+        let mut s = session();
+        let [inked, window, plain] = [20.0, 120.0, 130.0].map(|x| NodeId(rect(&mut s, x, 20.0, 40.0, 40.0, "#ff0000")));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(inked).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let mut hidden = Node::group(doc.alloc_id(), vec![doc.remove(inked).unwrap()]);
+        hidden.visible = false;
+        let mut clip = Node::group(doc.alloc_id(), vec![doc.remove(window).unwrap(), doc.remove(plain).unwrap()]);
+        clip.set_clips(true);
+        let mut children = vec![Arc::new(hidden), Arc::new(clip)];
+        if drawn {
+            children.reverse();
+        }
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let id = doc.alloc_id();
+        let blend = Node::new(id, NodeKind::Blend { children, spec });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(blend));
+
+        let want = if drawn { vec![id.0] } else { vec![] };
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "a step draws the hidden key: {drawn}");
+        assert_overprints_dropped(&s, "a blend with a hidden key");
+    }
+}
+
+/// The preview omits overprints outside a repeat's enclosing clip or a clip in its source, even when named directly.
+#[test]
+fn a_preview_omits_overprint_in_a_repeat_outside_a_clipping_path() {
+    use std::sync::Arc;
+    use vectorcraft_doc::RepeatSpec;
+
+    let _settings = settings_lock();
+    for clip_inside_repeat in [false, true] {
+        let mut s = session();
+        let window = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ffffff"));
+        let source = NodeId(rect(&mut s, 120.0, 20.0, 40.0, 40.0, "#ff0000"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(window).unwrap().set_clipping_path(true);
+        doc.node_mut(source).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let window = doc.remove(window).unwrap();
+        let art = doc.remove(source).unwrap();
+        let group_id = doc.alloc_id();
+        let repeat_id = doc.alloc_id();
+        let clip = |art| {
+            let mut group = Node::group(group_id, vec![window, art]);
+            group.set_clips(true);
+            Arc::new(group)
+        };
+        let repeat = |art| Arc::new(Node::new(repeat_id, NodeKind::Repeat(RepeatSpec::grid(vec![art], 10.0, 10.0))));
+        let root = if clip_inside_repeat { repeat(clip(art)) } else { clip(repeat(art)) };
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(root);
+
+        assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})).is_empty());
+        assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard", "ids": [source.0]})).is_empty());
+    }
+}
+
+/// The preview counts the back object's overprint in Subtract and omits source overprints that the Pathfinder result discards.
+#[test]
+fn a_preview_counts_overprint_kept_by_the_pathfinder_result() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Effect;
+
+    let _settings = settings_lock();
+    for (effect, overprint_back, keeps_overprint) in
+        [("pathfinder.subtract", false, false), ("pathfinder.subtract", true, true), ("pathfinder.hardMix", true, false)]
+    {
+        let mut s = session();
+        let back = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000"));
+        let front = NodeId(rect(&mut s, 40.0, 20.0, 40.0, 40.0, "#0080ff"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let overprint = if overprint_back { back } else { front };
+        doc.node_mut(overprint).unwrap().appearance.fill_mut().unwrap().overprint = true;
+        let id = doc.alloc_id();
+        let mut group = Node::group(id, vec![doc.remove(back).unwrap(), doc.remove(front).unwrap()]);
+        group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        let want: Vec<u64> = keeps_overprint.then_some(id.0).into_iter().collect();
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "{effect}, back overprints: {overprint_back}");
+    }
+}
+
+/// The preview counts a compound shape's overprinting fill only when the intersection has an area.
+#[test]
+fn a_preview_omits_overprint_on_an_empty_compound_shape() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, ShapeMode};
+
+    let _settings = settings_lock();
+    for (x, overlaps) in [(40.0, true), (80.0, false)] {
+        let mut s = session();
+        let back = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000"));
+        let front = NodeId(rect(&mut s, x, 20.0, 40.0, 40.0, "#0080ff"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(front).unwrap().extras_mut().shape_mode = ShapeMode::Intersect;
+        let id = doc.alloc_id();
+        let mut shape = Node::group(id, vec![doc.remove(back).unwrap(), doc.remove(front).unwrap()]);
+        shape.extras_mut().compound_shape = true;
+        shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        shape.appearance.fill_mut().unwrap().overprint = true;
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(shape));
+
+        let want: Vec<u64> = overlaps.then_some(id.0).into_iter().collect();
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "overlap: {overlaps}");
+    }
+}
+
+/// The preview counts overprint on painted clipping paths and on painted clip pieces named by ID.
+#[test]
+fn a_preview_omits_overprint_on_a_group_that_only_defines_the_clip() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Appearance;
+
+    let _settings = settings_lock();
+    for (grouped, pieces, overprints) in [(true, false, true), (true, true, false), (true, true, true), (false, false, true)] {
+        let mut s = session();
+        let window = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ffffff"));
+        let art = NodeId(rect(&mut s, 25.0, 25.0, 10.0, 10.0, "#0080ff"));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut clip = doc.remove(window).unwrap();
+        let mut overprint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        overprint.fill_mut().unwrap().overprint = true;
+        Arc::make_mut(&mut clip).appearance = if overprints { overprint.clone() } else { Appearance::default() }.into();
+        if grouped {
+            let mut holder = Node::group(doc.alloc_id(), vec![clip]);
+            holder.extras_mut().clip_pieces = pieces;
+            if !overprints {
+                holder.appearance = overprint.into();
+            }
+            clip = Arc::new(holder);
+        }
+        Arc::make_mut(&mut clip).set_clipping_path(true);
+        let id = doc.alloc_id();
+        let mut group = Node::group(id, vec![clip, doc.remove(art).unwrap()]);
+        group.set_clips(true);
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        let paints = overprints && (!grouped || pieces);
+        let want: Vec<u64> = paints.then_some(id.0).into_iter().collect();
+        let case = format!("grouped: {grouped}, clip pieces: {pieces}, path overprints: {overprints}");
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "{case}");
+        if grouped && overprints {
+            let named = json!({"overprints": "discard", "ids": [window.0]});
+            let want: Vec<u64> = paints.then_some(window.0).into_iter().collect();
+            assert_eq!(previewed(&mut s, "allAffected", named), want, "the path by its id, {case}");
+        }
+    }
+}
+
+/// The preview omits a directly named overprinting path inside a group at zero opacity.
+#[test]
+fn a_preview_omits_overprint_in_a_fully_transparent_group() {
+    use std::sync::Arc;
+
+    let _settings = settings_lock();
+    let mut s = session();
+    let path = NodeId(rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000"));
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(path).unwrap().appearance.fill_mut().unwrap().overprint = true;
+    let mut group = Node::group(doc.alloc_id(), vec![doc.remove(path).unwrap()]);
+    group.opacity = 0.0;
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+    assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard", "ids": [path.0]})).is_empty());
+}
+
+/// A group fill has no area to overprint over blank type and a line, or over a line with Round Corners applied to the group.
+#[test]
+fn a_preview_omits_a_group_fill_over_blank_type_and_a_line() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _settings = settings_lock();
+    for round_corners in [false, true] {
+        let mut s = session();
+        let blank = (!round_corners).then(|| {
+            NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 20, "text": " ", "size": 24}))["id"].as_u64().unwrap())
+        });
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut children: Vec<_> = blank.map(|id| doc.remove(id).unwrap()).into_iter().collect();
+        let path = craft_geom::shapes::line(Point::new(20.0, 40.0), Point::new(80.0, 40.0));
+        let line = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+        children.push(Arc::new(line));
+        let mut group = Node::group(doc.alloc_id(), children);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        group.appearance.fill_mut().unwrap().overprint = true;
+        if round_corners {
+            group.appearance.effects.push(Effect { id: "stylize.roundCorners".into(), params: json!({"radius": 5}), visible: true });
+        }
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})).is_empty(), "Round Corners applied: {round_corners}");
+    }
+}
+
+/// A Transform effect leaves a straight line without an area for an overprinting fill on the line or its group.
+#[test]
+fn a_preview_omits_an_overprinting_line_fill_under_transform() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let _settings = settings_lock();
+    for (on_group, target) in [(false, "group"), (true, "group"), (false, "path"), (false, "fill"), (true, "fill")] {
+        let mut s = session();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let path = craft_geom::shapes::line(Point::new(20.0, 20.0), Point::new(80.0, 20.0));
+        let black = Paint::solid(Color::BLACK);
+        let fill = if on_group { Paint::None } else { black.clone() };
+        let mut line = Node::path(doc.alloc_id(), path, Appearance::basic(fill, black.clone(), 1.0));
+        if !on_group {
+            line.appearance.fill_mut().unwrap().overprint = true;
+        }
+        let transform = || Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true };
+        if target == "path" {
+            line.appearance.effects.push(transform());
+        } else if target == "fill" && !on_group {
+            line.appearance.fill_mut().unwrap().effects.push(transform());
+        }
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(line)]);
+        if on_group {
+            group.appearance = Appearance::basic(black, Paint::None, 0.0).into();
+            group.appearance.fill_mut().unwrap().overprint = true;
+        }
+        if target == "group" {
+            group.appearance.effects.push(transform());
+        } else if target == "fill" && on_group {
+            group.appearance.fill_mut().unwrap().effects.push(transform());
+        }
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+
+        assert!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})).is_empty(), "{target}, group fill {on_group}");
+    }
+}
+
+/// The Flattener Preview counts type whose characters lose an overprint only where its layout draws them:
+/// not for characters that do not fit in the frame, nor for a space.
+#[test]
+fn a_preview_counts_type_that_loses_an_overprint_only_where_its_characters_draw() {
+    use vectorcraft_doc::{CharStyle, TextRun};
+    let _settings = settings_lock();
+    for (kind, overprinting, shows) in [("overset", 2, false), ("a space", 1, false), ("drawn", 0, true)] {
+        let mut s = session();
+        let area = json!({"x": 20, "y": 20, "text": "Hi", "size": 24, "area": {"width": 100, "height": 40}});
+        let text = run(&mut s, "text.create", area)["id"].as_u64().unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(text)).unwrap().kind else { panic!("type") };
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        t.runs = ["Hi", " ", "\n\n\n\nBelow"].into_iter().map(|run| TextRun::new(run, style.clone())).collect();
+        t.runs[overprinting].style.overprint_fill = true;
+        let want = if shows { vec![text] } else { vec![] };
+        assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), want, "{kind}");
+        let options = crate::cmd::flatten::FlattenOptions { preserve_overprints: false, ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        let NodeKind::Text(t) = &flat.node(NodeId(text)).unwrap().kind else { panic!("type") };
+        assert!(!t.runs.iter().any(|r| r.style.overprint_fill), "{kind}: the overprint is dropped");
+    }
+}
+
+/// The Flattener Preview counts a top layer that holds only a hidden clipping path and whose own fill loses
+/// its overprint in the area of that path. It leaves the layer out when the path is locked or has no area.
+#[test]
+fn a_preview_counts_a_layer_with_only_a_hidden_clipping_path_when_its_own_overprint_is_discarded() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    let mut s = session();
+    let window = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ffffff");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = doc.node_mut(NodeId(window)).unwrap();
+    clip.appearance = Appearance::default().into();
+    clip.set_clipping_path(true);
+    clip.visible = false;
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.set_clips(true);
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer]);
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "preserve"})), [0u64; 0]);
+    assert_overprints_dropped(&s, "a hidden clipping path");
+
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(window)).unwrap().locked = true;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0], "locked");
+
+    let clip = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(window)).unwrap();
+    clip.locked = false;
+    let NodeKind::Path { path, .. } = &mut clip.kind else { panic!("a path") };
+    *path = craft_geom::shapes::line(Point::new(20.0, 20.0), Point::new(80.0, 80.0));
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0], "a straight line has no area to fill");
+
+    let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::rgb8(255, 221, 0)), 2.0);
+    *stroke.items[1].overprint_mut() = true;
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut doc.layers[0]).appearance = stroke.into();
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0], "a straight line has no area to clip a stroke");
+}
+
+/// The Flattener Preview does not count a top layer for the overprint of its own fill where the layer holds
+/// only an image, which the fill does not paint, and counts it once for a square apart from the image.
+#[test]
+fn a_preview_counts_a_layer_that_loses_its_own_overprint_only_where_its_fill_reaches_a_shape() {
+    use vectorcraft_doc::{Appearance, ImageObject};
+    let _settings = settings_lock();
+    let mut s = session();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let photo = ImageObject {
+        key: "photo".into(),
+        width: 40,
+        height: 40,
+        xf: craft_geom::Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let photo = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(photo)));
+    let mut fill = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0);
+    *fill.items[0].overprint_mut() = true;
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.children_mut().unwrap().push(std::sync::Arc::new(photo));
+    layer.appearance = fill.into();
+    let layer = layer.id.0;
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [0u64; 0], "an image alone");
+    assert_overprints_dropped(&s, "an image alone");
+
+    rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#0080ff");
+    assert_eq!(previewed(&mut s, "allAffected", json!({"overprints": "discard"})), [layer], "a square beside the image");
+    assert_overprints_dropped(&s, "a square beside the image");
 }
 
 /// The Flattener Preview counts a see-through path without paint in a top layer with Knockout Group on by

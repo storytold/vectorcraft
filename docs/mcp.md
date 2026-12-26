@@ -13967,9 +13967,18 @@ template sublayers out of its `counts`, its `regions` and their bounds. It count
 one object, and each layer with transparency of its own as one object, as a PDF file without transparency flattens them.
 Three kinds of layers at the top of the document are counted the way EPS export and print output flatten them.
 One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The second is a layer with an
-effect that only reshapes its art, such as Transform. The third is a layer whose own visible fills or strokes lose an
-overprint because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
+effect that only reshapes its art, such as Transform. The third is a layer whose own fills or strokes lose an
+overprint that shows because `overprints` is `discard` or `simulate`, or because `overprints` is not given and
 `preserveOverprints` is off. When both are given, `overprints` decides.
+An overprint shows when its fill or stroke is visible, has a paint and an opacity above 0%, and reaches art. A fill or
+stroke of a layer or group reaches the paths, type and area of the clipping path in it, but not an image or a symbol
+instance, and one of type reaches the characters that the type draws, not overset text. Clipping compares the bounds
+of the clipping path with those of the object, or with those of the whole group, layer or live object around it when that
+moves or reshapes its art, as with Transform or in a repeat. Overprints clipped by a path without an area, such as a
+line, do not show. The overprint of a hidden key of a blend shows when a step draws it. In a group with a Pathfinder
+effect, an overprint reaches art
+when the result keeps it; an object of the group named in `ids` is judged by its own paint. An object or layer that only
+loses overprints that do not show is not counted in `allAffected`.
 Overlapping objects in such a layer form a set. If the layer has a clipping mask, an effect, or a gradient or
 pattern in a fill or stroke of its own, all its art forms one set.
 A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
@@ -13979,16 +13988,15 @@ counted.
 A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
 It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
 A set uses the layer's `id`. An object that is alone in its set keeps its own `id`, unless the layer has a clipping mask
-or the options change overprints of a fill or stroke of the layer's own. The `id` of a layer can occur
+or the options change overprints of a fill or stroke of the layer's own that show. The `id` of a layer can occur
 more than once in `regions`, once for each set of overlapping objects. Objects in a set without transparency that
 only the outline or overprint options change are listed with their own `id`, unless the layer has a clipping mask or
-the options also change overprints of its own. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
+the options also change overprints of its own that show. `expandedPatterns` lists a pattern in a fill or stroke of the layer's own
 with the layer's `id`, also when the set holds one object. When the layer has an effect that only reshapes its art, the
 bounds of a set are where the canvas draws it. An object listed by itself inside a layer, group or set with an effect
 has the bounds it has without that effect. The art of a top layer at 0% opacity is not counted, because EPS export
 and print output do not flatten it. A PDF 1.3, PDF/X-1a or PDF/X-3 export can still flatten the art below such a layer.
-A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. With `overprints: "discard"`,
-for example, the affected object is a path with a hidden overprinting fill, and not its layer. The report takes a layer in
+A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus

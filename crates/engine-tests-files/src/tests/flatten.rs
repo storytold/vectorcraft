@@ -1337,8 +1337,8 @@ fn the_options_change_the_art_of_a_layer_that_paints_nothing() {
             let params = json!({"ids": [layer], "preserveOverprints": preserve, "highlight": "allAffected"});
             let regions = run(&mut s, "flattener.preview", params)["regions"].clone();
             let shown: Vec<u64> = regions.as_array().unwrap().iter().filter_map(|r| r["id"].as_u64()).collect();
-            let affected = if paints { vec![layer] } else { [art].into_iter().filter(|_| !preserve).collect() };
-            assert_eq!(shown, affected, "preserve {preserve}: the preview reports what the command changes");
+            let affected = if paints { vec![layer] } else { vec![] };
+            assert_eq!(shown, affected, "preserve {preserve}: the preview reports the changes that show");
             let (ids, vector, _) = flatten(&mut s, json!({"ids": [layer], "preserveOverprints": preserve, "strokesToOutlines": true}));
             if paints {
                 assert!(vector > 0 && !exists(&s, art), "the stroke is flat art");
