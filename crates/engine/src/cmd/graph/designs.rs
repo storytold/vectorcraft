@@ -417,6 +417,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.reid(&art);
             let id = n.id;
             d.insert(parent, usize::MAX, n)?;
+            crate::cmd::intertwine::check_placed(d, &[id], C)?;
             sel.set([id]);
             Ok(id)
         })?;

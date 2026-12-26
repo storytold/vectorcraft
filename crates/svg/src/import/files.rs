@@ -42,7 +42,8 @@ pub const MAX_NESTED_SVG_IMAGES: usize = 256;
 /// parsed, and an image that fails is read again wherever it is shown.
 pub const MAX_NESTED_SVG_READS: usize = 1024;
 
-/// Most bytes of nested SVG image text an imported SVG may read, decoded or not, all reads together.
+/// Most bytes of nested SVG image text an imported SVG may read, decoded or not, all reads together,
+/// with what is written into the images' text before usvg reads it.
 pub const MAX_NESTED_SVG_TEXT: u64 = 512 << 20;
 
 /// Most bytes the image data URLs an imported SVG shows may decode to, those in its SVG images
@@ -86,7 +87,7 @@ pub(in crate::import) struct Files {
     too_many_svg_images: AtomicBool,
     /// How many nested SVG images were read so far, decoded or not.
     svg_reads: AtomicUsize,
-    /// The bytes of text those reads took.
+    /// The bytes of text those reads took, with what changing it before usvg reads it added.
     svg_text: AtomicU64,
     /// SVG images were left out for exceeding [`MAX_NESTED_SVG_READS`] or [`MAX_NESTED_SVG_TEXT`].
     too_much_svg_read: AtomicBool,
@@ -457,6 +458,9 @@ impl Files {
             return None;
         }
         let Some((bytes, link)) = read(file) else { return Some(Outcome::not_read("not found")) };
+        if bytes.is_empty() && link.size.is_some_and(|size| size > 0) {
+            return Some(Outcome::not_read("is too large to read"));
+        }
         let counted = if nested { bytes.len() as u64 } else { 0 };
         reading.svg_text = reading.svg_text.saturating_add(counted);
         if nested && reading.spent() && image::guess_format(&bytes).is_ok() {
@@ -879,8 +883,14 @@ impl Files {
         let spent = self.spent();
         let (result, tests) = budget::check_spending(xml, budget::Cost::limits().less(spent), left);
         self.set_spent(spent.add(tests));
+        Some((spent, self.within_limits(result)?))
+    }
+
+    /// The cost `result` of an SVG image, `None` when it is past a limit: the image is noted as too
+    /// deep, or the whole SVG as refused.
+    fn within_limits(&self, result: Result<budget::Cost, SvgError>) -> Option<budget::Cost> {
         match result {
-            Ok(cost) => Some((spent, cost)),
+            Ok(cost) => Some(cost),
             Err(SvgError::TooDeep(_)) => {
                 self.too_deep.store(true, Ordering::Relaxed);
                 None
@@ -890,6 +900,26 @@ impl Files {
                 None
             }
         }
+    }
+
+    /// The room for changing `text`, an SVG image's whose own bytes are counted: those, what is left of
+    /// [`MAX_NESTED_SVG_TEXT`], and one byte more. Writing that comes to the limit leaves that byte, and
+    /// room used up is past the limit ([`Files::count_text`]).
+    fn room_for(&self, text: &str) -> usize {
+        let left = MAX_NESTED_SVG_TEXT.saturating_sub(self.svg_text.load(Ordering::Relaxed));
+        usize::try_from(left).unwrap_or(usize::MAX).saturating_add(text.len()).saturating_add(1)
+    }
+
+    /// The bytes of SVG image text read once `written` bytes are made of `text`, whose own are counted.
+    fn text_with(&self, text: &str, written: usize) -> u64 {
+        self.svg_text.load(Ordering::Relaxed).saturating_add(written.saturating_sub(text.len()) as u64)
+    }
+
+    /// The SVG images' text comes to `read` bytes now: is that within [`MAX_NESTED_SVG_TEXT`]? Past it
+    /// the text counts too, so that an image shown again isn't changed again.
+    fn count_text(&self, read: u64) -> bool {
+        self.svg_text.store(read, Ordering::Relaxed);
+        read <= MAX_NESTED_SVG_TEXT
     }
 
     /// [`Files::svg`]'s image once it is counted.
@@ -911,8 +941,14 @@ impl Files {
         // past the other limits causes the whole SVG to be refused. Selector tests count whether
         // or not the image is shown.
         let (spent, cost) = self.measured(&xml, left)?;
+        let moves = budget::moves(&xml);
         // The colors usvg can't read, as in the SVG holding it (`import`).
-        let (colored, unread) = colors::readable(text, &xml);
+        let (colored, unread, dropped) = colors::readable_counting(text, &xml);
+        // What changing them adds counts as text read, whether or not it is used, and each time where an
+        // entity repeats an element, though the text holds it once.
+        if !self.count_text(self.text_with(text, colored.as_ref().map_or(text.len(), String::len).saturating_add(dropped))) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
         let note = |after: &roxmltree::Document| {
             if let Some(mut found) = self.unread_colors.lock().ok().filter(|_| unread) {
                 found.find(&xml, after);
@@ -938,7 +974,14 @@ impl Files {
             }
         };
         // Its text with the custom properties worked out, unless that can't be read or is past a limit.
-        let resolved = variables::resolve(text, text, &xml);
+        // What that adds counts as text read, as above.
+        let most = self.room_for(text);
+        let mut room = most;
+        let resolved = variables::resolve(text, text, &xml, &mut room);
+        let written = resolved.as_ref().map_or(0, |r| r.svg.len().saturating_add(r.dropped)).max(most - room);
+        if !self.count_text(self.text_with(text, written)) {
+            return leave_out(&self.too_much_svg_read, true);
+        }
         let read = resolved.as_ref().and_then(|r| {
             let xml = super::parse(&r.svg).ok()?;
             let (result, tests) = budget::check_spending(&xml, budget::Cost::limits().less(spent), left);
@@ -965,24 +1008,44 @@ impl Files {
             }
             None => (text, xml, cost),
         };
+        // The rules put in order again in style sheets that the changes above emptied stay counted.
+        let left_out = budget::moves_left_out(moves, &xml);
+        self.set_spent(self.spent().add(left_out));
+        let spent = spent.add(left_out);
         let Some(height) = depth::height(&xml, left) else { return leave_out(&self.too_deep, true) };
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
         let mut edits = Edits::default();
-        let groups = Groups { mixing: mixing_in_image(text, &xml, &mut edits)?, clip_paths: clip_path_ids(&xml) };
+        let most = self.room_for(text);
+        let mut room = most;
+        let Some(mixing) = mixing_in_image(text, &xml, &mut edits, &mut room) else {
+            self.count_text(self.text_with(text, most));
+            return leave_out(&self.too_much_svg_read, true);
+        };
+        let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
-        let keyed = edits.apply(text);
-        // What the edits add counts as text read. They leave the elements measured above.
-        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
-        if read > MAX_NESTED_SVG_TEXT {
+        let (keyed, repeated) = edits.apply_counting(text);
+        // What the edits add counts as text read, as above. What usvg makes of it is measured below.
+        if !self.count_text(self.text_with(text, keyed.len().saturating_add(repeated))) {
             return leave_out(&self.too_much_svg_read, true);
         }
-        self.svg_text.store(read, Ordering::Relaxed);
         // In the text usvg gets: the edits can write what a style sheet gives where usvg drops the rule.
         let edited = match &keyed {
             Cow::Owned(edited) => Some(super::parse(edited).ok()?),
             Cow::Borrowed(_) => None,
+        };
+        let cost = match &edited {
+            Some(edited) => match self.measure_edited(edited, cost, spent) {
+                Ok(cost) => cost,
+                // An image that nests too deep is left out, whatever other limit it is past, except the
+                // selector tests and the parts of the styles: past those, how deep it nests can't be measured.
+                Err(e) if !matches!(e, SvgError::StylesTooComplex | SvgError::TooManyStyles(_)) && depth::height(edited, left).is_none() => {
+                    return leave_out(&self.too_deep, true);
+                }
+                past => self.within_limits(past)?,
+            },
+            None => cost,
         };
         let Some(reuse) = circles::measure(edited.as_ref().unwrap_or(&xml)) else { return leave_out(&self.endless, true) };
         // In a `style`, the edits can write links that the image has in text usvg doesn't read.
@@ -1044,6 +1107,31 @@ impl Files {
             all.insert(children_at(&tree), groups);
         }
         Some(ImageKind::SVG(tree))
+    }
+
+    /// What usvg would make of SVG image `edited`, the text with [`Files::svg_tree`]'s edits, in place
+    /// of `cost`, what it would make of the text without them: the edits can write what the style sheets
+    /// give in `style`s, which every copy of an element gets, and add a clip path. Of the selector tests
+    /// of the two texts, the most counts. How deep it nests is measured after this, on the same text
+    /// ([`super::height_as_read`]). An error when it is past a limit after `spent`: the selector tests'
+    /// when it is past those and the elements or the copied styles, whichever is found first.
+    fn measure_edited(&self, edited: &roxmltree::Document, cost: budget::Cost, spent: budget::Cost) -> Result<budget::Cost, SvgError> {
+        let most =
+            |c: budget::Cost, than: budget::Cost| budget::Cost { tests: c.tests.max(than.tests), rule_tests: c.rule_tests.max(than.rule_tests), ..c };
+        let left = budget::Cost::limits().less(spent);
+        let (result, tests) = budget::check_spending(edited, left, usize::MAX);
+        // When the image isn't shown, only the tests made here count, not those usvg would make for each copy.
+        self.set_spent(most(spent.add(tests), self.spent()));
+        match result {
+            Ok(edited) => Ok(most(edited, cost)),
+            Err(e @ (SvgError::StylesTooComplex | SvgError::TooManyStyles(_) | SvgError::TooDeep(_))) => Err(e),
+            // The elements or the copied styles stopped it before it made all the tests: only those limit it now.
+            Err(e) => {
+                let (result, tests) = budget::check_spending(edited, budget::Cost { elements: u64::MAX, bytes: u64::MAX, ..left }, usize::MAX);
+                self.set_spent(most(spent.add(tests), self.spent()));
+                Err(if matches!(result, Err(SvgError::StylesTooComplex)) { SvgError::StylesTooComplex } else { e })
+            }
+        }
     }
 }
 
@@ -1166,9 +1254,9 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 }
 
 /// The pixels of TIFF `bytes`, as stored, read as Open and Place read them: a TIFF with extra
-/// samples (CMYK or gray with alpha) as RGBA, CMYK converted with the active color settings
-/// ([`vectorcraft_doc::cmyk::extra_samples_tiff_rgba`]); a 1-bit TIFF compressed with CCITT Group
-/// 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
+/// samples (CMYK or gray with alpha) as RGBA, CMYK converted through the CMYK profile it embeds or
+/// the active color settings ([`vectorcraft_doc::cmyk::extra_samples_tiff_srgb`]); a 1-bit TIFF
+/// compressed with CCITT Group 3 as RGBA ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]); others by [`decoded`], a CMYK TIFF
 /// that stores one plane per ink with its inks written together first
 /// ([`vectorcraft_doc::cmyk::stored_cmyk_tiff`]). Pixels the image decoder reads come with the
 /// TIFF's ICC profile; the other readers give sRGB pixels, without one. `None` when they can't be
@@ -1177,8 +1265,7 @@ fn decoded(bytes: &[u8], format: image::ImageFormat) -> Option<Pixels> {
 fn tiff_pixels(bytes: &[u8]) -> Result<Option<Pixels>, TooLarge> {
     use image::DynamicImage::ImageRgba8;
     use vectorcraft_doc::cmyk::Group3Error;
-    let cms = vectorcraft_color::cms::active();
-    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_rgba(bytes, |c| cms.cmyk_to_srgb(c, false))? {
+    if let Some(img) = vectorcraft_doc::cmyk::extra_samples_tiff_srgb(bytes)? {
         return Ok(Some((ImageRgba8(img), None)));
     }
     if let Some(read) = vectorcraft_doc::cmyk::group3_tiff_rgba(bytes) {
@@ -1379,6 +1466,25 @@ mod tests {
         };
         assert!(tests("blue").1 > 0);
         assert_eq!(tests("lab(1 2 3)"), tests("blue"));
+    }
+
+    /// The rules that the style sheets of an SVG image put in order again stay counted when its custom
+    /// properties are worked out and its style sheets emptied.
+    #[test]
+    fn rules_moved_in_style_sheets_emptied_for_variables_still_count() {
+        let sheets = "<style>#a{stroke:blue;fill:var(--x)}#b{fill:blue}</style><style>[fill]{stroke:red;--x:red}</style>";
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{sheets}<path id="a" fill="green" d="M0 0h1v1z"/></svg>"#);
+        let xml = crate::import::parse(&svg).unwrap();
+        let mut room = MAX_NESTED_SVG_TEXT as usize;
+        let resolved = variables::resolve(&svg, &svg, &xml, &mut room).unwrap();
+        let moves = budget::moves(&xml);
+        assert!(moves.rule_tests > 0);
+        assert_eq!(budget::moves(&crate::import::parse(&resolved.svg).unwrap()).rule_tests, 0, "{}", resolved.svg);
+        let files = Files::default();
+        let resolver = files.resolver(1);
+        let kind = (resolver.resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+        assert!(matches!(kind, Some(ImageKind::SVG(_))));
+        assert!(files.spent().rule_tests >= moves.rule_tests, "{:?}", files.spent());
     }
 
     /// An SVG image that usvg rejects still counts its selector tests.
@@ -1769,6 +1875,126 @@ mod tests {
         );
     }
 
+    /// An SVG image's copied styles are measured in the text usvg reads: with a group marked as not
+    /// isolated ([`crate::export::MIXES`]), every rule goes in the `style`s of the elements it matches,
+    /// one after a comment in the style sheet too, which usvg doesn't read there. The selector tests of
+    /// the image's own text still count.
+    #[test]
+    fn styles_written_in_svg_images_count_toward_the_copied_style_limit() {
+        let svg = |mark: &str| {
+            let sheet = format!("g{{fill:red}}<!-- -->rect{{font-family:{}!important}}", "a".repeat(1000));
+            let uses = r##"<use href="#r"/>"##.repeat(10);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>{sheet}</style><defs><rect id="r" width="1" height="1"/></defs><g{mark}>{uses}</g></svg>"#
+            )
+        };
+        // Whether the image of `svg` is shown with `room` bytes of copied styles left, the files, and
+        // the bytes it took.
+        let show = |svg: String, room: u64| {
+            let files = Files::default();
+            let before = budget::MAX_COPIED_STYLES - room;
+            files.set_spent(budget::Cost { bytes: before, ..budget::Cost::default() });
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            let bytes = files.spent().bytes - before;
+            (matches!(kind, Some(ImageKind::SVG(_))), files, bytes)
+        };
+        let marked = svg(&format!(r#" {}="true""#, crate::export::MIXES));
+        // Not marked: usvg reads no `font-family`.
+        let (shown, files, bytes) = show(svg(""), 5_000);
+        assert!(shown && bytes < 5_000 && files.refused().is_none(), "{bytes}");
+        // Marked: each of the ten copies gets one.
+        let (shown, files, bytes) = show(marked.clone(), 1 << 20);
+        assert!(shown && bytes >= 10_000, "{bytes}");
+        assert!(files.spent().rule_tests >= 20, "{:?}", files.spent());
+        let (shown, files, bytes) = show(marked, 5_000);
+        assert!(!shown && bytes == 0, "{bytes}");
+        assert!(matches!(files.refused(), Some(SvgError::StylesTooLarge(64))), "{:?}", files.refused());
+    }
+
+    /// An SVG image left out because the text usvg reads nests too deep, here in the clip path given to a
+    /// marked group ([`crate::export::MIXES`]), keeps only the selector tests made to measure it, not the
+    /// ones usvg would make for each copy.
+    #[test]
+    fn an_svg_image_too_deep_after_its_edits_keeps_only_the_tests_made() {
+        let show = |mark: &str| {
+            let art = r#"<rect width="1" height="1"/>"#.repeat(30);
+            let uses = r##"<use href="#a"/>"##.repeat(30);
+            let svg = doc(&format!(r#"<style>rect{{fill:red}}</style><defs><g id="a">{art}</g></defs><g><g{mark}/></g>{uses}"#));
+            let files = Files::default();
+            // Room for the four levels of its own text.
+            let kind = (files.resolver(MAX_ELEMENT_DEPTH - 4).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.too_deep.load(Ordering::Relaxed), files.spent())
+        };
+        let (shown, too_deep, spent) = show("");
+        assert!(shown && !too_deep && spent.rule_tests >= 30 * 30, "{spent:?}");
+        let (shown, too_deep, spent) = show(&format!(r#" {}="true""#, crate::export::MIXES));
+        assert!(!shown && too_deep && (1..30 * 30).contains(&spent.rule_tests), "{spent:?}");
+        assert_eq!((spent.elements, spent.bytes), (0, 0));
+    }
+
+    /// An SVG image whose edited text both nests too deep and has more elements than are left, here for
+    /// the clip path given to a marked group ([`crate::export::MIXES`]), is left out, and the SVG showing
+    /// it is not refused. With room for its depth, the elements refuse the SVG.
+    #[test]
+    fn an_svg_image_too_deep_and_too_large_after_its_edits_is_left_out() {
+        let svg = doc(&format!(r#"<g><g {}="true"/></g><g><g><rect width="1" height="1"/></g></g>"#, crate::export::MIXES));
+        let most = budget::Cost::limits();
+        let own = budget::check(&super::super::parse(&svg).unwrap(), most, usize::MAX).unwrap().elements;
+        // Whether the image is shown, with room for its own text's elements and `levels` of depth, whether
+        // it is noted as too deep, and the files.
+        let show = |levels: usize| {
+            let files = Files::default();
+            files.set_spent(budget::Cost { elements: most.elements - own, ..budget::Cost::default() });
+            let bytes = Arc::new(svg.clone().into_bytes());
+            let kind = (files.resolver(MAX_ELEMENT_DEPTH - levels).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.too_deep.load(Ordering::Relaxed), files)
+        };
+        // The four levels of its own text: the clip path makes a fifth.
+        let (shown, too_deep, files) = show(4);
+        assert!(!shown && too_deep && files.refused().is_none(), "{:?}", files.refused());
+        assert_eq!(files.spent().elements, most.elements - own);
+        let (shown, too_deep, files) = show(10);
+        let too_large = matches!(files.refused(), Some(SvgError::TooLarge(_) | SvgError::TooLargeForMemory(..)));
+        assert!(!shown && !too_deep && too_large, "{:?}", files.refused());
+    }
+
+    /// An SVG image whose edited text nests too deep and has more elements than are left, for the clip path
+    /// given to a marked group ([`crate::export::MIXES`]), refuses the SVG showing it when its selector
+    /// tests are past what is left too. With room for them it is left out.
+    #[test]
+    fn an_svg_image_past_the_selector_tests_after_its_edits_refuses_the_import() {
+        let most = budget::Cost::limits();
+        // Past the tests before any is made, and only with the tests of each copy a `<use>` shows.
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(3);
+        let copied = format!(r##"<g id="a">{rects}</g>{}"##, r##"<use href="#a"/>"##.repeat(5));
+        for art in [format!("<g><g>{rects}</g></g>"), copied] {
+            let svg = doc(&format!(r#"<style>*{{fill:red}}</style><g><g {}="true"/></g>{art}"#, crate::export::MIXES));
+            let own = budget::check(&super::super::parse(&svg).unwrap(), most, usize::MAX).unwrap();
+            // The rule is tested once on each element.
+            assert_eq!(own.rule_tests, own.elements, "{art}");
+            // With the clip path and the path in it.
+            let edited = own.elements + 2;
+            // Whether the image is shown, with `tests` rule tests left, its own text's elements and its four
+            // levels of depth, whether it is noted as too deep, and the files.
+            let show = |tests: u64| {
+                let files = Files::default();
+                files.set_spent(budget::Cost {
+                    elements: most.elements - own.elements,
+                    rule_tests: most.rule_tests - tests,
+                    ..budget::Cost::default()
+                });
+                let bytes = Arc::new(svg.clone().into_bytes());
+                let kind = (files.resolver(MAX_ELEMENT_DEPTH - 4).resolve_data)("image/svg+xml", bytes, &usvg::Options::default());
+                (matches!(kind, Some(ImageKind::SVG(_))), files.too_deep.load(Ordering::Relaxed), files)
+            };
+            let (shown, too_deep, files) = show(edited);
+            assert!(!shown && too_deep && files.refused().is_none(), "{art}: {:?}", files.refused());
+            let (shown, too_deep, files) = show(edited - 1);
+            assert!(!shown && !too_deep, "{art}");
+            assert!(matches!(files.refused(), Some(SvgError::StylesTooComplex)), "{art}: {:?}", files.refused());
+        }
+    }
+
     /// What an SVG image uses is followed in the text usvg reads: with a group marked as not isolated
     /// ([`crate::export::MIXES`]), the rules after a comment in the style sheet, which usvg doesn't read
     /// there, go in the `style`s of the elements they match.
@@ -1844,6 +2070,174 @@ mod tests {
             assert_eq!(files.left_out().is_empty(), shown, "{room}");
             // The elements of an image left out leave room for others.
             assert_eq!(files.spent().elements > 0, shown, "{room}");
+        }
+    }
+
+    /// An SVG image whose text grows past the text cap before usvg reads it is left out, and isn't read
+    /// again where it is shown again. Style sheets stop being written in `style`s at the cap.
+    #[test]
+    fn an_svg_image_that_grows_past_the_text_cap_is_read_once() {
+        let long = "a".repeat(1000);
+        let rects = r#"<rect width="1" height="1"/>"#.repeat(50);
+        let set = r#"<rect width="1" height="1" font-family="var(--f)"/>"#.repeat(50);
+        let links = r##"<linearGradient href="#a"/>"##.repeat(200);
+        let mixes = crate::export::MIXES;
+        // The image, bytes it grows by at least, and whether its style sheet is what is written.
+        let images = [
+            (format!(r#"<style>rect{{font-family:{long}!important}}</style><g {mixes}="true">{rects}</g>"#), 45 * long.len(), true),
+            (format!(r#"<style>rect[style]{{stroke:red}}rect{{font-family:{long}}}</style><g style="--c:red">{rects}</g>"#), 45 * long.len(), true),
+            (format!(r#"<g style="--f:{long}">{set}</g>"#), 45 * long.len(), false),
+            (format!(r#"<linearGradient id="a" gradientTransform="scale(2)"/>{links}<rect width="1" height="1"/>"#), 200 * 40, false),
+            (format!("<style>g{{fill:unset!important;stroke:unset!important}}</style>{}{rects}", "<g/>".repeat(200)), 200 * 30, false),
+        ];
+        for (body, written, sheet) in images {
+            let svg = doc(&body);
+            let len = svg.len() as u64;
+            let read = |files: &Files| {
+                let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+                (matches!(kind, Some(ImageKind::SVG(_))), files.svg_reads.load(Ordering::Relaxed), files.svg_text.load(Ordering::Relaxed))
+            };
+            let files = Files::default();
+            let (shown, _, text) = read(&files);
+            assert!(shown && text >= len + written as u64, "{text}: {:?}", files.left_out());
+            assert!(files.left_out().is_empty());
+            // Room for its own text twice, and not for what is written.
+            assert!(len < written as u64);
+            let files = Files::default();
+            files.svg_text.store(MAX_NESTED_SVG_TEXT - 2 * len, Ordering::Relaxed);
+            let (shown, reads, text) = read(&files);
+            assert!(!shown && reads == 1, "{reads}");
+            assert!(if sheet { text == MAX_NESTED_SVG_TEXT + 1 } else { text > MAX_NESTED_SVG_TEXT }, "{text}");
+            assert_eq!(files.left_out().len(), 1, "{:?}", files.left_out());
+            assert_eq!(read(&files), (false, 1, text));
+        }
+    }
+
+    /// An SVG image whose `style` gets past the limit on parts with what is written in it before usvg
+    /// reads it is refused, as one past it as it came is.
+    #[test]
+    fn a_style_written_past_the_limit_on_parts_is_refused() {
+        let mixes = crate::export::MIXES;
+        let read = |parts: usize| {
+            let svg = doc(&format!(r#"<g {mixes}="true" style="{}"><rect width="1" height="1"/></g>"#, ";".repeat(parts)));
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.refused())
+        };
+        // `;clip-path:…` after a last `;` makes two parts more.
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 2);
+        assert!(shown && refused.is_none(), "{refused:?}");
+        let (shown, refused) = read(budget::MAX_STYLE_PARTS - 1);
+        assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
+    }
+
+    /// An SVG image whose style sheets, all their texts read as one for what is written in it, have more
+    /// rules and declarations than are kept is refused too, though the text usvg reads is short.
+    #[test]
+    fn an_image_whose_styles_would_be_cut_short_is_refused() {
+        let mixes = crate::export::MIXES;
+        let read = |rule: &str| {
+            let svg = doc(&format!(r#"<style>a{{b:c!important}}<!-- -->{rule}</style><g {mixes}="true"><rect width="1" height="1"/></g>"#));
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.into_bytes()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.refused())
+        };
+        let (shown, refused) = read("a,a{b:c}");
+        assert!(shown && refused.is_none(), "{refused:?}");
+        let (shown, refused) = read(&budget::rule_cut_short());
+        assert!(!shown && matches!(refused, Some(SvgError::TooManyStyles(budget::MAX_STYLE_PARTS))), "{refused:?}");
+    }
+
+    /// Styles written for an element an entity repeats count each time, though the text holds them once.
+    #[test]
+    fn styles_written_for_repeated_entities_count_toward_the_text_cap() {
+        let long = "a".repeat(1000);
+        let uses = "&r;".repeat(20);
+        let mixes = crate::export::MIXES;
+        let svg = format!(
+            r#"<!DOCTYPE svg [<!ENTITY r "<rect width='1' height='1' style='opacity:1'/>">]><svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>rect{{font-family:{long}!important}}</style><g {mixes}="true"/>{uses}</svg>"#
+        );
+        let files = Files::default();
+        let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+        assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+        assert!(files.svg_text.load(Ordering::Relaxed) >= 20 * long.len() as u64);
+    }
+
+    /// What each step writes for an element an entity repeats counts each time, with all else that is
+    /// written, and an image that comes to the text cap exactly is shown.
+    #[test]
+    fn text_written_for_repeated_entities_counts_up_to_the_text_cap() {
+        let long = "a".repeat(1000);
+        let links = format!(r#"<linearGradient id="a" gradientTransform="scale(2)"/>{}"#, r##"<linearGradient href="#a"/>"##.repeat(200));
+        let mixes = crate::export::MIXES;
+        // An image that shows the element with the attributes `repeated` 20 times after `before`. Its own
+        // text is longer than all that is written.
+        let image = |repeated: &str, before: &str| {
+            let (uses, own) = ("&r;".repeat(20), "x".repeat(40_000));
+            format!(
+                r#"<!DOCTYPE svg [<!ENTITY r "<rect width='1' height='1' {repeated}/>">]><svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><!--{own}-->{before}{uses}</g></svg>"#
+            )
+        };
+        // Whether the image is shown with `spent` bytes read before it, and the bytes read then.
+        let read = |svg: &str, spent: u64| {
+            let files = Files::default();
+            files.svg_text.store(spent, Ordering::Relaxed);
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            (matches!(kind, Some(ImageKind::SVG(_))), files.svg_text.load(Ordering::Relaxed))
+        };
+        let mixing = format!(r#"<style>rect{{font-family:{long}!important}}</style><g {mixes}="true"/><g>"#);
+        let images = [
+            ("a variable", image("font-family='var(--f)'", &format!(r#"<g style="--f:{long}">"#))),
+            (
+                "a style sheet with a variable",
+                image("style='opacity:1'", &format!(r#"<style>rect[style]{{stroke:red}}rect{{font-family:{long}}}</style><g style="--c:red">"#)),
+            ),
+            ("a style sheet with a mark", image("style='opacity:1'", &mixing)),
+        ];
+        // Those past the first, which takes the place of a style sheet or a custom property.
+        let again = 19 * (long.len() - "var(--f)".len()) as u64;
+        for (what, svg) in &images {
+            let (shown, text) = read(svg, 0);
+            assert!(shown && text >= svg.len() as u64 + again, "{what}: {text}");
+            assert_eq!(read(svg, MAX_NESTED_SVG_TEXT - text), (true, MAX_NESTED_SVG_TEXT), "{what}");
+            assert!(!read(svg, MAX_NESTED_SVG_TEXT - text + 1).0, "{what}");
+        }
+        // The transforms written count besides the repeated styles.
+        let grown = |svg: &str| read(svg, 0).1 - svg.len() as u64;
+        let transforms = grown(&doc(&links));
+        assert!(transforms > 200 * 20, "{transforms}");
+        assert!(grown(&image("style='opacity:1'", &format!("{links}{mixing}"))) >= again + transforms);
+        // Colors: 19 copies of `fill:inherit`, and the first in place of `fill:unset`.
+        assert_eq!(grown(&image("style='fill:unset'", "<g>")), 19 * 12 + 2);
+    }
+
+    /// The transforms written for what an entity repeats, and the names they get in style sheets, count as
+    /// they do where the file holds each copy.
+    #[test]
+    fn transforms_written_for_repeated_entities_count_as_those_of_copies() {
+        let grown = |svg: &str| {
+            let files = Files::default();
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert!(matches!(kind, Some(ImageKind::SVG(_))), "{:?}", files.left_out());
+            files.svg_text.load(Ordering::Relaxed) - svg.len() as u64
+        };
+        let server = "<linearGradient id='a' gradientTransform='scale(2)'/>";
+        let sheet = "<style>[gradientTransform]{opacity:1}</style>";
+        for (before, repeated) in [
+            (server.to_string(), "<linearGradient href='#a'/>"),
+            // One that is empty is written over.
+            (server.to_string(), "<linearGradient href='#a' gradientTransform=''/>"),
+            // One with its own gets a copy under another name.
+            (format!("{sheet}{server}<linearGradient href='#a'/>"), "<linearGradient gradientTransform='scale(3)'/>"),
+            (format!("{server}<linearGradient href='#a'/>"), sheet),
+        ] {
+            let svg = |doctype: &str, copies: &str| {
+                format!(r#"{doctype}<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{before}{copies}<rect width="1" height="1"/></svg>"#)
+            };
+            let entity = svg(&format!(r#"<!DOCTYPE svg [<!ENTITY r "{repeated}">]>"#), &"&r;".repeat(20));
+            let copies = svg("", &repeated.repeat(20));
+            assert!(grown(&copies) > grown(&svg("", repeated)), "{repeated}");
+            assert_eq!(grown(&entity), grown(&copies), "{repeated}");
         }
     }
 

@@ -5,12 +5,14 @@
 //! arrival order, and reports whether the tool still shows marked text so the engine interrupts a composition the tool
 //! ended. The caret itself is still drawn by the tool's overlay.
 
+use std::collections::HashSet;
+
 // PLAN: assumed `craft = { workspace = true }` in this crate's Cargo.toml (owner: hub-w1); `craft_ui` does not re-export
 // the editor input types, so they come through the `craft::behavior` facade.
 use craft::behavior::{
     EditCommand, EditorInput, Granularity, Metrics, MoveMods, NavMove, PartKey, PressPhase, Sense, SurroundingUnit as ImeUnit, TextPos,
 };
-use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides};
+use craft::keymap::{Binding, Chord, CommandDef, CommandRef, KeyInput, Layout, Overrides, Trigger};
 use craft::ui::contract::{
     CommandSet, Commands as _, Common, Component, Cx, EditorStep, Focus as _, MeasureCx, NoValue, Outcome, PaintUi, PartsCx, Props as _,
     Remember as _, Role, Show as _,
@@ -139,6 +141,88 @@ pub(crate) enum TypeEditorCommand {
     TitleCase,
     #[command(label = "Sentence case")]
     SentenceCase,
+    #[command(label = "6 pt")]
+    Size6,
+    #[command(label = "8 pt")]
+    Size8,
+    #[command(label = "9 pt")]
+    Size9,
+    #[command(label = "10 pt")]
+    Size10,
+    #[command(label = "11 pt")]
+    Size11,
+    #[command(label = "12 pt")]
+    Size12,
+    #[command(label = "14 pt")]
+    Size14,
+    #[command(label = "18 pt")]
+    Size18,
+    #[command(label = "24 pt")]
+    Size24,
+    #[command(label = "30 pt")]
+    Size30,
+    #[command(label = "36 pt")]
+    Size36,
+    #[command(label = "48 pt")]
+    Size48,
+    #[command(label = "60 pt")]
+    Size60,
+    #[command(label = "72 pt")]
+    Size72,
+    #[command(label = "Bullet")]
+    InsertBullet,
+    #[command(label = "Copyright Symbol")]
+    InsertCopyright,
+    #[command(label = "Ellipsis")]
+    InsertEllipsis,
+    #[command(label = "Paragraph Symbol")]
+    InsertParagraph,
+    #[command(label = "Registered Trademark Symbol")]
+    InsertRegistered,
+    #[command(label = "Section Symbol")]
+    InsertSection,
+    #[command(label = "Trademark Symbol")]
+    InsertTrademark,
+    #[command(label = "Em Dash")]
+    InsertEmDash,
+    #[command(label = "En Dash")]
+    InsertEnDash,
+    #[command(label = "Discretionary Hyphen")]
+    InsertDiscretionaryHyphen,
+    #[command(label = "Nonbreaking Hyphen")]
+    InsertNonBreakingHyphen,
+    #[command(label = "Double Left Quotation Marks")]
+    InsertDoubleLeftQuote,
+    #[command(label = "Double Right Quotation Marks")]
+    InsertDoubleRightQuote,
+    #[command(label = "Single Left Quotation Mark")]
+    InsertSingleLeftQuote,
+    #[command(label = "Single Right Quotation Mark")]
+    InsertSingleRightQuote,
+    #[command(label = "Em Space")]
+    InsertEmSpace,
+    #[command(label = "En Space")]
+    InsertEnSpace,
+    #[command(label = "Hair Space")]
+    InsertHairSpace,
+    #[command(label = "Sixth Space")]
+    InsertSixthSpace,
+    #[command(label = "Thin Space")]
+    InsertThinSpace,
+    #[command(label = "Nonbreaking Space")]
+    InsertNonBreakingSpace,
+    #[command(label = "Figure Space")]
+    InsertFigureSpace,
+    #[command(label = "Punctuation Space")]
+    InsertPunctuationSpace,
+    #[command(label = "Third Space")]
+    InsertThirdSpace,
+    #[command(label = "Quarter Space")]
+    InsertQuarterSpace,
+    #[command(label = "Forced Line Break")]
+    InsertForcedLineBreak,
+    #[command(label = "Tab")]
+    InsertTab,
     /// Step the type with the Left arrow: the editor's key table reads Option+Left and Option+Right as word moves on
     /// macOS and gives Alt+Up and Alt+Down no move, so the Alt+arrow chords are commands and reach the tool with Alt.
     #[command(
@@ -172,10 +256,10 @@ pub(crate) enum TypeEditorCommand {
 /// The entry key (`crate::keymap::command_of`) of the app command each of the Type tool's commands in
 /// [`TypeEditorCommand`] runs: production ran their chords while the tool typed, where a text field runs no shortcut
 /// (`TypingRule::AllWait`).
-// shortcut: only the Type tool's commands with a default chord and Type › Change Case's items, which change the selected
-// characters, are here; a chord the user gives another type command runs only outside typing, add it here if that is
-// asked for.
-const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
+// shortcut: only the Type tool's commands with a default chord and the items of Type › Change Case, Size and the Insert
+// submenus, which act on the selected characters or at the caret, are here; a chord the user gives another type command
+// runs only outside typing, add it here if that is asked for.
+const APP_COMMANDS: [(TypeEditorCommand, &str); 65] = [
     (TypeEditorCommand::HiddenCharacters, "type.hiddenCharacters"),
     (TypeEditorCommand::AlignLeft, "type.alignLeft"),
     (TypeEditorCommand::AlignCenter, "type.alignCenter"),
@@ -200,10 +284,52 @@ const APP_COMMANDS: [(TypeEditorCommand, &str); 24] = [
     (TypeEditorCommand::LowerCase, r#"type.changeCase {"case":"lower"}"#),
     (TypeEditorCommand::TitleCase, r#"type.changeCase {"case":"title"}"#),
     (TypeEditorCommand::SentenceCase, r#"type.changeCase {"case":"sentence"}"#),
+    (TypeEditorCommand::Size6, r#"text.setStyle {"size":6}"#),
+    (TypeEditorCommand::Size8, r#"text.setStyle {"size":8}"#),
+    (TypeEditorCommand::Size9, r#"text.setStyle {"size":9}"#),
+    (TypeEditorCommand::Size10, r#"text.setStyle {"size":10}"#),
+    (TypeEditorCommand::Size11, r#"text.setStyle {"size":11}"#),
+    (TypeEditorCommand::Size12, r#"text.setStyle {"size":12}"#),
+    (TypeEditorCommand::Size14, r#"text.setStyle {"size":14}"#),
+    (TypeEditorCommand::Size18, r#"text.setStyle {"size":18}"#),
+    (TypeEditorCommand::Size24, r#"text.setStyle {"size":24}"#),
+    (TypeEditorCommand::Size30, r#"text.setStyle {"size":30}"#),
+    (TypeEditorCommand::Size36, r#"text.setStyle {"size":36}"#),
+    (TypeEditorCommand::Size48, r#"text.setStyle {"size":48}"#),
+    (TypeEditorCommand::Size60, r#"text.setStyle {"size":60}"#),
+    (TypeEditorCommand::Size72, r#"text.setStyle {"size":72}"#),
+    (TypeEditorCommand::InsertBullet, r#"type.insert {"char":"bullet"}"#),
+    (TypeEditorCommand::InsertCopyright, r#"type.insert {"char":"copyright"}"#),
+    (TypeEditorCommand::InsertEllipsis, r#"type.insert {"char":"ellipsis"}"#),
+    (TypeEditorCommand::InsertParagraph, r#"type.insert {"char":"paragraph"}"#),
+    (TypeEditorCommand::InsertRegistered, r#"type.insert {"char":"registered"}"#),
+    (TypeEditorCommand::InsertSection, r#"type.insert {"char":"section"}"#),
+    (TypeEditorCommand::InsertTrademark, r#"type.insert {"char":"trademark"}"#),
+    (TypeEditorCommand::InsertEmDash, r#"type.insert {"char":"emDash"}"#),
+    (TypeEditorCommand::InsertEnDash, r#"type.insert {"char":"enDash"}"#),
+    (TypeEditorCommand::InsertDiscretionaryHyphen, r#"type.insert {"char":"discretionaryHyphen"}"#),
+    (TypeEditorCommand::InsertNonBreakingHyphen, r#"type.insert {"char":"nonBreakingHyphen"}"#),
+    (TypeEditorCommand::InsertDoubleLeftQuote, r#"type.insert {"char":"doubleLeftQuote"}"#),
+    (TypeEditorCommand::InsertDoubleRightQuote, r#"type.insert {"char":"doubleRightQuote"}"#),
+    (TypeEditorCommand::InsertSingleLeftQuote, r#"type.insert {"char":"singleLeftQuote"}"#),
+    (TypeEditorCommand::InsertSingleRightQuote, r#"type.insert {"char":"singleRightQuote"}"#),
+    (TypeEditorCommand::InsertEmSpace, r#"type.insert {"char":"emSpace"}"#),
+    (TypeEditorCommand::InsertEnSpace, r#"type.insert {"char":"enSpace"}"#),
+    (TypeEditorCommand::InsertHairSpace, r#"type.insert {"char":"hairSpace"}"#),
+    (TypeEditorCommand::InsertSixthSpace, r#"type.insert {"char":"sixthSpace"}"#),
+    (TypeEditorCommand::InsertThinSpace, r#"type.insert {"char":"thinSpace"}"#),
+    (TypeEditorCommand::InsertNonBreakingSpace, r#"type.insert {"char":"nonBreakingSpace"}"#),
+    (TypeEditorCommand::InsertFigureSpace, r#"type.insert {"char":"figureSpace"}"#),
+    (TypeEditorCommand::InsertPunctuationSpace, r#"type.insert {"char":"punctuationSpace"}"#),
+    (TypeEditorCommand::InsertThirdSpace, r#"type.insert {"char":"thirdSpace"}"#),
+    (TypeEditorCommand::InsertQuarterSpace, r#"type.insert {"char":"quarterSpace"}"#),
+    (TypeEditorCommand::InsertForcedLineBreak, r#"type.insert {"char":"forcedLineBreak"}"#),
+    (TypeEditorCommand::InsertTab, r#"type.insert {"char":"tab"}"#),
 ];
 
 /// Each of the Type tool's commands with the chords of its app command among `defs`, the user's own (`overrides`)
-/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it.
+/// included, for the catalog's `replace_defaults`: a chord moved or taken away moves with it. A chord the user gives
+/// to one of the editor's own commands is that command's while the tool types ([`own_keys`]).
 pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'static str, Vec<Binding>)> {
     // A set can spell a key with params its own way (`type.changeCase {"case": "upper"}`), which the keymap reads too.
     let respelled = |id: &str| {
@@ -215,16 +341,59 @@ pub(crate) fn app_keys(defs: &[CommandDef], overrides: &Overrides) -> Vec<(&'sta
         Some(scope) if scope.is_app() => Binding::new(binding.trigger),
         _ => binding,
     };
+    let platform = crate::keymap::platform();
+    let own = own_keys(overrides);
+    // A default in a scope makes the keymap know that scope, so a binding in an unknown one stays out of the defaults.
+    let given = |texts: &[String]| -> Vec<Binding> { crate::keymap::usable_bindings(texts, platform).map(without_app).collect() };
+    let defaults = |id: &str| defs.iter().find(|def| def.command.key_text() == id).map(|def| def.defaults.clone()).unwrap_or_default();
     APP_COMMANDS
         .iter()
         .map(|(command, id)| {
-            let keys = match overrides.get(id).or_else(|| respelled(id)) {
-                Some(texts) => texts.iter().filter_map(|text| Binding::parse(text).ok()).map(without_app).collect(),
-                None => defs.iter().find(|def| def.command.key_text() == *id).map(|def| def.defaults.clone()).unwrap_or_default(),
+            // The keymap keeps a command's defaults when it can use none of its entry's texts, and an empty entry clears them.
+            let mut keys = match overrides.get(id).or_else(|| respelled(id)) {
+                Some(texts) => Some(given(texts)).filter(|keys| !keys.is_empty() || texts.is_empty()).unwrap_or_else(|| defaults(id)),
+                None => defaults(id),
             };
+            keys.retain(|binding| !own.contains(&binding.trigger.effective(platform)));
             (command.id(), keys)
         })
         .collect()
+}
+
+/// The shortcuts, as [`Trigger::effective`] gives them on this platform, that `overrides` give to the editor's own
+/// commands (Step, Commit) while the tool types, without the ones the keymap drops.
+pub(crate) fn own_keys(overrides: &Overrides) -> HashSet<Trigger> {
+    let platform = crate::keymap::platform();
+    // A chord a set gives such a command in another scope is free while the tool types.
+    let while_typing = |binding: &Binding| binding.scope.as_ref().is_none_or(|scope| scope.as_str() == TYPE_EDITOR_SCOPE.name());
+    let (defs, no_default) = (TypeEditorCommand::defs().unwrap_or_default(), TypeEditorCommand::no_default_on());
+    let mut own = HashSet::new();
+    let is_own = |command: &CommandRef| command.id.starts_with(TYPE_EDITOR_SCOPE.name()) && copied_command(command).is_none();
+    for (command, texts) in crate::keymap::read_entries(overrides).filter(|(command, _)| is_own(command)) {
+        let Some(def) = defs.iter().find(|def| def.command.key() == command.key()) else { continue };
+        let has_defaults = !no_default.contains(&(def.command.id.as_str(), platform));
+        let is_default = |trigger: &Trigger| has_defaults && def.defaults.iter().any(|default| default.trigger.effective(platform) == *trigger);
+        let bindings = crate::keymap::usable_bindings(texts, platform).filter(|binding| !binding.trigger.is_hold());
+        let given: HashSet<Trigger> = bindings.filter(while_typing).map(|binding| binding.trigger.effective(platform)).collect();
+        // An entry of several shortcuts lists the defaults the command kept too, which the user did not choose over an app
+        // command. The only shortcut of an entry, also when the entry lists it twice, is the user's choice.
+        let only = given.len() == 1;
+        own.extend(given.into_iter().filter(|trigger| only || !is_default(trigger)));
+    }
+    own
+}
+
+/// Whether the Type tool types, with no text field focused, in a set that has a shortcut of its own for one of the tool's
+/// commands: the native menu bar then leaves [`own_keys`] to the tool.
+pub(crate) fn keeps_own_keys(app: &VectorcraftApp) -> bool {
+    let field = || app.ui_ctx.as_ref().is_some_and(|ctx| WindowHost::of(ctx).typing());
+    app.session.tool_wants_text() && app.shortcut_overrides.iter().any(|(key, _)| key.starts_with(TYPE_EDITOR_SCOPE.name())) && !field()
+}
+
+/// The entry key of the app command that `command` is the Type tool's copy of ([`APP_COMMANDS`]), `None` for any other
+/// command. A copy has its app command's shortcut and none of its own, so Keyboard Shortcuts lists the app command alone.
+pub(crate) fn copied_command(command: &CommandRef) -> Option<&'static str> {
+    TypeEditorCommand::from_ref(command)?.app_command()
 }
 
 // PLAN: `#[command(scope = ..)]` takes a string literal, so the scope is named here once and the set's own constant is
@@ -607,7 +776,10 @@ impl Component for TypeEditor<'_> {
 /// Shows the editor part over the Type tool's caret while the tool edits text, before the tool host; returns the part's
 /// id. A new edit target is a new IME owner, so a reloaded document interrupts its composition. The part is shown at
 /// the caret's rect and takes no room in the canvas's flow, as the canvas's other overlays are.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::Id> {
+///
+/// The keys of a pass go to what had the focus as it began. An edit that a script's run left starts without a press, so
+/// the text typed in its first pass is typed here when the canvas `canvas` had the keys ([`type_first_text`]).
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, canvas: Option<egui::Id>) -> Option<egui::Id> {
     if !app.session.tool_wants_text() || app.viewport_hidden(ui.ctx()) {
         return None;
     }
@@ -620,9 +792,32 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {
-        focus::request(ui.ctx(), FocusTarget::Id(out.response.id));
+        let left = app.session.script_left_text() && !app.dialog_has_keys() && canvas.is_some_and(|id| crate::canvas::canvas_has_keys(app, id));
+        if focus::request(ui.ctx(), FocusTarget::Id(out.response.id)) && left {
+            type_first_text(app, ui.ctx(), view);
+        }
     }
     Some(out.response.id)
+}
+
+/// Types the text of the pass's events in the edited text, and deletes there with Backspace and Delete, in the order they
+/// came. The keys run no command ([`crate::caches::CanvasCache::typed_first_text`]).
+fn type_first_text(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
+    use egui::Event;
+    for event in ctx.input(|i| i.events.clone()) {
+        match event {
+            Event::Text(text) => {
+                app.canvas.typed_first_text = true;
+                let r = app.session.tool_typed_text(&text, view);
+                crate::canvas::apply_requests(app, r);
+            }
+            Event::Key { key: key @ (egui::Key::Backspace | egui::Key::Delete), pressed: true, modifiers, .. } if modifiers.is_none() => {
+                app.canvas.typed_first_text = true;
+                text_key(app, if key == egui::Key::Delete { ToolKey::Delete } else { ToolKey::Backspace }, Mods::default());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What [`keep_keys`] keeps between passes of the keys' way out of the edit.

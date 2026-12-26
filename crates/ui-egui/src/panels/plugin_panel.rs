@@ -66,7 +66,7 @@ type PanelTheme = (craft::theme::ThemeId, craft::theme::ModeChoice, Option<craft
 fn theme_key(app: &VectorcraftApp) -> PanelTheme {
     let prefs = &app.session.prefs;
     let (id, mode, accent) = crate::theme::root_theme(prefs);
-    (id, mode, accent, prefs.ui_contrast == "high")
+    (id, mode, accent, crate::theme::high_contrast(prefs, app.ui_ctx.as_ref()))
 }
 
 /// What a plug-in's panel shows.
