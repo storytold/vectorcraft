@@ -3361,6 +3361,12 @@ color and their Template, Print, Preview and Dim Images settings. A layer with C
 editing data, with a warning. So does a layer that is itself 8 or more levels deep in opacity masks, symbols, live objects
 and pattern tiles: opacity masks on objects and on layers are kept 8 deep.
 
+The editing copy of a CMYK document, in a PDF-compatible `.ai` file and in an EPS with `editableEps`, stores RGB and Lab colors in
+CMYK, converted through the document's color settings: fills and strokes, type, gradient stops, mesh points and the colors of
+drop shadows and glows. Fills, strokes and type linked to a global or spot swatch and gradient stops linked to a spot one
+keep the link, and the swatch's own RGB or Lab color is written beside its CMYK equivalent. The document that the file
+also carries keeps the colors as they are, and VectorCraft opens that one.
+
 An Illustrator EPS (version 9 on) or `.ai` file opens from the editing data it carries (after the EPS page; in the
 `.ai` file's PDF private data): layers and sublayers (name, order, visibility, lock, printing, preview, dimming,
 colour), groups as they were nested, compound paths, clipping groups, object names, hidden and locked objects, fills and

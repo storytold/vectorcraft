@@ -32,8 +32,9 @@ use std::sync::Arc;
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    Appearance, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Document, Fractions, GraphDesign, GraphKind, GraphSpec, MAX_GRAPH_CATEGORIES,
-    MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PatternDef, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
+    Appearance, ColorMode, ColumnDesign, ColumnType, DEFAULT_FILLED_LINE_WIDTH, Document, Fractions, GraphDesign, GraphKind, GraphSpec,
+    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, PatternDef, SeriesPaint, SeriesStrokeStyle, TickLength, ValueAxisSide,
+    default_series_color,
 };
 
 use super::directives::holds_text_slot;
@@ -45,6 +46,7 @@ use crate::ai_graph::{
     columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat,
     framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
 };
+use crate::ai_ops::in_mode;
 
 /// Most cells of a graph's table, its label row and column included.
 const MAX_CELLS: usize = 2_600_000;
@@ -986,7 +988,8 @@ struct Drawn {
 /// series with a band and no stroke on its other paths, keep no stroke at all: the graph draws their lines
 /// in its own color and 1 pt wide, and their marks without a stroke, unless [`keep_empty_lines`] keeps the
 /// line of a series of marks alone empty. In a CMYK document's file the marks of the former keep no fill
-/// either when it is the CMYK equivalent of the default color ([`cmyk_default`]).
+/// either when it is the CMYK equivalent of the default color, or shows near it beside a line or a band
+/// ([`cmyk_default`]).
 /// A series drawn with a graph design (`design`) has a group for
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
@@ -1038,8 +1041,11 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         // Marks alone without a stroke have the graph's own strokes too.
         if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks, cmyk.then_some(NEAR_DEFAULT)) {
             // Marks in the CMYK equivalent of the default color stay the color of the lines when the graph
-            // draws both again.
-            if cmyk && slot.fill.as_ref().is_some_and(|fill| cmyk_default(series, fill, NEAR_DEFAULT)) {
+            // draws both again. Marks without a line or a band keep another color that shows
+            // the same or near it.
+            let default = || Paint::solid(in_mode(default_series_color(series, ColorMode::Rgb), ColorMode::Cmyk));
+            let own = |fill: &Paint| if lines.is_empty() && !banded { *fill == default() } else { cmyk_default(series, fill, NEAR_DEFAULT) };
+            if cmyk && slot.fill.as_ref().is_some_and(own) {
                 slot.fill = None;
             }
             continue;
