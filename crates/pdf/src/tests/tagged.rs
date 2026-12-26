@@ -22,7 +22,7 @@ fn style() -> CharStyle {
     CharStyle { size: 12.0, fill: Paint::solid(Color::BLACK), ..Default::default() }
 }
 
-fn type_at(y: f64, text: &str) -> Node {
+pub(super) fn type_at(y: f64, text: &str) -> Node {
     Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, y), text, style()))))
 }
 
@@ -285,7 +285,7 @@ fn transform_effect() -> Effect {
 
 /// The structure tree ([`File::tree`]) of the tagged export of `d` with outlined type, whose
 /// characters name it, and the settings `v`. Its content is checked.
-fn link_tree(d: &Document, mut v: Value) -> Vec<String> {
+pub(super) fn link_tree(d: &Document, mut v: Value) -> Vec<String> {
     v["advanced"] = json!({"outlineText": true});
     let pdf = tagged(d, v);
     let file = File::new(&pdf);
@@ -515,6 +515,29 @@ fn a_linked_clipping_path_holds_its_own_type() {
     group.set_clips(true);
     let tree = [r#"P[Link[Span["Clip"] https://example.com/clip]]"#, r#"P["Clipped"]"#];
     assert_eq!(link_tree(&doc(vec![group]), json!({})), tree);
+}
+
+#[test]
+fn a_compound_path_component_link_is_read_where_the_compound_is_drawn() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let appearance = piece.appearance.clone();
+    let mut compound = Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(piece)], rule: craft_geom::FillRule::NonZero });
+    compound.appearance = appearance;
+    let d = doc(vec![type_at(60.0, "Below"), compound, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+#[test]
+fn a_component_link_in_an_unpainted_compound_clip_is_read_before_the_clipped_type() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let mut clip = Node::new(NodeId(100), NodeKind::Compound { children: vec![Arc::new(piece)], rule: craft_geom::FillRule::NonZero });
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let d = doc(vec![type_at(60.0, "Below"), group, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Clipped"]"#, r#"P["Above"]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
 }
 
 #[test]

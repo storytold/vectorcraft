@@ -3702,7 +3702,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// strokes. Frame artwork paints before that clip group; a clipping layer keeps its ruler guides
 /// last. [`knockout_inside`] sets the Knockout Group of both, and [`painted_clip_inner`] finds that
 /// clip group. The other members stay as they are. Hidden type paints nothing.
-/// When both fills and strokes paint, only the fills carry the type's slice options.
+/// When type has both fills and strokes, Expand Appearance keeps its slice on the fills alone,
+/// while document export keeps it on both parts so each link has its description.
 pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let Some(first) = n.children().and_then(|ch| ch.first()).filter(|_| n.clips()) else { return };
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
@@ -3713,7 +3714,10 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         return;
     }
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
-    if let Some(stroke) = paint.stroke.as_mut().filter(|s| paint.fill.is_some() && s.extras().slice.is_some()) {
+    if paint.fill.is_some()
+        && !crate::bake::baking_for_export()
+        && let Some(stroke) = paint.stroke.as_mut().filter(|s| s.extras().slice.is_some())
+    {
         stroke.extras_mut().slice = None;
     }
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));

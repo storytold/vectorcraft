@@ -947,6 +947,39 @@ fn type_in_a_clipping_group_with_a_fill_of_its_own_keeps_its_effect() {
 }
 
 #[test]
+fn export_keeps_the_image_slice_on_clipping_type_fills_and_strokes() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::rgb(0.0, 0.0, 1.0)),
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 2.0,
+        ..Default::default()
+    };
+    let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))));
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A blue letter H".into(), ..Default::default() };
+    text.extras_mut().slice = Some(Box::new(slice.clone()));
+    let art = Node::path(
+        NodeId(3),
+        shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+    let mut group = Node::group(NodeId(6), vec![Arc::new(clip)]);
+    group.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+
+    let d = bake_document(&doc_with(group)).unwrap();
+    let parts = d.node(NodeId(5)).unwrap().children().unwrap();
+    let [inner, stroke] = parts.as_slice() else { panic!("expected a clipping group and stroke art") };
+    assert!(inner.clips());
+    let fill = &inner.children().unwrap()[1];
+    assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
+    assert_eq!(stroke.extras().slice.as_deref(), Some(&slice));
+}
+
+#[test]
 fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() {
     if skip_without_craft_fonts() {
         return;

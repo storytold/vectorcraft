@@ -5800,7 +5800,9 @@ fn clipping_type_with_fill_and_stroke_keeps_one_image_slice() {
 
     let inner = crate::reshape::painted_clip_inner(&clip).expect("the stroke is art beside the clip");
     let fill = &inner.children().unwrap()[1];
+    let stroke = &clip.children().unwrap()[1];
     assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
+    assert!(stroke.extras().slice.is_none());
     let mut slices = 0;
     clip.walk(&mut |node| slices += usize::from(node.extras().slice.is_some()));
     assert_eq!(slices, 1);

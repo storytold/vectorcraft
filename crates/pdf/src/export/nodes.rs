@@ -653,12 +653,32 @@ impl Exporter<'_> {
         self.measured_node(s, n, page, force, None);
     }
 
+    /// Gives each link in `art` the current reading position in a tagged file.
+    pub(super) fn position_art_links(&mut self, art: &[Arc<Node>]) {
+        if !matches!(self.tagging, Tagging::On) {
+            return;
+        }
+        for n in art {
+            if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+                continue;
+            }
+            let outside = self.open_link(n);
+            if let Some(children) = n.children() {
+                self.position_art_links(children);
+            }
+            self.linked.enter(outside);
+        }
+    }
+
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
         // A clipping path is the lowest object of its group: its link is read before the art, whatever
         // its paint and even with none.
         let outside = self.open_link(clip);
+        if let Some(children) = clip.children() {
+            self.position_art_links(children);
+        }
         // Its painted parts use its link state. The clipped art uses the enclosing state.
         let own = self.linked.enter(outside);
         let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, (clip, own), rest, page) else { return };
@@ -794,7 +814,11 @@ impl Exporter<'_> {
                     self.node(s, &art, page, true);
                 }
             }
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => self.path_art(s, n, page),
+            NodeKind::Compound { children, .. } => {
+                self.position_art_links(children);
+                self.path_art(s, n, page);
+            }
+            NodeKind::Path { .. } => self.path_art(s, n, page),
             NodeKind::Text(t) => self.text(s, n, t, page),
             NodeKind::Image(im) if !n.is_distorted_image() => self.image_art(s, n, im, masked),
             NodeKind::Blend { .. }

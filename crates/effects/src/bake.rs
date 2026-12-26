@@ -171,6 +171,8 @@ thread_local! {
     /// Whether [`bake_node`] is baking inside an object the export does not write ([`unwritten`]),
     /// where no instance is placed.
     static UNWRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether a whole document is baking for export.
+    static FOR_EXPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`bake_node`] is baking the clipping path of a clip group or clipping layer, where
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -272,6 +274,25 @@ impl Drop for Written {
     fn drop(&mut self) {
         UNWRITTEN.with(|c| c.set(self.0));
     }
+}
+
+/// Sets [`FOR_EXPORT`] until it is dropped.
+struct ForExport(bool);
+
+impl ForExport {
+    fn enter() -> Self {
+        Self(FOR_EXPORT.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for ForExport {
+    fn drop(&mut self) {
+        FOR_EXPORT.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn baking_for_export() -> bool {
+    FOR_EXPORT.with(std::cell::Cell::get)
 }
 
 /// Whether art shows, for the count of [`group_effects_left_out`].
@@ -2791,6 +2812,7 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
+    let _export = ForExport::enter();
     bake_with_faces(doc, placing, &[])
 }
 

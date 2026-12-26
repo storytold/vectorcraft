@@ -266,6 +266,9 @@ impl Exporter<'_> {
         }
         // The clipping paths in the art are divided again in each part, while there is some left.
         let outermost = self.repeats_left.replace(left).is_none();
+        if inner.is_some() {
+            self.position_art_links(rest);
+        }
         for part in parts {
             s.push_clip_path(&part.area, &krilla::paint::FillRule::NonZero);
             for (path, clip) in part.paths.iter().zip(&clips) {
