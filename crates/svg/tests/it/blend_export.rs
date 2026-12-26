@@ -1463,7 +1463,7 @@ fn a_knockout_group_in_symbol_art_that_svg_isolates_is_reported() {
 }
 
 /// The warning about a knockout group in symbol art does not depend on which instance is written first:
-/// one of the symbol that holds the group, or one of a symbol that shows it through 70 others. With
+/// one of the symbol that holds the group, or one of a symbol that shows it 64 or 70 symbols deep. With
 /// overrides on every instance it is the same.
 #[test]
 fn a_knockout_group_in_symbol_art_is_reported_whichever_symbol_comes_first() {
@@ -1478,7 +1478,7 @@ fn a_knockout_group_in_symbol_art_is_reported_whichever_symbol_comes_first() {
             }
             n
         };
-        for shown in [&["Badge"][..], &["Level 70"], &["Badge", "Level 70"], &["Level 70", "Badge"]] {
+        for shown in [&["Badge"][..], &["Level 70"], &["Badge", "Level 64"], &["Level 64", "Badge"]] {
             let mut d = Document::new(20.0, 20.0);
             let (yellow, red, mut top) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [200, 0, 0]), rect(&mut d, r, [0, 255, 255]));
             top.blend = BlendMode::Multiply;
