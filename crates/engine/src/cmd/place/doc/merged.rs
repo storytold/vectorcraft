@@ -498,7 +498,7 @@ impl Reader<'_> {
         let paragraph = run_at(papx, ch.1).and_then(|i| papx.get(i));
         let (para, mut base) = self.sheet.paragraph_style(paragraph.map_or(0, |r| r.istd));
         if let Some(m) = modifier.as_ref().filter(|m| !m.para.is_empty()) {
-            self.cells.read += m.para.len() + paragraph.map_or(0, |r| r.grpprl.len());
+            // `table_mark` has counted the bytes of both.
             (_, base) = self.modified(paragraph, para, base, &m.para);
         }
         let run = run_at(chpx, ch.1).and_then(|i| chpx.get(i));
@@ -566,20 +566,27 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Sheet;
+    use super::super::{Modifier, Sheet};
     use super::*;
 
     /// Where the covered cells start and end in the text of `before` paragraphs, which share the
     /// properties `shared`, and a table of one column and two rows whose cells are merged.
     fn covered(before: usize, shared: &[u8]) -> Vec<(usize, usize)> {
+        covered_after('\r', 0, before, shared, &[])
+    }
+
+    /// As [`covered`], where the `before` paragraphs end with `mark` and have the piece properties `prm`,
+    /// from `modifiers`.
+    fn covered_after(mark: char, prm: u16, before: usize, shared: &[u8], modifiers: &[Modifier]) -> Vec<(usize, usize)> {
         // sprmPFInTable, sprmPFTtp, sprmTInsert and sprmTVertMerge.
         let row = |flag: u8| [0x16, 0x24, 1, 0x17, 0x24, 1, 0x21, 0x76, 0, 1, 0xE8, 0x03, 0x2B, 0xD6, 2, 0, flag];
         let (first, second) = (row(3), row(1));
-        let text: Vec<Char> = std::iter::repeat_n('\r', before).chain(['\u{7}'; 4]).zip(0..).map(|(c, fc)| (c, fc, 1, 0)).collect();
+        let marks = std::iter::repeat_n((mark, prm), before).chain([('\u{7}', 0); 4]);
+        let text: Vec<Char> = marks.zip(0..).map(|((c, prm), fc)| (c, fc, 1, prm)).collect();
         let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
         let papx = [run(0, before, shared), run(before + 1, before + 2, &first), run(before + 3, before + 4, &second)];
         let sheet = Sheet::default();
-        let mut reader = Reader::new(&sheet, &[], &[]);
+        let mut reader = Reader::new(&sheet, &[], modifiers);
         reader.find_covered_cells(&text, 0..text.len(), &[], &papx, |ch| matches!(ch.0, '\r' | '\u{7}'));
         reader.cells.covered.iter().map(|cell| (cell.text.start, cell.text.end)).collect()
     }
@@ -592,6 +599,18 @@ mod tests {
         let most = MAX_READ / shared.len();
         assert_eq!(covered(most - 1, &shared), [(most + 1, most + 2)]);
         assert!(covered(most, &shared).is_empty());
+    }
+
+    #[test]
+    fn the_paragraph_properties_of_a_row_mark_count_once() {
+        let mut shared = vec![0u8; 1 << 16];
+        shared[..4].copy_from_slice(&[0x08, 0xD6, 0xFD, 0xFF]);
+        // The marks before the table end rows without cells, by the sprmPFTtp of their piece.
+        let row_end = [0x17, 0x24, 1];
+        let modifiers = [Modifier::of(&row_end)];
+        let most = MAX_READ / (shared.len() + row_end.len());
+        assert_eq!(covered_after('\u{7}', 1, most, &shared, &modifiers), [(most + 2, most + 3)]);
+        assert!(covered_after('\u{7}', 1, most + 1, &shared, &modifiers).is_empty());
     }
 
     #[test]
