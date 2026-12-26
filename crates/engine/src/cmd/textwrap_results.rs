@@ -898,7 +898,7 @@ mod tests {
     fn expanded_strokes_and_fills_past_the_outline_limit_warn_once() {
         type Make = fn(&mut Document, usize) -> Node;
         let oval = "10 pt. Oval";
-        let cases: [(&str, Value, Make, usize); 4] = [
+        let cases: [(&str, Value, Make, usize); _] = [
             ("object.path.outlineStroke", json!({}), stroked, 4500),
             ("object.expand", json!({"object": false, "fill": false}), stroked, 4500),
             ("effect.expandAppearance", json!({}), four_fills, 1300),
@@ -1098,11 +1098,7 @@ mod tests {
         for (before, after, details) in [
             (json!({}), WRAPS_DROPPED, vec![WRAPS_DROPPED]),
             (json!({"warning": "First", "warningDetails": ["First"]}), appended.as_str(), vec!["First", WRAPS_DROPPED]),
-            (
-                json!({"warning": prepended, "warningDetails": [WRAPS_DROPPED, "First"]}),
-                prepended.as_str(),
-                vec![WRAPS_DROPPED, "First"],
-            ),
+            (json!({"warning": prepended, "warningDetails": [WRAPS_DROPPED, "First"]}), prepended.as_str(), vec![WRAPS_DROPPED, "First"]),
         ] {
             let mut reply = before.clone();
             warn_dropped(&mut reply, false);

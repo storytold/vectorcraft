@@ -737,7 +737,10 @@ fn surviving_sampled_symbols(doc: &Document, mut linked: Vec<NodeId>) -> Vec<Nod
 enum AppearanceExpansion {
     NoWarning,
     /// The step's joined warning and its individual warnings in order.
-    Warning { warning: Value, details: Vec<Value> },
+    Warning {
+        warning: Value,
+        details: Vec<Value>,
+    },
     /// The step left the selection unchanged and reported why.
     Skipped {
         error: EngineError,
