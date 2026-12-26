@@ -370,6 +370,51 @@ fn stops_that_mix_a_spot_ink_with_process_inks_are_written_as_they_look() {
     }
 }
 
+/// The wedges of a conic gradient between two spot inks, one of them mixed with process inks, have
+/// the colors of the two inks printed over each other, not of a plain mix of the two stops.
+#[test]
+fn conic_wedges_show_two_spot_inks_printed_over_each_other() {
+    let first = Color::cmyk(0.8, 0.0, 0.2, 0.0);
+    let second = Color::cmyk(0.0, 0.7, 0.6, 0.0);
+    let mixed = Color::cmyk(0.8, 0.0, 0.2, 0.3);
+    let g = Gradient::new(
+        GradientKind::Conic,
+        vec![
+            GradientStop { swatch: Some("First".into()), plates: Some([0.0, 0.0, 0.0, 0.3]), ..GradientStop::new(0.0, mixed) },
+            GradientStop { swatch: Some("Second".into()), ..GradientStop::new(1.0, second) },
+        ],
+    );
+    let plain = Gradient::new(GradientKind::Conic, vec![GradientStop::new(0.0, mixed), GradientStop::new(1.0, second)]);
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.color_mode = mode;
+        for (name, color) in [("First", first), ("Second", second)] {
+            doc.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        let shown = vectorcraft_doc::inks::shown_gradient(&doc, &g).unwrap();
+        let wedges = |gradient| {
+            let mut doc = doc.clone();
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), fill, Paint::None);
+            let l = doc.layers[0].id;
+            doc.insert(Some(l), 0, n).unwrap();
+            let out = write(&doc);
+            assert!(out.warnings.iter().any(|w| w == CONIC), "{mode:?}: {:?}", out.warnings);
+            let text = String::from_utf8_lossy(&out.bytes);
+            let (_, art) = text.split_once("%%EndSetup\n").unwrap();
+            let (_, clipped) = art.split_once("\nq\n").unwrap();
+            let (wedges, _) = clipped.split_once("\nQ\n").unwrap();
+            assert!(wedges.contains("\nf\n"), "{mode:?}");
+            wedges.to_owned()
+        };
+        let linked_wedges = wedges(g.clone());
+        let shown_wedges = wedges(shown);
+        let plain_wedges = wedges(plain.clone());
+        assert_eq!(linked_wedges, shown_wedges, "{mode:?}");
+        assert_ne!(linked_wedges, plain_wedges, "{mode:?}");
+    }
+}
+
 /// A radial gradient repeated out from a center far from the shape is written with its ramp points
 /// (percent) to five decimals, so its runs keep their places hundreds of runs out.
 #[test]

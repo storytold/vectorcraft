@@ -806,7 +806,8 @@ impl<'a> Writer<'a> {
 
     /// A conic gradient fill (the format has no conic gradient) as [`CONIC_WEDGES`] solid wedges
     /// about its center clipped to `path` (filled by `rule`), each running on to the seam under
-    /// the next ([`vectorcraft_color::GradientGeom::conic_wedges`]).
+    /// the next ([`vectorcraft_color::GradientGeom::conic_wedges`]), in the colors the canvas shows,
+    /// with two spot inks side by side printed over each other.
     fn conic_object(&mut self, path: &PathData, rule: FillRule, f: &FillLayer, g: &GradientPaint) {
         self.warn(CONIC);
         if g.gradient.stops.iter().any(|s| s.opacity < 1.0) {
@@ -827,8 +828,10 @@ impl<'a> Writer<'a> {
         if several {
             self.line("*U");
         }
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
+        let sample = shown.gradient.sampler_keep_model();
         for (pts, t) in wedges {
-            let (color, _) = g.gradient.sample_keep_model(spread(t) as f32);
+            let (color, _) = sample(spread(t) as f32);
             let wedge = FillLayer { paint: Paint::solid(color), ..f.clone() };
             self.path_object(&PathData::single(SubPath::polyline(&pts, true)), FillRule::NonZero, Some(&wedge), None);
         }

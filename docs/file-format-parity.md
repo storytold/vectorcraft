@@ -515,7 +515,8 @@ private editing data. VectorCraft:
   Stops that mix inks lose their spot swatch link and no longer print on the spot plate. Between a stop that mixes inks
   and one of another spot ink, stops are added where the colors of the two inks printed over each other differ from a
   plain mix of the two stops. The added stops are left out, with a warning, when the gradient would then have more than
-  256 stops.
+  256 stops. Conic gradients are written as solid wedges of the colors the canvas shows, including spot inks printed
+  over each other.
   The file is also a PostScript program that runs: its prolog, a procedure set of VectorCraft's own written from
   the PostScript Language Reference, gives the format's operators their meaning, so it prints and previews
   (gradients filled with their first stop's colour, type left to the apps that read the format). VectorCraft
