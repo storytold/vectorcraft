@@ -249,6 +249,8 @@ impl StackDialog for FindLinksDialog {
         Some(Value::Object(self.fields.clone()))
     }
 
+    super::batch::sets_all_or_none!(fields, search_folder);
+
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         match field {
             "searchFolder" => self.search_folder = text_field(field, &value)?,

@@ -2209,6 +2209,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     if theme::high_contrast(&app.session.prefs, Some(&ctx)) {
         config = config.rail_active_look(theme::active_look(&app.session.prefs, Some(&ctx)));
     }
+    let body = ui.max_rect();
+    let around = crate::application_frame::reserve_around(app, ui);
     let output = {
         let mut panels = Panels { app: &mut *app, ctx: ctx.clone() };
         let mut area = DockArea::new("Dock", Bind::given(workspace), &specs, &mut panels, config).hide(hide).flyout(Bind::bound(&mut flyout));
@@ -2220,6 +2222,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
         }
         if auto_collapse { area.auto_collapse().show(ui) } else { area.show(ui) }
     };
+    if let Some(at) = around {
+        crate::application_frame::paint_around(app, ui, body, at);
+    }
     app.dock_rt.specs = specs;
     app.dock_rt.rails = rails;
     app.dock_rt.kept_panels = kept_panels;

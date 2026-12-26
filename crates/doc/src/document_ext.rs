@@ -175,9 +175,15 @@ impl Document {
     /// art. Borrowed when there is no such symbol. The symbols with 9-slice guides, and those in their
     /// art, keep their boxes without a copy.
     pub fn with_read_symbols_apart(&self) -> std::borrow::Cow<'_, Document> {
+        self.read_symbols_apart().map_or(std::borrow::Cow::Borrowed(self), |(apart, _)| std::borrow::Cow::Owned(apart))
+    }
+
+    /// The document that [`Self::with_read_symbols_apart`] gives and the names of the symbols it copied, by
+    /// the names of the copies; `None` when no symbol needs a copy.
+    pub fn read_symbols_apart(&self) -> Option<(Document, HashMap<String, String>)> {
         let (read, sliced) = self.appearance_symbols();
         if read.is_empty() {
-            return std::borrow::Cow::Borrowed(self);
+            return None;
         }
         let first = self.layers.len();
         let symbol_of = |i: usize| i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
@@ -210,7 +216,7 @@ impl Document {
         let mut apart: HashSet<&str> =
             shared.iter().filter(|s| placing.contains(s.name.as_str()) && emptied_when_read(&s.art)).map(|s| s.name.as_str()).collect();
         if apart.is_empty() {
-            return std::borrow::Cow::Borrowed(self);
+            return None;
         }
         // A symbol that shows one of these shows the copy only where it is read itself.
         loop {
@@ -247,7 +253,7 @@ impl Document {
                 d.symbols.push(Symbol { name: copy.clone(), art, dynamic: s.dynamic });
             }
         }
-        std::borrow::Cow::Owned(d)
+        Some((d, copies.into_iter().map(|(name, copy)| (copy, name.to_owned())).collect()))
     }
 
     /// Give the symbol `copy` the Symbol Options and the size stored for the symbol `name`, but for its

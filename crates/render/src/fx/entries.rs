@@ -1,5 +1,8 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use vectorcraft_doc::SymbolBoxes;
 
 use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::renderer::PlacedOutline;
@@ -8,6 +11,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
 };
+use crate::pattern::Nesting;
 
 /// What [`Renderer::raster_fx`] paints effects around.
 pub(super) struct Content<'a> {
@@ -199,6 +203,12 @@ impl StagePlaces {
     pub(super) fn holds(&self, group: &Arc<Node>) -> bool {
         matches!(self.group.get(), Some(Some(g)) if Arc::ptr_eq(g, group))
     }
+
+    /// Whether `a` is the stage and is not kept across frames, so that its places share what is made
+    /// of it.
+    pub(super) fn is_unkept_stage(&self, a: &Arc<Node>) -> bool {
+        !self.kept && Arc::ptr_eq(&self.stage, a)
+    }
 }
 
 /// The band pixels of a [`Kept`] image.
@@ -297,15 +307,15 @@ pub(super) enum KeptImage {
     /// The image on its own grid, as [`Renderer::rasterize_image`] makes it, and the images in the
     /// content that failed to decode while it was made: each draw of the image from here counts
     /// them again ([`crate::paint::DecodeFailures::count_again`]).
-    /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
+    /// The remaining values record omitted images, the pattern tiles drawn, a stroke lobe fallback,
     /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
-    /// document space. The remaining values record decode failures, omitted images, draft fallback
-    /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
-    /// depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, bool, bool, usize, u64, bool),
+    /// document space. The remaining values record decode failures, omitted images, the pattern
+    /// tiles drawn, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether
+    /// they depend on the frame's allowance.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, crate::paint::DecodeFailures, bool, Nesting, bool, usize, u64, bool),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -337,6 +347,8 @@ pub(crate) struct ShadowEntry {
     pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the silhouette.
     pub(super) lobe_fallback: bool,
+    /// The pattern tiles in the silhouette.
+    pub(super) nesting: Nesting,
     /// How many Rasterize band fallbacks each reuse of this shadow reports.
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request, the reach of effects above the shadow, and their crop.
@@ -356,8 +368,8 @@ pub(crate) struct ShadowEntry {
 /// A shadow or glow raster ready to draw ([`Renderer::draw_shadow`]).
 pub(super) struct Shadow {
     pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
-    /// Whether the silhouette contains draft fallback pixels.
-    pub(super) showed_still: bool,
+    /// The pattern tiles in the silhouette.
+    pub(super) nesting: Nesting,
     /// Whether the silhouette depends on the frame's remaining Rasterize band work.
     pub(super) band_work_fallback: bool,
     /// Raster to view pixels.
@@ -488,7 +500,7 @@ pub(crate) struct Reads {
     /// Symbol instances, visible 3D effects with mapped art, type with inline graphics, pattern
     /// art and brush art: the symbols' art.
     /// Symbol art can hold anything, so content that shows a symbol reads everything else too.
-    pub(super) symbols: bool,
+    pub(crate) symbols: bool,
     /// Images, placed documents, symbol art, pattern art and brush art: their pixels and files,
     /// and the options and the layer's Dim Images they are drawn with.
     pub(super) images: bool,
@@ -700,6 +712,8 @@ pub(crate) struct DocInputs {
     /// Whether a pattern's or a symbol's art, or an opacity mask there, holds a placed document,
     /// whose art can have plug-in effects.
     pub(super) placed_documents: bool,
+    /// The answer of [`Self::has_unmeasured_symbols`], once asked for.
+    pub(super) unmeasured_symbols: OnceLock<bool>,
     /// Weak references to the values whose addresses the hashes hold: a weak reference keeps the
     /// allocation, not the value, so no other value gets one of those addresses while these
     /// inputs are kept.
@@ -716,6 +730,17 @@ impl DocInputs {
     /// Whether `self` and `other` were made from the same patterns: their names, tilings and art.
     pub(crate) fn same_patterns(&self, other: &DocInputs) -> bool {
         self.patterns == other.patterns
+    }
+
+    /// Whether `self` and `other` were made from the same symbols: their names and art.
+    pub(crate) fn same_symbols(&self, other: &DocInputs) -> bool {
+        self.symbols == other.symbols
+    }
+
+    /// Whether a symbol of the document holds itself or nests too deep ([`SymbolBoxes::depth`]), from
+    /// the boxes of its `symbols`.
+    pub(crate) fn has_unmeasured_symbols(&self, symbols: &SymbolBoxes) -> bool {
+        *self.unmeasured_symbols.get_or_init(|| symbols.document().symbols.iter().any(|s| symbols.depth(&s.name).is_none()))
     }
 }
 
@@ -741,9 +766,20 @@ pub(crate) struct FxGeom {
     /// The node with its gradients moved along with its effects, when they move.
     pub(super) carried: Option<Arc<Node>>,
     pub(super) items: Vec<Option<ItemGeom>>,
-    /// Painted bounds for the document raster resolution, measured when object filters need them.
-    pub(super) painted_bounds: Option<(u64, Option<Rect>)>,
+    /// Painted bounds, measured when object filters need them, and what they were measured with.
+    pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
     pub(crate) stamp: u64,
+}
+
+/// What the painted bounds of a path are measured with besides the path and its effects.
+#[derive(Clone, PartialEq)]
+pub(super) struct PaintedWith {
+    /// The document's raster resolution, as bits.
+    pub(super) ppi: u64,
+    /// For a path with a brushed stroke, what its brush art is made from and shows, as
+    /// [`Renderer::brush_area`] compares them: the inputs of its rasters, whether strokes are trimmed
+    /// of their lobes, and the revision of the placed files read.
+    pub(super) brush_art: Option<(Inputs, (u64, u64))>,
 }
 
 /// One appearance item's own effected geometry, how its gradient follows those effects, and

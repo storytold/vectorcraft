@@ -268,7 +268,7 @@
 	All on Same Layers	Tot a les mateixes capes
 	All printer's marks	Totes les marques d’impressió
 	All Rasterized Regions	Totes les regions rasteritzades
-	All Scripts	Tots els scripts
+	All Scripts	Totes les escriptures
 	All shortcuts reset to defaults.	Tots els drets de teclat restablerts als valors predeterminats.
 	All Slices	Tots els talls
 	All Text Objects	Tots els objectes de text
@@ -2110,6 +2110,16 @@ digits	Malayalam	Malaiàlam
 	A font installed outside the font store has this name. Remove it with your system's font tools to install this one.	Un tipus de lletra instal·lat fora del magatzem de tipus de lletra té aquest nom. Elimina’l amb les eines de tipus de lletra del sistema per instal·lar aquest.
 	Sample Text	Text de mostra
 @id	fontsBrowse.script	Escriptura
+	Browse	Explora
+	Category	Categoria
+	Install	Instal·la
+	Installed	Instal·lat
+@id	fontsBrowse.tabInstalled	Instal·lats
+	Source	Origen
+	Sample	Mostra
+@id	fontsPanel.display	Per a títols
+@id	fontPicker.scriptFilter	Escriptura
+@id	fontPicker.classScript	Cal·ligràfic
 	Search fonts	Cerca tipus de lletra
 	Search installed fonts	Cerca tipus de lletra instal·lats
 	Selected text	Text seleccionat

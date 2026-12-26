@@ -369,6 +369,8 @@ impl Writer<'_> {
             return false;
         }
         let Some(record) = record(n, content, kind, *fidelity, *editing, options, **frame) else { return false };
+        // Its check is taken before the definitions its contents need, whose art may take checks too.
+        self.checks_left -= 1;
         // These definitions, those that the envelope's own mask asks for included, outlive a failed
         // envelope write. Write them before taking the marks for the envelope's temporary art so each
         // rollback can restore its own text and warnings.
@@ -433,19 +435,19 @@ impl Writer<'_> {
         if !opened || outlines || gradient_art || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
+            self.checks_left += 1;
             self.bound.truncate(bound);
             self.assets_back(assets);
             self.replaced_since(charges);
             self.texts_back(texts, typed);
             // The warnings of art written as its art again are that art's.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end) = (state, gs, usize::MAX);
             return false;
         }
         self.deform = true;
-        self.checks_left -= 1;
         true
     }
 
@@ -476,7 +478,7 @@ impl Writer<'_> {
         // In a symbol's art, corners are written in the space a gradient mesh's are written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
         // Version 1, which version 14 data has, holds no opacity.
-        let (version, look) = if self.v14 { (1, "[0") } else { (2, "[0 1") };
+        let (version, look) = if self.version.holds(15) { (2, "[0 1") } else { (1, "[0") };
         let s = &mut self.body;
         let _ = writeln!(s, "/Mesh X!\n{version} /Version X#\n/Cartesian /Type X#\n[{cols} {rows}] /Size X#\n/Data X#\n/DeviceGray /CS X#");
         let num = |s: &mut String, v: f64| {

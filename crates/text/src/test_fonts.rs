@@ -107,11 +107,12 @@ std::thread_local! {
 /// [`FontDb::generation`](crate::FontDb::generation) change only on this thread: a change on another
 /// thread (a system font loaded for a character no loaded font covers, fonts added, a rescan, a
 /// composite font set or removed) waits until it is dropped, before it publishes anything. So does a
-/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]), the other input of
-/// [`crate::layout_inputs`]. A change on this thread waits until no other thread holds one, unless
-/// every other thread that holds one is itself waiting to change fonts. Tests hold it to count the
-/// layouts that a cache keyed on the generation keeps. The guards one thread holds count as one,
-/// until the last of them is dropped, in whatever order they are.
+/// change of the hyphenation exceptions ([`crate::set_hyphenation_exceptions`]) or the Language packs
+/// ([`crate::hyphen::change_language_packs`]), the other inputs of [`crate::layout_inputs`]. A change
+/// on this thread waits until no other thread holds one, unless every other thread that holds one is
+/// itself waiting to change fonts. Tests hold it to count the layouts that a cache keyed on the
+/// generation keeps. The guards one thread holds count as one, until the last of them is dropped, in
+/// whatever order they are.
 pub struct SteadyFonts {
     /// Dropped on the thread that made it.
     _thread: std::marker::PhantomData<*const ()>,
@@ -224,6 +225,33 @@ pub(crate) enum GateAsk {
 pub(crate) fn gate_decisions() -> std::sync::MutexGuard<'static, Vec<(std::thread::ThreadId, GateAsk, bool)>> {
     static DECISIONS: std::sync::Mutex<Vec<(std::thread::ThreadId, GateAsk, bool)>> = std::sync::Mutex::new(Vec::new());
     DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A first scan of the installed fonts that waits until this is dropped ([`hold_global_scan`]).
+pub struct HeldScan {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+/// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
+/// [`HeldScan`] is dropped. A test that never drops it fails rather than hangs: the scan gives up
+/// waiting in the end.
+pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let hold: craft::font_catalog::Lister = std::sync::Arc::new(move || {
+        let held = held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = held.recv_timeout(std::time::Duration::from_secs(120));
+        Vec::new()
+    });
+    (crate::FontDb::with_font_dirs_and_lister(font_dirs, hold), HeldScan { _release: release })
+}
+
+/// Make [`FontDb::global`](crate::FontDb::global) a database whose installed fonts are those in
+/// `font_dirs`, with their first scan held until the [`HeldScan`] is dropped. `None` when the
+/// process has made the global database already: a test that needs it is the only one of its binary.
+pub fn hold_global_scan(font_dirs: Vec<std::path::PathBuf>) -> Option<HeldScan> {
+    let (db, held) = held_scan(font_dirs);
+    crate::FontDb::make_global(db).then_some(held)
 }
 
 /// The family of [`variable_font`].

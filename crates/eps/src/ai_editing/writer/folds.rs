@@ -47,6 +47,10 @@ pub(super) enum TileForm {
     Period,
 }
 
+/// What a pattern's definition holds and how deep its tiles nest ([`super::paints::tile_levels`]);
+/// `None` when it can't be defined.
+pub(super) type NestedForm = Option<(TileForm, u32)>;
+
 /// One period of a pattern's tiling.
 pub(super) struct Fold {
     /// The period from the tile's origin, in the art's coordinates.

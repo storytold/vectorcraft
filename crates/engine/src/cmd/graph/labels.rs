@@ -363,7 +363,7 @@ impl Gen<'_> {
             self.bands.insert(n.id);
             return n;
         }
-        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s, mode), 1.0, mode);
+        let (fill, stroke, w) = series_marks(g, s, false, default_series_paint(s, mode), vectorcraft_doc::SERIES_LINE_WIDTH, mode);
         self.path(pd, fill, stroke, w)
     }
     /// A data point's marker filling `cell`: the series' marker design, else the default square in the series' paint.
@@ -377,7 +377,7 @@ impl Gen<'_> {
     /// draws nothing else, its [`Self::marker`].
     pub(super) fn swatch(&mut self, column: Option<&ColumnArt>, marker: Option<&Arc<Node>>, cell: Rect, paint: (Paint, Paint, f64)) -> Arc<Node> {
         let fitted = match column.and_then(|c| Some((c, c.legend.as_ref()?))) {
-            Some((c, legend)) if self.columns.take(legend.count()) => c.fit(self.d, legend, cell),
+            Some((c, legend)) if self.columns.take(copy_cost(legend)) => c.fit(self.d, legend, cell),
             _ => None,
         };
         match fitted {
@@ -386,7 +386,7 @@ impl Gen<'_> {
         }
     }
     /// A copy of design art drawn in a series: a single path gets a group of its own, as painting a series paints the
-    /// paths directly inside its group and the design keeps its own paint.
+    /// paths directly inside its group and the design keeps its own paint ([`copy_cost`]).
     fn design_copy(&mut self, n: Arc<Node>) -> Arc<Node> {
         let mut n = if matches!(n.kind, NodeKind::Path { .. }) { Arc::new(Node::group(self.d.alloc_id(), vec![n])) } else { n };
         Arc::make_mut(&mut n).extras_mut().graph_design_art = true;
@@ -400,6 +400,12 @@ impl Gen<'_> {
         g.extras_mut().series_index = u32::try_from(index).ok();
         Arc::new(g)
     }
+}
+
+/// How many objects a copy of design art `art` adds to a graph ([`Gen::design_copy`]): those of the art, the art of its
+/// opacity masks included, and the group a single path gets.
+pub(super) fn copy_cost(art: &Node) -> usize {
+    art.count_with_masks().saturating_add(usize::from(matches!(art.kind, NodeKind::Path { .. })))
 }
 
 /// Add Drop Shadow: how far the shadow sits down and right of its mark, and how dark it is.
