@@ -13036,6 +13036,103 @@ fn an_object_in_the_opacity_mask_of_a_compound_paths_part_takes_none_of_the_shar
     }
 }
 
+/// An art style section with a style like [`aligned_dash_style`]'s for each of `styles`: its name, stroke
+/// width and miter limit.
+fn dash_styles(styles: &[(&str, f64, f64)]) -> String {
+    let (start, end) = ("%AI9_BeginArtStyles\n", "%AI9_EndArtStyles\n");
+    let one = aligned_dash_style();
+    let one = one.strip_prefix(start).and_then(|s| s.strip_suffix(end)).unwrap();
+    let named = |(name, width, miter): &(&str, f64, f64)| {
+        let stroke = one.replace("0 J 0 j 2 w 10 M", &format!("0 J 0 j {width} w {miter} M"));
+        assert!(stroke.contains(&format!("{width} w {miter} M")));
+        stroke.replace("(Dashed)", &format!("({name})"))
+    };
+    format!("{start}{}{end}", styles.iter().map(named).collect::<String>())
+}
+
+/// What a stroke of `width` under a style of [`dash_styles`] draws along a line across the page at height `y`.
+fn dashed_line_look(width: f64, y: f64) -> String {
+    use vectorcraft_doc::{Dash, LineCap, LineJoin, StrokeLayer};
+    let mut path = kurbo::BezPath::new();
+    path.move_to((10.0, y));
+    path.line_to((90.0, y));
+    let mut stroke = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), width);
+    (stroke.cap, stroke.join, stroke.miter_limit) = (LineCap::Butt, LineJoin::Miter, 10.0);
+    stroke.dash = Some(Dash { pattern: vec![6.0, 4.0], offset: 0.0, align_corners: true });
+    let outline = vectorcraft_effects::stroke::line_outline(&path, &stroke, width, 0.01);
+    assert!(!outline.elements().is_empty());
+    drawn_as_operators(&outline).replace("0 1 1 0 1 0 0 Xa", "0 0 0 1 0 0 0 Xa")
+}
+
+/// A line across the page at height `y` under style `style` of [`dash_styles`], with the look that its stroke
+/// of `width` draws.
+fn dashed_line(style: &str, width: f64, y: f64) -> String {
+    let (look, at) = (dashed_line_look(width, y), 100.0 - y);
+    format!("u\n{look}\nU\n9 () XW\n%_0 0 0 1 0 0 0 XA\n%_{width} w\n%_10 {at} m\n%_90 {at} L\n%_S\n1 ({style}) XW\n")
+}
+
+/// A compound path whose parts each draw as their looks paints them all with one appearance. It stays where
+/// that draws as the looks together, and else those come in, with the note on drawn looks. Parts painted
+/// alike take no check but their own; any others take one more, and past the checks the looks come in.
+#[test]
+fn a_compound_path_that_draws_apart_from_the_looks_of_its_parts_comes_in_as_them() {
+    // GUARDS: each part was compared alone, so a line drawn four times as wide in the compound path stayed.
+    let styles = dash_styles(&[("Thin", 2.0, 10.0), ("Wide", 8.0, 10.0), ("Mitered", 8.0, 4.0)]);
+    let compound = |first: &str, width: f64, second: &str| format!("*u\n{}{}*U\n", dashed_line(first, width, 20.0), dashed_line(second, 8.0, 70.0));
+    let alike = compound("Wide", 8.0, "Wide");
+    let most = crate::import::ai::MAX_DASH_CHECKS;
+    for (what, before, last, stays, checks) in [
+        ("painted alike", 0, alike.clone(), true, 2),
+        ("another miter limit, which a line doesn't show", 0, compound("Mitered", 8.0, "Wide"), true, 3),
+        ("another width", 0, compound("Thin", 2.0, "Wide"), false, 3),
+        ("no check left", most / 2 - 1, compound("Mitered", 8.0, "Wide"), false, most),
+    ] {
+        let art = alike.repeat(before) + &last;
+        crate::import::ai::DASH_CHECKS_MADE.set(0);
+        let (d, notes) = crate::ai_alone(&private(&native(&(styles.clone() + &layer("Art", true, &art))))).unwrap();
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), checks as u64, "{what}");
+        let made = d.layers[0].children().unwrap();
+        assert_eq!(made.len(), before + 1, "{what}");
+        let last = &made[before];
+        assert_eq!(matches!(last.kind, NodeKind::Compound { .. }), stays, "{what}: {last:#?}");
+        assert_eq!(matches!(last.kind, NodeKind::Group { .. }), !stays, "{what}: {last:#?}");
+        assert_eq!(last.children().map(Vec::len), Some(2), "{what}: {last:#?}");
+        assert_eq!(notes.iter().any(|n| n.contains("came in as their drawn look (1)")), !stays, "{what}: {notes:?}");
+    }
+}
+
+/// A compound path in an opacity mask takes of the page's share what it differs by from the looks of its
+/// parts together, as in [`objects_in_opacity_masks_share_what_the_page_allows`]: the third comes in as those.
+#[test]
+fn compound_paths_in_opacity_masks_share_what_the_page_allows() {
+    // GUARDS: the parts' looks were dropped, so what the compound path differed by never counted.
+    let styles = dash_styles(&[("Wide", 4.0, 10.0)]);
+    let line = |y: f64| dashed_line("Wide", 4.0, y).replace("%_", "");
+    let masked = masked_by(&format!("*u\n{}{}*U\n", with_corner_box(&line(20.0), 1.0, 4.5), line(70.0)));
+    let (masks, notes) = object_masks(&styles, &masked.repeat(3));
+    let live: Vec<bool> = masks.iter().map(|m| matches!(m.kind, NodeKind::Compound { .. })).collect();
+    assert_eq!(live, [true, true, false], "{masks:#?}");
+    assert_eq!(notes, masked_looks_noted(1));
+    assert_eq!(masks[2].children().map(Vec::len), Some(2), "{masks:#?}");
+}
+
+/// In an opacity mask the marker after a compound path says that it has a drawn look and a style of its own.
+/// It has that style then, also where its parts' looks took its place when it ended.
+#[test]
+fn a_compound_path_in_an_opacity_mask_keeps_a_style_of_its_own() {
+    // GUARDS: the group of its parts' looks took no stroke, so the drawn look came in.
+    let styles = dash_styles(&[("Thin", 2.0, 10.0), ("Wide", 8.0, 10.0)]);
+    let parts = (dashed_line("Thin", 2.0, 20.0) + &dashed_line("Wide", 8.0, 70.0)).replace("%_", "");
+    let look = dashed_line_look(8.0, 20.0) + &dashed_line_look(8.0, 70.0);
+    let own = format!("u\n{look}\nU\n9 () XW\n*u\n{parts}*U\n1 (Wide) XW\n");
+    for (art, stays) in [(own, true), (format!("*u\n{parts}*U\n"), false)] {
+        let (masks, notes) = object_masks(&styles, &masked_by(&art));
+        let live: Vec<bool> = masks.iter().map(|m| matches!(m.kind, NodeKind::Compound { .. })).collect();
+        assert_eq!(live, [stays], "{masks:#?}");
+        assert_eq!(notes, masked_looks_noted(0));
+    }
+}
+
 /// A hidden group whose Transform makes a copy, with all its members hidden, comes in with the effect
 /// over a member's drawn look where its own look holds the group and the copy in groups written as
 /// shown, whatever the look has on `%_` lines beside them. A look without the copy stays.

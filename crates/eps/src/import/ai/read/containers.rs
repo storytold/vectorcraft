@@ -574,7 +574,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The compound path of `kids`, the members of one that ends (`*U`), `clipping` or not, and the
-    /// fills read apart from it, which go under what it clips. Neither when `kids` hold no path: the
+    /// fills read apart from it, which go under what it clips. Where it draws apart from the drawn looks of
+    /// `kids`, those are in its place ([`Self::compound_or_look`]). Neither when `kids` hold no path: the
     /// slots of a look's type that a symbol keeps are then added in its place, `hidden` or not.
     fn end_compound(&mut self, kids: Vec<Node>, gs: &GState, clipping: bool, hidden: bool) -> Result<(Option<Node>, Option<Node>), String> {
         // A symbol keeps the slots of a look's type that ungrouping would remove. Slots in
@@ -599,6 +600,8 @@ impl<'a> Reader<'a> {
                 .collect::<Result<Vec<Node>, String>>()?;
             painted = self.compound(fills, gs, hidden);
         }
+        // A drawn look in the compound path's place would have no paths to keep the slots with.
+        let whole = self.take_parts_look(&kids.iter().collect::<Vec<_>>()).filter(|_| slots.is_empty());
         let Some(mut n) = self.compound(kids, gs, hidden) else {
             // With no path to keep the slots with, they are in the compound path's place.
             for slot in slots {
@@ -612,6 +615,10 @@ impl<'a> Reader<'a> {
         if let Some(children) = n.children_mut() {
             children.append(&mut slots);
         }
+        let n = match whole {
+            Some(whole) => self.compound_or_look(n, whole, clipping),
+            None => n,
+        };
         Ok((Some(n), painted))
     }
 
@@ -783,7 +790,7 @@ impl<'a> Reader<'a> {
 
     /// Is the innermost open frame a compound path (`*u`), or a group in one, looking past the
     /// frames of text that was never updated?
-    fn in_compound(&self) -> bool {
+    pub(super) fn in_compound(&self) -> bool {
         for f in self.frames.iter().rev().filter(|f| !is_legacy_text(f)) {
             match f.kind {
                 Kind::Group => {}
@@ -1239,8 +1246,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
-    /// is itself on `%_` lines. It paints its subpaths, so none keeps a drawn look of its own
-    /// ([`Reader::masked_looks`]).
+    /// is itself on `%_` lines. It paints its subpaths, so [`Self::take_parts_look`] takes the drawn looks
+    /// kept for them first.
     fn compound(&mut self, mut kids: Vec<Node>, gs: &GState, hidden: bool) -> Option<Node> {
         // The compound path's paint is its last path's (a gradient's instance wraps only
         // that one); the last painted one, should the last have none. A copy on `%_` lines isn't
@@ -1252,7 +1259,6 @@ impl<'a> Reader<'a> {
         let (appearance, opacity, blend, shape, rule) =
             (shown.appearance.clone(), shown.opacity, shown.blend, shown.knockout_shape, path_rule(shown));
         for k in &mut kids {
-            self.masked_looks.remove(&k.id);
             k.opacity = 1.0;
             k.blend = BlendMode::Normal;
             k.knockout_shape = false;
@@ -1643,10 +1649,10 @@ impl<'a> Reader<'a> {
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
                 // and the knockout shape flag when they all have it: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
-                    // The compound path paints its paths, so none keeps a drawn look of its own.
-                    self.masked_looks.remove(&n.id);
                     fills.extend(self.fill_apart(n)?);
                 }
+                // The compound path paints its paths, so none keeps a drawn look of its own.
+                let whole = self.take_parts_look(&clip.iter().map(|(_, n)| n).collect::<Vec<_>>());
                 let shape = clip.iter().all(|(_, n)| n.knockout_shape);
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
                 let shared =
@@ -1654,6 +1660,8 @@ impl<'a> Reader<'a> {
                 let unset = Paint::solid(UNSET_BLACK);
                 self.unset_black_dropped |= shared.is_none() && clip.iter().any(|(_, n)| n.appearance.items.iter().any(|i| *i.paint() == unset));
                 let children = clip.into_iter().map(|(_, n)| Arc::new(n)).collect();
+                // Without the appearance of its paths it paints nothing to compare with their looks.
+                let whole = whole.filter(|_| shared.is_some());
                 let mut n = self.joined(NodeKind::Compound { children, rule });
                 if let Some((appearance, opacity, blend)) = shared {
                     n.appearance = appearance;
@@ -1661,7 +1669,10 @@ impl<'a> Reader<'a> {
                     n.blend = blend;
                 }
                 n.knockout_shape = shape;
-                Some(n)
+                Some(match whole {
+                    Some(whole) => self.compound_or_look(n, whole, true),
+                    None => n,
+                })
             }
         };
         let clips = clip_node.is_some();
@@ -1674,14 +1685,15 @@ impl<'a> Reader<'a> {
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
     /// transparency, visibility, lock, opacity mask and perspective plane, and none of its other attributes. The new path
     /// counts toward the objects read ([`fill_weight`]), with what [`Self::copy_slots`] copies for the text slots in its
-    /// mask, before it is made; an error past the limit. A drawn look kept for `n` ([`Reader::masked_looks`]) is dropped:
-    /// it draws the fill too, so it can't be compared with either of them.
+    /// mask, before it is made; an error past the limit. A drawn look kept for `n` ([`Reader::masked_looks`],
+    /// [`Reader::part_looks`]) is dropped: it draws the fill too, so it can't be compared with either of them.
     pub(super) fn fill_apart(&mut self, n: &mut Node) -> Result<Option<Node>, String> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
             return Ok(None);
         }
         self.masked_looks.remove(&n.id);
+        self.part_looks.remove(&n.id);
         let weight = fill_weight(n, &|id| self.slot_weight(id));
         self.count_copies(weight)?;
         let mut kind = n.kind.clone();

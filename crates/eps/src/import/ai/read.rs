@@ -168,6 +168,7 @@ use crate::ps;
 
 mod art;
 mod assets;
+mod compound_looks;
 mod containers;
 mod directives;
 mod document;
@@ -1054,6 +1055,13 @@ struct Reader<'a> {
     /// type with some of those put back in them, may hold in all, as a copy of each would count toward the
     /// objects read ([`MAX_NODES`]).
     looks_room: usize,
+    /// The drawn looks of parts of compound paths on the layers that came in with their appearance, by the
+    /// parts' ids, for the compound path to be compared with when it ends ([`Reader::take_parts_look`]).
+    /// Each took one of the import's checks. Those of parts that no compound path took go unused.
+    part_looks: BTreeMap<NodeId, compound_looks::PartLook>,
+    /// The last compound path in an opacity mask that its parts' looks took the place of, until the marker of
+    /// an object with a drawn look of its own ([`Reader::put_compound_back`]).
+    replaced_compound: Option<compound_looks::Replaced>,
     /// The envelopes of type read with their drawn art, settled once the type is laid out
     /// ([`super::envelope::TypedEnvelope`]).
     typed_envelopes: Vec<super::envelope::TypedEnvelope>,
@@ -1515,6 +1523,8 @@ impl<'a> Reader<'a> {
             looks_room: types::MAX_NODES,
             #[cfg(test)]
             looks_room: ops::LOOKS_LIMIT.get(),
+            part_looks: BTreeMap::new(),
+            replaced_compound: None,
             typed_envelopes: Vec::new(),
             envelopes_drawn: Vec::new(),
             clip_fills: HashSet::new(),

@@ -1,3 +1,4 @@
+use super::compound_looks::PartLook;
 use super::containers::{close, drop_waiting_blends_in_last, with_parts};
 use super::directives::masks_with_text_slot;
 use super::document::slot_of;
@@ -919,6 +920,7 @@ impl<'a> Reader<'a> {
         if code == 6.0 {
             self.layer_state = None;
         }
+        self.put_compound_back(after && code == 1.0);
         // The type that a text object's look draws is the object's own, whatever comes of its style.
         // The look is on plain lines and the object on `%_` lines. Where all is on `%_` lines, as in an
         // opacity mask, a group can come before a text object with no look of its own: there only the
@@ -956,6 +958,8 @@ impl<'a> Reader<'a> {
         // In the masks of the layers' art. Those in the art of symbols, patterns and brushes, which readers
         // of their own read, aren't compared with the page, so no look is kept for the objects in them.
         let in_mask = self.subreader_depth == 0 && self.in_mask();
+        // A part of a compound path on the layers: that path is compared with its parts' looks.
+        let is_part = !hidden && !in_mask && self.in_compound();
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
@@ -1111,7 +1115,8 @@ impl<'a> Reader<'a> {
             }
             other => other,
         };
-        let waits = in_mask && appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || draws_apart(object, ap));
+        let apart = appearance.as_ref().is_some_and(|ap| put_back.is_some() || centered || draws_apart(object, ap));
+        let (waits, part_waits) = (in_mask && apart, is_part && apart && !holds_type(look) && !masks_with_text_slot(look, 0));
         // A look with type of its own can't be kept aside, as its type is filled in where the look is, nor
         // can one that the looks of the objects in it can't be put back in or that there is no room for
         // ([`takes_room`]): it stays in the object's place, and the note counts it.
@@ -1156,11 +1161,17 @@ impl<'a> Reader<'a> {
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+            // A compound path with a style of its own isn't compared with the looks of its parts.
+            self.masked_looks.remove(&object.id);
+            let (copies, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
             if waits {
-                let copies = (!hidden).then_some((&self.hidden_ids, &self.kept_type));
-                let look = waiting_look(&look, &object, copies, (&self.own_states, &self.joined_hidden), &self.masked_looks);
+                let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &self.masked_looks);
                 self.masked_looks.insert(object.id, look);
             }
+            self.part_looks.extend(part_waits.then(|| {
+                let look = waiting_look(&look, &object, Some(copies), states, &std::collections::BTreeMap::new());
+                (object.id, PartLook { look, boxes: left_out.into_iter().collect() })
+            }));
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
             // what it holds.
             self.hidden_ids.remove(&object.id);
@@ -2017,7 +2028,7 @@ fn image_shapes(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool 
 /// in the group. Unless the look is on `%_` lines itself (`hidden`), the copies in it that are on
 /// `%_` lines (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
-fn look_alike(
+pub(super) fn look_alike(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
@@ -2057,7 +2068,7 @@ fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
 /// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
 /// and one of `copy_checks` when its Transform makes copies. Returns whether they were left; when
 /// they weren't, none is taken.
-fn take_checks(
+pub(super) fn take_checks(
     object: &Node,
     appearance: &Appearance,
     stroked: bool,
@@ -2140,7 +2151,7 @@ fn put_back_alike(
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
-fn aligns_dashes(appearance: &Appearance) -> bool {
+pub(super) fn aligns_dashes(appearance: &Appearance) -> bool {
     appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
 }
 
@@ -2175,7 +2186,7 @@ fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
 /// `None` when it has none or more than one, or when the stroke's widths would not show even with
 /// nothing past it in the comparison ([`WeighedStroke::new`]).
-fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke> {
+pub(super) fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke> {
     let mut varied = appearance.items.iter().enumerate().filter_map(|(at, i)| match i {
         AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.profile.as_ref().map(|p| (at, s.width * p.widest())),
         _ => None,
