@@ -3917,9 +3917,11 @@ and exports report the first-stop fallback when used. PDF and EPS warn when that
 loses mixed inks. PDF, SVG, and EPS warn if a contour stroke outline cannot be written.
 EPS reports the omission if the fallback exceeds the remaining page budget.
 PDF omits artwork whose opacity mask cannot be fully written, with a warning. It keeps the artwork
-when the mask art that cannot be written would show nothing, such as clear art, art off the page or
-beside the masked artwork, art outside its clipping path, or art between the parts of a pattern tile
-that show.
+when the mask art that cannot be written is clear, or when the box around what that art paints is off
+the page, beside the masked artwork, outside the art's clipping path, or between the parts of a
+pattern tile that show. Art whose box shows counts even when nothing it paints does, such as a stroked
+rectangle that surrounds the page. Clear art in a knockout group also counts where it can knock out
+an element below it: where its box overlaps the box of one that is not clear.
 `ui.inspect` sets `contourGradientFallback` when the canvas substitutes the first stop.
 Rasterize includes the outward band unless you enable Create Clipping Mask.
 The visual bounds of scaled type reach at least as far as an outward contour, with the distance
