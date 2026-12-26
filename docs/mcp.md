@@ -1850,8 +1850,8 @@ In `paint.setFill` and `paint.setStroke`, `pattern` names a pattern of the docum
 coordinates, the identity when it is left out. For an object selected in a symbol instance, type included, the matrix
 goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and a graph that draws its labels again places the pattern from each label's own origin; both
 are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `color`, `swatch`, `tint`,
-`gradient` or `none`, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot
-be undone are errors, and nothing changes. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
+`gradient` or a `none` of true, a `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that
+cannot be undone are errors, and nothing changes. A `none` of false is ignored. `livePaint.fill`, `livePaint.strokeEdge` and the `fill` and `stroke` of
 `appearance.setNewArt` take `pattern` and `patternMatrix` with the same rules, and the matrix goes to document
 coordinates there too, so the next object drawn shows the pattern where the document has it.
 `appearance.setNewArt` refuses a `swatch` or `tint` of null, so leave those out next to a `pattern`.
@@ -1892,6 +1892,8 @@ Appearance item, they recolor the active proxy's fills or strokes of the objects
 `target: "contents"` leaves the group's own fills or strokes as they are. `paint.lastColor` /
 `paint.lastGradient` re-apply the last solid color or gradient, and `paint.recent` returns the recent colors that every
 paint command (and the eyedropper) feeds: up to 30, newest first and each once, kept across documents for the session.
+In a `command.batch`, a `standalonePaints` step, also a shape of a `shape.drawTrail` step, updates all three as it ends, so
+a later step can use its paint. The other steps update them once, with the last paint, when the batch ends, as does a preview.
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). When the selected characters
 have only solid colors or None for a proxy, that proxy shows their first paint and compares only those characters.

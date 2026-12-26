@@ -774,6 +774,28 @@ fn a_batch_an_older_version_journaled_remembers_only_its_last_paint() {
     assert_ne!(s.last_gradient, before, "a marked batch remembers each paint");
 }
 
+/// A `standalonePaints` shape of a trail in a batch remembers the paint applied before it, and a replay does too.
+#[test]
+fn a_standalone_shape_of_a_trail_in_a_batch_remembers_the_paint_before_it() {
+    let (mut s, target, _) = two_squares(true);
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    let before = s.last_gradient.clone();
+    let gradient = json!({"stops": [{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]});
+    let shape = json!({"command": "shape.rectangle", "params": {"x": 200, "y": 200, "width": 30, "height": 30}, "standalonePaints": true});
+    let steps = json!([
+        {"command": "paint.setFill", "params": {"ids": [target.0], "gradient": gradient}},
+        {"command": "shape.drawTrail", "params": {"commands": [shape]}},
+        {"command": "paint.setFill", "params": {"ids": [target.0], "color": "#ff0000"}}
+    ]);
+    s.execute("command.batch", &json!({"commands": steps})).unwrap();
+    assert_ne!(s.last_gradient, before, "the shape remembers the gradient");
+    assert_eq!(s.journal.last().unwrap().1["remembersEachPaint"], true);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.last_gradient, s.last_gradient);
+    assert_eq!((replayed.last_solid, &replayed.recent_colors), (s.last_solid, &s.recent_colors));
+}
+
 /// An undo group canceled from outside a dialog's preview that keeps part of a batch (here its layer step) and drops
 /// the square the batch drew leaves the copy made inside the preview of that square out of the journal too, and the
 /// journal still replays.
