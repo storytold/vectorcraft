@@ -2171,7 +2171,8 @@ fn only_images(look: &Node, depth: usize) -> bool {
 }
 
 /// Where `look`, the drawn look of an object with style `st`, has its gradients and patterns, and
-/// those it places in more than one way, as the topmost has each ([`placed_paints`]). A style's
+/// those it places in more than one way, as the topmost has each ([`placed_paints`]), and the names of
+/// those it draws, not only on copies and hidden objects. A style's
 /// gradients are written in a space of the object's bounds that isn't documented; its drawn look has
 /// each where the app placed it. `stacked` is for several fills and strokes, `as_look` for Zig Zag
 /// with a look that draws.
@@ -2181,12 +2182,13 @@ fn look_placements(
     paints: &StylePaints,
     stacked: bool,
     as_look: bool,
-) -> (HashMap<String, Paint>, HashMap<String, Paint>) {
+) -> (HashMap<String, Paint>, HashMap<String, Paint>, HashSet<String>) {
     use crate::import::ai::style::StyleItem;
     let none = HashSet::new();
     let copies = paints.copies.unwrap_or(&none);
     let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
     placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), 0);
+    let drawn = placed.keys().cloned().collect();
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
     // a look doesn't draw, is then placed so. Where the look draws one of the others, its copies and
@@ -2216,7 +2218,7 @@ fn look_placements(
             placed.entry(key).or_insert(paint);
         }
     }
-    (placed, moved)
+    (placed, moved, drawn)
 }
 
 /// `object`'s appearance with style `st`, its drawn look `look`: `None` when the style isn't one
@@ -2261,7 +2263,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
         Some(Paint::Gradient(g)) if as_look && gradients == 1 => g.swatch.as_deref(),
         _ => None,
     };
-    let (placed, moved) = look_placements(look, st, paints, stacked, as_look);
+    let (placed, moved, drawn) = look_placements(look, st, paints, stacked, as_look);
     // A stack's gradients are each its own swatch, placed where the drawn look has it: one fitted
     // to the object's bounds instead could lie elsewhere, so such a stack keeps its drawn look. So
     // are its patterns, each once, and each placed one way in the look: `placed_paints` keeps the
@@ -2391,14 +2393,15 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     if moved.contains_key(shown) {
                         return None;
                     }
+                    let shows = s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0);
                     s.paint = match placed.get(shown) {
-                        Some(p) => p.clone(),
+                        // A copy or a hidden object says nothing of a stroke that shows beside what the
+                        // look draws.
+                        Some(p) if !shows || drawn.contains(shown) || !draws_as_shown(look, copies) => p.clone(),
                         // A stroke that shows has its gradient in the look, unless the look draws it
                         // another way (along the stroke, say) or draws nothing (type of spaces).
-                        None if s.width > 0.0 && st.looks.get(n).is_none_or(|l| l.visible && l.opacity > 0.0) && look.visual_bounds().is_some() => {
-                            return None;
-                        }
-                        None => fitted(name, g.angle)?,
+                        _ if shows && look.visual_bounds().is_some() => return None,
+                        _ => fitted(name, g.angle)?,
                     };
                 }
                 layer

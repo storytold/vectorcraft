@@ -12925,8 +12925,9 @@ fn threaded_type_keeps_patterns_of_its_own() {
     assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 2, "{text}");
 }
 
-/// With room for only some of its objects, type with a pattern is written within the limit, and the
-/// pattern is defined only when what is written paints with it.
+/// With room for only some of its objects, type with a pattern is written within the limit, left out
+/// or as its outlines without a style, and the pattern is defined only when the outlines paint with
+/// it.
 #[test]
 fn type_with_a_pattern_past_the_object_limit_defines_no_unused_pattern() {
     let mut doc = tiled_document(200.0, 100.0, &["Dots"]);
@@ -12942,13 +12943,13 @@ fn type_with_a_pattern_past_the_object_limit_defines_no_unused_pattern() {
         assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
         assert!(crate::import::objects_read(&out.program).unwrap() <= max, "room for {max}");
         let text = shown(&out.program);
-        let (typed, defined) = (text.matches("/AI11Text :").count(), text.matches("%AI3_BeginPattern: ").count());
+        assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "room for {max}: {text}");
+        let defined = text.matches("%AI3_BeginPattern: ").count();
         assert_eq!(defined, usize::from(text.contains("(Dots) 0 0 1 1 0 0 0 0 0 [")), "room for {max}: {text}");
-        assert_eq!(typed > 0, text.contains("1 (Anon 1) XW"), "room for {max}: {text}");
         crate::ai_alone(&out.program).unwrap();
-        seen.insert(typed);
+        seen.insert(defined);
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of its look");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only what keeps it type");
 }
 
 /// Type that paints with a pattern whose tile doesn't fit within the object limit has tiles written a
@@ -12998,10 +12999,21 @@ fn a_hidden_pattern_past_the_object_limit_leaves_nothing_out() {
     assert!(!text.contains("%AI3_BeginPattern: ") && !text.contains("/AI11Text :"), "{text}");
 }
 
-/// With room for only some of its objects, type with a gradient is left out whole or written as type:
-/// the gradient is defined only when the type is.
+/// The names of the gradients that `text` defines, once each, and that its gradient instances all
+/// paint with: how many they are.
+fn used_gradients(text: &str, what: &str) -> usize {
+    let name = |l: &str| l.split_once('(').unwrap().1.split_once(')').unwrap().0.to_string();
+    let mut defined: Vec<String> = text.lines().filter(|l| l.starts_with("%AI5_BeginGradient: ")).map(name).collect();
+    defined.sort();
+    let painted: std::collections::BTreeSet<String> = text.lines().filter(|l| l.ends_with(" 1 Bg")).map(name).collect();
+    assert_eq!(defined, painted.into_iter().collect::<Vec<_>>(), "{what}: {text}");
+    defined.len()
+}
+
+/// With room for only some of its objects, type with a gradient is left out or written as its
+/// outlines, without a style: the gradient is defined only when the outlines paint with it.
 #[test]
-fn type_with_a_gradient_past_the_object_limit_defines_no_gradient() {
+fn type_with_a_gradient_past_the_object_limit_defines_no_unused_gradient() {
     let mut doc = one_swatch_document(200.0, 100.0);
     let mut n = label(&mut doc, 20.0, 60.0, "Limit");
     n.appearance = Appearance { items: vec![graded_fill(sunset())], ..Appearance::default() }.into();
@@ -13011,14 +13023,14 @@ fn type_with_a_gradient_past_the_object_limit_defines_no_gradient() {
     for max in 1..read {
         let out = export_within(&doc, &opts(), max).unwrap();
         assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max}: {:?}", out.warnings);
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
         let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        let (typed, gradients) = (text.matches("/AI11Text :").count(), text.matches("%AI5_BeginGradient: ").count());
-        assert_eq!(gradients, typed, "room for {max}: {text}");
+        assert!(!text.contains("/AI11Text :") && !text.contains("(Anon "), "room for {max}: {text}");
         crate::ai_alone(&out.program).unwrap();
-        seen.insert(typed);
+        let gradients = used_gradients(&text, &format!("room for {max}"));
+        assert!(gradients == 0 || out.warnings.iter().any(|w| w == writer::TYPE), "room for {max}: {:?}", out.warnings);
+        seen.insert(gradients);
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only some of its look");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1], "the limits leave out the type and only what keeps it type");
 }
 
 /// Area type with a gradient whose frame is several paths, which the text document doesn't hold, is
@@ -13067,11 +13079,11 @@ fn frames_past_the_object_limit_leave_no_style_or_gradient() {
         assert_eq!(count("%AI5_BeginGradient: "), frames, "room for {max}: {text}");
         assert_eq!(count("/KnownStyle :\n(Anon "), frames, "room for {max}: {text}");
         let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
-        assert_eq!(swept, frames >= 2, "room for {max}: {:?}", out.warnings);
+        assert_eq!(swept, text.contains("1 /FrameIndex ,"), "room for {max}: {:?}", out.warnings);
         crate::ai_alone(&out.program).unwrap();
         seen.insert(frames);
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3], "the limits leave out each number of frames");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2], "the limits leave out each number of frames");
 }
 
 /// A pattern that only a frame left out paints with is not defined, nor is the gradient in its tile, and
@@ -13137,7 +13149,8 @@ fn a_frame_whose_tile_no_longer_fits_is_written_as_its_outlines() {
 }
 
 /// A path with a gradient fill and a shadow that there is no room for leaves no style, gradient
-/// definition or warning about its gradient behind.
+/// definition or warning about its gradient behind, and one written as its drawn look for lack of room
+/// leaves no style: only the gradients that paint are defined.
 #[test]
 fn a_path_past_the_object_limit_leaves_no_style_or_gradient() {
     let mut doc = one_swatch_document(200.0, 100.0);
@@ -13154,13 +13167,13 @@ fn a_path_past_the_object_limit_leaves_no_style_or_gradient() {
         let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
         let count = |what: &str| text.matches(what).count();
         let styles = count("/KnownStyle :\n(Anon ");
-        assert_eq!(count("%AI5_BeginGradient: "), styles, "room for {max}: {text}");
+        let gradients = used_gradients(&text, &format!("room for {max}"));
         assert_eq!(count("1 (Anon "), styles, "each style is named by its path, room for {max}: {text}");
         let swept = out.warnings.iter().any(|w| w.contains("conic gradients are written as linear gradients"));
-        assert_eq!(swept, styles == 2, "room for {max}: {:?}", out.warnings);
-        seen.insert(styles);
+        assert_eq!(swept, gradients == 2, "room for {max}: {:?}", out.warnings);
+        seen.insert((gradients, styles));
     }
-    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2], "the limits leave out each number of paths");
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [(0, 0), (1, 0), (1, 1), (2, 1)], "the limits leave out each number of paths");
 }
 
 /// Type whose style can't be written after its gradient was defined takes the definition back, and
