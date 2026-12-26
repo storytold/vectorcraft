@@ -12,9 +12,9 @@ use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
     Appearance, CharStyle, Document, Effect, GraphDesign, InlineArt, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatSpec, Symbol,
-    SymbolNineSlice, SymbolOverride, TextObject, TextRun,
+    SymbolNineSlice, SymbolOverride, TextKind, TextObject, TextRun, TextWrap,
 };
-use vectorcraft_render::effects::CROP_MARKS;
+use vectorcraft_render::effects::{CROP_MARKS, EXTRUDE};
 use vectorcraft_render::{Rendered, Renderer};
 
 use super::load::outlined_if_asked;
@@ -22,7 +22,7 @@ use super::*;
 use crate::tests_typeclip::same_look;
 
 const HELD: &str =
-    "type in an opacity mask, symbol, graph design, pattern or brush that would look different as outlines was not converted to outlines";
+    "type that would look different as outlines, such as type in a repeat, blend, symbol or opacity mask, was not converted to outlines";
 const TOO_MANY: &str = "type in a clipping path that makes too many objects was not converted to outlines";
 
 fn is_type(n: &Node) -> bool {
@@ -354,6 +354,436 @@ fn type_that_patterns_gradients_envelopes_and_blends_draw_otherwise_stays_type()
         assert_eq!(count(&out, is_type), texts, "{what}");
         assert_eq!(warnings, [HELD], "{what}");
         assert_eq!(out.symbols, d.symbols, "{what}");
+    }
+}
+
+/// Type `n` with a red character stroke.
+fn stroked(mut n: Node) -> Node {
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    n
+}
+
+/// Type `n` followed by inline graphics of `symbols`.
+fn with_graphics(mut n: Node, symbols: &[&str]) -> Node {
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    let style = t.runs[0].style.clone();
+    t.runs.extend(symbols.iter().map(|symbol| TextRun::inline(InlineArt::new(*symbol), style.clone())));
+    n
+}
+
+/// The Transform effect that moves art at random.
+fn random() -> Effect {
+    Effect { id: "distort.transform".into(), params: json!({"moveH": 20, "moveV": 20, "random": true}), visible: true }
+}
+
+/// In a layer, type in a Repeat or a Blend, whose copies and steps stand by its box, type under the
+/// gradient of a group, stroked type in an envelope, type with crop marks and type with a random
+/// effect stay type and draw as they did, with one warning. The type beside them becomes outlines.
+#[test]
+fn type_of_a_layer_that_would_draw_otherwise_as_outlines_stays_type() {
+    let hi = |d: &mut Document, x: f64| label(d, "ace", (x, 60.0), Color::BLACK);
+    let build = |what: &str, d: &mut Document| -> Node {
+        match what {
+            "repeat" => {
+                let word = Arc::new(hi(d, 10.0));
+                Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![word], 5.0, 5.0)))
+            }
+            "blend" => {
+                let children = vec![Arc::new(hi(d, 0.0)), Arc::new(hi(d, 90.0))];
+                Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Default::default() })
+            }
+            "gradient" => {
+                let word = hi(d, 10.0);
+                let mut art = group(d, vec![word]);
+                let fade = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+                art.appearance = Appearance::basic(fade, Paint::None, 0.0).into();
+                art
+            }
+            "envelope" => {
+                let word = stroked(hi(d, 10.0));
+                bent(d, word)
+            }
+            "crop marks" => {
+                let mut word = hi(d, 40.0);
+                word.appearance.effects.push(Effect { id: CROP_MARKS.into(), params: json!({}), visible: true });
+                word
+            }
+            "random" => {
+                let mut word = hi(d, 40.0);
+                word.appearance.effects.push(random());
+                word
+            }
+            _ => panic!("{what}"),
+        }
+    };
+    for (what, held) in [("repeat", 1), ("blend", 2), ("gradient", 1), ("envelope", 1), ("crop marks", 1), ("random", 1)] {
+        let mut d = Document::new(200.0, 200.0);
+        let art = build(what, &mut d);
+        let kept = art.id;
+        add(&mut d, art);
+        let plain = label(&mut d, "Plain", (20.0, 180.0), Color::BLACK);
+        add(&mut d, plain);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), held, "{what}");
+        assert_eq!(out.node(kept), d.node(kept), "{what}: as it was");
+        assert_eq!(count(&out, |n| n.extras().type_outlines), 1, "{what}: the type beside it");
+        assert_eq!(warnings, [HELD], "{what}");
+        same_look(what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Type in a Mirror Repeat, which has a fixed axis, becomes outlines. With a pattern, whose tiles its
+/// mirrored copy takes along, or an inline graphic, whose effects the copy works out where it stands,
+/// it stays type.
+#[test]
+fn type_in_a_mirror_repeat_becomes_outlines_without_a_pattern() {
+    for (patterned, graphic) in [(false, false), (true, false), (false, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 5.0, 3.0), Color::BLACK);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 8.0, 8.0), ..PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        let mut moved = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true });
+        add_symbol(&mut d, "Moved", moved);
+        let word = label(&mut d, "ace", (20.0, 60.0), Color::BLACK);
+        let mut word = with_graphics(word, if graphic { &["Moved"] } else { &[] });
+        if patterned {
+            let NodeKind::Text(t) = &mut word.kind else { panic!("type") };
+            t.runs[0].style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Default::default() };
+        }
+        let copies = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(word)], 90.0, 10.0)));
+        add(&mut d, copies);
+
+        let (out, warnings) = outlined(&d);
+        let what = format!("patterned: {patterned}, graphic: {graphic}");
+        assert_eq!(warnings.is_empty(), !(patterned || graphic), "{what}: {warnings:?}");
+        assert_eq!(count(&out, is_type), usize::from(patterned || graphic), "{what}");
+        same_look(&what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Area type of `text`, 12 pt, in the frame `r`.
+fn area(d: &mut Document, text: &str, r: Rect) -> Node {
+    let mut frame = TextObject::point(Point::new(0.0, 0.0), text, CharStyle { size: 12.0, ..CharStyle::default() });
+    frame.kind = TextKind::Area { frame: shapes::rectangle(r) };
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(frame)))
+}
+
+/// Type with a text wrap stays type when area type does, which goes around its box. Without area type
+/// that stays, or when only area type in an envelope does, which goes around nothing, it becomes
+/// outlines.
+#[test]
+fn type_with_a_text_wrap_stays_type_beside_area_type_that_does() {
+    for (held, enveloped, types) in [(false, false, 0), (true, false, 2), (true, true, 1)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut below = area(&mut d, "The quick brown fox jumps over the lazy dog", Rect::new(10.0, 10.0, 150.0, 150.0));
+        if held {
+            below.appearance.effects.push(random());
+        }
+        if enveloped {
+            below = bent(&mut d, below);
+        }
+        add(&mut d, below);
+        let mut word = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+        word.extras_mut().wrap = Some(TextWrap::default());
+        add(&mut d, word);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), types, "held: {held}, in an envelope: {enveloped}");
+        assert_eq!(warnings.is_empty(), !held, "held: {held}, in an envelope: {enveloped}, {warnings:?}");
+    }
+}
+
+/// Type with an inline graphic stays type in a group with a fill and in a group that a Pathfinder
+/// effect unites, which take its letters alone. Without the graphic it becomes outlines there.
+#[test]
+fn type_with_inline_graphics_in_a_painted_or_united_group_stays_type() {
+    for (united, graphic) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        add_symbol(&mut d, "Dot", dot);
+        let word = label(&mut d, "Hi", (20.0, 60.0), Color::BLACK);
+        let word = with_graphics(word, if graphic { &["Dot"] } else { &[] });
+        let block = square(&mut d, Rect::new(30.0, 40.0, 60.0, 90.0), Color::BLACK);
+        let mut art = group(&mut d, vec![block, word]);
+        if united {
+            art.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+        } else {
+            art.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        }
+        add(&mut d, art);
+        // The fill of the group paints over its members, so black art stands beside it.
+        let beside = square(&mut d, Rect::new(150.0, 150.0, 190.0, 190.0), Color::BLACK);
+        add(&mut d, beside);
+
+        let (out, warnings) = outlined(&d);
+        let what = format!("united: {united}, graphic: {graphic}");
+        assert_eq!(count(&out, is_type), usize::from(graphic), "{what}");
+        assert_eq!(warnings.is_empty(), !graphic, "{what}: {warnings:?}");
+        same_look(&what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Area type whose painted frame has a random effect stays type: the id of the type seeds it.
+#[test]
+fn area_type_with_a_random_effect_on_its_frame_stays_type() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut word = area(&mut d, "Hello", Rect::new(40.0, 40.0, 120.0, 100.0));
+    let NodeKind::Text(t) = &mut word.kind else { panic!("type") };
+    let mut paint = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+    paint.items[0].effects_mut().push(random());
+    t.type_path_paint = Some(Box::new(paint));
+    add(&mut d, word);
+
+    let (out, warnings) = outlined(&d);
+    assert_eq!(count(&out, is_type), 1);
+    assert_eq!(warnings, [HELD]);
+}
+
+/// Stroked type in an envelope that is a clipping path becomes the region it clips to, which paints
+/// no stroke.
+#[test]
+fn stroked_type_in_a_clipping_envelope_becomes_its_region() {
+    let mut d = Document::new(200.0, 200.0);
+    let word = stroked(label(&mut d, "HI", (40.0, 100.0), Color::BLACK));
+    let mut clip = bent(&mut d, word);
+    clip.set_clipping_path(true);
+    let block = square(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+    let mut art = group(&mut d, vec![clip, block]);
+    art.set_clips(true);
+    add(&mut d, art);
+
+    let (out, warnings) = outlined(&d);
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(count(&out, is_type), 0);
+    assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), 0, "the region takes the place of the envelope");
+    same_look("clipping envelope", &page(&d), &page(&out)).unwrap();
+}
+
+/// Type with a random effect or crop marks in a group that is a clipping path becomes its region: the
+/// random effect shapes it as it did, and the crop marks take no part in it.
+#[test]
+fn clipping_type_with_effects_becomes_its_region() {
+    for effect in [random(), Effect { id: CROP_MARKS.into(), params: json!({}), visible: true }] {
+        let what = effect.id.clone();
+        let mut d = Document::new(200.0, 200.0);
+        let mut word = label(&mut d, "HI", (60.0, 100.0), Color::BLACK);
+        word.appearance.effects.push(effect);
+        let mut clip = group(&mut d, vec![word]);
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        add(&mut d, art);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "{what}");
+        assert_eq!(count(&out, is_type), 0, "{what}");
+        same_look(&what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// In a symbol, type with a shape effect in a clipping path stays type, and so does such type in a
+/// clipping path that a Mirror Repeat copies: the effect works on the letters where each copy has
+/// them. Without the effect the type becomes its region there.
+#[test]
+fn clipping_type_with_a_shape_effect_in_copied_art_stays_type() {
+    for (in_symbol, shaped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut word = label(&mut d, "HI", (10.0, 60.0), Color::BLACK);
+        if shaped {
+            word.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        }
+        let mut clip = group(&mut d, vec![word]);
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = if in_symbol {
+            with_word(d, art, Affine::scale(1.5))
+        } else {
+            let copies = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(art)], 90.0, 10.0)));
+            add(&mut d, copies);
+            d
+        };
+
+        let (out, warnings) = outlined(&d);
+        let what = format!("in a symbol: {in_symbol}, shaped: {shaped}");
+        assert_eq!(count(&out, is_type), usize::from(shaped), "{what}");
+        assert_eq!(warnings.is_empty(), !shaped, "{what}: {warnings:?}");
+        same_look(&what, &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Two words in an envelope that is a clipping path stay type when one of them does, for its shape
+/// effect in a symbol or in a Mirror Repeat: the envelope becomes one region with both of them. Without
+/// the effect it does.
+#[test]
+fn type_beside_type_that_stays_in_a_clipping_envelope_stays_type() {
+    for (in_symbol, shaped) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut word = label(&mut d, "HI", (10.0, 40.0), Color::BLACK);
+        if shaped {
+            word.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        }
+        let beside = label(&mut d, "HO", (10.0, 90.0), Color::BLACK);
+        let words = group(&mut d, vec![word, beside]);
+        let mut clip = bent(&mut d, words);
+        clip.set_clipping_path(true);
+        let block = square(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), Color::BLACK);
+        let mut art = group(&mut d, vec![clip, block]);
+        art.set_clips(true);
+        let d = if in_symbol {
+            with_word(d, art, Affine::scale(1.5))
+        } else {
+            let copies = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(art)], 90.0, 10.0)));
+            add(&mut d, copies);
+            d
+        };
+
+        let (out, warnings) = outlined(&d);
+        let what = format!("in a symbol: {in_symbol}, shaped: {shaped}");
+        assert_eq!(count(&out, is_type), if shaped { 2 } else { 0 }, "{what}");
+        assert_eq!(count(&out, |n| matches!(n.kind, NodeKind::Envelope { .. })), usize::from(shaped), "{what}");
+        assert_eq!(warnings.is_empty(), !shaped, "{what}: {warnings:?}");
+    }
+}
+
+/// Type of two colors with a 3D effect, its own or that of the group around it, stays type: the effect
+/// paints all of its characters like the first ones.
+#[test]
+fn type_with_a_3d_effect_stays_type() {
+    let extrude = || Effect { id: EXTRUDE.into(), params: json!({"depth": 10}), visible: true };
+    for on_group in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut word = label(&mut d, "Hi", (60.0, 100.0), Color::BLACK);
+        let NodeKind::Text(t) = &mut word.kind else { panic!("type") };
+        let style = CharStyle { fill: Paint::solid(Color::rgb(1.0, 0.0, 0.0)), ..t.runs[0].style.clone() };
+        t.runs.push(TextRun::new("lo", style));
+        if !on_group {
+            word.appearance.effects.push(extrude());
+        }
+        let mut art = group(&mut d, vec![word]);
+        if on_group {
+            art.appearance.effects.push(extrude());
+        }
+        add(&mut d, art);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(count(&out, is_type), 1, "on the group: {on_group}");
+        assert_eq!(warnings, [HELD], "on the group: {on_group}");
+    }
+}
+
+/// When a frame of a story stays type, the story's other frames do too, and keep their thread. Type
+/// outside the story becomes outlines, also where a damaged file gives two objects one id.
+#[test]
+fn a_story_with_a_frame_that_stays_type_stays_whole() {
+    let mut d = Document::new(200.0, 200.0);
+    let frames = [10.0, 110.0].map(|x| {
+        let mut frame = area(&mut d, "The quick brown fox jumps over the lazy dog", Rect::new(x, 10.0, x + 80.0, 40.0));
+        if x > 100.0 {
+            frame.appearance.effects.push(random());
+        }
+        let id = frame.id;
+        add(&mut d, frame);
+        id
+    });
+    d.text_threads = vec![frames.to_vec()];
+    let plain = label(&mut d, "Plain", (20.0, 180.0), Color::BLACK);
+    add(&mut d, plain);
+
+    let (out, warnings) = outlined(&d);
+    assert_eq!(count(&out, is_type), 2);
+    assert_eq!(out.text_threads, [frames.to_vec()]);
+    assert_eq!(count(&out, |n| n.extras().type_outlines), 1, "the type outside the story");
+    assert_eq!(warnings, [HELD]);
+
+    let twin = d.layers[0].children().unwrap().last().unwrap().as_ref().clone();
+    let children = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    children.push(Arc::new(twin));
+    let (out, _) = outlined(&d);
+    assert_eq!(out.text_threads, [frames.to_vec()], "with a repeated id");
+}
+
+/// Type with inline graphics, in a layer and in an opacity mask there, becomes outlines with the art
+/// of the graphics after its letters, in their order: a symbol with hidden art, and one that shows
+/// the first with an effect.
+#[test]
+fn type_with_inline_graphics_becomes_outlines_with_their_art() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    for in_mask in [false, true] {
+        let mut d = Document::new(200.0, 200.0);
+        let dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), red);
+        let mut hidden = square(&mut d, Rect::new(2.0, 2.0, 8.0, 8.0), Color::WHITE);
+        hidden.visible = false;
+        let art = group(&mut d, vec![dot, hidden]);
+        add_symbol(&mut d, "Dot", art);
+        let mut inner = instance(&mut d, "Dot", 0.0, 0.0);
+        inner.appearance.effects.push(turn(true));
+        let art = group(&mut d, vec![inner]);
+        add_symbol(&mut d, "Turned", art);
+        let word = with_graphics(label(&mut d, "Hi", (20.0, 100.0), if in_mask { Color::WHITE } else { Color::BLACK }), &["Dot", "Turned"]);
+        if in_mask {
+            let block = square(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::BLACK);
+            add(&mut d, masked(block, word));
+        } else {
+            add(&mut d, word);
+        }
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(warnings, Vec::<String>::new(), "in a mask: {in_mask}");
+        assert_eq!(count(&out, is_type), 0, "in a mask: {in_mask}");
+        assert_eq!(out.symbols, d.symbols);
+        let mut groups = vec![];
+        for layer in &out.layers {
+            walk_with_masks(layer, &mut |n| groups.extend(n.extras().type_outlines.then(|| n.clone())));
+        }
+        let [outlines] = &groups[..] else { panic!("one group of outlines: {groups:?}") };
+        // Where the red art of each member starts.
+        let mut starts = vec![];
+        for member in outlines.children().unwrap() {
+            let mut at = None;
+            member.walk(&mut |n| {
+                assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "the art, not an instance");
+                if n.visible && n.appearance.fill().is_some_and(|fill| fill.paint == Paint::solid(red)) {
+                    at = n.geometric_bounds().map(|b| b.x0);
+                }
+            });
+            starts.push(at);
+        }
+        let [.., None, Some(first), Some(second)] = starts[..] else { panic!("the letters, then the graphics: {starts:?}") };
+        assert!(first < second, "{starts:?}");
+        same_look("graphics", &page(&d), &page(&out)).unwrap();
+    }
+}
+
+/// Type stays type when the art of its inline graphic has a random effect, also in a symbol that the
+/// graphic's symbol shows, and when the type has a shape effect, which leaves the graphic out of the
+/// box it works on.
+#[test]
+fn type_with_random_inline_graphics_or_a_shape_effect_stays_type() {
+    for what in ["random", "random in a nested symbol", "shape effect"] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut dot = square(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+        if what != "shape effect" {
+            dot.appearance.effects.push(random());
+        }
+        add_symbol(&mut d, "Dot", dot);
+        let inner = instance(&mut d, "Dot", 0.0, 0.0);
+        let art = group(&mut d, vec![inner]);
+        add_symbol(&mut d, "Nest", art);
+        let symbol = if what == "random in a nested symbol" { "Nest" } else { "Dot" };
+        let mut word = with_graphics(label(&mut d, "Hi", (60.0, 100.0), Color::BLACK), &[symbol]);
+        if what == "shape effect" {
+            word.appearance.effects.push(turn(true));
+        }
+        add(&mut d, word);
+
+        let (out, warnings) = outlined(&d);
+        assert_eq!(out.layers, d.layers, "{what}");
+        assert_eq!(warnings, [HELD], "{what}");
     }
 }
 

@@ -2720,7 +2720,7 @@ impl SymbolNodes {
     }
 
     /// Run `f`, which gives an envelope the art of an object in its contents.
-    fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
+    pub(crate) fn for_envelope<T>(&self, f: impl FnOnce() -> T) -> T {
         let before = self.in_envelope.replace(true);
         let out = f();
         self.in_envelope.set(before);
@@ -3406,7 +3406,7 @@ fn separate_type_clip_with<E>(
 }
 
 /// Is a visible Outline Stroke effect among `effects`?
-fn outlines_stroke(effects: &[Effect]) -> bool {
+pub(crate) fn outlines_stroke(effects: &[Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "path.outlineStroke")
 }
 

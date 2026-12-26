@@ -19,6 +19,20 @@ on:
       - "crates/engine/src/tests/plugins.rs"
       - "crates/engine/src/tests/script_*.rs"
       - "crates/engine/src/tests/store.rs"
+      - "crates/engine/src/tests/support/plugins.rs"
+      - "crates/engine/src/tests/support/script_*.rs"
+      - "crates/engine/src/tests/support/store.rs"
+      - "crates/engine/src/tests/support/shared/links.rs"
+      - "crates/engine/src/tests/support/shared/plugins.rs"
+      - "crates/engine-test-support/Cargo.toml"
+      - "crates/engine-test-support/src/links.rs"
+      - "crates/engine-test-support/src/plugins.rs"
+      - "crates/engine-tests-files/Cargo.toml"
+      - "crates/engine-tests-files/src/tests/links.rs"
+      - "crates/engine-tests-session/Cargo.toml"
+      - "crates/engine-tests-session/src/tests/plugins.rs"
+      - "crates/engine-tests-session/src/tests/script_*.rs"
+      - "crates/engine-tests-session/src/tests/store.rs"
       - "crates/plugins/Cargo.toml"
       - "crates/plugins/src/registry.rs"
       - ".github/workflows/windows-paths.yml"
@@ -29,13 +43,13 @@ concurrency:
   group: windows-paths-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # The library tests of vectorcraft-engine and vectorcraft-plugins on Windows, through the suite's
-  # shared gate, for pull requests that change how the engine reads, compares or grants file paths
-  # (script file access, links, the Links folder, folder search) or how the plug-in registry
-  # and the plug-in store check the files they open. ci.yml's Linux jobs do not exercise how Windows
-  # handles paths: the `\\?\` paths it returns for a resolved path or an open file, letter case in
-  # drive letters and names, `\` as a separator, and junctions. Some of these tests build only on
-  # Windows.
+  # The library tests of vectorcraft-engine, the vectorcraft-engine-tests crates and
+  # vectorcraft-plugins on Windows, through the suite's shared gate, for pull requests that change
+  # how the engine reads, compares or grants file paths (script file access, links, the Links
+  # folder, folder search) or how the plug-in registry and the plug-in store check the files they
+  # open. ci.yml's Linux jobs do not exercise how Windows handles paths: the `\\?\` paths it
+  # returns for a resolved path or an open file, letter case in drive letters and names, `\` as a
+  # separator, and junctions. Some of these tests build only on Windows.
   #
   # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
   # pull request, so this workflow adds no cache entry of its own.
@@ -57,4 +71,6 @@ jobs:
         status=0
         cargo test --locked -p vectorcraft-plugins --lib --no-fail-fast || status=$?
         cargo test --locked -p vectorcraft-engine --lib --no-fail-fast || status=$?
+        cargo test --locked -p vectorcraft-engine-tests-draw -p vectorcraft-engine-tests-paint \
+          -p vectorcraft-engine-tests-files -p vectorcraft-engine-tests-session --lib --no-fail-fast || status=$?
         exit "$status"
