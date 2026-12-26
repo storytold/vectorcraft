@@ -551,7 +551,7 @@ fn take_replace_answer(app: &mut VectorcraftApp) -> Option<(DialogResult<PromptA
         // An answer to a question that no longer counts as unanswered still runs its command.
         let (question, files) = match answered {
             Some((number, files)) => (Some(number), Some(files)),
-            None => (None, host.take::<ReplaceFilesPrompt>()),
+            None => (None, host.take_keyed::<ReplaceFilesPrompt>().map(|(files, _)| files)),
         };
         (question, files, host.get::<ReplaceFilesPrompt>().map(ReplaceFilesPrompt::number))
     });

@@ -401,8 +401,12 @@ pub(crate) fn ask_replace_files_noting(app: &mut VectorcraftApp, doc: u64, files
     let first = files.first().map(name).unwrap_or_default();
     app.saves.replace_count += 1;
     let number = app.saves.replace_count;
-    let prompt =
-        StandardPrompt::replace_file(first, None).paragraph(note.to_string()).lines(files.iter().skip(1).map(|f| name(f).into())).tag(ReplaceFiles {
+    // The host keeps the answer of each question apart, so the next one, which opens once this one closes, leaves it.
+    let prompt = StandardPrompt::replace_file(first, None)
+        .instance((REPLACE_FILES, number))
+        .paragraph(note.to_string())
+        .lines(files.iter().skip(1).map(|f| name(f).into()))
+        .tag(ReplaceFiles {
             doc,
             files: files.to_vec(),
             allowed: allowed.to_vec(),

@@ -538,6 +538,32 @@ fn a_control_clients_close_follows_its_answer_to_a_replace_question() {
     assert!(!uids(&app).contains(&doc), "the question has its answer");
 }
 
+/// The second of two replace questions opens in the frame after the first one's OK, and both run what they allow.
+#[test]
+fn each_of_two_replace_questions_keeps_its_answer() {
+    use crate::dialogs::confirm::ask_replace_files_then;
+    use crate::tests::picks::{draw_dialogs, open_dialogs};
+    let (mut app, _) = app(Gate::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let doc = app.session.active().unwrap().uid;
+    let ran = Arc::new(std::sync::Mutex::new(vec![]));
+    for name in ["first", "second"] {
+        let ran = ran.clone();
+        let then = move |_: &mut VectorcraftApp| {
+            ran.lock().unwrap().push(name);
+            Ok(Value::Null)
+        };
+        ask_replace_files_then(&mut app, doc, &[format!("/docs/{name}.svg")], &[], Box::new(then));
+    }
+    let ctx = app.ui_ctx.clone().unwrap();
+    for _ in 0..2 {
+        let id = open_dialogs(&app).last().map(|d| d.id).expect("a question is open");
+        assert!(app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, id)));
+        draw_dialogs(&mut app, &ctx);
+    }
+    assert_eq!(*ran.lock().unwrap(), ["first", "second"]);
+}
+
 /// Quit does not go through before the message about an export that failed under its prompt has shown.
 #[test]
 fn a_message_behind_the_prompt_shows_before_the_app_quits() {
