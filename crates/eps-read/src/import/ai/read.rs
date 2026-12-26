@@ -471,7 +471,7 @@ impl<'a> Reader<'a> {
     /// Check no more objects against their drawn looks: each one that would be checked keeps its look. Nor find any more
     /// areas that compound paths with type clip to.
     fn make_no_checks(&mut self) {
-        (self.envelope_checks, self.dash_checks, self.copy_checks) = Default::default();
+        (self.envelope_checks, self.dash_checks, self.move_checks, self.copy_checks) = Default::default();
         (self.look_comparisons, self.member_looks.left, self.type_cut_work) = (0, 0, 0);
         self.brush_checks = super::brush::ChecksLeft::NONE;
     }
@@ -1041,6 +1041,9 @@ struct Reader<'a> {
     /// How many more objects with a Transform that makes copies this import may draw to check, and
     /// how much those may hold ([`super::CopyChecks`]).
     copy_checks: super::CopyChecks,
+    /// How much more this import may check objects whose effect moves more than their outline
+    /// ([`super::MAX_MOVE_CHECKS`]).
+    move_checks: usize,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1323,7 +1326,8 @@ struct Reader<'a> {
     /// The brush art sections read so far, repeated names included.
     brush_art_sections: usize,
     /// Whether this reader reads a brush's art, where a stroke with one centered width array keeps
-    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]).
+    /// its drawn look, an outline that the brush can bend ([`super::brush::art_bends`]), and so does
+    /// an object checked for what its effect moves ([`super::MAX_MOVE_CHECKS`]).
     in_brush_art: bool,
     /// What the brushes and brush art read so far give a brushed stroke.
     brushes_kept: BrushesKept,
@@ -1521,6 +1525,7 @@ impl<'a> Reader<'a> {
             member_looks: member_looks::MemberLooks::new(member_looks::MAX_WORK),
             symbol_pdfs: art::SymbolPdfs::default(),
             copy_checks: super::CopyChecks::ALL,
+            move_checks: super::MAX_MOVE_CHECKS,
             defs_only: false,
             mode_assumed: false,
             warped_type: Vec::new(),
