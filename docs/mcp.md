@@ -20701,10 +20701,13 @@ lines of its visible edges (closed when every edge is visible), and a polygon me
 `$PDSIZE`: a dot, a plus, a cross or a tick, with a circle or a square around it); a mark sized relative to a view is a
 dot in a block, in a paper layout and where the drawing stores no view, with a warning. Leaders and multileaders become
 their lines and arrowheads, multileaders with their text or block; multilines their lines with the cuts in them and
-their style's fill, joints and caps; a helix the path of its spline. An entity that comes in as several objects is a
-group; once the drawing has 2,000,000 objects, they stay separate, with a warning. Points, leaders and multilines past
-4,000,000 path points in all are left out, with a warning. Both limits are VectorCraft's own. A block shows the text of
-its constant attributes, and an insert's attribute that repeats one adds nothing. Indexed colours
+their style's fill, joints and caps; a helix the path of its spline. A point, leader, multileader or multiline that
+comes in as several objects is a group; once the drawing has 2,000,000 objects, they stay separate, with a warning.
+Points, leaders and multilines past 4,000,000 path points in all are left out, with a warning. Both limits are
+VectorCraft's own. A block shows the text of its constant attributes, and an insert's attribute that repeats one adds
+nothing. Names longer than 1,024 bytes (VectorCraft's own limit) are not looked up: a leader whose arrowhead block is
+missing or has such a name comes in with a filled arrow, a multileader with such a block comes in without it, and a
+multiline whose style is missing or has such a linetype name comes in as plain lines, each with a warning. Indexed colours
 (7 is black on paper), true colour, lineweights (`scaleLineweights` scales them with the art), linetypes and
 transparency resolve through layers and blocks. What is left out (viewports, images, meshes and mesh faces whose
 vertices are missing, pattern hatches drawn as their boundaries, unknown entities) is listed in `warnings`. ASCII and binary DXF files are read.
