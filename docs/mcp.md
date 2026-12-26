@@ -19504,9 +19504,9 @@ raster effects listed before it (for example, Drop Shadow or an SVG filter, Tran
 Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
-frame, without its inline graphics. When a fill or stroke of the object that paints has a raster effect of its own,
-such as Drop Shadow, the canvas still moves the image with its pixel grid, but PDF export, SVG export and Expand
-Appearance make a new image of the result on a grid square to the page.
+frame, without its inline graphics. Where the image is moved as described here and a fill or stroke of the object that
+paints has a raster effect of its own, such as Drop Shadow, the canvas still moves the image with its pixel grid, but PDF
+export, SVG export and Expand Appearance make a new image of the result on a grid square to the page.
 On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
 image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
 list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
