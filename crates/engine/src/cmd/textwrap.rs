@@ -41,6 +41,16 @@ impl WrapRefreshBudget {
         Ok(())
     }
 
+    /// Whether the refreshes after an edit of `before` to `doc` fit in one budget. They can write the
+    /// art of a symbol being edited back, and reflow its layer, a second time.
+    pub(crate) fn fits(before: &Document, doc: &Document) -> bool {
+        let (mut budget, mut doc) = (Self::new(), doc.clone());
+        let editing = doc.symbol_edit.is_some();
+        (!editing || super::symboledit::sync(before, &mut doc, &mut budget).is_ok())
+            && vectorcraft_doc::text::resolve_wrap_bounded(before, &mut doc, &mut budget.0).is_some()
+            && (!editing || budget.0 >= MAX_WRAP_WORK / 2)
+    }
+
     fn charge(&mut self, units: usize, message: &str) -> Result<()> {
         self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
         Ok(())
