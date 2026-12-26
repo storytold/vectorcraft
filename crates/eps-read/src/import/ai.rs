@@ -40,10 +40,10 @@ use crate::ps;
 pub use blend::blend_lays_turned;
 #[cfg(any(test, feature = "work-count"))]
 pub use blend::blend_work;
-pub(crate) use blend::{DRAWN as BLEND_DRAWN, TypedBlends};
+pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, MAX_RESCALED_OBJECTS, TypedBlends, keep_rescaled_steps, scaled_distance};
 pub use blend::{
     MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads, holds_blend, holds_type,
-    laid_cost, nested_cost, texts_in, type_as_read, wrapped_around,
+    laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
 };
 pub(crate) use brush::art_weight;
 pub use brush::{

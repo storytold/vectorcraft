@@ -710,6 +710,7 @@ impl<'a> Reader<'a> {
         sub.subreader_depth = self.subreader_depth + 1;
         sub.symbol = Some(SymbolHead::default());
         sub.template = self.template;
+        sub.symbol_grown = if self.symbols_own_size { 1.0 } else { self.canvas_scale };
         // The gradients, art styles and patterns defined so far and the names given, lent.
         sub.gradients = std::mem::take(&mut self.gradients);
         sub.global_names = std::mem::take(&mut self.global_names);
@@ -807,6 +808,9 @@ impl<'a> Reader<'a> {
             self.symbol_guides.push((named.clone(), grid));
         }
         self.symbol_variants.extend(variant.map(|v| (named.clone(), v)));
+        if sub.warnings.iter().any(|w| w == crate::import::ai::blend::DRAWN) {
+            self.symbol_blends_drawn.insert(named.clone());
+        }
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);
