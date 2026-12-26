@@ -2496,7 +2496,7 @@ mod placement_tests {
         assert!(with_inner_placement_work(&mut 10, || (build(11), 0)).is_none(), "the refusal stays");
     }
 
-    fn image_envelope() -> Node {
+    pub(super) fn image_envelope() -> Node {
         let image = Node::new(
             NodeId(1),
             NodeKind::Image(Box::new(ImageObject {
@@ -3291,7 +3291,7 @@ mod tests {
 
     /// An envelope with Distort Appearance and Distort Pattern Fills around a square with a pattern.
     fn patterned_envelope() -> Node {
-        let NodeKind::Envelope { kind, frame, .. } = image_envelope().kind else { panic!("expected an envelope") };
+        let NodeKind::Envelope { kind, frame, .. } = placement_tests::image_envelope().kind else { panic!("expected an envelope") };
         let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..EnvelopeOptions::NEW };
         let content = vec![Arc::new(tile_square(3, crate::pattern::pattern_paint("Tiles")))];
         Node::new(NodeId(4), NodeKind::Envelope { content, kind, fidelity: 100.0, options, frame, editing: false })
