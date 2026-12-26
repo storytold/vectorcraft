@@ -2414,11 +2414,17 @@ fn painted_frame_bounds(node: &Node) -> Option<Rect> {
     node.type_path_shape().filter(|frame| outline_paint(&frame.appearance).1).and_then(|frame| frame.geometric_bounds())
 }
 
+/// Whether a group or layer with `appearance` paints the letters of the type in it, those without paint included.
+pub(crate) fn paints_letters_inside(appearance: &Appearance) -> bool {
+    appearance.has_drawn_stroke() || has_outline_fill(appearance)
+}
+
 /// Measures type before stroke expansion for placement on the baseline. Unpainted letters still give type a box
-/// when it has no painted letters. Blank type without a painted frame has no box.
-pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject) -> Option<Rect> {
-    let letters = whole_ink(node, text, false).unwrap_or_else(|| {
-        letter_boxes(node, text, false).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
+/// when it has no painted letters, and count as well when a group or layer around the type paints them (`group_paint`).
+/// Blank type without a painted frame has no box.
+pub(crate) fn drawn_type_bounds(node: &Node, text: &TextObject, group_paint: bool) -> Option<Rect> {
+    let letters = whole_ink(node, text, group_paint).unwrap_or_else(|| {
+        letter_boxes(node, text, group_paint).into_iter().reduce(|a, b| a.union(b)).or_else(|| {
             let projection = node.projection().map(|projection| (projection, Affine::IDENTITY));
             vectorcraft_text::envelope_ink(text, text.xf, projection)
         })
@@ -2472,11 +2478,10 @@ pub(crate) fn outline_sources<'a, T>(
             let clipped = clipped || has_unsupported_outline_appearance(node);
             if matches!(&node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
                 visit_container(node);
-                let stroked = node.appearance.has_drawn_stroke();
-                if stroked {
+                if node.appearance.has_drawn_stroke() {
                     strokes.push(&node.appearance);
                 }
-                let paints = group_paint || stroked || has_outline_fill(&node.appearance);
+                let paints = group_paint || paints_letters_inside(&node.appearance);
                 stack.extend(node.drawn_children().map(|child| (child, clipped || paints, paints, strokes.len())));
                 continue;
             }
