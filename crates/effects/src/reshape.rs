@@ -2702,6 +2702,8 @@ pub(crate) struct SymbolNodes {
     drawn_instances: bool,
     /// Is the art that the hook gives now for an envelope to map ([`Self::in_envelope`])?
     in_envelope: Cell<bool>,
+    /// Are the objects evaluated now the operands of a Pathfinder effect ([`Self::operands`])?
+    operands: Cell<bool>,
 }
 
 /// What [`resolved`] does with the geometry effects of the visible symbol instances
@@ -2739,6 +2741,20 @@ impl SymbolNodes {
     /// and strokes.
     pub(crate) fn in_envelope(&self) -> bool {
         self.in_envelope.get()
+    }
+
+    /// Run `f`, whose objects are the operands of a Pathfinder effect (`operands`) or are not.
+    pub(crate) fn for_operands<T>(&self, operands: bool, f: impl FnOnce() -> T) -> T {
+        let before = self.operands.replace(operands);
+        let out = f();
+        self.operands.set(before);
+        out
+    }
+
+    /// Are the objects evaluated now the operands of a Pathfinder effect, in which the fills and
+    /// strokes of the groups and layers take part too?
+    pub(crate) fn operands(&self) -> bool {
+        self.operands.get()
     }
 
     /// `f` run for art that is part of a clipping path (`region`) or not. The symbol instances in a
@@ -2954,6 +2970,19 @@ fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
     n.knockout
 }
 
+/// Take [`vectorcraft_doc::NodeExtras::operand_instance`] off `n` and the objects in it: the art of an
+/// instance can be a single path.
+fn unmark_instances(n: &mut Node) {
+    if n.extras().operand_instance {
+        n.extras_mut().operand_instance = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.extras().operand_instance || c.children().is_some() {
+            unmark_instances(Arc::make_mut(c));
+        }
+    }
+}
+
 /// Is `n` a symbol instance with visible geometry effects of its own, or of its active fill or
 /// stroke ([`has_item_geometry`])?
 pub(crate) fn has_instance_geometry(n: &Node) -> bool {
@@ -3007,7 +3036,11 @@ fn resolved_with(
             Some(Cow::Owned(t)) => clipping_text_region(&Node { kind: NodeKind::Text(Box::new(t)), ..m.clone() }),
             _ => clipping_text_region(m),
         },
-        _ => nodes.for_envelope(|| art_of(doc, paint_doc, m, outline, (nodes, shown), mapped)),
+        // An envelope maps the instances in it as plain art, which the groups in it paint.
+        _ => nodes.for_envelope(|| art_of(doc, paint_doc, m, outline, (nodes, shown), mapped)).map(|mut art| {
+            unmark_instances(&mut art);
+            art
+        }),
     };
     // What the type paints is laid out as its region is.
     let separate = |n: &Node| {
@@ -3241,7 +3274,7 @@ fn instances_as_art(
                 // A Pathfinder effect around it takes the objects of a group without the group's
                 // transparency. Elsewhere the groups in the art are drawn, each with its own.
                 if matches!(effects, InstanceEffects::Draw(_)) || on_plane && PathShapes::on() {
-                    crate::group::transparency_onto_objects(&mut art);
+                    crate::group::transparency_onto_objects(&mut art, nodes.operands());
                 } else if on_plane {
                     crate::group::transparency_onto_members(&mut art);
                 }
