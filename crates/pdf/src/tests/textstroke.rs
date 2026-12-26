@@ -1276,6 +1276,54 @@ fn a_stroke_over_a_later_glyph_of_an_actual_text_span_comes_in_as_an_outline() {
     }
 }
 
+/// A stroke over the second glyph of a span, whose text went to the first one, is an outline where it is
+/// unlike the stroke over the first glyph, or where that one has none. One like it is drawn by the type.
+/// So it is after a change of blend mode, which makes the first stroke type of its own, and on one line
+/// with a text that can't be divided. The text isn't repeated for the second stroke.
+#[test]
+fn a_stroke_over_another_glyph_of_an_actual_text_span_unlike_that_of_its_type_is_an_outline() {
+    let [black, blue] = [0.0, 1.0].map(|b| Some(Color::rgb(0.0, 0.0, b)));
+    let (a, b) = ("1 0 0 1 20 80 Tm (A) Tj", "1 0 0 1 60 80 Tm (B) Tj");
+    let after = |own: &str| in_span("AB", &format!("0 Tr {a} {b} /M gs 1 Tr {a} {own} {b}"));
+    let types = [(1.0, vec![drawn("AB", true, None)]), (1.0, vec![drawn("AB", false, Some((false, 3.0)))])];
+    for (own, want) in [("", None), ("0 0 1 RG", Some(blue)), ("1 w", Some(black))] {
+        let content = after(own);
+        let d = with_states("/M << /BM /Multiply >>", &content);
+        assert_eq!(drawn_types(&d), types, "{content}");
+        let want: Vec<Outline> = want.into_iter().map(|color| (BlendMode::Multiply, "stroke", color)).collect();
+        assert_eq!(outlines(&d), want, "{content}");
+    }
+    let stroked = Some((false, 3.0));
+    for (show, stroke, want) in [
+        ("2 Tr (A) Tj (B) Tj", stroked, None),
+        ("2 Tr (A) Tj 0 0 1 RG (B) Tj", stroked, Some(blue)),
+        ("2 Tr (A) Tj 1 w (B) Tj", stroked, Some(black)),
+        ("0 Tr (AB) Tj 1 Tr 1 0 0 1 20 80 Tm (A) Tj 0 0 1 RG (B) Tj", stroked, Some(blue)),
+        ("0 Tr (A) Tj 2 Tr (B) Tj", None, Some(black)),
+    ] {
+        let content = in_span("one", show);
+        let d = with_states("", &content);
+        assert_eq!(drawn_types(&d), [(1.0, vec![drawn("one", true, stroke)])], "{content}");
+        let want: Vec<Outline> = want.into_iter().map(|color| (BlendMode::Normal, "stroke", color)).collect();
+        assert_eq!(outlines(&d), want, "{content}");
+    }
+}
+
+/// Those outlines are over the whole text. A warning tells it where a later letter covers them in the
+/// file, and none does where the letters are clear of each other.
+#[test]
+fn a_stroke_outlined_over_a_later_letter_of_an_actual_text_span_is_told_with_a_warning() {
+    let show = |x: usize| format!("1 0 0 1 {x} 80 Tm (A) Tj");
+    for (x, told) in [(75, true), (100, false)] {
+        // Three glyphs for a text of one character, which stays whole.
+        let content = in_span("A", &format!("2 Tr {} 0 0 1 RG {} 0 Tr {}", show(20), show(60), show(x)));
+        let report = report_with_states("", &content);
+        assert_eq!(outlines(&report.document), [(BlendMode::Normal, "stroke", Some(Color::rgb(0.0, 0.0, 1.0)))], "{content}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("replacement text")).count();
+        assert_eq!(warnings, usize::from(told), "{content}: {:?}", report.warnings);
+    }
+}
+
 /// Glyphs filled at one origin keep a part of the replacement each: a stroke over one of them has the
 /// text of that one, whether they are turned another way or are other glyphs of the font.
 #[test]

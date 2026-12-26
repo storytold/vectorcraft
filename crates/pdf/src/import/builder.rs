@@ -1,11 +1,14 @@
-use super::actual_text::ActualGlyph;
+use super::actual_text::{ActualGlyph, ActualLetter};
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_TAKEN_APART, MASK_SHARED, MAX_NESTED, OUTLINED_TEXT_NOTE,
-    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT,
-    TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
+    OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_OUTLINES_OVER_LETTERS,
+    SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE,
+    UNSORTED, UNTOLD_OVERLAPS_NOTE, max_objects,
 };
-use super::overlap::{MAX_OVERLAP_WORK, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
+use super::overlap::{
+    MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs,
+};
 use super::reshaped;
 use super::state::{
     Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, OfText, Painted, PatternReading, Saved, TextElement,
@@ -19,7 +22,7 @@ use super::{
     gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, LineStrokes, in_reading_order, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
 use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
@@ -619,6 +622,26 @@ impl<'p> Builder<'p> {
         }
     }
 
+    /// Add the art `nodes` of a Type 3 glyph of a span with replacement text, read when the glyph was
+    /// drawn, over the type and the art before it.
+    pub(super) fn place_type3_art(&mut self, nodes: Vec<Arc<Node>>) {
+        self.finish_text();
+        self.flush_masked();
+        self.push_type3_nodes(nodes);
+    }
+
+    /// The art that glyph `t3` of a Type 3 font draws in `paint`. `transforms`: those of the page and of
+    /// the glyph. `None` when nested too deeply.
+    pub(super) fn type3_art<'a>(
+        &mut self,
+        t3: &craft::pdf::interpret::font::Type3Glyph<'a>,
+        [transform, glyph_transform]: [Affine; 2],
+        paint: &craft::pdf::interpret::Paint<'a>,
+    ) -> Option<Vec<Arc<Node>>> {
+        let scope = Some(crate::import_scan::ImageScope::Type3(craft::pdf::interpret::CacheKey::cache_key(t3)));
+        self.nested(self.page, self.blend, scope, |b| t3.interpret(b, transform, glyph_transform, paint))
+    }
+
     /// [`Self::flush_masked`] where only an overlap ends the run ([`Self::push_masked`]): the copy of the
     /// mask counts against the limits of such copies ([`Self::has_split_room`]), and so does the group that
     /// the run may need.
@@ -972,7 +995,7 @@ impl<'p> Builder<'p> {
 
     /// How far `n` paints. A line of type is measured by the glyphs the file draws, which its own
     /// bounds only estimate, and by how far its strokes reach round them, also in a group.
-    fn reach(&self, n: &Node) -> Option<Rect> {
+    pub(super) fn reach(&self, n: &Node) -> Option<Rect> {
         if let NodeKind::Group { children, clip: false } = &n.kind {
             return children.iter().filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b));
         }
@@ -1429,8 +1452,14 @@ impl<'p> Builder<'p> {
     /// pass, so no stroke drawn after this goes over a glyph finished before it either: the glyphs
     /// of lines finished before their stroke pass could end are forgotten ([`Self::park_text`]).
     pub(super) fn flush_text(&mut self) {
-        self.end_text();
+        self.finish_text();
         self.actual.end_pass();
+    }
+
+    /// [`Self::flush_text`] before art of the open span itself, whose glyphs are still compared with
+    /// those drawn after it.
+    fn finish_text(&mut self) {
+        self.end_text();
         self.write_glyphs();
         self.lost = None;
         self.fill_pass.clear();
@@ -1715,7 +1744,13 @@ impl<'p> Builder<'p> {
                 && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
                 if h.actual.is_some() {
-                    line.note_stroke(h.opacity, || h.glyph.as_ref().map(GlyphRun::ink));
+                    let ink = || h.glyph.as_ref().map(GlyphRun::ink);
+                    let own = h.glyph.as_ref().and_then(|_| line.note_span_stroke(index, glyphs.len()));
+                    if own.zip(h.glyph.as_ref()).is_some_and(|(own, g)| unlike(glyphs, own, g)) {
+                        line.note_ink_over(ink);
+                    } else {
+                        line.note_stroke(h.opacity, ink);
+                    }
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -1724,7 +1759,8 @@ impl<'p> Builder<'p> {
     }
 
     /// Finish `line` of type, whose `glyphs` are its outlines ([`Self::keep_glyph`]), which it may
-    /// be kept as ([`Self::end_text`]).
+    /// be kept as ([`Self::end_text`]). The strokes over glyphs of an ActualText span that its type
+    /// would draw another way come in over it as outlines ([`unlike`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) {
         let held = std::mem::take(&mut line.held);
         let line_file_font = line.file_font;
@@ -1741,6 +1777,8 @@ impl<'p> Builder<'p> {
         // outlines draw nothing, as the file does, where its type would draw the letter.
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
+        let unlike_type = |&(at, own): &(usize, Option<usize>)| glyphs.get(at).is_some_and(|g| unlike(&glyphs, own, g));
+        let over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         let strokes = line.split_strokes();
         if let Some((mut t, opacity, mut facts)) = line.finish() {
             let as_drawn = facts.as_drawn.take();
@@ -1769,6 +1807,11 @@ impl<'p> Builder<'p> {
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                 }
                 self.push_line(t, opacity, facts, strokes);
+                if !over.is_empty() {
+                    self.note_covering_outlines(&glyphs, &over);
+                    let over = glyphs.into_iter().enumerate().filter(|(at, _)| over.binary_search(at).is_ok()).map(|(_, g)| g);
+                    self.outline_line(over.collect(), OUTLINED_TEXT_NOTE);
+                }
             }
         } else if can_outline && (line_conflict || line_file_font) {
             // No text of its own: in a kept font, the rest of a span whose replacement went to an
@@ -1850,6 +1893,18 @@ impl<'p> Builder<'p> {
         }
         if strokes_cover_later_glyphs(glyphs, opacity, &opacities, in_group, &mut self.overlap_work_left) != Some(false) {
             self.warn(SPAN_STROKES_OVER_FILLS);
+        }
+    }
+
+    /// Warn when the strokes at `over` among the `glyphs` of a line of ActualText spans, which come in over
+    /// its type as outlines, are over glyphs of the line that cover them in the file, or when that can't be
+    /// told. The line keeps its replacement text whole, which is VectorCraft's own rule.
+    fn note_covering_outlines(&mut self, glyphs: &[GlyphRun], over: &[usize]) {
+        if self.warnings.iter().any(|w| w == SPAN_OUTLINES_OVER_LETTERS) {
+            return;
+        }
+        if outlines_cover_later_glyphs(glyphs, over, &mut self.overlap_work_left) != Some(false) {
+            self.warn(SPAN_OUTLINES_OVER_LETTERS);
         }
     }
 
@@ -2394,7 +2449,7 @@ impl<'p> Builder<'p> {
     /// Does each object of `art` hide what is below it wherever it paints? `false` also when that is not
     /// told here: only paths in opaque colors and gradients and images without alpha, in groups and clips
     /// or not, are looked into.
-    fn opaque_art(&self, art: &[Arc<Node>]) -> bool {
+    pub(super) fn opaque_art(&self, art: &[Arc<Node>]) -> bool {
         art.iter().all(|n| match &n.kind {
             // The first child of a clip group is its clip.
             NodeKind::Group { children, clip } => {
@@ -2821,13 +2876,13 @@ impl<'p> Builder<'p> {
     }
 
     /// Type 3 glyph as live type: added to the line being gathered if it has a ToUnicode mapping.
-    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`].
-    pub(super) fn type_type3_glyph(
+    /// `false` in a span whose ActualText is empty, as for [`Self::type_glyph`]. `transforms`: those of
+    /// the page and of the glyph.
+    pub(super) fn type_type3_glyph<'a>(
         &mut self,
-        t3: &craft::pdf::interpret::font::Type3Glyph<'_>,
-        m: Affine,
-        ctm: Affine,
-        paint: Option<&craft::pdf::interpret::Paint<'_>>,
+        t3: &craft::pdf::interpret::font::Type3Glyph<'a>,
+        transforms: [Affine; 2],
+        drawn_in: Option<&craft::pdf::interpret::Paint<'a>>,
         stroke: Option<&StrokeProps>,
         overprint: bool,
     ) -> bool {
@@ -2855,7 +2910,8 @@ impl<'p> Builder<'p> {
             Some(BfString::String(s)) => s,
             None => String::new(),
         };
-        let Some(at) = Placement::of(m) else { return false };
+        let [ctm, glyph_transform] = transforms;
+        let Some(at) = Placement::of(ctm * glyph_transform) else { return false };
         if !authored && (text.is_empty() || text.chars().any(|c| c.is_control())) {
             return false;
         }
@@ -2865,7 +2921,7 @@ impl<'p> Builder<'p> {
         if info.face.as_ref().is_some_and(|f| is_colour_face(f)) {
             return false;
         }
-        let (paint, opacity) = match paint {
+        let (paint, opacity) = match drawn_in {
             Some(p) => {
                 let (paint, opacity) = self.paint(p, stroke.is_some(), self.walked(true));
                 (Some(paint), opacity)
@@ -2886,7 +2942,13 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            self.actual_type3_glyph(font_key, at, look, opacity, advance, text);
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, see_through: false, objects: 0 };
+            if let Some(paint) = drawn_in
+                && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
+            {
+                return true;
+            }
+            self.actual_type3_glyph(font_key, at, look, opacity, advance, letter);
             return true;
         }
         let text = visual_glyph_text(text);
@@ -3162,6 +3224,15 @@ impl<'p> Builder<'p> {
         self.file_fonts.insert(key, font);
         font
     }
+}
+
+/// Is `stroke`, over a glyph of an ActualText span, unlike the one on the text of the glyph's part, which
+/// is at index `own` of `glyphs` ([`TextLine::strokes_by_type`])? It is when that text has none.
+fn unlike(glyphs: &[GlyphRun], own: Option<usize>, stroke: &GlyphRun) -> bool {
+    // Two pens under two matrices may draw one line.
+    let line = |g: &GlyphRun| g.stroke.as_ref().map(|pen| type_stroke(g.paint.clone(), pen, g.ctm));
+    let alike = |own: &GlyphRun| same_opacity(own.opacity, stroke.opacity) && own.overprint == stroke.overprint && line(own) == line(stroke);
+    !own.and_then(|own| glyphs.get(own)).is_some_and(|own| own.draws_as(stroke) || alike(own))
 }
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
