@@ -27,6 +27,18 @@ pub fn floor_char(s: &str, b: usize) -> usize {
     b
 }
 
+/// [`floor_char`] in the text of `runs`, without copying it.
+pub fn floor_run_char(runs: &[TextRun], byte: usize) -> usize {
+    let mut at = 0;
+    for r in runs {
+        if byte < at + r.text.len() {
+            return at + floor_char(&r.text, byte - at);
+        }
+        at += r.text.len();
+    }
+    at
+}
+
 /// Style of the character at `byte` (the character before it when `byte` is at a run end or the
 /// text end), used for inserted text.
 pub fn style_at(runs: &[TextRun], byte: usize) -> CharStyle {
