@@ -121,19 +121,18 @@ pub static UI_EGUI: Split = Split {
 /// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
 /// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
 /// writes a shard's archive with the run's [`filterset`].
+///
+/// The split gives each shard about the same test time: with the times of three runs of main on
+/// 2026-12-26 (51879605977, 51879838271 and 51879848875), the tests of each shard add up to 45 to 47
+/// minutes on average, which a runner's four cores run in about 12. vectorcraft-engine-tests-paint
+/// (9 of those minutes) is one of the remaining crates. A sixth shard would save about 2 of the 12
+/// minutes, and its job waits 10 to 16 minutes when no runner is free.
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
     Group::Targets(&[(
         Targets::All,
-        &[
-            "vectorcraft-engine",
-            "vectorcraft-engine-test-support",
-            "vectorcraft-engine-tests-draw",
-            "vectorcraft-engine-tests-paint",
-            "vectorcraft-engine-tests-files",
-            "vectorcraft-engine-tests-session",
-        ],
+        &["vectorcraft-engine", "vectorcraft-engine-test-support", "vectorcraft-engine-tests-draw", "vectorcraft-engine-tests-session"],
     )]),
     Group::Targets(&[(
         Targets::All,
@@ -146,6 +145,7 @@ pub const GROUPS: &[Group] = &[
             "vectorcraft-eps",
             "vectorcraft-render",
             "vectorcraft-three-d",
+            "vectorcraft-engine-tests-files",
         ],
     )]),
     Group::Rest,

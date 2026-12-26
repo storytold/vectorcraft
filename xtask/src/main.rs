@@ -502,9 +502,8 @@ fn cmd_ci_shard() -> Result<(), String> {
 /// binaries with a filterset. A split's later parts run the same binaries as part 1, so their
 /// archive is a copy of part 1's.
 ///
-/// The build runs its compiles through [`rustc_lock`], so the library test harnesses of
-/// vectorcraft-engine and vectorcraft-ui-egui (about 13 and 10 GiB of memory each to compile)
-/// each compile alone, and the build fits in the 16 GB hosted runner.
+/// The build runs its compiles through [`rustc_lock`], which starts one only while its memory fits
+/// beside the compiles already running, so the build fits in the 16 GB hosted runner.
 ///
 /// In a leg that saves the cache, the build records its units in `CRAFT_CACHE_UNITS`
 /// (xtask/src/cache_units.rs), xtask's own build included, except the integration tests'
@@ -526,9 +525,9 @@ fn cmd_ci_archive() -> Result<(), String> {
     if all.len() < archived_crates(&archived).len() {
         let _ = WITHOUT_LIBRARY.set(members_without_library(&metadata()?));
     }
-    let lock = rustc_lock::lock_file();
-    let built = archive_build(&all, &lock).and_then(|(c, what)| cache_units::run_split(c, &what));
-    let _ = std::fs::remove_file(&lock);
+    let lock = rustc_lock::lock_folder()?;
+    let built = archive_build(&all, lock.path()).and_then(|(c, what)| cache_units::run_split(c, &what));
+    drop(lock);
     let integration = built?;
     for (i, (shard, r)) in checked.iter().zip(archived).enumerate() {
         let file = dir.join((i + 1).to_string()).join(&name);
@@ -656,8 +655,8 @@ fn archive_selection(runs: &[&shards::Run], skip: &[String], what: &str) -> Vec<
 }
 
 /// The `cargo test --no-run` command that builds the library, binary and integration tests of
-/// `crates` (every shard's), with its compiles going through [`rustc_lock`] and the lock file
-/// `lock`, and its description.
+/// `crates` (every shard's), with its compiles going through [`rustc_lock`] and its lock files in
+/// the folder `lock`, and its description.
 fn archive_build(crates: &[shards::Member], lock: &Path) -> Result<(Command, String), String> {
     let targets = all_targets(crates);
     let mut c = archive_cargo();
@@ -1104,9 +1103,9 @@ mod tests {
         let all = archived_crates(&archived);
         assert_eq!(all, members, "every crate once, from the runs that name it");
         let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        let lock = Path::new("/tmp/rustc.lock");
+        let lock = Path::new("/tmp/rustc-locks");
         let (build, what) = archive_build(&all, lock).unwrap();
-        // Its compiles go through xtask's lock, which keeps the largest test harnesses apart.
+        // Its compiles go through xtask, which keeps the memory they need together within the runner's.
         let env = |key: &str| build.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
         assert_eq!(env(rustc_lock::LOCK_ENV), Some(lock.as_os_str()));
         assert_eq!(env("RUSTC_WRAPPER"), Some(std::env::current_exe().unwrap().as_os_str()));
