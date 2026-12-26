@@ -864,7 +864,7 @@ pub(crate) fn view_cut_tolerance(view: Affine) -> Option<f64> {
     let [a, b, c, d, _, _] = view.as_coeffs();
     // The largest singular value of the linear part.
     let stretch = ((a + d).hypot(b - c) + (a - d).hypot(b + c)) * 0.5;
-    (stretch.is_finite() && stretch > 0.0).then(|| CUT_TOLERANCE / stretch)
+    (stretch.is_finite() && stretch > 0.0).then_some(CUT_TOLERANCE / stretch)
 }
 
 /// The fill and stroke guard bands and their shared flattening tolerance in document units.
