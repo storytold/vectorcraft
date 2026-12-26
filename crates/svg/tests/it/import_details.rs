@@ -1157,7 +1157,7 @@ fn searches_and_curves_past_the_limits_are_refused() {
 }
 
 /// A file with a gradient whose links lead into a circle of others is read, and so is an SVG image with
-/// one, without a warning. When the circle isn't opened, the file is refused with
+/// one, with a warning that links were left out. When the circle isn't opened, the file is refused with
 /// [`SvgError::EndlessLinks`] and the image is left out.
 #[test]
 fn links_into_a_circle_are_read_also_in_images() {
@@ -1168,14 +1168,15 @@ fn links_into_a_circle_are_read_also_in_images() {
         };
         format!(r#"{}{}{}<rect width="60" height="60" fill="url(#a)"/>"#, gradient("a", "b"), gradient("b", "c"), gradient("c", last))
     };
+    let opened = |w: &[String]| w.iter().any(|w| w.starts_with("links of gradients, patterns or filters that lead into a circle were left out"));
     // Into a circle of the others, back to the first, and to itself.
     for last in ["b", "a", "c"] {
-        let (d, _) = import_with(&svg(&linked(last)), &ImportOptions::default()).unwrap();
-        assert_eq!(rects(&d), 1, "{last}");
+        let (d, w) = import_with_report(&svg(&linked(last))).unwrap();
+        assert_eq!((rects(&d), opened(&w)), (1, last == "b"), "{last}: {w:?}");
         let shown = format!(r#"{}<rect width="60" height="60"/>"#, image_of("image/svg+xml", &svg(&linked(last))));
         let (d, w) = import_with_report(&svg(&shown)).unwrap();
         assert!(!w.iter().any(|w| w.starts_with("SVG images were left out")), "{last}: {w:?}");
-        assert_eq!(rects(&d), 2, "{last}");
+        assert_eq!((rects(&d), opened(&w)), (2, last == "b"), "{last}: {w:?}");
     }
 }
 

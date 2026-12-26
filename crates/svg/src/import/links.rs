@@ -263,13 +263,20 @@ fn id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 /// When something drawn leads usvg into a circle of links without end, leaves out a link of each such
 /// circle in `xml` (the text `svg`). An SVG that usvg reads to its end stays as it is: a style sheet can
 /// select by a link. `xml` has passed `budget::check` and has the ids that usvg reads: of an element that
-/// gets another id later, the one it has now would count.
-pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) {
+/// gets another id later, the one it has now would count. True when links are left out, which
+/// [`OPENED`] tells.
+pub(super) fn open_circles(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> bool {
     let closing = closing(xml);
-    if !closing.is_empty() && circles::measure(xml).is_none() {
+    let opens = !closing.is_empty() && circles::measure(xml).is_none();
+    if opens {
         leave_out(svg, closing, edits);
     }
+    opens
 }
+
+/// The warning for links left out: rules that select by them, or by the attributes written in their
+/// place, can match other elements.
+pub(super) const OPENED: &str = "links of gradients, patterns or filters that lead into a circle were left out: style rules can apply differently";
 
 /// The links to leave out of `xml`, whether or not something drawn leads to them.
 fn closing<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<Closing<'a, 'i>> {

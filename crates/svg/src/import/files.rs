@@ -1023,7 +1023,11 @@ impl Files {
             return leave_out(&self.too_much_svg_read, true);
         };
         let groups = Groups { mixing, clip_paths: clip_path_ids(&xml) };
-        links::open_circles(text, &xml, &mut edits);
+        if links::open_circles(text, &xml, &mut edits)
+            && let Ok(mut warnings) = self.changes.lock()
+        {
+            warnings.push(links::OPENED.into());
+        }
         self.take_data_urls(&xml, &mut edits);
         super::server_transform::write_inherited(text, &xml, &mut edits);
         let (keyed, repeated) = edits.apply_counting(text);

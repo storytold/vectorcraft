@@ -283,7 +283,9 @@ pub(crate) fn import_finding(
     // Found in this text, where each element has the id usvg gives it: a made-up one, or that of the
     // `<text>` it stands for.
     let mut circles_opened = Edits::default();
-    links::open_circles(&src, read, &mut circles_opened);
+    if links::open_circles(&src, read, &mut circles_opened) {
+        warnings.push(links::OPENED.into());
+    }
     let src = circles_opened.apply(&src);
     let opened = match &src {
         Cow::Borrowed(_) => None,
