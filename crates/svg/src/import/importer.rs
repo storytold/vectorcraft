@@ -1354,9 +1354,9 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use vectorcraft_doc::Document;
 
-    #[test]
-    fn svg_image_cap_sets_too_many_images_error() {
-        let mut im = Importer {
+    /// An importer that has imported nothing yet.
+    fn importer() -> Importer {
+        Importer {
             doc: Document::new(100.0, 100.0),
             warnings: vec![],
             mask_flags: HashMap::new(),
@@ -1396,12 +1396,49 @@ mod tests {
             converted_nodes: 0,
             max_nodes: 1000,
             error: None,
-            nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            nested_svg_images: 0,
             checked: 0,
             in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
-        };
+        }
+    }
+
+    /// Images whose pixels can't be read give the warning, and count as RGBA, while they fit
+    /// `MAX_RASTER_ALLOC` together. Past it only a linked image that needs a preview is read, and
+    /// it isn't counted. The image itself stays as it is.
+    #[test]
+    fn pixels_are_checked_within_one_allowance_for_all_images() {
+        use vectorcraft_doc::{MAX_RASTER_ALLOC, links::PROXY_SIZE};
+        const DAMAGED: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+        // The size of the image, is it linked?, the bytes counted before it and after it, and is
+        // there a warning?
+        for (what, (w, h), linked, before, after, warned) in [
+            ("embedded, the first", (3, 2), false, 0, 24, true),
+            ("embedded, the last that fits", (3, 2), false, MAX_RASTER_ALLOC - 24, MAX_RASTER_ALLOC, true),
+            ("embedded, a byte too many", (3, 2), false, MAX_RASTER_ALLOC - 23, MAX_RASTER_ALLOC - 23, false),
+            ("embedded, large", (PROXY_SIZE + 1, 1), false, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, false),
+            ("linked, the first", (3, 2), true, 0, 24, true),
+            ("linked, too small for a preview", (PROXY_SIZE, 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, false),
+            ("linked, wide", (PROXY_SIZE + 1, 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, true),
+            ("linked, tall", (1, PROXY_SIZE + 1), true, MAX_RASTER_ALLOC, MAX_RASTER_ALLOC, true),
+        ] {
+            let mut im = importer();
+            im.checked = before;
+            // The signature and the header of a PNG file, without its pixels.
+            let header = png(w, h, 1)[..33].to_vec();
+            let blob = im.with_pixels_checked(ImageBlob::new("image/png", header.clone()), linked, (w, h));
+            assert_eq!(im.warnings, vec![DAMAGED; usize::from(warned)], "{what}");
+            assert_eq!(im.checked, after, "{what}");
+            assert_eq!(*blob.bytes, header, "{what}");
+            assert!(blob.proxy.is_none(), "{what}");
+        }
+    }
+
+    #[test]
+    fn svg_image_cap_sets_too_many_images_error() {
+        let mut im = importer();
+        im.nested_svg_images = crate::MAX_NESTED_SVG_IMAGES;
         let tree = usvg::Tree::from_str(r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#, &usvg::Options::default()).unwrap();
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());

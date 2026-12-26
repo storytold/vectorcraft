@@ -1394,8 +1394,8 @@ fn left_out(w: &[String]) -> Vec<&str> {
     w.iter().map(String::as_str).filter(|w| w.contains("left out")).collect()
 }
 
-/// An image that can't be read, shown twice from each of two data URLs, is left out with one
-/// warning that says why, and the rectangle after it is imported.
+/// An image from a data URL that can't be read, shown twice, is left out with one warning that
+/// says why, and the rectangle after it is imported.
 #[test]
 fn images_from_data_urls_that_cannot_be_read_are_left_out_with_a_warning() {
     let base64 = |mime: &str, bytes: &[u8]| format!("data:{mime};base64,{}", vectorcraft_svg::base64_encode(bytes));
@@ -1430,11 +1430,15 @@ fn images_whose_pixels_cannot_be_read_are_kept_with_a_warning() {
     let (one, two) = (&one[..33], &two[..33]);
     let dir = folder("headersalone");
     std::fs::write(dir.join("img").join("cut.png"), two).unwrap();
-    let embedded = format!(r#"<image href="data:image/png;base64,{}" width="9" height="9"/>"#, vectorcraft_svg::base64_encode(one));
-    let body = format!(r#"{embedded}{embedded}<image href="img/cut.png" width="9" height="9"/><rect width="5" height="5"/>"#);
-    let (d, w) = open_in(&dir, &body);
-    assert_eq!((images(&d).len(), rects(&d)), (3, 1), "{w:?}");
-    assert_eq!(w, ["images can't be shown: their pixels can't be read, and the files may be damaged"]);
+    let image = |href: &str| format!(r#"<image href="{href}" width="9" height="9"/>"#);
+    let embedded = [one, two].map(|png| image(&format!("data:image/png;base64,{}", vectorcraft_svg::base64_encode(png)))).concat();
+    let linked = image("img/cut.png");
+    let both = format!("{embedded}{linked}");
+    for (what, shown, count) in [("embedded", embedded, 2), ("linked", linked, 1), ("both", both, 3)] {
+        let (d, w) = open_in(&dir, &format!(r#"{shown}<rect width="5" height="5"/>"#));
+        assert_eq!((images(&d).len(), rects(&d)), (count, 1), "{what}: {w:?}");
+        assert_eq!(w, ["images can't be shown: their pixels can't be read, and the files may be damaged"], "{what}");
+    }
 }
 
 /// Images that are read give no warning, nor does a broken one that isn't shown. A data URL whose
