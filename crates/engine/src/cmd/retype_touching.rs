@@ -438,9 +438,8 @@ impl Image {
             }
             _ => 0.0,
         };
-        let matched = || {
-            s.pieces.iter().zip(s.fitted).enumerate().filter(move |(_, (pc, fit))| pc.image == Some(id) && fit.iter().any(|f| f.character))
-        };
+        let matched =
+            || s.pieces.iter().zip(s.fitted).enumerate().filter(move |(_, (pc, fit))| pc.image == Some(id) && fit.iter().any(|f| f.character));
         Image {
             turn,
             faces: voted_faces(matched().map(|(_, (_, fit))| fit)).take(MAX_SHARED_FACES).collect(),
@@ -807,11 +806,8 @@ fn fits(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<Fit> {
 /// The glyphs that set the font, size, turn and baseline `part` may be read at: those of each
 /// matched letter beside it that more than half of the letters there agree with.
 fn anchors(s: &Search, part: &Part, index: &RetypeIndex) -> Vec<GlyphMatch> {
-    let beside: Vec<Vec<GlyphMatch>> = part
-        .beside
-        .iter()
-        .map(|i| s.pieces.get(*i).map_or_else(Vec::new, |pc| glyphs(s, index, &part.faces, part.turn, &pc.path)))
-        .collect();
+    let beside: Vec<Vec<GlyphMatch>> =
+        part.beside.iter().map(|i| s.pieces.get(*i).map_or_else(Vec::new, |pc| glyphs(s, index, &part.faces, part.turn, &pc.path))).collect();
     // A glyph agrees with itself, so its own letter counts.
     let agreeing = |a: &GlyphMatch| beside.iter().filter(|ms| ms.iter().any(|m| on_one_line(a, m, s.tolerance))).count();
     beside.iter().flatten().filter(|a| 2 * agreeing(a) > beside.len()).cloned().collect()

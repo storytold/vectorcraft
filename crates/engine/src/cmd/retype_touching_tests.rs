@@ -167,16 +167,7 @@ fn each_beside_letter_must_match_the_anchor_face() {
     let search = Search { db: bundled(), d: &d, pieces: &pieces, fitted: &[], script: None, tolerance: TOLERANCE };
     let face = sans();
     let index = RetypeIndex::build_near_in(bundled(), vec![face.clone()], &BTreeSet::new(), &[super::near_key(&n).unwrap()], None);
-    let mut part = Part {
-        piece: 0,
-        turn: 0.0,
-        height: 24.0,
-        borders: vec![],
-        runs: vec![],
-        faces: vec![face],
-        beside: vec![0, 1],
-        limited: false,
-    };
+    let mut part = Part { piece: 0, turn: 0.0, height: 24.0, borders: vec![], runs: vec![], faces: vec![face], beside: vec![0, 1], limited: false };
     assert!(!anchors(&search, &part, &index).is_empty());
     for beside in [vec![0, 2], vec![2, 1]] {
         part.beside = beside;
@@ -242,10 +233,7 @@ fn a_whole_glyph_in_an_images_matched_face_takes_precedence_over_its_runs() {
         turn: 0.0,
         height: 24.0,
         borders: vec![0.0, 20.0, 40.0],
-        runs: vec![
-            Run { from: 0, to: 1, path: glyph('d', 36.0) },
-            Run { from: 1, to: 2, path: Affine::translate((20.0, 0.0)) * glyph('o', 36.0) },
-        ],
+        runs: vec![Run { from: 0, to: 1, path: glyph('d', 36.0) }, Run { from: 1, to: 2, path: Affine::translate((20.0, 0.0)) * glyph('o', 36.0) }],
         faces: vec![],
         beside: vec![],
         limited: false,
@@ -553,10 +541,8 @@ fn a_spent_batch_drops_incomplete_split_readings_and_keeps_whole_glyphs() {
 fn the_chosen_cuts_keep_fonts_that_preferred_other_cuts() {
     let early = sans();
     let late = bundled().face("Source Sans 3", "Bold").unwrap();
-    let fit = |face: &Arc<FontFace>, from, to, residual| Fit {
-        step: Step { from, to, residual },
-        glyph: GlyphMatch { residual, ..n_match(face.clone()) },
-    };
+    let fit =
+        |face: &Arc<FontFace>, from, to, residual| Fit { step: Step { from, to, residual }, glyph: GlyphMatch { residual, ..n_match(face.clone()) } };
     let borders = [0.0, 10.0, 20.0, 30.0];
     let earlier = [fit(&early, 0, 1, 0.02), fit(&early, 0, 2, 0.03), fit(&early, 1, 3, 0.02), fit(&early, 2, 3, 0.03)];
     let later = [fit(&late, 0, 2, 0.01), fit(&late, 2, 3, 0.01)];
