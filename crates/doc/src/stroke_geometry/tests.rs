@@ -266,6 +266,22 @@ fn a_probe_from_a_lobe_that_ends_on_a_far_edge_touches_the_stroke() {
     });
 }
 
+/// A probe inside the removed lobe misses the stroke however short it is, even shorter than the distance within
+/// which places along a probe count as one.
+#[test]
+fn a_very_short_probe_in_a_lobe_misses_the_stroke() {
+    let st = stroke(75.0, |st| st.align = crate::StrokeAlign::Inside);
+    let mut path = tight_hit_arc();
+    path.extend(Rect::new(1200.0, -214.0, 1600.0, 186.0).to_path(0.1));
+    with_trim_inner_lobes(true, || {
+        for length in [1.0, 1e-8, 1e-10] {
+            let probe = Line::new((14.0, -14.0), (14.0 + length, -14.0));
+            assert_eq!(probe_on_side(probe, &path, FillRule::NonZero, true), (vec![probe], vec![]), "{length} pt long");
+            assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false), "{length} pt long");
+        }
+    });
+}
+
 /// A probe can touch the stroke at a single point between its ends.
 #[test]
 fn a_probe_from_a_lobe_touches_a_far_corner_between_its_ends() {

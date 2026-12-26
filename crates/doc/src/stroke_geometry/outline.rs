@@ -256,8 +256,9 @@ impl Windings {
 
 /// The parts of `probe` that are inside (`inside`) or outside the fill of `path` with `rule`, in order. A part
 /// within [`PROBE_TOL`] of an edge of the fill that this side starts at counts too, as far as that edge runs
-/// beside it. The points are those between the ends of `probe` that are in none of the parts, where it only
-/// touches the side, such as at a corner of the fill.
+/// beside it. A strip of the side that lies between `probe` and the lines [`PROBE_TOL`] from it does not count,
+/// since nothing painted there can be seen. The points are those between the ends of `probe` that are in none of
+/// the parts, where it only touches the side, such as at a corner of the fill.
 /// The winding calculation scans the fill edges up to three times.
 pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside: bool) -> (Vec<Line>, Vec<Point>) {
     #[cfg(test)]
@@ -296,6 +297,10 @@ pub(crate) fn probe_on_side(probe: Line, path: &BezPath, rule: FillRule, inside:
     // Edges that cross the probe at one point can differ there by rounding.
     let rounding = (1e-9 + 1e-12 * (probe.p0.to_vec2().hypot() + probe.p1.to_vec2().hypot())) / len;
     cuts.dedup_by(|t, before| *t - *before <= rounding);
+    // A probe no longer than that still runs from one end to the other.
+    if cuts.len() == 1 {
+        cuts.push(1.0);
+    }
     // A corner of the side reaches a line beside the probe this near, unless it is almost along the probe.
     let around = 1e3 * PROBE_TOL / len;
     let near = LazyCell::new(|| beside.each_ref().map(|along| along.stretches(rounding, on_side)));
