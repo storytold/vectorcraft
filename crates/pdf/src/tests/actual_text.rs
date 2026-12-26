@@ -632,23 +632,32 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
 
 /// The space of a font kept with the document may have an outline, here that of a `W`. A see-through
 /// stroke on it stays between the strokes at another opacity before and after it that it touches. In
-/// the substitute font of an import that keeps no fonts, the space shows nothing and touches none.
+/// the substitute font of an import that keeps no fonts, the space shows nothing and touches none. Two
+/// spaces in place of the one the file draws may reach farther than its glyph, so the stroke after them
+/// stays over theirs; one in place of one reaches no farther.
 #[test]
 fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     const HALF: f32 = 128.0 / 255.0;
     const QUARTER: f32 = 64.0 / 255.0;
     let (letter, space) = (kept_glyph('M').0, kept_glyph('W').0);
     let mappings = format!("<{letter:04X}> <004D> <{space:04X}> <0020>");
-    let spans: String = [("Q", 20, letter, "M"), ("H", 34, space, " "), ("Q", 48, letter, "M")]
-        .map(|(state, x, glyph, text)| format!("/{state} gs 1 0 0 1 {x} 700 Tm /Span << /ActualText ({text}) >> BDC <{glyph:04X}> Tj EMC "))
-        .concat();
     let states = "/ExtGState << /Q << /CA 0.25 /TK false >> /H << /CA 0.5 /TK false >> >>";
-    let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {spans}"), states, "Identity-H", 2, &mappings);
-    let line = |opacity, strokes| (opacity, "M M".to_string(), strokes);
-    for (embedded_fonts, want) in [
-        (true, vec![line(1.0, vec![]), line(QUARTER, vec![0]), line(HALF, vec![1]), line(QUARTER, vec![2])]),
-        (false, vec![line(1.0, vec![]), line(QUARTER, vec![0, 2]), line(HALF, vec![1])]),
+    // Glyphs that touch, and glyphs set apart.
+    let (near, apart) = ([20, 34, 48], [20, 50, 80]);
+    for (at, spaces, embedded_fonts, want) in [
+        (near, " ", true, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
+        (near, " ", false, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (apart, " ", true, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
+        (apart, "  ", true, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1, 2]), (QUARTER, vec![3])]),
+        (apart, "  ", false, vec![(1.0, vec![]), (QUARTER, vec![0, 3]), (HALF, vec![1, 2])]),
     ] {
+        let glyphs = [("Q", letter, "M"), ("H", space, spaces), ("Q", letter, "M")].into_iter().zip(at);
+        let spans: String = glyphs
+            .map(|((state, glyph, text), x)| format!("/{state} gs 1 0 0 1 {x} 700 Tm /Span << /ActualText ({text}) >> BDC <{glyph:04X}> Tj EMC "))
+            .collect();
+        let bytes = kept_cid_pdf(&format!("1 j 1 w 0 0 1 RG 2 Tr {spans}"), states, "Identity-H", 2, &mappings);
+        let text = format!("M{spaces}M");
+        let want: Vec<(f32, String, Vec<usize>)> = want.into_iter().map(|(opacity, strokes)| (opacity, text.clone(), strokes)).collect();
         let report = import_with_report(&bytes, &ImportOptions { embedded_fonts, ..Default::default() }).unwrap();
         let mut stroked: Vec<(f32, String, Vec<usize>)> = vec![];
         report.document.walk(|node| {
@@ -657,7 +666,7 @@ fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
                 stroked.push((node.opacity, t.plain_text(), strokes.enumerate().filter(|(_, stroke)| *stroke).map(|(i, _)| i).collect()));
             }
         });
-        assert_eq!(stroked, want, "fonts kept: {embedded_fonts}, {:?}", report.warnings);
+        assert_eq!(stroked, want, "{text:?} at {at:?}, fonts kept: {embedded_fonts}, {:?}", report.warnings);
     }
 }
 
