@@ -81,6 +81,9 @@ const MAX_BELOW_FRAMES: usize = 1 << 20;
 /// that the glyph may show them.
 const MAX_REPLACED_LOOKS: usize = 1 << 20;
 
+/// How many points of a path are measured for one of the looks of [`MAX_REPLACED_LOOKS`].
+const POINTS_A_LOOK: usize = 64;
+
 fn is_colour_face(face: &vectorcraft_text::FontFace) -> bool {
     use skrifa::Tag;
     use skrifa::raw::TableProvider;
@@ -1118,7 +1121,10 @@ impl<'p> Builder<'p> {
                 first.push(reach);
                 continue;
             }
-            let Some(left) = self.replaced_looks_left.checked_sub(first.len()) else { return false };
+            let Some(left) = self.replaced_looks_left.checked_sub(first.len()) else {
+                self.replaced_looks_left = 0;
+                return false;
+            };
             self.replaced_looks_left = left;
             if !first.iter().any(|&before| touches(before, reach)) {
                 return false;
@@ -1185,14 +1191,10 @@ impl<'p> Builder<'p> {
                 break;
             }
             let joins = of_object && !masked && groups.get(i) == Some(&group);
-            // Each glyph of type is measured, also in a group.
-            let looks = |n: &Arc<Node>| self.lines.get(&n.id).map_or(1, |line| line.ink.len().max(1));
-            let looks: usize = looks(n) + n.children().into_iter().flatten().map(looks).sum::<usize>();
-            let Some(left) = looks_left.checked_sub(looks) else {
+            if !self.charge_reach(n, &mut looks_left) {
                 complete = false;
                 break;
-            };
-            looks_left = left;
+            }
             let below = self.reach(n).is_some_and(|r| touches(r, reach));
             if !joins {
                 complete = !below;
@@ -1205,6 +1207,28 @@ impl<'p> Builder<'p> {
         }
         self.replaced_looks_left = looks_left;
         (from, complete && (from.is_none() || first))
+    }
+
+    /// Takes the work of [`Self::reach`] for `n` off the looks `left`: one for each object at any depth in it,
+    /// each glyph of its type and each [`POINTS_A_LOOK`] points of its paths. `false`, and none are left, when
+    /// there aren't enough.
+    fn charge_reach(&self, n: &Node, left: &mut usize) -> bool {
+        let mut open = vec![n];
+        while let Some(n) = open.pop() {
+            if *left == 0 {
+                return false;
+            }
+            let glyphs = self.lines.get(&n.id).map_or(0, |line| line.ink.len());
+            let points = n.path_data().map_or(0, PathData::anchor_count);
+            let looks = 1usize.saturating_add(glyphs).saturating_add(points / POINTS_A_LOOK);
+            let Some(rest) = left.checked_sub(looks) else {
+                *left = 0;
+                return false;
+            };
+            *left = rest;
+            open.extend(n.children().into_iter().flatten().map(|child| &**child));
+        }
+        true
     }
 
     /// Takes the objects from the one at `from` on out of the open frame.
@@ -4074,6 +4098,36 @@ mod tests {
                 assert_eq!(state(b), (vec![], 4, true), "line {i}");
             }
         });
+    }
+
+    /// The search for a glyph that a later one replaces counts each object it measures, at any depth in a
+    /// group, and the points of long paths. Without enough looks left it stops, and none are left.
+    #[test]
+    fn the_search_for_a_replaced_glyph_counts_objects_at_any_depth() {
+        // A path of so many squares in five groups, one in the other: whether the search was complete, and
+        // how many of the `looks` are left.
+        let searched = |squares: usize, looks: usize| {
+            with_builder(usize::MAX, usize::MAX, |b| {
+                let mut path = BezPath::new();
+                for _ in 0..squares {
+                    path.extend(Rect::new(0.0, 0.0, 5.0, 5.0).to_path(0.1));
+                }
+                let mut n = Node::path(b.id(), PathData::from_bezpath(&path), Appearance::default());
+                for _ in 0..5 {
+                    n = Node::group(b.id(), vec![Arc::new(n)]);
+                }
+                b.span_art.insert(n.id, (1, true));
+                b.replaced_looks_left = looks;
+                b.stack.last_mut().unwrap().children.push(Arc::new(n));
+                let (from, complete) = b.replaced_from(1, Rect::new(50.0, 50.0, 60.0, 60.0));
+                assert_eq!(from, None, "the glyph is clear of the art");
+                (complete, b.replaced_looks_left)
+            })
+        };
+        assert_eq!(searched(1, 10), (true, 4), "five groups and a path");
+        assert_eq!(searched(1, 6), (true, 0));
+        assert_eq!(searched(1, 5), (false, 0));
+        assert_eq!(searched(32, 10), (true, 2), "and two more for 128 points");
     }
 
     /// The strokes of an operator make one element of the lines it filled, whose paths still count: the

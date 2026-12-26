@@ -496,7 +496,7 @@ impl KeptGlyphs {
             id: e.id + 1,
             runs: vec![own],
             mixed: None,
-            multiple_objects: e.multiple_objects,
+            multiple_objects: false,
             turns: e.turns,
             line: e.line,
             below: None,

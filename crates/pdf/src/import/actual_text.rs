@@ -12,6 +12,7 @@ use super::{
 };
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use std::collections::VecDeque;
+use std::hash::Hash;
 use std::ops::Range;
 use std::sync::Arc;
 use vectorcraft_doc::stroke_geometry::stretched::LINE_OUTLINE;
@@ -79,6 +80,9 @@ pub(super) struct ActualText {
     /// Where they are, while strokes over glyphs filled before draw a part of the replacement again
     /// with a [`Self::cursor`] of their own ([`Self::repeat`]).
     aside: Option<Cursor>,
+    /// A glyph over others ([`Again::Over`]) ended the line of the last part, and no glyph took a part
+    /// since: those filled since are drawn by the text of that part ([`Self::past_text`]).
+    past_over: bool,
     /// The owner's span has a painted glyph in a font kept with the document.
     kept: bool,
     /// What was drawn last at each place ([`Self::again`]).
@@ -234,6 +238,8 @@ impl ActualText {
             return;
         };
         self.cursor.continued = false;
+        // A stroke that takes an earlier part again does so aside from the other glyphs.
+        self.past_over &= self.aside.is_some();
         let text = self.replacement.get(part.clone()).unwrap_or_default();
         self.cursor.part = self.cursor.part.end..self.cursor.part.end + text.chars().count();
         let ink = text.trim_end().len();
@@ -247,14 +253,22 @@ impl ActualText {
     }
 
     /// The glyph just placed fills at `place`, and is the `owner` of the last part of the replacement
-    /// if it took it. A glyph on a line after that part's is not drawn by its text.
+    /// if it took it. A glyph on a line after that part's is not drawn by its text, unless a glyph over
+    /// others ended that line ([`Self::past_over`]).
     fn filled(&mut self, place: Place, owner: bool) {
-        if self.fills < MAX_SPAN_FILLS && !self.last.is_empty() && !self.cursor.continued {
+        if self.fills < MAX_SPAN_FILLS && !self.last.is_empty() && (!self.cursor.continued || self.past_over) {
             self.fills += 1;
             self.filled_at.insert((place.0, place.2));
             let fill = FilledGlyph { part: self.last.clone(), first: self.cursor.part.start, owner };
             self.unstroked.entry(place).or_default().push_back(fill);
         }
+    }
+
+    /// The open line has no text, after a glyph over others ended the line of the last part: the type of
+    /// that part draws its glyphs, and a stroke unlike that of the type is an outline
+    /// ([`Builder::take_filled_part`]).
+    fn past_text(&self) -> bool {
+        self.past_over && self.cursor.continued
     }
 
     /// Which of the ways glyph `g` was filled at its origin so far is its own. For a stroke with none
@@ -797,28 +811,64 @@ fn last_repeats(waiting: &[SpanGlyph], blended: bool) -> Vec<usize> {
     until
 }
 
-/// The glyphs `drawn` with the new ones of each text-showing operator right before their strokes: in its
-/// fill pass those over others at the same place go first, and in its stroke pass they go last. The glyphs
-/// of a pass have one paint, opacity and line, so they look the same in either order, and a stroke
-/// over the type of others does not come between the new glyphs and their strokes. `tell` gives the pass of
-/// a glyph ([`SpanGlyph::pass`]) and whether it is over others.
-fn new_with_strokes<T>(drawn: Vec<T>, tell: impl Fn(&T) -> (Option<(usize, bool)>, bool)) -> Vec<T> {
+/// What [`new_with_strokes`] needs of a glyph.
+struct Shown<P> {
+    /// [`SpanGlyph::pass`].
+    pass: Option<(usize, bool)>,
+    /// It is over others at the same place ([`Again::Over`]).
+    over: bool,
+    /// It takes a part of the replacement.
+    part: bool,
+    /// Where it is drawn: a stroke has the place of the fill it goes over.
+    place: P,
+}
+
+/// The glyphs `drawn` with the new ones of each text-showing operator that have text right before their
+/// strokes. In its fill pass those over others at the same place go before the first new glyph that takes
+/// a part of the replacement: a new glyph without one stays on the line before it, whose text draws it.
+/// In its stroke pass the strokes of the new glyphs filled after all those over others go first, then those
+/// of the other new glyphs, and then those over others. The glyphs of a pass have one paint, opacity and
+/// line, so they look the same in either order.
+fn new_with_strokes<T, P: Eq + Hash>(drawn: Vec<T>, tell: impl Fn(&T) -> Shown<P>) -> Vec<T> {
     let mut placed = Vec::with_capacity(drawn.len());
-    // The glyphs of the open pass that go after the others.
-    let mut later = vec![];
-    let mut open = None;
+    // The glyphs of the open pass that go after the others: strokes of new glyphs on lines that ended, and
+    // after them the glyphs that go last.
+    let (mut ended, mut last) = (vec![], vec![]);
+    // The places of the new glyphs filled after those over others: before the first one with a part, and
+    // from it on.
+    let (mut near, mut parted) = (HashSet::new(), HashSet::new());
+    let (mut open, mut overs) = (None, false);
     for g in drawn {
-        let (pass, over) = tell(&g);
+        let Shown { pass, over, part, place } = tell(&g);
         if pass != open {
-            placed.append(&mut later);
+            placed.append(&mut ended);
+            placed.append(&mut last);
+            let strokes_fills = matches!((open, pass), (Some((filled, false)), Some((stroked, true))) if filled == stroked);
+            if !strokes_fills {
+                (near, parted, overs) = (HashSet::new(), HashSet::new(), false);
+            }
             open = pass;
         }
         match pass {
-            Some((_, strokes)) if over == strokes => later.push(g),
+            Some((_, false)) if over => {
+                (near, overs) = (HashSet::new(), true);
+                placed.push(g);
+            }
+            Some((_, false)) if part || !last.is_empty() => {
+                parted.insert(place);
+                last.push(g);
+            }
+            Some((_, false)) => {
+                near.insert(place);
+                placed.push(g);
+            }
+            Some((_, true)) if over => last.push(g),
+            Some((_, true)) if overs && !near.contains(&place) && !parted.contains(&place) => ended.push(g),
             _ => placed.push(g),
         }
     }
-    placed.append(&mut later);
+    placed.append(&mut ended);
+    placed.append(&mut last);
     placed
 }
 
@@ -1018,9 +1068,14 @@ impl Builder<'_> {
         let starts = std::mem::take(&mut self.actual.gathering);
         let waiting = self.waiting_drawn(waiting);
         let mut parts = if starts { self.start_span(&waiting) } else { vec![] }.into_iter().peekable();
+        let mut parted: Vec<(SpanGlyph, Option<Range<usize>>)> = Vec::with_capacity(waiting.len());
         for (i, g) in waiting.into_iter().enumerate() {
-            if let Some((_, part)) = parts.next_if(|(glyph, _)| *glyph == i) {
-                self.actual.pending = Some(part);
+            parted.push((g, parts.next_if(|(glyph, _)| *glyph == i).map(|(_, part)| part)));
+        }
+        let shown = |(g, part): &(SpanGlyph, Option<Range<usize>>)| Shown { pass: g.pass(), over: g.over, part: part.is_some(), place: g.place() };
+        for (g, part) in new_with_strokes(parted, shown) {
+            if part.is_some() {
+                self.actual.pending = part;
             }
             self.place_span_glyph(g);
         }
@@ -1043,15 +1098,14 @@ impl Builder<'_> {
     }
 
     /// The glyphs `waiting` without those drawn just as before at the same place, and which are over
-    /// others there ([`ActualText::again`]), in the order they are placed ([`new_with_strokes`]).
+    /// others there ([`ActualText::again`]).
     fn waiting_drawn(&mut self, mut waiting: Vec<SpanGlyph>) -> Vec<SpanGlyph> {
         let blended = self.composites(1.0);
         // Where the first of them is among all the glyphs of the span.
         let first = self.actual.glyphs;
         let until = last_repeats(&waiting, blended).into_iter().map(|at| first.saturating_add(at));
         let again: Vec<Again> = waiting.iter_mut().zip(until).map(|(g, until)| self.actual.again(g, until, blended)).collect();
-        let drawn = waiting.into_iter().zip(again).filter_map(|(g, again)| self.span_glyph_again(g, again)).collect();
-        new_with_strokes(drawn, |g: &SpanGlyph| (g.pass(), g.over))
+        waiting.into_iter().zip(again).filter_map(|(g, again)| self.span_glyph_again(g, again)).collect()
     }
 
     /// Which of the glyphs `waiting` show something, in a span with strokes a space too if the file gives
@@ -1158,6 +1212,7 @@ impl Builder<'_> {
             self.flush_type3();
             self.place_span_outline(&g, *outline, spaces);
         } else if let Some(letter) = g.letter.take_if(|_| g.over) {
+            self.actual.past_over = true;
             self.note_type3_over(letter.text, g.opacity, letter.see_through);
             self.place_type3_art(letter.art);
         } else {
@@ -1191,10 +1246,14 @@ impl Builder<'_> {
         // goes over the glyph of the span filled, matched as the stroke pass ends as any other
         // (`Builder::hold_stroke`), on a line the operator's kerning finished too.
         // One given a part of the replacement is over no glyph of the span: it is type of its own.
+        // A line with no text draws no stroke, but one in a font kept with the document comes in as
+        // outlines with the strokes on it.
         let stroking = g.strokes();
+        let undrawn_line = self.actual.past_text() && self.text.as_ref().is_some_and(|line| !line.file_font);
         if let Some(stroke) = &g.look.stroke
             && stroking
             && !g.over
+            && !undrawn_line
             && self.actual.pending.is_none()
         {
             let o = &outline;
@@ -1243,6 +1302,7 @@ impl Builder<'_> {
     /// any other glyph goes on where the glyphs before them were ([`ActualText::repeat`]).
     fn take_filled_part(&mut self, g: &SpanGlyph, outline: &SpanOutline, blank: bool) -> bool {
         if g.over {
+            self.actual.past_over = true;
             self.repeat_span(None);
             return true;
         }
@@ -1407,25 +1467,42 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActualText, new_with_strokes};
+    use super::{ActualText, Shown, new_with_strokes};
 
-    /// A glyph with its pass and whether it is over others, as [`new_with_strokes`] is told.
-    type Drawn = (char, Option<(usize, bool)>, bool);
-
-    /// The new glyphs of an operator that fills and strokes are right before their strokes, with those
-    /// drawn over others round the two. So are those of a stroke pass after other fills. The glyphs of
-    /// other operators, and of a pass with none over others, keep their order.
+    /// The new glyphs of an operator that fills and strokes are right before their strokes from the first one
+    /// on that takes a part of the replacement, with those drawn over others round the two. The new ones
+    /// before it stay before those. So are those of a stroke pass after other fills. The glyphs of other
+    /// operators, and of a pass with none over others, keep their order.
     #[test]
     fn new_glyphs_are_next_to_their_strokes() {
-        let order = |drawn: Vec<Drawn>| -> String { new_with_strokes(drawn, |g| (g.1, g.2)).into_iter().map(|g| g.0).collect() };
-        // The glyphs `o` and `O` are over others.
-        let pass = |glyphs: &str, pass| -> Vec<Drawn> { glyphs.chars().map(|c| (c, pass, c.eq_ignore_ascii_case(&'o'))).collect() };
+        // The glyphs of each pass in turn: those of `parts` take a part of the replacement, and the glyphs
+        // `o` and `O` are over others.
+        let order = |parts: &str, passes: &[(&str, Option<(usize, bool)>)]| -> String {
+            let drawn = passes.iter().flat_map(|(glyphs, pass)| glyphs.chars().map(move |c| (c, *pass))).collect();
+            let tell = |&(c, pass): &(char, Option<(usize, bool)>)| Shown {
+                pass,
+                over: c.eq_ignore_ascii_case(&'o'),
+                part: parts.contains(c),
+                place: c.to_ascii_lowercase(),
+            };
+            new_with_strokes(drawn, tell).into_iter().map(|g| g.0).collect()
+        };
         let fills = Some((1, false));
         let strokes = |operator| Some((operator, true));
-        assert_eq!(order([pass("aob", fills), pass("AOB", strokes(1))].concat()), "oabABO");
-        assert_eq!(order([pass("ab", fills), pass("AB", strokes(1))].concat()), "abAB");
-        assert_eq!(order([pass("aob", None), pass("AOB", strokes(2))].concat()), "aobABO");
-        assert_eq!(order([pass("OA", strokes(1)), pass("OB", strokes(2))].concat()), "AOBO");
+        for (parts, fill, stroke, want) in [
+            ("a", "aob", "AOB", "oabABO"),
+            ("b", "aob", "AOB", "aobBAO"),
+            ("b", "oab", "OAB", "oabABO"),
+            ("b", "abo", "ABO", "aobBAO"),
+            ("", "aob", "AOB", "aobBAO"),
+            ("", "abo", "ABO", "aboABO"),
+            ("", "oab", "OAB", "oabABO"),
+            ("b", "ab", "AB", "abAB"),
+        ] {
+            assert_eq!(order(parts, &[(fill, fills), (stroke, strokes(1))]), want, "{parts}: {fill} {stroke}");
+        }
+        assert_eq!(order("", &[("aob", None), ("AOB", strokes(2))]), "aobABO");
+        assert_eq!(order("", &[("OA", strokes(1)), ("OB", strokes(2))]), "AOBO");
     }
 
     /// A span with `replacement` as its ActualText, open.

@@ -1268,6 +1268,39 @@ fn a_new_glyph_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
     }
 }
 
+/// An operator that fills and strokes a glyph of a span again and a new one, before or after it, where the
+/// replacement text can't be divided: the text of the first glyph draws the new one too, and its stroke in
+/// another color stays on the page as an outline.
+#[test]
+fn a_new_glyph_without_text_shown_with_one_drawn_again_in_a_span_keeps_its_stroke() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    // Each glyph is 12 points wide, so both are at the same places in the two operators.
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 105 /LastChar 108
+        /Widths [250 250 250 250] >> >>";
+    let yellow = (BlendMode::Normal, "fill", Some(Color::rgb(1.0, 1.0, 0.0)));
+    let blue = (BlendMode::Normal, "stroke", Some(Color::rgb(0.0, 0.0, 1.0)));
+    // The new glyph is before the one drawn again, at 20, or after it, at 32.
+    for (first, both) in [("1 0 0 1 32 80 Tm (i) Tj", "(li) Tj"), ("1 0 0 1 20 80 Tm (i) Tj", "(il) Tj")] {
+        let show = format!("0 0 0 RG 1 1 0 rg 1 w 2 Tr {first} 0 0 1 RG 1 0 0 1 20 80 Tm {both}");
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (one) >> BDC {show} EMC 0 Tr ET");
+        let page = PdfPage { resources: resources.to_string(), ..PdfPage::new(300.0, 200.0, &content) };
+        let d = import_with_report(&pdf(&[page], None), &ImportOptions::default()).unwrap().document;
+        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{both}");
+        let mut paints = outlines(&d);
+        paints.dedup();
+        assert_eq!(paints, [yellow, blue], "{both}");
+        // The strokes are round both glyphs.
+        let mut span: Option<craft_geom::Rect> = None;
+        d.walk(|n| {
+            let stroked = n.appearance.items.first().is_some_and(|i| matches!(i, AppearanceItem::Stroke(_)));
+            if let Some(bounds) = n.path_data().filter(|_| stroked).and_then(|p| p.bounds()) {
+                span = Some(span.map_or(bounds, |span| span.union(bounds)));
+            }
+        });
+        assert!(span.is_some_and(|span| span.x0 < 31.0 && span.x1 > 34.0), "{both}: {span:?}");
+    }
+}
+
 /// Each further stroke over a filled glyph of a span stays on the page over the ones before it, with its
 /// own color and blend mode, and the replacement text is not repeated: as an outline, or, where it is
 /// opaque and right after type of that glyph alone, as the stroke of the type object itself. One drawn as
