@@ -2476,6 +2476,22 @@ fn clipping_type_keeps_an_effect_only_frame_as_background() {
     assert!(node.clip_paint().background.is_none());
 }
 
+/// A white image on the frame of clipping type is art while it is among the last 16 Rasterize
+/// effects, the only ones drawn.
+#[test]
+fn clipping_type_counts_only_the_last_sixteen_rasterize_effects_on_the_frame() {
+    let on = |back: &str| crate::Effect { id: "rasterize".into(), params: serde_json::json!({"background": back}), visible: true };
+    for (clear_count, kept) in [(16, false), (15, true)] {
+        let mut text = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default());
+        text.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let effects = std::iter::once(on("white")).chain(std::iter::repeat_n(on("transparent"), clear_count)).collect();
+        text.type_path_paint = Some(Box::new(Appearance { effects, ..Default::default() }));
+        let mut node = Node::new(NodeId(9), NodeKind::Text(Box::new(text)));
+        node.set_clipping_path(true);
+        assert_eq!(node.clip_paint().background.is_some(), kept, "{clear_count} transparent Rasterize effects after white");
+    }
+}
+
 /// A stroke of no weight is art of a clipping path when an effect of its own paints without input:
 /// on the frame of type, on type itself and on a path. A Rasterize without a background or with
 /// Create Clipping Mask alone gives none, nor does one on a stroke that is hidden or has no paint.

@@ -89,8 +89,7 @@ impl AppearanceItem {
     /// The effect evaluator validates the filter XML and checks the actual movement and copies.
     pub fn paints_without_input(&self) -> bool {
         let weightless = matches!(self, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        let places = |e: &Effect| crate::random_transform::flag(&e.params, "objects", true);
-        self.visible() && !self.paint().is_none() && effects_paint_without_input(self.effects(), !weightless, may_create_pixels, places)
+        self.visible() && !self.paint().is_none() && effects_leave_pixels(self.effects(), !weightless)
     }
     /// Whether this fill or stroke overprints.
     pub fn overprint(&self) -> bool {
@@ -105,6 +104,13 @@ impl AppearanceItem {
             AppearanceItem::Stroke(s) => &mut s.overprint,
         }
     }
+}
+
+/// [`effects_paint_without_input`] as the document reads the effects, without evaluating them: an
+/// SVG filter by its tags ([`may_create_pixels`]), and a Transform effect with Transform Objects on
+/// as one that places the image.
+pub(crate) fn effects_leave_pixels(effects: &[Effect], area: bool) -> bool {
+    effects_paint_without_input(effects, area, may_create_pixels, |e| crate::random_transform::flag(&e.params, "objects", true))
 }
 
 /// Whether `effect`, when it is an SVG filter, has a filter tag and a primitive that can create pixels

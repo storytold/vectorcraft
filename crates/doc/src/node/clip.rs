@@ -1,5 +1,6 @@
 use super::kind::NodeKind;
 use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, Outliner, Rect, shapes};
+use crate::appearance::effects_leave_pixels;
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
@@ -389,8 +390,7 @@ impl Node {
             .type_path_shape()
             .filter(|frame| {
                 self.visible
-                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i))
-                        || frame.appearance.effects.iter().any(crate::Effect::paints_without_input))
+                    && (frame.appearance.items.iter().any(|i| item(i.is_fill(), i)) || effects_leave_pixels(&frame.appearance.effects, true))
             })
             .map(|mut frame| {
                 if !self.effects_on_pieces().is_empty() {

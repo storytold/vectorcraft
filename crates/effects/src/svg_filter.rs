@@ -462,22 +462,11 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
-/// Whether every primitive preserves transparency and reads only the source or earlier results.
+/// Whether every primitive preserves transparency. Inputs read the source or earlier results,
+/// with unknown names reading the previous result or the source on the first primitive.
 fn needs_input(f: roxmltree::Node) -> bool {
-    let primitives = primitives_of(f);
-    let results = std::cell::OnceCell::new();
-    primitives.iter().enumerate().all(|(i, p)| {
-        let name = p.tag_name().name();
-        let reads_source_or_result = |node: roxmltree::Node| {
-            ["in", "in2"].into_iter().filter_map(|a| node.attribute(a)).all(|input| match input {
-                "SourceGraphic" | "SourceAlpha" => true,
-                "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => false,
-                _ => results.get_or_init(|| results_of(&primitives))[..i].iter().any(|r| r == input),
-            })
-        };
-        matches!(name, "feOffset" | "feGaussianBlur" | "feMerge" | "feMorphology" | "feTile" | "feDropShadow")
-            && reads_source_or_result(*p)
-            && (name != "feMerge" || p.children().filter(|n| n.has_tag_name("feMergeNode")).all(reads_source_or_result))
+    primitives_of(f).iter().all(|p| {
+        matches!(p.tag_name().name(), "feOffset" | "feGaussianBlur" | "feMerge" | "feMorphology" | "feTile" | "feDropShadow")
     })
 }
 

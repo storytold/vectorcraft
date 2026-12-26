@@ -656,8 +656,8 @@ pub(crate) fn fades_only_paint(item: &AppearanceItem) -> bool {
 /// last visible effect that is neither a raster effect nor a Transform effect do.
 fn paints_without_input_with(effects: &[Effect], area: bool, reads: impl Fn(&Effect) -> bool) -> bool {
     let start = effects.iter().rposition(|e| e.visible && !crate::is_raster(&e.id) && e.id != "distort.transform").map_or(0, |i| i + 1);
-    let reshaped = |e: &Effect| effects.iter().take(start).any(|earlier| std::ptr::eq(earlier, e));
-    effects_paint_without_input(effects, area, reads, |e| !reshaped(e) && may_place_image(e))
+    let rest = effects[start..].as_ptr_range();
+    effects_paint_without_input(effects, area, reads, |e| rest.contains(&std::ptr::from_ref(e)) && may_place_image(e))
 }
 
 /// Whether a Transform effect can place an image when the object's id is unknown. With Random on,
