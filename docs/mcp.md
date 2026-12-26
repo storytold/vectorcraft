@@ -3235,9 +3235,10 @@ VectorCraft's own rule. The type objects of the linked object are `/Span` elemen
 each in the innermost link around it, and the link is read where the first of them is. The type in a symbol instance is
 in the instance's link. A link over no type is read where its object lies in the stack, and its alternate text (`/Alt`) is
 the description of the object's Image slice (Slice Options › Alt), or its address if the description is absent, blank,
-or longer than 16,382 characters. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at most 4,095
-links in the tree. The rest stay clickable but have no `/Link` element, so their type is written as plain paragraphs,
-and the export warns about them.
+or longer than 16,382 UTF-16 code units. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at
+most 4,095 links in the tree. The other link annotations stay clickable but have no `/Link` element, so their type is
+written as plain paragraphs, and the export warns about them. Tagged or not, a page has at most 10,000 link annotations,
+or 8,191 in a PDF 1.3 or 1.4 file: the links past that are not clickable, and the export warns about them too.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is

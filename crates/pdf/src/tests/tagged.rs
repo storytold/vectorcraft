@@ -1,7 +1,7 @@
 //! Tagged PDF ([`PdfOptions::tagged`]): a structure tree with a paragraph per type object in
 //! reading order, and everything else an artifact.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
@@ -171,15 +171,18 @@ impl<'a> File<'a> {
         assert_eq!(self.refer(element, b"P"), parent);
         let mut out = String::from_utf8(element.name(b"S").unwrap().to_vec()).unwrap();
         out.extend(string(element, b"Alt").map(|alt| format!(" ({alt})")));
-        let actual = string(element, b"ActualText");
+        // The element has it once, however many marked contents it names.
+        let mut actual = string(element, b"ActualText").map(|t| format!("{t:?}"));
+        let spelled_out = actual.is_some();
+        let mut contents = HashSet::new();
         let Some(Obj::Array(kids)) = element.get(b"K") else { panic!("no kids") };
         let kids: Vec<String> = kids
             .iter()
-            .map(|kid| match kid.name(b"Type") {
-                None => self.element(kid, *number, parents),
+            .filter_map(|kid| match kid.name(b"Type") {
+                None => Some(self.element(kid, *number, parents)),
                 Some(b"MCR") => {
-                    self.check_type(kid, *number, parents);
-                    actual.as_ref().map_or_else(|| "type".into(), |t| format!("{t:?}"))
+                    assert!(contents.insert(self.check_type(kid, *number, parents)), "the element names each content once: {kid:?}");
+                    if spelled_out { actual.take() } else { Some("type".into()) }
                 }
                 Some(b"OBJR") => {
                     let link = self.refer(kid, b"Obj");
@@ -187,7 +190,7 @@ impl<'a> File<'a> {
                     assert!(matches!(parents[&annotation.int(b"StructParent").unwrap()], Obj::Ref(n, _) if n == number));
                     let Some(Obj::Array(on_page)) = self.objects[&self.refer(kid, b"Pg")].dict.get(b"Annots") else { panic!("no annotations") };
                     assert!(on_page.iter().any(|o| matches!(o, Obj::Ref(n, _) if *n == link)));
-                    string(annotation.get(b"A").unwrap(), b"URI").unwrap()
+                    Some(string(annotation.get(b"A").unwrap(), b"URI").unwrap())
                 }
                 _ => panic!("{kid:?}"),
             })
@@ -195,8 +198,9 @@ impl<'a> File<'a> {
         format!("{out}[{}]", kids.join(" "))
     }
 
-    /// Check that `content` is marked content whose parent tree entry is the element `number`.
-    fn check_type(&self, content: &Obj<'_>, number: u32, parents: &HashMap<i64, &Obj<'_>>) {
+    /// Check that `content` is marked content whose parent tree entry is the element `number`, and give
+    /// its stream and `/MCID`.
+    fn check_type(&self, content: &Obj<'_>, number: u32, parents: &HashMap<i64, &Obj<'_>>) -> (u32, i64) {
         let id = content.int(b"MCID").unwrap();
         let (holder, stream) = if content.get(b"Stm").is_some() {
             let form = self.refer(content, b"Stm");
@@ -208,6 +212,7 @@ impl<'a> File<'a> {
         assert!(self.content(stream).contains(&format!("/P <</MCID {id}>> BDC\n")));
         let Obj::Array(elements) = parents[&self.objects[&holder].dict.int(b"StructParents").unwrap()] else { panic!("no parents") };
         assert!(matches!(elements[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == number));
+        (stream, id)
     }
 
     /// Check what the pages draw: every painting operator is in a paragraph or an artifact, the
@@ -388,19 +393,13 @@ fn two_links_over_one_object_are_two_elements() {
         let members = vec![Arc::new(type_at(60.0, "One")), inner.clone(), Arc::new(type_at(140.0, "Three"))];
         let mut group = linked(Node::group(NodeId(0), members), 0, "outer");
         group.opacity = opacity;
-        let tree = [
-            r#"P[Link[Span["One"] Span["Three"] https://example.com/outer]]"#,
-            r#"P[Link[Span["Two"] https://example.com/inner]]"#,
-            r#"P["Next"]"#,
-        ];
+        let tree =
+            [r#"P[Link[Span["One"] Span["Three"] https://example.com/outer]]"#, r#"P[Link[Span["Two"] https://example.com/inner]]"#, r#"P["Next"]"#];
         assert_eq!(link_tree(&doc(vec![group, type_at(180.0, "Next")]), settings), tree, "opacity {opacity}");
     }
     let group = linked(Node::group(NodeId(0), vec![inner]), 0, "outer");
-    let tree = [
-        r#"P["Below"]"#,
-        "P[Link (https://example.com/outer)[https://example.com/outer]]",
-        r#"P[Link[Span["Two"] https://example.com/inner]]"#,
-    ];
+    let tree =
+        [r#"P["Below"]"#, "P[Link (https://example.com/outer)[https://example.com/outer]]", r#"P[Link[Span["Two"] https://example.com/inner]]"#];
     assert_eq!(link_tree(&doc(vec![type_at(180.0, "Below"), group]), json!({})), tree, "no type of its own");
 }
 
@@ -564,11 +563,8 @@ fn links_are_read_with_the_type_of_their_page() {
         n.id = d.alloc_id();
         d.insert(d.default_layer(), usize::MAX, n).unwrap();
     }
-    let tree = [
-        r#"P[Link[Span["First"] https://example.com/first]]"#,
-        "P[Link (https://example.com/art)[https://example.com/art]]",
-        r#"P["Second"]"#,
-    ];
+    let tree =
+        [r#"P[Link[Span["First"] https://example.com/first]]"#, "P[Link (https://example.com/art)[https://example.com/art]]", r#"P["Second"]"#];
     assert_eq!(link_tree(&d, json!({})), tree);
 }
 

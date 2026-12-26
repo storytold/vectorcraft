@@ -961,11 +961,8 @@ fn export_keeps_the_image_slice_on_clipping_type_fills_and_strokes() {
     let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))));
     let slice = SliceOptions { kind: SliceKind::Image, alt: "A blue letter H".into(), ..Default::default() };
     text.extras_mut().slice = Some(Box::new(slice.clone()));
-    let art = Node::path(
-        NodeId(3),
-        shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)),
-        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
-    );
+    let art =
+        Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     let clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
     let mut group = Node::group(NodeId(6), vec![Arc::new(clip)]);
     group.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));

@@ -147,6 +147,23 @@ fn each_page_links_its_own_artboard_objects() {
     assert!(near(*rect, [10.0, 60.0, 30.0, 80.0]), "{rect:?}");
 }
 
+/// The writer of a PDF 1.4 file refuses a longer array of links.
+#[test]
+fn a_pdf_14_page_leaves_out_the_links_past_8191() {
+    let mut d = doc(200.0, 100.0);
+    for i in 0..8192u32 {
+        let x = f64::from(i % 190);
+        add(&mut d, linked(Rect::new(x, 10.0, x + 5.0, 30.0), "https://example.com/"));
+    }
+    for (compatibility, written) in [("1.4", 8191), ("1.7", 8192)] {
+        let settings = serde_json::from_value(serde_json::json!({"compatibility": compatibility})).unwrap();
+        let report = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap();
+        assert_eq!(links(&report.bytes)[0].len(), written, "{compatibility}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("more linked objects")).count();
+        assert_eq!(warnings, usize::from(written < 8192), "{compatibility}");
+    }
+}
+
 #[test]
 fn pdfx_files_have_no_links() {
     let mut d: Document = doc(200.0, 100.0);
