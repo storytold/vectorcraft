@@ -1079,11 +1079,30 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool) -> Res
             return Err(EngineError::Other("Too many pieces to make at once".into()));
         }
     }
+    // A variant that shows another symbol in place of an instance of `names` becomes an ordinary
+    // symbol that keeps its art: worked out again from its base, it would lose that replacement once
+    // the instance is gone.
+    for (variant, v) in d.symbol_variants() {
+        let Some(base) = d.symbols.iter().find(|sym| sym.name == v.of).filter(|sym| !names.contains(&sym.name)) else { continue };
+        let at = |path: &[u32]| vectorcraft_doc::symbol_overrides::part(&base.art, path).is_some_and(|n| instance_of(n, names));
+        let lost = v.swaps.iter().any(|swap| at(&swap.path));
+        if lost {
+            d.set_symbol_variant(&variant, None);
+        }
+    }
+    let mut changed = vec![];
     for i in 0..d.symbols.len() {
         if !names.contains(&d.symbols[i].name) && places_any(&d.symbols[i].art, names) {
             let art = Arc::clone(&d.symbols[i].art);
             d.symbols[i].art = Arc::new(art_without_instances(d, &art, names, expand));
+            changed.push((d.symbols[i].name.clone(), art));
         }
+    }
+    // The appearance changes and replacements of the instances follow the objects of the changed art;
+    // those of a variant's instances follow with its base's.
+    changed.retain(|(name, _)| d.variant_base(name).is_none());
+    for (name, old) in &changed {
+        crate::cmd::symboledit::follow_art_change(d, name, old);
     }
     for i in 0..d.graph_designs.len() {
         if places_any(&d.graph_designs[i].art, names) {
