@@ -4,7 +4,7 @@ Saving keeps eligible Art brushes and effects live and writes the brush art as t
 
 [Distort and transform effects](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html) and [Art brush options](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf) (printed pages 192 and 193) describe the effects and the brush. The comparison is VectorCraft's own rule.
 
-Tests in `crates/eps/src/import/ai/tests.rs`
+Tests in `crates/eps-read/src/import/ai/tests.rs`
 
 - `an_art_brushed_path_opens_with_its_effects_where_they_draw_its_look`
 - `an_art_brush_in_tints_and_shades_opens_with_effects_where_its_look_has_its_colors`

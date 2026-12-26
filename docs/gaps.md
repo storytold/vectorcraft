@@ -352,7 +352,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   user's file of 6D Art Pen strokes: all 455 of its brushed styles), and a Calligraphic brush's Tilt, Bearing and
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of solid-filled paths along the path, and
-  the path has no effects and no swatch stroke in Tints. A path that gives its brush settings of its own
+  the path has no swatch stroke in Tints. With live effects it opens with both where the brush, drawn along the
+  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow, or a Transform that
+  makes copies, keeps the drawn look. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
   or whose Art brush follows a variable width or scales its art proportionately, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
