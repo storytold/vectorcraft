@@ -113,6 +113,7 @@ impl Document {
             connectors,
             retired_artboard_id: _,
             type_measured: _,
+            unresolved_fonts: _,
             plugins_evaluated: _,
             opened_artboard: _,
             units_from_file: _,
@@ -369,6 +370,7 @@ impl Document {
             connectors: false,
             retired_artboard_id: Default::default(),
             type_measured: Default::default(),
+            unresolved_fonts: Default::default(),
             plugins_evaluated: Default::default(),
             opened_artboard: None,
             units_from_file: false,
@@ -423,6 +425,12 @@ impl Document {
     /// Makes the next id at least `id`, so ids below it are not given out again.
     pub fn raise_next_id(&mut self, id: u64) {
         self.next_id = self.next_id.max(id);
+    }
+
+    /// Makes the next id at most `id`, what [`Self::peek_next_id`] gave before art was made that is
+    /// now dropped, so the ids of that art are given out again. Art that is kept must not have them.
+    pub fn take_back_ids(&mut self, id: u64) {
+        self.next_id = self.next_id.min(id);
     }
 
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give

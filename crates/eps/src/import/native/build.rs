@@ -56,7 +56,8 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     patterns: true,
     pattern_frame: None,
     keep_fit_when_flat: false,
-    repeater_extent: false,
+    repeater_extent: vectorcraft_doc::RepeaterExtent::Whole,
+    repeater_choice: None,
     stroke_scale: None,
     keep_box_angle: false,
 };
@@ -1832,15 +1833,27 @@ fn copy_page_resources(doc: &mut Document, page: &Document, nodes: &[&Node]) -> 
     }
     for name in swatches {
         let Some(source) = page.swatch(&name) else { return Err(format!("page art is missing swatch {name}")) };
-        if let Some(existing) = doc.swatch(&name) {
-            if existing != source {
-                return Err(format!("page art conflicts with swatch {name}"));
+        match doc.swatch(&name) {
+            Some(existing) if existing == source => {}
+            // The page's ink takes a default swatch's place. The layers' art links to none: the
+            // swatches of the colors it links to are global.
+            Some(existing) if source.spot && is_default_swatch(doc, existing) => {
+                if let Some(place) = doc.swatch_mut(&name) {
+                    place.clone_from(source);
+                }
             }
-        } else {
-            doc.swatches.push(source.clone());
+            Some(_) => return Err(format!("page art conflicts with swatch {name}")),
+            None => doc.swatches.push(source.clone()),
         }
     }
     Ok(())
+}
+
+/// Whether `swatch` is one that a new document in `doc`'s color mode has, None and Registration
+/// aside.
+fn is_default_swatch(doc: &Document, swatch: &vectorcraft_color::Swatch) -> bool {
+    let (swatches, groups) = vectorcraft_color::default_swatches(doc.color_mode.model());
+    !swatch.is_reserved() && swatches.iter().chain(groups.iter().flat_map(|g| &g.swatches)).any(|d| d == swatch)
 }
 
 /// The PDF importer keeps group transparency on a group, or folds it into its only child.
@@ -2425,6 +2438,8 @@ fn settle_blank_stories(
 ) {
     // The stories whose first frame came in as an empty frame: their later frames stay with it.
     let mut kept = BTreeSet::new();
+    // Which blank stories stay is known only here, after the notes on the made type are added.
+    let mut left_out = TypeNotes::default();
     for ((story, info), c) in stories.iter().zip(infos).zip(content.iter_mut()) {
         let Some(story) = story.as_ref().filter(|s| s.is_blank() && info.look.is_none()) else { continue };
         let unfilled = match c {
@@ -2437,22 +2452,13 @@ fn settle_blank_stories(
                 *c = Content::Merged;
             }
         } else if (unfilled || matches!(c, Content::Merged))
-            && let Some((node, region)) = template.and_then(|t| super::plan::blank_frame(info, story, t, to_doc))
+            && let Some((node, region)) = template.and_then(|t| super::plan::blank_frame(info, story, t, to_doc, &mut left_out))
         {
             *c = Content::Made(node, region.filter(|_| info.shown), true);
             kept.extend(info.story);
-            // Its paragraphs' settings are read as made type's are, with the same notes.
-            for (left_out, note) in [
-                (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
-                (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
-                (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
-            ] {
-                if left_out && !notes.iter().any(|n| n == note) {
-                    notes.push(note.into());
-                }
-            }
         }
     }
+    left_out.add_to(notes);
     for (info, c) in infos.iter().zip(content.iter_mut()) {
         if let Content::Made(_, _, seen) = c
             && info.frame > 0
@@ -5467,6 +5473,27 @@ mod candidate_tests {
             craft_geom::shapes::rectangle(rect),
             vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0),
         )
+    }
+
+    /// A spot ink of the page's art takes the place of a default swatch, and not of another swatch of
+    /// its name, which the layers' art may link to.
+    #[test]
+    fn page_art_replaces_only_a_default_swatch_of_its_ink() {
+        use vectorcraft_color::{Color, Paint, Swatch};
+        let ink = |color| Swatch { name: "Red".into(), paint: Paint::solid(color), global: true, spot: true };
+        let (theirs, own) = (ink(Color::cmyk(0.0, 1.0, 0.5, 0.0)), ink(Color::cmyk(0.0, 1.0, 1.0, 0.2)));
+        let mut page = Document::new(100.0, 100.0);
+        *page.swatch_mut("Red").unwrap() = theirs.clone();
+        let mut node = filled_rect(&mut page, Rect::new(0.0, 0.0, 9.0, 9.0), Color::BLACK);
+        node.appearance.set_fill(Paint::Solid { color: Color::cmyk(0.0, 1.0, 0.5, 0.0), swatch: Some("Red".into()), tint: 1.0 });
+
+        let mut doc = Document::new(100.0, 100.0);
+        assert_eq!(copy_page_resources(&mut doc, &page, &[&node]), Ok(()));
+        assert_eq!(doc.swatch("Red"), Some(&theirs));
+
+        *doc.swatch_mut("Red").unwrap() = own.clone();
+        assert!(copy_page_resources(&mut doc, &page, &[&node]).is_err());
+        assert_eq!(doc.swatch("Red"), Some(&own));
     }
 
     #[test]

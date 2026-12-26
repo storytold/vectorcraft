@@ -40,6 +40,7 @@ mod encode;
 pub mod eps;
 mod export;
 mod freehand;
+pub(crate) use freehand::freehand_font;
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {
@@ -117,6 +118,7 @@ pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::wait_for_native_type_fonts;
 pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
