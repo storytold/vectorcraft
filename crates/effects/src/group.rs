@@ -1789,9 +1789,9 @@ fn note_left_out_operations(n: &Node) {
 /// effects in its own list. False, with `path` as it was, when they leave nothing of it, as Crop does,
 /// and Divide with Remove Unpainted Artwork when the shape has no fill: the compound shape then draws
 /// nothing and takes part without an area. Outline leaves the open outlines of the area, and a fill that
-/// paints open paths fills each of them, so a hole in the area is filled too. Without such a fill the
-/// area takes part whole, as it does past the budget of the effects, where the evaluation is
-/// incomplete.
+/// paints open paths fills each of them, so a hole in the area is filled too. Without such a fill it is
+/// the area that Outline took. Past the budget of the effects it is the whole area, and the evaluation
+/// is incomplete.
 fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     if own_operations(n).next().is_none() {
         return true;
@@ -1807,6 +1807,13 @@ fn take_drawn_area(n: &Node, path: &mut PathData) -> bool {
     let fills_open = n.appearance.items.iter().any(|i| i.is_fill() && paints(i) && !open_fills::fills_only_closed(i));
     let closed = |p: &PathData| p.subpaths.iter().all(|sp| sp.closed);
     let mut parts: Vec<(PathData, FillRule)> = left.iter().filter_map(|l| geometry(l)).filter(|(p, _)| fills_open || closed(p)).collect();
+    if parts.is_empty() {
+        // Only the outlines are left: the area is the one before the last Outline.
+        let effects = &mut shape.appearance.effects;
+        let Some(last) = effects.iter().rposition(|e| e.visible && op_of(&e.id) == Some(PathfinderOp::Outline)) else { return true };
+        effects.truncate(last);
+        return take_drawn_area(&shape, path);
+    }
     if let [(part, FillRule::NonZero)] = parts.as_mut_slice()
         && closed(part)
     {
