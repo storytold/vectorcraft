@@ -29,7 +29,7 @@ use std::str::FromStr;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{self, Styles, XNode, parse_decls, strip_comments};
+use super::css::{self, Styles, XNode, parse_decls, strip_comments, strip_comments_in_declarations};
 use super::variables::content;
 use super::{Edits, SVG_NS, budget, href};
 
@@ -345,7 +345,7 @@ fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
 /// The declaration of a color or a `font-size` in `text`: its property, value and importance. For a
 /// `font` that is a keyword ([`css::is_font_keyword`]), the value is the font size it gives.
 fn declaration(text: &str) -> Option<(String, String, bool)> {
-    let css = if text.contains("/*") { Cow::Owned(strip_comments(text)) } else { Cow::Borrowed(text) };
+    let css = if text.contains("/*") { Cow::Owned(strip_comments_in_declarations(text)) } else { Cow::Borrowed(text) };
     let (name, value) = css.split_once(':')?;
     let name = name.trim();
     if COLORS.iter().any(|c| c.eq_ignore_ascii_case(name)) || name.eq_ignore_ascii_case("font-size") {
@@ -359,7 +359,7 @@ fn declaration(text: &str) -> Option<(String, String, bool)> {
 
 /// Is `text` the declaration of an important `font` that isn't a keyword?
 fn is_important_font(text: &str) -> bool {
-    let css = strip_comments(text);
+    let css = strip_comments_in_declarations(text);
     let is_font = css.split_once(':').is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("font"));
     is_font && declaration(&css).is_none() && parse_decls(&css).iter().any(|(.., important)| *important)
 }
