@@ -72,9 +72,9 @@ fn design(path: &BezPath, advance: u16, combination: u8) -> Result<Design, Strin
     }
     let transformed = Affine::new([width, 0., slant, 1., 0., 0.]) * path;
     let (outline, bounds) = if combination != 0 {
-        crate::font_formats::transformed_cubic_outline_and_bounds(path, &transformed)?
+        crate::formats::transformed_cubic_outline_and_bounds(path, &transformed)?
     } else {
-        crate::font_formats::cubic_outline_and_bounds(&transformed)?
+        crate::formats::cubic_outline_and_bounds(&transformed)?
     };
     let mut verbs = Vec::new();
     let mut points = Vec::new();
@@ -110,12 +110,12 @@ fn designs(path: &BezPath, advance: u16, enabled: u8) -> Result<BTreeMap<u8, Des
 }
 
 fn authored_outline(path: &BezPath, bearing_offset: i32) -> Result<BezPath, String> {
-    let (outline, _) = crate::font_formats::positioned_cubic_outline(path, bearing_offset)?;
-    crate::font_formats::check_cubic_topology(path, &outline)?;
+    let (outline, _) = crate::formats::positioned_cubic_outline(path, bearing_offset)?;
+    crate::formats::check_cubic_topology(path, &outline)?;
     for (source, rounded) in path.subpaths().zip(outline.subpaths()) {
         if rounded.area() == 0.
-            && crate::font_design::has_fill(&BezPath::from_vec(source.to_vec()))?
-            && !crate::font_design::has_fill(&BezPath::from_vec(rounded.to_vec()))?
+            && crate::design::has_fill(&BezPath::from_vec(source.to_vec()))?
+            && !crate::design::has_fill(&BezPath::from_vec(rounded.to_vec()))?
         {
             return Err("A variable OTF contour cannot preserve its fill on the font grid.".into());
         }
@@ -248,9 +248,7 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
                 let (master_path, master_advance) = &letters[&master];
                 let master_outline =
                     authored_outline(master_path, plan.bearing_offset(master)).map_err(|error| format!("{error}\n{character}={master}"))?;
-                if !crate::font_design::matching_master_winding(path, master_path)
-                    || !crate::font_design::matching_master_winding(&outline, &master_outline)
-                {
+                if !crate::design::matching_master_winding(path, master_path) || !crate::design::matching_master_winding(&outline, &master_outline) {
                     return Err(format!("Match the winding of corresponding weight contours.\n{character}={master}"));
                 }
                 let width = if plan.anchors.attaches(character) { *advance } else { *master_advance };
@@ -281,7 +279,7 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         glyphs.push(glyph);
     }
     let encode = if plan.slant_axis || !plan.masters.is_empty() { craft_font_cff2::encode_advance_only } else { craft_font_cff2::encode };
-    let tables = encode(axis_count, &regions.axes, &glyphs, crate::font_collection::MAX_FONT_COLLECTION_BYTES)?;
+    let tables = encode(axis_count, &regions.axes, &glyphs, crate::MAX_FONT_COLLECTION_BYTES)?;
     font.add_raw(Tag::new(b"CFF2"), tables.cff2);
     font.add_raw(Tag::new(b"HVAR"), tables.hvar);
     Ok((axis_count, caret_variations))

@@ -1,3 +1,6 @@
+//! The names and links that a font file carries about itself.
+
+/// The names and links a font file carries about itself.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FontMetadata {

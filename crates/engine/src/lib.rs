@@ -7,27 +7,25 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+use vectorcraft_font::{
+    components as font_components, design as font_design, feature_io as font_feature_io, formats as font_formats, metadata as font_metadata,
+    opentype as font_opentype, spacing as font_spacing,
+};
+
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
 mod font_audit;
 pub mod font_auto_kern;
 pub mod font_collection;
-mod font_components;
-mod font_design;
 pub mod font_export;
-mod font_feature_io;
-mod font_formats;
 mod font_gradients;
 mod font_import;
 pub use font_import::{FontOutlineBrowse, FontOutlineCoverage};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font_install;
 pub mod font_letters;
-mod font_metadata;
-mod font_opentype;
 pub mod font_sample;
-mod font_spacing;
 pub mod font_specimen;
 pub mod guard;
 pub mod inspect;

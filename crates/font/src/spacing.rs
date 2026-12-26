@@ -1,14 +1,18 @@
+//! Automatic margins, and kerning pairs suggested from the outlines.
+
 use craft_geom::{Affine, BezPath, PathEl, Point, Rect, Shape, kurbo};
 
-pub(crate) const MAX_AUTO_ADVANCE: u16 = 16_000;
+/// The widest advance that automatic spacing gives.
+pub const MAX_AUTO_ADVANCE: u16 = 16_000;
 
-pub(crate) fn spacing_from_visible(source: &BezPath, visible: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
+/// `source` moved so that `visible` starts at `margin`, and the advance with `margin` on each side.
+pub fn spacing_from_visible(source: &BezPath, visible: &BezPath, margin: u16) -> Result<(BezPath, u16), String> {
     let (bounds, advance) = fitted_advance(visible, margin)?;
     Ok((translate_to_margin(source, bounds, margin)?, advance))
 }
 
 /// The bounds of `visible`, and its advance with `margin` units on each side.
-pub(crate) fn fitted_advance(visible: &BezPath, margin: u16) -> Result<(Rect, u16), String> {
+pub fn fitted_advance(visible: &BezPath, margin: u16) -> Result<(Rect, u16), String> {
     let bounds = spacing_bounds(visible)?;
     let advance = bounds.width().ceil() + 2. * f64::from(margin);
     if advance > f64::from(MAX_AUTO_ADVANCE) {
@@ -17,7 +21,8 @@ pub(crate) fn fitted_advance(visible: &BezPath, margin: u16) -> Result<(Rect, u1
     Ok((bounds, advance as u16))
 }
 
-pub(crate) fn fit_origin(source: &BezPath, visible: &BezPath, margin: u16) -> Result<BezPath, String> {
+/// `source` moved so that `visible` starts at `margin`.
+pub fn fit_origin(source: &BezPath, visible: &BezPath, margin: u16) -> Result<BezPath, String> {
     translate_to_margin(source, spacing_bounds(visible)?, margin)
 }
 
@@ -33,7 +38,7 @@ fn spacing_bounds(visible: &BezPath) -> Result<Rect, String> {
 
 fn translate_to_margin(source: &BezPath, bounds: Rect, margin: u16) -> Result<BezPath, String> {
     let fitted = Affine::translate((f64::from(margin) - bounds.x0, 0.)) * source;
-    crate::font_design::validate_coordinates(&fitted)?;
+    crate::design::validate_coordinates(&fitted)?;
     Ok(fitted)
 }
 
@@ -61,7 +66,7 @@ fn pair_adjustment(left: &BezPath, advance: u16, right: &BezPath, gap: u16, budg
         if path.elements().len() > 32000 {
             return Err(COMPLEX.into());
         }
-        crate::font_design::validate_coordinates(path)?;
+        crate::design::validate_coordinates(path)?;
         let mut first = Point::ZERO;
         let mut last = first;
         let remaining = std::cell::Cell::new((*budget).min(65536));
@@ -113,14 +118,15 @@ fn pair_adjustment(left: &BezPath, advance: u16, right: &BezPath, gap: u16, budg
     Ok((delta >= f64::from(i16::MIN) && delta <= f64::from(i16::MAX)).then_some(delta as i16))
 }
 
+/// The kerning pairs `existing` with those added that bring neighbors in `sample` to `gap` units apart.
 pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, sample: &str, existing: &str, gap: u16) -> Result<String, String> {
-    let parsed = crate::font_design::parse_pairs(existing)?;
-    let mut remaining = crate::font_design::MAX_PAIRS - parsed.len();
+    let parsed = crate::design::parse_pairs(existing)?;
+    let mut remaining = crate::design::MAX_PAIRS - parsed.len();
     for ch in sample.chars().take(80) {
         if let Some((path, _)) = glyphs.get(&ch) {
-            crate::font_design::validate_coordinates(path).map_err(|e| format!("{e}\n{ch}"))?;
+            crate::design::validate_coordinates(path).map_err(|e| format!("{e}\n{ch}"))?;
             if path.is_empty() || path.area() == 0. {
-                return Err(crate::font_design::empty_glyph(ch));
+                return Err(crate::design::empty_glyph(ch));
             }
         }
     }
@@ -193,7 +199,7 @@ mod tests {
     fn suggestions_name_the_letter_that_is_not_drawn() {
         let block = Rect::new(50., 0., 450., 700.).to_path(0.1);
         let glyphs = [('A', (block, 500)), ('V', (BezPath::new(), 500))].into();
-        assert_eq!(suggest_pairs(&glyphs, "AV", "", 80), Err(crate::font_design::empty_glyph('V')));
+        assert_eq!(suggest_pairs(&glyphs, "AV", "", 80), Err(crate::design::empty_glyph('V')));
     }
     #[test]
     fn margins_translate_without_rescaling() -> Result<(), String> {
