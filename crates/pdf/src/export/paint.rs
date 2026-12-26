@@ -1103,6 +1103,9 @@ impl Exporter<'_> {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
         }
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(ContourRaster::REDUCED_WARNING);
+        }
         self.warn_spot_image(g);
         self.draw_contour(s, paint, style, |_, s| {
             if let Some(clip) = &clip {

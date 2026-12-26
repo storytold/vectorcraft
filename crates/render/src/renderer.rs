@@ -33,7 +33,7 @@ mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline, view_cut_tolerance};
 mod text;
 
 #[cfg(test)]
@@ -513,10 +513,7 @@ impl Renderer {
                 k = self.with_ink_stack_allowance(banded, budgets.4, |r| r.draw_frame(&Frame { ink: Ink::K, plates: planes, ..frame }, w, h));
                 self.ink_retry = false;
             }
-            // The K plane's stacks drawn image by image count too: the frame is not whole.
-            let deferred = self.stats.stacks_deferred;
-            self.stats = stats;
-            self.stats.stacks_deferred = deferred;
+            self.keep_pass_stats(stats);
             if matches!(output, FrameOutput::Inks) {
                 let pixels = ink::amounts(&cmy, &k);
                 drop((cmy, k));
@@ -621,10 +618,22 @@ impl Renderer {
         (self.band_extra_symbol_nodes, self.band_extra_stack_work, self.band_pixels) = band_work;
         let stats = self.stats;
         let coverage = self.with_ink_stack_allowance(banded, budgets.4, |r| ink::black_coverage(&draw(r, Ink::BlackCoverage)));
-        let deferred = self.stats.stacks_deferred;
-        self.stats = stats;
-        self.stats.stacks_deferred = deferred;
+        self.keep_pass_stats(stats);
         coverage
+    }
+
+    /// Go back to `first`, the stats before another ink pass of the frame, with what that pass drew
+    /// differently from a whole still frame: stacks drawn image by image, and drafts and larger cells
+    /// of contour gradients, whose pictures each pass keeps for itself.
+    pub(crate) fn keep_pass_stats(&mut self, first: FrameStats) {
+        let pass = std::mem::replace(&mut self.stats, first);
+        self.stats.stacks_deferred = pass.stacks_deferred;
+        self.stats.moved += pass.drafted - first.drafted;
+        self.stats.drafted = pass.drafted;
+        // Each pass draws the same art. Only what the first one did not already count matters.
+        if first.view_sized == 0 && pass.view_sized > 0 {
+            self.stats.view_sized = 1;
+        }
     }
 
     /// Limit the pixels each frame reads making the pixels of stacked colorized images (and

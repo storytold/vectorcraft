@@ -954,6 +954,9 @@ impl Writer<'_> {
         .ok()
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(vectorcraft_effects::contour::ContourRaster::REDUCED_WARNING);
+        }
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
         let [x, y, w, h, tr] = self.contour_rect(raster.bounds);

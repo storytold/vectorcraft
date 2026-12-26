@@ -4444,10 +4444,15 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     let reused = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
     assert!(reused.body == full.body && reused.setup == full.setup, "both placements fit as references: {:?}", reused.warnings);
     assert!(reused.body.matches("VCim").count() > single.body.matches("VCim").count());
-    // Without room for a second reference to that image, coarser cells keep both gradients.
+    // A page with room for little more than one ellipse at that resolution draws both as images of
+    // larger cells: the check before an image is placed keeps some bytes free, so not even the first
+    // one takes the finest image.
     let budget = single.body.len() + 1;
-    let coarser = crate::scene::Scene::new(&two, &o).with_max_body(budget).run();
-    assert!(coarser.body != full.body && coarser.body.len() <= budget, "{} of {budget} bytes", coarser.body.len());
+    let (coarser, uses, _) = crate::scene::Scene::new(&two, &o).with_max_body(budget).run_with_codes();
+    assert_eq!(uses.iter().sum::<usize>(), 2, "each ellipse is an image: {uses:?}");
+    assert!(coarser.body.len() <= budget, "{} of {budget} bytes", coarser.body.len());
+    assert!(!coarser.body.contains("/Width 128 ") && !coarser.setup.contains("/Width 128 "));
+    assert!(coarser.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", coarser.warnings);
     assert!(!coarser.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", coarser.warnings);
 }
 
