@@ -376,9 +376,9 @@ fn any_leaf(n: &Node, visit: &mut impl FnMut(&Node) -> bool) -> bool {
     }
 }
 
-/// The members of `n`, a group or layer, that take part in Pathfinder operations: all but the original
-/// shapes a Shaper group keeps as its first member, which it does not draw. None for other objects.
-pub(crate) fn members(n: &Node) -> &[Arc<Node>] {
+/// The members of `n`, a group or layer, that it draws: all but the original shapes a Shaper group
+/// keeps as its first member. None for other objects.
+fn members(n: &Node) -> &[Arc<Node>] {
     let sources = usize::from(n.extras().shaper.is_some() && !n.clips());
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.get(sources..).unwrap_or_default(),
@@ -389,6 +389,18 @@ pub(crate) fn members(n: &Node) -> &[Arc<Node>] {
 /// [`members`] without the clipping path of a clip group or layer, which only clips the others.
 fn unclipping_members(n: &Node) -> &[Arc<Node>] {
     members(n).get(usize::from(n.clips())..).unwrap_or_default()
+}
+
+/// The [`members`] of `n` that take part in Pathfinder operations: all but the marked copies of
+/// raised members ([`vectorcraft_doc::NodeExtras::raised_copy`]), whose shapes the members themselves
+/// add.
+pub(crate) fn shape_members(n: &Node) -> impl DoubleEndedIterator<Item = &Arc<Node>> {
+    members(n).iter().filter(|c| !c.extras().raised_copy)
+}
+
+/// [`shape_members`] without the clipping path of a clip group or layer ([`unclipping_members`]).
+fn unclipping_shapes(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+    unclipping_members(n).iter().filter(|c| !c.extras().raised_copy)
 }
 
 /// Does `n` draw nothing because it is hidden, or because every member of its group or layer does so?
@@ -688,7 +700,7 @@ pub(crate) fn shown_pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => unclipping_members(n).iter().for_each(|c| shown_pf_leaves(d, c, out)),
+                None => unclipping_shapes(n).for_each(|c| shown_pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -714,9 +726,7 @@ fn leaves_nothing(d: &Document, n: &Node, left: &dyn Fn(&Node) -> Option<Vec<Nod
     }
     match (left(n), &n.kind) {
         (Some(lv), _) => lv.is_empty() && shows_shape(d, n),
-        (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => {
-            unclipping_members(n).iter().any(|c| leaves_nothing(d, c, left))
-        }
+        (None, NodeKind::Group { .. } | NodeKind::Layer { .. }) if !n.is_compound_shape() => unclipping_shapes(n).any(|c| leaves_nothing(d, c, left)),
         _ => false,
     }
 }
@@ -772,19 +782,19 @@ fn name_pieces(n: &Node, pieces: &mut [Node]) {
             return None;
         }
         match &n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => members(n).iter().find_map(|c| backmost_name(c)),
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => shape_members(n).find_map(|c| backmost_name(c)),
             NodeKind::Path { guide: true, .. } => None,
             _ => n.name.as_ref(),
         }
     }
     let joins = |e: &Effect| matches!(e.id.as_str(), "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude");
     if n.appearance.effects.iter().filter(|e| operates(e)).all(joins) {
-        let name = members(n).iter().find_map(|c| backmost_name(c));
+        let name = shape_members(n).find_map(|c| backmost_name(c));
         pieces.iter_mut().for_each(|p| p.name = name.cloned());
         return;
     }
     let mut names: HashMap<NodeId, &String> = HashMap::new();
-    for member in members(n) {
+    for member in shape_members(n) {
         let shared = backmost_name(member);
         member.walk(&mut |c| {
             if let Some(name) = c.name.as_ref().or(shared) {
@@ -825,8 +835,8 @@ fn shows_shape(d: &Document, n: &Node) -> bool {
         return false;
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => unclipping_members(n).iter().any(|c| shows_shape(d, c)),
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n).iter().any(|c| shows_shape(d, c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if last_operation(n).is_none() => unclipping_shapes(n).any(|c| shows_shape(d, c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => shape_members(n).any(|c| shows_shape(d, c)),
         _ => {
             let hook = |c: &Node| effects::outline_object(Some(d), c);
             effects::takes_part(Some(d), n, Some(&hook))
@@ -856,7 +866,7 @@ pub(crate) fn pf_leaves(d: &Document, n: &Node, out: &mut Vec<Node>) {
             let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
             match vectorcraft_render::effects::compound_shape_art(Some(d), n, Some(&hook)) {
                 Some(art) => out.push(art),
-                None => unclipping_members(n).iter().for_each(|c| pf_leaves(d, c, out)),
+                None => unclipping_shapes(n).for_each(|c| pf_leaves(d, c, out)),
             }
         }
         _ => leaves(n, out),
@@ -949,11 +959,11 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
         return Ok(());
     }
     if !*clips {
-        return members(n).iter().try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
+        return shape_members(n).try_for_each(|c| clipped_pf_leaves(d, c, clip, precision, out));
     }
-    let Some((first, rest)) = children.split_first() else { return Ok(()) };
+    let Some((first, clipped)) = children.split_first() else { return Ok(()) };
     let region = Arc::new(clip_region(first, clip.map(|c| &**c), precision)?);
-    rest.iter().try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
+    clipped.iter().filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
 /// The region that clipping path `first` shows the members of its clip group through, inside
@@ -1026,7 +1036,7 @@ pub fn shape_count(n: &Node) -> usize {
                 let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
                 let operates = last_operation(n).is_some();
                 let in_shape = in_shape || reshaped || n.is_compound_shape() || operates;
-                for c in members(n) {
+                for c in shape_members(n) {
                     let clipping = matches!(c.kind, NodeKind::Path { clipping: true, guide: false, .. });
                     if operates && clipping && c.visible && has_points(c) {
                         *total += 1;
@@ -2313,11 +2323,12 @@ impl<'a> OffsetTargets<'a> {
 }
 
 /// Whether Offset Path works on member `c`, at index `i`, of group `n`: not on a hidden one, nor on a
-/// clipping path or the source shapes of a Shaper Group, which are not drawn. It works on a locked one
-/// only when `whole`: `n` is, or is in, a group whose members make the art together
+/// clipping path or the source shapes of a Shaper Group, which are not drawn, nor on the marked copy of
+/// a raised member ([`vectorcraft_doc::NodeExtras::raised_copy`]), which adds no shape. It works on a
+/// locked one only when `whole`: `n` is, or is in, a group whose members make the art together
 /// ([`offsets_stay_outside`]), and a locked member shapes that art too.
 fn takes_offsets(n: &Node, i: usize, c: &Node, whole: bool) -> bool {
-    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
+    c.visible && (whole || !c.locked) && !c.is_clipping_path() && !c.extras().raised_copy && !(i == 0 && (n.clips() || n.extras().shaper.is_some()))
 }
 
 /// Whether `n` is a path that Offset Path works on, or a group with one ([`takes_offsets`]). `whole`

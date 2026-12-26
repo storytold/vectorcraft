@@ -786,6 +786,8 @@ fn outlines_on_plane(d: &mut Document, n: &Node, outlines: &Node, clipping: bool
         // The art becomes objects of the document, which does not save the mark.
         effects::unmark_inlines(&mut g);
     }
+    // The copies of raised members in inline graphics keep their marks only inside an operation.
+    effects::settle_raised_copies(&mut g);
     effects::fresh_ids(d, &mut g, &mut std::collections::HashSet::from([n.id]));
     g.extras_mut().perspective = plane_attachment(n);
     d.adopt_pixels(&mut g);
@@ -1269,6 +1271,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
+            // Read while the type is still in the document.
+            let _marks = super::intertwine::marks_around(d, tid);
             let mut children = || outline_children(d, &n, t, &lay, clipping && !reshaped, clipping);
             let children = if on_plane { complete_plane_strokes(children)? } else { children() };
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;

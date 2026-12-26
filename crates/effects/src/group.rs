@@ -28,7 +28,8 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::live::RepeaterCharges;
+use vectorcraft_doc::intertwine::{MarkRaised, without_raised_copies};
+use vectorcraft_doc::live::{RepeaterCharges, generation_refusals, without_second_charge};
 use vectorcraft_doc::open_fills;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
@@ -165,11 +166,25 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Is `n` a compound shape, or a group or layer with a Pathfinder effect, shown or hidden? The copies
+/// of raised members in it keep their marks ([`settle_raised_copies`]), also while the effect is hidden.
+pub fn holds_pathfinder(n: &Node) -> bool {
+    vectorcraft_doc::intertwine::takes_shapes(n)
+}
+
 /// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
 /// with a visible Pathfinder effect other than Trap, which only adds traps over its members? Its
 /// hidden members, at any depth of its groups, are not among the art that replaces them.
 pub fn cuts_members(n: &Node) -> bool {
     n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
+/// Make evaluated art `n` art of a document: the copies of raised members keep their marks where a
+/// compound shape or a Pathfinder effect, Trap included, is around them, in `n` or, under
+/// [`MarkRaised`], outside it, and lose them elsewhere
+/// ([`vectorcraft_doc::intertwine::settle_raised_copies`]).
+pub fn settle_raised_copies(n: &mut Node) {
+    vectorcraft_doc::intertwine::settle_raised_copies(n, holds_pathfinder);
 }
 
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and
@@ -178,14 +193,14 @@ pub fn cuts_members(n: &Node) -> bool {
 pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
-/// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, a group or layer with a Pathfinder effect as the shapes the operation leaves,
-/// and type and symbol instances as their art through `hook`. A symbol instance
-/// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
-/// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
-/// art. A placed document takes part as its art, and in a clipping path as its frame. The swatches
-/// and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`
-/// ([`shape_art`]).
+/// back to front: a compound shape as its area, an Intertwine as its members, reshaped as one by its
+/// own geometry effects, any other live object or an object with a warp as the art it draws, a group
+/// or layer with a Pathfinder effect as the shapes the operation leaves, and type and symbol instances
+/// as their art through `hook`. A symbol instance in a clipping path, which draws nothing and does not
+/// clip, adds nothing, and neither do further instances past
+/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art. A placed document takes
+/// part as its art, and in a clipping path as its frame. The swatches and patterns that live-effect
+/// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -224,11 +239,13 @@ fn is_empty_operand(l: &Node) -> bool {
 /// [`member_leaves`], with the symbol art given so far counted in `nodes`, and an
 /// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
 /// while the symbol art budget permits the check. `n` is inside the art of the symbols that it names
-/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]).
+/// ([`vectorcraft_doc::NodeExtras::inside_symbols`]). An Intertwine in what `n` evaluates to is its
+/// members too: its copies of raised members are marked and add nothing ([`MarkRaised`]).
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
     let _operand = OperandArt::enter();
     let _refused = RefusedScope::enter(doc);
     let around = n.extras().inside_symbols.as_deref().unwrap_or_default();
+    let _marks = MarkRaised::enter();
     in_symbols(around, || leaves_inside(doc, n, hook, nodes, out));
 }
 
@@ -236,12 +253,13 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
     // An image drawn with its own effects adds nothing, as one without effects does.
-    if !n.visible || crate::reshape::is_drawn_image(n) {
+    if !n.visible || n.extras().raised_copy || crate::reshape::is_drawn_image(n) {
         return;
     }
     let is_instance_art = matches!(n.kind, NodeKind::Group { .. }) && n.extras().instance_art && !n.is_compound_shape();
     // A blend, an envelope, an object with a warp or a group with a Pathfinder effect takes part as
     // the art it draws.
+    let refusals = generation_refusals();
     if let Some(mut art) = shape_art_in(doc, n, hook, nodes) {
         if is_instance_art {
             // The reshaped paths receive the instance's transparency below.
@@ -254,12 +272,12 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
         let one_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || n.is_compound_shape();
         let pieces = one_path && matches!(art.kind, NodeKind::Group { .. }) && !art.is_compound_shape();
         // Visible geometry that a Pathfinder or geometry effect removes still takes part, also when a
-        // plug-in returns no pieces for it.
+        // plug-in returns no pieces for it. A placement was charged for the art above, and is not charged
+        // again for the look at it.
         let drawn = out.get(first..).unwrap_or_default();
-        if !nodes.spent()
-            && drawn.iter().all(has_no_points)
-            && (((pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false)) || holds_operation(doc, n, hook, nodes))
-        {
+        let supplies = || (pieces || !drawn.is_empty()) && has_visible_geometry(doc, n, hook, nodes, false);
+        let takes_part = || supplies() || holds_operation(doc, n, hook, nodes);
+        if !nodes.spent() && drawn.iter().all(has_no_points) && without_second_charge(refusals, takes_part) {
             out.truncate(first);
             out.push(empty_operand(n));
         }
@@ -319,6 +337,18 @@ fn leaves_inside(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, no
                 }
             }
         },
+        // An Intertwine without geometry effects ([`reshaped_art`]) takes part as its members in their
+        // stacking order, drawn inside its opacity and blend mode. The areas where it raises one over
+        // another change none of their shapes.
+        NodeKind::Intertwine { children } => {
+            let first = out.len();
+            for c in children {
+                leaves(doc, c, hook, nodes, out);
+            }
+            for l in out.iter_mut().skip(first) {
+                within(l, n);
+            }
+        }
         _ => {
             // Every path of the outline art, at any depth, is drawn inside the object's opacity
             // and blend mode. A symbol's art has nothing left for `hook` to give.
@@ -541,8 +571,9 @@ fn source_symbol_art(n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -
 fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, outlined: bool) -> bool {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    // An image drawn with its own effects supplies none, as one without effects does.
-    if !n.visible || nodes.spent() || crate::reshape::is_drawn_image(n) {
+    // An image drawn with its own effects supplies none, as one without effects does. Nor does the
+    // copy of a raised member, whose member is beside it.
+    if !n.visible || n.extras().raised_copy || nodes.spent() || crate::reshape::is_drawn_image(n) {
         return false;
     }
     match &n.kind {
@@ -561,7 +592,11 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
             let art = source_symbol_art(n, hook, nodes);
             art.is_some_and(|art| in_symbol_of(n, || has_visible_geometry(doc, &art, hook, nodes, true)))
         }
-        NodeKind::Intertwine { .. } => hook.and_then(|h| h(n)).is_some_and(|art| has_visible_geometry(doc, &art, None, nodes, false)),
+        // It takes part as its members, and type in it as it does beside it, unless its effects outline it.
+        NodeKind::Intertwine { children } => {
+            let outlined = outlined || crate::has_geometry(&n.appearance.effects);
+            children.iter().any(|c| has_visible_geometry(doc, c, hook, nodes, outlined))
+        }
         NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) => {
             let art = crate::reshape::outlined_members_with(None, doc, n, hook.unwrap_or(&crate::outline_text), nodes);
             // One that a limit leaves as it is has no paths.
@@ -591,7 +626,7 @@ fn has_visible_geometry(doc: Option<&Document>, n: &Node, hook: Option<OutlineHo
 fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> bool {
     #[cfg(test)]
     OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
-    if !n.visible || nodes.spent() {
+    if !n.visible || n.extras().raised_copy || nodes.spent() {
         return false;
     }
     // The check covers the descendants too: an operation inside `n` on visible geometry gives `n` that geometry.
@@ -599,7 +634,12 @@ fn holds_operation(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, 
         return has_visible_geometry(doc, n, hook, nodes, false);
     }
     match &n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
+        NodeKind::Group { .. }
+        | NodeKind::Layer { .. }
+        | NodeKind::Intertwine { .. }
+        | NodeKind::Blend { .. }
+        | NodeKind::Envelope { .. }
+        | NodeKind::Repeat(_) => {
             let region = |m: &Node| region_art(hook, m);
             let holds = |c: &Arc<Node>| holds_operation(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes);
             // The original shapes of a Shaper group are not drawn.
@@ -801,16 +841,18 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// (without one, pieces that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
     let _operand = OperandArt::enter();
+    let _marks = MarkRaised::enter();
     shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
-/// [`shape_art`], with the symbol art given so far counted in `nodes`.
+/// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked
+/// copies of raised members as the canvas does; the art given is without them.
 fn shape_art_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Option<Node> {
     let _paths = crate::reshape::PathShapes::enter();
     let _refused = RefusedScope::enter(doc);
     // Held until the instances left in the art are drawn.
     let total = art_total(n);
-    let mut art = reshaped_art(doc, n, hook, nodes)?;
+    let mut art = without_raised_copies(&reshaped_art(doc, n, hook, nodes)?).into_owned();
     // The instances left in the art of a placed document share a total too.
     let _total = total.or_else(PlacedTotal::enter);
     if let Some(h) = hook {
@@ -925,8 +967,9 @@ fn reshaped_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nod
             without_geometry_effects(&mut art, n.id.0);
             Some(art)
         }
-        // An Intertwine group is no operand of its own.
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::Intertwine { .. } => None,
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
+        // An Intertwine without geometry effects takes part as its members ([`leaves_inside`]).
+        NodeKind::Intertwine { .. } if fx.is_empty() => None,
         _ if crate::needs_outline(n) && (vectorcraft_doc::live::is_live(n) || !fx.is_empty()) => {
             crate::reshape::as_art_with(None, doc, n, None, outline, nodes)
         }
@@ -1007,10 +1050,11 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 }
 
 /// [`compound_shape_area`], with the symbol art given so far counted in `nodes`. Where that gives
-/// `None`, this gives what [`leaves`] gives for the members one after another, which the caller then
-/// uses or takes the charges for back ([`RepeaterCharges::take_back`]). It gives nothing, and charges
-/// nothing, where the members were not all gathered here as they take part: for an object that is not a
-/// compound shape, for one refused before ([`refused_before`]), once `nodes` has refused symbol art,
+/// `None`, this gives what [`leaves`] gives for the members one after another, without the paths of a
+/// member that takes no part because they have no points, which the caller then uses or takes the
+/// charges for back ([`RepeaterCharges::take_back`]). It gives nothing, and charges nothing, where the
+/// members were not all gathered here as they take part: for an object that is not a compound shape, for
+/// one refused before ([`refused_before`]), once `nodes` has refused symbol art,
 /// which it then does for all the members, and for a Shaper group, whose original shapes take no part.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<PathData, Option<Vec<Node>>> {
     combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
@@ -1053,9 +1097,17 @@ fn combined_members(
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
     for c in children {
-        let before = all.len();
+        let (before, refusals) = (all.len(), generation_refusals());
         leaves(doc, c, hook, nodes, &mut all);
-        if all.len() > before {
+        // A member that only gives paths without points takes no part ([`takes_part`]). A compound shape whose
+        // members leave no area has points, and takes part without area. `leaves` has counted the member's
+        // symbol art in `nodes` and charged a placement for it: the count here only bounds the look at it.
+        // Once `nodes` is spent, no area is made and nothing more is looked at.
+        let own = SymbolNodes::default();
+        let supplies = || nodes.spent() || has_visible_geometry(doc, c, hook, &own, false);
+        if all.iter().skip(before).all(|l| has_no_points(l) && !is_empty_operand(l)) && !without_second_charge(refusals, supplies) {
+            all.truncate(before);
+        } else {
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
@@ -1435,7 +1487,7 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     }
     let effects = own_effects_of_area(n);
     let hook = |c: &Node| member_art(doc, c);
-    let (placed, nested) = (PlacedTotal::placed(), crate::bake::nested_counts());
+    let (placed, nested, refusals) = (PlacedTotal::placed(), crate::bake::nested_counts(), generation_refusals());
     let area = compound_shape_area(doc, n, Some(&hook));
     let mut m = n.clone();
     m.extras_mut().compound_shape = false;
@@ -1456,9 +1508,10 @@ fn compound_shape_operand(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if path.is_empty() || effects_leave_nothing(n, &path) {
         let mut emptied = Node::group(n.id, vec![]);
         // As where the compound shape is a member itself, one with an empty area and no effect to
-        // leave it so is not marked.
-        let by_effect = !path.is_empty()
-            || !crate::reshape::geometry_effects(n).is_empty() && has_visible_geometry(doc, n, Some(&hook), &SymbolNodes::default(), false);
+        // leave it so is not marked. A placement was charged for the area, and is not charged again.
+        let nodes = SymbolNodes::default();
+        let visible = || has_visible_geometry(doc, n, Some(&hook), &nodes, false);
+        let by_effect = !path.is_empty() || !crate::reshape::geometry_effects(n).is_empty() && without_second_charge(refusals, visible);
         emptied.extras_mut().drawn_object = by_effect;
         return Some(emptied);
     }
