@@ -2145,18 +2145,23 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke
     WeighedStroke::new(object, appearance, at, width)
 }
 
+/// Give `art`, the drawn art of envelope `object`, the envelope's appearance. Art that is one path keeps
+/// its own fills and strokes under an appearance without any.
+pub(super) fn take_drawn_appearance(art: &mut Node, object: &Node) {
+    if matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && object.appearance.items.is_empty() {
+        art.appearance.effects = object.appearance.effects.clone();
+    } else {
+        art.appearance = object.appearance.clone();
+    }
+}
+
 /// Give the drawn art of envelope `object`, the last of `drawn` ([`super::Structure::envelopes_drawn`])
 /// when it is one, the appearance and transparency `object` took from its art style and look: the art
-/// may take the envelope's place again. Art that is one path keeps its own fills and strokes under an
-/// appearance without any.
+/// may take the envelope's place again.
 fn style_drawn_envelope(drawn: &mut [(NodeId, Node)], object: &Node) {
     let Some((id, art)) = drawn.last_mut() else { return };
     if *id == object.id {
-        if matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && object.appearance.items.is_empty() {
-            art.appearance.effects = object.appearance.effects.clone();
-        } else {
-            art.appearance = object.appearance.clone();
-        }
+        take_drawn_appearance(art, object);
         (art.opacity, art.blend, art.isolate, art.knockout, art.knockout_shape) =
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape);
     }

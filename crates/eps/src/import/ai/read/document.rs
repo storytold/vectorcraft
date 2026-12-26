@@ -3,7 +3,7 @@ use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
-use super::ops::appearance_from_art_style;
+use super::ops::{appearance_from_art_style, take_drawn_appearance};
 use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
@@ -28,7 +28,8 @@ fn ruler_unit(v: u8) -> Option<Unit> {
 
 /// Gives the drawn art each live envelope in the layers of `doc` took the place of the envelope's
 /// own properties (name, transparency, opacity mask…): some are written after the envelope's `XP`,
-/// and the art put back in the envelope's place has them too.
+/// and the art put back in the envelope's place has them too, but for the paint that art of one path
+/// keeps ([`take_drawn_appearance`]).
 fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     if drawn.is_empty() {
         return;
@@ -36,7 +37,8 @@ fn take_envelope_properties(drawn: &mut [(NodeId, Node)], doc: &Document) {
     let places = doc.index_paths(drawn.iter().map(|(id, _)| *id));
     for (id, art) in drawn {
         let Some(envelope) = places.get(id).and_then(|at| doc.node_at(at)) else { continue };
-        *art = Node { id: art.id, kind: art.kind.clone(), ..envelope.clone() };
+        take_drawn_appearance(art, envelope);
+        *art = Node { id: art.id, kind: art.kind.clone(), appearance: art.appearance.clone(), ..envelope.clone() };
     }
 }
 
