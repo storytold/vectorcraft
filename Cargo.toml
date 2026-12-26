@@ -164,6 +164,10 @@ skrifa = "0.47"
 harfrust = "0.13"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rustix = { version = "1.1", default-features = false }
+# Craft's AI layer, for models that run on this computer (the desktop app's src/enlarger.rs).
+craft-ai-client = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
+craft-ai-features = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
+craft-ai-native = { git = "https://github.com/storytold/craft-ai-integrations", rev = "248976d95166835f520c403d47405df4652968f5" }
 # Zstandard decoder (pure Rust, builds for wasm32 too): the editing copy an EPS carries of its art.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # vectorcraft-doc's CMYK TIFF reader and writer (src/cmyk.rs) still use `tiff`. `zune-jpeg` and

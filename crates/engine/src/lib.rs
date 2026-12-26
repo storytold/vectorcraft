@@ -442,6 +442,8 @@ pub struct Session {
     /// the target's oriented bounding box center and size: Action Studio records this as
     /// `originRel` instead of the artboard-space `origin`.
     pub(crate) rotate_pivot_rel: Option<[f64; 2]>,
+    /// The documents closed last ([`Session::closed_documents`]).
+    pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
     /// while running that step. The optional document UID identifies the departing undo group.
     pub(crate) batch_step_prefix: Option<Vec<(Option<u64>, journal::JournalEntry)>>,
@@ -502,6 +504,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What enlarges a small image for a trace that an Image Trace command makes itself, when its
+    /// settings ask for it. `None` without one, or while nobody is signed in to use it.
+    pub trace_enlarger: Option<std::sync::Arc<dyn cmd::TraceEnlarger>>,
     /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
     /// ([`cmd::CenterlineFound::hand_in`]).
     pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
@@ -800,6 +805,7 @@ pub use prefs::{
 };
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
+pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 #[cfg(test)]
 mod tests;

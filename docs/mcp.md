@@ -1136,6 +1136,23 @@ the suite) keep the agent to the folders you give it:
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
   its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
   Home screen's Recent Files list.
+- `file.reopenClosed {position?}` (File › Reopen Closed Document › Last Closed) opens the document closed last again, in
+  its old tab place with its view, its undo steps and the changes it had when it closed, saved or not, and takes it off
+  the list. `position` (1 to 5, 1 the newest) picks another document of the list, as `file.reopenClosed1` to
+  `file.reopenClosed5`, the submenu's other rows, do. It returns `{index, title}`. The list holds the 5 documents a person
+  closed last. Close All lists the front document first, and a document closed by a control request, a script, an action
+  or a plug-in is not listed. While a person's Close All or Quit waits for a file to be written, a control request's
+  `file.close` or `file.closeAll` counts as the person's, so what it closes is listed.
+  When the document's file is open in a tab already, that tab comes to the front and the reply is `document.activate`'s;
+  the closed one stays on the list when its contents are still kept and it had unsaved changes or the file has changed.
+  While the file is still being opened the reply is `null`. When the file has changed on disk since and the closed version
+  is still kept, a dialog asks which version to open and the reply is `{pending: "reopenClosed"}`. When the closed version
+  is no longer kept, the file opens as it is now. The kept documents share the undo history's memory limit with the open
+  ones and give way first: their undo steps go, then an unchanged document is read from its file again (the reply is
+  `document.open`'s), and past the limit an older one with unsaved changes can leave the list. `file.clearRecent`
+  empties the list, and quitting drops it. Under a read root, a closed document without a file or with one outside the
+  root is left out of `ui.menu.list`, and its row ends with `no such closed document`, as an empty one does. The positions
+  still count it. Without `position`, the command then opens the newest document that the client may read.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command. A font given to `text.setStyle`,
@@ -6046,7 +6063,8 @@ through `$`:
   across and down. Assigning an option, or `loadFromPreset(name)`, traces again with `imageTrace.make`, keeps the
   source image, the view, and the tracing's attributes (its note, tags and URL), and a value the tracing already has
   runs no command. `loadFromPreset(name)` runs no command only when the tracing's preset is `name` and its current
-  parameters equal that preset's. Preset names match without regard to letter case, and a built-in preset's name with
+  parameters equal that preset's. A preset that says nothing about AI Enlarge (`enlarge`) leaves the tracing's own
+  setting. Preset names match without regard to letter case, and a built-in preset's name with
   or without brackets, such as `Default` and `[Default]`, counts as the same preset. Assigning `viewRaster` or
   `viewVector` does not trace again: it runs `imageTrace.setView`. The `PluginItem`, `TracingObject`,
   `TracingOptions` and the tracing's `Tags` and `Tag` objects follow the new object, and a run traces again at most
@@ -10482,7 +10500,8 @@ already walks Image Trace. Short agent entry points:
   An Abutting trace with Fills (not Flat Logo) also holds a clip group named `Seam Fills` under its paths. For each
   color it holds one stroke along the edges where a filled path of that color meets a filled path drawn after it, in
   that color (a gradient path's stroke takes its gradient), with butt caps and round joins. The stroke is 1.5 image
-  pixels wide, VectorCraft's own width. On an image stretched more one way than another, the group holds each
+  pixels wide, VectorCraft's own width, and half as wide on an image that `enlarge` enlarged, with the lengths
+  below halved too. On an image stretched more one way than another, the group holds each
   stroke's outline in image pixels as a filled path instead; the outline covers 0.75 image pixels on each side of its
   edge. The group clips the strokes or outlines to the image's box within the box of the traced paths, and its
   bounds lie within that box. Where a shared edge ends at, or runs within 0.75 image pixels of, a

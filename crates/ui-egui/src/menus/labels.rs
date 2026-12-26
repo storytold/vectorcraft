@@ -96,6 +96,7 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         id if id.starts_with("file.openRecent") => recent_slot(app, id)
             .map(|p| std::path::Path::new(p).file_name().map_or(p.clone(), |f| f.to_string_lossy().to_string()))
             .unwrap_or_else(|| "—".into()),
+        id if crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).map_or("—", |closed| closed.title()).into(),
         id if id.starts_with(crate::panels::swatches::USER_SLOT) => {
             crate::panels::swatches::user_library(app, id).map_or_else(|| "—".into(), |l| l.name)
         }
@@ -187,6 +188,7 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
     ];
     SLOTS.iter().any(|s| id.starts_with(s))
         || saved_selection_slot(id).is_some()
+        || crate::closed_docs::is_slot(id)
         || matches!(
             id,
             "text.setStyle"

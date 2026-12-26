@@ -1289,6 +1289,133 @@ fn save_pressed_twice_during_a_save_runs_once_more() {
     assert!(!app.session.active().unwrap().is_dirty(), "{}", app.ui.status);
 }
 
+/// A person's Close All counts for a document that a saved step closes too, whichever came first: the document can be
+/// reopened. Once the person cancels it, the document closes for the step alone.
+#[test]
+fn a_persons_close_all_counts_beside_a_saved_steps_close() {
+    for (person_first, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        let saving = start_save(&mut app, A);
+        let mut waits = |by_person: bool| {
+            let r = if by_person { app.run("file.closeAll", json!({})) } else { app.replay("file.close", json!({"index": 0})) };
+            assert_eq!(r.unwrap(), json!({"pending": "saving"}));
+        };
+        waits(person_first);
+        waits(!person_first);
+        if cancel {
+            // The prompt is about the Close All first.
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
+        release(&mut app, &gate);
+        assert!(uids(&app).is_empty());
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        let kept = if cancel { vec![] } else { vec![saving] };
+        assert_eq!(listed, kept, "person first: {person_first}, canceled: {cancel}");
+    }
+}
+
+/// A document that nothing holds closes at once for a saved step, and it is listed when a person's Close All that waits
+/// for another one would close it too. Once the person cancels the Close All, the step's close is the step's.
+#[test]
+fn a_saved_steps_close_at_once_counts_as_a_waiting_close_alls() {
+    for cancel in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let free = app.session.active().unwrap().uid;
+        let saving = start_save(&mut app, A);
+        assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+        if cancel {
+            age(&mut app);
+            frame(&mut app);
+            press(&mut app, PromptChoice::Cancel);
+        }
+        let closed = app.replay("file.close", json!({"index": 0})).unwrap();
+        assert!(closed.get("pending").is_none(), "{closed}");
+        assert_eq!(uids(&app), [saving]);
+        release(&mut app, &gate);
+        let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+        assert_eq!(listed, if cancel { vec![] } else { vec![saving, free] }, "canceled: {cancel}");
+    }
+}
+
+/// A control request's Close All waits for the files and closes everything before a person's Close All goes on. The
+/// documents are listed as the person's.
+#[test]
+fn a_requests_close_all_counts_as_a_waiting_close_alls() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let free = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    gate.open();
+    crate::file_asks::as_automated(&mut app, true, |app| app.run("file.closeAll", json!({}))).unwrap();
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [saving, free]);
+}
+
+/// The document in front when a person asked for Close All is listed first, also when a saved step's close of it goes on
+/// before the Close All does.
+#[test]
+fn a_close_all_that_waits_lists_the_front_document_first() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let behind = app.session.active().unwrap().uid;
+    let front = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    assert_eq!(app.replay("file.close", json!({"index": 1})).unwrap(), json!({"pending": "saving"}));
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, behind]);
+}
+
+/// The document in front that the person closes on its own while their Close All waits is listed first too.
+#[test]
+fn a_close_beside_a_waiting_close_all_keeps_its_place() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    let saving = start_save(&mut app, A);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.active().unwrap().uid;
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.close", json!({"index": 1})).unwrap();
+    assert_eq!(uids(&app), [saving]);
+    release(&mut app, &gate);
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [front, saving]);
+}
+
+/// A document opened while a Close All waits counts as in front of the others, and each goes back to the place its tab
+/// had when they closed.
+#[test]
+fn a_close_all_that_waits_takes_the_tabs_as_they_are_when_it_goes_on() {
+    let gate = Gate::default();
+    let (mut app, _) = app(gate.clone());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let first = app.session.active().unwrap().uid;
+    let saving = start_save(&mut app, A);
+    assert_eq!(app.run("file.closeAll", json!({})).unwrap(), json!({"pending": "saving"}));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let opened = app.session.active().unwrap().uid;
+    app.run("document.move", json!({"from": 0, "to": 1})).unwrap();
+    assert_eq!(uids(&app), [saving, first, opened]);
+    release(&mut app, &gate);
+    assert!(uids(&app).is_empty());
+    let listed: Vec<_> = app.session.closed_documents().iter().map(|c| c.uid()).collect();
+    assert_eq!(listed, [opened, saving, first]);
+    for _ in 0..3 {
+        app.run("file.reopenClosed", json!({})).unwrap();
+    }
+    assert_eq!(uids(&app), [saving, first, opened]);
+}
+
 /// Cancel Save drops the save that waits, too, and the document can be saved again.
 #[test]
 fn cancel_save_drops_the_queued_save() {

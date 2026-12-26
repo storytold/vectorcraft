@@ -220,6 +220,7 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::file_asks::pump,
         crate::io::save::pump,
         crate::unsaved::pump,
+        crate::closed_docs::pump,
         super::safe_mode::pump,
         crate::updates_ui::pump,
         super::profile_mismatch::pump,
@@ -298,6 +299,8 @@ fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
         crate::workspaces::pump,
         crate::custom_toolbars::pump,
         super::command::pump,
+        // After every answer a file's questions wait for.
+        crate::closed_docs::forget_canceled,
     );
     // A drain's `ok` may open held dialogs: those join the records that stay.
     let mut kept = Vec::new();
