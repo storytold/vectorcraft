@@ -1994,6 +1994,7 @@ mod tests {
         for member in &members {
             super::super::collect_points_with(member, &d.symbol_boxes(), &mut on_members);
         }
+        assert!(!on_members.is_empty());
         assert!(on_members.iter().all(|p| h.apply(*p).is_some()), "every member is in front of the viewer");
         let kinds = [("an image", NodeKind::Image(Box::new(image))), ("an Intertwine group", NodeKind::Intertwine { children: members.to_vec() })];
         for (what, kind) in kinds {
