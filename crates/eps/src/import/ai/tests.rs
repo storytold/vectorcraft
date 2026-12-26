@@ -18081,6 +18081,21 @@ fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
     let red = square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false);
     assert_eq!(near.matches(&red).count(), 1, "the first step");
     let dotted = format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(-2.0, -2.0, 2.0, 2.0));
+    let defs_with = |shown: &str| {
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", commented(shown));
+        symbols(&symbol("Blend", &near.replacen(&red, &format!("{red}{mask}"), 1), 5))
+    };
+    // After a layer, instances of the symbol may be made already: the layers aren't read.
+    // Beside a page that is read in their place, the symbols aren't read either.
+    let after_layer = |shown: &str| {
+        let data = stream(&format!("{DOTS}{}{}%AI24_LargeCanvasScale: 10\n", defs_with(shown), layer(&dot())));
+        let beside = super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut Names::default(), |_| None);
+        (super::read(data.as_bytes(), false).map(|s| s.doc.symbols.len()), beside.is_some())
+    };
+    assert_eq!(after_layer(&dot()), (Ok(1), true));
+    let (layers, beside) = after_layer(&dotted);
+    let e = layers.err().unwrap_or_default();
+    assert!(e.contains("large canvas scale") && !beside, "{e}, {beside}");
     for (what, shown, declared, late, kept, drawn) in [
         ("a pattern", &dotted, 10, false, 0, false),
         ("a pattern, then the scale", &dotted, 10, true, 0, false),
@@ -18089,8 +18104,7 @@ fn the_steps_a_blend_in_a_symbol_becomes_hold_no_pattern() {
         ("a color, then the scale", &dot(), 10, true, 1, true),
         ("a color", &dot(), 1, false, 1, true),
     ] {
-        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n", commented(shown));
-        let defs = symbols(&symbol("Blend", &near.replacen(&red, &format!("{red}{mask}"), 1), 5));
+        let defs = defs_with(shown);
         let scale = format!("%AI24_LargeCanvasScale: {declared}\n");
         let (first, then) = if late { ("", scale.as_str()) } else { (scale.as_str(), "") };
         let data = stream(&format!("{DOTS}{defs}{then}{}", layer(&dot()))).replacen("%%EndComments", &format!("{first}%%EndComments"), 1);
