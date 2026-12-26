@@ -309,7 +309,9 @@ const TINT_STEPS: u32 = 16;
 /// [`Gradient::ink_tints`] to tell its tints apart by lightness.
 const MIN_INK_LIGHTNESS_SPAN: f64 = 1.0 / 255.0;
 /// Most stops on a gradient's curve that [`Gradient::ink_tints`] finds tints for.
-const MAX_INK_TINTS: usize = 4096;
+pub const MAX_INK_TINTS: usize = 4096;
+/// Most stops on the curve of a gradient that is written as an image in its inks ([`InkRamp`]).
+pub const MAX_INK_IMAGE_STOPS: usize = 65_536;
 /// How many even steps [`Gradient::ink_mixes`] checks the lightness of two stops' display RGB mix
 /// at, to tell whether it moves steadily from one stop's lightness to the other's.
 const INK_MIX_STEPS: u32 = 64;
@@ -853,13 +855,18 @@ impl Gradient {
     /// paper white's (a white or nearly white ink), so lightness does not tell its tints apart,
     /// and when the curve has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_tints(&self, ink: &Color, stop_tints: &[f32]) -> Option<Vec<(f32, f32, f32)>> {
+        self.ink_tints_within(ink, stop_tints, MAX_INK_TINTS)
+    }
+    /// [`Self::ink_tints`] of a curve of at most `most` stops.
+    /// The tint is exactly zero between two zero-tint stops or when the search's lower bound stays at zero.
+    pub fn ink_tints_within(&self, ink: &Color, stop_tints: &[f32], most: usize) -> Option<Vec<(f32, f32, f32)>> {
         use crate::libraries::srgb_to_oklab;
         let lightness = |c: &Color| srgb_to_oklab(c.to_rgb())[0];
         if lightness(&ink.tinted(0.0)) - lightness(ink) < MIN_INK_LIGHTNESS_SPAN {
             return None;
         }
-        let curve: Vec<_> = self.expanded_with_stops().take(MAX_INK_TINTS + 1).collect();
-        if curve.len() > MAX_INK_TINTS {
+        let curve: Vec<_> = self.expanded_with_stops().take(most.saturating_add(1)).collect();
+        if curve.len() > most {
             return None;
         }
         let tint = |want| {
@@ -872,7 +879,7 @@ impl Gradient {
                     hi = mid;
                 }
             }
-            (lo + hi) / 2.0
+            if lo == 0.0 { 0.0 } else { (lo + hi) / 2.0 }
         };
         Some(
             curve
@@ -880,6 +887,7 @@ impl Gradient {
                 .map(|(t, c, o, _, i, mix)| {
                     let tint = i.and_then(|i| stop_tints.get(i).copied()).unwrap_or_else(|| {
                         let want = match mix {
+                            Some((i, _)) if stop_tints.get(i..i + 2).is_some_and(|tints| tints == [0.0, 0.0]) => return 0.0,
                             Some((i, v)) if self.method == GradientMethod::Perceptual && self.stops[i].color != self.stops[i + 1].color => {
                                 srgb_to_oklab(perceptual_mix_display(&self.stops[i].color, &self.stops[i + 1].color, v))[0]
                             }
@@ -895,7 +903,11 @@ impl Gradient {
     /// Does the gradient's curve ([`Self::expanded`]) have at most [`MAX_INK_TINTS`] stops, so
     /// [`Self::ink_tints`] finds tints for it?
     pub fn fits_ink_tints(&self) -> bool {
-        self.expanded().nth(MAX_INK_TINTS).is_none()
+        self.curve_fits(MAX_INK_TINTS)
+    }
+    /// Does the gradient's curve ([`Self::expanded`]) have at most `most` stops?
+    pub fn curve_fits(&self, most: usize) -> bool {
+        self.expanded().nth(most).is_none()
     }
     /// A Perceptual gradient's curve ([`Self::expanded_stops`]) as mixes of its stops' inks:
     /// (offset, `i`, weight, opacity) at each stop on it, where the inks there are those of stop
@@ -909,8 +921,12 @@ impl Gradient {
     /// wheel (its colors between two stops are not mixes of the stops' inks), and when the curve
     /// has more than [`MAX_INK_TINTS`] stops ([`Self::fits_ink_tints`]).
     pub fn ink_mixes(&self) -> Option<Vec<(f32, usize, f32, f32)>> {
+        self.ink_mixes_within(MAX_INK_TINTS)
+    }
+    /// [`Self::ink_mixes`] of a curve of at most `most` stops.
+    pub fn ink_mixes_within(&self, most: usize) -> Option<Vec<(f32, usize, f32, f32)>> {
         use crate::libraries::srgb_to_oklab;
-        if self.method != GradientMethod::Perceptual || !self.fits_ink_tints() {
+        if self.method != GradientMethod::Perceptual || !self.curve_fits(most) {
             return None;
         }
         let lightness = |rgb: [f32; 3]| srgb_to_oklab(rgb)[0];
@@ -1940,22 +1956,54 @@ impl GradientPaint {
         fill: bool,
         inks: bool,
     ) -> impl Iterator<Item = [u8; N]> + use<N> {
-        let (kind, geom, dither) = (self.gradient.kind, self.resolve(bounds), fill && self.gradient.dither);
+        let dither = fill && self.gradient.dither;
+        self.positions(bounds, area, cols, rows, cells).map(move |(i, j, t)| {
+            let c = ramp.at(t);
+            std::array::from_fn(|k| {
+                let noise = if k + 1 < N && dither && !(inks && c[k] <= 0.0) { dither_noise(i, j, k as u32) } else { 0.0 };
+                level(c[k], noise)
+            })
+        })
+    }
+    /// The columns `cells[0]` and rows `cells[1]` of a `cols` × `rows` grid over `area`, row by row,
+    /// each cell with the offset at its center on the gradient placed on box `bounds`.
+    fn positions(
+        &self,
+        bounds: Rect,
+        area: Rect,
+        cols: u16,
+        rows: u16,
+        cells: [std::ops::Range<u16>; 2],
+    ) -> impl Iterator<Item = (u32, u32, f32)> + use<> {
+        let (kind, geom) = (self.gradient.kind, self.resolve(bounds));
         let spread = self.gradient.spreader();
         let (cw, ch) = (area.width() / f64::from(cols.max(1)), area.height() / f64::from(rows.max(1)));
         let (x0, y0) = (area.x0, area.y0);
         let [across, down] = cells.map(|r| u32::from(r.start)..u32::from(r.end));
         down.flat_map(move |j| across.clone().map(move |i| (i, j))).map(move |(i, j)| {
             let p = Point::new(x0 + (f64::from(i) + 0.5) * cw, y0 + (f64::from(j) + 0.5) * ch);
-            let c = ramp.at(spread(geom.param_at(kind, p)) as f32);
-            std::array::from_fn(|k| {
-                if k + 1 == N {
-                    return (c[k].clamp(0.0, 1.0) * 255.0).round() as u8;
-                }
-                let noise = if dither && !(inks && c[k] <= 0.0) { dither_noise(i, j, k as u32) } else { 0.0 };
-                (c[k].clamp(0.0, 1.0) * 255.0 + noise).round().clamp(0.0, 255.0) as u8
-            })
+            (i, j, spread(geom.param_at(kind, p)) as f32)
         })
+    }
+    /// The plates of [`Self::pixels`] for a gradient that prints the inks of `ramp`: a level of
+    /// each ink's tint for each cell of the grid, ink by ink within a cell, and a level of opacity
+    /// for each cell. Dithered and painting a fill (`fill`), each tint gets [`dither_noise`] of its
+    /// ink's own, and none where the ink's tint is 0, so noise prints no ink a cell doesn't have.
+    pub fn tint_pixels(&self, ramp: &InkRamp, bounds: Rect, area: Rect, cols: u16, rows: u16, fill: bool) -> (Vec<u8>, Vec<u8>) {
+        let dither = fill && self.gradient.dither;
+        let cells = usize::from(cols) * usize::from(rows);
+        let (mut tints, mut alpha) = (Vec::with_capacity(cells.saturating_mul(ramp.inks)), Vec::with_capacity(cells));
+        for (i, j, t) in self.positions(bounds, area, cols, rows, [0..cols, 0..rows]) {
+            // A ramp has a stop.
+            let (a, b, u) = ramp.stops.place(t).unwrap_or_default();
+            let [opacity] = ramp.stops.mix((a, b, u));
+            alpha.push(level(opacity, 0.0));
+            tints.extend(ramp.stop(a).iter().zip(ramp.stop(b)).zip(0..).map(|((a, b), ink)| {
+                let tint = a + (b - a) * u;
+                level(tint, if dither && tint > 0.0 { dither_noise(i, j, ink) } else { 0.0 })
+            }));
+        }
+        (tints, alpha)
     }
 }
 
@@ -1998,23 +2046,71 @@ impl<const N: usize> Ramp<N> {
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
-        let Some(&(t0, first)) = self.stops.first() else { return [0.0; N] };
+        self.place(t).map_or([0.0; N], |place| self.mix(place))
+    }
+
+    /// The color and opacity `u` of the way from stop `i` to stop `j`.
+    fn mix(&self, (i, j, u): (usize, usize, f32)) -> [f32; N] {
+        let (a, b) = (self.stops[i].1, self.stops[j].1);
+        if i == j { a } else { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * u) }
+    }
+
+    /// The indices of the two stops `t` lies between, and how far (0..1) it is from the first to
+    /// the second: the same stop twice past the ends. `None` without stops.
+    fn place(&self, t: f32) -> Option<(usize, usize, f32)> {
+        let &(t0, _) = self.stops.first()?;
         // Not after the first stop (or not a number): its colour.
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
-            return first;
+            return Some((0, 0, 0.0));
         }
         let span = self.ends.partition_point(|(end, _)| {
             #[cfg(test)]
             RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
             *end < t
         });
-        if let Some(&(_, i)) = self.ends.get(span) {
-            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
-            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
-            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-        }
-        self.stops.last().map_or([0.0; N], |s| s.1)
+        let last = self.stops.len() - 1;
+        Some(self.ends.get(span).map_or((last, last, 0.0), |&(_, i)| {
+            let (a, b) = (self.stops[i - 1].0, self.stops[i].0);
+            (i - 1, i, if b > a { (t - a) / (b - a) } else { 1.0 })
+        }))
     }
+}
+
+/// The tints of the inks a gradient prints, ready to be sampled pixel by pixel
+/// ([`GradientPaint::tint_pixels`]) for as many inks as it has: the tints and the opacity at each
+/// stop on its curve, mixed linearly between them as [`Ramp`] mixes colors.
+pub struct InkRamp {
+    /// The stops, each with its opacity.
+    stops: Ramp<1>,
+    /// `inks` tints a stop.
+    tints: Vec<f32>,
+    inks: usize,
+}
+
+impl InkRamp {
+    /// A ramp of `inks` inks through `stops`: (offset, a tint for each ink, opacity). `None` when a
+    /// stop has another number of tints, and without inks or stops.
+    pub fn new(inks: usize, stops: impl IntoIterator<Item = (f32, Vec<f32>, f32)>) -> Option<Self> {
+        let (mut places, mut tints) = (vec![], vec![]);
+        for (offset, stop, opacity) in stops {
+            if stop.len() != inks {
+                return None;
+            }
+            places.push((offset, [opacity]));
+            tints.extend(stop);
+        }
+        (!tints.is_empty()).then(|| Self { stops: Ramp::from_stops(places), tints, inks })
+    }
+
+    /// The tints of stop `i`.
+    fn stop(&self, i: usize) -> &[f32] {
+        self.tints.get(i * self.inks..(i + 1) * self.inks).unwrap_or_default()
+    }
+}
+
+/// `v` (0..1) as a level of 0 to 255, with `noise` in levels.
+fn level(v: f32, noise: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + noise).round().clamp(0.0, 255.0) as u8
 }
 
 /// Seed of [`dither_noise`]: fixed, so a dithered gradient draws and exports the same pixels on
