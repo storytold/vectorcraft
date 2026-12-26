@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use vectorcraft_doc::{ColorMode, Symbol};
 
@@ -28,27 +28,12 @@ pub(super) fn non_printing_in(n: &Node, non_printing: bool) -> bool {
     non_printing || !n.is_layer()
 }
 
-/// The layers of `doc` that its page doesn't draw ([`on_page`]), with all that is in them.
-pub(super) fn off_page(doc: &Document, non_printing: bool) -> HashSet<NodeId> {
-    fn walk(n: &Node, non_printing: bool, within: bool, out: &mut HashSet<NodeId>) {
-        let within = within || !on_page(n, non_printing);
-        if within {
-            out.insert(n.id);
-        }
-        let non_printing = non_printing_in(n, non_printing);
-        n.children().into_iter().flatten().for_each(|c| walk(c, non_printing, within, out));
-    }
-    let mut out = HashSet::new();
-    doc.layers.iter().for_each(|l| walk(l, non_printing, false, &mut out));
-    out
-}
-
 /// `doc` with the layers its page doesn't draw ([`on_page`]) hidden, when it has any: the template
 /// layers everywhere and, unless `non_printing`, the layers and sublayers that don't print. Only the
 /// branches that hold a hidden one are copied. On the heap: drawing the layers can read the files
 /// placed in them, which are drawn and compared in turn.
 #[inline(never)]
-fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
+pub(super) fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
     fn hidden(n: &Arc<Node>, non_printing: bool) -> Option<Arc<Node>> {
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
         if !on_page(n, non_printing) {

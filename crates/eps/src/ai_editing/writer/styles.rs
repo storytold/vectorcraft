@@ -2251,6 +2251,9 @@ impl Writer<'_> {
         // As in [`Self::image_effects_back`].
         if self.shortfalls == start.images.1 {
             self.image_left_out = start.images.0;
+            if !self.image_left_out {
+                self.warnings.retain(|w| w != super::images::IMAGE_DATA);
+            }
             self.effects_back(start.charges);
         }
         (self.state, self.gs) = start.state;

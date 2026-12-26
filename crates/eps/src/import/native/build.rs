@@ -1,6 +1,6 @@
 use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
-    comparison_samples, non_printing_in, off_page, on_page, pixels_compared,
+    comparison_samples, non_printing_in, on_page, pixels_compared, without_undrawn,
 };
 use super::mask_type::{MaskPlaces, MaskType, mask_frames, mask_type_made, masks_hold_type, masks_show_type, take_mask_type};
 use super::plan::{FlowedPathMatches, StoryReads, TypeNotes, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
@@ -374,13 +374,15 @@ fn left_out_of_comparisons(page: Page, mut restyled: Vec<Rect>, placeholders: Ve
 /// The boxes of what `doc`'s symbol instances and groups `ids` show, instances measured by their
 /// symbols' art and cut to the clipping objects round them ([`ai::ClipBoxes`]). One that is hidden or at
 /// 0% opacity, itself or by a layer or group round it, and an id the document doesn't have add none, nor
-/// does one on a layer that the page doesn't draw ([`off_page`]; `non_printing` as in [`Frame`]), so the
-/// other art there is compared.
+/// does a layer that the page doesn't draw, in a group too, or one on it ([`without_undrawn`];
+/// `non_printing` as in [`Frame`]), so the other art there is compared.
 fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rect> {
     if ids.is_empty() {
         return vec![];
     }
-    let (symbols, undrawn) = (doc.symbol_boxes(), off_page(doc, non_printing));
+    let drawn = without_undrawn(doc, non_printing);
+    let doc = drawn.as_deref().unwrap_or(doc);
+    let symbols = doc.symbol_boxes();
     let paths = doc.index_paths(ids.iter().copied());
     let mut clips = ai::ClipBoxes::new(doc);
     let shown = |id| {
@@ -388,7 +390,7 @@ fn instance_boxes(doc: &Document, ids: &[NodeId], non_printing: bool) -> Vec<Rec
         let n = doc.node_at(path).filter(|n| n.visible && n.opacity > 0.0)?;
         clips.cut(path, ai::shown_bounds(n, Some(&symbols))?)
     };
-    ids.iter().filter(|id| !undrawn.contains(id)).filter_map(shown).collect()
+    ids.iter().filter_map(shown).collect()
 }
 
 /// A single PDF page capped at the format's 14,400-unit limit, without user-space scaling.
@@ -4491,6 +4493,32 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+        }
+    }
+
+    /// The box of a group holds nothing of a sublayer in it that the page doesn't draw: a template layer.
+    /// The page can hold one that only has its Print option off.
+    #[test]
+    fn a_groups_box_leaves_out_a_template_sublayer() {
+        // GUARDS: a distant template sublayer hid a difference of the art between from the page check.
+        let far = Rect::new(80.0, 80.0, 90.0, 90.0);
+        for (is_template, prints, holds) in [(false, true, true), (false, false, true), (true, true, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let near = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let boxed = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(near), Default::default());
+            doc.symbols.push(Symbol { name: "Box".into(), art: Arc::new(boxed), dynamic: false });
+            let placed = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: Affine::IDENTITY });
+            let mut sublayer = Node::layer(doc.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(0));
+            let beside = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(far), Default::default());
+            sublayer.children_mut().unwrap().push(Arc::new(beside));
+            if let NodeKind::Layer { template, printable, .. } = &mut sublayer.kind {
+                (*template, *printable) = (is_template, prints);
+            }
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(placed), Arc::new(sublayer)]);
+            let id = group.id;
+            Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
+            let want = if holds { near.union(far) } else { near };
+            assert_eq!(super::instance_boxes(&doc, &[id], false), [want], "template: {is_template}, prints: {prints}");
         }
     }
 
