@@ -74,6 +74,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "text.useDocumentFonts",
     "text.documentFonts",
     "text.fontList",
+    "text.paste",
     "text.spelling.",
     // Language packs: downloads into, and removals from, the font store the Craft apps share.
     "proof.",
@@ -301,6 +302,7 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
 ];
 
@@ -400,17 +402,23 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
 
 /// Why panel `m` may not have command `id` run with `args` in answer to one of its events
 /// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
-/// plug-in may call it ([`denied`]), and `args` names no plug-in ([`names_plugin`]) and no file or
-/// folder ([`names_file`]), as for a filter's call ([`call`]).
+/// plug-in may call it with `args` ([`refuses`]), as for a filter's call ([`call`]).
 pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
     if !m.allows_call(id) {
         return Some("its manifest's `commandAllowlist` doesn't list it");
     }
     match super::find_command(id) {
         None => Some("no command has that id"),
-        Some(spec) if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) => Some("a plug-in may not call it"),
+        Some(spec) if refuses(spec, args) => Some("a plug-in may not call it"),
         Some(_) => None,
     }
+}
+
+/// May a plug-in not call `spec` with `args`: never ([`denied`]), or because `args` name a plug-in
+/// ([`names_plugin`]) or a file or folder ([`names_file`]), or change a library of the app, as the
+/// `library.` commands do ([`super::library::writes_library`])?
+fn refuses(spec: &CommandSpec, args: &Value) -> bool {
+    denied(spec).is_some() || names_plugin(spec.id, args) || names_file(spec.id, args) || super::library::writes_library(spec.id, args)
 }
 
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
@@ -515,10 +523,10 @@ impl Calls {
 }
 
 /// Makes plug-in call `id` with `args` in `s` → its result, or why it didn't run or failed. A
-/// command a plug-in may never call ([`denied`]), one whose args name a plug-in, one that changes
-/// which documents are open or active or ends the run's edit, and one that changes the document for
-/// a plug-in without `doc.write` are refused, and so is every call of a plug-in without `doc.read`:
-/// a command's result describes the document.
+/// command a plug-in may not call with these args ([`refuses`]), one that changes which documents
+/// are open or active or ends the run's edit, and one that changes the document for a plug-in
+/// without `doc.write` are refused, and so is every call of a plug-in without `doc.read`: a
+/// command's result describes the document.
 pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std::result::Result<Value, CallFailure> {
     let refused = || CallFailure { code: CALL_DENIED_COMMAND, why: EngineError::Other("a plug-in may not call this command".into()).to_string() };
     if !run.may_read {
@@ -527,7 +535,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(id, args) || names_file(id, args) {
+    if refuses(spec, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -741,6 +749,7 @@ pub(crate) struct Saved {
     untitled_counter: u32,
     explicit_undo_group: Option<Option<String>>,
     prefs: crate::Prefs,
+    deleted_export_presets: std::collections::BTreeSet<String>,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
     gradient_mid: Option<(usize, super::gradient::StopOwner)>,
@@ -772,6 +781,7 @@ impl Saved {
             untitled_counter: s.untitled_counter,
             explicit_undo_group: s.explicit_undo_group.clone(),
             prefs: s.prefs.clone(),
+            deleted_export_presets: s.deleted_export_presets.clone(),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
             gradient_mid: s.gradient_mid,
@@ -805,6 +815,7 @@ impl Saved {
             vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
         }
         s.prefs = self.prefs;
+        s.deleted_export_presets = self.deleted_export_presets;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
         s.gradient_mid = self.gradient_mid;
@@ -851,8 +862,11 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "text.paste",
             "object.repeater.tool",
             "prefs.set",
+            "select.clearSizeReference",
+            "select.markSizeReference",
             "stroke.arrowheads.list",
         ] {
             let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };
@@ -1032,6 +1046,26 @@ mod tests {
         assert!(names_file("stroke.set", &json!({"options": {"endArrow": {"Custom": {"path": "/tmp/x"}}}})));
         assert!(names_file("stroke.set", &json!({"endArrow": [{"Custom": {"path": "/tmp/x"}}]})));
         assert!(names_file("object.move", &json!({"endArrow": {"Custom": {"path": "/tmp/x"}}})));
+    }
+
+    /// A plug-in may make swatches with `swatch.new`, but not put them in a library: every value of
+    /// `addToLibrary` and `newLibrary` that asks for one, or that the command refuses, is refused.
+    #[test]
+    fn a_plugin_makes_swatches_but_changes_no_library() {
+        use serde_json::json;
+        let Some(spec) = crate::cmd::find_command("swatch.new") else { panic!("no command swatch.new") };
+        for args in [
+            json!({"color": "#336699", "addToLibrary": true}),
+            json!({"color": "#336699", "addToLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": ""}),
+            json!({"color": "#336699", "addToLibrary": 1}),
+        ] {
+            assert!(refuses(spec, &args), "{args}");
+        }
+        for args in [json!({"color": "#336699"}), json!({"color": "#336699", "addToLibrary": false, "newLibrary": null})] {
+            assert!(!refuses(spec, &args), "{args}");
+        }
     }
 
     /// A file key under deep nesting is found, and the walk doesn't recurse.

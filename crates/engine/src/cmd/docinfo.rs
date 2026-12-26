@@ -11,6 +11,10 @@ use vectorcraft_text::embed::Embedding;
 
 use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, has_selection, str_param, targets};
 
+mod held_gradients;
+
+use held_gradients::HeldGradients;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -18,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Document Info",
             ["Window", "Document Info"],
             None,
-            "{selectionOnly?, category?: document|objects|graphicStyles|brushes|spotColors|patterns|gradients|symbols|fonts|fontDetails|linkedImages|embeddedImages|repeats (only that one in sections and the text), pathArea?: bool (default true; false skips the paths' area pass, as a category other than objects does), format?: \"text\" (→ {text}: the report Document Info › Save… and Package write)} → {document: {…, units (English), unitId: the units' Preferences › Units id (points, millimeters, feetInches, …), rasterEffectsPpi, transparency: {gridSize: small|medium|large, gridColors: [#rrggbb, #rrggbb], gridColorsName (a preset's name or Custom), simulatePaper, flattenerPreset} (File › Document Setup's transparency settings, which the document category lists), selectedArtboards: [{index, name, width, height, x, y}] (while the Artboard tool is the current tool, the artboards it has selected, in the document's units, x and y those of the top-left corner from the ruler origin of its active artboard, which the document category lists after the artboards; else empty)}, objects: {paths, compoundPaths, groups, …}, pathLength: pt (the paths' total length, compound paths' included, guides left out), pathArea: pt² (the paths' total area, compound paths' included, guides left out; null unless the request covers the Objects category (no category, or objects) and pathArea? is not false: the area pass normalizes every closed path's geometry, so a caller showing another category can skip it), fonts (the type in opacity masks and in the art of symbols and patterns included; with selectionOnly: the selected type's), fontUses: [{font, type: truetype|opentype|unknown, uses}] (each font of fonts, in order: truetype or opentype by the outlines (glyf, or CFF or CFF2) of the face its type is drawn in, unknown for a font not installed in the family and style it names; uses: the text objects set in it, each once however many of its runs use the font, the type in a mask or in a symbol's or pattern's art once however many objects show it; the fonts category's rows give them as `TrueType; 2 uses`), fontDetails: [{font, match: exact|style|missingWithFallback|missing, family, style, file, embedding: allowed|editing|previewPrint|forbidden|null}] (each font of fonts, in order: how it was found, the face shown (null when none), that face's file name (null for a built-in face) and what its license allows), images, imageObjects: [{name, width, height, linked, file, format, effectivePpi, memoryBytes, storedBytes}] (the image objects in the order Linked Images and Embedded Images list them; file: what a linked image's row shows, null for an embedded one; format: a linked image's file format by its extension, else the format of the pixels the document holds, null when unknown; effectivePpi: [x, y] pixels per inch at the size it is placed at, a distorted image measured at its middle, null when it has no area; memoryBytes: for an embedded image width × height × 4, the bytes of the 8-bit RGBA pixels it is drawn from, else null; storedBytes: for an embedded image the bytes of the encoded image the document holds, else null; a Linked Images row gives the format, the size, the resolution and the file (`PNG; 1200 × 800 px; 150 ppi — /art/photo.png`), an Embedded Images row the format, the size and the memory (`PNG; 1200 × 800 px; estimated memory 3.7 MiB`)), swatches, graphicStyleNames (with selectionOnly: the styles the selected objects are linked to), brushNames (the brushes the art's drawn strokes use, each once; with selectionOnly: those the selected objects' strokes use), brushes: [{name, type: calligraphic|scatter|art|pattern|bristle|null}] (those brushes with their types; null: not in the Brushes panel), panelBrushNames (the Brushes panel's brushes), repeatObjects: [{id, name, type: radial|grid|mirror, instances, rows?, cols?}] (the Repeat objects, those in groups and other repeats included; with selectionOnly: those in the selection), spotObjects: [{id, name, spotColors}] (the objects filled or stroked with a spot color swatch, as a solid color or in the stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a stop above opacity 0 over a stretch of some width), at a tint above 0, and grayscale images colorized with one, each once, by the rules patternObjects follows, with the spot colors they use; Registration and process colors are not spot colors; objects.spots counts them), spotColorNames and spotColors (the spot colors those objects use), patternObjects: [{id, name, patterns}] (the objects filled or stroked with a pattern, each once, those in groups and type whose drawn characters use one included, hidden fills and strokes, fills and strokes at an opacity of 0, strokes with no width, guides, compound path members' own fills and strokes, images' fills and strokes without a shape and characters that draw nothing left out, with the patterns they use, which objects.patterns counts; with selectionOnly: those in the selection), patternNames (the patterns those objects use), gradientObjects: [{id, name, gradients, kinds}] (the objects filled or stroked with a gradient, by the same rules, with the gradients they use: a linked gradient swatch's name, else its kind's name, such as Linear gradient; kinds gives each one's kind, linear|radial|conic|diamond|freeform, when it is named by its kind, else null; objects.gradients counts them), gradientNames (the gradients those objects use), …, sections: [{id, title, rows: [[label, value]]}] (the panel's categories; fontDetails: each font's file and whether its license lets it be embedded)}. An image linked to a file outside the automation read roots has link null, and its Linked Images row names the file alone. brushNames, brushes, spotObjects, patternObjects and gradientObjects leave out hidden objects, objects at an opacity of 0 and the objects inside a hidden group or layer or one at an opacity of 0 (with selectionOnly too), their characters' paints and colorized images included; objects still counts them as paths, groups and the other kinds",
+            "{selectionOnly?, category?: document|objects|graphicStyles|brushes|spotColors|patterns|gradients|symbols|fonts|fontDetails|linkedImages|embeddedImages|repeats (only that one in sections and the text), pathArea?: bool (default true; false skips the paths' area pass, as a category other than objects does), format?: \"text\" (→ {text}: the report Document Info › Save… and Package write)} → {document: {…, units (English), unitId: the units' Preferences › Units id (points, millimeters, feetInches, …), rasterEffectsPpi, transparency: {gridSize: small|medium|large, gridColors: [#rrggbb, #rrggbb], gridColorsName (a preset's name or Custom), simulatePaper, flattenerPreset} (File › Document Setup's transparency settings, which the document category lists), selectedArtboards: [{index, name, width, height, x, y}] (while the Artboard tool is the current tool, the artboards it has selected, in the document's units, x and y those of the top-left corner from the ruler origin of its active artboard, which the document category lists after the artboards; else empty)}, objects: {paths, compoundPaths, groups, …}, pathLength: pt (the paths' total length, compound paths' included, guides left out), pathArea: pt² (the paths' total area, compound paths' included, guides left out; null unless the request covers the Objects category (no category, or objects) and pathArea? is not false: the area pass normalizes every closed path's geometry, so a caller showing another category can skip it), fonts (the type in opacity masks and in the art of symbols and patterns included; with selectionOnly: the selected type's), fontUses: [{font, type: truetype|opentype|unknown, uses}] (each font of fonts, in order: truetype or opentype by the outlines (glyf, or CFF or CFF2) of the face its type is drawn in, unknown for a font not installed in the family and style it names; uses: the text objects set in it, each once however many of its runs use the font, the type in a mask or in a symbol's or pattern's art once however many objects show it; the fonts category's rows give them as `TrueType; 2 uses`), fontDetails: [{font, match: exact|style|missingWithFallback|missing, family, style, file, embedding: allowed|editing|previewPrint|forbidden|null}] (each font of fonts, in order: how it was found, the face shown (null when none), that face's file name (null for a built-in face) and what its license allows), images, imageObjects: [{name, width, height, linked, file, format, effectivePpi, memoryBytes, storedBytes}] (the image objects in the order Linked Images and Embedded Images list them; file: what a linked image's row shows, null for an embedded one; format: a linked image's file format by its extension, else the format of the pixels the document holds, null when unknown; effectivePpi: [x, y] pixels per inch at the size it is placed at, a distorted image measured at its middle, null when it has no area; memoryBytes: for an embedded image width × height × 4, the bytes of the 8-bit RGBA pixels it is drawn from, else null; storedBytes: for an embedded image the bytes of the encoded image the document holds, else null; a Linked Images row gives the format, the size, the resolution and the file (`PNG; 1200 × 800 px; 150 ppi — /art/photo.png`), an Embedded Images row the format, the size and the memory (`PNG; 1200 × 800 px; estimated memory 3.7 MiB`)), swatches, graphicStyleNames (with selectionOnly: the styles the selected objects are linked to), brushNames (the brushes the art's drawn strokes use, each once; with selectionOnly: those the selected objects' strokes use), brushes: [{name, type: calligraphic|scatter|art|pattern|bristle|null}] (those brushes with their types; null: not in the Brushes panel), panelBrushNames (the Brushes panel's brushes), repeatObjects: [{id, name, type: radial|grid|mirror, instances, rows?, cols?}] (the Repeat objects, those in groups and other repeats included; with selectionOnly: those in the selection), spotObjects: [{id, name, spotColors}] (the objects filled or stroked with a spot color swatch, as a solid color or in the stops of a gradient that color a part of it above opacity 0 (a stop at opacity 0 counts only where it mixes with a stop above opacity 0 over a stretch of some width), at a tint above 0, and grayscale images colorized with one, each once, by the rules patternObjects follows, with the spot colors they use; Registration and process colors are not spot colors; objects.spots counts them), spotColorNames and spotColors (the spot colors those objects use), patternObjects: [{id, name, patterns}] (the objects filled or stroked with a pattern, each once, those in groups and type whose drawn characters use one included, hidden fills and strokes, fills and strokes at an opacity of 0, strokes with no width, guides, compound path members' own fills and strokes, images' fills and strokes without a shape and characters that draw nothing left out, with the patterns they use, which objects.patterns counts; with selectionOnly: those in the selection), patternNames (the patterns those objects use), gradientObjects: [{id, name, gradients, kinds}] (the objects filled or stroked with a gradient, by the same rules, a gradient that draws nothing left out (a freeform gradient with points of its own, all at an opacity of 0, or any other gradient with stops of which none colors a part of it above opacity 0; one with neither points nor stops is listed), and the objects that contain such a gradient in their opacity mask, unless the mask is disabled, or in the art of a symbol they show, as an instance or inline in type, nested symbols included and each instance with its own changes to the art, except masks and symbols that do not draw (inside a compound path or compound shape, on a clipping path without paint or on a Repeater's boundary) and the fills and strokes of symbol art a Repeater paints in a sampled color, whose opacity masks and inline graphics still count; gradient meshes and the gradients that effects draw are not listed; with the gradients they use: a linked gradient swatch's name, else its kind's name, such as Linear gradient; kinds gives each one's kind, linear|radial|conic|diamond|freeform, when it is named by its kind, else null; objects.gradients counts them), gradientNames (the gradients those objects use), …, sections: [{id, title, rows: [[label, value]]}] (the panel's categories; fontDetails: each font's file and whether its license lets it be embedded)}. An image linked to a file outside the automation read roots has link null, and its Linked Images row names the file alone. brushNames, brushes, spotObjects, patternObjects and gradientObjects leave out hidden objects, objects at an opacity of 0 and the objects inside a hidden group or layer or one at an opacity of 0 (with selectionOnly too), their characters' paints and colorized images included; objects still counts them as paths, groups and the other kinds",
             has_doc,
             info
         ),
@@ -511,26 +515,35 @@ fn pattern_label(p: &Paint) -> Option<String> {
     }
 }
 
-/// The gradient paint `p` uses: the name of the gradient swatch it is linked to, else its kind
-/// ("Linear gradient", "Radial gradient" or "Freeform gradient").
+/// The gradient of paint `p`, unless it is clear all over: a freeform gradient with points of its
+/// own whose points are all at an opacity of 0, or any other gradient with stops of which none
+/// colors a part that draws ([`vectorcraft_color::Gradient::drawn_stops`]).
+fn drawn_gradient(p: &Paint) -> Option<&vectorcraft_color::GradientPaint> {
+    let Paint::Gradient(g) = p else { return None };
+    let own_points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
+    let draws = match own_points {
+        Some(f) => f.points.iter().any(|p| p.opacity > 0.0),
+        None => g.gradient.stops.is_empty() || g.gradient.drawn_stops().contains(&true),
+    };
+    draws.then_some(&**g)
+}
+
+/// The gradient paint `p` draws ([`drawn_gradient`]): the name of the gradient swatch it is linked
+/// to, else its kind ("Linear gradient", "Radial gradient" or "Freeform gradient").
 fn gradient_label(p: &Paint) -> Option<String> {
-    match p {
-        Paint::Gradient(g) => Some(g.swatch.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} gradient", g.gradient.kind.label()))),
-        _ => None,
-    }
+    let g = drawn_gradient(p)?;
+    Some(g.swatch.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| format!("{} gradient", g.gradient.kind.label())))
 }
 
 /// Where [`gradient_label`]'s name for gradient paint `p` comes from: `swatch:<name>` for a
 /// gradient linked to a swatch, else `kind:<kind>` (`linear`, `radial`, `conic`, `diamond` or
 /// `freeform`). The two prefixes keep a swatch's name apart from a kind's name it reads like.
 fn gradient_source(p: &Paint) -> Option<String> {
-    match p {
-        Paint::Gradient(g) => Some(match g.swatch.as_deref().filter(|s| !s.is_empty()) {
-            Some(swatch) => format!("swatch:{swatch}"),
-            None => format!("kind:{}", g.gradient.kind.label().to_ascii_lowercase()),
-        }),
-        _ => None,
-    }
+    let g = drawn_gradient(p)?;
+    Some(match g.swatch.as_deref().filter(|s| !s.is_empty()) {
+        Some(swatch) => format!("swatch:{swatch}"),
+        None => format!("kind:{}", g.gradient.kind.label().to_ascii_lowercase()),
+    })
 }
 
 /// For each of `names` (an object's [`gradient_label`]s), the kind it names when only a kind
@@ -600,7 +613,7 @@ fn spot_labels(spots: &HashSet<&str>, p: &Paint) -> Vec<String> {
 /// graphics' bounds resolved from `d`'s symbols, as the renderer lays it out.
 fn painted_runs<'a>(d: &Document, spots: &HashSet<&str>, n: &'a Node) -> Option<(&'a vectorcraft_doc::TextObject, BTreeSet<usize>)> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    let is_listed = |p: &Paint| matches!(p, Paint::Pattern { .. } | Paint::Gradient(_)) || !spot_labels(spots, p).is_empty();
+    let is_listed = |p: &Paint| matches!(p, Paint::Pattern { .. }) || drawn_gradient(p).is_some() || !spot_labels(spots, p).is_empty();
     let own = n.appearance.items.iter().any(|i| match i {
         vectorcraft_doc::AppearanceItem::Fill(f) => is_listed(&f.paint),
         vectorcraft_doc::AppearanceItem::Stroke(s) => is_listed(&s.paint),
@@ -876,6 +889,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
             members.extend(children.iter().map(|c| std::ptr::from_ref(&**c)));
         }
     });
+    let mut held_gradients = HeldGradients::new(d, &spot_swatches, &members);
     // The members of the compound paths that the roots contain. Only these leave their area to the compound.
     let mut compound_members: HashSet<*const Node> = HashSet::new();
     for (r, _) in roots.iter().filter(|_| want_area) {
@@ -941,7 +955,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                     Some("images")
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    symbols.insert(symbol.clone());
+                    symbols.insert(d.base_symbol(symbol).to_string());
                     Some("symbolInstances")
                 }
                 NodeKind::Blend { .. } => Some("blends"),
@@ -956,8 +970,12 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The spot colors, the patterns and the gradients this object paints, each once, and where each gradient comes from;
             // none when it does not draw.
-            let [used_spots, used_patterns, used_gradients, used_sources] =
+            let [used_spots, used_patterns, mut used_gradients, mut used_sources] =
                 if drawn { object_paints(d, &spot_swatches, &members, n) } else { Default::default() };
+            // Gradient Objects also gives the gradients the object contains in its opacity mask and in the symbols it shows.
+            if drawn {
+                held_gradients.add_to(n, &mut used_gradients, &mut used_sources);
+            }
             // Objects counts the objects that Spot Color Objects, Pattern Objects and Gradient Objects list.
             if !used_spots.is_empty() {
                 let name = n.display_name();
@@ -2250,6 +2268,72 @@ mod tests {
         let text = s.execute("document.info", &json!({"category": "spotColors", "format": "text"})).unwrap()["text"].as_str().unwrap().to_string();
         assert!(text.contains("\nSPOT COLOR OBJECTS\nRamp: Ink, Near\nType: Ink\n"), "{text}");
         assert!(!["Far", "Edge", "Seam"].iter().any(|n| text.contains(n)), "{text}");
+    }
+
+    /// Gradient Objects leaves out a gradient whose stops are all at an opacity of 0, linked to a
+    /// swatch or not, as a fill, a stroke or the fill of type, with and without Selection Only. The
+    /// object stays listed for another gradient that draws, and so does one whose gradient has a stop
+    /// above an opacity of 0. A freeform gradient follows its own points when it has them, and one
+    /// without points or stops (it paints black) stays listed. Objects counts the listed objects.
+    #[test]
+    fn gradient_objects_skip_gradients_with_only_clear_stops() {
+        use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let stop = |offset: f64, opacity: f64| json!({"offset": offset, "color": "#000", "opacity": opacity});
+        let ramp = |kind: &str, first: f64, last: f64| json!({"kind": kind, "stops": [stop(0.0, first), stop(1.0, last)]});
+        s.execute("swatch.new", &json!({"name": "Glass", "gradient": ramp("linear", 0.0, 0.0)})).unwrap();
+        let mut square = |x: f64, name: &str| {
+            let id = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()["id"].clone();
+            s.execute("layer.setProps", &json!({"id": id, "name": name})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id], "none": true})).unwrap();
+            id
+        };
+        let [glass, free, both, fade] = [(0.0, "Glass"), (20.0, "Free"), (40.0, "Both"), (60.0, "Fade")].map(|(x, name)| square(x, name));
+        let [bare, dots, clear_dots] = [(80.0, "Bare"), (100.0, "Dots"), (120.0, "Clear Dots")].map(|(x, name)| square(x, name));
+        s.execute("paint.setFill", &json!({"ids": [glass], "swatch": "Glass"})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [free], "gradient": ramp("freeform", 0.0, 0.0)})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [both], "gradient": ramp("linear", 0.0, 0.0)})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [both], "gradient": ramp("radial", 1.0, 1.0)})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [fade], "gradient": ramp("linear", 1.0, 0.0)})).unwrap();
+        let clear_type = s.execute("text.create", &json!({"x": 0, "y": 200, "text": "Hi"})).unwrap()["id"].clone();
+        s.execute("paint.setFill", &json!({"ids": [clear_type], "swatch": "Glass"})).unwrap();
+        // Freeform gradients without stops, and with a point whose opacity differs from the stops'.
+        let freeform = |stops: &[f32], point: Option<f32>| {
+            let stop = |&opacity: &f32| GradientStop { opacity, ..GradientStop::new(0.0, Color::BLACK) };
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, stops.iter().map(stop).collect()));
+            g.freeform = point.map(|opacity| Freeform {
+                points: vec![FreeformPoint { opacity, ..FreeformPoint::new(craft_geom::Point::ZERO, Color::BLACK) }],
+                ..Default::default()
+            });
+            Paint::Gradient(Box::new(g))
+        };
+        s.edit("freeform fills", |d, _| {
+            for (id, paint) in [(&bare, freeform(&[], None)), (&dots, freeform(&[0.0], Some(1.0))), (&clear_dots, freeform(&[1.0], Some(0.0)))] {
+                d.node_mut(NodeId(id.as_u64().unwrap())).unwrap().appearance.set_fill(paint);
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [glass, free, both, fade, bare, dots, clear_dots, clear_type]})).unwrap();
+        for selection_only in [false, true] {
+            let i = s.execute("document.info", &json!({"selectionOnly": selection_only, "category": "gradients"})).unwrap();
+            assert_eq!(
+                i["gradientObjects"],
+                json!([
+                    {"id": both, "name": "Both", "gradients": ["Radial gradient"], "kinds": ["radial"]},
+                    {"id": fade, "name": "Fade", "gradients": ["Linear gradient"], "kinds": ["linear"]},
+                    {"id": bare, "name": "Bare", "gradients": ["Freeform gradient"], "kinds": ["freeform"]},
+                    {"id": dots, "name": "Dots", "gradients": ["Freeform gradient"], "kinds": ["freeform"]},
+                ]),
+                "selectionOnly {selection_only}"
+            );
+            assert_eq!(i["gradientNames"], json!(["Freeform gradient", "Linear gradient", "Radial gradient"]), "selectionOnly {selection_only}");
+            assert_eq!(i["objects"]["gradients"].as_u64(), Some(4), "selectionOnly {selection_only}: {}", i["objects"]);
+            let rows =
+                json!([["Both", "Radial gradient"], ["Fade", "Linear gradient"], ["Bare", "Freeform gradient"], ["Dots", "Freeform gradient"]]);
+            assert_eq!(i["sections"][0]["rows"], rows, "selectionOnly {selection_only}");
+        }
     }
 
     /// Brushes, Spot Color Objects, Pattern Objects and Gradient Objects leave out a hidden object,

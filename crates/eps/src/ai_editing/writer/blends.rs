@@ -1,7 +1,7 @@
 //! Blends: a live blend as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader, `blend.rs`
 //! and `read/containers.rs`' `end_blend`).
 //!
-//! The blend's own art on `%_` lines: `0 Ae` (not in version 14 data), a group of its key objects, each with an
+//! The blend's own art on `%_` lines: `0 Ae` (not in an older version's data), a group of its key objects, each with an
 //! `/ArtDictionary` naming it a key (`ShapeBlendPathType` `K`) and its id (`ShapeBlendPathID`, a
 //! letter or digit), and its spine as an unpainted path named the spine (`S`), written only when the
 //! blend has a spine of its own; then its steps drawn, a group on plain lines; then `0 Ae`,
@@ -17,6 +17,9 @@
 //! it and the key before it. The reader reads words 1, 2 (for Specified Distance), 5 (0, or 8 or
 //! more), 10 and the keys' ids; the others are written as the record's form has them.
 //!
+//! A key object that is type, and a step of type, is a text object naming a story of its own in the
+//! text document, as type anywhere on the layers is.
+//!
 //! Each blend is checked with the reader's own reading ([`crate::import::blend_reads`]) before it is
 //! written: one the reader would read with other settings is written as its steps.
 
@@ -28,12 +31,14 @@ use craft_geom::{FillRule, PathData};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::blend::{blend_matches, blend_spine, blend_steps, blend_steps_settled, pin_spine};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject};
 
-use super::{MAX_NEST, Writer, Xy, clip_path, hide};
-use crate::import::{BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, blend_reads};
+use super::{MAX_NEST, Writer, Xy, clip_path, hide, paint_objects_in, texts};
+use crate::import::{
+    BLEND_PLUGIN, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_TYPED_BLENDS, blend_reads, texts_in, type_as_read, wrapped_around,
+};
 
-pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than paths, compound paths and groups, of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
+pub(in crate::ai_editing) const BLENDS: &str = "blends with easing, a color shift, start points of their own, Fill to Stroke as Rings, or Blend Stroke Edges, blends that keep contour starts other than the ones the keys match best, blends with effects, an appearance or an opacity mask of their own, blends of objects other than type, paths, compound paths and groups, of type that is threaded, Dynamic Text, scaled by two factors, in a Lab color, painted with a pattern, with attributes the editing copy leaves out or that it holds as outlines, of area type in a document with text wrap options, blends of type with text wrap options or in a group with them in a document with area type, blends of type past 256 or past 1,000 text objects in their key objects, blends of clipping groups whose clipping object is hidden or isn't a path or compound path, of more than 62 key objects, of hidden key objects, of key objects that hold a blend, of key objects with geometry or Pathfinder effects or a group's own fills and strokes, or of key objects the editing copy would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with transparency or effects of their own, effects or opacity masks), blends where one key object has a fill or stroke of no paint or a stroke of no width and another has one that draws, blends inside objects with geometry or Pathfinder effects or a group's own fills and strokes, blends whose spine has more than one part, blends whose step count is close to where rounding changes it, blends that would open with other settings or not as they are drawn, blends in opacity masks, pattern tiles, symbols and art cut to a clipping object or nested eight levels deep in art written in place of other objects (symbol instances, live objects, brushed strokes), blends whose art would pass the most objects the reader reads, and every blend on a large canvas are written as their steps in the editing data for other apps";
 
 /// How far (pt) the lengths a blend counts its steps from may move when written (coordinates are
 /// written to 4 decimals and read back through art space) without changing a count.
@@ -62,6 +67,8 @@ pub(super) struct LiveBlend {
     spine: Option<PathData>,
     record: Vec<u8>,
     steps: Vec<Arc<Node>>,
+    /// The anchors of the steps between the keys.
+    copies: usize,
 }
 
 impl Writer<'_> {
@@ -90,6 +97,33 @@ impl Writer<'_> {
         if keys.len() < 2 || keys.len() > IDS.len().min(MAX_BLEND_KEYS) || !keys.iter().all(|k| k.visible && plain_key(k)) {
             return None;
         }
+        let mut texts = vec![];
+        keys.iter().for_each(|k| texts_in(k, &mut texts));
+        let (blends, slots) = self.typed_blends;
+        if !texts.is_empty() && (blends >= MAX_TYPED_BLENDS || slots.saturating_add(texts.len()) > MAX_KEY_SLOTS) {
+            return None;
+        }
+        // The reader doesn't wait for the type of a blend in a graph.
+        if !texts.is_empty() && self.in_graph {
+            return None;
+        }
+        // The reader wraps the area type of the steps around the wrap objects above it, which the
+        // steps of a live blend don't.
+        if texts.iter().any(|t| matches!(t.kind, TextKind::Area { .. })) && self.has_text_wrap() {
+            return None;
+        }
+        // The reader keeps the drawn steps of a blend of type that area type wraps around.
+        if !texts.is_empty() && self.is_wrapped_around(n.id) {
+            return None;
+        }
+        if !keys.iter().all(|k| self.type_reads_back(k)) {
+            return None;
+        }
+        // The key objects with their type as the reader makes it, which is what it lays the steps
+        // out from.
+        let given = keys;
+        let keys: Vec<Arc<Node>> = given.iter().map(type_as_read).collect();
+        let keys = &keys;
         // A fill or stroke the editing copy leaves out is read back as none at all, and the steps
         // blend from it to another key's otherwise.
         if left_out_against_drawn(keys) {
@@ -147,11 +181,18 @@ impl Writer<'_> {
         }
         let ids: Vec<String> = IDS.iter().take(keys.len()).map(|c| char::from(*c).to_string()).collect();
         let record = self.record(keys, &written)?;
-        let steps: Vec<Arc<Node>> = vectorcraft_effects::expand_live_deep(Some(self.doc), n).children().cloned().unwrap_or_default();
+        // Without room for the anchors of its steps, the blend is written as its keys.
+        let doc = self.doc;
+        let (art, copies) = self.expanded_in_room(|| vectorcraft_effects::expand_live_deep(Some(doc), n), |art| art);
+        let copies = copies.ok()?;
+        let mut steps: Vec<Arc<Node>> = art.children().cloned().unwrap_or_default();
         // Between a group and an object it doesn't blend with member by member (a clipping group and
-        // a path), a step can be a copy of the group painted with fills and strokes of its own. A
-        // group is written without them, so the steps drawn would lack that paint.
-        if steps.iter().any(|s| holds_painted_group(s)) {
+        // a path), a step can be a copy of the group painted with fills and strokes of its own. They
+        // are written as art among the members of the group, so the reader compares the steps with
+        // that art.
+        let paint = steps.iter().map(|s| paint_objects_in(self.doc, s)).fold(0, usize::saturating_add);
+        let mut painted = || steps.iter_mut().all(|s| vectorcraft_effects::paint_groups(Some(self.doc), Arc::make_mut(s)));
+        if paint > 0 && !(self.has_room(paint) && painted()) {
             return None;
         }
         let drawn: Vec<Node> = steps.iter().map(|s| (**s).clone()).collect();
@@ -162,13 +203,68 @@ impl Writer<'_> {
         if read != written {
             return None;
         }
+        // The reader lays out a group's own fill on the group, which matches no fill drawn as art in
+        // it, whichever way the step is turned. It then takes the orientation from the steps'
+        // centers, which are the same for both but for rounding.
+        if paint > 0 && !crate::import::blend_lays_turned(keys, &read, &drawn) {
+            return None;
+        }
         // The reader matches the contours anew, so a blend that keeps other matches is written
         // as its steps.
         if !spec.matches.is_empty() && !keeps_fresh_matches(keys, spec) {
             return None;
         }
         self.blend_budget = budget;
-        Some(LiveBlend { keys: keys.clone(), ids, spine: part, record, steps })
+        Some(LiveBlend { keys: given.clone(), ids, spine: part, record, steps, copies })
+    }
+
+    /// Has an object of the document text wrap options?
+    fn has_text_wrap(&mut self) -> bool {
+        let doc = self.doc;
+        *self.has_text_wrap.get_or_insert_with(|| {
+            let mut wraps = false;
+            doc.walk(|n| wraps |= n.extras().wrap.is_some());
+            wraps
+        })
+    }
+
+    /// Does area type wrap around blend `id` ([`wrapped_around`])?
+    fn is_wrapped_around(&mut self, id: NodeId) -> bool {
+        let doc = self.doc;
+        let blends = self.wrapped_blends.get_or_insert_with(|| wrapped_around(doc, &|n| matches!(n.kind, NodeKind::Blend { .. })));
+        blends.contains(&id)
+    }
+
+    /// Is all the type in key object `k` type that the reader makes the same type of again: type the
+    /// text document holds with all its attributes ([`texts::holds`]), not threaded or Dynamic Text,
+    /// without text wrap options, at one scale both ways, and in no Lab color or pattern (the reader
+    /// keeps the drawn steps of a blend of patterned type)?
+    fn type_reads_back(&mut self, k: &Node) -> bool {
+        let mut held = true;
+        k.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let [a, b, c, d, ..] = t.xf.as_coeffs();
+                // A turn and one scale, without a skew.
+                let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * t.xf.determinant().abs().sqrt();
+                let lab = |p: &Paint| matches!(p, Paint::Solid { color: Color::Lab { .. }, .. });
+                held &= texts::holds(n, t, false)
+                    && !t.dynamic_text
+                    && n.extras().wrap.is_none()
+                    && near(a, d)
+                    && near(b, -c)
+                    && !t.runs.iter().any(|r| lab(&r.style.fill) || lab(&r.style.stroke))
+                    && !texts::patterned(t)
+                    && self.thread_of(n.id).is_none();
+            }
+        });
+        if !held {
+            return false;
+        }
+        let mut found: Vec<&TextObject> = vec![];
+        texts_in(k, &mut found);
+        // Colors linked to a swatch are held by art styles, which are looked at first.
+        self.link_type_paints(&found);
+        found.iter().all(|t| !self.texts.loses(t))
     }
 
     /// The record of a blend of `keys` with the settings `spec` (its spine as written).
@@ -218,16 +314,21 @@ impl Writer<'_> {
         let start = self.body.len();
         let (state, gs, charges, bound, warnings) = (self.state, self.gs, self.charges(), self.bound.len(), self.warnings.len());
         let assets = self.asset_order.len();
+        let (outlined, texts, typed) = (self.outlined, self.texts.written(), self.typed_definitions);
+        self.take_made_copies(Ok(b.copies));
         let outer = std::mem::take(&mut self.body);
         self.hidden += 1;
+        let flat = std::mem::replace(&mut self.flat_gradients, true);
         self.blend_state();
         let opened = self.open_group("u");
         if opened {
+            let level = self.blend_level.replace((self.hidden, self.nest));
             for (k, id) in b.keys.iter().zip(&b.ids) {
                 self.blend_role = Some((k.id, format!("%_(K) /String (ShapeBlendPathType) ,\n%_({id}) /String (ShapeBlendPathID) ,\n")));
                 self.node(k);
                 self.blend_role = None;
             }
+            self.blend_level = level;
             if let Some(spine) = &b.spine {
                 self.plain_object(spine, FillRule::NonZero, None, None, Xy::OPAQUE);
                 self.body.push_str("%_/ArtDictionary :\n%_(S) /String (ShapeBlendPathType) ,\n%_;\n%_\n");
@@ -255,18 +356,26 @@ impl Writer<'_> {
             self.line("U");
             self.line("9 () XW");
         }
-        if !opened || !steps || self.left_out_since(charges) {
+        self.flat_gradients = flat;
+        // A key or a step of type written as its outlines would open as other art than the other.
+        if !opened || !steps || self.outlined != outlined || self.left_out_since(charges) {
             let lines = self.body.split_off(start);
             self.give_back(charges, &lines);
             self.bound.truncate(bound);
             self.assets_back(assets);
+            self.replaced_since(charges);
+            self.texts_back(texts, typed);
             // The warnings of art written as its steps again are those steps'.
             if !self.left_out_since(charges) {
-                self.warnings.truncate(warnings);
+                self.warnings_back(warnings);
             }
             (self.state, self.gs, self.block_end, self.blend_budget) = (state, gs, usize::MAX, budget);
             return false;
         }
+        let mut typed = vec![];
+        b.keys.iter().for_each(|k| texts_in(k, &mut typed));
+        self.typed_blends.0 += usize::from(!typed.is_empty());
+        self.typed_blends.1 += typed.len();
         self.blend_state();
         let hex: String = b.record.iter().map(|x| format!("{x:02X}")).collect();
         let _ = writeln!(self.body, "({BLEND_PLUGIN}) 1 0 {} XP", b.record.len());
@@ -355,18 +464,12 @@ fn left_out_against_drawn(keys: &[Arc<Node>]) -> bool {
     art.iter().chain(&clips).any(|seen| *seen == [true, true])
 }
 
-/// Is `n`, or an object in it, a group that paints its members with fills or strokes of its own?
-fn holds_painted_group(n: &Node) -> bool {
-    n.children().is_some_and(|c| {
-        (matches!(n.kind, NodeKind::Group { .. }) && !c.is_empty() && n.appearance.paints_members()) || c.iter().any(|c| holds_painted_group(c))
-    })
-}
-
-/// Can `k` be a key object written live, as the reader reads it back: paths, compound paths and
-/// groups (holding no blend), clipping groups among them when they clip by a shown path or compound
-/// path, without effects or opacity masks, each with at most one fill and one plain stroke over it
-/// (a line the data draws as it is), each fill and stroke shown, in a color other than Lab or none,
-/// opaque in the normal blending mode? (A group's own fills and strokes are baked into art of their
+/// Can `k` be a key object written live, as the reader reads it back: type (when
+/// [`Writer::type_reads_back`] says so too), paths, compound paths and groups (holding no blend),
+/// clipping groups among them when they clip by a shown path or compound path, without effects or
+/// opacity masks, each with at most one fill and one plain stroke over it (a line the data draws as
+/// it is), each fill and stroke shown, in a color other than Lab or none, opaque in the normal
+/// blending mode? (A group's own fills and strokes are baked into art of their
 /// own, and such blends aren't [`unbaked_blends`].)
 fn plain_key(k: &Node) -> bool {
     let mut plain = true;
@@ -381,7 +484,7 @@ fn plain_key(k: &Node) -> bool {
                 !children.is_empty()
                     && children.iter().all(|c| matches!(&c.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.len() == 1))
             }
-            NodeKind::Group { clip: false, .. } => true,
+            NodeKind::Group { clip: false, .. } | NodeKind::Text(_) => true,
             // A clipping group with another clipping object is written as its art cut to that object
             // ([`Writer::clip_group`]).
             NodeKind::Group { children, clip: true } => children.first().is_some_and(|c| c.visible && clip_path(c).is_some()),

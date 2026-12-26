@@ -8,6 +8,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, GradientGeom, GradientPaint, Paint};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::library::ItemKind;
 
 use super::{CarriedArt, Dropped, Payload, apply_drop};
 use crate::panel_drag::{PanelDrag, SwatchRows};
@@ -73,6 +74,380 @@ fn a_foreign_graphic_style_drop_does_not_apply_a_style_with_the_same_name() {
         drop_at(&mut app, payload.clone(), at, operation).unwrap();
         assert_eq!(fill(&app), before);
         assert_eq!(undo_len(&app), history, "neither kind of foreign drop makes an edit");
+    }
+}
+
+/// A Libraries panel text item dropped on the canvas is placed centered there, in one undo step;
+/// another item dropped there makes no edit.
+#[test]
+fn a_library_text_item_dropped_on_the_canvas_is_placed_there() {
+    let (mut app, _ctx) = app_with_canvas();
+    let text = app.run("text.create", json!({"x": 20, "y": 60, "text": "Sale"})).unwrap()["id"].as_u64().unwrap();
+    let library = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    app.run("library.add", json!({"kind": "text", "ids": [text]})).unwrap();
+    let n = undo_len(&app);
+    let item = |kind| Payload::Panel(PanelDrag::LibraryItem { library: library.clone(), kind, item: "Sale".into() });
+    drop_at(&mut app, item(ItemKind::ParaStyle), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n);
+    drop_at(&mut app, item(ItemKind::Text), Point::new(250.0, 200.0), DropOperation::Move).unwrap();
+    assert_eq!(undo_len(&app), n + 1);
+    let st = app.session.active().unwrap();
+    let placed = st.selection.objects[0];
+    assert_ne!(placed, NodeId(text));
+    let center = st.doc.node(placed).unwrap().visual_bounds().unwrap().center();
+    assert!((center.x - 250.0).abs() < 0.01 && (center.y - 200.0).abs() < 0.01, "{center:?}");
+}
+
+/// A new library Brand holding `text` as a text item, whose source type is gone. → the drag of that item.
+fn text_item(app: &mut VectorcraftApp, text: &str) -> PanelDrag {
+    let id = app.run("text.create", json!({"x": 20, "y": 280, "text": text})).unwrap()["id"].as_u64().unwrap();
+    let library = app.run("library.create", json!({"name": "Brand"})).unwrap()["id"].as_str().unwrap().to_string();
+    let item = app.run("library.add", json!({"kind": "text", "ids": [id]})).unwrap()["name"].as_str().unwrap().to_string();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("edit.clear", json!({})).unwrap();
+    PanelDrag::LibraryItem { library, kind: ItemKind::Text, item }
+}
+
+/// [`text_item`] of the text Sale, which is its name too.
+fn sale_item(app: &mut VectorcraftApp) -> PanelDrag {
+    text_item(app, "Sale")
+}
+
+/// Runs `command`, which makes one object. → its id.
+fn made(app: &mut VectorcraftApp, command: &str, params: serde_json::Value) -> NodeId {
+    NodeId(app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"))["id"].as_u64().unwrap())
+}
+
+/// Point type Hello at (40, 80).
+fn hello(app: &mut VectorcraftApp) -> NodeId {
+    made(app, "text.create", json!({"x": 40, "y": 80, "text": "Hello", "size": 24}))
+}
+
+fn type_of(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::TextObject {
+    match app.session.active().unwrap().doc.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => (**t).clone(),
+        other => panic!("{id:?} is not type: {other:?}"),
+    }
+}
+
+/// The text of the story that type object `id` is part of, and where the text of `id` starts in it.
+fn story(app: &VectorcraftApp, id: NodeId) -> (String, usize) {
+    let frames = app.session.active().unwrap().doc.story_of(id);
+    let (mut text, mut start) = (String::new(), None);
+    for frame in frames {
+        if frame == id {
+            start = Some(text.len());
+        }
+        text.push_str(&type_of(app, frame).plain_text());
+    }
+    (text, start.expect("the story holds its own frame"))
+}
+
+/// The ends of the caret before byte `byte` of type object `id`, in document points.
+fn caret_of(app: &VectorcraftApp, id: NodeId, byte: usize) -> (Point, Point) {
+    let t = type_of(app, id);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let (top, bottom) = vectorcraft_text::caret_position(&layout, byte);
+    (t.xf * top, t.xf * bottom)
+}
+
+/// The document point in the middle of that caret.
+fn on_caret(app: &VectorcraftApp, id: NodeId, byte: usize) -> Point {
+    let (top, bottom) = caret_of(app, id, byte);
+    top.midpoint(bottom)
+}
+
+/// A library text dropped on type goes into its text at the character under the pointer, in one undo step that leaves
+/// the selection as it is: point type as made, turned and mirrored at twice the size, area type, type on a path and the
+/// second frame of threaded text.
+#[test]
+fn a_library_text_dropped_on_type_goes_in_at_the_character_under_the_pointer() {
+    type Make = fn(&mut VectorcraftApp) -> NodeId;
+    let cases: [(&str, Make); 6] = [
+        ("point type", hello),
+        ("turned type", |app| {
+            let id = hello(app);
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run("object.rotate", json!({"angle": 90})).unwrap();
+            id
+        }),
+        ("mirrored type", |app| {
+            let id = hello(app);
+            app.run("object.transform", json!({"ids": [id.0], "matrix": [-2, 0, 0, 2, 360, 0]})).unwrap();
+            id
+        }),
+        ("area type", |app| made(app, "text.create", json!({"x": 40, "y": 60, "text": "Hello", "size": 24, "area": {"width": 150, "height": 60}}))),
+        ("type on a path", |app| {
+            let path = made(app, "path.create", json!({"anchors": [{"x": 40, "y": 120}, {"x": 340, "y": 120}]}));
+            made(app, "text.createInPath", json!({"path": path.0, "mode": "onPath", "text": "Hello"}))
+        }),
+        ("threaded type", |app| {
+            let area = json!({"width": 120, "height": 40});
+            let first = made(app, "text.create", json!({"x": 20, "y": 20, "text": "Hello words. ".repeat(20), "size": 14, "area": area}));
+            made(app, "text.thread.add", json!({"from": first.0, "at": [250, 150]}))
+        }),
+    ];
+    for (case, make) in cases {
+        let (mut app, _ctx) = app_with_canvas();
+        let item = sale_item(&mut app);
+        let id = make(&mut app);
+        app.run("select.none", json!({})).unwrap();
+        let (before, start) = story(&app, id);
+        assert_eq!(start > 0, case == "threaded type", "{case}: only a second frame starts inside its story");
+        let (n, at) = (undo_len(&app), on_caret(&app, id, 2));
+        drop_at(&mut app, Payload::Panel(item), at, DropOperation::Move).unwrap();
+        let want = format!("{}Sale{}", &before[..start + 2], &before[start + 2..]);
+        assert_eq!(story(&app, id).0, want, "{case}");
+        assert_eq!(undo_len(&app), n + 1, "{case}: one undo step");
+        assert!(app.session.active().unwrap().selection.objects.is_empty(), "{case}: the selection stays");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(story(&app, id).0, before, "{case}: the undo takes the text out");
+    }
+}
+
+/// A library text dropped beside type, or on type that a click of the Type tool there does not edit, is placed as an
+/// object of its own centered at the drop, in one undo step, and that type keeps its text.
+#[test]
+fn a_library_text_dropped_where_no_type_takes_it_is_placed_as_an_object() {
+    type Prepare = fn(&mut VectorcraftApp);
+    let cases: [(&str, Prepare, Option<Point>); 6] = [
+        ("beside the type", |_| {}, Some(Point::new(300.0, 220.0))),
+        ("locked type", |app| drop(app.run("object.lock", json!({})).unwrap()), None),
+        ("hidden type", |app| drop(app.run("object.hide", json!({})).unwrap()), None),
+        ("type in a symbol", |app| drop(app.run("symbol.new", json!({"name": "Sign"})).unwrap()), None),
+        (
+            "type behind other art",
+            |app| {
+                made(app, "shape.rectangle", json!({"x": 20, "y": 40, "width": 150, "height": 80}));
+            },
+            None,
+        ),
+        (
+            "type outside the isolated group",
+            |app| {
+                let ids = [250, 320].map(|x| made(app, "shape.rectangle", json!({"x": x, "y": 200, "width": 40, "height": 40})).0);
+                app.run("select.set", json!({"ids": ids})).unwrap();
+                app.run("object.group", json!({})).unwrap();
+                app.run("object.isolate", json!({})).unwrap();
+            },
+            None,
+        ),
+    ];
+    for (case, prepare, elsewhere) in cases {
+        let (mut app, _ctx) = app_with_canvas();
+        let item = sale_item(&mut app);
+        let id = hello(&mut app);
+        let at = elsewhere.unwrap_or_else(|| on_caret(&app, id, 2));
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        prepare(&mut app);
+        let n = undo_len(&app);
+        drop_at(&mut app, Payload::Panel(item), at, DropOperation::Move).unwrap();
+        assert_eq!(undo_len(&app), n + 1, "{case}: one undo step");
+        let placed = app.session.active().unwrap().selection.objects.clone();
+        assert_eq!(placed.len(), 1, "{case}: the copy is selected");
+        assert_ne!(placed[0], id, "{case}");
+        assert_eq!(type_of(&app, placed[0]).plain_text(), "Sale", "{case}");
+        let doc = &app.session.active().unwrap().doc;
+        let center = doc.node(placed[0]).unwrap().visual_bounds().unwrap().center();
+        assert!(center.distance(at) < 0.02, "{case}: {center:?} is not at {at:?}");
+        if case != "type in a symbol" {
+            assert_eq!(type_of(&app, id).plain_text(), "Hello", "{case}: the type keeps its text");
+        }
+    }
+}
+
+/// A text dropped from a library, or for an item, that is gone says so and changes nothing, on type as beside it.
+#[test]
+fn a_library_text_that_is_gone_makes_no_edit() {
+    let (mut app, _ctx) = app_with_canvas();
+    let PanelDrag::LibraryItem { library, .. } = sale_item(&mut app) else { panic!("a library item") };
+    let id = hello(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    let (n, before) = (undo_len(&app), app.session.active().unwrap().doc.clone());
+    for at in [on_caret(&app, id, 2), Point::new(300.0, 220.0)] {
+        for (library, item) in [(library.as_str(), "Gone"), ("gone", "Sale")] {
+            let drag = PanelDrag::LibraryItem { library: library.into(), kind: ItemKind::Text, item: item.into() };
+            let said = drop_at(&mut app, Payload::Panel(drag), at, DropOperation::Move).expect_err("the item is gone");
+            assert!(said.to_lowercase().contains("gone"), "the message names what is missing: {said}");
+            assert_eq!(undo_len(&app), n, "{library} {item} at {at:?}");
+            assert_eq!(app.session.active().unwrap().doc, before, "{library} {item} at {at:?}");
+        }
+    }
+}
+
+/// Typing in progress is kept as an undo step of its own before a library text is dropped into the type, at the place
+/// the pointer is over in the typed text, and the Type tool's caret goes after the dropped text.
+#[test]
+fn a_library_text_dropped_during_typing_keeps_the_typing_as_its_own_undo_step() {
+    let (mut app, _ctx) = app_with_canvas();
+    let item = sale_item(&mut app);
+    let id = hello(&mut app);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.select_tool("type");
+    app.session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 0}));
+    let n = undo_len(&app);
+    let view = app.view_info();
+    app.session.tool_text("Oh ", view).unwrap();
+    assert_eq!(app.session.tool_options()["typing"], json!(true));
+    assert_eq!(type_of(&app, id).plain_text(), "Oh Hello");
+    let at = on_caret(&app, id, 5);
+    drop_at(&mut app, Payload::Panel(item), at, DropOperation::Move).unwrap();
+    assert_eq!(type_of(&app, id).plain_text(), "Oh HeSalello");
+    assert_eq!(undo_len(&app), n + 2, "the typing, then the dropped text");
+    assert_eq!(app.session.tool_options()["caret"], json!(9), "the caret is after Sale");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(type_of(&app, id).plain_text(), "Oh Hello");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(type_of(&app, id).plain_text(), "Hello");
+}
+
+/// While the Type tool edits the second frame of threaded text, a library text dropped into the first frame moves the
+/// tool's caret, or its selection either way round, with the characters around it.
+#[test]
+fn a_library_text_dropped_in_another_frame_keeps_the_caret_beside_its_characters() {
+    for (anchor, caret) in [(5, 5), (2, 7), (7, 2)] {
+        let (mut app, _ctx) = app_with_canvas();
+        let item = sale_item(&mut app);
+        let area = json!({"width": 120, "height": 40});
+        let first = made(&mut app, "text.create", json!({"x": 20, "y": 20, "text": "Hello words. ".repeat(20), "size": 14, "area": area}));
+        let second = made(&mut app, "text.thread.add", json!({"from": first.0, "at": [250, 150]}));
+        app.run("select.set", json!({"ids": [second.0]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": second.0, "anchor": anchor, "caret": caret}));
+        let (_, start) = story(&app, second);
+        assert!(start > 0, "the first frame holds text");
+        let at = on_caret(&app, first, 2);
+        drop_at(&mut app, Payload::Panel(item), at, DropOperation::Move).unwrap();
+        let options = app.session.tool_options();
+        assert_eq!(options["editing"], json!(second.0), "the edit goes on in its frame");
+        let place = |k: &str| story(&app, second).1 + options[k].as_u64().unwrap() as usize;
+        assert_eq!(place("caret"), start + caret + "Sale".len(), "the caret from {anchor} to {caret}");
+        assert_eq!(place("anchor"), start + anchor + "Sale".len(), "the anchor from {anchor} to {caret}");
+    }
+}
+
+/// Text dropped at the start of a frame, right after characters selected at the end of the frame before it, stays out
+/// of that selection: the drop flows back into the frame, which has room for it, and the selection keeps its bytes.
+#[test]
+fn a_library_text_dropped_right_after_the_selected_characters_stays_out_of_the_selection() {
+    let (mut app, _ctx) = app_with_canvas();
+    let item = text_item(&mut app, "On ");
+    // One line that holds the long word alone, or a few short ones.
+    let word = "W".repeat(12);
+    let measured = made(&mut app, "text.create", json!({"x": 20, "y": 280, "text": word, "size": 14}));
+    let width = app.session.active().unwrap().doc.node(measured).unwrap().visual_bounds().unwrap().width() + 4.0;
+    let area = json!({"width": width, "height": 20});
+    let first = made(&mut app, "text.create", json!({"x": 20, "y": 20, "text": format!("Hi {word}"), "size": 14, "area": area}));
+    let second = made(&mut app, "text.thread.add", json!({"from": first.0, "at": [20, 150]}));
+    let frames = |app: &VectorcraftApp| (type_of(app, first).plain_text(), type_of(app, second).plain_text());
+    assert_eq!(frames(&app), ("Hi ".to_string(), word.clone()), "the word starts the second frame");
+    for (anchor, caret) in [(0, 3), (3, 0)] {
+        app.run("select.set", json!({"ids": [first.0]})).unwrap();
+        app.select_tool("type");
+        app.session.set_tool_option("textSelection", &json!({"editing": first.0, "anchor": anchor, "caret": caret}));
+        // On the first character, past the frame's edge.
+        let edge = on_caret(&app, second, 0);
+        let at = Point::new(edge.x + 1.0, edge.y);
+        drop_at(&mut app, Payload::Panel(item.clone()), at, DropOperation::Move).unwrap();
+        assert_eq!(frames(&app), ("Hi On ".to_string(), word.clone()), "the drop flows back into the first frame");
+        let options = app.session.tool_options();
+        assert_eq!((&options["anchor"], &options["caret"]), (&json!(anchor), &json!(caret)), "Hi stays selected");
+        app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// When the characters around the Type tool's caret flow on into a locked frame, the tool goes on editing its frame
+/// with the caret at the end of it, and the selection stays.
+#[test]
+fn a_library_text_dropped_in_another_frame_leaves_the_edit_in_its_frame() {
+    let (mut app, _ctx) = app_with_canvas();
+    let item = sale_item(&mut app);
+    let area = json!({"width": 120, "height": 40});
+    let first = made(&mut app, "text.create", json!({"x": 20, "y": 20, "text": "Hello words. ".repeat(20), "size": 14, "area": area}));
+    let second = made(&mut app, "text.thread.add", json!({"from": first.0, "at": [250, 80]}));
+    let third = made(&mut app, "text.thread.add", json!({"from": second.0, "at": [250, 200]}));
+    app.run("select.set", json!({"ids": [third.0]})).unwrap();
+    app.run("object.lock", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [second.0]})).unwrap();
+    app.select_tool("type");
+    let end = type_of(&app, second).plain_text().len();
+    app.session.set_tool_option("textSelection", &json!({"editing": second.0, "anchor": end, "caret": end}));
+    let at = on_caret(&app, first, 2);
+    drop_at(&mut app, Payload::Panel(item), at, DropOperation::Move).unwrap();
+    assert!(type_of(&app, first).plain_text().starts_with("HeSale"));
+    let options = app.session.tool_options();
+    assert_eq!(options["editing"], json!(second.0));
+    assert_eq!(options["caret"], json!(type_of(&app, second).plain_text().len()));
+    assert_eq!(app.session.active().unwrap().selection.objects, [second]);
+}
+
+/// A text dragged from the Libraries panel shows a caret between the characters it goes between while it is over type,
+/// turned type included, instead of the mark round the canvas. Beside type it shows that mark and no caret. The release
+/// puts the text at the caret, or places a copy.
+#[test]
+fn a_library_text_held_over_type_shows_the_caret_where_it_goes() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::DropMark;
+    use craft::ui::runtime::drag;
+
+    fn library_and_canvas(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        app.sync_views();
+        egui::Panel::top("source panel").exact_size(220.0).show(ui, |ui| crate::panels::libraries::show(app, ui));
+        canvas::show(app, ui);
+    }
+
+    /// Whether the next frame paints a line between `ends`, in either order.
+    fn paints_line(panel: &mut Panel, ends: [Pos2; 2]) -> bool {
+        let near = |a: Pos2, b: Pos2| a.distance(b) < 0.5;
+        let joins = |a: Pos2, b: Pos2| (near(a, ends[0]) && near(b, ends[1])) || (near(a, ends[1]) && near(b, ends[0]));
+        panel.clipped_shapes().iter().any(|(_, shape)| match shape {
+            egui::Shape::LineSegment { points: [a, b], .. } => joins(*a, *b),
+            egui::Shape::Path(path) => matches!(path.points[..], [a, b] if joins(a, b)),
+            _ => false,
+        })
+    }
+
+    for turned in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        sale_item(&mut app);
+        let id = hello(&mut app);
+        if turned {
+            app.run("select.set", json!({"ids": [id.0]})).unwrap();
+            app.run("object.rotate", json!({"angle": 30})).unwrap();
+        }
+        app.run("select.none", json!({})).unwrap();
+        app.ui.libraries_list_view = true;
+        let mut panel = Panel::new(app, library_and_canvas);
+        let screen = |panel: &Panel, p: Point| panel.app().canvas_view().unwrap().to_screen(p);
+        let from = panel.rect("Sale").center();
+        let hold = |panel: &mut Panel, p: Point| {
+            let to = screen(panel, p);
+            panel.drag_hold_between(from, to);
+        };
+        let ends = |panel: &Panel| {
+            let (top, bottom) = caret_of(&panel.app(), id, 2);
+            [screen(panel, top), screen(panel, bottom)]
+        };
+        let n = undo_len(&panel.app());
+
+        let beside = Point::new(300.0, 220.0);
+        hold(&mut panel, beside);
+        assert!(matches!(drag::mark(panel.ctx()), Some(DropMark::Into(_))), "turned {turned}: beside the type the canvas is marked");
+        let caret = ends(&panel);
+        assert!(!paints_line(&mut panel, caret), "turned {turned}: no caret beside the type");
+        panel.release();
+        assert_eq!(undo_len(&panel.app()), n + 1, "turned {turned}: a copy is placed");
+        assert_eq!(type_of(&panel.app(), id).plain_text(), "Hello");
+
+        let at = on_caret(&panel.app(), id, 2);
+        hold(&mut panel, at);
+        assert_eq!(drag::mark(panel.ctx()), Some(DropMark::None), "turned {turned}: the canvas has no mark round it");
+        assert!(paints_line(&mut panel, caret), "turned {turned}: the caret shows at {caret:?}");
+        panel.release();
+        assert_eq!(type_of(&panel.app(), id).plain_text(), "HeSalello", "turned {turned}");
+        assert_eq!(undo_len(&panel.app()), n + 2, "turned {turned}: one undo step for each drop");
+        assert!(!paints_line(&mut panel, caret), "turned {turned}: the caret goes with the drag");
     }
 }
 

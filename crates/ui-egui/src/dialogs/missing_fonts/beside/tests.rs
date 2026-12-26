@@ -501,7 +501,7 @@ fn the_status_tells_how_many_fonts_are_used_and_the_first_note() {
 fn the_status_keeps_every_note_for_the_hover() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     let notes = ["A Regular is drawn from b.ttf", "c.ttf could not be read", "d.ttf could not be read"];
-    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
     status(&mut app, &json!({"fonts": [{}], "notes": notes, "warning": warning}));
     assert!(app.ui.status.starts_with(warning));
     assert!(app.ui.status.ends_with("; 3 notes: A Regular is drawn from b.ttf"));

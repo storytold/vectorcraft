@@ -754,6 +754,10 @@ fn editing_copy_profile(bytes: &[u8]) -> Option<usize> {
 /// mode into the editing copy for other apps, which still reads back, and off leaves it out.
 #[test]
 fn embed_profiles_reaches_the_editing_copy_for_other_apps() {
+    // An assigned profile becomes the process-wide active one: assign it in a separate test process.
+    if !crate::tests::in_own_process("cmd::fileio::tests_pdfedit::embed_profiles_reaches_the_editing_copy_for_other_apps") {
+        return;
+    }
     use vectorcraft_color::cms;
     let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
     for (mode, name) in [("rgb", cms::DISPLAY_P3), ("cmyk", cms::GENERIC_CMYK)] {

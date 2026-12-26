@@ -1095,6 +1095,58 @@ fn help_bar_toggle_is_independent_and_saved_in_workspaces() {
     assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Help Bar", "window.helpBar")));
 }
 
+/// The Document Bar is on in Touch and off elsewhere until its command sets it, and each workspace keeps its setting.
+/// Touch layouts saved without the field show the bar.
+#[test]
+fn the_document_bar_is_on_in_touch_and_kept_with_each_workspace() {
+    use crate::workspaces::{ESSENTIALS, TOUCH, WorkspaceRecord, document_bar_on, reset, save_as, switch};
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let on = |app: &VectorcraftApp| checked(app, "window.documentBar", &Value::Null);
+    assert_eq!(on(&app), Some(false), "off in Essentials");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(true), "on in Touch");
+    // A workspace saved from Touch keeps the bar.
+    save_as(&mut app.ui, "Tablet").unwrap();
+    assert_eq!(on(&app), Some(true), "on in the workspace saved from Touch");
+    switch(&mut app, ESSENTIALS).unwrap();
+    assert_eq!(on(&app), Some(false), "Essentials stays without it");
+    // The command sets it for one workspace.
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    switch(&mut app, "Tablet").unwrap();
+    assert_eq!(on(&app), Some(true), "Tablet keeps its own setting");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "Touch remembers it was turned off");
+    let restored: crate::state::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    assert!(!document_bar_on(&restored), "and so do the preferences");
+    reset(&mut app);
+    assert_eq!(on(&app), Some(true), "Reset brings it back");
+    // Saving a new workspace leaves the setting with the one it was saved from.
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without").unwrap();
+    assert_eq!(on(&app), Some(false), "the workspace saved starts with the setting");
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "Touch keeps it off after a workspace was saved from it");
+    reset(&mut app);
+    // The same when Touch already holds changes from an earlier switch.
+    switch(&mut app, ESSENTIALS).unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(run_ui_command(&mut app, "window.documentBar", &Value::Null).unwrap().unwrap(), json!(false));
+    save_as(&mut app.ui, "Without 2").unwrap();
+    switch(&mut app, TOUCH).unwrap();
+    assert_eq!(on(&app), Some(false), "changes kept earlier take the setting too");
+    reset(&mut app);
+    // Settings from before the field: Touch as it was left, and the state the app was closed in.
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    saved.as_object_mut().unwrap().remove("document_bar");
+    let older = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
+    assert!(document_bar_on(&older), "Touch from before the field shows it");
+    let older: WorkspaceRecord = serde_json::from_value(json!({"name": "Old workspace"})).unwrap();
+    assert_eq!(older.document_bar, None);
+    let window = menu_nodes("Window");
+    assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Document Bar", "window.documentBar")));
+}
+
 /// Help starts with Search Commands…, the command search's own command, showing its shortcut,
 /// then a separator; the menus list it once.
 #[test]
@@ -1764,6 +1816,37 @@ fn the_edit_menu_draws_undo_and_redo_with_the_step_name() {
     assert!(menu.shows("Redo Rectangle"), "the Redo row names the step");
 }
 
+/// The File menu and the canvas menu list Export Selection as Multiple Assets… directly under Export Selection…. The
+/// canvas menu lists neither with nothing selected.
+#[test]
+fn export_selection_as_multiple_assets_follows_export_selection() {
+    let follows = |nodes: &[Node]| {
+        nodes.windows(2).any(|pair| {
+            command_rows(pair)
+                .iter()
+                .map(|(label, id, _)| (*label, *id))
+                .eq([("Export Selection…", "file.exportSelection"), ("Export Selection as Multiple Assets…", "file.exportSelectionMultiple")])
+        })
+    };
+    assert!(follows(&menu_nodes("File")));
+    let mut app = app_with_a_rectangle();
+    assert!(follows(&context_items(&app)));
+    app.run("select.none", json!({})).unwrap();
+    let nodes = context_items(&app);
+    assert!(command_rows(&nodes).iter().all(|(_, id, _)| !id.starts_with("file.exportSelection")));
+}
+
+/// `prefs.list` names the File menu's Export Selection as Multiple Assets… as the control of `exportSelectionPerObject`.
+#[test]
+fn the_control_of_the_per_object_preference_is_the_file_menus_item() {
+    let file = menu_nodes("File");
+    let label = command_rows(&file).into_iter().find(|(_, id, _)| *id == "file.exportSelectionMultiple").map(|(label, ..)| label);
+    let list = vectorcraft_engine::Session::new().execute("prefs.list", &json!({})).unwrap();
+    let row = list.as_array().unwrap().iter().find(|row| row["key"] == "exportSelectionPerObject").expect("listed");
+    assert_eq!(row["control"].as_str(), label.map(|label| format!("File › {label}")).as_deref());
+    assert!(label.is_some());
+}
+
 /// The canvas context menu's Undo and Redo rows name the step, as the Edit menu's do.
 #[test]
 fn the_context_menu_names_the_undo_and_redo_step() {
@@ -2235,7 +2318,7 @@ fn change_case_from_the_menu_stops_when_the_fonts_move_the_characters_out_of_rea
         invoke(&mut app, "type.changeCase", json!({"case": "upper"}));
         assert!(case_text(&app, c).plain_text().contains(&word), "{word} flowed into the third frame");
         assert_eq!(joined(&app, &frames), story, "no character changes");
-        assert_eq!(app.ui.status, "The selected characters moved to another frame when the fonts changed. Select them again.");
+        assert_eq!(app.ui.status, "The selected characters moved to another frame when the type was laid out again. Select them again.");
     }
 }
 
@@ -2343,8 +2426,7 @@ fn edit_selection_opens_its_dialog_on_the_saved_selections() {
 fn recent_fonts_and_corner_widget_toggle() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
     app.run("file.new", json!({})).unwrap();
-    let fams = vectorcraft_text::FontDb::global().families();
-    let (a, b) = (fams[0].clone(), fams[fams.len() - 1].clone());
+    let (a, b) = ("Inter".to_string(), "JetBrains Mono".to_string());
     app.run("text.create", json!({"x": 10, "y": 10, "text": "Hi"})).unwrap();
     app.run("text.setStyle", json!({"font": a})).unwrap();
     app.run("text.setStyle", json!({"font": b})).unwrap();

@@ -124,6 +124,22 @@ fn placing_a_preview_is_rejected_even_when_renamed_or_queued() {
     assert_eq!(s.doc().unwrap().doc, original);
 }
 
+/// Batch's Place Object in Same Document refuses the file as File › Place does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_batch_does_not_place_a_preview_in_the_open_document() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-place-preview");
+    std::fs::write(dir.join("test.af"), file(&png())).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+    let original = s.doc().unwrap().doc.clone();
+    let p = json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+    let r = s.execute("action.batch", &p).unwrap();
+    assert!(r["processed"][0]["error"].as_str().unwrap().contains("embedded preview"), "{r}");
+    assert_eq!(s.documents().len(), 1);
+    assert_eq!(s.doc().unwrap().doc, original);
+}
+
 #[test]
 fn templates_and_libraries_cannot_silently_extract_preview_content() {
     let mut s = Session::new();
@@ -208,6 +224,7 @@ proptest! {
 
 mod native {
     use super::*;
+    use vectorcraft_affinity::stream::Tag;
     use vectorcraft_affinity::synth::{self, F, Method, tag};
     use vectorcraft_doc::{NodeKind, appearance::AppearanceItem};
 
@@ -404,18 +421,16 @@ mod native {
 
     /// [`pressure_document`] with `copies` curves, all linking the first one's fill and stroke.
     fn pressure_documents(records: Vec<Vec<u8>>, copies: u32) -> Vec<u8> {
-        let mut style = Some((
-            solid(24, rgba(0.0, 0.0, 0.0, 1.0)),
-            F::Def(
-                27,
-                vec![tag(b"LDsc")],
-                vec![
-                    (tag(b"LDeL"), F::Def(28, vec![tag(b"LSty")], vec![(tag(b"Wght"), F::F64(8.0))])),
-                    (tag(b"LDSc"), F::Bool(false)),
-                    (tag(b"LDeP"), F::Obj(tag(b"CrvD"), vec![(tag(b"Data"), F::Pos(vec![F::U32(0), F::Bool(false), F::Records(18, records)]))])),
-                ],
-            ),
-        ));
+        let curve = F::Obj(tag(b"CrvD"), vec![(tag(b"Data"), F::Pos(vec![F::U32(0), F::Bool(false), F::Records(18, records)]))]);
+        stroke_documents(vec![(tag(b"Wght"), F::F64(8.0))], vec![(tag(b"LDeP"), curve)], copies)
+    }
+
+    /// A version-12 document holding `copies` open curves, all linking the first one's fill and
+    /// stroke: line style `style`, and `more` fields of the stroke.
+    fn stroke_documents(style: Vec<(Tag, F)>, more: Vec<(Tag, F)>, copies: u32) -> Vec<u8> {
+        let mut fields = vec![(tag(b"LDeL"), F::Def(28, vec![tag(b"LSty")], style)), (tag(b"LDSc"), F::Bool(false))];
+        fields.extend(more);
+        let mut style = Some((solid(24, rgba(0.0, 0.0, 0.0, 1.0)), F::Def(27, vec![tag(b"LDsc")], fields)));
         let lines = (0..copies)
             .map(|i| {
                 let (fill, line) = style.take().unwrap_or((F::Ref(24), F::Ref(27)));
@@ -461,6 +476,20 @@ mod native {
             }
         });
         found.unwrap_or_else(|| panic!("no stroke in {:?}", d.layers))
+    }
+
+    /// A stroke's weight and miter limit (the first eight bytes of the line style's data) come in
+    /// within the ranges a document takes.
+    #[test]
+    fn a_strokes_weight_and_miter_limit_are_kept_in_range() {
+        for (weight, miter, want) in [(8.0, 7.0, (8.0, 7.0)), (9e6, 1e300, (vectorcraft_doc::MAX_COORD, 500.0))] {
+            // Then butt caps, miter joins and a solid line, as one block of bytes: the reader takes
+            // no array of numbers here.
+            let data = [f64::to_le_bytes(miter).to_vec(), vec![0, 0, 1]].concat();
+            let bytes = stroke_documents(vec![(tag(b"Wght"), F::F64(weight)), (tag(b"Data"), F::Struct(data))], vec![], 1);
+            let k = stroke_of(&load("limits.af", &bytes).unwrap().doc);
+            assert_eq!((k.width, k.miter_limit), want, "{weight} {miter}");
+        }
     }
 
     #[test]

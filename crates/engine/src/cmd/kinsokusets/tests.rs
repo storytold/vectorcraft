@@ -149,7 +149,7 @@ fn a_style_with_a_built_in_kinsoku_set_replaces_a_custom_set() {
     }
     s.execute("text.setFormat", &json!({"kinsoku": "soft"})).unwrap();
     let only_set = serde_json::Map::from_iter([("kinsoku_set".to_string(), tight_set(&s))]);
-    let def = vectorcraft_doc::TextStyleDef { name: "Set Only".into(), attrs: only_set };
+    let def = vectorcraft_doc::TextStyleDef::new("Set Only", only_set);
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).para_styles.push(def);
     s.execute("paraStyle.apply", &json!({"name": "Set Only", "id": id})).unwrap();
     assert_eq!(text(&s, id).para_at(0).kinsoku_name(), "Tight");

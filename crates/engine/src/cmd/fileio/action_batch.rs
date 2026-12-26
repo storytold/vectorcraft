@@ -2,8 +2,12 @@
 //! of the open document (the Actions panel menu's Batch…).
 //!
 //! Public options follow the Batch dialog: source Folder or Data Sets; destination None,
-//! Save and Close, or Folder; Override Open / Save / Export. Cited:
+//! Save and Close, or Folder; Override Open / Save / Export; with a Folder source, Place Object in
+//! Same Document, which puts every processed file in one open document. Cited:
 //! <https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/batch-options.html>
+//!
+//! The document that the files go into, their place in it, the group for each file, the single undo
+//! step and the choices the option does not work with ([`SameDocument`]) are VectorCraft's own rules.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -337,10 +341,8 @@ fn conceal(text: &str, mut paths: Vec<ConcealedPath>) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn step_paths(steps: &[Value]) -> Vec<&str> {
     let mut paths = Vec::new();
-    // Each value still to read, with its place in the params and whether a path key holds it. The
-    // members of `xrefPaths` are paths by the names of the external references.
+    // Each value still to read, with its place in the params and whether it names a file or a folder.
     let mut stack: Vec<_> = steps.iter().map(|step| (step, ParamsPlace::top(None), false)).collect();
-    let mut maps = Vec::new();
     while let Some((value, place, named)) = stack.pop() {
         match value {
             Value::String(path) if named => paths.push(path.as_str()),
@@ -350,18 +352,14 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
             }
             Value::Object(fields) => {
                 let carried = ParamsPlace::carried(fields);
-                for (key, field) in fields {
+                stack.extend(fields.iter().map(|(key, field)| {
                     let (below, location) = place.member(key, carried);
-                    match field {
-                        Value::Object(files) if key == "xrefPaths" && location.is_some() => maps.push(files),
-                        _ => stack.push((field, below, location.is_some())),
-                    }
-                }
+                    (field, below, location.is_some())
+                }));
             }
             _ => {}
         }
     }
-    paths.extend(maps.into_iter().flat_map(|files| files.values()).filter_map(Value::as_str));
     paths
 }
 
@@ -429,7 +427,7 @@ fn redirects(run: &Run<'_>, c: &Value) -> bool {
     let id = c.get("command").and_then(Value::as_str).unwrap_or("");
     run.dest_folder.is_some()
         && ((run.override_save && matches!(id, "document.save" | "file.saveAs"))
-            || (run.override_export && (redirects_export_file(id) || matches!(id, "document.exportForScreens" | "assets.export"))))
+            || (run.override_export && (redirects_export_file(id) || exports_folder(id))))
 }
 
 /// Play `commands` on each source file or data set.
@@ -483,6 +481,26 @@ pub(super) fn action_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let override_save = switch_or(p, "overrideSave", true, C)?;
     let override_export = switch_or(p, "overrideExport", true, C)?;
     check_switches(p, &["includeSubdirs"], C)?;
+    if switch_or(p, PLACE_IN_SAME, false, C)? {
+        if source != "folder" {
+            return Err(bad(C, "`placeInSameDocument` places the files of a folder: `source` must be `folder`"));
+        }
+        if destination != "none" {
+            return Err(bad(C, "`placeInSameDocument` closes each file without saving it: `destination` must be `none`"));
+        }
+        // The placed files are one undo step, which a step that begins or ends undo groups would split.
+        let steps = p.get("commands").and_then(Value::as_array).into_iter().flatten();
+        for (index, step) in steps.enumerate() {
+            let id = step.get("command").and_then(Value::as_str).unwrap_or("");
+            if id.starts_with("edit.undoGroup.") {
+                return Err(bad(C, action_step(index, id, "undo groups do not work with `placeInSameDocument`")));
+            }
+            // Each would drop the undo step of the files placed so far, and the first two the files too.
+            if matches!(id, "file.revert" | "file.closeAll" | "edit.clearHistory") {
+                return Err(bad(C, action_step(index, id, "it does not work with `placeInSameDocument`")));
+            }
+        }
+    }
     let log = match text_param(p, "errorLogPath", C)? {
         None => None,
         Some(path) if path.trim().is_empty() => return Err(bad(C, "`errorLogPath` must name a file")),
@@ -557,8 +575,10 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// Documents or Export Cut File step that gives a `path`; a Save step without a `path` when the
 /// document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
-/// the document's own; an Export for Screens step whose `folder`, given or from its
-/// `exportPreset`, names a folder, when Override Export does not give each data set its own folder.
+/// the document's own; a Save step that puts the document back into the library graphic or text item it
+/// was opened from ([`super::saves_library_graphic`]); an Export for Screens step whose `folder`, given or from its
+/// `exportPreset`, names a folder, or an Export Assets or Export 3D Assets step that gives a
+/// `folder`, when Override Export does not give each data set its own folder.
 /// Other save steps fail without writing a file, and other export steps return their data.
 pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     if p.get("source").and_then(Value::as_str) != Some("datasets") {
@@ -582,7 +602,7 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             Some(f) => own_format.is_some_and(|own| super::format(f).is_some_and(|f| f.id == own)),
         };
         match c.get("command").and_then(Value::as_str).unwrap_or("") {
-            "document.save" => !save && (path || own_file()),
+            "document.save" => !save && (path || own_file() || super::saves_library_graphic(s, super::SaveMode::Save, &params)),
             "file.saveAs" => !save && path,
             "file.saveCopy" | "file.saveAsTemplate" => path,
             id if redirects_export_file(id) => !export && path,
@@ -593,8 +613,10 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             | "document.exportForWeb"
             | "document.exportForOffice"
             | "cut.export" => path,
-            // Override Export gives Export for Screens a folder for each data set; otherwise its `folder` stays.
+            // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
+            // The asset exports take no preset and write only into a `folder` the step gives.
+            "assets.export" | "assets.export3D" => !export && names(params.get("folder")),
             _ => false,
         }
     })
@@ -645,8 +667,181 @@ fn retargeting_save(c: &Value, redirected: bool) -> bool {
     format_ok && (redirected || path.is_some())
 }
 
+/// The switch that places every processed file in the document open when the batch starts.
+#[cfg(not(target_arch = "wasm32"))]
+const PLACE_IN_SAME: &str = "placeInSameDocument";
+
+/// The open document that Place Object in Same Document places the files in.
+#[cfg(not(target_arch = "wasm32"))]
+struct SameDocument {
+    /// The document ([`crate::DocState::uid`]).
+    uid: u64,
+    /// How often the document had been reverted when the batch started ([`crate::DocState::reverts`]).
+    reverts: u64,
+    /// The document opened for the file being played, until it is closed.
+    source: std::cell::Cell<Option<u64>>,
+    /// The groups placed so far and their names, in the order of the files.
+    placed: std::cell::RefCell<Vec<(vectorcraft_doc::NodeId, String)>>,
+    /// The document's [`crate::DocState::history_restores`] when the batch started.
+    restores: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SameDocument {
+    /// The active document. An error when none is open, or when no layer in it takes new art.
+    fn active(s: &mut Session, cmd: &str) -> Result<Self> {
+        if s.active().is_none() {
+            return Err(bad(cmd, "`placeInSameDocument` needs an open document to place the files in"));
+        }
+        // As a step of another batch, the interaction holds that batch's own edits and stays open.
+        if !s.previewing && s.batch_stash.is_none() {
+            // Typing or a drag in progress is an undo step of its own, before the batch's.
+            super::super::edit::settle_interaction(s)?;
+        }
+        let st = s.doc()?;
+        st.target_parent()?;
+        Ok(Self { uid: st.uid, reverts: st.reverts, source: Default::default(), placed: Default::default(), restores: st.history_restores })
+    }
+
+    /// Makes the document the active one again. An error when a step closed or reverted it.
+    fn activate(&self, s: &mut Session) -> Result<()> {
+        let index = s.documents().iter().position(|d| d.uid == self.uid);
+        if !index.is_some_and(|i| s.set_active(i)) {
+            return Err(bad("action.batch", "the action closed the document the files are placed in"));
+        }
+        if s.doc()?.reverts != self.reverts {
+            return Err(bad("action.batch", "the action reverted the document the files are placed in"));
+        }
+        Ok(())
+    }
+
+    /// Closes the document opened for the file being played without saving it, when it is open.
+    fn close_source(&self, s: &mut Session) -> Result<()> {
+        let source = self.source.take();
+        match s.documents().iter().position(|d| Some(d.uid) == source) {
+            Some(index) => s.execute("file.close", &json!({"index": index})).map(drop),
+            None => Ok(()),
+        }
+    }
+
+    /// The ids of the placed groups that the document `st` still has. Once an Undo or Redo in it has
+    /// restored another state, a new object may have taken a group's id, so from then on only a group
+    /// with the name that was placed counts.
+    fn still_placed(&self, st: &crate::DocState) -> Vec<vectorcraft_doc::NodeId> {
+        let restored = st.history_restores != self.restores;
+        let same =
+            |n: &vectorcraft_doc::Node, name: &String| matches!(n.kind, vectorcraft_doc::NodeKind::Group { .. }) && n.name.as_ref() == Some(name);
+        let placed = self.placed.borrow();
+        placed.iter().filter(|(id, name)| st.doc.node(*id).is_some_and(|n| !restored || same(n, name))).map(|(id, _)| *id).collect()
+    }
+
+    /// Selects the groups placed so far, as placing one does, when there are any: the steps played for
+    /// a file that was not placed may have changed the selection of the document, which is active.
+    fn select_placed(&self, s: &mut Session) -> Result<()> {
+        let st = s.doc()?;
+        let ids = self.still_placed(st);
+        let mut placed = st.selection.clone();
+        placed.set(ids.iter().copied());
+        if !ids.is_empty() && placed != st.selection {
+            s.select(|_, selection| *selection = placed)?;
+        }
+        Ok(())
+    }
+
+    /// When the steps played on the document opened for the source file at `path` (`played`: the
+    /// file's row), adds its art to the document as a group named after the file. The row then gives
+    /// the group's id as `placed`. The file's document is closed without saving it either way.
+    /// `warnings` are those of opening the file.
+    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
+        const C: &str = "action.batch";
+        let art = played.and_then(|row| {
+            let file = s.documents().iter().find(|d| Some(d.uid) == self.source.get());
+            let file = file.ok_or_else(|| bad(C, "the action closed the file's document, so its art was not placed"))?;
+            if file.preview_only {
+                return Err(bad(C, "only this Affinity file's embedded preview could be read, so it was not placed"));
+            }
+            let group = crate::cmd::place::document_group(file, &super::file_name(path), warnings, C)?;
+            Ok((row, group))
+        });
+        let active = self.activate(s);
+        let is_active = active.is_ok();
+        let placed = art.and_then(|(mut row, group)| {
+            active?;
+            let before = self.still_placed(s.doc()?);
+            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            self.placed.borrow_mut().push((id, super::file_name(path)));
+            row["placed"] = json!(id.0);
+            Ok(row)
+        });
+        if placed.is_err() && is_active {
+            // The file's own error is the one to report.
+            let _ = self.select_placed(s);
+        }
+        // Closed after its art went in: the document then keeps the fonts from the file's own Fonts
+        // folder that the art is drawn in.
+        self.close_source(s)?;
+        placed
+    }
+}
+
+/// The warnings in the result of a `document.open`, with one for each linked file it did not find
+/// that no warning names. A warning names a file in single quotes, alone or at the end of a path.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_warnings(open: &Value) -> Vec<String> {
+    let given = open["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut warnings: Vec<String> = given.map(str::to_string).collect();
+    for name in open["missingLinks"].as_array().into_iter().flatten().filter_map(|row| row["name"].as_str()) {
+        // The importers quote the path as the file writes it, spaces around it included.
+        let named = |w: &String| {
+            w.match_indices(name)
+                .any(|(at, _)| w[..at].trim_end().ends_with(['\'', '/', '\\', ':']) && w[at + name.len()..].trim_start().starts_with('\''))
+        };
+        if !warnings.iter().any(named) {
+            warnings.push(format!("linked file '{name}' wasn't found"));
+        }
+    }
+    warnings
+}
+
+/// Plays the steps on each file of the source folder. With [`PLACE_IN_SAME`], the files' art goes
+/// into the active document as one undo step, which is taken back when the batch as a whole fails,
+/// and that document is active again afterwards.
 #[cfg(not(target_arch = "wasm32"))]
 fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run: &Run<'_>, log: Option<&ErrorLog<'_>>) -> Result<Value> {
+    if !switch_or(p, PLACE_IN_SAME, false, cmd)? {
+        return play_folder(s, cmd, p, override_open, run, log, None);
+    }
+    let same = SameDocument::active(s, cmd)?;
+    let mut panic = None;
+    // The undo step ends before a panic carries on to the command's guard.
+    let result = crate::cmd::library::in_one_step(s, |s| {
+        let (result, payload) = super::batch::run_unwinding(s, |s| play_folder(s, cmd, p, override_open, run, log, Some(&same)));
+        if payload.is_some() {
+            // The panic is what the batch reports, whether or not these work.
+            let _ = same.close_source(s);
+            let _ = same.activate(s);
+        }
+        panic = payload;
+        result
+    });
+    if let Some(panic) = panic {
+        std::panic::resume_unwind(panic);
+    }
+    // A document that the action closed has given its error in the files' rows.
+    let _ = same.activate(s);
+    result
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn play_folder(
+    s: &mut Session,
+    cmd: &str,
+    p: &Value,
+    override_open: bool,
+    run: &Run<'_>,
+    log: Option<&ErrorLog<'_>>,
+    same: Option<&SameDocument>,
+) -> Result<Value> {
     use super::{absolute_path, may_read};
 
     let folder = text_param(p, "folder", cmd)?.map(absolute_path).ok_or_else(|| bad(cmd, "missing `folder`"))?;
@@ -686,6 +881,9 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         let base = source_stem(std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or(""));
         let own = place.as_ref().filter(|(_, own)| *own).map(|(name, _)| name.clone());
         let pick = |st: &crate::DocState| {
+            if let Some(same) = same {
+                same.source.set(Some(st.uid));
+            }
             let doc = &st.doc;
             let outputs = dataset_output_extensions(&run, doc, &remembered_options(st, &ext), &ext);
             // Only the source file itself may be replaced by its own output ([`same_entry`]).
@@ -698,11 +896,23 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
         if let Some(log) = log {
             log.start(path);
         }
-        let result = process_one_file(s, &run, &places, path, pick, guard, &mut written);
+        let (open, result) = process_one_file(s, &run, &places, path, pick, guard, &mut written);
         picker.written.extend(written.iter().cloned());
+        // A file that stays open shows its own missing links; a placed one is closed, failed or not.
+        let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
+        let result = match same {
+            Some(same) => same.place(s, run.label, path, &warnings, result),
+            None => result,
+        };
+        let with_warnings = |mut row: Value| {
+            if !warnings.is_empty() {
+                row["warnings"] = json!(warnings);
+            }
+            row
+        };
         match result {
             Ok(row) => {
-                processed.push(row);
+                processed.push(with_warnings(row));
                 if let Some(log) = log {
                     log.played();
                 }
@@ -716,7 +926,7 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
                 if run.captured.borrow().remaining.is_none() {
                     return Err(e);
                 }
-                processed.push(json!({"path": path, "error": error}));
+                processed.push(with_warnings(json!({"path": path, "error": error})));
                 if run.stop_on_error {
                     return Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": true}));
                 }
@@ -1263,21 +1473,24 @@ fn process_one_file(
     stem_for: impl FnOnce(&crate::DocState) -> String,
     guard: Option<crate::file_access::WriteGuard>,
     written: &mut HashSet<String>,
-) -> Result<Value> {
-    s.execute("document.open", &json!({"path": path}))?;
+) -> (Value, Result<Value>) {
+    let opened = match s.execute("document.open", &json!({"path": path})) {
+        Ok(opened) => opened,
+        Err(e) => return (Value::Null, Err(e)),
+    };
     let ext = super::extension(path);
-    let stem = stem_for(s.doc()?);
-    let mut pass = || -> Result<Value> {
+    let pass = || -> Result<Value> {
+        let stem = stem_for(s.doc()?);
         let batch = play_steps(s, run, places, path, &stem, &ext, written)?;
         // Folder sources open a file per pass: close after Save and Close / Folder.
         finish_destination(s, run, &stem, &ext, path, true, written)?;
-        Ok(batch)
+        Ok(json!({"path": path, "result": batch}))
     };
-    let batch = match guard {
-        Some(guard) => crate::file_access::with_write_guard(guard, pass)?,
-        None => pass()?,
+    let row = match guard {
+        Some(guard) => crate::file_access::with_write_guard(guard, pass),
+        None => pass(),
     };
-    Ok(json!({"path": path, "result": batch}))
+    (opened, row)
 }
 
 /// The key under which each data set's resolved values are kept, in the order of `names`: the name
@@ -1517,7 +1730,7 @@ fn is_save(step: &Value) -> bool {
 /// Whether `id` is an export that writes its files into a folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn exports_folder(id: &str) -> bool {
-    matches!(id, "document.exportForScreens" | "assets.export")
+    matches!(id, "document.exportForScreens" | "assets.export" | "assets.export3D")
 }
 
 /// The Folder destination's final output in extension `ext`.
@@ -2338,13 +2551,15 @@ mod tests {
         let script = json!({"command": "script.run", "params": {"actions": [{"steps": [place]}]}});
         let art = json!({"command": "text.createInPath", "params": {"path": "M0 0"}});
         assert_eq!(step_paths(&[script, art]), [notes.to_string_lossy()]);
-        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": {"Plan": "/x/plan.dxf"}}}});
+        // Each external reference names a file, also one called as a key of a step.
+        let xrefs = json!({"Plan": "/x/plan.dxf", "params": "/x/doors.dxf"});
+        let drawing = json!({"command": "document.open", "params": {"path": "/x/a.dxf", "dxf": {"xrefPaths": xrefs}}});
         // A file given by its bytes is named, not read.
         let placed = json!({"command": "file.place", "params": {"files": [{"name": "notes.txt", "dataBase64": "AAAA"}]}});
         let steps = [drawing, placed];
         let mut paths = step_paths(&steps);
         paths.sort_unstable();
-        assert_eq!(paths, ["/x/a.dxf", "/x/plan.dxf"]);
+        assert_eq!(paths, ["/x/a.dxf", "/x/doors.dxf", "/x/plan.dxf"]);
     }
 
     /// Canceling the batch keeps the failures before it: the log is written to its end.
@@ -2602,6 +2817,617 @@ mod tests {
         assert_eq!(r["failed"], 0);
         assert!(dest.join("a.svg").is_file(), "a.svg written");
         assert!(dest.join("b.svg").is_file(), "b.svg written");
+    }
+
+    /// A 600 by 400 document, for the files a batch places.
+    fn target() -> Session {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        s
+    }
+
+    /// Plays Unlock All on the files of `folder` with Place Object in Same Document, `options` added.
+    fn place_batch(s: &mut Session, folder: &std::path::Path, options: Value) -> Result<Value> {
+        let mut p = json!({
+            "folder": folder.to_string_lossy(),
+            "placeInSameDocument": true,
+            "label": "Icons",
+            "commands": [{"command": "object.unlockAll"}],
+        });
+        if let (Some(p), Some(options)) = (p.as_object_mut(), options.as_object()) {
+            p.extend(options.clone());
+        }
+        s.execute("action.batch", &p)
+    }
+
+    /// The name and geometric bounds of each object in the first layer of the active document,
+    /// bottom first.
+    fn placed_groups(s: &Session) -> Vec<(String, craft_geom::Rect)> {
+        let layer = &s.active().unwrap().doc.layers[0];
+        layer.children().unwrap().iter().map(|n| (n.name.clone().unwrap_or_default(), n.geometric_bounds().unwrap())).collect()
+    }
+
+    /// Each file's art, with what the steps drew, is a group centered on the first artboard, and the
+    /// files are closed and unchanged.
+    #[test]
+    fn batch_places_every_file_in_the_open_document() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place");
+        let files = [write_svg(&dir, "a.svg", "#f00"), write_svg(&dir, "b.svg", "#0f0")];
+        let before = files.each_ref().map(|f| std::fs::read(f).unwrap());
+        let mut s = target();
+        let uid = s.active().unwrap().uid;
+        // Without a stroke, the drawn art the group is centered by has the bounds of the paths.
+        let square = json!([
+            {"command": "paint.setStroke", "params": {"none": true}},
+            {"command": "shape.rectangle", "params": {"x": 60, "y": 10, "width": 30, "height": 30}},
+        ]);
+        let r = place_batch(&mut s, &dir, json!({"commands": square})).unwrap();
+        assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(0)), "{r}");
+        assert_eq!(s.documents().len(), 1, "the files are closed");
+        assert_eq!(s.active().unwrap().uid, uid);
+        let groups = placed_groups(&s);
+        assert_eq!(groups.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["a.svg", "b.svg"]);
+        for (name, bounds) in &groups {
+            assert!((bounds.width() - 80.0).abs() < 1e-6 && (bounds.height() - 30.0).abs() < 1e-6, "{name}: {bounds:?}");
+            let center = bounds.center();
+            assert!((center.x - 300.0).abs() < 1e-6 && (center.y - 200.0).abs() < 1e-6, "{name}: {bounds:?}");
+        }
+        let st = s.active().unwrap();
+        let ids: Vec<_> = st.doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(st.selection.objects, ids);
+        assert_eq!([&r["processed"][0]["placed"], &r["processed"][1]["placed"]], [&json!(ids[0].0), &json!(ids[1].0)]);
+        assert_eq!(files.each_ref().map(|f| std::fs::read(f).unwrap()), before, "the files on disk are unchanged");
+    }
+
+    #[test]
+    fn batch_placing_is_one_undo_step() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-undo");
+        write_svg(&dir, "a.svg", "#f00");
+        write_svg(&dir, "b.svg", "#0f0");
+        let mut s = target();
+        let steps = s.active().unwrap().history.undo.len();
+        place_batch(&mut s, &dir, json!({})).unwrap();
+        let history = &s.active().unwrap().history.undo;
+        assert_eq!(history.len(), steps + 1);
+        assert_eq!(history.last().unwrap().label, "Icons");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(placed_groups(&s).is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(placed_groups(&s).len(), 2);
+    }
+
+    /// A file that cannot be opened, one without art and one whose document a step closed are errors
+    /// in their rows; Stop on Errors ends the batch there and keeps what was placed.
+    #[test]
+    fn batch_placing_reports_files_it_cannot_place() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-errors");
+        write_svg(&dir, "a.svg", "#f00");
+        std::fs::write(dir.join("b.svg"), "not an svg").unwrap();
+        std::fs::write(dir.join("c.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"/>"#).unwrap();
+        write_svg(&dir, "d.svg", "#0f0");
+        for (stop, count, failed, names) in [(true, 2, 1, &["a.svg"][..]), (false, 4, 2, &["a.svg", "d.svg"][..])] {
+            let mut s = target();
+            let r = place_batch(&mut s, &dir, json!({"stopOnError": stop})).unwrap();
+            assert_eq!((&r["count"], &r["failed"], &r["stopped"]), (&json!(count), &json!(failed), &json!(stop)), "{r}");
+            assert_eq!(placed_groups(&s).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), names);
+            assert_eq!(s.documents().len(), 1, "the files that failed are closed too");
+            if !stop {
+                let error = r["processed"][2]["error"].as_str().unwrap();
+                assert!(error.contains("`c.svg` has no art to place"), "{error}");
+            }
+        }
+
+        let mut s = target();
+        let steps = s.active().unwrap().history.undo.len();
+        let r = place_batch(&mut s, &dir, json!({"commands": [{"command": "file.close"}]})).unwrap();
+        let error = r["processed"][0]["error"].as_str().unwrap();
+        assert!(error.contains("the action closed the file's document"), "{error}");
+        assert_eq!(s.documents().len(), 1);
+        assert_eq!(s.active().unwrap().history.undo.len(), steps, "a batch that places nothing adds no undo step");
+    }
+
+    /// A file that opens but has no art to place is in the error log. A batch refused because no
+    /// document is open leaves an earlier log as it is.
+    #[test]
+    fn batch_placing_logs_files_it_cannot_place() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-log");
+        let out = vectorcraft_testkit::TempDir::new("batch-place-log-out");
+        write_svg(&dir, "a.svg", "#f00");
+        let empty = dir.join("b.svg");
+        std::fs::write(&empty, r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"/>"#).unwrap();
+        let log = out.join("errors.txt");
+        std::fs::write(&log, "an earlier log").unwrap();
+        let options = json!({"stopOnError": false, "errorLogPath": log.to_string_lossy()});
+        assert!(place_batch(&mut Session::new(), &dir, options.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "an earlier log");
+
+        let r = place_batch(&mut target(), &dir, options).unwrap();
+        assert_eq!((&r["failed"], &r["errorLogPath"]), (&json!(1), &json!(log.to_string_lossy())), "{r}");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert_eq!((lines[0], lines[2]), ("Batch: Icons", "2 processed, 1 failed"));
+        assert!(lines[1].starts_with(&format!("{}: ", empty.display())) && lines[1].contains("has no art to place"), "{text}");
+    }
+
+    /// The refusals come before a file is opened and leave the document as it is.
+    #[test]
+    fn batch_placing_refuses_what_it_cannot_do() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-refused");
+        write_svg(&dir, "a.svg", "#f00");
+        let error = place_batch(&mut Session::new(), &dir, json!({})).unwrap_err().to_string();
+        assert!(error.contains("needs an open document"), "{error}");
+
+        let mut s = target();
+        let steps = s.active().unwrap().history.undo.len();
+        for (options, expected) in [
+            (json!({"placeInSameDocument": "yes"}), "`placeInSameDocument` must be true or false"),
+            (json!({"source": "datasets"}), "`source` must be `folder`"),
+            (json!({"destination": "saveAndClose"}), "`destination` must be `none`"),
+            (json!({"destination": "folder", "destinationFolder": dir.to_string_lossy()}), "`destination` must be `none`"),
+            (json!({"folder": dir.join("missing").to_string_lossy()}), "missing"),
+            (
+                json!({"commands": [{"command": "object.unlockAll"}, {"command": "edit.undoGroup.end"}]}),
+                "action step 2 (`edit.undoGroup.end`) failed: ",
+            ),
+            (json!({"commands": [{"command": "file.revert"}]}), "action step 1 (`file.revert`) failed: it does not work with"),
+            (json!({"commands": [{"command": "file.closeAll"}]}), "action step 1 (`file.closeAll`) failed: it does not work with"),
+            (json!({"commands": [{"command": "edit.clearHistory"}]}), "action step 1 (`edit.clearHistory`) failed: it does not work with"),
+        ] {
+            let error = place_batch(&mut s, &dir, options.clone()).unwrap_err().to_string();
+            assert!(error.contains(expected), "{options}: {error}");
+        }
+        assert_eq!(s.active().unwrap().history.undo.len(), steps);
+        let layer = s.active().unwrap().doc.layers[0].id;
+        s.execute("layer.setProps", &json!({"id": layer.0, "locked": true})).unwrap();
+        assert!(place_batch(&mut s, &dir, json!({})).is_err(), "the layer that takes new art is locked");
+        assert_eq!(s.documents().len(), 1);
+        assert!(placed_groups(&s).is_empty());
+    }
+
+    /// The group holds the art of every artboard and the artboards' background colors.
+    #[test]
+    fn batch_placing_takes_the_art_of_every_artboard() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-artboards");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        source.execute("artboard.setProps", &json!({"index": 0, "color": "#ff0000"})).unwrap();
+        source.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 100, "height": 80})).unwrap();
+        source.execute("shape.rectangle", &json!({"x": 210, "y": 10, "width": 20, "height": 20})).unwrap();
+        source.execute("document.save", &json!({"path": dir.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let groups = placed_groups(&s);
+        assert_eq!(groups.len(), 1);
+        let bounds = groups[0].1;
+        assert!((bounds.width() - 230.0).abs() < 1e-6 && (bounds.height() - 80.0).abs() < 1e-6, "{bounds:?}");
+    }
+
+    /// A layer's opacity stays on its art, on a group with the layer's name.
+    #[test]
+    fn batch_placing_keeps_the_look_of_a_layer() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-layer-look");
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        source.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let layer = source.active().unwrap().doc.layers[0].clone();
+        source.execute("transparency.set", &json!({"ids": [layer.id.0], "opacity": 50})).unwrap();
+        source.execute("document.save", &json!({"path": dir.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let children = s.active().unwrap().doc.layers[0].children().unwrap();
+        assert_eq!(children.len(), 1);
+        let members = children[0].children().unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!((members[0].name.as_ref(), members[0].opacity), (layer.name.as_ref(), 0.5));
+        assert!(matches!(members[0].kind, vectorcraft_doc::NodeKind::Group { .. }));
+    }
+
+    /// Undo takes back the edits that came before a placing batch in the same `command.batch`.
+    #[test]
+    fn a_placing_batch_keeps_the_undo_of_the_steps_before_it() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-nested");
+        write_svg(&dir, "a.svg", "#f00");
+        let mut s = target();
+        let steps = s.active().unwrap().history.undo.len();
+        let place = json!({"folder": dir.to_string_lossy(), "placeInSameDocument": true, "commands": [{"command": "object.unlockAll"}]});
+        let commands = json!([
+            {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}},
+            {"command": "action.batch", "params": place},
+        ]);
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        assert_eq!(placed_groups(&s).len(), 2, "the rectangle and the file's group");
+        while s.active().unwrap().history.undo.len() > steps {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(placed_groups(&s).is_empty());
+    }
+
+    /// The row of a placed file names the linked file that was not found; other rows have no warnings.
+    #[test]
+    fn batch_placing_gives_the_warnings_of_each_file() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-warnings");
+        write_svg(&dir, "a.svg", "#f00");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><image href="gone.png" width="20" height="20"/></svg>"#;
+        std::fs::write(dir.join("b.svg"), svg).unwrap();
+        let r = place_batch(&mut target(), &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert!(r["processed"][0].get("warnings").is_none(), "{r}");
+        let warnings = r["processed"][1]["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("gone.png")).count(), 1, "{warnings:?}");
+    }
+
+    /// Each missing file has one line, also when its name ends another missing file's name.
+    #[test]
+    fn open_warnings_name_each_missing_file_once() {
+        for path in ["11.png", "img/11.png", r"C:\img\11.png", "Disk:Art:11.png", " 11.png "] {
+            let given = format!("linked image '{path}' not found: a placeholder keeps its place until it is relinked");
+            let open = json!({"warnings": [&given], "missingLinks": [{"name": "11.png"}, {"name": "1.png"}]});
+            assert_eq!(open_warnings(&open), [given.as_str(), "linked file '1.png' wasn't found"]);
+        }
+    }
+
+    /// A clip that shows no art does not move the group off center, as with File › Place.
+    #[test]
+    fn batch_placing_centers_an_svg_without_its_empty_clips() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-empty-clip");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">
+            <defs><clipPath id="window"><rect x="225" y="155" width="100" height="80"/></clipPath></defs>
+            <rect x="10" y="10" width="10" height="20"/>
+            <g clip-path="url(#window)"><rect x="240" y="170" width="30" height="40" style="display:none"/></g>
+        </svg>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let layer = &s.active().unwrap().doc.layers[0];
+        let mut centers = Vec::new();
+        for node in layer.children().unwrap() {
+            node.walk(&mut |n| {
+                if let Some(b) = n.geometric_bounds().filter(|b| n.children().is_none() && b.width() == 10.0) {
+                    centers.push(b.center());
+                }
+            });
+        }
+        assert_eq!(centers.len(), 1, "the visible rectangle");
+        assert!((centers[0].x - 300.0).abs() < 1e-6 && (centers[0].y - 200.0).abs() < 1e-6, "{centers:?}");
+    }
+
+    /// A file whose steps fail is closed too, so its row keeps the warnings of opening it.
+    #[test]
+    fn batch_placing_keeps_the_warnings_of_a_failed_file() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-failed-warnings");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><image href="gone.png" width="20" height="20"/></svg>"#;
+        std::fs::write(dir.join("a.svg"), svg).unwrap();
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({"commands": [{"command": "object.align", "params": {}}]})).unwrap();
+        let row = &r["processed"][0];
+        assert!(row["error"].as_str().unwrap().contains("`object.align`"), "{r}");
+        let warnings = row["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("gone.png")), "{r}");
+        assert_eq!(s.documents().len(), 1);
+    }
+
+    /// A reverted document has lost the files placed in it, so no more go in.
+    #[test]
+    fn batch_placing_stops_when_its_document_is_reverted() {
+        let mut s = target();
+        let same = SameDocument::active(&mut s, "action.batch").unwrap();
+        same.activate(&mut s).unwrap();
+        s.doc_mut().unwrap().reverts += 1;
+        let error = same.activate(&mut s).unwrap_err().to_string();
+        assert!(error.contains("the action reverted the document"), "{error}");
+    }
+
+    /// Opens the file at `path` and places its art through `same`, as the batch does → the group's id.
+    fn place_file(s: &mut Session, same: &SameDocument, path: &std::path::Path) -> vectorcraft_doc::NodeId {
+        let path = path.to_string_lossy();
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        same.source.set(Some(s.active().unwrap().uid));
+        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
+    }
+
+    /// An object that took the id of a group that Undo removed is not selected with the groups
+    /// placed since. A group that Redo brought back is, also when it was moved.
+    #[test]
+    fn batch_placing_selects_only_its_own_groups_after_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-undone");
+        let (a, b) = (write_svg(&dir, "a.svg", "#f00"), write_svg(&dir, "b.svg", "#0f0"));
+        for redo in [false, true] {
+            let mut s = target();
+            let same = SameDocument::active(&mut s, "action.batch").unwrap();
+            let first = place_file(&mut s, &same, &a);
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            if redo {
+                s.execute("edit.redo", &json!({})).unwrap();
+            } else {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert!(s.active().unwrap().doc.node(first).is_none());
+                let square = json!({"x": 0, "y": 0, "width": 20, "height": 20});
+                for _ in 0..10 {
+                    if s.active().unwrap().doc.node(first).is_none() {
+                        s.execute("shape.rectangle", &square).unwrap();
+                    }
+                }
+            }
+            assert!(s.active().unwrap().doc.node(first).is_some(), "the id is in use again");
+            let second = place_file(&mut s, &same, &b);
+            let expected = if redo { vec![first, second] } else { vec![second] };
+            assert_eq!(s.active().unwrap().selection.objects, expected, "redo: {redo}");
+            assert_eq!(s.documents().len(), 1, "the files are closed");
+        }
+    }
+
+    /// Once an Undo has restored another state, a group renamed after a later placement is left out
+    /// too.
+    #[test]
+    fn batch_placing_leaves_out_a_group_renamed_after_an_undo() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-renamed");
+        let [a, b, c] = ["a.svg", "b.svg", "c.svg"].map(|name| write_svg(&dir, name, "#f00"));
+        let mut s = target();
+        let same = SameDocument::active(&mut s, "action.batch").unwrap();
+        let first = place_file(&mut s, &same, &a);
+        s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let second = place_file(&mut s, &same, &b);
+        assert_eq!(s.active().unwrap().selection.objects, [first, second]);
+        s.execute("layer.setProps", &json!({"id": first.0, "name": "Renamed"})).unwrap();
+        let third = place_file(&mut s, &same, &c);
+        assert_eq!(s.active().unwrap().selection.objects, [second, third]);
+    }
+
+    /// A file that is not placed leaves the groups placed before it selected, not what its steps
+    /// selected in their document.
+    #[test]
+    fn batch_placing_selects_its_groups_after_a_failed_file() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-failed-selection");
+        write_svg(&dir, "a.svg", "#f00");
+        std::fs::write(dir.join("b.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80"/>"#).unwrap();
+        let mut s = target();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        let steps = json!([{"command": "document.activate", "params": {"index": 0}}, {"command": "select.all"}]);
+        let r = place_batch(&mut s, &dir, json!({"commands": steps})).unwrap();
+        assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(1)), "{r}");
+        let placed = r["processed"][0]["placed"].as_u64().unwrap();
+        assert_eq!(s.active().unwrap().selection.objects, [vectorcraft_doc::NodeId(placed)]);
+    }
+
+    /// The frames of a thread are one thread in the document they are placed in, by a batch, by
+    /// File › Place without Link and by Break Link, and the second frame's list goes on counting.
+    #[test]
+    fn batch_placing_keeps_threaded_type_threaded() {
+        // The text and list count of each frame of the active document's one thread.
+        let thread = |s: &Session| {
+            let doc = &s.active().unwrap().doc;
+            assert_eq!(doc.text_threads.len(), 1);
+            let texts = doc.text_threads[0].iter().map(|id| match &doc.node(*id).unwrap().kind {
+                vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.list_count),
+                _ => panic!("a thread joins text frames"),
+            });
+            texts.collect::<Vec<_>>()
+        };
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-threads");
+        let path = dir.join("a.vectorcraft").to_string_lossy().into_owned();
+        let mut source = Session::new();
+        source.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+        let items = (1..=10).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+        let area = json!({"x": 10, "y": 10, "text": items, "area": {"width": 150, "height": 60}});
+        let a = source.execute("text.create", &area).unwrap()["id"].clone();
+        let b = source.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].clone();
+        source.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+        source.execute("text.thread.create", &json!({})).unwrap();
+        source.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+        source.execute("document.save", &json!({"path": path})).unwrap();
+        let expected = thread(&source);
+        assert!(expected.len() == 2 && expected[1].1 > 0, "{expected:?}");
+
+        let mut batch = target();
+        let r = place_batch(&mut batch, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(thread(&batch), expected, "the batch");
+        let mut placed = target();
+        placed.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+        assert_eq!(thread(&placed), expected, "File › Place");
+        let mut linked = target();
+        let ids = linked.execute("file.place", &json!({"path": path, "link": true})).unwrap()["ids"].clone();
+        assert!(linked.active().unwrap().doc.text_threads.is_empty());
+        linked.execute("links.embed", &json!({"ids": ids})).unwrap();
+        assert_eq!(thread(&linked), expected, "Break Link");
+    }
+
+    /// A 100×80 pt document at `path` that shows `art`.
+    fn write_document(path: &std::path::Path, art: impl FnOnce(&mut vectorcraft_doc::Document) -> vectorcraft_doc::Node) {
+        let mut doc = vectorcraft_doc::Document::new(100.0, 80.0);
+        let art = art(&mut doc);
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, art).unwrap();
+        std::fs::write(path, vectorcraft_format::save_file(&doc)).unwrap();
+    }
+
+    /// A 20×20 pt square of `doc` with its left edge at `x`.
+    fn square_at(doc: &mut vectorcraft_doc::Document, x: f64) -> vectorcraft_doc::Node {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 10.0, x + 20.0, 30.0));
+        vectorcraft_doc::Node::path(doc.alloc_id(), path, Default::default())
+    }
+
+    /// The template layers in a group and the hidden layers in an opacity mask are not placed, and
+    /// art on them near the edge of the canvas does not keep the file out.
+    #[test]
+    fn batch_placing_leaves_out_template_layers_in_groups() {
+        use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, OpacityMask};
+
+        /// A group of a square and a layer that is a template, or else hidden, its art far out.
+        fn group(doc: &mut Document, is_template: bool) -> Node {
+            let shown = square_at(doc, 10.0);
+            let far = square_at(doc, 3_999_900.0);
+            let mut left_out = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+            left_out.visible = is_template;
+            if let NodeKind::Layer { children, template, .. } = &mut left_out.kind {
+                children.push(far.into());
+                *template = is_template;
+            }
+            Node::group(doc.alloc_id(), vec![shown.into(), left_out.into()])
+        }
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-template-in-group");
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mask = group(doc, false);
+            let mut art = group(doc, true);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let (mut paths, mut layers) = (0, 0);
+        for node in s.active().unwrap().doc.layers[0].children().unwrap() {
+            vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                layers += usize::from(n.is_layer());
+            });
+        }
+        assert_eq!((paths, layers), (2, 0), "the square and the one in its mask");
+    }
+
+    /// [`square_at`] made into a guide.
+    fn guide_at(doc: &mut vectorcraft_doc::Document, x: f64) -> vectorcraft_doc::Node {
+        let mut path = square_at(doc, x);
+        if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut path.kind {
+            *guide = true;
+        }
+        path
+    }
+
+    /// The guides in a group and in an opacity mask are not placed, and a guide near the edge of the
+    /// canvas does not keep the file out. The clipping path of a group stays, and so does a path of
+    /// a compound path that is a guide, because the compound path draws it.
+    #[test]
+    fn batch_placing_leaves_out_guides_in_groups() {
+        use vectorcraft_doc::{Node, NodeKind, OpacityMask};
+
+        const FAR: f64 = 3_999_900.0;
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-guide-in-group");
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mask = vec![square_at(doc, 10.0).into(), guide_at(doc, FAR).into()];
+            let mask = Node::group(doc.alloc_id(), mask);
+            let compound = vec![square_at(doc, 10.0).into(), guide_at(doc, 40.0).into()];
+            let compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: compound, rule: Default::default() });
+            let mut clipping = square_at(doc, 10.0);
+            if let NodeKind::Path { clipping, .. } = &mut clipping.kind {
+                *clipping = true;
+            }
+            let clipped = vec![clipping.into(), square_at(doc, 10.0).into(), guide_at(doc, FAR).into()];
+            let clipped = Node::new(doc.alloc_id(), NodeKind::Group { children: clipped, clip: true });
+            let members = vec![compound.into(), clipped.into(), guide_at(doc, FAR).into()];
+            let mut art = Node::group(doc.alloc_id(), members);
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        let (mut paths, mut guides, mut clipping_paths) = (0, 0, 0);
+        for node in s.active().unwrap().doc.layers[0].children().unwrap() {
+            vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                guides += usize::from(n.is_guide());
+                clipping_paths += usize::from(matches!(n.kind, NodeKind::Path { clipping: true, .. }));
+            });
+        }
+        // The mask's square, the compound path's square and guide, and the clipped square and its clipping path.
+        assert_eq!((paths, guides, clipping_paths), (5, 1, 1));
+    }
+
+    /// A guide stays in a group or layer whose gradient spans it, and in a group inside that one, so
+    /// the gradient runs over the same box as in the file.
+    #[test]
+    fn batch_placing_keeps_a_guide_that_a_gradient_spans() {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        use vectorcraft_doc::{AppearanceItem, FillLayer, Node};
+
+        // The gradient is on a group with a guide, or on the layer, with a guide beside the group.
+        for on_layer in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("batch-place-gradient-guide");
+            write_document(&dir.join("a.vectorcraft"), |doc| {
+                let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+                let fill = vec![AppearanceItem::Fill(FillLayer::new(gradient))];
+                let inner = vec![square_at(doc, 10.0).into(), guide_at(doc, 40.0).into()];
+                let inner = Node::group(doc.alloc_id(), inner);
+                let guide = guide_at(doc, 70.0);
+                if on_layer {
+                    let layer = doc.layers[0].id;
+                    doc.insert(Some(layer), 0, guide).unwrap();
+                    std::sync::Arc::make_mut(&mut doc.layers[0]).appearance.items = fill;
+                    return inner;
+                }
+                let mut group = Node::group(doc.alloc_id(), vec![inner.into(), guide.into()]);
+                group.appearance.items = fill;
+                group
+            });
+            let mut s = target();
+            let r = place_batch(&mut s, &dir, json!({})).unwrap();
+            assert_eq!(r["failed"], 0, "{r}");
+            let bounds = placed_groups(&s)[0].1;
+            assert!((bounds.width() - 80.0).abs() < 1e-6, "on_layer {on_layer}, from the square to the far guide: {bounds:?}");
+        }
+    }
+
+    /// A file whose opacity-mask art would leave the canvas is not placed.
+    #[test]
+    fn batch_placing_checks_where_opacity_masks_lie() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-far-mask");
+        write_document(&dir.join("a.vectorcraft"), |doc| {
+            let mut art = square_at(doc, 10.0);
+            let mask = square_at(doc, 3_999_900.0);
+            art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, false)));
+            art
+        });
+        let mut s = target();
+        let r = place_batch(&mut s, &dir, json!({})).unwrap();
+        let error = r["processed"][0]["error"].as_str().unwrap();
+        assert!(error.contains("placed art lies outside the canvas"), "{error}");
+        assert!(placed_groups(&s).is_empty());
+    }
+
+    /// A step that panics ends the batch and its undo step: the file's document is closed, the
+    /// document the files go into is active, and the edits made later are steps of their own.
+    #[test]
+    fn a_panic_in_a_placing_batch_ends_its_undo_step() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-panic");
+        write_svg(&dir, "a.svg", "#f00");
+        let mut s = target();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.set_active(0);
+        let (uid, steps) = (s.active().unwrap().uid, s.active().unwrap().history.undo.len());
+        crate::cmd::PANIC_IN.set(Some("view.capsLock"));
+        let e = place_batch(&mut s, &dir, json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}]})).unwrap_err();
+        assert!(matches!(&e, EngineError::Internal { msg, .. } if msg == "view.capsLock panicked"), "{e}");
+        assert_eq!((s.documents().len(), s.active().unwrap().uid), (2, uid));
+        assert!(s.active().unwrap().undo_group.is_none());
+        for x in [0, 50] {
+            s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        assert_eq!(s.active().unwrap().history.undo.len(), steps + 2);
+    }
+
+    /// With Override Open off, the document a step opens stays open and the file is still placed.
+    #[test]
+    fn batch_placing_leaves_the_documents_a_step_opens() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-opens");
+        let other = vectorcraft_testkit::TempDir::new("batch-place-opens-other");
+        write_svg(&dir, "a.svg", "#f00");
+        let extra = write_svg(&other, "extra.svg", "#00f");
+        let mut s = target();
+        let uid = s.active().unwrap().uid;
+        let open = json!([{"command": "document.open", "params": {"path": extra.to_string_lossy()}}]);
+        let r = place_batch(&mut s, &dir, json!({"overrideOpen": false, "commands": open})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(s.documents().len(), 2);
+        assert_eq!(s.active().unwrap().uid, uid);
+        assert_eq!(placed_groups(&s).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["a.svg"]);
     }
 
     #[test]
@@ -3669,6 +4495,58 @@ mod tests {
         }
     }
 
+    /// A symbol instance with a URL and an Image Map shape counts where its symbol's art shows: a
+    /// `rect` that shows only the stroke in the art numbers the name, and one past the stroke does not.
+    #[test]
+    fn batch_reserves_an_image_map_where_the_export_shows_the_art_of_a_mapped_symbol_instance() {
+        let src = tmp("keep-map-symbol-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        // The path ends at 8 pt and its 4 pt stroke at 10 pt.
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Box"})).unwrap();
+        s.execute("attributes.set", &json!({"url": "https://example.com/a", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, rect, expected) in [("stroke", [9, 2, 10, 10], numbered), ("past", [11, 2, 9, 10], plain)] {
+            let dest = tmp(&format!("keep-map-symbol-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            let export = json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client", "rect": rect}});
+            let r = batch_into(&src, &dest, json!({}), json!([export]));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
+    }
+
+    /// An object whose URL an image map leaves out does not count: no map is written, so an `a.html` in
+    /// the destination folder does not number the source file's name. It does count after a step that
+    /// can give it another URL.
+    #[test]
+    fn batch_reserves_no_image_map_for_an_object_whose_url_the_map_leaves_out() {
+        let src = tmp("keep-map-refused-src");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 6, "height": 6})).unwrap();
+        s.execute("attributes.set", &json!({"url": "javascript:alert(1)", "imageMap": "rectangle"})).unwrap();
+        s.execute("document.save", &json!({"path": src.join("a.vectorcraft").to_string_lossy()})).unwrap();
+        let select = json!({"command": "select.all", "params": {}});
+        let relink = json!({"command": "attributes.set", "params": {"url": "https://example.com/a"}});
+        let plain: &[&str] = &["a.html", "a.jpg"];
+        let numbered: &[&str] = &["a-2.html", "a-2.jpg", "a.html"];
+        for (tag, mut commands, expected) in [("as-saved", vec![], plain), ("relinked", vec![select, relink], numbered)] {
+            let dest = tmp(&format!("keep-map-refused-{tag}"));
+            std::fs::write(dest.join("a.html"), b"keep").unwrap();
+            commands.push(json!({"command": "document.export", "params": {"format": "jpg", "imageMap": "client"}}));
+            let r = batch_into(&src, &dest, json!({}), Value::Array(commands));
+            assert_eq!(r["failed"], 0, "{tag}: {r}");
+            assert_eq!(std::fs::read(dest.join("a.html")).unwrap(), b"keep", "{tag}: {r}");
+            assert_eq!(file_names(&dest), expected, "{tag}: {r}");
+        }
+    }
+
     /// A later number of an export counts what is already in the destination folder as the first one
     /// does: a file with the name of its image map and a link that leads nowhere.
     #[test]
@@ -4100,6 +4978,106 @@ mod tests {
             assert_eq!(file_names(&dest.join(stem)), ["Logo.svg"], "{r}");
         }
         assert!(file_names(&own).is_empty(), "{r}");
+    }
+
+    /// A new document with an empty data set for each of `names` and an extruded rectangle collected
+    /// as the 3D asset `Box` and as the picture asset `Logo`.
+    fn with_3d_asset(names: &[&str]) -> Session {
+        let mut s = with_data_sets(names);
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.extrude", "params": {"depth": 20.0}})).unwrap();
+        s.execute("assets.add", &json!({"ids": [id], "name": "Logo"})).unwrap();
+        s.execute("layer.setProps", &json!({"id": id, "name": "Box"})).unwrap();
+        s.execute("assets.add3D", &json!({"ids": [id], "format": "obj"})).unwrap();
+        s
+    }
+
+    /// Override Export writes an Export 3D Assets step's mesh files into a folder for each data set
+    /// inside the destination folder, the one the pass's Export Assets step writes its pictures
+    /// into. With Override Export off, the files go to the step's folder and the batch warns that
+    /// every data set writes them there.
+    #[test]
+    fn batch_override_export_sends_3d_asset_files_to_the_destination_folder() {
+        for redirected in [true, false] {
+            let own = vectorcraft_testkit::TempDir::new("batch-assets-3d-own");
+            let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-out");
+            let mut s = with_3d_asset(&["a", "b"]);
+            let r = s
+                .execute(
+                    "action.batch",
+                    &json!({
+                        "source": "datasets",
+                        "destinationFolder": dest.to_string_lossy(),
+                        "overrideExport": redirected,
+                        "commands": [
+                            {"command": "assets.export3D", "params": {"folder": own.to_string_lossy()}},
+                            {"command": "assets.export", "params": {"folder": own.to_string_lossy(), "formats": [{"format": "svg"}]}}
+                        ]
+                    }),
+                )
+                .unwrap();
+            assert_eq!(r["failed"], 0, "{r}");
+            let files = ["Box.mtl", "Box.obj", "Logo.svg"];
+            if redirected {
+                assert_eq!(file_names(&dest), ["Untitled_a", "Untitled_b"], "{r}");
+                for stem in ["Untitled_a", "Untitled_b"] {
+                    assert_eq!(file_names(&dest.join(stem)), files, "{r}");
+                }
+                assert!(file_names(&own).is_empty(), "{r}");
+                assert!(r.get("warning").is_none(), "{r}");
+            } else {
+                assert_eq!(file_names(&own), files, "{r}");
+                assert!(file_names(&dest).is_empty(), "{r}");
+                assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
+            }
+        }
+    }
+
+    /// Over a folder of files, an Export 3D Assets step without a `folder` of its own writes into a
+    /// folder for each source file, and one that is already in the destination folder keeps its
+    /// contents: the source file's folder is numbered.
+    #[test]
+    fn batch_override_export_gives_each_source_file_a_folder_of_3d_assets() {
+        let src = vectorcraft_testkit::TempDir::new("batch-assets-3d-src");
+        for name in ["a.vectorcraft", "b.vectorcraft"] {
+            with_3d_asset(&[]).execute("document.save", &json!({"path": src.join(name).to_string_lossy()})).unwrap();
+        }
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-src-out");
+        std::fs::create_dir(dest.join("a")).unwrap();
+        std::fs::write(dest.join("a").join("Box.obj"), b"keep").unwrap();
+        let r = batch_into(&src, &dest, json!({}), json!([{"command": "assets.export3D", "params": {}}]));
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["a", "a-2", "b"], "{r}");
+        assert_eq!(std::fs::read(dest.join("a").join("Box.obj")).unwrap(), b"keep", "{r}");
+        for folder in ["a-2", "b"] {
+            assert_eq!(file_names(&dest.join(folder)), ["Box.mtl", "Box.obj"], "{r}");
+        }
+    }
+
+    /// Two Export 3D Assets steps with folders of their own share the data set's folder, and the
+    /// later one writes over the files of the earlier one instead of numbering its own.
+    #[test]
+    fn batch_override_export_gives_two_3d_asset_steps_one_folder() {
+        let first = vectorcraft_testkit::TempDir::new("batch-assets-3d-first");
+        let second = vectorcraft_testkit::TempDir::new("batch-assets-3d-second");
+        let dest = vectorcraft_testkit::TempDir::new("batch-assets-3d-shared");
+        let r = with_3d_asset(&["a"])
+            .execute(
+                "action.batch",
+                &json!({
+                    "source": "datasets",
+                    "destinationFolder": dest.to_string_lossy(),
+                    "commands": [
+                        {"command": "assets.export3D", "params": {"folder": first.to_string_lossy()}},
+                        {"command": "assets.export3D", "params": {"folder": second.to_string_lossy()}}
+                    ]
+                }),
+            )
+            .unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        assert_eq!(file_names(&dest), ["Untitled_a"], "{r}");
+        assert_eq!(file_names(&dest.join("Untitled_a")), ["Box.mtl", "Box.obj"], "{r}");
     }
 
     /// Override Save names each file with the extension of the format the step names, also over
@@ -6398,6 +7376,26 @@ mod tests {
         assert!(r.get("warning").is_none(), "{r}");
     }
 
+    /// The same for a document opened from a library graphic, which each data set's save replaces.
+    #[test]
+    fn batch_warns_when_a_recorded_save_puts_every_data_set_in_one_library_graphic() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        s.execute("library.create", &json!({"name": "Brand"})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let g = s.execute("library.add", &json!({"kind": "graphic", "ids": [id], "name": "Logo"})).unwrap()["id"].clone();
+        s.execute("library.editGraphic", &json!({"item": g})).unwrap();
+        for name in ["A", "B"] {
+            s.execute("dataset.new", &json!({"name": name})).unwrap();
+        }
+        let save = json!([{"command": "document.save", "params": {}}]);
+        let r = s.execute("action.batch", &json!({"source": "datasets", "commands": save})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
+        assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
+        let folder = json!({"source": "datasets", "destination": "folder", "destinationFolder": "/out", "commands": save});
+        assert!(!batch_overwrites_one_file(&s, &folder), "Override Save points each save into the folder");
+    }
+
     #[test]
     fn batch_save_and_close_after_a_redirected_save_writes_each_data_set_to_its_own_file() {
         let save_close = |dest: &std::path::Path| {
@@ -6501,6 +7499,27 @@ mod tests {
             let step = json!([{"command": id, "params": {"path": "/x/a.out"}}]);
             assert!(with(json!({"destination": "folder", "destinationFolder": "/out", "commands": step})), "{id} keeps its path");
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
+        }
+    }
+
+    /// An asset export that names a folder writes every data set there unless Override Export gives
+    /// each its own; one that names none returns its files.
+    #[test]
+    fn batch_warns_for_a_fixed_folder_in_recorded_asset_exports() {
+        let session = with_data_sets(&["A", "B"]);
+        for id in ["assets.export", "assets.export3D"] {
+            let warns = |batch: Value, params: Value| {
+                let mut p = json!({"source": "datasets", "commands": [{"command": id, "params": params}]});
+                p.as_object_mut().unwrap().extend(batch.as_object().unwrap().clone());
+                batch_overwrites_one_file(&session, &p)
+            };
+            let kept = json!({"folder": "/x"});
+            assert!(warns(json!({}), kept.clone()), "{id} keeps its folder without a destination folder");
+            assert!(warns(json!({"destinationFolder": "/out", "overrideExport": false}), kept.clone()), "{id} keeps its folder");
+            assert!(!warns(json!({"destinationFolder": "/out"}), kept), "{id} gets a folder for each data set");
+            for none in [json!({}), json!({"folder": ""}), json!({"folder": null})] {
+                assert!(!warns(json!({}), none.clone()), "{id} {none}: the data comes back");
+            }
         }
     }
 

@@ -4,6 +4,7 @@
 //! [`Archive`] reads the files of a ZIP archive, stored or deflated, as PKWARE's APPNOTE.TXT
 //! describes the format (<https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>).
 
+use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 
 use flate2::Crc;
@@ -190,6 +191,10 @@ struct Entry {
 pub struct Archive<'a> {
     zip: &'a [u8],
     entries: Vec<Entry>,
+    /// The number in `entries` of the first file of each name, in ASCII lowercase.
+    names: HashMap<String, usize>,
+    /// The bytes of the central directory's file records, when the directory ends at its end record.
+    directory: Option<usize>,
 }
 
 impl<'a> Archive<'a> {
@@ -235,17 +240,51 @@ impl<'a> Archive<'a> {
             });
             at = name_at.checked_add(name_len + extra + comment).ok_or_else(damaged)?;
         }
-        Ok(Self { zip, entries })
+        let mut names = HashMap::with_capacity(count);
+        for (i, e) in entries.iter().enumerate() {
+            names.entry(e.name.to_ascii_lowercase()).or_insert(i);
+        }
+        let start = start as usize;
+        let joined = u32_at(end + 12).and_then(|size| start.checked_add(size as usize)) == Some(end);
+        Ok(Self { zip, entries, names, directory: joined.then_some(at - start) })
+    }
+
+    /// The bytes of the records that list the archive's files: what listing the archive again
+    /// goes through. `None` when the archive says that its list of files doesn't end where its end
+    /// record starts: another reader may then find another list.
+    pub fn directory_size(&self) -> Option<usize> {
+        self.directory
+    }
+
+    /// The bytes by which the archive's files are larger packed than unpacked, added up.
+    pub fn padding(&self) -> u64 {
+        self.entries.iter().map(|e| e.packed.saturating_sub(e.size) as u64).sum()
     }
 
     /// The file `name`, matched in any ASCII case.
     fn entry(&self, name: &str) -> Option<&Entry> {
-        self.entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+        self.entries.get(*self.names.get(&name.to_ascii_lowercase())?)
     }
 
     /// Does the archive hold the file `name` (in any ASCII case)?
     pub fn contains(&self, name: &str) -> bool {
         self.entry(name).is_some()
+    }
+
+    /// The size the file `name` (in any ASCII case) unpacks to, as the archive gives it.
+    pub fn size(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size)
+    }
+
+    /// The size the first file named exactly `name` unpacks to, as the archive gives it.
+    pub fn exact_size(&self, name: &str) -> Option<usize> {
+        self.entries.iter().find(|e| e.name == name).map(|e| e.size)
+    }
+
+    /// The most bytes that reading the file `name` (in any ASCII case) goes through, packed or
+    /// unpacked, when it unpacks to the size the archive gives it.
+    pub fn work(&self, name: &str) -> Option<usize> {
+        self.entry(name).map(|e| e.size.max(e.packed))
     }
 
     /// The bytes of the file `name` (matched in any ASCII case; None: the archive has no such
@@ -349,5 +388,43 @@ mod limit_tests {
         let over: Vec<(String, &[u8])> = (0..65535).map(|i| (format!("{i}"), &[][..])).collect();
         assert!(store(&over).is_err());
         assert!(deflate(&over, FIXED_TIME, || false).is_err());
+    }
+
+    /// Names match in any ASCII case, and the first of two files with one name is read.
+    #[test]
+    fn the_first_file_of_a_name_is_read_in_any_ascii_case() {
+        let zip = store(&[("a/File.xml", "first"), ("A/file.XML", "second"), ("a/Ü.xml", "third")]).unwrap();
+        let archive = Archive::open(&zip, 8).unwrap();
+        for name in ["a/File.xml", "A/FILE.XML", "a/file.xml"] {
+            assert_eq!(archive.read(name, 8), Ok(Some(b"first".to_vec())), "{name}");
+        }
+        assert_eq!(archive.size("A/Ü.XML"), Some(5));
+        assert!(!archive.contains("a/ü.xml"));
+    }
+
+    /// The directory's size is the one the archive's end record gives, 10 bytes from its end.
+    #[test]
+    fn the_directory_size_is_the_one_the_archive_records() {
+        for files in [&[("a.txt", "first")][..], &[("a.txt", "first"), ("a longer name.txt", "")], &[]] {
+            let zip = store(files).unwrap();
+            let recorded = zip.last_chunk::<10>().and_then(|end| end.first_chunk::<4>()).copied().map(u32::from_le_bytes);
+            assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), Some(recorded.unwrap() as usize));
+        }
+        // A byte between the list and the end record.
+        let mut zip = store(&[("a.txt", "first")]).unwrap();
+        zip.insert(zip.len() - 22, 0);
+        assert_eq!(Archive::open(&zip, 8).unwrap().directory_size(), None);
+    }
+
+    /// Only what a file is larger packed than unpacked counts, for each file.
+    #[test]
+    fn the_padding_is_what_files_are_larger_packed() {
+        assert_eq!(Archive::open(&store(&[("a", "first"), ("b", "second")]).unwrap(), 8).unwrap().padding(), 0);
+        let mut zip = deflate(&[("a", &[0; 100][..]), ("b", b"second")], FIXED_TIME, || false).unwrap();
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 0, "a file that packs smaller takes nothing off");
+        // The size of the last file, 24 bytes into its record: a 46-byte header and a 1-byte name.
+        let at = zip.len() - 22 - 47 + 24;
+        zip[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(Archive::open(&zip, 8).unwrap().padding(), 4);
     }
 }

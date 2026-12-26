@@ -7,7 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
-pub use assets::{collects_art, export_file_names as asset_export_file_names};
+pub use assets::{ASSET_STEP, MeshExport, collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
 pub mod bookmarks;
@@ -58,6 +58,8 @@ mod info;
 pub(crate) mod inline;
 mod interactivity;
 mod intertwine;
+#[cfg(test)]
+pub(crate) use intertwine::expand_intertwines;
 pub mod kinsokusets;
 pub(crate) mod layer;
 mod layerpanel;
@@ -83,14 +85,15 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
+pub use panelcmds::FONT_REFLOW_SELECTION_WARNING;
+pub(crate) use panelcmds::{follow_paste, font_reflow_selection, paste_place, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
 pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
-mod patterncmds;
+pub(crate) mod patterncmds;
 pub mod patternlib;
 pub mod pdfcmds;
 pub mod perspgrid;
@@ -133,6 +136,7 @@ pub(crate) mod tags;
 mod textedit;
 
 pub use textedit::effective_kerning;
+pub(crate) use textedit::selection_scope;
 mod retype;
 mod stepandrepeat;
 pub mod textstyles;
@@ -142,6 +146,7 @@ pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
+mod unused;
 mod variablecmds;
 pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
@@ -377,12 +382,6 @@ macro_rules! cmd {
 }
 pub(crate) use cmd;
 
-/// Whether command `id` changes the fonts available and lays the type of the open documents out
-/// again as it runs, so that a selected range of text can be lost.
-pub(crate) fn changes_fonts(id: &str) -> bool {
-    matches!(id, "text.rescanFonts" | "text.addFontFiles" | "text.useDocumentFonts")
-}
-
 pub fn command_specs() -> &'static [CommandSpec] {
     static SPECS: std::sync::OnceLock<Vec<CommandSpec>> = std::sync::OnceLock::new();
     SPECS.get_or_init(|| {
@@ -424,6 +423,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::scan::specs());
         v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());
@@ -476,6 +476,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(stylelib::specs());
         v.extend(symbollib::specs());
         v.extend(brushlib::specs());
+        v.extend(unused::specs());
         v.extend(library::specs());
         v.extend(expand::specs());
         v.extend(attributes::specs());
@@ -485,6 +486,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         // Language packs need a font store, which the web build has none of.
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
+        // Installed fonts need one too.
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::font_install::specs());
         v.extend(svgfilter::specs());
         v.extend(svg_source::specs());
         v.extend(newart::specs());
@@ -1042,7 +1046,9 @@ pub(crate) use effectcmd::effect_lists_matched;
 
 /// A centerline traced off the UI thread for the dialog's preview, and what it traced.
 pub use addons::{CenterlineFound, CenterlineRun};
-pub(crate) use addons::{DecodedImages, refresh_color_masks};
+pub(crate) use addons::{
+    DecodedImages, MaskPixels, hides_its_colors, mask_colors_in_numbers_of, recolored_color_mask, refresh_color_masks, set_hidden_colors,
+};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
 pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
@@ -1052,10 +1058,11 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
-/// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
-pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
+/// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
+/// its menus' entries off where the command would refuse.
+pub use layer::{can_collect_in_new, can_collect_selection, can_toggle_layer_clip, locked_within};
+pub(crate) use object::{add_flat_warning, bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
+pub(crate) use object::{aligned_symbols, keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks, snaps_after_edit};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
@@ -1077,6 +1084,7 @@ pub(crate) use paint::SelectionPaints;
 /// The faces and edges of Live Paint groups among objects that count with their group
 /// ([`crate::DocState::live_paint_covered_kept`] keeps an empty answer).
 pub(crate) use paint::live_paint_covered;
+pub(crate) use paint::picked_mesh_points_of;
 #[cfg(test)]
 pub(crate) use paint::{PAINTS_READ, WEIGHTS_READ};
 #[cfg(test)]
@@ -1192,6 +1200,14 @@ pub use brushsym::{brush_targets, drawn_brush};
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).
 pub use brushsym::current_symbol;
+
+/// Whether a symbol instance has changes of its own (Reset Symbol Instance undoes them), and the
+/// symbol that the nested symbol instance selected with Direct Selection shows (the Symbols panel
+/// and the Control bar read them).
+pub use brushsym::{instance_changed, picked_nested_symbol};
+
+/// The variants of dynamic symbols worked out again after an edit, and those nothing draws deleted.
+pub(crate) use brushsym::{drop_unused_variants, refresh_symbol_variants};
 
 /// The byte order of UTF-16 text without a byte-order mark, by Import Data Sets' rule (the Graph
 /// Data window reads files by it too).

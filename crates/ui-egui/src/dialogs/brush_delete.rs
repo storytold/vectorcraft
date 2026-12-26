@@ -1,6 +1,7 @@
 //! The Brushes panel's Delete Brush question ([`ask`]): Yes or No when none of the brushes is in
-//! use, else Remove Strokes or Cancel. Yes and Remove Strokes run `brush.delete`, which leaves the
-//! strokes that used the brushes as plain strokes.
+//! use, else Expand Strokes, Remove Strokes or Cancel. Yes and Remove Strokes run `brush.delete`,
+//! which leaves the strokes that used the brushes as plain strokes; Expand Strokes runs it with
+//! `expandStrokes`, which puts the brushes' art in place of those strokes.
 //!
 //! The question is a prompt on the window's dialog host; [`pump`] reads its answer each frame.
 
@@ -34,8 +35,11 @@ pub fn ask(app: &mut VectorcraftApp, params: Value, used: bool) {
     };
     let (message, yes, no) = words(used);
     let doc = app.session.active().map(|d| (d.uid, d.reverts));
-    let prompt =
-        StandardPrompt::custom(message).button(PromptChoice::Proceed, yes).button(PromptChoice::Cancel, no).tag(BrushDeleteAsk { doc, params, used });
+    let mut prompt = StandardPrompt::custom(message).button(PromptChoice::Proceed, yes);
+    if used {
+        prompt = prompt.button(PromptChoice::Alternate, tl!("Expand Strokes"));
+    }
+    let prompt = prompt.button(PromptChoice::Cancel, no).tag(BrushDeleteAsk { doc, params, used });
     dialogs.with(|host| host.open(BrushDeleteQuestion(prompt)));
 }
 
@@ -43,7 +47,7 @@ pub fn ask(app: &mut VectorcraftApp, params: Value, used: bool) {
 fn words(used: bool) -> (&'static str, &'static str, &'static str) {
     if used {
         (
-            tl!("Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?"),
+            tl!("Strokes use one or more of these brushes. Expand those strokes or take the brushes off them, and delete the brushes?"),
             tl!("Remove Strokes"),
             tl!("Cancel"),
         )
@@ -74,20 +78,26 @@ fn names(params: &Value) -> Vec<String> {
     }
 }
 
-/// Runs the command of the answer the question got this frame. Only Yes and Remove Strokes act.
+/// Runs the command of the answer the question got this frame. Only Yes, Remove Strokes and Expand Strokes act.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let Some(DialogResult::Ok(mut answer)) = dialogs.with(|host| host.take::<BrushDeleteQuestion>()) else { return };
-    if answer.choice != PromptChoice::Proceed {
-        return;
+    let choice = answer.choice;
+    let Some(mut ask) = answer.take_tag::<BrushDeleteAsk>() else { return };
+    match choice {
+        PromptChoice::Proceed => {}
+        PromptChoice::Alternate if ask.used => {
+            if let Some(params) = ask.params.as_object_mut() {
+                params.insert("expandStrokes".into(), json!(true));
+            }
+        }
+        _ => return,
     }
-    if let Some(ask) = answer.take_tag::<BrushDeleteAsk>() {
-        confirm(app, ask);
-    }
+    confirm(app, ask);
 }
 
 /// Yes on brushes that a stroke has started to use since the question opened asks again with Remove
-/// Strokes and Cancel. When another document has become the active one, nothing is deleted.
+/// Strokes, Expand Strokes and Cancel. When another document has become the active one, nothing is deleted.
 fn confirm(app: &mut VectorcraftApp, question: BrushDeleteAsk) {
     if !confirmation_is_current(app, question.doc) {
         return;

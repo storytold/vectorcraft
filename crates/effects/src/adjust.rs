@@ -425,6 +425,7 @@ impl ColorVisitor for Live<'_, '_> {
     fn color(&mut self, c: Color) -> Color {
         self.map.apply(c)
     }
+    // No mask is left on the images it recolors: `show_color_masks` made the masked pixels their own.
     fn image(&mut self, key: &str, _embedded_profile: bool, _masked: bool) -> Option<String> {
         (self.images)(key, self.map)
     }

@@ -1235,6 +1235,41 @@ fn move_takes_several_effects_that_land_together_in_order() {
     assert_eq!(node(&s, id).appearance, before);
 }
 
+/// A 3D effect's environment is set with `effect.setParams` in one undo step and saved in the native
+/// file; an unknown environment and a value out of range are refused without an undo step.
+#[test]
+fn a_3d_environment_is_one_undo_step_and_saved() {
+    let (mut s, id) = session_with_rect();
+    s.execute("effect.apply", &json!({"effect": effects::EXTRUDE, "ids": [id.0], "item": null})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    for (params, why) in [
+        (json!({"environment": "beach"}), "environment must be one of studio"),
+        (json!({"environmentRotation": 181}), "environmentRotation must be a number from -180 to 180"),
+        (json!({"environmentIntensity": 201}), "environmentIntensity must be a number from 0 to 200"),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let e = s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap_err().to_string();
+        assert!(e.contains(why), "{params}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let plain = effects::solid_art(&node(&s, id)).unwrap();
+    let params = json!({"environment": "warehouse", "environmentRotation": -45, "environmentIntensity": 150});
+    s.execute("effect.setParams", &json!({"ids": [id.0], "index": 0, "item": null, "params": params})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    let art = effects::solid_art(&node(&s, id)).unwrap();
+    assert_ne!(art, plain);
+    // Saved and opened again, the effect keeps its environment and draws the same.
+    let restored = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let fx = &restored.node(id).unwrap().appearance.effects[0];
+    for (key, value) in params.as_object().unwrap() {
+        assert_eq!(fx.params.get(key), Some(value), "{key}");
+    }
+    assert_eq!(effects::solid_art(restored.node(id).unwrap()).unwrap(), art);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(effects::solid_art(&node(&s, id)).unwrap(), plain);
+}
+
 /// A 3D effect's shadow is set with `effect.setParams` in one undo step, saved in the native file,
 /// drawn in exports and kept as a path by Expand Appearance; settings out of range are refused
 /// without an undo step.
@@ -1778,6 +1813,43 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!(d.node(id), before.node(id), "the original IDs and effects stay intact");
     assert_eq!(d.images, before.images);
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
+}
+
+/// Expand Appearance of area type with a 3D effect, a Pathfinder effect and a frame that has an
+/// effect of its own makes the faces the canvas draws: those of the frame and the characters
+/// together, combined.
+#[test]
+fn type_with_a_framed_solid_expands_to_its_combined_faces() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let result = s.execute("text.create", &json!({"text": "Hi", "x": 20, "y": 20, "area": {"width": 100, "height": 80}})).unwrap();
+    let id = NodeId(result["id"].as_u64().unwrap());
+    let mut d = s.doc().unwrap().doc.as_ref().clone();
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let n = d.node_mut(id).unwrap();
+    n.appearance.effects = vec![effect("threeD.extrude", json!({"depth": 20, "position": "isometricTop"})), effect("pathfinder.add", json!({}))];
+    let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+    let mut frame = Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
+    frame.effects.push(effect("path.offsetPath", json!({"offset": 10})));
+    t.type_path_paint = Some(Box::new(frame));
+
+    let shapes = |n: &Node| {
+        let mut count = 0;
+        n.walk(&mut |c| count += usize::from(c.path_data().is_some()));
+        count
+    };
+    let faces = effects::solid_art_drawn_in(Some(&d), d.node(id).unwrap()).unwrap();
+    let drawn = effects::evaluate_container(Some(&d), &faces).unwrap();
+    assert!(shapes(&drawn) < shapes(&faces), "{} and {}", shapes(&drawn), shapes(&faces));
+
+    let mut raster = super::RasterBudget::new();
+    let mut out = vec![];
+    super::expand_node(&mut d, id, &[], &mut out, &mut raster);
+    let expanded = d.node(id).unwrap();
+    assert_eq!(shapes(expanded), shapes(&drawn));
+    let (got, want) = (expanded.geometric_bounds().unwrap(), drawn.geometric_bounds().unwrap());
+    assert!((got.width() - want.width()).abs() < 1e-6 && (got.height() - want.height()).abs() < 1e-6, "{got:?} and {want:?}");
 }
 
 /// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.

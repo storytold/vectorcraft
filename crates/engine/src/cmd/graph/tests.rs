@@ -1,6 +1,9 @@
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{CharStyle, ColumnDesign, ColumnType, Fractions, GraphKind, GraphSpec, NodeKind};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{
+    CharStyle, ColorMode, ColumnDesign, ColumnType, Dash, Fractions, GraphKind, GraphSpec, LineCap, LineJoin, NodeKind, SeriesPaint,
+    SeriesStrokeStyle,
+};
 
 use crate::{NodeId, Session};
 
@@ -234,7 +237,7 @@ fn painting_a_series_is_one_undoable_edit() {
     assert!(s.doc().unwrap().doc.node(id).unwrap().extras().graph.as_ref().unwrap().series_paints.is_empty());
     assert_eq!(
         group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap()[0].appearance.fill_paint().color(),
-        Some(super::default_series_color(0))
+        Some(super::default_series_color(0, ColorMode::Rgb))
     );
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(
@@ -3699,6 +3702,42 @@ fn redefining_a_graphic_style_keeps_an_edited_mark_of_a_linked_series_group() {
     assert!(marks[1..].iter().all(|m| d.node(*m).unwrap().extras().graphic_style == Some(style.id)));
 }
 
+/// Redefine Graphic Style on a linked series group that a placement turned gives its paths the Transform effect of the
+/// style with the group's map of the placement. A path with its own link to the style keeps its own effect without one.
+#[test]
+fn redefining_a_graphic_style_keeps_the_placement_of_a_linked_series_group() {
+    let (mut s, id, _, marks) = column_marks();
+    let (group, _) = series_0_group(&s, id);
+    let (rect, _) = blue_style(&mut s, "Blue", false);
+    s.execute("effect.apply", &json!({"ids": [rect.0], "effect": "distort.transform", "item": null, "params": {"rotate": 30, "reference": 0}}))
+        .unwrap();
+    s.execute("graphicStyle.new", &json!({"id": rect.0, "name": "Turned"})).unwrap();
+    let style = s.doc().unwrap().doc.graphic_style("Turned").unwrap().clone();
+    let map = json!([0.8, 0.6, -0.6, 0.8]);
+    s.edit("Link", |d, _| {
+        let g = d.node_mut(group).unwrap();
+        g.appearance = style.appearance.clone().into();
+        g.appearance.effects[0].params["referenceMap"] = map.clone();
+        g.extras_mut().graphic_style = Some(style.id);
+        let m = d.node_mut(marks[0]).unwrap();
+        m.appearance = style.appearance.clone().into();
+        m.extras_mut().graphic_style = Some(style.id);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.setParams", &json!({"ids": [rect.0], "index": 0, "item": null, "params": {"rotate": 40}})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Turned", "id": rect.0})).unwrap();
+    assert!(series_0_group(&s, id).1, "the group has no rows of its own");
+    let d = &s.doc().unwrap().doc;
+    for (i, mark) in marks.iter().enumerate() {
+        let n = d.node(*mark).unwrap();
+        let found: Vec<_> = n.appearance.effects.iter().map(|e| (e.params["rotate"].as_f64(), e.params.get("referenceMap"))).collect();
+        let kept = (i > 0).then_some(&map);
+        assert_eq!(found, [(Some(40.0), kept)], "path {i} has the new effect and the map of its placement");
+        assert_eq!(n.extras().graphic_style, Some(style.id), "path {i} is linked");
+    }
+}
+
 /// A column graph whose series 0 group is linked to style "Blue" (as a file can hold it) and whose first path directly
 /// inside that group is linked to style "Green" and has its look: the session, the graph, the group, series 0's paths,
 /// and the ids of "Blue" and "Green".
@@ -4978,7 +5017,7 @@ fn a_column_stroke_stays_a_stroke_and_a_marker_fill_does_not_recolour_its_line()
     assert_eq!(spec.series_paints[0].stroke, Some(blue.clone()));
     assert!(spec.series_paints[0].fill.is_none());
     let bar = &group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap()[0];
-    assert_eq!(bar.appearance.fill_paint().color(), Some(super::default_series_color(0)));
+    assert_eq!(bar.appearance.fill_paint().color(), Some(super::default_series_color(0, ColorMode::Rgb)));
     assert_eq!(bar.appearance.stroke_paint(), blue);
 
     let id = graph(&mut s, "line");
@@ -4988,7 +5027,7 @@ fn a_column_stroke_stays_a_stroke_and_a_marker_fill_does_not_recolour_its_line()
     let spec = s.doc().unwrap().doc.node(id).unwrap().extras().graph.as_deref().unwrap().clone();
     assert!(spec.series_paints[0].stroke.is_none());
     let series = group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap();
-    assert_eq!(series[0].appearance.stroke_paint().color(), Some(super::default_series_color(0)));
+    assert_eq!(series[0].appearance.stroke_paint().color(), Some(super::default_series_color(0, ColorMode::Rgb)));
     assert_eq!(series[1].appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
 }
 
@@ -6349,6 +6388,80 @@ fn a_symbol_a_loaded_look_or_text_style_brings_draws_its_graph_with_the_document
         }
         assert_eq!(columns(d), [2, 2, 2, 2], "styles {styles}: drawn with the document's design");
     }
+}
+
+/// A graph saved without the bounds of its art alone is placed by the box of all its art, labels
+/// included. Drawn again with the document's design as its symbol comes in from a file, it has the
+/// plot it has when its labels were laid out already, and the symbol is not added again. Block type
+/// beside the graph, sized with the inline graphic it shows, does not make it another symbol.
+#[test]
+fn a_files_symbol_with_an_older_graph_keeps_its_plot_and_is_added_once() {
+    fn forget_art_bounds(n: &mut vectorcraft_doc::Node) {
+        if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+            g.placed_art = None;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            forget_art_bounds(std::sync::Arc::make_mut(c));
+        }
+    }
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut src);
+    let id = graph(&mut src, "column");
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    src.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    src.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let instance = src.execute("symbol.new", &json!({"name": "Chart"})).unwrap()["id"].clone();
+    src.execute("object.pattern.make", &json!({"name": "Charts", "edit": false, "ids": [instance]})).unwrap();
+    let r = src.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    src.execute("paint.setFill", &json!({"swatch": "Charts", "ids": [r]})).unwrap();
+    let mut open = (*src.doc().unwrap().doc).clone();
+    for symbol in &mut open.symbols {
+        forget_art_bounds(std::sync::Arc::make_mut(&mut symbol.art));
+    }
+    let rect = |w: f64, h: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..CharStyle::default() };
+    let mut block = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "block ", style.clone());
+    block.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Bar"), style));
+    block.kind = vectorcraft_doc::TextKind::Area { frame: rect(180.0, 150.0) };
+    block.dynamic_text = true;
+    let top = open.alloc_id();
+    let block = vectorcraft_doc::Node::new(open.alloc_id(), NodeKind::Text(Box::new(block)));
+    let chart = open.symbols.iter_mut().find(|x| x.name == "Chart").unwrap();
+    chart.art = std::sync::Arc::new(vectorcraft_doc::Node::group(top, vec![chart.art.clone(), std::sync::Arc::new(block)]));
+    let bar = vectorcraft_doc::Node::path(open.alloc_id(), rect(60.0, 10.0), vectorcraft_doc::Appearance::default_art());
+    open.symbols.push(vectorcraft_doc::Symbol { name: "Bar".into(), art: std::sync::Arc::new(bar), dynamic: false });
+    let read = vectorcraft_format::load(&vectorcraft_format::save_file(&open)).unwrap();
+    let look = open.node(NodeId(r)).unwrap().appearance.clone();
+
+    let plots = |source: &vectorcraft_doc::Document| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Coin");
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for _ in 0..2 {
+            crate::cmd::clipboard::resources::import_looks(source, d, &look, &serde_json::Map::new()).unwrap();
+            // As the end of an edit does.
+            d.resolve_inline_art_with(&mut crate::cmd::typecmd::refresh_bounds);
+        }
+        let charts: Vec<_> = d.symbols.iter().filter(|x| x.name.starts_with("Chart")).collect();
+        assert_eq!(charts.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Chart"]);
+        let mut sized = vec![];
+        charts[0].art.walk(&mut |m| {
+            if let NodeKind::Text(t) = &m.kind {
+                sized.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.bounds.is_some()));
+            }
+        });
+        assert_eq!(sized, [true], "the Block type shows the bar");
+        let mut plots = vec![];
+        charts[0].art.walk(&mut |m| plots.extend(m.extras().graph.as_deref().map(|g| g.rect)));
+        plots
+    };
+    let (laid, from_file) = (plots(&open), plots(&read));
+    assert_eq!((laid.len(), from_file.len()), (1, 1));
+    let (a, b) = (laid[0], from_file[0]);
+    let far = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+    assert!(far < 1e-6, "{a:?} {b:?}");
 }
 
 /// A pattern whose tile holds a graph drawn with another design of the same name is another
@@ -7749,6 +7862,79 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
         assert_eq!(frames(&column).len(), 1, "{each} {fractions:?}");
         assert!((frames(&column)[0].height() - 140.0).abs() < 1e-6, "{each} {fractions:?}");
         assert!(!matches!(column.children().unwrap()[0].kind, NodeKind::Group { clip: true, .. }), "{each} {fractions:?}: not clipped");
+    }
+}
+
+/// The art of the opacity masks in a design counts among the objects its copies add: a marker design, a column design's
+/// legend swatch and its totals are each past the budget by their mask's art alone, and the graph draws its default marks.
+/// The groups the copies are drawn in count as well.
+#[test]
+fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, GraphDesign, Node, OpacityMask, TextObject};
+    // How many copies graph `g` draws of the design "Masked", a square with the total "%31" on it when `total`. The
+    // total, or else the square, has an opacity mask that holds `objects` objects.
+    let copies = |g: GraphSpec, objects: usize, total: bool| {
+        let mut d = Document::new(800.0, 800.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let part = Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()));
+        let mask = Node::group(d.alloc_id(), vec![part; objects - 1]);
+        assert_eq!(mask.count(), objects);
+        let mut art = Node::path(d.alloc_id(), square, Appearance::default());
+        if total {
+            let text = TextObject::point(craft_geom::Point::new(0.0, 5.0), "%31", CharStyle::default());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(text)]);
+        } else {
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        }
+        d.graph_designs.push(GraphDesign { name: "Masked".into(), art: Arc::new(art) });
+        let mut drawn = 0;
+        for n in super::generate(&mut d, &g) {
+            n.walk(&mut |n| drawn += usize::from(n.extras().graph_design_art));
+        }
+        drawn
+    };
+    // One marker for each value: 150 copies of 1,502 objects, the group of the single path included, are past 200,000.
+    let line = |values: usize| GraphSpec {
+        kind: GraphKind::Line,
+        rows: vec![vec![1.0]; values],
+        series_markers: vec![Some("Masked".into())],
+        ..GraphSpec::default()
+    };
+    assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
+    assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
+    // 100 copies of 1,991 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
+    // and takes them past it.
+    let named = |label: &str, legend: bool| GraphSpec { series: vec![label.into()], legend, ..line(100) };
+    assert_eq!(copies(line(100), 1_989, false), 100, "no labels, so no legend");
+    assert_eq!(copies(named("A", false), 1_989, false), 100, "the legend is off");
+    assert_eq!(copies(named("", true), 1_989, false), 100, "a blank label has no swatch");
+    assert_eq!(copies(named("A", true), 1_989, false), 0, "a swatch past the budget");
+    assert_eq!(copies(named("A", true), 1_978, false), 101, "a swatch within it");
+    // The group each copy of a single path gets counts too: 101 copies of 1,981 objects are 200,081, and would be
+    // 199,980 without it.
+    assert_eq!(copies(line(101), 1_979, false), 0, "markers past the budget with their groups");
+    assert_eq!(copies(line(100), 1_998, false), 100, "markers of exactly 200,000 objects");
+    let column = |value: f64, series: Vec<String>| GraphSpec {
+        rows: vec![vec![value]],
+        axis_min: Some(0.0),
+        axis_max: Some(50.0),
+        series,
+        series_columns: vec![Some(ColumnDesign { design: "Masked".into(), ..ColumnDesign::default() })],
+        ..GraphSpec::default()
+    };
+    // A column of 0 draws no copy of its design, the legend swatch does.
+    let swatch = || column(0.0, vec!["A".into()]);
+    assert_eq!(copies(swatch(), 100, false), 1, "a legend swatch within the budget");
+    assert_eq!(copies(swatch(), 200_000, false), 0, "a legend swatch past it");
+    assert_eq!(copies(column(35.0, vec![]), 100, true), 1, "a total within the budget");
+    assert_eq!(copies(column(35.0, vec![]), 200_000, true), 0, "a total past it");
+    // A swatch of a single path and a column are each a group too: the square and its mask alone are 200,000 objects.
+    for (graph, what) in [(swatch(), "a legend swatch"), (column(35.0, vec![]), "a column")] {
+        assert_eq!(copies(graph.clone(), 199_998, false), 1, "{what} of exactly 200,000 objects with its group");
+        assert_eq!(copies(graph, 199_999, false), 0, "{what} past the budget with its group");
     }
 }
 
@@ -9530,6 +9716,32 @@ fn the_eyedropper_on_a_label_is_kept_for_its_kind() {
     assert!(rows_of(&looks, "Q3").0.iter().any(|(fill, hex, _, _)| *fill && hex == "#abcdef"), "{looks:?}");
 }
 
+/// A stroke appended from behind the characters of type goes on top of a label's rows, so the graph keeps it for every
+/// label of the kind in place of the stroke the label had.
+#[test]
+fn a_stroke_appended_from_type_is_kept_over_a_labels_own_stroke() {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let c = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.addStroke", &json!({"ids": [c.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [c.0], "index": 0, "color": "#0000ff", "weight": 2})).unwrap();
+    let src = NodeId(s.execute("text.create", &json!({"x": 10, "y": 10, "text": "x", "size": 14})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Rows", |d, _| {
+        let n = d.node_mut(src).unwrap();
+        let green = Paint::solid(vectorcraft_color::Color::from_hex("#00ff00").unwrap());
+        n.appearance.items = vec![AppearanceItem::Stroke(StrokeLayer::new(green, 5.0))];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": src.0, "ids": [c.0], "append": true})).unwrap();
+    let looks = redrawn_label_rows(&mut s, id);
+    let strokes: Vec<_> = rows_of(&looks, "Q3").0.into_iter().filter(|(fill, ..)| !fill).map(|(_, hex, _, width)| (hex, width)).collect();
+    assert_eq!(strokes, [("#00ff00".into(), 5.0)], "{looks:?}");
+}
+
 /// A label with a fill row of its own still takes the Eyedropper's paints on its characters, which its kind keeps.
 #[test]
 fn the_eyedropper_on_a_label_with_its_own_rows_paints_its_characters() {
@@ -10065,7 +10277,8 @@ fn nearest_swatch_and_ink_limit_on_a_label_are_kept_for_its_kind() {
         s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
         let id = graph(&mut s, "column");
         let v = text_id(&s, id, "Axes", "4");
-        s.execute("paint.setFill", &json!({"ids": [v.0], "color": {"c": 90, "m": 80, "y": 70, "k": 60}})).unwrap();
+        // A blue: a swatch of plain black is the labels' default color, which a redraw gives in the document's mode.
+        s.execute("paint.setFill", &json!({"ids": [v.0], "color": {"c": 100, "m": 80, "y": 0, "k": 30}})).unwrap();
         let was = label_run_style(&s, id, "Axes", "4").fill;
         let mut p = params.clone();
         p["ids"] = json!([v.0]);
@@ -11274,9 +11487,287 @@ fn a_color_mode_change_keeps_the_default_legend_fill_of_other_graphs() {
         assert_eq!(before.legend.as_ref().map(|st| st.fill.clone()), Some(black.clone()), "{kind}: {before:?}");
         s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
         let after = spec(&s, id).label_styles;
-        assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(black), "{kind}: {after:?}");
+        let ink = Paint::solid(super::default_series_color(0, ColorMode::Cmyk));
+        assert_eq!(after.legend.as_ref().map(|st| st.fill.clone()), Some(ink), "{kind}: {after:?}");
         assert!(!after.legend_fill_set && !after.legend_fill_is_own(), "{kind}: still the default: {after:?}");
     }
+}
+
+/// The colors graph `id` draws: its art's visible fills and strokes and its labels' characters.
+fn drawn_colors(s: &Session, id: NodeId) -> Vec<vectorcraft_color::Color> {
+    let mut paints = vec![];
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+        paints.extend(n.appearance.items.iter().filter(|it| it.visible()).map(|it| it.paint().clone()));
+        if let NodeKind::Text(t) = &n.kind {
+            paints.extend(t.runs.iter().flat_map(|r| [r.style.fill.clone(), r.style.stroke.clone()]));
+        }
+    });
+    paints.iter().filter_map(Paint::color).collect()
+}
+
+/// `c`'s black ink when it is a CMYK color without cyan, magenta and yellow.
+fn black_ink(c: &vectorcraft_color::Color) -> Option<f32> {
+    match *c {
+        vectorcraft_color::Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k } => Some(k),
+        _ => None,
+    }
+}
+
+/// Every color a graph starts with (marks, the lines between them, axes, rings, labels, band outlines and drop shadows) is
+/// black ink alone in a CMYK document and an RGB color in an RGB one.
+#[test]
+fn a_graph_starts_in_the_colors_of_the_documents_color_mode() {
+    let types = ["column", "stackedColumn", "bar", "stackedBar", "line", "area", "scatter", "pie", "radar"];
+    every_case(["cmyk", "rgb"].into_iter().flat_map(|mode| types.map(|ty| (mode, ty))), |(mode, ty)| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": mode})).unwrap();
+        let id = graph(&mut s, ty);
+        s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true, "filledLines": true, "legend": true})).unwrap();
+        if *ty == "pie" {
+            s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        }
+        let colors = drawn_colors(&s, id);
+        assert!(colors.len() > 6, "{colors:?}");
+        if *mode == "rgb" {
+            assert!(colors.iter().all(|c| matches!(c, vectorcraft_color::Color::Rgb { .. })), "{colors:?}");
+            return;
+        }
+        assert!(colors.iter().all(|c| black_ink(c).is_some()), "{colors:?}");
+        // The series differ: the first is solid black and the second is lighter.
+        let marks = |i: u32| marks_of(&s, id, i).into_iter().flat_map(|m| [m.0, m.1]).filter_map(|p| black_ink(&p.color()?)).collect::<Vec<_>>();
+        assert!(marks(0).contains(&1.0), "{:?}", marks(0));
+        if *ty != "scatter" {
+            assert!(marks(1).iter().any(|k| *k > 0.0 && *k < 1.0), "{:?}", marks(1));
+        }
+    });
+}
+
+/// A pie with Legends in Wedges that keeps a legend size, set in a CMYK document or before its document was converted to
+/// CMYK, is drawn again in black ink alone: white without ink on the dark wedge and black on the light one. Setting the
+/// size the labels have already changes nothing the graph keeps.
+#[test]
+fn a_kept_legend_size_draws_in_black_ink_in_a_cmyk_document() {
+    every_case(["cmyk", "rgb"], |mode| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": mode})).unwrap();
+        let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Legend", "a").0], "size": 11})).unwrap();
+        if *mode == "rgb" {
+            s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        }
+        let kept = spec(&s, id).label_styles;
+        assert!(kept.legend.is_some(), "the size is kept");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Legend", "a").0], "size": 11})).unwrap();
+        assert_eq!(spec(&s, id).label_styles, kept, "the size the labels have already");
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+        let ink = |text: &str| label_run_style(&s, id, "Legend", text).fill.color().and_then(|c| black_ink(&c));
+        let colors = drawn_colors(&s, id);
+        assert_eq!((ink("a"), ink("b")), (Some(0.0), Some(1.0)), "{colors:?}");
+        assert!(colors.len() > 4, "{colors:?}");
+        assert!(colors.iter().all(|c| black_ink(c).is_some()), "{colors:?}");
+    });
+}
+
+/// Value labels that keep a size and lines that keep a weight follow the color mode their document is converted to when
+/// the graph is drawn again, as the ones that keep nothing do. A color given to them is converted instead, or stays as it
+/// is when the colors are not converted (`convert` false).
+#[test]
+fn kept_sizes_and_weights_follow_a_color_mode_change() {
+    every_case([("cmyk", "rgb", true), ("rgb", "cmyk", true), ("cmyk", "rgb", false), ("rgb", "cmyk", false)], |(from, to, convert)| {
+        let change = json!({"mode": to, "convert": convert});
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": from})).unwrap();
+        let id = graph(&mut s, "column");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [text_id(&s, id, "Axes", "Q1").0], "color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+        let red = label_run_style(&s, id, "Axes", "Q1").fill.color();
+        s.execute("file.documentColorMode", &change).unwrap();
+        redrawn_line_looks(&mut s, id);
+        let mode = if *to == "cmyk" { ColorMode::Cmyk } else { ColorMode::Rgb };
+        let black = Some(super::default_series_color(0, mode));
+        let value = label_run_style(&s, id, "Axes", "4");
+        assert_eq!((value.size, value.fill.color()), (11.0, black));
+        let lines: Vec<_> = line_nodes(&s, id).iter().map(|n| (n.appearance.stroke_width(), n.appearance.stroke_paint().color())).collect();
+        assert!(lines.iter().all(|l| *l == (2.0, black)), "{lines:?}");
+        let kept_red = label_run_style(&s, id, "Axes", "Q1").fill.color();
+        assert_ne!(kept_red, black, "the red is kept");
+        assert_eq!(kept_red == red, !convert, "{red:?} is {kept_red:?} now");
+        // The first line of a line graph, which keeps its color with the weight.
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": from})).unwrap();
+        let id = graph(&mut s, "line");
+        let line = line_parts(&s, id).0.id;
+        s.execute("stroke.set", &json!({"ids": [line.0], "weight": 3})).unwrap();
+        s.execute("file.documentColorMode", &change).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1], [3, 4]]})).unwrap();
+        assert!(marks_of(&s, id, 0).iter().any(|(_, stroke, width)| (stroke.color(), *width) == (black, 3.0)), "the first series is black");
+    });
+}
+
+/// The white lines between a pie's wedges that a series keeps with a weight are drawn without ink after a change to CMYK,
+/// and black strokes set on two column series convert to one color.
+#[test]
+fn kept_series_strokes_follow_a_color_mode_change_by_graph_type() {
+    let after = |ty: &str, cmd: &str, params: serde_json::Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = make(&mut s, ty, ",a,b\nP1,1,2");
+        for i in 0..2 {
+            let mut p = params.clone();
+            p["ids"] = json!([series_parts(&s, id, i)[0].id.0]);
+            s.execute(cmd, &p).unwrap();
+        }
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 3]]})).unwrap();
+        [0, 1].map(|i| marks_of(&s, id, i)[0].1.color())
+    };
+    let clear = Some(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    assert_eq!(after("pie", "stroke.set", json!({"weight": 2})), [clear, clear], "the lines between the wedges");
+    let [first, second] = after("column", "paint.setStroke", json!({"color": "#000000"}));
+    assert!(matches!(first, Some(vectorcraft_color::Color::Cmyk { .. })), "{first:?}");
+    assert_eq!(first, second, "the same black on both series");
+}
+
+/// Labels that keep a size and lines that keep a weight, copied from a CMYK document into an RGB one, are drawn again in
+/// RGB black there, as the ones that keep nothing are.
+#[test]
+fn kept_defaults_pasted_into_an_rgb_document_are_drawn_in_rgb() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let pasted = NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    redrawn_line_looks(&mut s, pasted);
+    let black = Some(vectorcraft_color::Color::BLACK);
+    let value = label_run_style(&s, pasted, "Axes", "4");
+    assert_eq!((value.size, value.fill.color()), (11.0, black));
+    assert!(line_nodes(&s, pasted).iter().all(|n| n.appearance.stroke_width() == 2.0 && n.appearance.stroke_paint().color() == black));
+}
+
+/// The gray a series of a line graph keeps with a weight becomes the RGB document's also when the first edit that draws
+/// the pasted graph again gives it another type, whose default stroke is another color or none.
+#[test]
+fn a_kept_series_gray_is_drawn_in_rgb_when_the_pasted_graph_changes_type() {
+    every_case(["column", "pie"], |ty| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "line");
+        let line = line_parts(&s, id).0.id;
+        s.execute("stroke.set", &json!({"ids": [line.0], "weight": 3})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let pasted = NodeId(s.execute("edit.paste", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        s.execute("graph.setType", &json!({"id": pasted.0, "type": ty})).unwrap();
+        assert_eq!(spec(&s, pasted).series_paints[0].stroke, Some(Paint::solid(Color::BLACK)));
+        assert!(drawn_colors(&s, pasted).iter().all(|c| matches!(c, Color::Rgb { .. })), "{:?}", drawn_colors(&s, pasted));
+    });
+}
+
+/// Overprint Black on a category label that shows another black, of black ink alone or a rich one, than the solid black ink
+/// its kind keeps leaves the kind without overprint: the graph draws that label in the kept black again.
+#[test]
+fn overprint_black_on_a_label_in_another_black_leaves_the_kept_one() {
+    every_case([json!({"c": 0, "m": 0, "y": 0, "k": 90}), json!({"c": 20, "m": 0, "y": 0, "k": 90})], |other| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        for (label, color) in [("Q1", other.clone()), ("Q2", json!({"c": 0, "m": 0, "y": 0, "k": 100}))] {
+            let on = text_id(&s, id, "Axes", label);
+            s.execute("paint.setFill", &json!({"ids": [on.0], "color": color})).unwrap();
+        }
+        let on = text_id(&s, id, "Axes", "Q1");
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [on.0], "percentage": 85, "includeCmyBlacks": true})).unwrap();
+        assert!(label_run_style(&s, id, "Axes", "Q1").overprint_fill, "the label itself");
+        assert!(!spec(&s, id).label_styles.categories.is_some_and(|st| st.overprint_fill), "the kept black");
+    });
+}
+
+/// A graph in the art of a symbol that comes into an RGB document from a CMYK one, by a paste or in a placed file, draws
+/// the value labels that keep a size and the axis lines that keep a weight in RGB black once the symbol's graph is drawn
+/// again, which adding the graph design it names does.
+#[test]
+fn kept_defaults_in_a_symbol_from_a_cmyk_document_are_drawn_in_rgb() {
+    every_case(["edit.paste", "file.place"], |cmd| {
+        let mut s = Session::new();
+        let lib = load_coin_library(&mut s);
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        save_design(&mut s, "Coin");
+        let id = graph(&mut s, "column");
+        s.execute("text.setStyle", &json!({"ids": [text_id(&s, id, "Axes", "4").0], "size": 11})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [line_nodes(&s, id)[0].id.0], "weight": 2})).unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+        s.execute("graph.design", &json!({"delete": "Coin"})).unwrap();
+        let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+        let bytes = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+        s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let params = match *cmd {
+            "file.place" => json!({"name": "chart.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)}),
+            _ => json!({}),
+        };
+        s.execute(cmd, &params).unwrap();
+        s.execute("graph.design", &json!({"library": lib, "add": "Coin"})).unwrap();
+
+        let art = &s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").expect("the symbol came in").art;
+        let mut graphs = vec![];
+        art.walk(&mut |m| {
+            if m.extras().graph.is_some() {
+                graphs.push(m.clone());
+            }
+        });
+        assert!(paints_with_swatch(series(&graphs[0], 0), "Gold"), "drawn again with the library's design");
+        let (mut values, mut lines) = (vec![], vec![]);
+        for n in group(&graphs[0], "Axes").children().unwrap() {
+            match &n.kind {
+                NodeKind::Text(t) => values.extend(t.runs.iter().map(|r| &r.style).filter(|st| st.size == 11.0).map(|st| st.fill.color())),
+                _ => lines.push((n.appearance.stroke_width(), n.appearance.stroke_paint().color())),
+            }
+        }
+        assert!(values.len() > 1 && lines.len() > 1, "{values:?} {lines:?}");
+        assert!(values.iter().all(|c| *c == Some(Color::BLACK)), "{values:?}");
+        assert!(lines.iter().all(|l| *l == (2.0, Some(Color::BLACK))), "{lines:?}");
+    });
+}
+
+/// A weight given to one axis line of a graph in a CMYK document is kept with the black ink the lines are drawn in, and
+/// given back the default weight, the kind keeps nothing.
+#[test]
+fn a_weight_set_on_an_axis_line_keeps_its_black_ink() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = graph(&mut s, "column");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("stroke.set", &json!({"ids": [line.0], "weight": 2})).unwrap();
+    redrawn_line_looks(&mut s, id);
+    let lines: Vec<_> =
+        line_nodes(&s, id).iter().map(|n| (n.appearance.stroke_paint().color().and_then(|c| black_ink(&c)), n.appearance.stroke_width())).collect();
+    assert!(lines.iter().all(|l| *l == (Some(1.0), 2.0)), "{lines:?}");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("stroke.set", &json!({"ids": [line.0], "weight": 0.5})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "the default line again");
+}
+
+/// Paste without Formatting into a CMYK document sets the labels of a graph from an RGB one in that document's defaults.
+#[test]
+fn labels_pasted_without_formatting_take_the_documents_black_ink() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let pasted = NodeId(s.execute("edit.pasteWithoutFormatting", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+    let ink = |text: &str| label_run_style(&s, pasted, "Legend", text).fill.color().and_then(|c| black_ink(&c));
+    assert_eq!((ink("a"), ink("b")), (Some(0.0), Some(1.0)), "on the dark wedge and the light one");
 }
 
 /// Past the limit on wedge measurements, a legend label of a pie with Legends in Wedges takes the contrast most of the
@@ -11496,6 +11987,30 @@ fn paragraph_formats_are_kept_when_the_graph_is_drawn_again() {
     assert!(s.execute("text.setFormat", &json!({"wordSpacing": {"min": 90}})).is_err());
     let kept = spec(&s, col).label_styles.values_para.unwrap();
     assert_eq!(kept.justification.word_spacing, [60.0, 70.0, 80.0]);
+}
+
+/// An Eyedropper pick of paragraph attributes alone puts a label in the picked paragraph style with the character
+/// attributes that style gives, and the graph keeps both for the labels of that kind.
+#[test]
+fn a_picked_paragraph_styles_characters_are_kept_when_the_graph_is_drawn_again() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let source = s.execute("text.create", &json!({"x": 500, "y": 500, "text": "Source"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paraStyle.new", &json!({"name": "Wide", "attrs": {}, "charAttrs": {"tracking": 40.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Wide", "id": source})).unwrap();
+    let label = text_id(&s, id, "Axes", "4");
+    // A style applied to the label alone, which the graph does not keep.
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"tracking": 10.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": label.0})).unwrap();
+    let picks = json!({"appearance": false, "character": false, "paragraph": true});
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [label.0], "apply": picks})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+    for (text, style, tracking) in [("4", Some("Wide"), 40.0), ("0", Some("Wide"), 40.0), ("Q1", None, 0.0)] {
+        let label = text_id(&s, id, "Axes", text);
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("not text") };
+        assert_eq!((t.para.style_name.as_deref(), t.runs[0].style.tracking), (style, tracking), "{text}");
+    }
 }
 
 #[test]
@@ -11877,8 +12392,99 @@ fn a_graph_opened_from_ai_keeps_its_data_for_editing() {
     }
 }
 
+/// Pie graphs with each legend, of one size or sized by their totals, or sorted, scatter graphs with
+/// points joined by lines or by filled lines or not joined, and a line graph, saved as `.ai` in either
+/// form, open again with their settings, without a warning about graphs, and take new data in place.
+/// Stacked pies, pies with a Sort that doesn't show in their wedges, and pies moved since they were
+/// drawn, are saved as their art, with the warning.
+#[test]
+fn drawn_pie_scatter_and_line_graphs_saved_as_ai_open_with_their_settings() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-pie-scatter");
+    let cases = [
+        ("pie", json!({"pieLegend": "standard"}), true),
+        ("pie", json!({"pieLegend": "wedges"}), true),
+        ("pie", json!({"pieLegend": "none"}), true),
+        ("pie", json!({"piePosition": "ratio"}), true),
+        ("pie", json!({"piePosition": "stacked"}), false),
+        ("pie", json!({"pieSort": "all"}), true),
+        // In the first row's order, the wedges of these pies are in the table's order.
+        ("pie", json!({"pieSort": "first"}), false),
+        ("scatter", json!({"connectPoints": true}), true),
+        ("scatter", json!({"connectPoints": false}), true),
+        ("scatter", json!({"filledLines": true, "lineWidth": 8.0}), true),
+        ("line", json!({"connectPoints": true}), true),
+    ];
+    for (i, (ty, options, live)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let mut params = options.clone();
+        params["id"] = json!(id);
+        s.execute("graph.setType", &params).unwrap();
+        let written = spec(&s, NodeId(id));
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            let warned = notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art")));
+            assert_eq!(warned, !live, "{ty} {options} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), usize::from(live), "{ty} {options} {name}");
+            let Some(&gid) = found.first() else { continue };
+            let g = spec(&again, gid);
+            let settings = |g: &GraphSpec| {
+                let lines = (g.connect_points, g.filled_lines, g.line_width);
+                (g.kind, g.legend, g.pie_legend_in_wedges, g.pie_position, g.pie_sort, lines, g.series.clone(), g.cells())
+            };
+            assert_eq!(settings(&g), settings(&written), "{ty} {options} {name}");
+            again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+            again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,8,1\nQ2,2,7"})).unwrap();
+            let after = spec(&again, gid);
+            assert_eq!((after.kind, after.rows.as_slice()), (written.kind, &[vec![8.0, 1.0], vec![2.0, 7.0]][..]), "{ty} {options} {name}");
+            assert!((after.rect.width() - written.rect.width()).abs() < 0.01, "{ty} {options} {name}: {:?}", after.rect);
+            if ty != "pie" && g.connect_points && !g.filled_lines {
+                // Drawn again, each series has its 1 pt line in its default color, and markers without a stroke.
+                for series in 0..if ty == "line" { 2 } else { 1 } {
+                    let (lines, marks): (Vec<_>, Vec<_>) =
+                        series_parts(&again, gid, series).into_iter().partition(|p| p.appearance.fill_paint().is_none());
+                    assert_eq!(lines.len(), 1, "{ty} {name}: series {series}");
+                    let color = super::default_series_color(series as usize, again.doc().unwrap().doc.color_mode);
+                    assert_eq!(lines[0].appearance.stroke_paint().color(), Some(color), "{ty} {name}");
+                    assert_eq!(lines[0].appearance.stroke_width(), 1.0, "{ty} {name}: series {series}");
+                    // Two data points and the legend swatch.
+                    assert_eq!(marks.len(), 3, "{ty} {name}: series {series}");
+                    for mark in &marks {
+                        assert!(mark.appearance.stroke_paint().is_none(), "{ty} {name}: series {series}: {:?}", mark.appearance);
+                    }
+                }
+            }
+        }
+    }
+    // A pie graph moved since it was drawn: its records would give the plot where it was.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let pie = json!({"type": "pie", "x": 100, "y": 100, "width": 300, "height": 200, "csv": ",2024,2025\nQ1,3,2"});
+    let id = s.execute("graph.create", &pie).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.move", &json!({"dx": 20, "dy": 0})).unwrap();
+    let r = s.execute("file.saveAs", &json!({"path": dir.join("moved.ai"), "format": "ai", "aiVersion": "7"})).unwrap();
+    let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+    assert!(notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{r}");
+}
+
 /// A graph the graph tools draw, of each type, saved as `.ai` in either form, opens again as the same
-/// graph exactly when the save gives no warning about graphs; a column graph does.
+/// graph exactly when the save gives no warning about graphs; column, stacked column, line, area,
+/// scatter and pie graphs do.
 #[test]
 fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
     let dir = vectorcraft_testkit::temp_dir("graph-ai-save");
@@ -11912,8 +12518,90 @@ fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
             }
         }
     }
-    for ty in ["column", "stackedColumn", "area"] {
+    for ty in ["column", "stackedColumn", "line", "area", "scatter", "pie"] {
         assert!(live.contains(&format!("{ty} v7.ai")) && live.contains(&format!("{ty} pdf.ai")), "{ty}: {live:?}");
+    }
+}
+
+/// Graphs drawn with column designs of each type and with marker designs, saved as `.ai` in either form,
+/// open again with their designs and the options of each series, without a warning about graphs. New data
+/// then draws the same copies as in the document that was saved.
+#[test]
+fn graphs_drawn_with_designs_saved_as_ai_draw_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-designs");
+    let column = |ty: &str, options: serde_json::Value| (ty.to_string(), "graph.column", options);
+    let cases = [
+        column("column", json!({"columnType": "vertical"})),
+        column("stackedColumn", json!({"columnType": "uniform"})),
+        column("column", json!({"columnType": "repeating", "each": 2, "fractions": "chop"})),
+        column("column", json!({"columnType": "repeating", "each": 0.75, "fractions": "scale"})),
+        column("column", json!({"columnType": "sliding", "seriesIndexes": [1]})),
+        ("line".to_string(), "graph.marker", json!({})),
+        ("scatter".to_string(), "graph.marker", json!({})),
+    ];
+    // The bounds of the copies of designs in graph `id`.
+    let copies = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if n.extras().graph_design_art {
+                out.push(n.geometric_bounds().unwrap());
+            }
+        });
+        out
+    };
+    let data = |s: &mut Session, id: NodeId| {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+    };
+    for (i, (ty, command, options)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Square");
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        let mut params = options.clone();
+        params["id"] = json!(id.0);
+        params["design"] = json!("Square");
+        s.execute(command, &params).unwrap();
+        let written = spec(&s, id);
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(
+                !notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))),
+                "{ty} {options} {name}: {r}"
+            );
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {options} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((&g.series_columns, &g.series_markers), (&written.series_columns, &written.series_markers), "{ty} {options} {name}");
+            let d = &again.doc().unwrap().doc;
+            assert_eq!(d.graph_designs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Square"], "{ty} {options} {name}");
+            data(&mut again, found[0]);
+            opened.push((name, copies(&again, found[0])));
+        }
+        data(&mut s, id);
+        let want = copies(&s, id);
+        assert!(want.len() >= 3, "{ty} {options}: a copy for each value and the swatch: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got.len(), want.len(), "{ty} {options} {name}");
+            for (a, b) in got.iter().zip(&want) {
+                let apart = (a.x0 - b.x0).abs().max((a.y0 - b.y0).abs()).max((a.x1 - b.x1).abs()).max((a.y1 - b.y1).abs());
+                assert!(apart < 0.05, "{ty} {options} {name}: {a:?}, not {b:?}");
+            }
+        }
     }
 }
 
@@ -11967,6 +12655,1062 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
             }
         }
     }
+}
+
+/// Graphs the graph tools draw with a series of another type, one series or all on the right axis, the value axis on the
+/// right or on both sides, and painted axis lines, saved as `.ai` in either form, open again as the same graphs without a
+/// warning about graphs. New data then draws as many marks for each series, and as many axis lines with the same stroke,
+/// as in the document that was saved.
+#[test]
+fn drawn_graphs_with_customized_series_and_axes_saved_as_ai_open_with_them() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-customized");
+    let line = json!({"seriesIndexes": [1], "type": "line"});
+    let right = json!({"seriesIndexes": [1], "valueAxis": "right"});
+    let both = json!({"valueAxis": "both", "separateScales": true});
+    // The two axes have different numbers of divisions, so the count of tick marks tells which scale is shown.
+    let values = json!({
+        "ticks": 4, "axisMin": 0, "axisMax": 800, "tickMarks": 2, "suffix": " l",
+        "rightTicks": 7, "rightAxisMin": 0, "rightAxisMax": 1400, "rightPrefix": "r ",
+    });
+    let cases = [
+        ("a line", "column", vec![line.clone()], false),
+        ("a filled line", "stackedColumn", vec![line.clone(), json!({"filledLines": true, "lineWidth": 8.0})], false),
+        ("a column in an area graph", "area", vec![json!({"seriesIndexes": [0], "type": "column"})], false),
+        ("the right axis", "column", vec![right.clone(), both.clone()], false),
+        ("a line on the right axis with painted axis lines", "column", vec![line, right, both.clone()], true),
+        ("painted axis lines", "line", vec![], true),
+        ("the value axis on the right", "column", vec![json!({"valueAxis": "right"})], false),
+        ("the value axis on the right with its values and painted axis lines", "column", vec![json!({"valueAxis": "right"}), values.clone()], true),
+        ("the value axis on both sides", "area", vec![json!({"valueAxis": "both"})], false),
+        (
+            "the value axis on both sides with its values and painted axis lines",
+            "stackedColumn",
+            vec![json!({"valueAxis": "both"}), values.clone()],
+            true,
+        ),
+        ("every series on the right axis", "column", vec![json!({"seriesIndexes": [0, 1], "valueAxis": "right"}), both, values], false),
+    ];
+    for (i, (what, ty, options, painted)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,200\nQ2,5,400\nQ3,1,600";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        for mut options in options {
+            options["id"] = json!(id.0);
+            s.execute("graph.setType", &options).unwrap_or_else(|e| panic!("{what}: {options}: {e}"));
+        }
+        if painted {
+            let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+            s.execute("paint.setStroke", &json!({"ids": lines, "color": "#0000ff"})).unwrap();
+        }
+        let written = spec(&s, id);
+        assert_eq!(written.label_styles.axis_rows.is_some(), painted, "{what}");
+        let customized = written.series_kinds.len() + written.right_series.len() > 0;
+        assert!(ty == "line" || customized || written.value_axis != vectorcraft_doc::ValueAxisSide::Left, "{what}: a customized series or axis");
+        let axes = |g: &GraphSpec| {
+            let rows = g.label_styles.axis_rows.clone().map(|r| r.paint);
+            rows.map(|p| (p.stroke.and_then(|p| p.color()).map(|c| c.to_hex()), p.stroke_width))
+        };
+        let series = |g: &GraphSpec| {
+            let kinds = [g.series_kind(0), g.series_kind(1)];
+            let scales = [(g.ticks, g.axis_min, g.axis_max, g.tick_marks), (g.right_ticks, g.right_axis_min, g.right_axis_max, g.right_tick_marks)];
+            let text = [&g.prefix, &g.suffix, &g.right_prefix, &g.right_suffix].map(String::clone);
+            (g.kind, kinds, g.filled_lines, g.line_width, g.value_axis, g.separate_scales, g.right_series.clone(), scales, text)
+        };
+        // Each series' marks and the axis lines after new data.
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,100\nQ2,2,700"})).unwrap();
+            let looks = line_nodes(s, id).iter().map(line_look).collect::<Vec<_>>();
+            (marks_of(s, id, 0).len(), marks_of(s, id, 1).len(), looks)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{what} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{what} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((series(&g), axes(&g)), (series(&written), axes(&written)), "{what} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        for (name, got) in opened {
+            assert_eq!(got, want, "{what} {name}");
+        }
+    }
+}
+
+/// Graphs whose labels are set in 12 pt with tracking, the legend in 7 pt red, saved as `.ai` in either form, open
+/// again as graphs that keep a character style for each kind of label they draw. New data then draws the labels in
+/// the same styles as in the document that was saved.
+#[test]
+fn graphs_with_label_styles_saved_as_ai_draw_their_labels_in_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-labels");
+    let labels = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((n.id, t.plain_text(), t.runs[0].style.clone()));
+            }
+        });
+        out
+    };
+    let looks = |s: &Session, id: NodeId| {
+        let look = |(_, text, st): (NodeId, String, CharStyle)| (text, st.size, st.tracking, st.fill.color().map(|c| c.to_hex()));
+        labels(s, id).into_iter().map(look).collect::<Vec<_>>()
+    };
+    // Whether the graph keeps a style for its values, its categories and its legend.
+    let cases = [("column", [true; 3]), ("pie", [false, true, true]), ("scatter", [true, false, true])];
+    for (ty, kinds) in cases {
+        let kept = |g: &GraphSpec| [&g.label_styles.values, &g.label_styles.categories, &g.label_styles.legend].map(Option::is_some);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 12, "tracking": 50})).unwrap();
+        let legend: Vec<u64> = labels(&s, id).iter().filter(|(_, text, _)| text.starts_with("202")).map(|(id, ..)| id.0).collect();
+        assert!(!legend.is_empty(), "{ty}: a legend");
+        s.execute("select.set", &json!({"ids": legend})).unwrap();
+        s.execute("text.setStyle", &json!({"size": 7, "fill": "#ff0000"})).unwrap();
+        assert_eq!(kept(&spec(&s, id)), kinds, "{ty}");
+        let redraw = |s: &mut Session, id: NodeId| {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+            looks(s, id)
+        };
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{ty}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{ty} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {name}");
+            assert_eq!(kept(&spec(&again, found[0])), kinds, "{ty} {name}");
+            opened.push((name, redraw(&mut again, found[0])));
+        }
+        let want = redraw(&mut s, id);
+        let red = Some("#ff0000".to_string());
+        let has = |size: f64, fill: Option<&String>| want.iter().any(|(_, s, _, f)| *s == size && fill.is_none_or(|fill| f.as_ref() == Some(fill)));
+        assert!(has(12.0, None) && has(7.0, red.as_ref()), "{ty}: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got, want, "{ty} {name}");
+        }
+    }
+}
+
+/// The caps, joins, miter limit and dashes [`dashed_columns`] sets.
+fn dashed_look() -> SeriesStrokeStyle {
+    let dash = Dash { pattern: vec![6.0, 3.0], offset: 0.0, align_corners: false };
+    SeriesStrokeStyle { cap: LineCap::Round, join: LineJoin::Round, miter_limit: 4.0, dash: Some(dash) }
+}
+
+/// Give `mark` a red 2 pt stroke with [`dashed_look`].
+fn dash_mark(s: &mut Session, mark: NodeId) {
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(s, mark, false), "color": "#ff0000", "weight": 2})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [mark.0], "cap": "round", "join": "round", "miterLimit": 4, "dash": [6, 3]})).unwrap();
+}
+
+/// A column graph of three categories and two series, the first column of series 0 given [`dash_mark`]'s stroke.
+fn dashed_columns() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "column", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    let mark = series_parts(&s, id, 0)[0].id;
+    dash_mark(&mut s, mark);
+    (s, id)
+}
+
+/// The caps, joins, miter limit and dashes of the stroke of each of `marks`, `None` for the default ones.
+fn looks<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<Option<SeriesStrokeStyle>> {
+    marks.into_iter().map(|m| m.appearance.stroke().and_then(SeriesStrokeStyle::of)).collect()
+}
+
+/// The caps, joins, miter limit and dashes set on one mark of a series are kept by the graph: every mark of that series,
+/// the legend swatch included, has them after a data change and after a type change, and the other series does not. One
+/// undo takes them back, and setting the default ones on a mark removes them from what the graph keeps.
+#[test]
+fn a_series_keeps_the_caps_joins_miter_limit_and_dashes_set_on_a_mark() {
+    let (mut s, id) = dashed_columns();
+    assert_eq!(spec(&s, id).series_paints[0].stroke_style, Some(dashed_look()));
+    s.execute("edit.undo", &json!({})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style), (Some(2.0), None), "the undo leaves the weight of the edit before");
+    s.execute("edit.redo", &json!({})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(looks(&series_parts(&s, id, 0)), vec![Some(dashed_look()); 4], "three columns and the swatch");
+    assert_eq!(looks(&series_parts(&s, id, 1)), vec![None; 4], "the other series");
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+    let parts = series_parts(&s, id, 0);
+    let line = parts.iter().find(|m| m.appearance.fill_paint().is_none()).expect("a line");
+    assert_eq!((looks([line]), line.appearance.stroke_width()), (vec![Some(dashed_look())], 2.0));
+    s.execute("stroke.set", &json!({"ids": [line.id.0], "cap": "butt", "join": "miter", "miterLimit": 10, "dash": null})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style), (Some(2.0), None));
+}
+
+/// The graph's file keeps the series' caps, joins, miter limit and dashes, and a file without them opens with the default
+/// ones. A miter limit under 1 in a file is drawn as 1, and one that is not a finite number as the default of 10.
+#[test]
+fn a_native_file_keeps_a_series_stroke_style() {
+    let (s, id) = dashed_columns();
+    let kept = spec(&s, id);
+    let mut file = serde_json::to_value(&kept).unwrap();
+    assert_eq!(file["seriesPaints"][0]["strokeStyle"]["miterLimit"], json!(4.0));
+    assert_eq!(serde_json::from_value::<GraphSpec>(file.clone()).unwrap().series_paints, kept.series_paints);
+    file["seriesPaints"][0].as_object_mut().unwrap().remove("strokeStyle");
+    let older: GraphSpec = serde_json::from_value(file).unwrap();
+    assert_eq!((older.series_paints[0].stroke_width, &older.series_paints[0].stroke_style), (Some(2.0), &None));
+    let mut drawn = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+    SeriesStrokeStyle { miter_limit: 0.0, ..dashed_look() }.apply(&mut drawn);
+    assert_eq!((drawn.miter_limit, drawn.cap), (1.0, LineCap::Round));
+    for miter_limit in [f64::NAN, f64::INFINITY] {
+        SeriesStrokeStyle { miter_limit, ..dashed_look() }.apply(&mut drawn);
+        assert_eq!(drawn.miter_limit, 10.0, "a miter limit of {miter_limit}");
+    }
+}
+
+/// A series keeps at most 64 dash and gap lengths. Longer dashes in a file, or ones with an offset or a length that is not a
+/// number, are drawn on no mark, so the marks don't each hold a copy of them.
+#[test]
+fn a_series_keeps_at_most_64_dash_lengths() {
+    let dashes = |count: usize, offset: f64| Dash { pattern: vec![1.0; count], offset, align_corners: false };
+    let not_a_number = Dash { pattern: vec![f64::NAN, 1.0], offset: 0.0, align_corners: false };
+    let cases = [(dashes(64, 0.0), 64), (dashes(65, 0.0), 0), (dashes(100_000, 0.0), 0), (dashes(2, f64::INFINITY), 0), (not_a_number, 0)];
+    for (dash, kept) in cases {
+        let what = format!("{} lengths, offset {}", dash.pattern.len(), dash.offset);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        stroke.dash = Some(dash.clone());
+        let style = SeriesStrokeStyle::of(&stroke);
+        assert_eq!(style.and_then(|s| s.dash).map_or(0, |d| d.pattern.len()), kept, "kept from a mark: {what}");
+
+        let (mut s, id) = dashed_columns();
+        s.edit("Store dashes", |d, _| {
+            let mut extras = d.node_mut(id).unwrap().extras_mut();
+            let slot = &mut extras.graph.as_deref_mut().unwrap().series_paints[0];
+            slot.stroke_style = Some(SeriesStrokeStyle { dash: Some(dash.clone()), ..SeriesStrokeStyle::default() });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        let parts = series_parts(&s, id, 0);
+        let lengths: Vec<_> = parts.iter().map(|m| m.appearance.stroke().and_then(|st| st.dash.as_ref()).map_or(0, |d| d.pattern.len())).collect();
+        assert_eq!(lengths, [kept; 4], "drawn on the marks: {what}");
+    }
+}
+
+/// Draw Filled Lines draws its bands with the thin solid outline, and the drop shadows of a dashed series are dashed. The
+/// markers and the swatch have the series' dashes also when its stroke has the paint and weight of a band's outline.
+#[test]
+fn filled_line_bands_have_no_dashes_and_drop_shadows_have_their_marks_dashes() {
+    for (color, weight) in [("#ff0000", 2.0), ("#000000", 0.25)] {
+        let (mut s, id, _) = band_graph();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": false})).unwrap();
+        let line = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a thin line").id;
+        dash_mark(&mut s, line);
+        let row = top_row(&s, line, false);
+        s.execute("appearance.setItem", &json!({"ids": [line.0], "index": row, "color": color, "weight": weight})).unwrap();
+        s.execute("graph.setType", &json!({"id": id.0, "filledLines": true, "dropShadow": true})).unwrap();
+        // The band runs across the plot; the markers and the swatch are at most 8 pt wide.
+        let (bands, others): (Vec<_>, Vec<_>) =
+            series_parts(&s, id, 0).into_iter().partition(|m| m.geometric_bounds().is_some_and(|b| b.width() > 20.0));
+        assert_eq!(looks(&bands), [None], "one band, {color}");
+        assert_eq!(looks(&others), vec![Some(dashed_look()); 4], "three markers and the swatch, {color}");
+        assert!(others.iter().all(|m| m.appearance.stroke_width() == weight), "{color}");
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        assert_eq!(looks(group(&n, "Drop Shadow").children().unwrap().iter().map(|c| &**c)), [None], "the band's shadow, {color}");
+    }
+
+    let (mut s, id) = dashed_columns();
+    s.execute("graph.setType", &json!({"id": id.0, "dropShadow": true})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let shadows = looks(group(&n, "Drop Shadow").children().unwrap().iter().map(|c| &**c));
+    assert_eq!(shadows.len(), 6);
+    assert_eq!(shadows.iter().filter(|look| **look == Some(dashed_look())).count(), 3, "the shadows of series 0's columns");
+    assert_eq!(shadows.iter().filter(|look| look.is_none()).count(), 3, "the shadows of series 1's columns");
+}
+
+/// A graph whose series has round caps and joins, a miter limit and dashes, saved as `.ai` in either form, opens as the
+/// same graph, and a data change draws the series with them again.
+#[test]
+fn a_dashed_series_saved_as_ai_is_dashed_after_a_data_change() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-dashes");
+    let (mut s, id) = dashed_columns();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+        let path = dir.join(name);
+        let mut p = json!({"path": path, "format": "ai"});
+        if let Some(v) = version {
+            p["aiVersion"] = json!(v);
+        }
+        let r = s.execute("file.saveAs", &p).unwrap();
+        let mut again = Session::new();
+        again.execute("document.open", &json!({"path": path})).unwrap();
+        let mut graphs = vec![];
+        again.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.as_deref().map(|g| (n.id, g.clone()))));
+        assert_eq!(graphs.len(), 1, "{name}: {r}");
+        let (gid, g) = &graphs[0];
+        assert_eq!(g.series_paints[0].stroke_style, Some(dashed_look()), "{name}");
+        assert_eq!(g.series_paints[1].stroke_style, None, "{name}");
+        again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+        again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(looks(&series_parts(&again, *gid, 0)), vec![Some(dashed_look()); 4], "{name}");
+    }
+}
+
+/// Whether the fill and the stroke of each of `marks` overprint; one it does not have counts as knocking out.
+fn overprints<'a>(marks: impl IntoIterator<Item = &'a vectorcraft_doc::Node>) -> Vec<(bool, bool)> {
+    let on = |m: &vectorcraft_doc::Node, fill: bool| m.appearance.items.iter().any(|it| it.is_fill() == fill && it.overprint());
+    marks.into_iter().map(|m| (on(m, true), on(m, false))).collect()
+}
+
+/// A column graph of three categories and two series in a CMYK document, the first column of series 0 black with a red 2 pt
+/// stroke. Returns the graph and that column.
+fn black_columns() -> (Session, NodeId, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+    let id = make(&mut s, "column", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    let mark = series_parts(&s, id, 0)[0].id;
+    s.execute("paint.setFill", &json!({"ids": [mark.0], "color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    let row = top_row(&s, mark, false);
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": row, "color": "#ff0000", "weight": 2})).unwrap();
+    (s, id, mark)
+}
+
+/// The overprint the graph keeps for the fill and stroke of series `i`.
+fn kept_overprint(s: &Session, id: NodeId, i: usize) -> (bool, bool) {
+    spec(s, id).series_paints.get(i).map_or((false, false), |p| (p.fill_overprint, p.stroke_overprint))
+}
+
+/// The graphs of the open document.
+fn graph_ids(s: &Session) -> Vec<NodeId> {
+    let mut ids = vec![];
+    s.doc().unwrap().doc.walk(|n| ids.extend(n.extras().graph.is_some().then_some(n.id)));
+    ids
+}
+
+/// Overprint set on one column of a series by each command that can set it is kept by the graph as one undo step, and every
+/// mark of that series, the legend swatch included, has it after a data change, a type change and a change of a graph
+/// setting. The other series does not.
+#[test]
+fn a_series_keeps_the_overprint_each_command_sets_on_a_mark() {
+    let both = (true, true);
+    let fill = (true, false);
+    let cases = [
+        ("object.setOverprint", json!({"fill": true, "stroke": true}), both),
+        ("attributes.set", json!({"overprintFill": true, "overprintStroke": true}), both),
+        ("edit.colors.overprintBlack", json!({}), fill),
+        ("addon.color.printFixes", json!({"overprintBlack": 100}), fill),
+        ("graphicStyle.apply", json!({"name": "Over"}), both),
+        ("appearance.copyFrom", json!({}), both),
+        ("appearance.transfer", json!({"copy": true}), both),
+    ];
+    for (command, mut params, kept) in cases {
+        let (mut s, id, mark) = black_columns();
+        let source = NodeId(s.execute("shape.rectangle", &json!({"x": 700, "y": 700, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#00ff00"})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [source.0], "color": "#0000ff"})).unwrap();
+        s.execute("object.setOverprint", &json!({"ids": [source.0], "fill": true, "stroke": true})).unwrap();
+        s.execute("graphicStyle.new", &json!({"id": source.0, "name": "Over"})).unwrap();
+        match command {
+            "appearance.transfer" => (params["source"], params["target"]) = (json!(source.0), json!(mark.0)),
+            _ => params["ids"] = json!([mark.0]),
+        }
+        if command == "appearance.copyFrom" {
+            params["source"] = json!(source.0);
+        }
+        let steps = undo_len(&s);
+        s.execute(command, &params).unwrap();
+        assert_eq!((undo_len(&s), kept_overprint(&s, id, 0)), (steps + 1, kept), "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command} undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+
+        for (redraw, params) in [
+            ("graph.setData", json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})),
+            ("graph.setType", json!({"id": id.0, "type": "bar"})),
+            ("graph.setType", json!({"id": id.0, "columnWidth": 50, "legendAcrossTop": true})),
+        ] {
+            s.execute(redraw, &params).unwrap();
+            assert_eq!(overprints(&series_parts(&s, id, 0)), vec![kept; 4], "{command}, {redraw} {params}: three marks and the swatch");
+            assert_eq!(overprints(&series_parts(&s, id, 1)), vec![(false, false); 4], "{command}, {redraw} {params}: the other series");
+        }
+        // The redraw replaced the first column.
+        let mark = series_parts(&s, id, 0)[0].id;
+        s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": false, "stroke": false})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command} turned off");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, false); 4], "{command} turned off");
+    }
+}
+
+/// A mark that already shows an overprint sets what its series keeps, although no object changes: the edit is an undo step.
+/// Repeating it is none. Only the topmost visible row of a kind counts.
+#[test]
+fn overprint_a_mark_already_shows_still_sets_what_its_series_keeps() {
+    let (mut s, id, _) = black_columns();
+    let marks: Vec<NodeId> = series_parts(&s, id, 0).iter().map(|m| m.id).collect();
+    s.execute("object.setOverprint", &json!({"ids": [marks[0].0], "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, false));
+    let steps = undo_len(&s);
+    let set = json!({"ids": [marks[1].0], "fill": false});
+    assert_eq!(s.execute("object.setOverprint", &set).unwrap()["changed"], json!(0));
+    assert_eq!((kept_overprint(&s, id, 0), undo_len(&s)), ((false, false), steps + 1));
+    s.execute("object.setOverprint", &set).unwrap();
+    s.execute("attributes.set", &json!({"ids": [marks[1].0], "overprintFill": false})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1, "nothing changes");
+
+    // A second fill on top knocks out: the overprint of the fill under it is not the series'.
+    s.execute("appearance.addFill", &json!({"ids": [marks[2].0]})).unwrap();
+    let under = s.doc().unwrap().doc.node(marks[2]).unwrap().appearance.items.iter().position(|it| it.is_fill()).unwrap();
+    assert_ne!(under, top_row(&s, marks[2], true));
+    s.execute("object.setOverprint", &json!({"ids": [marks[2].0], "item": under, "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (false, false));
+}
+
+/// An Eyedropper pick of the overprint alone gives a series the overprint of the source's fill, and a pick without it leaves
+/// what the series keeps.
+#[test]
+fn an_eyedropper_pick_of_the_overprint_is_kept_for_the_series() {
+    let (mut s, id, mark) = black_columns();
+    let other = series_parts(&s, id, 1)[0].id;
+    s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": true})).unwrap();
+    let only =
+        |overprint: bool| json!({"appearance": {"transparency": false, "fill": {"color": !overprint, "overprint": overprint}, "stroke": false}});
+    s.execute("appearance.copyFrom", &json!({"source": mark.0, "ids": [other.0], "pickUp": only(false)})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "the color alone");
+    s.execute("appearance.copyFrom", &json!({"source": mark.0, "ids": [other.0], "pickUp": only(true)})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (true, false), "the overprint alone");
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&s, id, 1)), vec![(true, false); 4]);
+}
+
+/// Hiding the overprinting fill on top of a mark, or removing it, leaves the series the overprint of the fill that shows then.
+#[test]
+fn a_series_keeps_the_overprint_of_the_row_that_shows_on_top() {
+    for command in ["appearance.setItem", "appearance.removeItem"] {
+        let (mut s, id, mark) = black_columns();
+        s.execute("appearance.addFill", &json!({"ids": [mark.0]})).unwrap();
+        let top = top_row(&s, mark, true);
+        s.execute("object.setOverprint", &json!({"ids": [mark.0], "item": top, "fill": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (true, false), "{command}");
+        let mut params = json!({"ids": [mark.0], "index": top});
+        if command == "appearance.setItem" {
+            params["visible"] = json!(false);
+        }
+        s.execute(command, &params).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command}");
+    }
+}
+
+/// Overprint set on one axis line is kept for every axis line and tick mark, and on one label's characters and rows for every
+/// label of its kind. The other kinds of label do not take it.
+#[test]
+fn axis_lines_and_labels_keep_their_overprint() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let redraw = |s: &mut Session| s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+    let line = line_nodes(&s, id)[0].id;
+    let steps = undo_len(&s);
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "stroke": true})).unwrap();
+    assert_eq!(undo_len(&s), steps + 1);
+    redraw(&mut s);
+    let lines = overprints(&line_nodes(&s, id));
+    assert!(lines.len() > 3, "axes and tick marks: {lines:?}");
+    assert_eq!(lines, vec![(false, true); lines.len()]);
+    let line = line_nodes(&s, id)[1].id;
+    s.execute("attributes.set", &json!({"ids": [line.0], "overprintStroke": false})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "back to the default lines");
+
+    let label = text_id(&s, id, "Axes", "Q2");
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "fill": true})).unwrap();
+    redraw(&mut s);
+    for (grp, text, on) in [("Axes", "Q1", true), ("Axes", "Q3", true), ("Axes", "0", false), ("Legend", "2024", false)] {
+        assert_eq!(label_run_style(&s, id, grp, text).overprint_fill, on, "{text}");
+    }
+    let label = text_id(&s, id, "Legend", "2025");
+    s.execute("appearance.addFill", &json!({"ids": [label.0]})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    redraw(&mut s);
+    assert_eq!(overprints([&label_node(&s, id, "Legend", "2024")]), [(true, false)], "the row");
+    assert!(!label_run_style(&s, id, "Legend", "2024").overprint_fill, "its characters");
+}
+
+/// Overprint set on the whole graph is kept for its series, lines and labels alike.
+#[test]
+fn overprint_on_a_whole_graph_is_kept_for_all_of_it() {
+    let (mut s, id, _) = black_columns();
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "fill": true, "stroke": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(true, true); 4]);
+    let strokes: Vec<bool> = overprints(&line_nodes(&s, id)).into_iter().map(|(_, stroke)| stroke).collect();
+    assert!(strokes.len() > 3, "axes and tick marks: {strokes:?}");
+    assert_eq!(strokes, vec![true; strokes.len()]);
+    for (grp, text) in [("Axes", "Q1"), ("Axes", "0"), ("Legend", "2024")] {
+        let st = label_run_style(&s, id, grp, text);
+        assert!(st.overprint_fill && st.overprint_stroke, "{text}");
+    }
+}
+
+/// Overprint set on a label that still shows an older fill row is kept with the paint its kind keeps, not with the older one.
+#[test]
+fn overprint_on_a_label_keeps_the_paint_its_kind_keeps() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let (a, b) = (text_id(&s, id, "Axes", "Q1"), text_id(&s, id, "Axes", "Q2"));
+    s.execute("appearance.addFill", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [a.0, b.0], "index": 0, "color": "#ff0000"})).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [a.0], "index": 0, "color": "#0000ff"})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [b.0], "item": 0, "fill": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+    for text in ["Q1", "Q2"] {
+        let n = label_node(&s, id, "Axes", text);
+        assert_eq!(n.appearance.fill_paint().color().map(|c| c.to_hex()).as_deref(), Some("#0000ff"), "{text}");
+        assert_eq!(overprints([&n]), [(true, false)], "{text}");
+    }
+}
+
+/// A label's fill row without paint keeps no overprint, whichever command sets it, and the color given to the row afterwards
+/// brings the overprint along.
+#[test]
+fn a_label_row_without_paint_keeps_no_overprint() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let label = text_id(&s, id, "Axes", "Q1");
+    s.execute("appearance.addFill", &json!({"ids": [label.0]})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    let kept = |s: &Session| {
+        let rows = spec(s, id).label_styles.categories_rows.expect("the added row");
+        (rows.paint.fill.is_some_and(|p| !p.is_none()), rows.paint.fill_overprint)
+    };
+    assert_eq!(kept(&s), (true, true), "the added row");
+    s.execute("appearance.setItem", &json!({"ids": [label.0], "index": 0, "none": true})).unwrap();
+    assert_eq!(kept(&s), (false, false), "no paint");
+    assert_eq!(overprints([&label_node(&s, id, "Axes", "Q1")]), [(true, false)], "the label's own row");
+    s.execute("object.setOverprint", &json!({"ids": [label.0], "item": 0, "fill": true})).unwrap();
+    assert_eq!(kept(&s), (false, false), "Overprint Fill on it");
+    s.execute("appearance.setItem", &json!({"ids": [label.0], "index": 0, "color": "#ff0000"})).unwrap();
+    assert_eq!(kept(&s), (true, true), "painted again");
+}
+
+/// Overprint Black on an axis line whose fill is not the one its kind keeps is still kept for the stroke, whose paint is: the
+/// fill takes no overprint. The same goes for the characters of a label with another stroke, and with another fill only the
+/// stroke keeps it.
+#[test]
+fn overprint_black_is_kept_for_each_paint_by_itself() {
+    let black = json!({"c": 0, "m": 0, "y": 0, "k": 100});
+    for (command, params) in [("edit.colors.overprintBlack", json!({})), ("addon.color.printFixes", json!({"overprintBlack": 100}))] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        let run = |s: &mut Session, on: NodeId| {
+            let mut p = params.clone();
+            p["ids"] = json!([on.0]);
+            s.execute(command, &p).unwrap();
+        };
+        let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+        s.execute("paint.setStroke", &json!({"ids": lines, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [lines[0]], "color": black})).unwrap();
+        run(&mut s, NodeId(lines[1]));
+        let rows = spec(&s, id).label_styles.axis_rows.unwrap().paint;
+        assert_eq!((rows.fill_overprint, rows.stroke_overprint), (false, true), "{command}: a line without the kept fill");
+
+        let texts = |s: &Session, grp: &str, names: [&str; 2]| names.map(|name| text_id(s, id, grp, name).0);
+        let categories = texts(&s, "Axes", ["Q1", "Q2"]);
+        s.execute("paint.setFill", &json!({"ids": categories, "color": black})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [categories[0]], "color": black})).unwrap();
+        run(&mut s, NodeId(categories[1]));
+        let legend = texts(&s, "Legend", ["2024", "2025"]);
+        s.execute("paint.setStroke", &json!({"ids": legend, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": legend, "color": black})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [legend[0]], "color": "#0000ff"})).unwrap();
+        run(&mut s, NodeId(legend[1]));
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,-2,6"})).unwrap();
+        for (grp, name, overprint) in [("Axes", "Q3", (true, false)), ("Legend", "2025", (false, true))] {
+            let st = label_run_style(&s, id, grp, name);
+            assert_eq!((st.overprint_fill, st.overprint_stroke), overprint, "{command}: {name}");
+        }
+    }
+}
+
+/// Overprint Black on a label with a black and a red letter, of which the red one overprints already, so both do afterwards.
+/// A kind that keeps black keeps the overprint its letter got, whichever letter that is. A kind that keeps red keeps none:
+/// the edit left the red letter alone.
+#[test]
+fn overprint_black_is_kept_beside_letters_that_already_overprint() {
+    for (kept, black_at) in [("black", 0), ("black", 1), ("red", 0), ("red", 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800, "colorMode": "cmyk"})).unwrap();
+        let id = graph(&mut s, "column");
+        let label = text_id(&s, id, "Axes", "Q1");
+        let ink = |black: bool| vectorcraft_color::Color::cmyk(0.0, f32::from(!black), f32::from(!black), f32::from(black));
+        let color = if kept == "black" { json!({"c": 0, "m": 0, "y": 0, "k": 100}) } else { json!({"c": 0, "m": 100, "y": 100, "k": 0}) };
+        s.execute("paint.setFill", &json!({"ids": [label.0], "color": color})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [label.0], "color": color})).unwrap();
+        s.edit("Letters", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(label).unwrap().kind else { panic!("a label") };
+            let base = t.runs[0].style.clone();
+            let letter = |(i, text): (usize, &str)| {
+                let black = i == black_at;
+                let paint = Paint::solid(ink(black));
+                let style = CharStyle { fill: paint.clone(), stroke: paint, overprint_fill: !black, overprint_stroke: !black, ..base.clone() };
+                vectorcraft_doc::TextRun::new(text, style)
+            };
+            t.runs = ["Q", "1"].into_iter().enumerate().map(letter).collect();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [label.0]})).unwrap();
+        let NodeKind::Text(t) = &s.doc().unwrap().doc.node(label).unwrap().kind else { panic!("a label") };
+        assert!(t.runs.iter().all(|r| r.style.overprint_fill && r.style.overprint_stroke), "both letters, black at {black_at}");
+        let st = spec(&s, id).label_styles.categories.unwrap();
+        assert_eq!((st.overprint_fill, st.overprint_stroke), (kept == "black", kept == "black"), "{kept} kept, black at {black_at}");
+    }
+}
+
+/// Overprint Black on an axis line that shows an older gray, light or nearly black, stores nothing for the default black
+/// lines the graph went back to.
+#[test]
+fn overprint_black_on_an_older_gray_leaves_the_default_lines() {
+    for gray in ["#666666", "#1a1a1a"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        let lines: Vec<u64> = line_nodes(&s, id).iter().map(|n| n.id.0).collect();
+        s.execute("paint.setStroke", &json!({"ids": [lines[0]], "color": gray})).unwrap();
+        s.execute("edit.colors.toGrayscale", &json!({"ids": [lines[0]]})).unwrap();
+        for color in ["#ff0000", "#000000"] {
+            s.execute("paint.setStroke", &json!({"ids": [lines[1]], "color": color})).unwrap();
+        }
+        assert_eq!(spec(&s, id).label_styles.axis_rows, None, "{gray}: the default lines again");
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [lines[0]], "percentage": 40})).unwrap();
+        assert_eq!(overprints([s.doc().unwrap().doc.node(NodeId(lines[0])).unwrap()]), [(false, true)], "{gray}: the line itself");
+        assert_eq!(spec(&s, id).label_styles.axis_rows, None, "{gray}: the black lines");
+    }
+}
+
+/// The characters of a legend label that a pie paints white knock out, and Overprint Black on it is still kept for their
+/// stroke. On the whole graph it is kept for the fill of the black labels too, also beside a label with a red letter.
+#[test]
+fn overprint_black_is_kept_for_the_stroke_of_a_white_legend_label() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b,cc\nP1,1,2,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    let labels = ["a", "b", "cc"].map(|name| text_id(&s, id, "Legend", name).0);
+    s.execute("paint.setStroke", &json!({"ids": labels, "color": "#000000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [labels[2]]})).unwrap();
+    s.execute("text.setStyle", &json!({"fill": "#ff0000", "start": 0, "end": 1})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (ids, kept) in [(json!([labels[0]]), (false, true)), (json!([id.0]), (true, true))] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": ids})).unwrap();
+        let st = spec(&s, id).label_styles.legend.unwrap();
+        assert_eq!((st.overprint_fill, st.overprint_stroke), kept, "on {ids}");
+    }
+}
+
+/// Overprint Black is kept for the black legend labels of a pie that Convert to Grayscale turned into black ink, all of them
+/// or some beside CMYK black ones.
+#[test]
+fn overprint_black_is_kept_for_legend_labels_converted_to_grayscale() {
+    for some in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = make(&mut s, "pie", ",a,b,c\nP1,1,2,2");
+        s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+        // The white label too, so that the graph keeps no fill of its own.
+        let some_labels = ["a", "b"].map(|name| text_id(&s, id, "Legend", name).0);
+        let ids = if some { json!(some_labels) } else { json!([id.0]) };
+        s.execute("edit.colors.toGrayscale", &json!({"ids": ids})).unwrap();
+        // Full black ink shows lighter than black, so its gray is below 100%.
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "percentage": 85})).unwrap();
+        for name in ["b", "c"] {
+            assert!(label_run_style(&s, id, "Legend", name).overprint_fill, "{name}, some: {some}");
+        }
+        assert!(spec(&s, id).label_styles.legend.is_some_and(|st| st.overprint_fill), "their kind, some: {some}");
+    }
+}
+
+/// The line of a line graph has no fill: Overprint Fill on it leaves the overprint its series keeps for the fill of its markers,
+/// on or off.
+#[test]
+fn overprint_on_a_line_without_a_fill_leaves_that_of_the_markers() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "line");
+    let parts = series_parts(&s, id, 0);
+    let filled = |on: bool| parts.iter().find(|n| n.appearance.fill_paint().is_none() != on).unwrap().id;
+    let (marker, line) = (filled(true), filled(false));
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (false, false), "off before");
+    s.execute("object.setOverprint", &json!({"ids": [marker.0], "fill": true})).unwrap();
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": false, "stroke": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, true), "on before");
+    // The line behind the markers takes the fill too, without the overprint of the markers.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#0000ff"})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 0), (true, true), "after a recolor");
+}
+
+/// Overprint Black on a graph whose series keeps a blue, set on one of its columns, does not make the blue overprint, although
+/// the other columns are still black.
+#[test]
+fn overprint_black_leaves_a_series_that_keeps_another_color() {
+    for (command, params) in [("edit.colors.overprintBlack", json!({})), ("addon.color.printFixes", json!({"overprintBlack": 100}))] {
+        let (mut s, id, _) = black_columns();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        let column = series_parts(&s, id, 0)[0].id;
+        s.execute("paint.setFill", &json!({"ids": [column.0], "color": "#0000ff"})).unwrap();
+        let mut p = params.clone();
+        p["ids"] = json!([id.0]);
+        s.execute(command, &p).unwrap();
+        let shown: Vec<bool> = overprints(&series_parts(&s, id, 0)).into_iter().map(|(fill, _)| fill).collect();
+        assert_eq!(shown, [false, true, true, true], "{command}: the black columns and swatch");
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "{command}");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, false); 4], "{command}: blue columns");
+    }
+}
+
+/// On a pie with Legends in Wedges, the overprint kept for the legend labels is drawn on the black ones. The labels the graph
+/// draws white on dark wedges knock out.
+#[test]
+fn white_legend_labels_on_dark_wedges_knock_out() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "pie", ",a,b\nP1,1,2");
+    s.execute("graph.setType", &json!({"id": id.0, "pieLegend": "wedges"})).unwrap();
+    let black = text_id(&s, id, "Legend", "b");
+    s.execute("object.setOverprint", &json!({"ids": [black.0], "fill": true})).unwrap();
+    s.execute("graph.setData", &json!({"id": id.0, "rows": [[2, 1]]})).unwrap();
+    for (text, fill, overprint) in [("a", Color::WHITE, false), ("b", Color::BLACK, true)] {
+        let st = label_run_style(&s, id, "Legend", text);
+        assert_eq!((st.fill, st.overprint_fill), (Paint::solid(fill), overprint), "{text}");
+    }
+}
+
+/// Overprint Black reaches the default black labels and lines that Document Color Mode turned into 100% black ink, and Remove
+/// takes the kept overprint away again. The legend labels keep the default black fill beside a size of their own.
+#[test]
+fn overprint_black_is_kept_and_removed_after_a_color_mode_change() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let legend = text_id(&s, id, "Legend", "2024");
+    s.execute("text.setStyle", &json!({"ids": [legend.0], "size": 14})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (remove, on) in [(false, true), (true, false)] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "remove": remove})).unwrap();
+        let styles = spec(&s, id).label_styles;
+        for (kind, style) in [("values", &styles.values), ("categories", &styles.categories), ("legend", &styles.legend)] {
+            assert_eq!(style.as_ref().is_some_and(|st| st.overprint_fill), on, "{kind}, remove {remove}");
+        }
+        assert_eq!(styles.axis_rows.is_some_and(|rows| rows.paint.stroke_overprint), on, "axis lines, remove {remove}");
+    }
+}
+
+/// Overprint Stroke on a graph without strokes stores nothing, and the stroke color set after it brings the overprint along.
+#[test]
+fn a_stroke_painted_after_its_overprint_is_set_overprints() {
+    let (mut s, id, _) = black_columns();
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "no stroke yet");
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, true));
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+    assert_eq!(kept_overprint(&s, id, 1), (false, false), "a stroke of none takes its overprint with it");
+}
+
+/// A fill of None on one column of an overprinting series clears the overprint the graph stores. The column that gives the
+/// series its color again, the same one or another, brings its own overprint back.
+#[test]
+fn a_column_painted_after_a_fill_of_none_brings_its_overprint_back() {
+    for painted in [0, 1] {
+        let (mut s, id, mark) = black_columns();
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "fill": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "none": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, false), "a fill of none");
+        let column = series_parts(&s, id, 0)[painted].id;
+        s.execute("paint.setFill", &json!({"ids": [column.0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (true, false), "column {painted}");
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(true, false); 4], "column {painted}");
+    }
+}
+
+/// After a fill of None on one column, Overprint Fill goes on another column that still shows its color. The column that
+/// gives the series a color again decides whether the series overprints.
+#[test]
+fn the_column_that_gives_a_series_its_color_again_sets_its_overprint() {
+    for (painted, kept) in [(0, false), (1, true)] {
+        let (mut s, id, mark) = black_columns();
+        let columns: Vec<NodeId> = series_parts(&s, id, 0).iter().map(|n| n.id).collect();
+        s.execute("paint.setFill", &json!({"ids": [mark.0], "none": true})).unwrap();
+        s.execute("object.setOverprint", &json!({"ids": [columns[1].0], "fill": true})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [columns[painted].0], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (kept, false), "column {painted}");
+    }
+}
+
+/// Overprint Fill on an axis line without a fill stores nothing, and the fill color the Appearance panel sets after it brings
+/// the overprint along.
+#[test]
+fn an_axis_line_filled_after_its_overprint_is_set_overprints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let line = line_nodes(&s, id)[0].id;
+    s.execute("object.setOverprint", &json!({"ids": [line.0], "fill": true})).unwrap();
+    assert_eq!(spec(&s, id).label_styles.axis_rows, None, "no fill yet");
+    let row = top_row(&s, line, true);
+    s.execute("appearance.setItem", &json!({"ids": [line.0], "index": row, "color": "#ff0000"})).unwrap();
+    assert!(spec(&s, id).label_styles.axis_rows.unwrap().paint.fill_overprint);
+}
+
+/// Overprint Black with a lower percentage reaches the default gray rings of a radar graph that Document Color Mode turned into
+/// black ink, and Remove takes the kept overprint away again.
+#[test]
+fn overprint_black_is_kept_and_removed_on_converted_radar_rings() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "radar");
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    for (remove, on) in [(false, true), (true, false)] {
+        s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "percentage": 10, "remove": remove})).unwrap();
+        assert_eq!(spec(&s, id).label_styles.ring_rows.is_some_and(|rows| rows.paint.stroke_overprint), on, "remove {remove}");
+    }
+}
+
+/// The overprint of a line does not move to the white separators of a pie or of stacked columns, and stays through a type
+/// that has neither.
+#[test]
+fn the_overprint_of_a_line_stays_off_white_separators() {
+    for (kind, kept) in [("pie", false), ("stackedColumn", false), ("column", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "line");
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true));
+        s.execute("graph.setType", &json!({"id": id.0, "type": kind})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, kept), "{kind}");
+    }
+}
+
+/// A line changed to columns, which have no stroke, keeps its overprint, also when its series has a stroke of none again
+/// after the change: a stroke painted on the columns later overprints, and does when the graph is drawn again.
+#[test]
+fn a_stroke_painted_on_columns_that_were_lines_overprints() {
+    for no_outline in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let id = graph(&mut s, "column");
+        if no_outline {
+            // The graph stores the stroke of none that a command takes a stroke away with.
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#ff0000"})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "none": true})).unwrap();
+        }
+        s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+        assert_eq!(spec(&s, id).series_paints.first().is_some_and(|p| p.no_outline), no_outline);
+        s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+        s.execute("graph.setType", &json!({"id": id.0, "type": "column"})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true), "no outline {no_outline}");
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+        assert_eq!(kept_overprint(&s, id, 0), (false, true), "no outline {no_outline}");
+        assert_eq!(overprints(&series_parts(&s, id, 0)), vec![(false, true); 4], "no outline {no_outline}");
+    }
+}
+
+/// Overprint Black on Filled Lines bands reaches their black outlines. It is kept for a series whose line is black, not for the
+/// gray one.
+#[test]
+fn overprint_black_on_band_outlines_leaves_a_gray_line() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "line");
+    s.execute("graph.setType", &json!({"id": id.0, "filledLines": true})).unwrap();
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk", "grays": "black"})).unwrap();
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0]})).unwrap();
+    let gray = overprints(&series_parts(&s, id, 1));
+    assert!(gray.contains(&(false, true)), "the outline of the gray band: {gray:?}");
+    assert!(kept_overprint(&s, id, 0).1, "the black line");
+    assert!(!kept_overprint(&s, id, 1).1, "the gray line");
+    s.execute("object.setOverprint", &json!({"ids": [id.0], "stroke": true})).unwrap();
+    assert!(kept_overprint(&s, id, 0).1 && kept_overprint(&s, id, 1).1, "set on every outline");
+    s.execute("edit.colors.overprintBlack", &json!({"ids": [id.0], "remove": true})).unwrap();
+    assert!(!kept_overprint(&s, id, 0).1 && !kept_overprint(&s, id, 1).1, "removed from every outline");
+}
+
+/// The graph's file holds a series' overprint only while it is on: a graph without it is saved without the names, and a file
+/// without them opens with marks that knock out.
+#[test]
+fn a_native_file_keeps_a_series_overprint() {
+    let (mut s, id, mark) = black_columns();
+    let off = spec(&s, id);
+    let text = serde_json::to_string(&off).unwrap();
+    assert!(text.contains("seriesPaints") && !text.contains("verprint"), "{text}");
+    s.execute("object.setOverprint", &json!({"ids": [mark.0], "fill": true})).unwrap();
+    let kept = spec(&s, id);
+    let mut file = serde_json::to_value(&kept).unwrap();
+    let slot = &file["seriesPaints"][0];
+    assert_eq!((&slot["fillOverprint"], slot.get("strokeOverprint")), (&json!(true), None));
+    assert_eq!(serde_json::from_value::<GraphSpec>(file.clone()).unwrap().series_paints, kept.series_paints);
+    file["seriesPaints"][0].as_object_mut().unwrap().remove("fillOverprint");
+    assert_eq!(serde_json::from_value::<GraphSpec>(file).unwrap().series_paints, off.series_paints);
+
+    let path = vectorcraft_testkit::temp_dir("graph-overprint").join("graph.vectorcraft");
+    s.execute("file.saveAs", &json!({"path": path})).unwrap();
+    let mut again = Session::new();
+    again.execute("document.open", &json!({"path": path})).unwrap();
+    let id = graph_ids(&again)[0];
+    assert_eq!(kept_overprint(&again, id, 0), (true, false));
+    again.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    again.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+    assert_eq!(overprints(&series_parts(&again, id, 0)), vec![(true, false); 4]);
+}
+
+/// A graph whose series overprints, saved as `.ai` in either form, opens as the same graph, and a data change draws the series
+/// with it again. One whose marks differ opens as plain art from a version 7 file, and as the same graph from the PDF form,
+/// which carries the document itself. Overprint on the axis lines and labels leaves it a graph.
+#[test]
+fn an_overprinting_series_saved_as_ai_overprints_after_a_data_change() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-overprint");
+    for (what, whole) in [("series", false), ("graph", true)] {
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            for redrawn in [true, false] {
+                let case = format!("{what} {name} redrawn {redrawn}");
+                let (mut s, id, _) = black_columns();
+                // Every mark takes the first one's paint, so only their overprint can differ.
+                s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+                let mark = series_parts(&s, id, 0)[0].id;
+                let target = if whole { id } else { mark };
+                s.execute("object.setOverprint", &json!({"ids": [target.0], "fill": true, "stroke": true})).unwrap();
+                if redrawn {
+                    s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,2\nQ2,1,4\nQ3,2,6"})).unwrap();
+                }
+                let path = dir.join(format!("{what}-{redrawn}-{name}"));
+                let mut p = json!({"path": path, "format": "ai"});
+                if let Some(v) = version {
+                    p["aiVersion"] = json!(v);
+                }
+                s.execute("file.saveAs", &p).unwrap();
+                let mut again = Session::new();
+                again.execute("document.open", &json!({"path": path})).unwrap();
+                let graphs = graph_ids(&again);
+                // Without a redraw only the first of the series' marks overprints, unless the whole graph was set. The PDF form
+                // carries the document itself, so its graph opens with such marks too.
+                assert_eq!(graphs.len(), usize::from(redrawn || whole || version.is_none()), "{case}");
+                let Some(gid) = graphs.first().copied() else { continue };
+                assert_eq!(kept_overprint(&again, gid, 0), (true, true), "{case}");
+                assert_eq!(overprints(&series_parts(&again, gid, 0)), overprints(&series_parts(&s, id, 0)), "{case}: as saved");
+                again.execute("select.set", &json!({"ids": [gid.0]})).unwrap();
+                again.execute("graph.setData", &json!({"id": gid.0, "csv": ",2024,2025\nQ1,1,2\nQ2,2,4\nQ3,3,6"})).unwrap();
+                assert_eq!(overprints(&series_parts(&again, gid, 0)), vec![(true, true); 4], "{case}");
+                assert_eq!(overprints(&series_parts(&again, gid, 1))[0].0, whole, "{case}: the other series");
+            }
+        }
+    }
+}
+
+/// Store an empty stroke for every series of the graph, as a file whose marks have no outline opens.
+fn store_empty_strokes(s: &mut Session, id: NodeId) {
+    s.edit("Store empty strokes", |d, _| {
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        let graph = extras.graph.as_deref_mut().unwrap();
+        graph.series_paints = vec![SeriesPaint { stroke: Some(Paint::None), ..SeriesPaint::default() }; graph.series.len()];
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A graph whose series keep an empty stroke, changed to a type with lines, draws the lines of a new graph of that type,
+/// for the whole graph and for the picked series alone. Changed back, it has no outline again, or the stroke set on its
+/// line. A series that had lines before keeps its empty stroke.
+#[test]
+fn a_series_without_an_outline_changed_to_a_type_with_lines_draws_its_line() {
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+    for from in ["column", "stackedColumn", "area", "pie"] {
+        for to in ["line", "scatter", "radar"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+            let new = make(&mut s, to, csv);
+            let id = make(&mut s, from, csv);
+            store_empty_strokes(&mut s, id);
+            s.execute("graph.setType", &json!({"id": id.0, "type": to})).unwrap();
+            let drawn = marks_of(&s, id, 0);
+            assert!(drawn.iter().any(|(fill, stroke, w)| fill.is_none() && !stroke.is_none() && *w == 1.0), "{from} to {to}: {drawn:?}");
+            assert_eq!(drawn, marks_of(&s, new, 0), "{from} to {to}");
+            s.execute("graph.setType", &json!({"id": id.0, "type": from})).unwrap();
+            let back = spec(&s, id).series_paints;
+            assert_eq!(back, vec![SeriesPaint { stroke: Some(Paint::None), ..SeriesPaint::default() }; 2], "{from} to {to} and back");
+        }
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "column", csv);
+    store_empty_strokes(&mut s, id);
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line", "seriesIndexes": [0]})).unwrap();
+    let paints = spec(&s, id).series_paints;
+    assert_eq!((paints[0].stroke.as_ref(), paints[1].stroke.as_ref()), (None, Some(&Paint::None)), "series 1 stays columns");
+    let mark = series_parts(&s, id, 0).into_iter().find(|m| m.appearance.fill_paint().is_none()).expect("a line").id;
+    dash_mark(&mut s, mark);
+    s.execute("graph.setType", &json!({"id": id.0, "type": "column", "seriesIndexes": [0]})).unwrap();
+    let slot = spec(&s, id).series_paints[0].clone();
+    assert_eq!((slot.stroke_width, slot.stroke_style, slot.no_outline), (Some(2.0), Some(dashed_look()), false), "the line's stroke");
+    let line = make(&mut s, "line", csv);
+    store_empty_strokes(&mut s, line);
+    s.execute("graph.setType", &json!({"id": line.0, "type": "radar"})).unwrap();
+    assert_eq!(spec(&s, line).series_paints[0].stroke, Some(Paint::None), "a line series keeps its empty stroke");
+}
+
+/// A line given no stroke is still empty after the graph was a column graph in between. A stroke set on the columns and
+/// taken away again replaces that, so the line is then drawn.
+#[test]
+fn a_line_without_a_stroke_stays_empty_through_a_type_without_lines() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = make(&mut s, "line", ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6");
+    store_empty_strokes(&mut s, id);
+    for (kind, no_line) in [("column", true), ("line", false), ("column", true)] {
+        s.execute("graph.setType", &json!({"id": id.0, "type": kind})).unwrap();
+        let slot = SeriesPaint { stroke: Some(Paint::None), no_line, ..SeriesPaint::default() };
+        assert_eq!(spec(&s, id).series_paints, vec![slot; 2], "{kind}");
+    }
+    let mark = series_parts(&s, id, 0)[0].id;
+    dash_mark(&mut s, mark);
+    s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, false), "none": true})).unwrap();
+    let kept = spec(&s, id).series_paints;
+    assert_eq!((kept[0].stroke.as_ref(), kept[0].no_line, kept[1].no_line), (Some(&Paint::None), false, true));
+    s.execute("graph.setType", &json!({"id": id.0, "type": "line"})).unwrap();
+    let kept = spec(&s, id).series_paints;
+    assert_eq!((kept[0].stroke.as_ref(), kept[1].stroke.as_ref()), (None, Some(&Paint::None)));
 }
 
 /// A default legend swatch has the stroke paint and weight of its series' marks, beside the plot or across the top: the

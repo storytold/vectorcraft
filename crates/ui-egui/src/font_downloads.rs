@@ -37,6 +37,11 @@ pub fn use_font_store() {
     USE_FONT_STORE.store(true, Ordering::Relaxed);
 }
 
+/// Whether [`use_font_store`] was called.
+pub(crate) fn uses_font_store() -> bool {
+    USE_FONT_STORE.load(Ordering::Relaxed)
+}
+
 /// Whether the store may download.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
