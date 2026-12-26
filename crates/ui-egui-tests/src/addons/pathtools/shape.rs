@@ -27,7 +27,7 @@ mod tests {
 
     #[test]
     fn canceling_a_selected_shape_field_restores_the_shape_and_enter_is_one_undo_step() {
-        for (kind, label, _, text) in TYPED {
+        for &(kind, label, _, text) in TYPED {
             for cancel in [false, true] {
                 let (app, id) = app_with_shape(kind);
                 let mut panel = Panel::new(app, show);

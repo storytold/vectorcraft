@@ -1,6 +1,6 @@
 /// The text fields with what each test types: the tool kind that shows the field, its label, its option key and
 /// the text typed.
-const TYPED: [(&str, &str, &str, &str); 9] = [
+const TYPED: &[(&str, &str, &str, &str)] = &[
     ("gear", "W", "width", "160"),
     ("gear", "H", "height", "40"),
     ("gear", "Count", "count", "9"),

@@ -42,7 +42,7 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
         app
     };
-    let cases: [Case; 8] = [
+    let cases: [Case; _] = [
         (app_with_rect, "ui.transform.hideOptions", Value::Null, "Transform", "Scale Corners", panels::transform::show),
         (app_with_rect, "ui.stroke.options", Value::Null, "Stroke:", "Dashed line", panels::stroke::show),
         (app_with_rect, "ui.transparency.options", Value::Null, "Opacity:", "Isolate Blending", panels::transparency::show),

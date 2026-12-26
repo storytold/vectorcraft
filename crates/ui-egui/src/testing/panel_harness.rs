@@ -141,7 +141,7 @@ pub const ROOM: Vec2 = vec2(300.0, 1600.0);
 
 /// The roles of controls, which [`Panel::unannounced`] expects a name on even while they are disabled and declare no
 /// action.
-const CONTROLS: [Role; 18] = [
+const CONTROLS: &[Role] = &[
     Role::BUTTON,
     Role::CHECK_BOX,
     Role::RADIO_BUTTON,

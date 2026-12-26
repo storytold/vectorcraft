@@ -349,7 +349,7 @@ fn a_key_on_a_command_that_chooses_does_not_clear_the_choice() {
 
 /// The Alt chords that type a character while text is edited on Windows and Linux: the key, Shift,
 /// the text the key types without Alt, and the character.
-const ALT_CHARACTER_CHORDS: [(Key, bool, &str, &str); 15] = [
+const ALT_CHARACTER_CHORDS: &[(Key, bool, &str, &str)] = &[
     (Key::Num8, false, "8", "\u{2022}"),
     (Key::G, false, "g", "\u{00A9}"),
     (Key::Semicolon, false, ";", "\u{2026}"),
@@ -385,7 +385,7 @@ fn alt_chords_type_special_characters_while_editing_text() {
     let mut wrong = vec![];
     // A new app for each chord, all in one window.
     let ctx = crate::testing::ui_context();
-    for (key, shift, own, character) in ALT_CHARACTER_CHORDS {
+    for &(key, shift, own, character) in ALT_CHARACTER_CHORDS {
         for typed in [None, Some(own), Some(own.to_uppercase().as_str())] {
             let (mut app, id) = editing_hi_in(&ctx);
             key_frame(&mut app, &ctx, alt_press(key, shift, typed));
@@ -460,7 +460,7 @@ fn alt_chords_outside_text_editing_type_nothing() {
         app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
         assert!(!app.session.tool_wants_text(), "{tool}");
         let ctx = ready(&mut app);
-        for (key, shift, own, _) in ALT_CHARACTER_CHORDS {
+        for &(key, shift, own, _) in ALT_CHARACTER_CHORDS {
             key_frame(&mut app, &ctx, alt_press(key, shift, Some(own)));
             key_frame(&mut app, &ctx, alt_press(key, shift, None));
         }

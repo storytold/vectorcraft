@@ -9,7 +9,7 @@ type CharacterField = (&'static str, fn(&CharStyle) -> f64);
 
 /// The Character panel's number fields with its options and the East Asian and Middle Eastern
 /// options shown. Properties shows the first four.
-const CHARACTER_FIELDS: [CharacterField; 13] = [
+const CHARACTER_FIELDS: &[CharacterField] = &[
     ("Font size", |s| s.size),
     ("Leading", |s| s.leading.unwrap_or(0.0)),
     ("Kerning", |s| s.kerning.unwrap_or(0.0)),
@@ -30,7 +30,7 @@ type CharacterDraw = (&'static str, fn(&mut VectorcraftApp, &mut egui::Ui), &'st
 
 /// The Character panel and Properties with the fields each shows.
 fn character_draws() -> [CharacterDraw; 2] {
-    [("Character", show, &CHARACTER_FIELDS), ("Properties", super::super::properties::show, &CHARACTER_FIELDS[..4])]
+    [("Character", show, CHARACTER_FIELDS), ("Properties", super::super::properties::show, &CHARACTER_FIELDS[..4])]
 }
 
 /// A document with two text objects, `Ab` and `Cd`, at 12 pt with a leading of 20 pt and a tracking

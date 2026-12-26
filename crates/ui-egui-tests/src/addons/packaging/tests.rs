@@ -33,7 +33,7 @@ fn a_role_thumbnail_shows_its_swatch_as_the_document_does() {
 }
 
 /// The messages `addon.packaging.check` gives its issues, one for each code (three for `noCut`).
-const ISSUE_MESSAGES: [&str; 17] = [
+const ISSUE_MESSAGES: &[&str] = &[
     "No cut lines are in the selection.",
     "No cut lines are in the document.",
     "No cut lines are among the given objects.",
@@ -61,7 +61,7 @@ fn every_issue_message_translates_in_every_complete_message_catalog() {
     ] {
         let lang = crate::i18n::Lang::from_code(code).unwrap();
         let no_fold_line = "select a crease, partial cut or perforation line that is neither locked nor hidden";
-        for m in ISSUE_MESSAGES.into_iter().chain(["Panels: 3, hinges: 2, errors: 1, warnings: 0", no_fold_line]) {
+        for m in ISSUE_MESSAGES.iter().copied().chain(["Panels: 3, hinges: 2, errors: 1, warnings: 0", no_fold_line]) {
             assert_ne!(crate::i18n::message(lang, m), m, "{code}: {m}");
         }
     }

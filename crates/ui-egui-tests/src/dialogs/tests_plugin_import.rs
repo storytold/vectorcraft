@@ -118,7 +118,7 @@ fn a_dropped_file_a_placing_importer_reads_is_placed_on_the_canvas() {
 #[test]
 fn importer_filters_leave_out_what_file_open_opens_as_something_else() {
     use vectorcraft_engine::cmd::{self, fileio};
-    let lists: [&[&str]; 11] = [
+    let lists: [&[&str]; _] = [
         cmd::plugin::EXTS,
         cmd::shortcutset::EXTS,
         cmd::scripts::EXTS,

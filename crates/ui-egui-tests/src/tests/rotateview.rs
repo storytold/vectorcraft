@@ -11,7 +11,7 @@ use crate::{VectorcraftApp, menus};
 include!("../../../ui-egui/src/tests/support/tests/rotateview.rs");
 
 /// These are the status bar's angles and their labels, in the status bar's order.
-const ANGLES: [(&str, f64); 12] = [
+const ANGLES: &[(&str, f64)] = &[
     ("0°", 0.0),
     ("15°", 15.0),
     ("30°", 30.0),

@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn canceling_a_next_shape_field_restores_the_tool_option_and_enter_keeps_it() {
-        for (kind, label, key, text) in TYPED {
+        for &(kind, label, key, text) in TYPED {
             for cancel in [false, true] {
                 let mut panel = Panel::new(app(kind), show);
                 let before = panel.app().session.tool_options_of(tool::ID);
