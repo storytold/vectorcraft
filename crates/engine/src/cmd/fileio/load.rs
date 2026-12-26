@@ -595,7 +595,11 @@ pub(crate) fn reflow_edited_threads(before: &Document, doc: &mut Document) {
     reflow_in_file_fonts(before, doc, ThreadSource::Edit, |doc, thread, lost| lost || crate::cmd::threads::frames_changed(before, doc, thread));
     let mut frames = doc.text_threads.iter().flatten();
     if doc.text_threads == edited.text_threads
-        && frames.all(|id| crate::cmd::threads::text_of(doc, *id) == crate::cmd::threads::text_of(&edited, *id))
+        && frames.all(|id| match (crate::cmd::threads::text_of(doc, *id), crate::cmd::threads::text_of(&edited, *id)) {
+            (Some(current), Some(original)) => std::ptr::eq(current, original) || current == original,
+            (None, None) => true,
+            _ => false,
+        })
     {
         *doc = edited;
     }
@@ -626,8 +630,8 @@ fn changed_threads_name_file_fonts(before: &Document, doc: &Document) -> bool {
 /// substitute.
 fn reflow_in_file_fonts(before: &Document, doc: &mut Document, source: ThreadSource, flows: impl Fn(&Document, &[NodeId], bool) -> bool) {
     let many = doc.text_threads.iter().any(|thread| {
-        let texts = thread.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id));
-        texts.flat_map(TextObject::file_fonts_in_use).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
+        let saved = thread.iter().filter_map(|id| crate::cmd::threads::story_part(before, doc, *id)?.file_fonts.as_deref());
+        saved.flat_map(|s| s.fonts.iter().take(MAX_FILE_FONTS)).map(|f| (&f.family, &f.style)).collect::<HashSet<_>>().len() > MAX_FILE_FONTS
     });
     let original = many.then(|| doc.clone());
     let flow = |doc: &mut Document, full: &HashSet<NodeId>| {
