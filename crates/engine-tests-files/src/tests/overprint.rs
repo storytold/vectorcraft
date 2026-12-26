@@ -756,7 +756,8 @@ fn separations_preview_separates_brush_art_in_the_color_other_art_gives_it() {
     let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Marks".into(), xf: Affine::IDENTITY });
     n.appearance = Appearance::basic(spot("Red Ink"), Paint::None, 0.0).into();
     let inked = previews_as_printed(&page_with(d, n), "a stain in a spot ink");
-    assert!(inked.iter().all(|(name, n)| (*n > 0) == (*name == "Red Ink")), "a stain in a spot ink: {inked:?}");
+    let printed: Vec<&str> = inked.iter().filter(|(_, n)| **n > 0).map(|(name, _)| *name).collect();
+    assert_eq!(printed, ["Red Ink"], "a stain in a spot ink: {inked:?}");
 
     let mut d = spot_page();
     let blend = blend_beside_a_plain_line(&mut d, cyan, magenta);
@@ -925,7 +926,7 @@ fn separations_preview_separates_the_paint_beside_a_clipping_paths_3d_fill() {
     // On the left edge of the clipping path.
     let at = 50 * 100 + 30;
     assert_eq!((plate(&d, "Red Ink")[at], plate(&d, "Black")[at]), (0, 255), "the stroke is full Red Ink");
-    assert!(plate(&d, "Blue Ink").iter().all(|v| *v == 255), "the unused ink is blank");
+    assert_eq!(plate(&d, "Blue Ink").into_iter().min(), Some(255), "the unused ink is blank");
 }
 
 /// The frame of area type that clips a group shows full ink on its plate when its fill has a 3D
