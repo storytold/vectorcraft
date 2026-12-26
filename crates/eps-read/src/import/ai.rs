@@ -97,7 +97,9 @@ pub use style::ART_STYLE_PARSES;
 pub use style::RASTER_EFFECTS as IMAGE_RASTER_EFFECTS;
 
 pub(crate) use read::{clip_by_type, is_look_slot, settle_label_styles, with_parts};
-pub use style::{MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, warp_number};
+pub use style::{
+    MAX_LISTED, MAX_LISTED_NAME, affine as affine_corners, pathfinder_command, pathfinder_precision, pathfinder_removes_unpainted, warp_number,
+};
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
 #[cfg(any(test, feature = "work-count"))]
