@@ -383,13 +383,16 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
     let curvature = tool == "curvature";
     let drags_handles = vectorcraft_tools::catalog::edits_anchors(tool);
     let prefs = &app.session.prefs;
+    // Shared points that a press of the Shared Points tool picks together count as one anchor.
+    let one_point = || tool == vectorcraft_tools::shared::ID && vectorcraft_tools::shared::shows_one_point(&st.doc, &st.selection);
+    let shows_handles = prefs.show_handles_multiple_anchors || one_point();
     let mut out = Anchors {
         paths: vec![],
         selection: PathSelection::default(),
         plain: vec![],
         plain_selection: PathSelection::default(),
         shown: if curvature { AnchorsShown::Curvature } else { AnchorsShown::All },
-        handles: if prefs.show_handles_multiple_anchors { HandlesShown::Selected } else { HandlesShown::OneAnchor },
+        handles: if shows_handles { HandlesShown::Selected } else { HandlesShown::OneAnchor },
         segment_mark: SegmentMark::Line,
         options: path_options(prefs, tool),
     };
@@ -523,7 +526,7 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
-    if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
+    if app.session.tool_busy() || !vectorcraft_tools::catalog::is_selection_tool(tool) {
         return None;
     }
     let hit = selection_hit_at(app, at, zoom)?;

@@ -36,6 +36,89 @@ fn a_press_where_a_mask_hides_a_selected_object_drags_it() {
     }
 }
 
+/// The document is searched for shared points on the press and as the drag begins, not on each move
+/// after that, and never with Direct Selection.
+#[test]
+fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
+    let (d, id) = doc_with_rect();
+    let p = paint();
+    let mut sel = Selection::default();
+    sel.add(id);
+    sel.anchors.insert(id, [(0, 0)].into());
+    let searches = |mut t: DirectSelectionTool| {
+        let c = cx(&d, &sel, &p);
+        let mut count = |kind: PointerKind, x: f64| {
+            let before = shared::SEARCHES.get();
+            t.pointer(&c, &PointerEvent::new(kind, x, 100.0));
+            shared::SEARCHES.get() - before
+        };
+        [count(PointerKind::Down, 100.0), count(PointerKind::Drag, 120.0), count(PointerKind::Drag, 130.0), count(PointerKind::Drag, 140.0)]
+    };
+    // The pressed anchor is selected already, so the press has nothing to pick.
+    assert_eq!(searches(DirectSelectionTool::shared_points()), [0, 1, 0, 0]);
+    assert_eq!(searches(DirectSelectionTool::new(false)), [0; 4]);
+    let none = Selection::default();
+    let c = cx(&d, &none, &p);
+    let before = shared::SEARCHES.get();
+    DirectSelectionTool::shared_points().pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+    assert_eq!(shared::SEARCHES.get(), before + 1, "a press that picks an anchor");
+}
+
+/// With Show Handles When Multiple Anchors Are Selected off, anchors picked together at one place
+/// keep their handles with the Shared Points tool; anchors apart don't.
+#[test]
+fn shared_points_picked_together_keep_their_handles() {
+    let (mut d, arch) = arch_doc();
+    let layer = d.layers[0].id;
+    let twin = d.alloc_id();
+    let path = d.node(arch).unwrap().path_data().unwrap().clone();
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::path(twin, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let p = paint();
+    let handles = |t: DirectSelectionTool, twin_anchor: usize| {
+        let mut sel = Selection::default();
+        for (id, i) in [(arch, 1), (twin, twin_anchor)] {
+            sel.add(id);
+            sel.anchors.insert(id, [(0, i)].into());
+        }
+        handle_anchors(&t.context(&ToolContext { handles_multiple: false, ..cx(&d, &sel, &p) })).len()
+    };
+    let (shared, direct) = (DirectSelectionTool::shared_points, DirectSelectionTool::new(false));
+    assert_eq!((handles(shared(), 1), handles(direct, 1), handles(shared(), 0)), (2, 0, 0));
+}
+
+/// The Shared Points tool shows pointers of its own wherever Direct Selection has one: over a point,
+/// over an edge, while it moves them and while it copies.
+#[test]
+fn the_shared_points_pointers_follow_what_is_under_them() {
+    let (d, arch) = arch_doc();
+    let p = paint();
+    let none = Selection::default();
+    let c = cx(&d, &none, &p);
+    let path = d.node(arch).unwrap().path_data().unwrap().clone();
+    let (corner, edge) = (path.subpaths[0].anchors[0].p, craft_geom::ParamCurve::eval(&path.subpaths[0].segment(0), 0.5));
+    let mut t = DirectSelectionTool::shared_points();
+    assert_eq!(t.cursor(&c, corner, Mods::default()), Cursor::SharedPointsAnchor);
+    assert_eq!(t.cursor(&c, edge, Mods::default()), Cursor::SharedPointsSegment);
+    assert_eq!(t.cursor(&c, Point::new(-500.0, -500.0), Mods::default()), Cursor::SharedPoints);
+    let mut sel = Selection::default();
+    sel.add(arch);
+    sel.anchors.insert(arch, [(0, 0)].into());
+    let c = cx(&d, &sel, &p);
+    assert_eq!(t.cursor(&c, corner, Mods::default()), Cursor::SharedPointsAnchorSelected);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, corner.x, corner.y));
+    let to = Point::new(corner.x + 30.0, corner.y + 40.0);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+    assert_eq!(t.cursor(&c, to, Mods::default()), Cursor::SharedPointsMove);
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = cx(&d, &whole, &p);
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut t = DirectSelectionTool::shared_points();
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, edge.x, edge.y).with_mods(alt));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y).with_mods(alt));
+    assert_eq!(t.cursor(&c, to, alt), Cursor::SharedPointsCopy);
+}
+
 /// #414: a ruler guide is picked over the art, but an anchor on it is picked first.
 #[test]
 fn direct_and_group_selection_pick_ruler_guides() {

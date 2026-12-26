@@ -74,8 +74,7 @@ fn only_type_selected(app: &VectorcraftApp) -> bool {
 
 /// Whether a selection tool is in use with something selected.
 fn selection_tool_with_selection(app: &VectorcraftApp) -> bool {
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
-        && app.session.active().is_some_and(|st| !st.selection.is_empty())
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id()) && app.session.active().is_some_and(|st| !st.selection.is_empty())
 }
 
 /// The basic shape tools whose Contextual Task Bar shows Edit Path, Fill, Stroke and the selected
@@ -187,7 +186,7 @@ fn blank_canvas(app: &VectorcraftApp) -> bool {
     fn no_art(nodes: &[std::sync::Arc<vectorcraft_doc::Node>]) -> bool {
         nodes.iter().all(|n| n.is_guide() || (n.is_layer() && n.children().is_none_or(|c| no_art(c))))
     }
-    matches!(app.session.tool_id(), "selection" | "directSelection" | "groupSelection")
+    vectorcraft_tools::catalog::is_selection_tool(app.session.tool_id())
         && app.session.active().is_some_and(|st| st.selection.is_empty() && no_art(&st.doc.layers))
 }
 
@@ -343,7 +342,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         // With the Direct Selection tool, a path selected whole offers its anchor points' actions
         // too, as the reference app's bar does for any path that tool selects (same page), and Edit
         // Path, which only switches to that tool, is left out (#4469).
-        let direct = app.session.tool_id() == "directSelection";
+        // The Shared Points tool, which edits anchors as Direct Selection does, offers the same.
+        let direct = matches!(app.session.tool_id(), "directSelection" | vectorcraft_tools::shared::ID);
         if anchors {
             items.push((tl!("Remove Anchor Points"), "pen-tool-delete", "path.removeAnchors", none()));
             items.push((tl!("Connect"), "dc-join", "path.join", none()));
