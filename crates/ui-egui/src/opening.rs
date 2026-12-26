@@ -252,7 +252,7 @@ pub fn long_operation_busy(app: &VectorcraftApp) -> bool {
 /// with `VECTORCRAFT_SYNC_OPEN` set.
 #[cfg(not(test))]
 pub fn available() -> bool {
-    !(cfg!(target_arch = "wasm32") || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
+    !(cfg!(target_arch = "wasm32") || crate::under_test() || std::env::var_os("VECTORCRAFT_SYNC_OPEN").is_some())
 }
 
 #[cfg(test)]

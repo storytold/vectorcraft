@@ -101,8 +101,8 @@ pub(crate) use encoding::font_line;
 use encoding::{gradient_def, latin_string};
 #[cfg(test)]
 use encoding::{rotated, writable};
-pub(crate) use prolog::PROCSET;
 use prolog::{PROLOG, PS_HEADER, fonts};
+use vectorcraft_eps_read::legacy_ai::PROCSET;
 use writer::Writer;
 
 /// How deep symbols and live objects may nest in one another (deeper art is left out). Groups and

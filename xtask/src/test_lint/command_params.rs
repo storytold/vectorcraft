@@ -30,6 +30,9 @@
 //! takes a run with a `?`, in a function that nothing in the file
 //! calls, or that only functions which call each other call, to need to succeed. When a test of another
 //! file expects the function to give the error, the key takes a `test-lint: allow` with the reason.
+//!
+//! The runs that the rule finds are also the ones whose ids the `unknown-command` rule checks
+//! ([`super::unknown_command`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -38,6 +41,7 @@ use super::flow::{
     Callable, Source, Span, arguments, binding, callables, calls_of, holder, is_method, path_start, receiver, source, unborrowed, unnamed,
 };
 use super::shared_process::{Scope, scope_at, use_tree};
+use super::unknown_command::{self, Ids, drops_error};
 use super::{
     File, Hit, Rule, brace_depths, calls_at, closure_body_start, closure_params_end, contains, effect_params, enclosing_open, in_regions, is_ident,
     loops, mask, matching, name_scopes, norm, parallel, skip_turbofish, skip_ws, split_args, statement_end, statement_start, unescape, words,
@@ -66,6 +70,8 @@ const MAX_WAY: usize = 4;
 #[derive(Default)]
 pub struct Known {
     commands: Params,
+    /// The ids of the commands, for the `unknown-command` rule.
+    ids: Ids,
     /// The keys of the `params` of each effect.
     effects: Params,
     /// What each file gets from other files, when a function that runs a command is among it.
@@ -91,7 +97,7 @@ enum Home {
 }
 
 /// A function that runs a command, or adds an effect, with one of its parameters, and that panics when
-/// it is refused.
+/// it is refused, drops the refusal, or gives it to its caller.
 #[derive(Clone, PartialEq, Eq)]
 struct Helper {
     name: String,
@@ -99,8 +105,11 @@ struct Helper {
     /// The parameter that holds the id of the command that adds the effect, as in [`Run::command`].
     command: Option<usize>,
     id: Given<String>,
-    /// The parameter that holds the keys.
-    keys: usize,
+    /// The parameter that holds the keys. `None` when only the id counts: the function writes the keys,
+    /// also gives them to another command, or gives the refusal to its caller.
+    keys: Option<usize>,
+    /// What it does with the refusal.
+    fails: Fails,
     /// The parameters that hold the command of another run of the function, which adds another effect
     /// with the same keys. The function counts only for a command that adds none.
     rivals: Vec<usize>,
@@ -118,6 +127,8 @@ struct Shared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Of {
     Command,
+    /// A command that the app runs. The rule reads only its id.
+    App,
     Effect,
 }
 
@@ -156,6 +167,8 @@ enum Fails {
     Test,
     /// The function around the call gives it to its caller.
     Caller,
+    /// The code drops it.
+    Dropped,
     Neither,
 }
 
@@ -163,8 +176,10 @@ enum Fails {
 #[derive(Clone)]
 struct Call {
     at: usize,
-    /// Whether what it calls panics when the command is refused.
+    /// Whether what it calls panics when the command is refused, or drops the refusal.
     panics: bool,
+    /// Whether the refusal is dropped.
+    drops: bool,
     way: Vec<Step>,
 }
 
@@ -204,6 +219,8 @@ struct Ready {
     id: String,
     keys: Keys,
     followed: Vec<usize>,
+    /// The calls that take its error to where the code drops it.
+    dropping: Vec<usize>,
 }
 
 /// The calls of each function, by its index: where each is, and its arguments.
@@ -239,7 +256,12 @@ impl Known {
             files.iter().map(|(path, _)| path.as_str()).zip(parallel::map(&files, |(path, src)| shared(path, src))).collect();
         let brought = users.iter().zip(&named).map(|((path, _), named)| (path.clone(), Brought::of(named, &shared)));
         let brought = brought.filter(|(_, brought)| !brought.helpers.is_empty()).collect();
-        Known { commands: listed(declaring), effects: effect_params::listed(declaring), brought }
+        Known { commands: listed(declaring), ids: Ids::of(declaring), effects: effect_params::listed(declaring), brought }
+    }
+
+    /// Whether the ids of the app's commands were read.
+    pub(super) fn has_app_ids(&self) -> bool {
+        self.ids.has_app()
     }
 
     /// How many effects have keys that the rule checks.
@@ -249,12 +271,13 @@ impl Known {
 
     /// Whether the file can run a command.
     pub(super) fn concerns(&self, path: &str, src: &str) -> bool {
-        self.brought.contains_key(path) || runs_commands(src.as_bytes())
+        self.brought.contains_key(path) || runs_commands(src.as_bytes()) || unknown_command::concerns(path, src.as_bytes())
     }
 
     fn keys(&self, of: Of, id: &str) -> Option<&BTreeSet<String>> {
         match of {
             Of::Command => self.commands.get(id),
+            Of::App => None,
             Of::Effect => self.effects.get(id),
         }
     }
@@ -355,13 +378,20 @@ fn shared(path: &str, src: &str) -> Shared {
     };
     let alone = |callee: usize| all.iter().filter(|c| c.scope.is_none() && c.name == all[callee].name).count() == 1;
     let mut helpers = vec![];
-    for run in runs.iter().filter(|run| run.fails == Fails::Test && all[run.callee].scope.is_none() && !is_method(&all[run.callee])) {
-        let Given::Param(keys) = run.keys else { continue };
-        let others = runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys);
-        let others = others.filter(|other| (other.of, other.command, &other.id) != (run.of, run.command, &run.id));
-        // `None` when another run always takes the keys too.
-        let Some(rivals) = others.map(|other| other.command).collect::<Option<Vec<usize>>>() else { continue };
-        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, rivals };
+    let ends = |run: &Run| run.fails != Fails::Neither;
+    for run in runs.iter().filter(|run| ends(run) && all[run.callee].scope.is_none() && !is_method(&all[run.callee])) {
+        let fails = run.fails;
+        let (keys, rivals) = match run.keys {
+            Given::Param(keys) if fails != Fails::Caller => {
+                let others = runs.iter().filter(|other| other.callee == run.callee && other.keys == run.keys && other.of != Of::App);
+                let others = others.filter(|other| (other.of, other.command, &other.id) != (run.of, run.command, &run.id));
+                // `None` when another run always takes the keys too: only the id counts then.
+                let rivals = others.map(|other| other.command).collect::<Option<Vec<usize>>>();
+                (rivals.is_some().then_some(keys), rivals.unwrap_or_default())
+            }
+            _ => (None, vec![]),
+        };
+        let helper = Helper { name: all[run.callee].name.clone(), of: run.of, command: run.command, id: run.id.clone(), keys, fails, rivals };
         let Some(modules) = modules(all[run.callee].span.0).filter(|_| alone(run.callee)) else { continue };
         if !helpers.contains(&(modules.clone(), helper.clone())) {
             helpers.push((modules, helper));
@@ -400,7 +430,11 @@ impl<'a> Walk<'a> {
         let mut walk = Walk { file, all, calls: Calls::new(), runs: vec![], ready: vec![], taken: HashMap::new() };
         let mut scopes = HashMap::new();
         for (at, name, method) in calls_at(m, 0, m.len()) {
-            let direct = method && RUNS.contains(&name.as_str());
+            let of = match name.as_str() {
+                name if RUNS.contains(&name) => Of::Command,
+                _ => Of::App,
+            };
+            let direct = method && (of == Of::Command || name == "run" && unknown_command::in_app(file.path));
             let named = !method && brought.helpers.iter().any(|(_, helper)| helper.name == name);
             if !direct && !named || !in_regions(&file.regions, at) {
                 continue;
@@ -410,21 +444,25 @@ impl<'a> Walk<'a> {
                 let [id, given] = args[..] else { continue };
                 let Some(id) = walk.id(id) else {
                     if let Some(object) = walk.object(given) {
-                        walk.take(&object, at, Of::Command, None);
+                        walk.take(&object, at, of, None);
                     }
                     continue;
                 };
-                walk.give(Call { at, panics: false, way: vec![] }, Taker { of: Of::Command, command: None, id }, given);
+                walk.give(Call { at, panics: false, drops: false, way: vec![] }, Taker { of, command: None, id }, given);
                 continue;
             }
             for helper in walk.called(brought, &mut scopes, &name, at) {
                 let other = |index: &usize| args.get(*index).and_then(|&arg| walk.text(arg)).is_none_or(|id| adds_effect(&id));
-                if helper.rivals.iter().any(other) {
-                    continue;
-                }
+                let keys = helper.keys.filter(|_| !helper.rivals.iter().any(other));
                 let Some(taker) = walk.taker(helper.of, helper.command, &helper.id, &args) else { continue };
-                let Some(&given) = args.get(helper.keys) else { continue };
-                walk.give(Call { at, panics: true, way: vec![] }, taker, given);
+                let call = Call { at, panics: helper.fails != Fails::Caller, drops: helper.fails == Fails::Dropped, way: vec![] };
+                match keys {
+                    None => walk.add(call, taker, (None, Given::Written(vec![]))),
+                    Some(keys) => {
+                        let Some(&given) = args.get(keys) else { continue };
+                        walk.give(call, taker, given);
+                    }
+                }
             }
         }
         let mut next = 0;
@@ -477,7 +515,7 @@ impl<'a> Walk<'a> {
     fn give(&mut self, call: Call, taker: Taker, given: Span) {
         // The command of the effect, when this one can add one: known, or the parameter that holds it.
         let command = match &taker.id {
-            _ if taker.of == Of::Effect => None,
+            _ if taker.of != Of::Command => None,
             (_, Given::Written(id)) => adds_effect(id).then_some(None),
             (own, Given::Param(index)) => own.map(|own| Some((own, *index))),
         };
@@ -502,7 +540,8 @@ impl<'a> Walk<'a> {
             }
             None => match parameter(&self.file.m, self.all, given) {
                 Some((own, index)) => (Some(own), Given::Param(index)),
-                None => return,
+                // The id of the run is read without its keys.
+                None => (None, Given::Written(vec![])),
             },
         };
         self.add(call, taker, keys);
@@ -510,20 +549,29 @@ impl<'a> Walk<'a> {
 
     /// Records that the call at `at` gives the keys of `object` to the command or the effect `id`.
     fn take(&mut self, object: &Object, at: usize, of: Of, id: Option<&str>) {
+        if of == Of::App {
+            return;
+        }
         for field in &object.fields {
             self.taken.entry(field.at).or_default().push((at, of, id.map(str::to_owned)));
         }
     }
 
-    fn add(&mut self, call: Call, taker: Taker, (of_keys, keys): Held<Keys>) {
+    fn add(&mut self, mut call: Call, taker: Taker, (of_keys, keys): Held<Keys>) {
         let (m, at) = (&self.file.m, call.at);
         let Taker { of, command, id: (of_id, id) } = taker;
         let owners = [of_keys, of_id, command.map(|(own, _)| own)];
         let Some(callee) = owners.into_iter().flatten().next() else {
             let (Given::Written(id), Given::Written(keys)) = (id, keys) else { return };
-            let followed = if call.panics { Some(vec![]) } else { must_succeed(self.file, self.all, &mut self.calls, at) };
-            if let Some(followed) = followed {
-                self.ready.push(Ready { call, of, id, keys, followed });
+            let (mut followed, mut dropping) = (Some(vec![]), None);
+            if !call.panics {
+                followed = must_succeed(self.file, self.all, &mut self.calls, at);
+                dropping = dropped(self.file, self.all, &mut self.calls, at);
+                call.drops = followed.is_none();
+            }
+            if followed.is_some() || dropping.is_some() {
+                let (followed, dropping) = (followed.unwrap_or_default(), dropping.unwrap_or_default());
+                self.ready.push(Ready { call, of, id, keys, followed, dropping });
             }
             return;
         };
@@ -531,7 +579,9 @@ impl<'a> Walk<'a> {
             return;
         }
         let fails = match holder(self.all, at).filter(|&own| own == callee) {
+            _ if call.drops => Fails::Dropped,
             _ if call.panics || unwraps(m, at) => Fails::Test,
+            _ if drops_error(self.file, self.all, at) => Fails::Dropped,
             Some(own) if gives_error(m, self.all, own, at) => Fails::Caller,
             _ => Fails::Neither,
         };
@@ -545,7 +595,8 @@ impl<'a> Walk<'a> {
             return;
         }
         let (of, command, id, keys) = (run.of, run.command, run.id.clone(), run.keys.clone());
-        let (panics, way) = (run.fails == Fails::Test, run.call.way.clone());
+        let drops = run.fails == Fails::Dropped;
+        let (panics, way) = (drops || run.fails == Fails::Test, run.call.way.clone());
         let (file, all, callee) = (self.file, self.all, run.callee);
         let callers = self.calls.entry(callee).or_insert_with(|| calls_of(file, all, callee)).clone();
         for (at, args) in callers {
@@ -554,7 +605,7 @@ impl<'a> Walk<'a> {
                 Given::Param(index) => args.get(*index).copied(),
                 Given::Written(_) => None,
             };
-            let call = Call { at, panics, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
+            let call = Call { at, panics, drops, way: way.iter().cloned().chain([Step { run: index, at, args }]).collect() };
             match (&keys, given) {
                 (Given::Written(keys), _) => self.add(call, taker, (None, Given::Written(keys.clone()))),
                 (Given::Param(_), Some(given)) => self.give(call, taker, given),
@@ -595,6 +646,15 @@ impl<'a> Walk<'a> {
         })
     }
 
+    /// Where the first of the calls at `calls` that is given the text `id` has it.
+    fn place_of(&self, id: &str, mut calls: impl Iterator<Item = usize>) -> Option<usize> {
+        let m = &self.file.m;
+        calls.find_map(|at| {
+            let arg = arguments(m, at).into_iter().find(|&arg| self.text(arg).is_some_and(|text| text == id))?;
+            Some(skip_ws(m, arg.0))
+        })
+    }
+
     /// The values of the locals that give the calls at `calls` a command, an effect or parameters.
     fn locals(&self, calls: impl Iterator<Item = usize>) -> Vec<Span> {
         let m = &self.file.m;
@@ -622,7 +682,7 @@ impl<'a> Walk<'a> {
             let run = &self.runs[step.run];
             let same = |other: &Run| matches!((&other.keys, &run.keys), (Given::Param(a), Given::Param(b)) if a == b);
             let others = self.runs.iter().enumerate().filter(|&(i, other)| i != step.run && other.callee == run.callee && same(other));
-            for (_, other) in others {
+            for (_, other) in others.filter(|(_, other)| other.of != Of::App) {
                 let command = other.command.and_then(|index| self.written(&ready.call.way[place..], index));
                 if command.is_some_and(|id| !adds_effect(&id)) {
                     continue;
@@ -649,35 +709,55 @@ impl<'a> Walk<'a> {
 pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
     let nothing = Brought::default();
     let brought = known.brought.get(file.path).unwrap_or(&nothing);
-    if known.commands.is_empty() || !runs_commands(&file.m) && brought.helpers.is_empty() {
+    let runs = runs_commands(&file.m) || unknown_command::concerns(file.path, &file.m);
+    if known.commands.is_empty() || !runs && brought.helpers.is_empty() {
         return vec![];
     }
     let all = callables(&file.m);
     let walk = Walk::of(file, &all, brought);
-    // One key can reach several runs: a change of any of them counts.
-    let mut hits: Vec<(usize, Hit)> = vec![];
+    // One key, or one id, can reach several runs: a change of any of them counts.
+    let mut hits: Vec<((usize, Option<String>), Hit)> = vec![];
     for ready in &walk.ready {
         let (id, at) = (&ready.id, ready.call.at);
-        let Some(listed) = known.keys(ready.of, id) else { continue };
-        let unlisted: Keys = walk.untaken(known, ready).into_iter().filter(|(_, key)| !listed.contains(key)).collect();
-        if unlisted.is_empty() {
+        let way = ready.call.way.iter().flat_map(|step| [step.at, walk.runs[step.run].call.at]).chain([at]);
+        let unknown = match ready.of {
+            Of::Command => known.ids.lacks(id),
+            Of::App => known.ids.app_lacks(id),
+            Of::Effect => false,
+        };
+        let faults: Vec<(usize, Rule, String)> = if unknown {
+            vec![(walk.place_of(id, way.clone()).unwrap_or(at), Rule::UnknownCommand, unknown_command::note(id, ready.call.drops))]
+        } else if let Some(listed) = known.keys(ready.of, id).filter(|_| !ready.call.drops) {
+            let note = |key: &str| match ready.of {
+                Of::Effect => format!("the effect `{id}` does not take `{key}`"),
+                _ => format!("the params text of `{id}` does not list `{key}`"),
+            };
+            let unlisted = walk.untaken(known, ready).into_iter().filter(|(_, key)| !listed.contains(key));
+            unlisted.map(|(at, key)| (at, Rule::UnlistedParam, note(&key))).collect()
+        } else {
+            continue;
+        };
+        if faults.is_empty() {
             continue;
         }
-        let way = ready.call.way.iter().flat_map(|step| [step.at, walk.runs[step.run].call.at]).chain([at]);
         let locals = walk.locals(way.clone()).into_iter().flat_map(|(from, to)| file.lines.of(skip_ws(&file.m, from))..=file.lines.of(to));
-        let gates: Vec<usize> = way.chain(ready.followed.iter().copied()).flat_map(|at| lines_of(file, at)).chain(locals).collect();
-        for (key_at, key) in unlisted {
-            if let Some((_, seen)) = hits.iter_mut().find(|(seen, _)| *seen == key_at) {
+        let dropping = ready.dropping.iter().filter(|_| unknown);
+        let calls: Vec<usize> = way.chain(ready.followed.iter().chain(dropping).copied()).collect();
+        // A drop also starts at its `let _ =`.
+        let drops = calls.iter().filter(|&&at| unknown && drops_error(file, &all, at));
+        let drops = drops.flat_map(|&at| file.lines.of(unknown_command::statement(&file.m, at))..=file.lines.of(at));
+        let gates: Vec<usize> = calls.iter().flat_map(|&at| lines_of(file, at)).chain(drops).chain(locals).collect();
+        for (place, rule, note) in faults {
+            // One call of a helper can stand for two ids.
+            let unknown = (rule == Rule::UnknownCommand).then(|| id.clone());
+            let what = (place, unknown);
+            if let Some((_, seen)) = hits.iter_mut().find(|(seen, _)| *seen == what) {
                 seen.gates.extend(&gates);
                 continue;
             }
-            let note = match ready.of {
-                Of::Command => format!("the params text of `{id}` does not list `{key}`"),
-                Of::Effect => format!("the effect `{id}` does not take `{key}`"),
-            };
-            let mut hit = file.hit(key_at, Rule::UnlistedParam, file.test_at(at), note);
+            let mut hit = file.hit(place, rule, file.test_at(at), note);
             hit.gates.extend(&gates);
-            hits.push((key_at, hit));
+            hits.push((what, hit));
         }
     }
     hits.into_iter().map(|(_, hit)| hit).collect()
@@ -691,7 +771,7 @@ fn lines_of(file: &File, at: usize) -> std::ops::RangeInclusive<usize> {
 }
 
 /// Where the code after the call whose name starts at `at` starts.
-fn after(m: &[u8], at: usize) -> Option<usize> {
+pub(super) fn after(m: &[u8], at: usize) -> Option<usize> {
     let name = m[at..].iter().take_while(|&&c| is_ident(c)).count();
     let open = skip_turbofish(m, skip_ws(m, at + name));
     Some(skip_ws(m, matching(m, open)? + 1))
@@ -706,7 +786,19 @@ fn asks(m: &[u8], at: usize) -> bool {
 /// that panics, or one whose function gives the error to a caller that does. `None` when no test needs
 /// the call to succeed.
 fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> Option<Vec<usize>> {
+    ends_of(file, all, calls, at, false)
+}
+
+/// Every call that takes an error of the call at `at` to where the code drops it, `at` among them. `None`
+/// when no code drops it.
+fn dropped(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> Option<Vec<usize>> {
+    ends_of(file, all, calls, at, true)
+}
+
+/// The calls of [`must_succeed`], or with `drops` the ones of [`dropped`].
+fn ends_of(file: &File, all: &[Callable], calls: &mut Calls, at: usize, drops: bool) -> Option<Vec<usize>> {
     let m = &file.m;
+    let ends = |at: usize| if drops { drops_error(file, all, at) } else { unwraps(m, at) };
     // The calls that the error can go through, each once, and the pairs of a call and a caller of the
     // function around it. Two paths can meet in one caller, and functions can call each other.
     let (mut reached, mut steps) = (vec![at], vec![]);
@@ -714,17 +806,21 @@ fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> 
     let mut next = 0;
     while let Some(&at) = reached.get(next) {
         next += 1;
-        if unwraps(m, at) {
+        if ends(at) {
             fails.push(at);
+            continue;
+        }
+        if drops_error(file, all, at) {
             continue;
         }
         let Some(own) = holder(all, at).filter(|&own| gives_error(m, all, own, at)) else { continue };
         let callers = calls.entry(own).or_insert_with(|| calls_of(file, all, own)).iter().map(|&(at, _)| at);
         // A call of the function in itself gives the error to the same callers.
-        let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || unwraps(m, at)).collect();
+        let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || ends(at)).collect();
         // A test, or a function that only other files call, also through functions that call each other.
         let test = || file.tests.iter().any(|t| t.open == all[own].body.0);
-        if callers.is_empty() && (asks(m, at) || test()) || !callers.is_empty() && asks(m, at) && starts_elsewhere(file, all, calls, own) {
+        let alone = || callers.is_empty() && (asks(m, at) || test());
+        if !drops && (alone() || !callers.is_empty() && asks(m, at) && starts_elsewhere(file, all, calls, own)) {
             fails.push(at);
         }
         for caller in callers {
@@ -734,7 +830,7 @@ fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> 
             }
         }
     }
-    // Back from the calls that fail a test to the ones that lead to them.
+    // Back from these calls to the ones that lead to them.
     let mut next = 0;
     while let Some(&failing) = fails.get(next) {
         next += 1;

@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{
     Artboard, Background, CanvasKind, ColorMode, CompositeFont, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, LayerColor, Node, Unit,
 };
+pub use vectorcraft_engine_base::MAX_ARTBOARDS;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, clock_date, cmd, date_param, has_doc, str_param, switch_or, text_param};
 
@@ -275,8 +276,6 @@ impl Default for DocSettings {
     }
 }
 
-/// Most artboards a new document can have (as the reference app).
-pub const MAX_ARTBOARDS: u32 = 1000;
 /// Raster effects resolutions New Document offers: (ppi, label).
 pub const RASTER_PPI: [(f64, &str); 3] = [(72.0, "Screen (72 ppi)"), (150.0, "Medium (150 ppi)"), (300.0, "High (300 ppi)")];
 

@@ -30,66 +30,7 @@ pub const REPLACE_FILES: &str = "replaceFiles";
 /// aren't available ([`ask_missing_font_edit`]).
 pub const MISSING_FONT_EDIT: &str = vectorcraft_tools::text::MISSING_FONT_EDIT;
 
-/// Writes the `StackDialog` impl of a wrapper around `$inner` that forwards everything to it and
-/// answers `$key` as its id and key. `StandardPrompt` derives its id from the kind of question and
-/// the host keeps results per type, so each family of questions is a type of its own: taking one
-/// family's answer never takes another's.
-macro_rules! wrapped_dialog {
-    ($wrapper:ident, $inner:ty, $key:expr) => {
-        impl ::craft::ui::dialog::StackDialog for $wrapper {
-            type Result = <$inner as ::craft::ui::dialog::StackDialog>::Result;
-
-            fn id(&self) -> ::craft::ui::dialog::DialogId {
-                ::craft::ui::dialog::dialog_id($key)
-            }
-
-            fn instance(&self) -> Option<::craft::ui::dialog::DialogId> {
-                <$inner as ::craft::ui::dialog::StackDialog>::instance(&self.0)
-            }
-
-            fn key(&self) -> Option<&str> {
-                Some($key)
-            }
-
-            fn show(
-                &mut self,
-                ui: &mut ::egui::Ui,
-                stack: &::craft::ui::dialog::DialogStack,
-            ) -> Option<::craft::ui::dialog::DialogResult<Self::Result>> {
-                <$inner as ::craft::ui::dialog::StackDialog>::show(&mut self.0, ui, stack)
-            }
-
-            fn confirm(&mut self, ctx: &::egui::Context) -> Option<Self::Result> {
-                <$inner as ::craft::ui::dialog::StackDialog>::confirm(&mut self.0, ctx)
-            }
-
-            fn held_state(&self) -> Option<::craft::ui::dialog::HeldOk> {
-                <$inner as ::craft::ui::dialog::StackDialog>::held_state(&self.0)
-            }
-
-            fn json_fields(&self) -> Option<::serde_json::Value> {
-                <$inner as ::craft::ui::dialog::StackDialog>::json_fields(&self.0)
-            }
-
-            fn set_json_field(&mut self, ctx: &::egui::Context, field: &str, value: ::serde_json::Value) -> Result<(), String> {
-                <$inner as ::craft::ui::dialog::StackDialog>::set_json_field(&mut self.0, ctx, field, value)
-            }
-
-            fn cancelled(&mut self, ctx: &::egui::Context) {
-                <$inner as ::craft::ui::dialog::StackDialog>::cancelled(&mut self.0, ctx)
-            }
-
-            fn preview_color(&mut self, key: &str, color: Option<::craft::theme::Srgba>) {
-                <$inner as ::craft::ui::dialog::StackDialog>::preview_color(&mut self.0, key, color)
-            }
-
-            fn drawn_colors(&mut self, drawn: Option<::craft::ui::dialog::DrawnColors>) {
-                <$inner as ::craft::ui::dialog::StackDialog>::drawn_colors(&mut self.0, drawn)
-            }
-        }
-    };
-}
-pub(crate) use wrapped_dialog;
+pub(crate) use vectorcraft_ui_dialogs::confirm::wrapped_dialog;
 
 /// A confirmation, with what its OK or Revert runs. The two kinds are one dialog type, so a question of either kind
 /// replaces an open one of the other.

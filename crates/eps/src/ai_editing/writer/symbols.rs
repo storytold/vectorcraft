@@ -8,6 +8,7 @@ use std::fmt::Write;
 use craft_geom::Affine;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol, SymbolExportType, SymbolOverride};
+use vectorcraft_eps_read::ai_editing::{DYNAMIC_KEY, MAX_OVERRIDES_BYTES, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY};
 
 use super::copies::{SHORT_TEXT, long_text};
 use super::gradient_art::holds_gradient_art;
@@ -20,25 +21,10 @@ pub(in crate::ai_editing) const SYMBOL_ART: &str = "symbol instances with a fill
 pub(in crate::ai_editing) const SYMBOL_GUIDES: &str = "the 9-slice guides of symbols whose art has no width, no height, brushed strokes, strokes written as outlines that change its size or live effects that change its shape are left out of the editing data for other apps";
 pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
-pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
-pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
-/// What makes a symbol the base symbol's art with nested symbols replaced ([`vectorcraft_doc::SymbolVariant`]).
-pub(crate) const VARIANT_KEY: &str = "VectorCraftSymbolVariant";
-/// Version 1 declares that pattern matrices in this definition use its art coordinates.
-/// Foreign definitions without that declaration retain the reader's conservative fallback.
-pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
-const MAX_OVERRIDES_BYTES: usize = 1 << 20;
 
 #[cfg(test)]
 thread_local! {
     pub(in crate::ai_editing) static OVERRIDE_SERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub(crate) fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || s.len() / 2 > MAX_OVERRIDES_BYTES {
-        return None;
-    }
-    s.as_bytes().chunks(2).map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect()
 }
 
 fn hex_encode(b: &[u8]) -> String {

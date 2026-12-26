@@ -9,6 +9,7 @@ use super::psdread::{clipping_path, decode, is_psd, resolution};
 use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_psdread.rs");
+include!("../../../../engine/src/tests/support/cmd/fileio/tests_psdread_public.rs");
 
 fn pixels(f: &[u8]) -> Vec<[u8; 4]> {
     decode(f, 1 << 30, naive).unwrap().pixels().map(|p| p.0).collect()

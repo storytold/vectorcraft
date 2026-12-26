@@ -704,16 +704,7 @@ mod tests {
     use craft::ui::dialog::{DialogId, OpenDialog, dialog_id};
     use egui::{Key, Modifiers};
 
-    fn export_panel() -> Panel {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        app.services.download = Some(Box::new(|_, _| Ok(())));
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
-        panel.room(egui::vec2(1100.0, 1000.0));
-        panel.app().run("file.exportForScreens", json!({})).unwrap();
-        panel.frame();
-        panel
-    }
+    include!("../tests/support/dialogs/screen_formats/tests.rs");
 
     fn fields(panel: &Panel) -> Value {
         super::super::tests_export::fields(&panel.app())
@@ -917,14 +908,6 @@ mod tests {
             assert_eq!(fields["settings"]["png"], json!({"background": "#ff0000"}));
             assert_eq!(fields["settings"].get("jpg"), before["settings"].get("jpg"), "another format keeps its settings");
         }
-    }
-
-    /// "Formats:" stands on the line of the platform buttons after it.
-    #[test]
-    fn the_formats_label_is_centered_on_its_buttons() {
-        let panel = export_panel();
-        let (label, button) = (panel.painted("Formats:")[0], panel.rect_role("iOS", Role::BUTTON));
-        assert!((label.center().y - button.center().y).abs() <= 1.5, "the label {label:?}, the button {button:?}");
     }
 
     #[test]

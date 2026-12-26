@@ -1,6 +1,7 @@
 //! Headless frames of the Stroke panel's width profile library: the ≡ menu's Add to Profiles…,
 //! Delete Profile and Reset Profiles, and the Profile select listing saved profiles and disabled
 //! while the strokes draw with a brush.
+
 // PLAN: the name dialog is read through assumed `DialogHost::open_dialogs()` entries with an `id` (hub-w1).
 
 use craft::ui::runtime::commands::CommandStates;

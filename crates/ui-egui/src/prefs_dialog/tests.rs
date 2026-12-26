@@ -5,11 +5,7 @@ use craft::ui::patterns::preferences::{PageSpec, PreferencesModel};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::prefscmds::PREF_SPECS;
 
-use crate::theme::Brightness;
-
-fn app() -> VectorcraftApp {
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()))
-}
+include!("../tests/support/prefs_dialog/tests.rs");
 
 /// One headless pass of the open window.
 fn frame(a: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -117,27 +113,6 @@ fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     set_field(&mut a, "unitsGeneral", json!("points")).unwrap();
     confirm(&mut a).unwrap();
     assert_eq!(a.session.active().unwrap().doc.units, vectorcraft_doc::Unit::Points);
-}
-
-#[test]
-fn imported_rows_follow_a_later_external_reset() {
-    let mut a = app();
-    open(&mut a, Some("General"));
-    let data = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"keyboardIncrement": 7}}).to_string();
-    a.run("prefs.import", json!({"data": data})).unwrap();
-    a.run("prefs.reset", json!({"category": "General"})).unwrap();
-    confirm(&mut a).unwrap();
-    assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment);
-}
-
-#[test]
-fn a_command_changed_delay_survives_opening_time_normalization() {
-    let mut a = app();
-    a.session.prefs.key_hold_delay = 5.0;
-    open(&mut a, Some("General"));
-    a.run("prefs.set", json!({"key": "keyHoldDelay", "value": 0.6})).unwrap();
-    confirm(&mut a).unwrap();
-    assert_eq!(a.session.prefs.key_hold_delay, 0.6);
 }
 
 #[test]
@@ -304,28 +279,6 @@ fn saved_scheme_accent_and_canvas_color_show_from_the_first_frame() {
     }
 }
 
-/// #11351: a new install and a preferences file without a Color Scheme start with Classic, a file
-/// that saved Modern keeps it, and a value this version does not know draws Classic.
-#[test]
-fn classic_is_the_default_scheme_and_a_saved_modern_is_kept() {
-    use crate::theme::{Scheme, root_theme};
-    let scheme = |a: &VectorcraftApp| Scheme::parse(&a.session.prefs.ui_color_scheme);
-    let fresh = app();
-    assert_eq!(scheme(&fresh), Some(Scheme::Classic), "a new install");
-    let restored = |saved: Value| {
-        let mut a = app();
-        a.ui.engine_prefs = saved;
-        restore(&mut a);
-        a
-    };
-    assert_eq!(scheme(&restored(json!({"gridlineEvery": 50}))), Some(Scheme::Classic), "a file without a Color Scheme");
-    let modern = restored(json!({"uiColorScheme": "modern"}));
-    assert_eq!(scheme(&modern), Some(Scheme::Modern), "a saved Modern");
-    assert_ne!(root_theme(&modern.session.prefs).0, root_theme(&fresh.session.prefs).0, "Modern draws its own theme");
-    let unknown = restored(json!({"uiColorScheme": "sepia"}));
-    assert_eq!(root_theme(&unknown.session.prefs).0, root_theme(&fresh.session.prefs).0, "an unknown scheme");
-}
-
 #[test]
 fn interface_contrast_updates_focus_tokens_and_round_trips_through_preferences() {
     use craft::theme::{ColorToken, Contrast, contrast_ratio, non_text_contrast_min};
@@ -412,24 +365,6 @@ fn high_interface_contrast_keeps_the_paper_and_artboard_export() {
     assert!(a.session.active().unwrap().doc.setup.simulate_paper);
     assert_eq!(a.session.active().unwrap().doc.setup.paper(), paper);
     assert_eq!(export(&mut a), before);
-}
-
-/// A Render Threads change made after the preferences were applied restarts the canvas renderer at
-/// the next push.
-#[test]
-fn a_render_threads_change_restarts_the_renderer_at_the_next_push() {
-    let mut app = app();
-    let ctx = crate::testing::ui_context();
-    apply_runtime(&mut app, &ctx);
-    app.canvas.worker_started = true;
-    // The automatic count as an explicit value: the process-wide count other tests read stays the same.
-    // `VECTORCRAFT_RENDER_THREADS` can give more than the 64 the preference accepts.
-    let threads = vectorcraft_render::default_threads().min(64);
-    app.run("prefs.set", json!({"key": "renderThreads", "value": threads})).unwrap();
-    apply_runtime(&mut app, &ctx);
-    let restarted = !app.canvas.worker_started;
-    app.run("prefs.set", json!({"key": "renderThreads", "value": -1})).unwrap();
-    assert!(restarted, "the canvas renderer kept its old thread count");
 }
 
 /// The built row of `key` on any page.
@@ -758,19 +693,6 @@ fn dialog_ok_with_invalid_value_keeps_dialog_and_prefs() {
     assert_eq!(a.session.prefs, Prefs::default());
 }
 
-#[test]
-fn prefs_persist_through_ui_state() {
-    // PLAN: the `AppSettings` round trip (shell-w8 `settings::from_app`) has no signature in the bundle; the UI state is the saved form here.
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "gridlineEvery", "value": 50})).unwrap();
-    snapshot(&mut a);
-    let saved = serde_json::to_vec(&a.ui).unwrap();
-    let mut b = app();
-    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
-    restore(&mut b);
-    assert_eq!(b.session.prefs.gridline_every, 50.0);
-}
-
 /// Guides & Grid › Lock Guides by Default: applied by OK, saved with the UI state and read back as
 /// locked guides. A file without the key leaves guides unlocked.
 #[test]
@@ -912,21 +834,6 @@ fn a_reset_of_another_page_keeps_a_general_units_edit() {
     }
 }
 
-/// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
-fn ui_rows(a: &VectorcraftApp) -> (bool, bool, bool) {
-    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar)
-}
-
-fn set_ui_rows(a: &mut VectorcraftApp, rows: (bool, bool, bool)) {
-    (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar) = rows;
-}
-
-/// The Contextual Task Bar workspace `name` was left with.
-fn left_task_bar(a: &VectorcraftApp, name: &str) -> bool {
-    let id = &crate::workspaces::find(&a.ui, name).expect("a workspace").id;
-    a.ui.workspaces.edited.get(id).expect("left").task_bar
-}
-
 /// Reset Preferences returns every UI-only row (Smart Guides, Snap to Grid, Enable Contextual Task Bar) to its
 /// default in the draft, the value a new app shows. OK applies them; Cancel keeps the values in use.
 #[test]
@@ -982,32 +889,6 @@ fn a_page_reset_resets_the_ui_only_row_of_the_page() {
     reset_page(&mut a, "File Handling");
     confirm(&mut a).unwrap();
     assert_eq!(editor(&a)["path"], Value::Null, "File Handling resets the Edit Original choice");
-}
-
-/// `prefs.reset` (the Command Palette's Reset Preferences) also returns the UI-only rows to their defaults, as a
-/// batch step too; with a category, only that category's rows; with an unknown or malformed category, none.
-#[test]
-fn prefs_reset_resets_the_ui_only_rows_of_its_category() {
-    let default = ui_rows(&app());
-    let changed = (!default.0, !default.1, !default.2);
-    let mut a = app();
-    a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    set_ui_rows(&mut a, changed);
-    a.run("prefs.set", json!({"key": "keyboardIncrement", "value": 7})).unwrap();
-    for bad in [json!("Nowhere"), json!(["General"]), json!(5)] {
-        assert!(a.run("prefs.reset", json!({"category": bad})).is_err(), "{bad}");
-        assert_eq!(ui_rows(&a), changed, "{bad}: an unknown or malformed category resets nothing");
-        assert_eq!(a.session.prefs.keyboard_increment, 7.0, "{bad}: the preferences are kept");
-    }
-    a.run("prefs.reset", json!({"category": "general"})).unwrap();
-    assert_eq!(ui_rows(&a), (changed.0, changed.1, default.2), "General: Enable Contextual Task Bar only");
-    a.run("command.batch", json!({"commands": [{"command": "prefs.reset", "params": {"category": "Guides & Grid"}}]})).unwrap();
-    assert_eq!(ui_rows(&a), (changed.0, default.1, default.2), "Guides & Grid, as a batch step: Snap to Grid only");
-    a.run("prefs.reset", json!({"category": "Smart Guides"})).unwrap();
-    assert_eq!(ui_rows(&a), default, "Smart Guides: Smart Guides");
-    set_ui_rows(&mut a, changed);
-    a.run("prefs.reset", json!({})).unwrap();
-    assert_eq!(ui_rows(&a), default, "every category");
 }
 
 /// A `prefs.reset` run while Preferences is open shows the reset values in the draft, for the categories it reset,
@@ -1305,15 +1186,6 @@ fn ok_after_a_workspace_switch_keeps_each_workspaces_task_bar() {
     assert!(left_task_bar(&a, crate::workspaces::ESSENTIALS), "Essentials keeps its bar on");
 }
 
-#[test]
-fn old_pref_files_keep_their_brightness() {
-    let mut a = app();
-    a.ui.brightness = Brightness::Light;
-    a.ui.engine_prefs = Value::Null;
-    restore(&mut a);
-    assert_eq!(a.session.prefs.ui_brightness, "light");
-}
-
 /// Neither docs/control-protocol.md nor Preferences lists `__titlebarFromEnv` or `__desktopKeepsFrame` as fields.
 /// With the variable set and a desktop that draws the frame, `ui.dialog.set` of either is refused.
 #[test]
@@ -1547,18 +1419,6 @@ fn workspace_picas_enable_the_bare_points_preference() {
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(true));
         crate::workspaces::set_units(&mut a, &json!({measure: null})).unwrap();
         assert_eq!(row_state(&mut a, key).map(|(enabled, _)| enabled), Some(false));
-    }
-}
-
-/// 0.5.0 saved `powerSaving` for everyone (its default): it reads as Automatic, while the
-/// choices this version offers are kept (#502).
-#[test]
-fn a_graphics_processor_this_version_does_not_offer_reads_as_automatic() {
-    for (saved, read) in [("powerSaving", "automatic"), ("turbo", "automatic"), ("lowPower", "lowPower"), ("highPerformance", "highPerformance")] {
-        let mut a = app();
-        a.ui.engine_prefs = json!({"gpuPreference": saved});
-        restore(&mut a);
-        assert_eq!(a.session.prefs.gpu_preference, read, "{saved}");
     }
 }
 
@@ -1858,38 +1718,6 @@ fn browser_import_refuses_bad_contents_without_losing_draft_edits() {
         assert!(!a.ui.status.is_empty(), "the invalid picked file reports an error");
         assert_ne!(a.ui.status, "Preferences imported.");
     }
-}
-
-/// An import that turns Enable Touch Workspace on or off switches the workspace on a touch screen,
-/// as OK in Preferences does.
-#[test]
-fn prefs_import_of_touch_workspace_switches_the_workspace() {
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
-    a.touch_screen = true;
-    crate::workspaces::switch(&mut a, "Typography").unwrap();
-    let file = |on: bool| json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"touchWorkspace": on}}).to_string();
-    a.run("prefs.import", json!({ "data": file(true) })).unwrap();
-    assert!(crate::workspaces::is_current(&a.ui, crate::workspaces::TOUCH));
-    a.run("prefs.import", json!({ "data": file(false) })).unwrap();
-    assert!(crate::workspaces::is_current(&a.ui, "Typography"));
-}
-
-/// A `prefs.reset` run straight on the session, then a touch screen that switches to Touch: the workspace left keeps
-/// the reset value.
-#[test]
-fn a_pending_prefs_reset_applies_before_a_touch_switch() {
-    use crate::workspaces::{TOUCH, is_current, switch, sync_touch_workspace};
-    let mut a = app();
-    a.run("prefs.set", json!({"key": "touchWorkspace", "value": false})).unwrap();
-    switch(&mut a, "Essentials Classic").unwrap();
-    a.ui.task_bar = true;
-    a.session.execute("prefs.reset", &json!({})).unwrap();
-    assert!(a.session.prefs.touch_workspace, "the reset turns Enable Touch Workspace on");
-    sync_touch_workspace(&mut a, true);
-    assert!(is_current(&a.ui, TOUCH));
-    assert!(a.ui.task_bar, "Touch keeps its own task bar");
-    assert!(!left_task_bar(&a, "Essentials Classic"), "the workspace left keeps the reset value");
 }
 
 /// A folder that no folder can be created in, or that is not there, is refused on OK with the

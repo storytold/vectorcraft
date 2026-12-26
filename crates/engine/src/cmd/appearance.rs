@@ -33,6 +33,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::{outermost, selected_roots, selection_roots};
+use super::graph::{both_kinds, top_overprint_changed};
 use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
@@ -1456,12 +1457,6 @@ fn object_opacity_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_do
     ids.iter().copied().filter(|id| of(before, *id) != of(d, *id)).collect()
 }
 
-/// Each of `ids` with both kinds of row (fill, then stroke), for [`super::graph::capture_series_opacity`] after an
-/// edit that replaces whole stacks.
-fn both_kinds(ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    ids.iter().flat_map(|id| [(*id, true), (*id, false)]).collect()
-}
-
 /// Store on the graph the opacity, blend mode and overprint of the topmost visible fill and stroke of the series marks
 /// among `ids`, for an edit (from `before` to `d`) that replaces whole stacks. A row without paint both before and after
 /// it leaves the stored overprint alone. Returns whether a stored value changed.
@@ -1478,30 +1473,6 @@ fn capture_series_looks(before: &vectorcraft_doc::Document, d: &mut vectorcraft_
 fn capture_series_look_changes(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document, ids: &[NodeId]) -> bool {
     let opacity = super::graph::capture_series_opacity(d, &top_opacity_changed(before, d, ids));
     super::graph::capture_series_overprint(d, &top_overprint_changed(before, d, ids)) || opacity
-}
-
-/// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row overprints in only one of
-/// `before` and `d` (no row counts as knocking out) and has paint in at least one of them, for
-/// [`super::graph::capture_series_overprint`]. The overprint of a row without paint is not kept, so a mark whose row has
-/// paint only in `d` counts too when no path of its series had paint in that kind of row before.
-pub(super) fn top_overprint_changed(before: &vectorcraft_doc::Document, d: &vectorcraft_doc::Document, ids: &[NodeId]) -> Vec<(NodeId, bool)> {
-    // Whether the row overprints, and whether it has paint.
-    let top = |d: &vectorcraft_doc::Document, id: NodeId, fill: bool| {
-        let row = d.node(id).and_then(|n| n.appearance.items.iter().rev().find(|it| it.is_fill() == fill && it.visible()));
-        (row.is_some_and(AppearanceItem::overprint), row.is_some_and(|it| !it.paint().is_none()))
-    };
-    // Whether a series group had paint in that kind of row, looked up once per group.
-    let mut series_painted: HashMap<(NodeId, bool), bool> = HashMap::new();
-    let mut first_paint = |id: NodeId, fill: bool| {
-        let Some(group) = before.parent_of(id).and_then(|p| before.node(p)).filter(|g| g.extras().series_index.is_some()) else { return false };
-        let had = || group.children().into_iter().flatten().any(|n| top(before, n.id, fill).1);
-        !*series_painted.entry((group.id, fill)).or_insert_with(had)
-    };
-    let mut changed = |id: NodeId, fill: bool| {
-        let ((was, painted_before), (is, painted)) = (top(before, id, fill), top(d, id, fill));
-        (was != is && (painted_before || painted)) || (painted && !painted_before && first_paint(id, fill))
-    };
-    both_kinds(ids).into_iter().filter(|(id, fill)| changed(*id, *fill)).collect()
 }
 
 /// Each of `ids` with each kind of row (fill `true`, stroke `false`) whose topmost visible row has another opacity or blend

@@ -15,6 +15,7 @@ use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, PatternDef, StandIn, StrokeLayer, TextWrap,
 };
 use vectorcraft_effects::{TileWork, TileWriter, stroke};
+use vectorcraft_eps_read::ai_editing::PATTERN_SPACE_KEY;
 
 use crate::ai_ops::{self, unit};
 use crate::ps;
@@ -68,7 +69,6 @@ pub(super) use variables::marked_objects;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
-pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
 pub(super) use images::{
@@ -82,7 +82,6 @@ pub(super) use paints::{
 };
 #[cfg(test)]
 pub(super) use styles::EARLIER_WARPS;
-pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, VARIANT_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_GUIDES};
 pub(super) use symbols::{outlined_stroke, redrawn};

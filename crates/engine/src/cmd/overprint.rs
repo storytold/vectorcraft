@@ -281,7 +281,7 @@ pub(super) fn keeping_graph_overprint(d: &mut Document, roots: &[NodeId], run: i
     let n = run(d);
     if let Some(before) = before.filter(|_| n > 0) {
         let marks = super::appearance::series_children_in_paint_order(d, &marks);
-        let rows = super::graph::rows_showing_series_paint(d, super::appearance::top_overprint_changed(&before, d, &marks));
+        let rows = super::graph::rows_showing_series_paint(d, super::graph::top_overprint_changed(&before, d, &marks));
         super::graph::capture_series_overprint(d, &rows);
         super::graph::capture_label_overprint_changes(before, d, &labels);
     }

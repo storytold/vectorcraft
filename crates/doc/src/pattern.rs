@@ -1161,6 +1161,12 @@ pub fn pattern_paint(name: &str) -> Paint {
     Paint::Pattern { pattern: name.to_string(), xf: Affine::IDENTITY }
 }
 
+/// Add pattern `def` and its swatch.
+pub fn add_pattern(d: &mut Document, def: PatternDef) {
+    d.swatches.push(vectorcraft_color::Swatch { name: def.name.clone(), paint: pattern_paint(&def.name), global: false, spot: false });
+    d.patterns.push(def);
+}
+
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
 /// Type counts with the fills and strokes of its characters and of its type path.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {

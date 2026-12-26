@@ -18,28 +18,26 @@
 //! - `eps`: EPS export options (flattened transparency, previews, the embedded document), `document.exportEps`.
 //! - `dxfimport`: the DXF options `document.open` and Place read, `document.dxfInfo`.
 //! - `metafile`: EMF and WMF export, open and place; PICT and CGM open and place.
-//! - `cdr`: `.cdr` drawings of versions 1 to 27 and `.cdt` templates, and `.cmx` files with
-//!   32-bit coordinates, open and place.
 //! - `cmx`: `.cmx` export (a page for each chosen artboard, a layer for each layer with art on it).
 //! - `hpgl`: HP-GL export options and plots.
 //! - `importer`: files that importer plug-ins open (`document.open {importer}`, and extensions no
 //!   built-in format reads).
 //! - `mesh3d`: 3D assets as OBJ, glTF, USDA and USDZ mesh files (`assets.export3D`).
 //!
+//! `vectorcraft-import` decodes the files that need no session: images, PSD layers, `.pcraft`,
+//! Affinity, FreeHand and `.cdr` documents.
+//!
 //! [`FORMATS`] is the single list of formats (append-only); open dialogs use [`open_filters`],
 //! agents query `document.formats`.
 
 mod action_batch;
-mod affinity;
 mod batch;
-mod cdr;
 mod cmx;
 pub mod dxf;
 pub mod dxfimport;
 mod encode;
 pub mod eps;
 mod export;
-mod freehand;
 pub(crate) use freehand::freehand_font;
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
@@ -51,7 +49,6 @@ mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
 pub(crate) use imagepolicy::{rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
-pub mod jxlread;
 mod legacy_ai;
 mod load;
 mod mesh3d;
@@ -59,38 +56,28 @@ pub(crate) use load::{
     MAX_RASTER_ALLOC, file_clipped, has_dcs_identity, image_clip, pixels_png, preview_dcs_clip, preview_dcs_key, preview_dcs_stamps,
     preview_with_clip, preview_with_dcs_key, preview_with_metadata, reflow_threads_keeping_file_fonts, size_note,
 };
-#[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
-mod avifbox;
-mod avifread;
-mod heifread;
 pub mod hpgl;
-mod jp2read;
 mod metafile;
 mod naming;
 mod native;
 mod outlines;
-mod pcraftread;
-pub(crate) use pcraftread::is_pcraft;
-mod pcxread;
 pub mod pdf;
 mod pdfimport;
-pub mod pngtext;
-pub mod ppi;
 pub mod progress;
-mod psdcomps;
-mod psdlayers;
-pub mod psdread;
-mod psdslices;
-mod psdvector;
-mod pxrread;
+mod psdinfo;
 mod save;
 mod screens;
 mod svg;
 mod text;
-mod tgaread;
 pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
+#[cfg(test)]
+use vectorcraft_import::test_access::{jp2read, pcraftread, pcxread, psdlayers, pxrread};
+use vectorcraft_import::{affinity, avifread, cdr, freehand, heifread, psdcomps, psdslices, tgaread};
+#[cfg(not(test))]
+use vectorcraft_import::{jp2read, pcraftread, pcxread, psdlayers, pxrread};
+pub use vectorcraft_import::{jxlread, pngtext, ppi, psdread};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
@@ -318,8 +305,6 @@ mod tests_metafile;
 #[cfg(test)]
 mod tests_tiffbmp;
 
-#[cfg(test)]
-mod tests_jxlread;
 #[cfg(test)]
 mod tests_pdfx;
 #[cfg(test)]

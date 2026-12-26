@@ -355,6 +355,3 @@ fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, kind: Option<CornerKin
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

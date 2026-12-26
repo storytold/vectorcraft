@@ -1,0 +1,156 @@
+//! Helpers that make, place and paint art, for the engine's commands and the feature crates.
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, FillRule, PathData};
+use vectorcraft_color::cms;
+use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Node, NodeKind, Scaling, StrokeLayer, TextObject};
+
+/// The shipped black for this color mode: process black in a print document.
+pub fn default_black(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::BLACK,
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
+    }
+}
+
+/// The shipped white for this color mode: no ink in a print document.
+pub fn default_white(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::WHITE,
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+/// `paint` without the placement it had on the art it came from (a swatch, or the default paint
+/// for new art): a placed gradient keeps its angle and fits each object it lands on (freeform
+/// points are placed afresh, coloured along the stops, which are given the points' colours).
+pub fn unplaced(paint: &Paint) -> Paint {
+    match paint {
+        Paint::Gradient(g) if g.geom.is_some() || g.freeform.is_some() => {
+            let mut out = GradientPaint { geom: None, freeform: None, ..(**g).clone() };
+            if let Some(f) = g.freeform.as_ref().filter(|f| g.gradient.kind == GradientKind::Freeform && !f.points.is_empty()) {
+                // A stop with its point's color and opacity keeps its swatch, tint and plates.
+                let mut stops = f.stops();
+                for (new, old) in stops.iter_mut().zip(&g.gradient.stops) {
+                    if (new.color, new.opacity) == (old.color, old.opacity) {
+                        *new = GradientStop { offset: new.offset, ..old.clone() };
+                    }
+                }
+                out.gradient.stops = stops;
+            }
+            Paint::Gradient(Box::new(out))
+        }
+        _ => paint.clone(),
+    }
+}
+
+/// Document points per text-space point of `t`'s character strokes, for the commands that read and
+/// set their lengths in document points: the scale `text.getRange {effective: true}` reports them
+/// at. 1 for type with a collapsed transform.
+pub fn char_stroke_scale(t: &TextObject) -> f64 {
+    let mean = || vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12);
+    t.stroke_scale().filter(|k| k.is_finite() && *k > 0.0).or_else(mean).unwrap_or(1.0)
+}
+
+/// Scale a stroke's weight and dash lengths by `s`.
+pub fn scale_layer(st: &mut StrokeLayer, s: f64) {
+    st.width *= s;
+    if let Some(d) = &mut st.dash {
+        d.scale(s);
+    }
+}
+
+/// The document's assigned profiles (`None` = working space).
+pub fn doc_profiles(d: &vectorcraft_doc::Document) -> (Option<String>, Option<String>) {
+    let get = |n: &Option<String>| n.as_deref().map(|n| cms::canonical_name(n).to_string());
+    (get(&d.color_profiles.rgb), get(&d.color_profiles.cmyk))
+}
+
+/// The color-management context the document draws through: the working settings with its
+/// assigned profiles in place of the working spaces, whether or not it is in front
+/// ([`cms::for_document`]).
+pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
+    let (rgb, cmyk) = doc_profiles(d);
+    cms::for_document(rgb.as_deref(), cmyk.as_deref())
+}
+
+/// `node` moved and scaled by `m` as placed art: strokes, effects, pattern tiles and unlinked
+/// opacity masks go along, and so do the strokes in the art of its symbol instances and the pattern
+/// tiles the instances put on that art. The caller places the rest of the symbols' art.
+pub fn placed(mut node: Node, m: Affine) -> Node {
+    let scaling = Scaling { strokes: true, effects: Some(vectorcraft_effects::scale_effect), symbol_art_strokes: true, ..Default::default() };
+    vectorcraft_doc::pattern::place_art(&mut node, m, scaling);
+    each_mut(&mut node, &mut |n| {
+        vectorcraft_doc::pattern::transform_pattern_paints(n, m);
+        place_override_tiles(n, m);
+    });
+    node
+}
+
+/// Visit `n` and every descendant (children and opacity-mask art) mutably.
+pub fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
+    f(n);
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        each_mut(Arc::make_mut(&mut m.art), f);
+    }
+    if let Some(ch) = n.children_mut() {
+        for c in ch {
+            each_mut(Arc::make_mut(c), f);
+        }
+    }
+}
+
+/// Move the tiles of the pattern paints that symbol instance `n` puts on its symbol's art by `m`.
+pub fn place_override_tiles(n: &mut Node, m: Affine) {
+    if !overrides_tiles(n) {
+        return;
+    }
+    let mut extras = n.extras_mut();
+    for paint in extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
+        if let Paint::Pattern { xf, .. } = paint {
+            *xf = m * *xf;
+        }
+    }
+}
+
+/// Whether symbol instance `n` puts a pattern paint on its symbol's art.
+pub fn overrides_tiles(n: &Node) -> bool {
+    n.extras().symbol_overrides.iter().any(|o| [&o.fill, &o.stroke].into_iter().flatten().any(is_tiled))
+}
+
+/// Whether `paint` is a pattern.
+pub fn is_tiled(paint: &Paint) -> bool {
+    matches!(paint, Paint::Pattern { .. })
+}
+
+/// A node for `path`: a plain path for one subpath, else a compound path, with the default style.
+pub fn plain_shape(d: &mut Document, path: PathData) -> Node {
+    let id = d.alloc_id();
+    if path.subpaths.len() <= 1 {
+        Node::path(id, path, Appearance::default())
+    } else {
+        let children = path
+            .subpaths
+            .into_iter()
+            .map(|sp| {
+                let cid = d.alloc_id();
+                Arc::new(Node::path(cid, PathData::single(sp), Appearance::default()))
+            })
+            .collect();
+        Node::new(id, NodeKind::Compound { children, rule: FillRule::NonZero })
+    }
+}
+
+/// `art` in a clip group clipped by `path` filled by `rule` (a clipping path that paints nothing).
+pub fn clip_group(d: &mut Document, path: PathData, rule: FillRule, art: Node) -> Node {
+    let mut clip = plain_shape(d, path);
+    clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    match &mut clip.kind {
+        NodeKind::Path { clipping, rule: r, .. } => (*clipping, *r) = (true, rule),
+        NodeKind::Compound { rule: r, .. } => *r = rule,
+        _ => {}
+    }
+    Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true })
+}
