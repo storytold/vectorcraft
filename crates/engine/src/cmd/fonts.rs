@@ -2224,9 +2224,10 @@ fn glyph_categories(s: &mut Session, p: &Value) -> Result<Value> {
 /// with other packs ([`Session::poll_fonts`]). It starts at 1, so 0 stays "not measured yet".
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// [`GENERATION`] now.
+/// [`GENERATION`] now, one more once the first scan of the installed fonts ends that type was laid
+/// out without ([`vectorcraft_text::FontDb::late_scans`]).
 pub(crate) fn generation() -> u64 {
-    GENERATION.load(std::sync::atomic::Ordering::Acquire)
+    GENERATION.load(std::sync::atomic::Ordering::Acquire).wrapping_add(vectorcraft_text::FontDb::global().late_scans())
 }
 
 /// The fonts every document may draw in changed: every open document's type is measured again
@@ -2248,21 +2249,30 @@ pub(crate) fn packs_generation() -> u64 {
 /// again, as after [`fonts_changed`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn packs_changed() {
-    let mut seen = generation();
-    while let Err(now) = count_packs_change(&GENERATION, &PACKS_GENERATION, seen) {
+    let late_scans = || vectorcraft_text::FontDb::global().late_scans();
+    let mut seen = GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    while let Err(now) = count_packs_change(&GENERATION, &PACKS_GENERATION, seen, late_scans) {
         seen = now;
     }
 }
 
-/// Move `count` on from `seen` for a change of the Language packs, with `packs` at its new value →
-/// the count now when another change moved it first: a document may have been measured at that count
-/// before `packs` was set, so the change needs a count of its own.
+/// Move `count` on from `seen` for a change of the Language packs, with `packs` at the
+/// [`generation`] that makes with `late_scans` → the count now when another change moved it first or
+/// a late scan ended meanwhile: a document may have been measured at that generation before `packs`
+/// was set, so the change needs a count of its own.
 #[cfg(not(target_arch = "wasm32"))]
-fn count_packs_change(count: &std::sync::atomic::AtomicU64, packs: &std::sync::atomic::AtomicU64, seen: u64) -> std::result::Result<u64, u64> {
+fn count_packs_change(
+    count: &std::sync::atomic::AtomicU64,
+    packs: &std::sync::atomic::AtomicU64,
+    seen: u64,
+    late_scans: impl Fn() -> u64,
+) -> std::result::Result<u64, u64> {
     use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let late = late_scans();
     // Set first, so a document measured once the count moved was compared with it.
-    packs.fetch_max(seen + 1, AcqRel);
-    count.compare_exchange(seen, seen + 1, AcqRel, Acquire)
+    packs.fetch_max(seen + late + 1, AcqRel);
+    let counted = count.compare_exchange(seen, seen + 1, AcqRel, Acquire)?;
+    if late_scans() == late { Ok(counted) } else { Err(seen + 1) }
 }
 
 /// Lay the type of every open document out again after [`fonts_changed`] or a change of the Language
@@ -2315,10 +2325,30 @@ mod tests {
         let seen = count.load(Relaxed);
         // The fonts change, and a document is measured before the packs' count is set.
         let measured = count.fetch_add(1, Relaxed) + 1;
-        assert_eq!(count_packs_change(&count, &packs, seen), Err(measured));
-        assert_eq!(count_packs_change(&count, &packs, measured), Ok(measured));
+        assert_eq!(count_packs_change(&count, &packs, seen, || 0), Err(measured));
+        assert_eq!(count_packs_change(&count, &packs, measured, || 0), Ok(measured));
         assert!(measured < packs.load(Relaxed), "its threads flow again");
         assert_eq!(count.load(Relaxed), packs.load(Relaxed), "a document measured now has the packs");
+    }
+
+    /// A first font scan that type was laid out without counts as a change too. When it ends while a
+    /// change of the Language packs is being counted, a document measured right after it is older
+    /// than the packs.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_late_font_scan_does_not_hide_a_change_of_the_packs() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let (count, packs) = (AtomicU64::new(5), AtomicU64::new(0));
+        // The scan ends once the packs' count is set.
+        let ended = Cell::new(0);
+        let scan_ends = || ended.replace(1);
+        let measured = count.load(Relaxed) + 1;
+        assert_eq!(count_packs_change(&count, &packs, 5, scan_ends), Err(6));
+        assert_eq!(count_packs_change(&count, &packs, 6, scan_ends), Ok(6));
+        assert!(measured < packs.load(Relaxed), "its threads flow again");
+        assert_eq!(count.load(Relaxed) + ended.get(), packs.load(Relaxed), "a document measured now has the packs");
     }
 
     /// All the type of a clipping path shapes its region, but the type on a template layer in the

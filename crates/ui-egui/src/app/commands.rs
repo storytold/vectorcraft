@@ -429,7 +429,19 @@ impl VectorcraftApp {
         self.run_command(id, params, true)
     }
 
+    /// Before command `id` writes the document out, or opens the dialog that does: type laid out
+    /// while the installed fonts were still being read is laid out in them. Lookups wait for them
+    /// until the guard is dropped.
+    pub(crate) fn finish_fonts_for(&mut self, id: &str) -> Result<Option<vectorcraft_text::FontWaitGuard>, String> {
+        if !vectorcraft_engine::writes_artwork(id) {
+            return Ok(None);
+        }
+        self.session.finish_fonts().map_err(|e| e.to_string())?;
+        Ok(Some(vectorcraft_text::FontWait::current().waiting().enter()))
+    }
+
     fn run_command(&mut self, id: &str, params: Value, for_download: bool) -> Result<Value, String> {
+        let _fonts = self.finish_fonts_for(id)?;
         if self.font_preview_owner.is_some() {
             if matches!(id, "edit.clear" | "edit.paste" | "edit.pasteWithoutFormatting") && self.session.tool_wants_text() {
                 panels::character::check_panel_preview_text_range(self)?;
