@@ -1723,15 +1723,15 @@ fn quick_actions_are_listed_again_only_after_a_change() {
     assert_eq!(shown(&app), Some(true), "two objects selected: Group");
 }
 
-/// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
-/// the profile.
+/// A variable-width stroke with a brush that takes no profile: the Width Profile list lists only
+/// Uniform, which removes the profile.
 #[test]
 fn the_width_profile_of_a_brushed_stroke_offers_only_uniform() {
     let mut app = new_app();
     let line = app.run("shape.line", json!({"x1": 20, "y1": 100, "x2": 300, "y2": 100})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [line]})).unwrap();
     app.run("stroke.set", json!({"profile": "lens"})).unwrap();
-    app.run("brush.apply", json!({"ids": [line], "name": "3 pt. Round"})).unwrap();
+    app.run("brush.apply", json!({"ids": [line], "name": "Bristle Round"})).unwrap();
     let mut panel = Panel::new(app, show);
     panel.click("Profile");
     assert!(!panel.shows("Taper Start"));
@@ -1754,7 +1754,7 @@ fn the_width_profile_shows_while_another_selected_stroke_has_a_variable_width() 
         app.run("select.set", json!({"ids": [b]})).unwrap();
         app.run("stroke.set", json!({"profile": "lens"})).unwrap();
         if brushed {
-            app.run("brush.apply", json!({"ids": [a, b], "name": "3 pt. Round"})).unwrap();
+            app.run("brush.apply", json!({"ids": [a, b], "name": "Bristle Round"})).unwrap();
         }
         app.run("select.set", json!({"ids": [a, b]})).unwrap();
         assert_eq!(super::super::current_stroke(&app).and_then(|s| s.profile), None, "the shown stroke is uniform");
@@ -3620,6 +3620,26 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
 }
 
 #[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
 fn scallop_tool_options_show_in_properties_with_nothing_selected() {
     let mut app = new_app();
     app.select_tool("scallop");
@@ -4214,6 +4234,35 @@ fn liquify_intensity_set_by_a_screen_reader_is_a_whole_percentage() {
 }
 
 #[test]
+fn eyedropper_tool_options_expose_the_sample_size_and_independent_attribute_trees() {
+    let mut app = new_app();
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Raster Sample Size") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    panel.click("Raster Sample Size");
+    panel.click("3 x 3 Average");
+    assert_eq!(panel.app().session.prefs.eyedropper.sample_size, 3);
+    let before = panel.app().session.prefs.eyedropper;
+    panel.click("Appearance Options, Eyedropper Picks Up");
+    panel.frame();
+    assert!(panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Applies"));
+    assert_eq!(panel.app().session.prefs.eyedropper, before);
+    panel.click("Color, Focal Fill, Eyedropper Picks Up");
+    let current = panel.app().session.prefs.eyedropper;
+    assert_ne!(current.pick_up.appearance.fill.color, before.pick_up.appearance.fill.color);
+    assert_eq!(current.apply, before.apply);
+
+    panel.app().run("eyedropper.setOptions", json!({"sampleSize": 5})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Raster Sample Size").as_deref(), Some("5 x 5 Average"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Raster Sample Size") && !panel.shows("Tool Options…"));
+}
+
+#[test]
 fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     let mut app = new_app();
     app.select_tool("twirl");
@@ -4250,6 +4299,33 @@ fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
     assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
     commit_tool_draft(&mut panel.app());
     assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
+fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::circle::ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("From Center") && panel.shows("Round Sizes") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Size:"));
+    panel.click("From Center");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["fromCenter"], json!(true));
+    assert!(panel.shows("Size:"));
+    panel.click("Size:");
+    panel.frame();
+    panel.click("Diameter");
+    assert_eq!(panel.app().session.tool_options()["centerSize"], json!("diameter"));
+    panel.click("Round Sizes");
+    assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+
+    panel.app().select_tool(vectorcraft_tools::addons::trim::ID);
+    panel.frame();
+    assert!(panel.shows("Join") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("From Center") && !panel.shows("Round Sizes"));
+    let join = panel.app().session.tool_options()["join"].as_bool().unwrap();
+    panel.click("Join");
+    assert_eq!(panel.app().session.tool_options()["join"], json!(!join));
 }
 
 #[test]

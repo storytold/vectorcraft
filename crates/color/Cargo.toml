@@ -18,7 +18,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { version = "0.10", default-features = false }
 thiserror = { workspace = true }
-moxcms = "0.8"
 
 # Read file identities for Windows hard links and symlinks without retaining open handles.
 [target.'cfg(windows)'.dependencies]

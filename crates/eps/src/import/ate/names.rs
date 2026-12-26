@@ -99,7 +99,7 @@ const PARA_SHEET_SET: [Key; 2] = set(Kind::ParaSheetEntry);
 const FRAME_SET: [Key; 2] = set(Kind::FrameEntry);
 
 /// The character features the reader looks at.
-const CHAR_FEATURES: [Key; 24] = [
+const CHAR_FEATURES: [Key; 25] = [
     ("Font", "0", Kind::Other),
     ("FontSize", "1", Kind::Other),
     ("AutoLeading", "4", Kind::Other),
@@ -109,6 +109,7 @@ const CHAR_FEATURES: [Key; 24] = [
     ("Tracking", "8", Kind::Other),
     ("BaselineShift", "9", Kind::Other),
     ("CharacterRotation", "10", Kind::Other),
+    ("AutoKern", "11", Kind::Other),
     ("FontCaps", "12", Kind::Other),
     ("FontBaseline", "13", Kind::Other),
     ("BaselineDirection", "35", Kind::Other),
@@ -339,7 +340,7 @@ mod tests {
              /VersionString (Version 2) >> >> >> ] >> /StyleSheetSet << /Resources [ << /Resource << /Name (Red) /Parent 0 \
              /Features << /Leading 18.0 /FillColor << /StreamTag /SimplePaint /Color << /Type 1 /Values [ 1.0 1.0 0.0 0.0 ] >> >> >> >> >> ] >> >> \
              /DocumentObjects << /TextObjects [ << /Model << /Text (Hi) /ParagraphRun << /RunArray [ << /RunData << /ParagraphSheet 1 >> /Length 2 >> ] >> \
-             /StyleRun << /RunArray [ << /RunData << /StyleSheet << /Parent 0 /Features << /FontSize 9.0 >> >> >> /Length 2 >> ] >> >> \
+             /StyleRun << /RunArray [ << /RunData << /StyleSheet << /Parent 0 /Features << /FontSize 9.0 /AutoKern 0 >> >> >> /Length 2 >> ] >> >> \
              /View << /Frames [ << /Resource 0 >> ] /Strikes [ << /StreamTag /FrameStrike /Transform << /Origin [ 1.0 2.0 ] >> \
              /Children [ << /StreamTag /LineStrike /Leading 14.4 /Children [ << /StreamTag /GlyphStrike /Glyphs [ 1 2 ] >> ] >> ] >> ] >> >> ] >>",
         );
@@ -347,7 +348,7 @@ mod tests {
             "/0 << /1 << /0 [ << /0 << /99 /CoolTypeFont /0 << /0 (Serif) /5 (Version 2) >> >> >> ] >> /5 << /0 [ << /0 << /0 (Red) /5 0 \
              /6 << /5 18.0 /53 << /99 /SimplePaint /0 << /0 1 /1 [ 1.0 1.0 0.0 0.0 ] >> >> >> >> >> ] >> >> \
              /1 << /1 [ << /0 << /0 (Hi) /5 << /0 [ << /0 << /0 << /6 1 >> >> /1 2 >> ] >> \
-             /6 << /0 [ << /0 << /0 << /5 0 /6 << /1 9.0 >> >> >> /1 2 >> ] >> >> \
+             /6 << /0 [ << /0 << /0 << /5 0 /6 << /1 9.0 /11 0 >> >> >> /1 2 >> ] >> >> \
              /1 << /0 [ << /0 0 >> ] /2 [ << /99 /F /0 << /0 [ 1.0 2.0 ] >> \
              /6 [ << /99 /L /Leading 14.4 /6 [ << /99 /G /Glyphs [ 1 2 ] >> ] >> ] >> ] >> >> ] >>",
         );

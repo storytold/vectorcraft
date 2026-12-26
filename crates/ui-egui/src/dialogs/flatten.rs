@@ -1,7 +1,8 @@
 //! Object → Flatten Transparency: a preset, the raster/vector balance, the resolutions and the
 //! outline and preserve options, previewed live on the canvas (off at first: flattening complex
 //! art takes a while); OK keeps the result as one undo step (`object.flattenTransparency`). The
-//! presets row saves the options as a preset (`flattener.presets.save`).
+//! presets row saves the options as a preset, and renames or deletes a saved one (`flattener.presets.save`,
+//! `flattener.presets.delete`).
 //!
 //! Fields: `preset` (a built-in or saved preset's name: setting it loads its options), the option
 //! keys of [`FlattenOptions`] (`balance`, `lineArtPpi`, `gradientPpi`, `textToOutlines`,
@@ -10,13 +11,13 @@
 
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::pdf;
-use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset};
+use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset, bristle_strokes};
 use vectorcraft_pdf::Overprint;
 
 use craft::ui::contract::{Bind, TooltipSpec};
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, HostedPdfExport, Param, ParamDialog, ParamKind, ParamResult};
-use craft::ui::patterns::presets::{NamedPresetEvent, PresetFns, PresetPicker, PresetRow, PresetSource};
+use craft::ui::patterns::presets::{NamedPresetEvent, PresetFns, PresetPicker, PresetRow, PresetRowMenu, PresetSource};
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::value_drag::SliderScale;
 
@@ -173,8 +174,11 @@ pub(crate) fn preset_rows(app: &VectorcraftApp) -> PresetRows {
 pub(crate) fn preset_picker(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, presets: &[(String, String)], custom: bool) -> egui::Response {
     let current = if custom { None } else { fields.text(key).map(str::to_string) };
     let mut value = current.clone();
-    let source = PresetSource::new(presets, PresetFns::new(name_rows));
-    let out = PresetPicker::new(tl!("Preset:"), Bind::bound(&mut value), &source, Bind::kept()).placeholder(tl!("[Custom]")).show(ui);
+    let source = PresetSource::new(presets, PresetFns::new(name_rows).can_rename(|_, _| false).can_delete(|_, _| false));
+    let out = PresetPicker::new(tl!("Preset:"), Bind::bound(&mut value), &source, Bind::kept())
+        .placeholder(tl!("[Custom]"))
+        .row_menu(PresetRowMenu::Off)
+        .show(ui);
     if value != current
         && let Some(name) = value
     {
@@ -248,12 +252,19 @@ pub(crate) fn apply_custom(job: &mut SavePdfJob, parent: &HostedPdfExport, field
     Ok(deleted)
 }
 
-/// Open Flatten Transparency for the selection with the default preset.
+/// Open Flatten Transparency for the selection with the default preset. A line under the options
+/// gives the warning about a document with many bristle brush strokes.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let bristles = app.session.active().and_then(|state| bristle_strokes::warning(&state.doc));
     let dialog = HostedParamDialog::new(&ctx, KEY, option_fields(&FlattenOptions::default()), move |fields| {
-        let dialog = ParamDialog::new(KEY, tl!("Flatten Transparency"), option_params(&[], "")).values(Bind::bound(fields)).previews(true);
+        let mut params = option_params(&[], "");
+        params.extend(bristles.map(|warning| {
+            let shown = crate::i18n::message(crate::i18n::current(), warning);
+            Param::content_line("bristleStrokes", format!("⚠ {shown}"))
+        }));
+        let dialog = ParamDialog::new(KEY, tl!("Flatten Transparency"), params).values(Bind::bound(fields)).previews(true);
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -371,18 +382,34 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.flatten_dialog.open = Some(open);
     }
     for event in events {
-        if let NamedPresetEvent::Create { name, .. } = event {
-            match &options {
+        match event {
+            NamedPresetEvent::Create { name, .. } => match &options {
                 Ok(p) => create(app, ctx, id, p.clone(), &name),
                 Err(e) => app.status(e.clone()),
-            }
+            },
+            NamedPresetEvent::Rename { key, text, .. } => edit(app, id, "flattener.presets.save", json!({"name": key, "newName": text})),
+            NamedPresetEvent::Delete(name) => edit(app, id, "flattener.presets.delete", json!({"name": name})),
+            _ => {}
         }
+    }
+}
+
+/// Runs the preset command `command` and lists the presets it leaves in the dialog `id`; a refusal goes to the status
+/// bar.
+fn edit(app: &mut VectorcraftApp, id: DialogId, command: &str, params: Value) {
+    if let Err(e) = app.run(command, params) {
+        app.status(e);
+        return;
+    }
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| list_presets(app, host, id));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
 
     /// A frame of the whole app: the shell pass runs the dialog host, then the pump.
@@ -614,6 +641,65 @@ mod tests {
         }
     }
 
+    /// The row menu in the open preset list renames and deletes a saved preset.
+    #[test]
+    fn the_preset_list_renames_and_deletes_a_saved_preset() {
+        for (command, left) in [("Rename…", vec![("Proofs", 30.0)]), ("Delete", vec![])] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 100, "height": 100})).unwrap();
+            app.run("flattener.presets.save", json!({"name": "Thirty", "balance": 30})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 800.0));
+            panel.app().run("ui.flattenTransparencyDialog", json!({})).unwrap();
+            panel.frame();
+            panel.click("Preset");
+            panel.secondary_click("Thirty");
+            panel.click_menu_item(command);
+            if command == "Rename…" {
+                panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+                panel.type_text("Proofs");
+                panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            }
+            panel.frame();
+            let app = panel.app();
+            let saved = &app.session.prefs.flattener_presets;
+            let saved: Vec<_> = saved.iter().map(|p| (p.name.as_str(), p.options.balance)).collect();
+            assert_eq!(saved, left, "{command} reaches the saved presets and keeps their options");
+        }
+    }
+
+    /// The dialog shows the warning before OK, and OK repeats it in the status bar.
+    #[test]
+    fn a_document_with_many_bristle_strokes_warns_in_the_dialog_and_after_ok() {
+        for (count, warns) in [(bristle_strokes::LIMIT, false), (bristle_strokes::LIMIT + 1, true)] {
+            let mut app = scene();
+            let transparent = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>();
+            assert_eq!(transparent.len(), 2);
+            let brushed: Vec<Value> = (0..count)
+                .map(|i| {
+                    let (x, y) = (170 + i % 5 * 6, 10 + i / 5 * 6);
+                    app.run("shape.rectangle", json!({"x": x, "y": y, "width": 3, "height": 3})).unwrap()["id"].clone()
+                })
+                .collect();
+            app.run("brush.apply", json!({"name": "Bristle Round", "ids": brushed})).unwrap();
+            app.run("select.set", json!({"ids": transparent})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            let shown = format!("⚠ {}", bristle_strokes::WARNING);
+            assert_eq!(panel.shows_value(&shown), warns, "{count} strokes: {:?}", panel.values());
+            panel.app().status("");
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            let app = panel.app();
+            assert!(app.flatten_dialog.open.is_none() && !transparent_left(&app));
+            assert_eq!(app.ui.status.contains(bristle_strokes::WARNING), warns, "{count} strokes: {}", app.ui.status);
+        }
+    }
+
     #[test]
     fn save_preset_keeps_the_options_and_lists_them() {
         let (mut app, id) = open_scene();
@@ -666,6 +752,7 @@ mod tests {
             save_mode: None,
             suggested_from: None,
             flattener: Some(FlattenOptions { line_art_ppi: 611.0, ..FlattenOptions::default() }),
+            tagged: false,
             selection: false,
             export_as_scope: None,
         };

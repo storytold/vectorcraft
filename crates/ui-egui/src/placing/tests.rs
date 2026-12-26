@@ -511,6 +511,415 @@ fn a_paste_of_the_apps_own_copy_keeps_a_gradient_mesh() {
     }
 }
 
+/// A square that another Craft app copied, filled with `color` through the global swatch Brand in a
+/// document assigned `profiles` → its objects and the numbers of its fill.
+fn objects_copied_in(profiles: &Value, color: Value) -> (Flavor, vectorcraft_color::Color) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("edit.assignProfile", profiles).unwrap();
+    s.execute("swatch.new", &json!({"name": "Brand", "color": color, "global": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [id], "swatch": "Brand"})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let fill = s.clipboard.nodes[0].appearance.fill_paint().color().unwrap();
+    (Flavor::new(vectorcraft_engine::cmd::clipboard::OBJECTS, s.clipboard.to_objects_bundle().unwrap()), fill)
+}
+
+/// The fill of the one object that is selected.
+fn selected_fill(app: &VectorcraftApp) -> Option<vectorcraft_color::Color> {
+    let st = app.session.doc().unwrap();
+    assert_eq!(st.selection.objects.len(), 1, "{}", app.ui.status);
+    st.doc.node(st.selection.objects[0]).unwrap().appearance.fill_paint().color()
+}
+
+/// Waits for the one paste or embed being read and runs it, after its copy or images are made again
+/// when they have to be.
+fn settled(app: &mut VectorcraftApp) {
+    for _ in 0..2 {
+        wait(app);
+        poll(app);
+    }
+    assert!(app.placing.pending.is_empty(), "the paste or embed runs: {}", app.ui.status);
+}
+
+/// A PNG with a wide-gamut RGB profile, which the default working space is not.
+pub(crate) fn wide_gamut_png() -> Vec<u8> {
+    wide_gamut_picture(20, 10, [100, 160, 100])
+}
+
+/// [`wide_gamut_png`] of `w` × `h` pixels of `color`.
+fn wide_gamut_picture(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let mut png = vec![];
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+    encoder.set_icc_profile(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::WIDE_GAMUT_RGB).unwrap().to_vec()).unwrap();
+    image::RgbImage::from_pixel(w, h, image::Rgb(color)).write_with_encoder(encoder).unwrap();
+    png
+}
+
+/// An [`app`] that converts the colors of the images its documents take in, with [`wide_gamut_png`]
+/// placed linked → the image's id.
+fn converting_app(background: bool) -> (VectorcraftApp, u64) {
+    let mut app = app(background);
+    app.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+    let path = saved("embed-policy", "wide.png", &wide_gamut_png());
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    (app, id)
+}
+
+/// Embed Image, Break Link and the menu's Embed Image convert the images Color Settings' policies
+/// change off the UI thread, with the progress window, and embed them as at once. A policy changed
+/// meanwhile is followed, Cancel embeds nothing, and automation embeds at once.
+#[test]
+fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedded() {
+    if !crate::testing::in_own_process("placing::tests::images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedded") {
+        return;
+    }
+    let menu = |app: &mut VectorcraftApp, ids: Vec<u64>| crate::menus::invoke(app, "links.embed", json!({ "ids": ids }));
+    type Embed = fn(&mut VectorcraftApp, Vec<u64>);
+    let ways: [(Embed, &str); 3] =
+        [(crate::panels::links::embed_images, "Embedded 1 image"), (crate::panels::links::break_link, "Broke 1 link"), (menu, "")];
+    for (embed, line) in ways {
+        for changed in [false, true] {
+            let change = |app: &mut VectorcraftApp| {
+                if changed {
+                    app.run("edit.colorSettings", json!({"rgbPolicy": "off"})).unwrap();
+                }
+            };
+            let (mut at_once, id) = converting_app(false);
+            change(&mut at_once);
+            embed(&mut at_once, vec![id]);
+            assert!(at_once.placing.pending.is_empty() && !links_keep_times(&at_once), "{line}: embedded");
+
+            let (mut app, id) = converting_app(true);
+            let before = state(&app);
+            embed(&mut app, vec![id]);
+            assert_eq!(app.placing.pending.len(), 1, "{line}");
+            assert_eq!(app.ui.status, "Embedding wide.png…");
+            let shown = super::shown(&app).unwrap();
+            assert_eq!((shown.title.as_str(), shown.step.as_str()), ("Embedding wide.png…", "Converting colors…"));
+            assert!(state(&app) == before, "{line}: nothing is embedded until the colors are converted");
+            wait(&mut app);
+            change(&mut app);
+            settled(&mut app);
+            assert!(state(&app).0 == state(&at_once).0, "{line}, changed: {changed}: embedded as at once");
+            assert_eq!(state(&app).2, before.2 + 1, "one undo step");
+            assert!(app.ui.status.starts_with(line) && !app.ui.status.starts_with("Embedding"), "{}", app.ui.status);
+        }
+    }
+
+    // Embed Image of the selection is recorded as it is given, so an action replays it on another
+    // selection. After the selection changed meanwhile it still embeds the images it was given for.
+    for deselects in [false, true] {
+        let (mut app, id) = converting_app(true);
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        crate::menus::invoke(&mut app, "links.embed", json!({}));
+        assert_eq!(app.placing.pending.len(), 1);
+        if deselects {
+            app.run("select.none", json!({})).unwrap();
+        }
+        placed(&mut app);
+        assert!(!links_keep_times(&app), "embedded: {}", app.ui.status);
+        let recorded = if deselects { json!({"ids": [id]}) } else { json!({}) };
+        assert_eq!(app.session.journal.last(), Some(&("links.embed".to_string(), recorded)));
+    }
+
+    // An image deleted meanwhile leaves the others to embed.
+    let (mut app, id) = converting_app(true);
+    let path = saved("embed-policy", "second.png", &wide_gamut_png());
+    let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id, second]);
+    assert_eq!(app.ui.status, "Embedding 2 images…");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    app.run("edit.clear", json!({})).unwrap();
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    assert!(!links_keep_times(&app), "the first image is embedded");
+
+    // Embed Image given again before the first one is done leaves that one's result as it is.
+    let (mut app, id) = converting_app(true);
+    let undo = state(&app).2;
+    for _ in 0..2 {
+        crate::panels::links::embed_images(&mut app, vec![id]);
+    }
+    assert_eq!(app.placing.pending.len(), 2);
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    assert_eq!(state(&app).2, undo + 1, "one undo step");
+
+    // The Links panel's own command says that the image is embedded later.
+    let (mut app, id) = converting_app(true);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let h = crate::tests::panel_harness::Panel::new(app, crate::panels::links::show);
+    let mut app = h.app();
+    let reply = crate::panels::links::run(&mut app, "ui.links.embed", &json!({}));
+    assert_eq!(reply, Some(Ok(json!({"background": true, "status": "Embedding wide.png…"}))));
+    placed(&mut app);
+    assert!(!links_keep_times(&app), "embedded once it is converted");
+    drop(app);
+
+    let (mut app, id) = converting_app(true);
+    let before = state(&app);
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    poll(&mut app);
+    assert!(state(&app) == before && app.ui.status.is_empty(), "Cancel embeds nothing: {}", app.ui.status);
+    app.run("links.embed", json!({"ids": [id]})).unwrap();
+    assert!(app.placing.pending.is_empty() && state(&app) != before, "automation embeds at once");
+}
+
+/// An image relinked while its colors convert keeps its new link, also to a file of the same name and
+/// content, or at the same path with other content. The others are embedded.
+#[test]
+fn an_image_relinked_while_it_converts_keeps_its_new_link() {
+    if !crate::testing::in_own_process("placing::tests::an_image_relinked_while_it_converts_keeps_its_new_link") {
+        return;
+    }
+    let small = picture(craft_image_codecs::Format::Png, 30, 30);
+    for (folder, name, bytes) in
+        [("embed-relinked", "other.png", &small), ("embed-relinked-again", "second.png", &wide_gamut_png()), ("embed-relinked", "second.png", &small)]
+    {
+        let (mut app, id) = converting_app(true);
+        let path = saved("embed-relinked", "second.png", &wide_gamut_png());
+        let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+        crate::panels::links::embed_images(&mut app, vec![id, second]);
+        let other = saved(folder, name, bytes);
+        app.run("links.relink", json!({"ids": [second], "path": other})).unwrap();
+        placed(&mut app);
+        assert!(app.ui.status.starts_with("Embedded 1 image"), "{folder}/{name}: {}", app.ui.status);
+        let link = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+            vectorcraft_doc::NodeKind::Image(im) => im.link.as_ref().map(|link| link.path.clone()),
+            _ => panic!("an image"),
+        };
+        assert_eq!((link(id), link(second)), (None, Some(other)));
+    }
+}
+
+/// An image whose file changed and that Update Link read again while its colors convert is embedded
+/// with the pixels its file has now.
+#[test]
+fn an_image_updated_while_it_converts_is_embedded_as_its_file_is_now() {
+    if !crate::testing::in_own_process("placing::tests::an_image_updated_while_it_converts_is_embedded_as_its_file_is_now") {
+        return;
+    }
+    let (mut app, id) = converting_app(true);
+    let path = saved("embed-updated", "second.png", &wide_gamut_png());
+    let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id, second]);
+    saved("embed-updated", "second.png", &picture(craft_image_codecs::Format::Png, 30, 30));
+    assert_eq!(app.run("links.update", json!({"ids": [second]})).unwrap()["updated"], json!([second]));
+    // The updated image is read again after the first read.
+    settled(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
+    let image = |id| match &app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        vectorcraft_doc::NodeKind::Image(im) => (im.link.is_none(), im.width, im.height),
+        _ => panic!("an image"),
+    };
+    assert_eq!((image(id), image(second)), ((true, 20, 10), (true, 30, 30)));
+}
+
+/// When the file Update Link read again while its image waits has colors to convert too, they are
+/// converted off the UI thread before the image is embedded.
+#[test]
+fn an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded() {
+    if !crate::testing::in_own_process("placing::tests::an_updated_image_is_converted_off_the_ui_thread_before_it_is_embedded") {
+        return;
+    }
+    let (mut app, first) = converting_app(true);
+    let path = saved("embed-updated-wide", "second.png", &wide_gamut_png());
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![first, id]);
+    wait(&mut app);
+    let updated = wide_gamut_picture(30, 30, [100, 160, 100]);
+    saved("embed-updated-wide", "second.png", &updated);
+    assert_eq!(app.run("links.update", json!({"ids": [id]})).unwrap()["updated"], json!([id]));
+    // The thread that converts them is kept busy until the check below.
+    let ((started, busy), (free, freed)) = (channel(), channel::<()>());
+    let hold = Box::new(move |_: &Lane| {
+        let _ = started.send(());
+        let _ = freed.recv();
+    });
+    app.placing.lane.push(&*app.jobs(), "vectorcraft-place", hold);
+    busy.recv().unwrap();
+    let before = state(&app);
+    poll(&mut app);
+    assert!(app.placing.pending.len() == 1 && state(&app) == before, "nothing is embedded until the new colors are converted");
+    drop(free);
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 2 images"), "{}", app.ui.status);
+    let doc = &app.session.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("an image") };
+    assert_eq!((im.link.is_none(), im.width, im.height), (true, 30, 30));
+    assert!(*doc.images[&im.key].bytes != *updated, "its colors are converted");
+}
+
+/// An image that Update Links read again while an embed of it was waiting is converted off the UI
+/// thread too, also when the color settings changed as well, and is embedded as at once.
+#[test]
+fn an_image_updated_while_it_converts_is_converted_again_off_the_ui_thread() {
+    if !crate::testing::in_own_process("placing::tests::an_image_updated_while_it_converts_is_converted_again_off_the_ui_thread") {
+        return;
+    }
+    for policy in ["convert", "off"] {
+        let update = |app: &mut VectorcraftApp, id: u64| {
+            saved("embed-policy", "wide.png", &wide_gamut_picture(20, 10, [160, 100, 60]));
+            assert_eq!(app.run("links.update", json!({"ids": [id]})).unwrap()["updated"], json!([id]));
+            app.run("edit.colorSettings", json!({"rgbPolicy": policy})).unwrap();
+        };
+        let (mut at_once, id) = converting_app(false);
+        update(&mut at_once, id);
+        crate::panels::links::embed_images(&mut at_once, vec![id]);
+        assert!(!links_keep_times(&at_once), "embedded: {}", at_once.ui.status);
+
+        let (mut app, id) = converting_app(true);
+        crate::panels::links::embed_images(&mut app, vec![id]);
+        wait(&mut app);
+        update(&mut app, id);
+        let p = &mut app.placing.pending[0];
+        p.ready = p.done.try_recv().ok();
+        assert!(decode_again(&mut app), "{policy}: the updated image is converted on the thread that reads placed files");
+        wait(&mut app);
+        let p = &mut app.placing.pending[0];
+        p.ready = p.done.try_recv().ok();
+        assert!(p.ready.as_ref().is_some_and(Result::is_ok), "{policy}: converted");
+        assert!(!decode_again(&mut app), "{policy}: it is converted once");
+        placed(&mut app);
+        assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+        assert!(state(&app).0 == state(&at_once).0, "{policy}: embedded as at once");
+    }
+}
+
+/// An embed whose document was closed meanwhile says so.
+#[test]
+fn an_embed_whose_document_was_closed_says_so() {
+    if !crate::testing::in_own_process("placing::tests::an_embed_whose_document_was_closed_says_so") {
+        return;
+    }
+    let (mut app, id) = converting_app(true);
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    app.session.execute("file.close", &json!({})).unwrap();
+    placed(&mut app);
+    assert_eq!(app.ui.status, "Couldn't embed wide.png: the document was closed");
+}
+
+/// A bitmap on the internal clipboard that was converted for one document is converted for another
+/// one off the UI thread, and then pasted as at once. The next paste there finds it converted.
+#[test]
+fn a_bitmap_pasted_into_a_document_with_another_profile_is_converted_off_the_ui_thread() {
+    if !crate::testing::in_own_process("placing::tests::a_bitmap_pasted_into_a_document_with_another_profile_is_converted_off_the_ui_thread") {
+        return;
+    }
+    let copied = |background: bool| {
+        let mut app = app(background);
+        app.run("edit.colorSettings", json!({"rgbPolicy": "convert"})).unwrap();
+        app.run("clipboard.importImage", json!({"dataBase64": vectorcraft_format::base64_encode(&wide_gamut_png())})).unwrap();
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": vectorcraft_color::cms::DISPLAY_P3})).unwrap();
+        app
+    };
+    let mut at_once = copied(false);
+    crate::menus::invoke(&mut at_once, "edit.paste", json!({}));
+    let mut app = copied(true);
+    let before = state(&app);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert_eq!(app.placing.pending.len(), 1);
+    assert!(state(&app) == before, "nothing is pasted until the bitmap is converted");
+    settled(&mut app);
+    assert!(state(&app) == state(&at_once), "pasted as at once");
+    assert_eq!(state(&app).2, before.2 + 1, "one undo step");
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert!(app.placing.pending.is_empty(), "converted already");
+    assert_eq!(state(&app).2, before.2 + 2);
+}
+
+/// The document is assigned another profile after a paste of another Craft app's objects was decoded
+/// and before it runs. The document then has the profile the objects were copied with, so their colors
+/// keep the numbers they were copied with. A conversion through the document's earlier profile changes them.
+#[test]
+fn a_decoded_paste_takes_the_color_profiles_the_document_has_when_it_runs() {
+    use vectorcraft_color::cms;
+
+    if !crate::testing::in_own_process("placing::tests::a_decoded_paste_takes_the_color_profiles_the_document_has_when_it_runs") {
+        return;
+    }
+    let ink = json!({"c": 80, "m": 10, "y": 90, "k": 5});
+    for (profiles, color) in [(json!({"rgb": cms::WIDE_GAMUT_RGB}), json!("#20e030")), (json!({"cmyk": cms::FOGRA51_CMYK}), ink)] {
+        let (objects, copied) = objects_copied_in(&profiles, color);
+        let (mut app, board) = board_app();
+        *board.lock().unwrap() = vec![objects];
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        assert_eq!(app.placing.pending.len(), 1);
+        wait(&mut app);
+        app.run("edit.assignProfile", profiles.clone()).unwrap();
+        settled(&mut app);
+        assert_eq!(selected_fill(&app), Some(copied), "{profiles}");
+        assert!(app.placing.chains.is_empty(), "no paste waits");
+    }
+}
+
+/// The same while the paste waits for its Swatch Conflict question, which can be asked again about the
+/// colors converted for the document's new profiles.
+#[test]
+fn a_paste_waiting_on_its_question_takes_the_color_profiles_the_document_has_when_it_runs() {
+    if !crate::testing::in_own_process("placing::tests::a_paste_waiting_on_its_question_takes_the_color_profiles_the_document_has_when_it_runs") {
+        return;
+    }
+    let profiles = json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB});
+    let (objects, copied) = objects_copied_in(&profiles, json!("#20e030"));
+    let (mut app, board) = board_app();
+    app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+    *board.lock().unwrap() = vec![objects];
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    placed(&mut app);
+    assert!(swatches_asked(&app));
+    app.run("edit.assignProfile", profiles).unwrap();
+    answer_swatches(&mut app, true);
+    settled(&mut app);
+    if swatches_asked(&app) {
+        answer_swatches(&mut app, true);
+    }
+    assert!(open_dialogs(&app).is_empty() && app.placing.swatch_paste.is_none());
+    assert_eq!(selected_fill(&app), Some(copied));
+}
+
+/// A paste whose copy is decoded again after its question leaves the new copy on the internal clipboard,
+/// for a later Paste that finds nothing on the system clipboard. Art put on the internal clipboard while
+/// the question was open stays there.
+#[test]
+fn an_answered_paste_leaves_the_copy_it_decoded_again_on_the_internal_clipboard() {
+    if !crate::testing::in_own_process("placing::tests::an_answered_paste_leaves_the_copy_it_decoded_again_on_the_internal_clipboard") {
+        return;
+    }
+    let profiles = json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB});
+    for newer in [false, true] {
+        let (objects, copied) = objects_copied_in(&profiles, json!("#20e030"));
+        let (mut app, board) = board_app();
+        app.run("swatch.new", json!({"name": "Brand", "color": "#0000ff", "global": true})).unwrap();
+        *board.lock().unwrap() = vec![objects];
+        crate::menus::invoke(&mut app, "edit.paste", json!({}));
+        placed(&mut app);
+        assert!(swatches_asked(&app));
+        if newer {
+            app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
+        }
+        let before = app.session.clipboard.clone();
+        app.run("edit.assignProfile", profiles.clone()).unwrap();
+        answer_swatches(&mut app, true);
+        settled(&mut app);
+        if swatches_asked(&app) {
+            answer_swatches(&mut app, true);
+        }
+        assert!(open_dialogs(&app).is_empty() && app.placing.swatch_paste.is_none());
+        assert_eq!(selected_fill(&app), Some(copied), "newer: {newer}");
+        if newer {
+            assert_eq!(app.session.clipboard, before, "the newer art stays");
+        } else {
+            assert_eq!(app.session.clipboard.nodes[0].appearance.fill_paint().color(), Some(copied), "the copy decoded again stays");
+        }
+    }
+}
+
 /// Another app's copy: a red square.
 const RED_SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
 
@@ -538,6 +947,35 @@ fn a_newer_internal_clipboard_pastes_over_the_copy_the_clipboard_holds() {
         }
         assert!(is_red(&paste_one(&mut app)), "by paste: {by_paste}: the newer internal clipboard");
     }
+}
+
+/// A paste given in the app, whose read of the system clipboard would run on the worker, takes a
+/// later `clipboard.importSvg` and starts no read; what another app copies next pastes (#14769).
+#[test]
+fn an_import_pastes_over_an_older_copy_without_a_read_on_the_worker() {
+    let (mut app, board) = board_app();
+    *board.lock().unwrap() = vec![Flavor::text("Words another app copied")];
+    app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    assert!(app.placing.pending.is_empty(), "nothing is read later");
+    let st = app.session.doc().unwrap();
+    assert!(is_red(st.doc.node(st.selection.objects[0]).unwrap()));
+    *board.lock().unwrap() = vec![Flavor::text("Newer words")];
+    let vectorcraft_doc::NodeKind::Text(t) = paste_one(&mut app).kind else { panic!("the newer text is pasted") };
+    assert_eq!(t.plain_text(), "Newer words");
+}
+
+/// A `clipboard.importSvg` run while a pasted bitmap is read stays on the internal clipboard, and
+/// the next Paste takes it.
+#[test]
+fn an_import_while_a_pasted_bitmap_is_read_stays_on_the_clipboard() {
+    let (mut app, _) = pasting_app(true, Some(Flavour { mime: PNG, data: picture(Png, 60, 40) }), None, true);
+    crate::menus::invoke(&mut app, "edit.paste", json!({}));
+    app.run("clipboard.importSvg", json!({"svg": RED_SQUARE})).unwrap();
+    placed(&mut app);
+    let st = app.session.doc().unwrap();
+    assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, vectorcraft_doc::NodeKind::Image(_)), "the bitmap is pasted");
+    assert!(is_red(&paste_one(&mut app)), "then the import");
 }
 
 /// A Copy or Cut run through the engine alone, of the same path after an edit, replaces the internal
@@ -2746,6 +3184,12 @@ fn place_progress_waits_for_a_live_dimension_preview() {
     progress(&mut app, &ctx); // The first frame measures the new window.
     assert_eq!(progress(&mut app, &ctx), "", "Place progress must leave the Dimension click available");
     assert!(!app.any_dialog_open());
+    // Over the Home screen its window, with Cancel only, would keep the user from the document.
+    crate::menus::invoke(&mut app, "app.home", json!({}));
+    assert!(crate::menus::home_covers_document(&app) && app.session.in_interaction());
+    progress(&mut app, &ctx);
+    assert_eq!(progress(&mut app, &ctx), "", "the way back to the preview stays open");
+    app.ui.home = None;
 
     click(&mut app, 50.0, 60.0);
     assert!(!app.session.in_interaction());
@@ -2794,6 +3238,11 @@ fn a_file_that_takes_a_while_to_place_shows_a_progress_window() {
     }
     assert!(!texts.contains("Continue in Background"), "no background button in {texts}");
     assert!(!texts.contains("waiting"), "{texts}");
+
+    // A read that waits for the installed fonts says so.
+    app.placing.pending[0].fonts.store(true, Ordering::Release);
+    let texts = progress(&mut app, &ctx);
+    assert!(texts.contains("Loading fonts…") && !texts.contains("Reading the file…"), "{texts}");
 
     // Another file queued shows more waiting
     let next_path = saved("progress", "next.png", &picture(Png, 100, 100));
@@ -2984,6 +3433,19 @@ fn a_paste_waiting_on_a_press_whose_release_was_lost_is_pasted() {
     assert_eq!(st.history.undo.len(), undo + 1, "one undo step, the paste's");
     assert_eq!(st.selection.objects.len(), 1, "the picture is selected");
     assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+}
+
+/// The Home screen shown during a press the canvas gave the tool draws no canvas for its release to reach: the press is
+/// dropped there once no button is down, so nothing waits for it.
+#[test]
+fn the_home_screen_drops_a_press_whose_release_was_lost() {
+    let mut app = paste_during_a_press();
+    app.canvas.grab = Some(craft_geom::Point::new(350.0, 250.0));
+    app.ui.home = Some(crate::menus::home_key(&app));
+    canvas_frame(&mut app, vec![]);
+    assert!(crate::menus::home_showing(&app), "the Home screen shows");
+    assert!(app.canvas.grab.is_none() && !app.session.pointer_held() && !app.session.tool_busy(), "the lost press is dropped");
+    assert!(!crate::canvas::edit_in_progress(&app), "nothing waits for it");
 }
 
 /// A paste still waits for a drag the user holds on the canvas, frame after frame, and goes in once it is released.

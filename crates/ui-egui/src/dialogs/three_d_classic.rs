@@ -3,9 +3,9 @@
 //! surface rows, and the Map Art page with its surface outline on the artboard. Position (presets, rotation,
 //! perspective) is the page every 3D effect shares; the classic effects add the track cube to it ([`super::track_cube`]).
 
-use craft::behavior::CanvasView;
 use craft::behavior::geometry::quad::{BoxAllow, BoxRules, BoxState, Parts, ScaleRule};
 use craft::behavior::kurbo::{BezPath, Point, Rect, Size, Vec2};
+use craft::behavior::{CanvasView, Mixed};
 use craft::draw::ui::transform::{RotateZone, TransformBox};
 use craft::theme::Srgba;
 use craft::ui::buttons::{Button, IconButton};
@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_SHADE, MAX_MAPS, SurfaceMap,
 };
 
-use super::revolve::{Place, bevel_row, c3, cap_row, light_editor};
+use super::revolve::{Place, bevel_row, c3, cap_row, light_editor, parse_rgb_hex};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
@@ -43,7 +43,7 @@ const MAP_SURFACE: &str = "__mapSurface";
 const PAGE: &str = "__page";
 const MAP_PAGE: &str = "mapArt";
 /// The field of the custom shading colour, `#rrggbb` text.
-const SHADING_CUSTOM: &str = "shadingCustom";
+pub(crate) const SHADING_CUSTOM: &str = "shadingCustom";
 /// Keys of the map rows; they hold no value of their own: `set_map_value` writes the number into `mapArt`.
 const MAP_KEYS: [&str; 5] = ["mapX", "mapY", "mapScaleX", "mapScaleY", "mapRotation"];
 const MAP_SYMBOL: &str = "mapSymbol";
@@ -67,11 +67,6 @@ pub(super) fn as_length(row: Param, lengths: LengthUnits) -> Param {
 fn length_row(effect: &str, key: &str, label: &'static str, range: (f64, f64), lengths: LengthUnits) -> Param {
     let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get(key).and_then(Value::as_f64)).unwrap_or(range.0);
     as_length(Param::new(key, label, ParamKind::range(range.0, range.1, default, SliderScale::Linear)).resettable(), lengths)
-}
-
-/// Where the rows show: the 3D and Materials panel marks its fields with `__panel`.
-fn place_of(fields: &DialogFields) -> Place {
-    if fields.bool("__panel") == Some(true) { Place::Panel } else { Place::Dialog }
 }
 
 /// The values of classic 3D effect `effect`'s `key` as the choice rows list them, (value, label).
@@ -103,8 +98,8 @@ fn toggle_row(effect: &str, key: &str, label: &'static str) -> Param {
 }
 
 /// Map Art…, which shows the Map Art page. The 3D and Materials panel has no such button.
-fn map_art_button(fields: &DialogFields) -> Option<Param> {
-    (place_of(fields) == Place::Dialog).then(|| {
+fn map_art_button(place: Place) -> Option<Param> {
+    (place == Place::Dialog).then(|| {
         Param::custom("__mapArtOpen", "", |ui, fields, _| {
             let button = Button::new(tl!("Map Art…")).show(ui);
             if button.clicked() {
@@ -118,7 +113,7 @@ fn map_art_button(fields: &DialogFields) -> Option<Param> {
 
 /// Extrude & Bevel (Classic)'s Object page: depth and cap, then the bevel: its shape (a custom one included), its
 /// height and whether it is added around the shape or carved into it.
-pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn object_params(data: &Data, place: Place, effect: &str) -> Vec<Param> {
     let lengths = length_units(data.unit, data.bare_points);
     let shaped: Vec<&str> = options_of(effect, "bevel").into_iter().map(|(value, _)| value).filter(|v| *v != "none").collect();
     let mut rows = vec![
@@ -126,16 +121,16 @@ pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) ->
         length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
         cap_row(),
         Param::section(c3("Bevel")),
-        bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
+        bevel_row(data, CLASSIC_EXTRUDE, place),
         length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
         toggle_row(effect, "bevelInside", tl!("Bevel Inside")).enabled_when_in("bevel", shaped),
     ];
-    rows.extend(map_art_button(fields));
+    rows.extend(map_art_button(place));
     rows
 }
 
 /// Revolve (Classic)'s angle, cap and offset, and the edge of the profile's bounds the axis is at.
-pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn revolve_params(data: &Data, place: Place, effect: &str) -> Vec<Param> {
     let mut rows = vec![
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
@@ -143,7 +138,7 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
         length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
-    rows.extend(map_art_button(fields));
+    rows.extend(map_art_button(place));
     rows
 }
 
@@ -151,27 +146,20 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
 /// Rotate (Classic), which has no Plastic surface), Blend Steps, Shading Color and Preserve Spot Colors (unavailable
 /// while Shading Color is Custom); Draw Hidden Faces last, for Extrude & Bevel (Classic) (Revolve (Classic) draws
 /// every face, and Rotate (Classic)'s plane is seen from either side).
-pub(crate) fn surface_params(data: &Data, fields: &DialogFields, effect: &str) -> Vec<Param> {
+pub(crate) fn surface_params(data: &Data, fields: &DialogFields, place: Place, effect: &str) -> Vec<Param> {
     let options = if effect == CLASSIC_ROTATE { CLASSIC_ROTATE } else { CLASSIC_EXTRUDE };
     let lit = ["diffuse", "plastic"];
     let is_lit = fields.text("surface").is_some_and(|s| lit.contains(&s));
     let custom = fields.text("shadingColor") == Some("custom");
     let unlit_off = |row: Param| row.enabled_when_in("surface", lit);
-    let mut rows = vec![
-        choice_row(options, "surface", tl!("Surface")),
-        light_editor(data, place_of(fields), true),
-        unlit_off(range_row(effect, "ambient", tl!("Ambient Light"), (0.0, 100.0), Some(UnitKind::Percent), 1)),
-    ];
+    let percent = |key: &str, label: &'static str| place.lighting_row(range_row(effect, key, label, (0.0, 100.0), Some(UnitKind::Percent), 1));
+    let mut rows =
+        vec![choice_row(options, "surface", tl!("Surface")), light_editor(data, place, true), unlit_off(percent("ambient", tl!("Ambient Light")))];
     if effect != CLASSIC_ROTATE {
-        rows.push(
-            range_row(effect, "highlightIntensity", tl!("Highlight Intensity"), (0.0, 100.0), Some(UnitKind::Percent), 1)
-                .enabled_when("surface", "plastic"),
-        );
-        rows.push(
-            range_row(effect, "highlightSize", tl!("Highlight Size"), (0.0, 100.0), Some(UnitKind::Percent), 1).enabled_when("surface", "plastic"),
-        );
+        rows.push(percent("highlightIntensity", tl!("Highlight Intensity")).enabled_when("surface", "plastic"));
+        rows.push(percent("highlightSize", tl!("Highlight Size")).enabled_when("surface", "plastic"));
     }
-    rows.push(unlit_off(range_row(effect, "blendSteps", tl!("Blend Steps"), (1.0, 256.0), None, 0)));
+    rows.push(unlit_off(place.lighting_row(range_row(effect, "blendSteps", tl!("Blend Steps"), (1.0, 256.0), None, 0))));
     rows.push(unlit_off(choice_row(options, "shadingColor", tl!("Shading Color"))));
     if custom {
         rows.push(shading_custom());
@@ -186,9 +174,14 @@ pub(crate) fn surface_params(data: &Data, fields: &DialogFields, effect: &str) -
     rows
 }
 
-/// The custom shading colour as the `#rrggbb` text it is stored in; black when missing or malformed.
+/// The custom shading color of `fields` as its swatch draws it.
 fn shading_color(fields: &DialogFields) -> Srgba {
-    fields.text(SHADING_CUSTOM).filter(|s| s.len() == 7).and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
+    parse_shading_color(fields.text(SHADING_CUSTOM))
+}
+
+/// Reads the stored custom shading color, defaulting to black when missing or malformed.
+pub(crate) fn parse_shading_color(stored: Option<&str>) -> Srgba {
+    stored.and_then(parse_rgb_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0))
 }
 
 /// The custom shading color: a swatch button over the host's color picker. The swatch draws the rows' drawn color.
@@ -199,7 +192,8 @@ fn shading_custom() -> Param {
             fields.set(SHADING_CUSTOM, Srgba::from_rgb_array(rgb).to_hex());
         }
         let color = shading_color(fields);
-        let swatch = Swatch::new(tl!("Color"), color).drawn(cx.drawn_color(color)).show(ui);
+        let fill = if fields.is_mixed(SHADING_CUSTOM) { Mixed::Mixed } else { Mixed::Same(color) };
+        let swatch = Swatch::new(tl!("Color"), fill).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color(SHADING_CUSTOM, color);
         }
@@ -585,7 +579,7 @@ pub(crate) fn map_art_params(data: &Data, fields: &DialogFields, effect: &str) -
     rows.push(navigator(count, listed.iter().map(|s| s.visible).collect()));
     let maps = maps_of(fields);
     let map = maps.iter().find(|m| m.surface == current).cloned();
-    let names: Vec<String> = data.doc.as_ref().map(|d| d.symbols.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
+    let names: Vec<String> = data.doc.as_ref().map(|d| d.listed_symbols().map(|s| s.name.clone()).collect()).unwrap_or_default();
     if has_room(&maps, map.is_some()) {
         let entries: Vec<Entry<String>> =
             std::iter::once(Entry::new(String::new(), tl!("None"))).chain(names.into_iter().map(|n| Entry::new(n.clone(), n))).collect();

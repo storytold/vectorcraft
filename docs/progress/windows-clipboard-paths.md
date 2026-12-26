@@ -1,5 +1,6 @@
 Windows Copy and Cut offer editable paths under the registered name `ADOBE AI3`
 ([Illustrator File Format Specification 7.0, §20](https://13thmonkey.org/documentation/fonts/AI7FileFormat.pdf#page=120)).
+Copy uses the same registered format that [Paste](paste-freehand-clipboard.md) reads.
 VectorCraft's existing legacy writer supplies a complete ASCII file. Straight segments,
 Bézier handles, open and closed paths, compound paths, groups, solid fills and ordinary
 strokes keep their point scale. Object names stay in the native copy.

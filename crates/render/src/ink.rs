@@ -9,7 +9,9 @@
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
-//! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! colours; RGB colours and placed images are separated into the working CMYK space first. An effect
+//! that chooses its pixels by the art's tone (a transparent Bitmap, most Sketch filters) reads the
+//! composed screen colours, and its finished pixels are separated.
 //! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
 //! so identical inks from a placed image keep their profile color, including under transparency.
 //!
@@ -26,6 +28,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
+use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::{Color, Freeform, Gradient};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob};
@@ -158,7 +161,8 @@ impl Ink {
         matches!(self, Self::Darkened(..))
     }
 
-    fn darkness(self) -> Option<f32> {
+    /// How much this ink darkens the source colors, if it does.
+    pub(crate) fn darkness(self) -> Option<f32> {
         match self {
             Self::Darkened(_, bits, _) => Some(f32::from_bits(bits)),
             _ => None,
@@ -336,6 +340,52 @@ fn q(v: f32) -> u8 {
 /// Black ink alone at 100%: what Appearance of Black calls pure CMYK black.
 fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
     c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0
+}
+
+impl crate::Frame<'_> {
+    /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
+    /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
+    /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
+    /// stop's. On an ink plane, a moved midpoint between two amounts of black is black ink alone
+    /// ([`Gradient::with_black_midpoints`]). `None` when it samples `g` as it is.
+    pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
+        let mixed = self.spot_mixes(g);
+        let drawn = self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed);
+        if !self.ink.is_plane() {
+            return drawn;
+        }
+        drawn.as_ref().unwrap_or(g).with_black_midpoints().or(drawn)
+    }
+
+    /// `g` with the stops that show two spot inks printed over each other
+    /// ([`Gradient::with_spot_mixes`]), overlapped in CMYK on an ink plane. `None` when nothing is
+    /// added, and for black coverage, which only its stops give. Separations Preview draws the
+    /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
+    /// tint runs straight, and plates that are hidden take no part.
+    pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
+        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+            return None;
+        }
+        let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);
+        let separations = self.opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?)));
+        match separations {
+            None => g.with_spot_mixes(spot_ink, if self.ink.is_plane() { SpotMix::Inks(&inks) } else { SpotMix::Color }),
+            Some((_, [_])) => None,
+            Some((proof, visible)) => {
+                let mut g = g.clone();
+                for plates in g.stops.iter_mut().filter_map(|s| s.plates.as_mut()) {
+                    for (amount, name) in plates.iter_mut().zip(cms::PROCESS_PLATES) {
+                        if !visible.iter().any(|v| v == name) {
+                            *amount = 0.0;
+                        }
+                    }
+                }
+                let shown = |name: &str| spot_ink(name).map(|c| if visible.iter().any(|v| v == name) { c } else { Color::WHITE });
+                let cms = cms::active();
+                g.with_spot_mixes(shown, SpotMix::Proof(&|plates| cms.proof_cmyk_to_srgb(plates, proof)))
+            }
+        }
+    }
 }
 
 impl Renderer {
@@ -815,6 +865,81 @@ pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut, threads: u16) -> Optio
     }
 }
 
+thread_local! {
+    /// The conversions kept for each [`CmykProfiles`] in force on this thread, the innermost last.
+    static KEPT_SOURCES: RefCell<Vec<Vec<Arc<SourceProfile>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While it lives, [`cmyk_rgba`] keeps the conversions of the last few embedded profiles it used on
+/// this thread, so the images of an export that embed the same profile don't each read it, and find
+/// its table while that is among the last few sampled ([`keep_cmyk_profiles`]).
+#[must_use = "the profiles are kept until this is dropped"]
+pub struct CmykProfiles(std::marker::PhantomData<*const ()>);
+
+/// Keep the embedded CMYK profiles of the images an export converts until the result is dropped.
+pub fn keep_cmyk_profiles() -> CmykProfiles {
+    KEPT_SOURCES.with_borrow_mut(|kept| kept.push(Vec::new()));
+    CmykProfiles(std::marker::PhantomData)
+}
+
+impl Drop for CmykProfiles {
+    fn drop(&mut self) {
+        KEPT_SOURCES.with_borrow_mut(Vec::pop);
+    }
+}
+
+/// Keep `source` for the innermost [`CmykProfiles`], for as many conversions as tables are kept.
+fn keep_source(source: &Arc<SourceProfile>) {
+    KEPT_SOURCES.with_borrow_mut(|kept| {
+        if let Some(kept) = kept.last_mut().filter(|kept| !kept.contains(source)) {
+            if kept.len() >= KEPT_TABLES {
+                kept.remove(0);
+            }
+            kept.push(source.clone());
+        }
+    });
+}
+
+/// CMYK image `blob` as the canvas shows it without a proof: its size and its pixels as straight
+/// RGBA8 in sRGB. Its inks show through the working CMYK profile, or with `embedded` through the
+/// profile the image embeds when that one is usable, as an RGB document draws an image with
+/// [`vectorcraft_doc::NodeExtras::embedded_profile`]. `None` for other images and for inks that can't be read.
+pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Option<(u32, u32, Vec<u8>)> {
+    if !blob.is_cmyk() {
+        return None;
+    }
+    let source = embedded.then(|| source_profile(blob, &images::blob_id(blob).content)).flatten();
+    if let Some(source) = &source {
+        keep_source(source);
+    }
+    let lut = source.map_or_else(|| display_lut().0, |s| s.table());
+    let (inks, alpha) = match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((inks, alpha)) => (inks, Some(alpha)),
+        None => (blob.cmyk()?, None),
+    };
+    // The pixels take the place of the inks, so a large image is held once.
+    let Inks { width, height, mut data } = inks;
+    let pixels = data.len() / 4;
+    let threads = if cfg!(target_arch = "wasm32") { 1 } else { usize::from(crate::default_threads()).max(1) };
+    let band = pixels.div_ceil((pixels / BAND_PIXELS).clamp(1, threads)).max(1) * 4;
+    write_bands(&mut data, band, |at, part| {
+        // Runs of one color convert once.
+        let mut last: Option<([u8; 4], [u8; 3])> = None;
+        for (i, px) in part.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let [r, g, b] = match last {
+                Some((inks, rgb)) if inks == *px => rgb,
+                _ => {
+                    let rgb = lut.apply(px.map(|v| f32::from(v) / 255.0)).map(q);
+                    last = Some((*px, rgb));
+                    rgb
+                }
+            };
+            *px = [r, g, b, alpha.as_ref().map_or(255, |a| a.get(at / 4 + i).copied().unwrap_or(255))];
+        }
+    });
+    Some((width, height, data))
+}
+
 /// Whether image pixels `key` are a CMYK image's inks as shown (not adjusted or greyscale), so
 /// they paint those inks ([`key_inks`]).
 pub(crate) fn shows_own_inks(key: &ImageKey) -> bool {
@@ -1049,7 +1174,7 @@ mod tests {
         use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
         let data = [0, 255, 0, 0].repeat(16 * 16);
         let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
-        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
+        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc, xmp: None })?;
         Ok(ImageBlob::new("image/tiff", bytes))
     }
 
@@ -1060,7 +1185,8 @@ mod tests {
         for associated in [false, true] {
             let data = [255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255];
             let image = Image { width: 3, height: 1, data: &data, photometric: Photometric::Separated, samples: 6, bits: 8, alpha: true };
-            let mut bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).unwrap();
+            let mut bytes =
+                write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
             // An unused extra sample followed by named alpha, matching native retained inks.
             let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
             let count = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
@@ -1217,6 +1343,29 @@ mod tests {
             assert!(weak.upgrade().is_none(), "neither registry nor sampled tables retain conversions");
             let recreated = source_profile(&blob, &content).unwrap();
             assert_ne!(recreated.generation, generation, "an expired conversion cannot reuse unrelated pixel keys");
+        });
+    }
+
+    /// Images that embed the same profile share its conversion while an export keeps the profiles,
+    /// and it is released with them.
+    #[test]
+    fn an_export_reads_a_profile_its_images_share_once() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let image = |inks: [u8; 4]| ImageBlob::cmyk_tiff_with_icc(&Inks::new(1, 1, inks.to_vec()).unwrap(), Some(&icc)).unwrap();
+            let read = |inks: [[u8; 4]; 2]| {
+                let before = SOURCE_VALIDATIONS.get();
+                for inks in inks {
+                    assert!(cmyk_rgba(&image(inks), true).is_some());
+                }
+                SOURCE_VALIDATIONS.get() - before
+            };
+            let kept = keep_cmyk_profiles();
+            assert_eq!(read([[10, 0, 0, 0], [20, 0, 0, 0]]), 1);
+            assert_eq!(read([[30, 0, 0, 0], [40, 0, 0, 0]]), 0);
+            drop(kept);
+            assert_eq!(read([[50, 0, 0, 0], [60, 0, 0, 0]]), 2, "nothing stays behind");
         });
     }
 

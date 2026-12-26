@@ -21,6 +21,8 @@ const ORIGIN: Pos2 = pos2(100.0, 50.0);
 struct Window {
     /// Desktop rect of its content.
     rect: Rect,
+    /// The physical pixels per point of the display it is on.
+    scale: f32,
     tool_window: Option<bool>,
     resizable: Option<bool>,
     events: Vec<Event>,
@@ -35,6 +37,14 @@ struct Window {
     hides: usize,
     /// The title its builder gives it.
     title: Option<String>,
+    /// The window its builder names as its owner, which Windows keeps it above.
+    owner: Option<ViewportId>,
+    /// The level it stands at: the one its builder last changed to or a later `WindowLevel` command set.
+    level: Option<egui::WindowLevel>,
+    /// Its builder as of its last frame, which the next one patches as the window system does.
+    built: egui::ViewportBuilder,
+    /// The main window's frame it was last drawn in.
+    drawn_in: usize,
     /// Whether the OS reports the window minimized.
     minimized: bool,
     /// How many `Focus` commands the window was sent.
@@ -59,20 +69,22 @@ struct Host {
     /// A control that takes the focus at the start of its native window's next frame.
     focus_control: Option<(ViewportId, egui::Id)>,
     time: f64,
+    /// How many frames the main window ran.
+    main_frames: usize,
 }
 
 impl Host {
     fn infos(&self) -> egui::ViewportIdMap<egui::ViewportInfo> {
-        let info = |id: ViewportId, rect: Rect| egui::ViewportInfo {
+        let info = |id: ViewportId, rect: Rect, scale: f32| egui::ViewportInfo {
             inner_rect: Some(rect),
             outer_rect: Some(rect),
             focused: Some(self.focus == id),
-            native_pixels_per_point: Some(1.0),
+            native_pixels_per_point: Some(scale),
             ..Default::default()
         };
-        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
+        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()), 1.0)))
             .chain(self.windows.iter().map(|(id, w)| {
-                let mut info = info(*id, w.rect);
+                let mut info = info(*id, w.rect, w.scale);
                 info.minimized = Some(w.minimized);
                 if w.close_requested {
                     info.events.push(egui::ViewportEvent::Close);
@@ -94,6 +106,7 @@ impl Host {
                         window.visible = *visible;
                         window.hides += usize::from(!*visible);
                     }
+                    ViewportCommand::WindowLevel(level) => window.level = Some(*level),
                     ViewportCommand::Focus => window.focus_requests += 1,
                     _ => {}
                 }
@@ -106,10 +119,12 @@ impl Host {
         let id = viewport.ids.this;
         let input = {
             let mut host = host.borrow_mut();
+            let main_frames = host.main_frames;
             let builder = &viewport.builder;
             let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
             host.windows.entry(id).or_insert_with(|| Window {
                 rect,
+                scale: 1.0,
                 tool_window: builder.tool_window,
                 resizable: builder.resizable,
                 events: Vec::new(),
@@ -119,6 +134,10 @@ impl Host {
                 visible: builder.visible != Some(false),
                 hides: 0,
                 title: builder.title.clone(),
+                owner: builder.owner,
+                level: builder.window_level,
+                built: builder.clone(),
+                drawn_in: main_frames,
                 minimized: false,
                 focus_requests: 0,
                 frames: 0,
@@ -132,6 +151,21 @@ impl Host {
             window.tool_window = builder.tool_window;
             window.resizable = builder.resizable;
             window.title = builder.title.clone().or(window.title.take());
+            // A main frame that did not draw the window closed it, and a builder change can make it anew. A new window
+            // stands at its builder's level. `patch` counts a changed owner only when the tests run on Windows.
+            let reopened = window.drawn_in + 1 < main_frames || window.owner != builder.owner;
+            let (commands, recreated) = window.built.patch(builder.clone());
+            if reopened || recreated {
+                window.built = builder.clone();
+                window.level = builder.window_level;
+            }
+            for command in commands {
+                if let ViewportCommand::WindowLevel(level) = command {
+                    window.level = Some(level);
+                }
+            }
+            window.drawn_in = main_frames;
+            window.owner = builder.owner;
             egui::RawInput {
                 viewport_id: id,
                 viewports,
@@ -187,7 +221,7 @@ impl Harness {
     }
 
     fn with_app(app: VectorcraftApp) -> Self {
-        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0 }));
+        let host = Rc::new(RefCell::new(Host { windows: HashMap::new(), focus: ViewportId::ROOT, focus_control: None, time: 0.0, main_frames: 0 }));
         let shared = host.clone();
         egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
         let ctx = crate::testing::ui_context();
@@ -204,6 +238,7 @@ impl Harness {
         let (viewports, focused, time) = {
             let mut host = self.host.borrow_mut();
             host.time += 0.05;
+            host.main_frames += 1;
             (host.infos(), host.focus == ViewportId::ROOT, host.time)
         };
         let input = egui::RawInput { time: Some(time), events, screen_rect: Some(SCREEN), viewports, focused, ..Default::default() };
@@ -212,7 +247,7 @@ impl Harness {
         full
     }
 
-    fn frames(&mut self, n: usize) {
+    pub(crate) fn frames(&mut self, n: usize) {
         for _ in 0..n {
             self.frame(vec![]);
         }
@@ -260,9 +295,53 @@ impl Harness {
         self.ctx.clone()
     }
 
-    /// One frame with `events` sent to the native window `viewport`.
-    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) {
-        frame_in(self, viewport, events);
+    /// One frame with `events` sent to the window `viewport`: the main window's output.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) -> egui::FullOutput {
+        if viewport == ViewportId::ROOT { self.main_frame(events) } else { frame_in(self, viewport, events) }
+    }
+
+    /// Gives the window `viewport` the keyboard, which brings it to the front.
+    pub(crate) fn focus_window(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().focus = viewport;
+    }
+
+    /// Puts the native window `viewport` at `rect`, in its own points, on a display with `scale` pixels per point.
+    pub(crate) fn place(&mut self, viewport: ViewportId, rect: Rect, scale: f32) {
+        let mut host = self.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).expect("the window is open");
+        (window.rect, window.scale) = (rect, scale);
+    }
+
+    /// Minimizes the native window `viewport`.
+    pub(crate) fn minimize(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.get_mut(&viewport).expect("the window is open").minimized = true;
+    }
+
+    /// Takes the closed native window `viewport` off the desktop.
+    pub(crate) fn forget(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.remove(&viewport).expect("the window was open");
+    }
+
+    /// Where the content of the window `viewport` starts on the desktop, in its own points, and its pixels per point.
+    fn origin(&self, viewport: ViewportId) -> (Pos2, f32) {
+        if viewport == ViewportId::ROOT {
+            return (ORIGIN, 1.0);
+        }
+        let host = self.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.rect.min, window.scale)
+    }
+
+    /// The desktop pixel at the point `at` of the window `viewport`.
+    pub(crate) fn pixel_at(&self, viewport: ViewportId, at: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        (min + at.to_vec2()) * scale
+    }
+
+    /// The desktop pixel `pixel` in the points of the window `viewport`.
+    pub(crate) fn point_in(&self, viewport: ViewportId, pixel: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        pixel / scale - min.to_vec2()
     }
 
     /// One frame with the focus on `control` in the window `viewport`.
@@ -968,6 +1047,54 @@ fn floating_a_toolbar_at_a_point_moves_its_native_window() {
     assert_eq!(h.host.borrow().windows[&viewport].rect.min, ORIGIN + vec2(300.0, 220.0));
 }
 
+/// On Windows a floating toolbar's OS window is owned by the main window and stands at the ordinary level, so it stays
+/// shown above the main window when another app takes the focus instead of going behind it (#13176).
+#[test]
+fn a_floating_toolbar_stays_above_the_main_window_on_windows_when_another_app_takes_the_focus() {
+    let mut h = Harness::new();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+    h.frames(3);
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+    let viewport = h.viewport(&panel);
+    let standing = |h: &Harness| {
+        let host = h.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.owner, window.level, window.visible)
+    };
+    let above_main = (Some(ViewportId::ROOT), Some(egui::WindowLevel::Normal), true);
+    assert_eq!(standing(&h), above_main, "the toolbar's window is owned by the main window while the app has the focus");
+    // Another app takes the focus: no window of this app has it.
+    h.host.borrow_mut().focus = ViewportId::from_hash_of("another app");
+    h.frames(12);
+    let drawn = |h: &Harness| h.host.borrow().windows[&viewport].frames;
+    let before = drawn(&h);
+    h.frame(vec![]);
+    assert!(drawn(&h) > before, "the toolbar's window is still open while another app has the focus");
+    assert_eq!(standing(&h), above_main, "the toolbar's window stays above the main window while another app has the focus");
+}
+
+/// The stand-in window system keeps the level a `WindowLevel` command gave a window while its builder's level stays the
+/// same, so a test sees a window raised above every app's windows. A window that closes and opens again starts at its
+/// builder's level.
+#[test]
+fn the_stand_in_window_system_keeps_the_level_a_command_gave_a_window() {
+    let mut h = Harness::new();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    let viewport = h.float("swatches");
+    let level = |h: &Harness| h.host.borrow().windows[&viewport].level;
+    assert_eq!(level(&h), Some(egui::WindowLevel::Normal), "the window opens at its builder's level");
+    h.ctx.send_viewport_cmd_to(viewport, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+    h.frames(3);
+    assert_eq!(level(&h), Some(egui::WindowLevel::AlwaysOnTop), "the command's level stays while the builder's does not change");
+    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    let reopened = h.float("swatches");
+    let host = h.host.borrow();
+    assert_eq!(host.windows[&reopened].level, Some(egui::WindowLevel::Normal), "the reopened window starts at its builder's level");
+}
+
 #[test]
 fn keys_typed_in_a_native_window_run_the_main_windows_shortcuts() {
     let mut h = Harness::new();
@@ -1488,6 +1615,54 @@ fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
     assert!(h.host.borrow().windows[&viewport].visible, "the tools window shows");
 }
 
+/// The options panel of a tool can float already in a window of its own: a double-click on the tool's button closes an
+/// open flyout, which draws above the panel windows, and brings the panel's window forward.
+#[test]
+fn double_clicking_a_tool_brings_its_floating_options_panel_forward() {
+    let (tool, panel) = (vectorcraft_tools::addons::corner_tool::ID, crate::addons::pathtools::ID);
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("toolbar.addTool", json!({"tool": tool, "slot": 0, "place": "after"})).unwrap();
+    let viewport = h.float(panel);
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.app.run("window.panel", json!({"panel": "color"})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "the Color flyout is open");
+    let label = vectorcraft_tools::tool_info(tool).map(|tool| tl!(tool.label));
+    let update = h.main_frame(vec![]).platform_output.accesskit_update.expect("the rail reports its buttons");
+    let bounds = update.nodes.iter().find(|(_, node)| node.toggled().is_some() && node.label() == label).and_then(|(_, node)| node.bounds());
+    let at = bounds.map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)).expect("the tool is on the rail");
+    let raised = h.host.borrow().windows[&viewport].focus_requests;
+    h.frame(vec![Event::PointerMoved(at), button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frame(vec![button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel, None, "the flyout closed");
+    let host = h.host.borrow();
+    assert!(host.windows[&viewport].visible, "the panel's window shows");
+    assert!(host.windows[&viewport].focus_requests > raised, "the panel's window comes forward");
+}
+
+/// With the Tools panel floating in the window that has the keyboard, the options of a tool in a docked panel give the
+/// main window the keyboard, so what the user types reaches the field. While another app has the keyboard, they leave it.
+#[test]
+fn tool_options_in_a_docked_panel_take_the_keyboard_from_a_floating_tools_panel() {
+    for (case, other_app) in [("the Tools window has the keyboard", false), ("another app has it", true)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": crate::addons::pathtools::ID, "anchor": "layers"})).unwrap();
+        h.float("tools");
+        if other_app {
+            h.host.borrow_mut().focus = ViewportId::from_hash_of("a window of another app");
+        }
+        h.frames(2);
+        h.app.run("tool.options", json!({"tool": vectorcraft_tools::addons::corner_tool::ID})).unwrap();
+        let asks = |full: egui::FullOutput| full.viewport_output[&ViewportId::ROOT].commands.iter().any(|c| matches!(c, ViewportCommand::Focus));
+        let asked: Vec<bool> = (0..4).map(|_| asks(h.main_frame(vec![]))).collect();
+        assert_eq!(asked.contains(&true), !other_app, "{case}: {asked:?}");
+    }
+}
+
 /// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
 /// the canvas is selected and moved, and the Selection tool's move ends where it is released.
 #[test]
@@ -1600,6 +1775,114 @@ fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_fo
             assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
         }
     }
+}
+
+/// The Image Map list of a floating Attributes panel stays open while the focus settles after it opens: its popup
+/// window has the focus for a frame, no window of the app has it for two, and then the popup window has it again
+/// (#14289). A click on Rectangle then sets the object's image map.
+#[test]
+fn a_native_attributes_windows_image_map_list_stays_open_while_the_focus_settles() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    h.app.run("select.all", json!({})).unwrap();
+    let image_map = |h: &Harness| h.app.session.attributes_info().image_map;
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::None), "the object starts without an image map");
+    let viewport = h.float("attributes");
+    h.frames(2);
+    let at = h.control(viewport, Role::ComboBox, "Image Map").center();
+    let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(1);
+    let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+    let popup = popup.expect("the Image Map list shows in a popup window");
+    for (focus, frames) in [(popup, 1), (ViewportId::from_hash_of("another app"), 2), (popup, 12)] {
+        h.host.borrow_mut().focus = focus;
+        h.frames(frames);
+    }
+    let shown = {
+        let host = h.host.borrow();
+        host.windows[&popup].drawn_in == host.main_frames
+    };
+    assert!(shown, "the list is still open after the focus settled");
+    let rectangle = h.control(popup, Role::ListBoxOption, "Rectangle").center();
+    frame_in(&mut h, popup, vec![Event::PointerMoved(rectangle), button(rectangle, true)]);
+    frame_in(&mut h, popup, vec![button(rectangle, false)]);
+    h.frames(2);
+    assert_eq!(image_map(&h), Some(vectorcraft_doc::ImageMap::Rectangle), "the pick sets the object's image map");
+}
+
+/// In a floating Layers panel's OS window, which has no canvas, Down after a click on a selection square nudges the
+/// art, and with the preference on Delete after a click on a name deletes that row and leaves the selected art.
+#[test]
+fn a_native_layers_windows_keys_act_on_what_was_clicked_last() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let [a, b] = [("A", 10), ("B", 80)].map(|(name, x)| {
+        let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        h.app.run("layer.setProps", json!({"ids": [id], "name": name})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    h.app.run("select.none", json!({})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let click = |h: &mut Harness, role: Role, name: &str| {
+        let at = h.control(viewport, role, name).center();
+        frame_in(h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(h, viewport, vec![button(at, false)]);
+        h.frames(2);
+    };
+    let top = |h: &Harness| h.app.session.active().unwrap().doc.node(a).unwrap().geometric_bounds().unwrap().y0;
+
+    click(&mut h, Role::Button, "Select art of A");
+    let from = top(&h);
+    h.key_in(viewport, Key::ArrowDown);
+    let step = h.app.session.prefs.keyboard_increment;
+    assert!((top(&h) - from - step).abs() < 1e-6, "Down moves A by one increment, from {from} to {}", top(&h));
+
+    click(&mut h, Role::TreeItem, "B");
+    h.key_in(viewport, Key::Delete);
+    let doc = &h.app.session.active().unwrap().doc;
+    assert!(doc.node(b).is_none(), "Delete deletes the row clicked last");
+    assert!(doc.node(a).is_some(), "Delete leaves the selected art");
+
+    // A press in the document's own OS window is a press outside the panel.
+    let document = h.float_document();
+    click(&mut h, Role::TreeItem, "A");
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    let at = SCREEN.min + vec2(200.0, 200.0);
+    frame_in(&mut h, document, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, document, vec![button(at, false)]);
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "Delete is the canvas's again");
+}
+
+/// The window a Layers panel leaves keeps no keys of the last click in it: with the preference on, a panel docked by a
+/// command after a click on a name lets go of Delete.
+#[test]
+fn a_layers_panel_moved_to_another_window_lets_go_of_the_last_clicks_keys() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+    h.app.run("layer.setProps", json!({"ids": [id], "name": "A"})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let at = h.control(viewport, Role::TreeItem, "A").center();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+    h.frames(3);
+    assert!(panel_body_shown(&h.app, "layers"), "the dock shows the panel");
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "the docked panel has none of the old window's keys");
 }
 
 /// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.

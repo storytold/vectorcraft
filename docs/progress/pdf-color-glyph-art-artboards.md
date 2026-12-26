@@ -1,0 +1,1 @@
+PDF export writes the layers of COLR and SVG color glyphs drawn as art on artboards away from the document's origin too. They are drawn as art in outlined text, in fonts that can't be embedded, in type without a fill or with a pattern fill, and for every SVG glyph. Test: `crates/pdf/src/tests.rs`.

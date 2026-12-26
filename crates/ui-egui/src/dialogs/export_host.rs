@@ -84,10 +84,15 @@ pub(crate) struct Open {
 pub(crate) struct ExportDialogs(Vec<Open>, pub(super) Option<hpgl_options::Asked>);
 
 impl ExportDialogs {
+    /// The dialogs that can show raster options, Export As included, each with the uid of the drawing it exports.
     pub(super) fn raster_owners(&self) -> impl Iterator<Item = (DialogId, u64)> + '_ {
-        self.0.iter().filter_map(|open| match (&open.kind, open.document) {
-            (Export::Raster { .. }, Some((document, _))) => Some((open.id, document)),
-            _ => None,
+        self.0.iter().filter_map(|open| {
+            let document = match open.kind {
+                Export::Raster { .. } => open.document,
+                Export::As { document } => document,
+                _ => None,
+            };
+            document.map(|(uid, _)| (open.id, uid))
         })
     }
 

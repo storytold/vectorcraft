@@ -48,8 +48,9 @@ pub(crate) struct CssPropertiesPanel {
     pub(crate) all: bool,
 }
 
-/// What [`shown`] was made for: (document uid, revision, whole document, options).
-pub(crate) type CssKey = (u64, u64, bool, CssOptions);
+/// What [`shown`] was made for: (document uid, revision, whole document, options, the fonts now while
+/// the document can't be laid out in them).
+pub(crate) type CssKey = (u64, u64, bool, CssOptions, Option<u64>);
 
 /// The CSS the code view shows.
 #[derive(Debug, Default)]
@@ -98,14 +99,14 @@ fn spans(rules: &[String]) -> Vec<Span<'_>> {
 /// The CSS for the panel, made again only when the document, the scope or the options change.
 fn shown(app: &mut VectorcraftApp, opts: &CssOptions, all: bool) -> Option<Arc<Shown>> {
     let st = app.session.active()?;
-    let key: CssKey = (st.uid, st.revision, all, opts.clone());
+    let key: CssKey = (st.uid, st.revision, all, opts.clone(), app.session.fonts_not_laid_out_in());
     if let Some((k, v)) = &app.canvas.css_shown
         && *k == key
     {
         return Some(Arc::clone(v));
     }
     let (id, scope) = if all { ("css.generate", "all") } else { ("css.selection", "selection") };
-    let out = app.session.execute(id, &params(opts, scope)).unwrap_or_default();
+    let out = app.session.with_layout_now(|s| s.execute(id, &params(opts, scope))).unwrap_or_default();
     let mut rules = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str());
     let text: Vec<String> = rules.by_ref().take(MAX_SHOWN).map(str::to_owned).collect();
     let more = rules.count();
@@ -201,7 +202,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// `all` the document's) → `{css, rules}`.
 pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = if p.get("scope").and_then(Value::as_str) == Some("all") { "css.generate" } else { "css.selection" };
-    let r = app.session.execute(id, p).map_err(|e| e.to_string())?;
+    let r = app.session.with_layout_now(|s| s.execute(id, p)).map_err(|e| e.to_string())?;
     let css = r["css"].as_str().filter(|c| !c.is_empty()).ok_or("no CSS to copy: select objects with CSS of their own")?.to_string();
     let rules = r["rules"].as_array().map_or(0, Vec::len);
     app.clipboard_out = Some(css.clone());
@@ -219,16 +220,16 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let picked = path.is_none();
     io::target_path(app, path, "css", move |app, path| {
         let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
-        write_export(app, r, path, approved)
+        write_export(app, &q, r, path, approved)
     })
 }
 
-/// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it, after
+/// The sheet and the pictures of the reply `r` of `css.export` with params `p`, written at `path` and beside it, after
 /// asking whether to replace existing output files except the file confirmed by the save panel ([`io::ReplaceAsk`]).
-fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool) -> Result<Value, String> {
+fn write_export(app: &mut VectorcraftApp, p: &Value, r: Value, path: String, approved: bool) -> Result<Value, String> {
     let folder = std::path::Path::new(&path).parent();
     let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
+    let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, p);
     let mut batch = io::export::OutputBatch::default();
     batch.push(&path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();
@@ -342,6 +343,44 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
+
+    /// The panel shows the CSS that its Copy and Export give, also while the Dimension tool waits for
+    /// its second point and keeps the open document from being laid out in the fonts now.
+    #[test]
+    fn the_code_has_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+        use craft_geom::PathData;
+        use vectorcraft_doc::{NodeId, NodeKind, TextKind};
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 600, "height": 600 })).unwrap();
+        let area = json!({ "width": 170, "height": 40, "fit": "autoHeight" });
+        let story = json!({ "x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area });
+        let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+        let options = CssOptions::default();
+        let laid_out = shown(&mut app, &options, true).unwrap().text.clone();
+        assert_eq!(laid_out.len(), 1);
+        let view = ViewInfo::default();
+        app.session.select_tool("dimension", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+        }
+        // A frame as other fonts sized it.
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+            && let TextKind::Area { frame } = &mut text.kind
+        {
+            let b = frame.bounds().unwrap();
+            let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+            *frame = PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
+            text.cached_bounds = Some(sized);
+        }
+        doc.type_measured.set(0);
+        let open = app.session.execute("css.generate", &params(&options, "all")).unwrap();
+        assert_ne!(open["rules"][0]["css"], json!(laid_out[0]), "the open document has the other fonts' frame");
+        assert_eq!(shown(&mut app, &options, true).unwrap().text, laid_out);
+        assert!(app.session.tool_busy(), "the first point still waits for the second");
+    }
 
     #[test]
     fn generated_css_notices_keep_the_actions_in_a_short_panel() {

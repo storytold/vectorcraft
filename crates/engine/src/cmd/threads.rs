@@ -6,7 +6,8 @@
 //! thread order. After every edit, threads whose frames changed are re-flowed ([`reflow`]).
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::text::{TypeChanges, TypeStyles};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun, TypeFragment};
 
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
@@ -87,6 +88,11 @@ pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
         Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
     }
+}
+
+/// Whether the object `id` can be a frame of a thread.
+pub(crate) fn is_frame(d: &Document, id: NodeId) -> bool {
+    text_of(d, id).is_some()
 }
 
 #[cfg(test)]
@@ -220,6 +226,10 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
         let source_refs: Vec<&TextObject> = sources.iter().collect();
         let paras = vectorcraft_text::thread::story_paras_restyled(&source_refs, &later_wins, &earlier_wins);
+        let styles = TypeStyles::of(doc);
+        if styles.holds_chars() {
+            story = story_runs(&sources, &paras, styles);
+        }
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
@@ -258,6 +268,63 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
     }
     doc.text_threads = kept;
+}
+
+/// The runs of the story of `frames`, whose paragraphs have the attributes `paras`. A paragraph that
+/// two frames share is in one style, so the characters of a frame that had it in another take the
+/// character attributes of the one it gets (`styles`: the document's type styles).
+fn story_runs(frames: &[TextObject], paras: &[ParaStyle], styles: TypeStyles) -> Vec<TextRun> {
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let (mut story, mut first) = (vec![], 0);
+    for t in frames {
+        let mut runs = t.runs.clone();
+        let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(first + i).and_then(|p| p.style_name.as_deref()));
+        vectorcraft_text::edit::restyle_paragraphs(
+            &mut runs,
+            0,
+            usize::MAX,
+            names,
+            |_, &(from, to), st| {
+                if from == to { None } else { changes.follow(from, to, st) }
+            },
+        );
+        first += t.paragraph_count() - 1;
+        story.extend(runs);
+    }
+    story
+}
+
+/// The parts that other frames of a thread hold of the first or the last paragraph of the frames in
+/// `ends` (by frame, whether its first and its last paragraph count): each such frame, with whether
+/// the part is its first paragraph (else its last).
+pub(super) fn paragraphs_shared(d: &Document, ends: &std::collections::HashMap<NodeId, (bool, bool)>) -> Vec<(NodeId, bool)> {
+    // `beside`: the frames beside one of `ends` and their paragraph counts, up to the frame the
+    // paragraph starts or ends in, or to another of `ends`, whose own neighbors come after it.
+    fn walk(beside: impl Iterator<Item = (NodeId, usize)>, ends: &std::collections::HashMap<NodeId, (bool, bool)>) -> Vec<NodeId> {
+        let mut ids = vec![];
+        for (id, paragraphs) in beside.take_while(|(id, _)| !ends.contains_key(id)) {
+            ids.push(id);
+            if paragraphs > 1 {
+                break;
+            }
+        }
+        ids
+    }
+
+    let mut parts = vec![];
+    for thread in &d.text_threads {
+        let frames: Vec<(NodeId, usize)> = thread.iter().filter_map(|id| Some((*id, text_of(d, *id)?.paragraph_count()))).collect();
+        for (i, (id, _)) in frames.iter().enumerate() {
+            let Some(&(first, last)) = ends.get(id) else { continue };
+            if first {
+                parts.extend(walk(frames.iter().copied().take(i).rev(), ends).into_iter().map(|id| (id, false)));
+            }
+            if last {
+                parts.extend(walk(frames.iter().copied().skip(i + 1), ends).into_iter().map(|id| (id, true)));
+            }
+        }
+    }
+    parts
 }
 
 /// Distribute a story with the target frames' layout settings.
@@ -1080,6 +1147,38 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
     t.xf = xf;
     refresh_bounds(&mut t);
     t
+}
+
+/// Makes each of `threads` exactly one thread, in its order, as `document.patch` does: the threads
+/// its frames were in lose them, and one left with fewer than two frames is no thread; a list of
+/// one frame takes it out of its thread. Every frame must be area type or type on a path, in one list at most. The
+/// stories of the threads this changes flow again ([`reflow`]).
+pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
+    let mut listed = std::collections::HashSet::new();
+    for id in threads.iter().flatten() {
+        if text_of(d, *id).is_none() {
+            return Err(format!("{} can't be threaded: only area type and type on a path can", id.0));
+        }
+        if !listed.insert(*id) {
+            return Err(format!("{} is in more than one thread", id.0));
+        }
+    }
+    let changed: Vec<NodeId> = d.text_threads.iter().filter(|t| t.iter().any(|id| listed.contains(id))).flatten().copied().collect();
+    for thread in &mut d.text_threads {
+        thread.retain(|id| !listed.contains(id));
+    }
+    d.text_threads.extend(threads.iter().filter(|t| t.len() >= 2).cloned());
+    d.text_threads.retain(|t| t.len() >= 2);
+    for id in changed.iter().chain(threads.iter().flatten()) {
+        // A frame no longer in a thread starts its own story, as a released one does:
+        if !d.text_threads.iter().any(|t| t.contains(id))
+            && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.first_para_continues = false;
+        }
+        touch(d, *id);
+    }
+    Ok(())
 }
 
 /// Give a node a fresh allocation so [`reflow`] sees its thread as changed.

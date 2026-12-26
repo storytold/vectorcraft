@@ -13,7 +13,7 @@ fn red() -> Color {
 /// [`pieces_in`] for `symbol` with boxes of its own, charging `work`.
 fn pieces_of(d: &Document, symbol: &Symbol, work: &mut usize) -> Result<Vec<Piece>, String> {
     let boxes = d.symbol_boxes().quick();
-    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new() })
+    pieces_in(d, symbol, &mut Reading { work, boxes: &boxes, measured: &mut HashSet::new(), blanks: HashMap::new() })
 }
 
 fn square(id: u64, r: Rect, paint: Paint) -> Node {
@@ -764,11 +764,30 @@ fn copying_symbol_art_charges_for_ruler_guides() {
         art: Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::IDENTITY })),
     };
 
-    // The walk visits the instance and the hidden root. The copy count also visits the root
-    // and its guide, even though the drawing walk skips the hidden root's children.
-    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 4)).unwrap().is_empty());
-    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 3)) else { panic!("the guide was not charged") };
+    // The walk visits the instance, the art's root, which draws though it is hidden, and its
+    // guide. The copy count also visits the root and the guide.
+    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 5)).unwrap().is_empty());
+    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 4)) else { panic!("the guide was not charged") };
     assert!(e.contains("too many objects"), "{e}");
+}
+
+/// A mapped symbol whose art's root is hidden draws, directly and through an instance in another
+/// symbol, and the hidden objects inside its art stay out.
+#[test]
+fn a_mapped_symbol_whose_root_is_hidden_draws() {
+    let mut d = document();
+    let mut inside = square(11, Rect::new(20.0, 0.0, 30.0, 10.0), Paint::solid(red()));
+    inside.visible = false;
+    let shown = square(12, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let mut root = Node::group(NodeId(13), vec![Arc::new(inside), Arc::new(shown)]);
+    root.visible = false;
+    let hidden = Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(root) };
+    d.symbols.push(hidden.clone());
+    let instance = Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
+    let holder = Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(Node::group(NodeId(15), vec![Arc::new(instance)])) };
+    for symbol in [&hidden, &holder] {
+        assert_eq!(pieces_of(&d, symbol, &mut 0).map(|p| p.len()), Ok(1), "{}", symbol.name);
+    }
 }
 
 #[test]
@@ -1214,6 +1233,27 @@ fn successful_symbol_reads_charge_the_same_work_in_either_order() {
         }
         assert_eq!(symbols.work, MAX_WORK);
     }
+}
+
+#[test]
+fn a_graphic_leaves_out_the_original_shapes_of_a_shaper_group_in_its_symbol() {
+    let mut d = document();
+    let shown = Rect::new(500.0, 500.0, 510.0, 510.0);
+    let mut sources = Node::group(NodeId(10), vec![Arc::new(square(11, Rect::new(480.0, 480.0, 560.0, 560.0), Paint::solid(Color::BLACK)))]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    sources.opacity = 0.0;
+    let mut art = Node::group(NodeId(12), vec![Arc::new(sources), Arc::new(square(13, shown, Paint::solid(red())))]);
+    d.symbols.push(Symbol { dynamic: false, name: "Unmarked".into(), art: Arc::new(art.clone()) });
+    art.extras_mut().shaper = Some(Box::default());
+    d.symbols.push(Symbol { dynamic: false, name: "Shaped".into(), art: Arc::new(art) });
+    let mut symbols = SymbolArt::new(Some(&d));
+    let pieces = symbols.pieces("Shaped").unwrap().unwrap();
+    assert_eq!(pieces.iter().map(|p| p.paint.clone()).collect::<Vec<_>>(), [Paint::solid(red())]);
+    // The graphic is centered on and sized by the shapes the group shows.
+    let natural = d.symbol_natural_xf("Shaped").transform_rect_bbox(shown);
+    assert!(close(art_bounds(&d, "Shaped").unwrap(), natural), "{:?} {natural:?}", art_bounds(&d, "Shaped"));
+    // The first member of a group that is no Shaper group is drawn.
+    assert_eq!(symbols.pieces("Unmarked").unwrap().map(|p| p.len()), Ok(2));
 }
 
 /// A document whose symbol "Frame", with 9-slice guides, holds a hidden instance of "Bulk"

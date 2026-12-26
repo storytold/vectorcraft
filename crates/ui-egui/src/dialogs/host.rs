@@ -193,19 +193,26 @@ pub(crate) fn reset_top(app: &mut VectorcraftApp) -> Result<Value, String> {
 }
 
 /// Pushes the app's facts into the dialogs that convert against them (Create Object Mosaic against the selected
-/// image, Width Point Edit against the selected stroke), and loads the tool settings of a machine chosen in Cut.
+/// image, Width Point Edit against the selected stroke, Transform Each against the canvas), and loads the tool settings
+/// of a machine chosen in Cut.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     super::object_mosaic::sync(app);
     super::width_point::sync(app);
+    super::transform_each::sync(app);
     super::cut::sync(app);
 }
 
 macro_rules! pumps {
-    ($app:ident, $ctx:ident; $($path:path),+ $(,)?) => { $( $path($app, $ctx); )+ };
+    ($app:ident, $ctx:ident; $($(#[$attr:meta])* $path:path),+ $(,)?) => { $( $(#[$attr])* $path($app, $ctx); )+ };
 }
 
-/// Runs once per frame after the shell pass: every dialog module's pump, then the held dialogs.
+/// Runs once per frame after the shell pass: every dialog module's pump, then the held dialogs. The work of a dialog
+/// that a control request answered runs as that request ([`VectorcraftApp::with_dialog_origin`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    app.with_dialog_origin(|app| pump_dialogs(app, ctx));
+}
+
+fn pump_dialogs(app: &mut VectorcraftApp, ctx: &egui::Context) {
     // The dialog modules see the rollbacks of the dialogs a replaced graphics context took with it.
     retire_other_contexts(app);
     sync(app);
@@ -221,7 +228,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::find_links::pump,
     );
     super::missing_fonts::open_next(app);
-    super::text_import::open_next(app);
+    super::import_opens::open_next(app);
     pumps!(app, ctx;
         super::dxf_import::pump,
         super::import_pdf::pump,
@@ -254,6 +261,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::object_dialogs::pump,
         super::tracing_presets::pump,
         super::plugin::pump,
+        #[cfg(not(target_arch = "wasm32"))]
+        super::plugin_archive::pump,
         crate::addons::dialogs::pump,
         super::char_style_options::pump,
         super::para_style_options::pump,
@@ -262,6 +271,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
+        super::compare_fonts::pump,
+        crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,
         super::find_replace::pump,
         super::check_spelling::pump,

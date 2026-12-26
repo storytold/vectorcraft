@@ -639,7 +639,7 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
         assert!(until_picker(&mut app));
         let id = color_picker::script_picker(&app).unwrap();
         let view = &app.color_dialogs.pickers.iter().find(|open| open.id == id).unwrap().view;
-        let index = view[0].1.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
+        let index = view[0].2.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
         let picked = script_run::with_host(&app, |host, _| {
             host.get_mut_by_id::<ColorPickerDialog>(id).and_then(|dialog| dialog.pick_swatch(PickedSwatch::new(0, index)))
         });

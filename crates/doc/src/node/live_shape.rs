@@ -624,16 +624,53 @@ pub struct Scaling {
     /// Pattern fills and strokes move with the art (Transform Patterns; General › Transform
     /// Pattern Tiles is its default): their tiles transform too, instead of staying put.
     pub patterns: bool,
+    /// The frame that maps stored geometry to the canvas for pattern transforms.
+    pub pattern_frame: Option<Affine>,
     /// Gradients fitted to the object stay fitted under a transform that flattens it to a line or
     /// a point (no area left), as a Transform effect leaves them, instead of being fixed to their
     /// fit and flattened to one color with the object.
     pub keep_fit_when_flat: bool,
+    /// A stretch ([`crate::pattern::is_stretch`]: a scale along two perpendicular axes, the page's
+    /// or a turned bounding box's, by positive factors, without a turn, skew or reflection) of a
+    /// Repeater with Grid geometry and no template resizes only its boundary
+    /// ([`crate::RepeatSpec::transform`]; General › Repeat › Resize Repeater Grids by Changing the
+    /// Copy Count). Its cells keep their size and spacing, so more or fewer copies fit. The shapes it
+    /// repeats and its own strokes and effects keep their size, and Fixed Tile Count fits the steps
+    /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
+    /// masks, scales whole.
+    pub repeater_extent: bool,
+    /// With `strokes`: what strokes, dashes and effects scale by, instead of the transform's mean
+    /// scale. An inline graphic's art is sized by the type alone, not by the stretch that takes the
+    /// art from symbol space to its natural size ([`crate::InlinePlacement`]).
+    pub stroke_scale: Option<f64>,
+    /// The bounding box keeps the angle it has: a shear slants the axes instead of turning them,
+    /// so no single angle describes them. Set for shear operations; every other transform tracks
+    /// where it takes the object's x axis, as before.
+    pub keep_box_angle: bool,
 }
 
 impl Scaling {
+    /// Map a stored geometry transform to the canvas for its pattern tiles.
+    pub(crate) fn pattern_motion(&self, a: Affine) -> Affine {
+        self.pattern_frame.map_or(a, |frame| frame * a * frame.inverse())
+    }
+
     /// The mean scale of `a` when it scales (isn't 1): what strokes, effects and corners scale by.
     pub fn factor(a: Affine) -> Option<f64> {
-        let k = a.determinant().abs().sqrt();
+        Self::scales(a.determinant().abs().sqrt())
+    }
+
+    /// What strokes, dashes and effects scale by under `a`: `stroke_scale`, or the mean scale of `a`.
+    /// `None` when `strokes` is off or nothing changes.
+    pub(crate) fn stroke_factor(&self, a: Affine) -> Option<f64> {
+        if !self.strokes {
+            return None;
+        }
+        self.stroke_scale.map_or_else(|| Self::factor(a), Self::scales)
+    }
+
+    /// `k` when it isn't 1.
+    fn scales(k: f64) -> Option<f64> {
         ((k - 1.0).abs() > 1e-9).then_some(k)
     }
 }

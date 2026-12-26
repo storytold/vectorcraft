@@ -124,6 +124,12 @@ impl Shown {
             .find(|target| title_bar.contains(target.rect.center()))
     }
 
+    /// The menu row named `label` in the latest frame. A title bar button can have the same name.
+    fn menu_item(&self, label: &str) -> Option<Target> {
+        let tree = self.fixture.tree();
+        self.fixture.by_role(Role::MENU_ITEM).into_iter().find(|row| tree.name_of(row.node) == Some(label))
+    }
+
     /// The names the latest frame gives screen readers.
     fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
@@ -502,6 +508,7 @@ fn the_app_bar_gives_up_its_right_hand_controls_in_order() {
             }
         }
         let on: Vec<bool> = shown.iter().map(Option::is_some).collect();
+        assert_eq!(on.len(), 3);
         assert!(width < 1600.0 || on.iter().all(|o| *o), "a wide bar shows every control: {on:?}");
         assert!(on.windows(2).all(|w| !w[0] || w[1]), "{width}: a control outlasted one the bar gives up after it: {on:?}");
         if let Some(before) = &before {
@@ -548,7 +555,7 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
     }
-    assert!(window.find("About VectorCraft").is_some());
+    assert!(window.menu_item("About VectorCraft").is_some());
     window.key(egui::Key::Escape).settle();
 
     // Keep the supported 800-point desktop window, and vary UI Scaling as the host does.
@@ -573,7 +580,8 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
     }
-    window.click("About VectorCraft");
+    let about = window.menu_item("About VectorCraft").expect("overflow Help lists About VectorCraft");
+    window.click_on(&about);
     window.app().session.prefs.ui_scaling = 1.0;
     window.fixture.ctx().set_zoom_factor(1.0);
     window.room(egui::vec2(1600.0, 1000.0)).settle();
@@ -661,6 +669,91 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     for pair in rects.windows(2) {
         let between = pair[1].left() - pair[0].right();
         assert!(between >= gap.get() - 0.5, "neighboring controls {pair:?} are {between} apart, under the item gap {}", gap.get());
+    }
+}
+
+/// The app bar alone in a window whose frame `chrome` draws.
+fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
+    use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1000.0), |app, ui| {
+        AppShell::new(WindowKey::main()).title_bar_if(true, |_| None, super::app_bar).show(ui, app);
+    });
+    bar.fixture.os(craft::window::policy::Os::Windows).chrome(chrome);
+    bar.settle();
+    bar
+}
+
+/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
+/// one, and stays inside the bar at UI scales 1 and 2.
+#[test]
+fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+    use craft::host::target::WindowChrome;
+    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+        let mut bar = app_bar_in(chrome);
+        for scale in [1.0_f32, 2.0] {
+            bar.app().session.prefs.ui_scaling = f64::from(scale);
+            bar.fixture.ctx().set_zoom_factor(scale);
+            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.settle();
+            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
+            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
+            let home = rect("Home").expect("Home shows");
+            let window = bar.fixture.ctx().content_rect();
+            let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
+            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
+            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
+            let icon = rect("VectorCraft");
+            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
+            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+        }
+    }
+}
+
+/// macOS: the app bar's first control starts right after the room the host gives for the window buttons it centered on
+/// the bar. They stand farther in the taller the bar is on the screen, so at UI scale 2 they reach past the room the
+/// title bar keeps by itself.
+#[test]
+fn the_app_bar_clears_the_window_buttons_centered_on_it() {
+    use craft::host::target::WindowChrome;
+    let mut bar = app_bar_in(WindowChrome::Inset);
+    // The room in screen points for three buttons of 14 points, 23 apart, in the middle of the 32 point bar.
+    for (scale, room) in [(1.0_f32, 78.0_f32), (2.0, 110.0)] {
+        bar.app().session.prefs.ui_scaling = f64::from(scale);
+        bar.app().titlebar_inset = room / scale;
+        bar.fixture.ctx().set_zoom_factor(scale);
+        bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+        bar.settle();
+        let first = bar.app_bar_control("VectorCraft").unwrap_or_else(|| panic!("the app icon shows in {:?}", bar.names())).rect;
+        let start = first.left() * scale;
+        assert!(start >= room - 0.5, "scale {scale}: the app icon starts at {start}, over the buttons' room of {room}");
+        assert!(start <= room + 16.0 * scale, "scale {scale}: the app icon starts at {start}, away from the buttons' room of {room}");
+    }
+}
+
+/// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+#[test]
+fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
+    use craft::host::target::WindowChrome;
+    let link = "ArtCraft website";
+    let mut clicked = app_bar_in(WindowChrome::Integrated);
+    assert!(clicked.find(link).is_none(), "About is closed");
+    let mark = clicked.app_bar_control("About VectorCraft").expect("the mark shows");
+    clicked.click_on(&mark).settle();
+    assert!(clicked.find(link).is_some(), "a click opens About");
+
+    for activate in [egui::Key::Enter, egui::Key::Space] {
+        let mut keyed = app_bar_in(WindowChrome::Integrated);
+        let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
+        // A round of Tab passes every stop of the bar.
+        let reached = (0..16).any(|_| {
+            keyed.key(egui::Key::Tab).settle();
+            keyed.tree().focused_key() == mark.node
+        });
+        assert!(reached, "Tab reaches the mark");
+        keyed.key(activate).settle();
+        assert!(keyed.find(link).is_some(), "{activate:?} opens About");
     }
 }
 
@@ -1761,6 +1854,7 @@ fn the_artboard_navigator_lists_the_artboards_by_number_and_name() {
     assert!(bar.find("1  Front").is_none(), "the list is closed: {:?}", bar.names());
     bar.click("Artboard");
     let rows: Vec<Target> = entries.iter().map(|e| bar.find(e).unwrap_or_else(|| panic!("the list shows {e:?}: {:?}", bar.names()))).collect();
+    assert_eq!(rows.len(), 3);
     assert!(rows.windows(2).all(|w| w[0].rect.bottom() <= w[1].rect.top()), "the rows in the artboards' order: {rows:?}");
     bar.click_on(&rows[0]);
     bar.canvas_pass();
@@ -3386,6 +3480,27 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
     check(&bar, "Alignment Guides", true);
+    // Snap Moved Objects by Nearest Point starts on; a click turns it off.
+    let nearest = check(&bar, "Snap Moved Objects by Nearest Point", true);
+    bar.click_on(&nearest).settle();
+    assert!(!bar.app().session.prefs.snap_moved_nearest);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap Moved Objects by Nearest Point", false);
+    // So does Snap Moved Objects Tangent to Paths.
+    let tangent = check(&bar, "Snap Moved Objects Tangent to Paths", true);
+    bar.click_on(&tangent).settle();
+    assert!(!bar.app().session.prefs.snap_moved_tangent);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap Moved Objects Tangent to Paths", false);
+    // Snap to Slices starts off; a click turns it on.
+    let slices = check(&bar, "Snap to Slices", false);
+    bar.click_on(&slices).settle();
+    assert!(bar.app().session.prefs.snap_to_slices);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap to Slices", true);
 }
 
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the
@@ -3808,6 +3923,23 @@ fn a_selected_path_keeps_the_inline_fields_after_its_detail_and_opacity() {
     assert!(seen.iter().any(|s| s.iter().all(|shown| *shown)), "a wide bar shows {names:?}");
     for s in &seen {
         assert!(s[0] || !s[1..].iter().any(|shown| *shown), "{:?} show only with the fields: {s:?}", &names[1..]);
+    }
+}
+
+/// With no type selected, the Control bar shows the Character group, for new type, while a Type tool is the tool in
+/// use and the group is on, and the Paragraph group stays off.
+#[test]
+fn the_control_bar_shows_the_character_group_for_new_type_with_a_type_tool() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let mut bar = control_shown(app);
+    for (tool, on, shown) in [("selection", true, false), ("type", true, true), ("verticalAreaType", true, true), ("type", false, false)] {
+        bar.app().select_tool(tool);
+        bar.app().run("window.control.options", json!({"group": "character", "visible": on})).unwrap();
+        bar.settle();
+        assert_eq!(bar.find("Character:").is_some(), shown, "{tool}, group on: {on}");
+        assert!(bar.find("Paragraph:").is_none(), "{tool}: no paragraph to set");
     }
 }
 
@@ -4491,6 +4623,7 @@ fn the_control_bar_shows_the_distribute_buttons_for_two_or_more_objects() {
         DISTRIBUTE.map(|name| bar.find(name))
     };
     bar.app().run("select.set", json!({"ids": [a]})).unwrap();
+    // test-lint: allow all-unguarded the closure looks up the six names of DISTRIBUTE
     assert!(buttons(&mut bar).iter().all(Option::is_none), "one object: no distribute buttons");
     bar.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
     let shown = buttons(&mut bar);
@@ -5323,8 +5456,8 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
 
 /// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs
 /// are narrower with the preference off (the default) than on, and turning it off again narrows them back. Large Tabs
-/// keep their widths either way. Without the condensed face, the preference has no visible effect.
-/// Source Sans 3 Semibold stands in for the condensed face.
+/// follow the preference too and are as wide as standard-size ones. Without the condensed face, the preference has no
+/// visible effect. Source Sans 3 Semibold stands in for the condensed face.
 #[test]
 fn regular_width_tab_titles_widens_the_document_tabs() {
     use craft::ui::fonts::{EmbeddedFace, Family, I18nScripts, SEMIBOLD, UiFonts};
@@ -5369,7 +5502,8 @@ fn regular_width_tab_titles_widens_the_document_tabs() {
     let large_regular = widths(&mut bar, "regularWidthTabTitles", true);
     assert_eq!(large.len(), 2, "both large tabs are shown: {large:?}");
     for at in 0..2 {
-        assert!((large[at] - large_regular[at]).abs() < 0.01, "large tab {at} keeps its width: {large:?} vs {large_regular:?}");
+        assert!((large[at] - condensed[at]).abs() < 0.01, "large tab {at} is as wide as a standard-size one: {large:?} vs {condensed:?}");
+        assert!((large_regular[at] - regular[at]).abs() < 0.01, "large tab {at} widens as a standard-size one: {large_regular:?} vs {regular:?}");
     }
 
     fonts(&[]).install(bar.fixture.ctx());

@@ -30,7 +30,7 @@ use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::fileio::{SaveMode, pdf};
 use vectorcraft_engine::file_access::ScopeHandle;
-use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, default_preset_name};
+use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, check_tagged, default_preset_name};
 
 use super::host::{HeldOptions, open_held_with};
 use crate::{VectorcraftApp, file_asks, io};
@@ -53,6 +53,9 @@ pub(crate) struct SavePdfJob {
     pub(crate) suggested_from: Option<String>,
     /// The Custom… flattener options over the settings' flattener preset.
     pub(crate) flattener: Option<FlattenOptions>,
+    /// Write a tagged PDF (`tagged`, which the dialog has no control for). The Summary's check and OK refuse settings
+    /// that can't have tags.
+    pub(crate) tagged: bool,
     /// Opened from Export Selection: the page is the selection's crop.
     pub(crate) selection: bool,
     /// The Export As run that opened it.
@@ -117,8 +120,17 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
         }
         Some(v) => return Err(format!("flattener must be an object of flattener options, not {v}")),
     };
+    // Nor do they keep `tagged`, which the job carries to the export.
+    let tagged = match params.get("tagged") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(v) => return Err(format!("tagged must be true or false, not {v}")),
+    };
     let s = |k: &str| params.get(k).and_then(Value::as_str);
     let mut settings = pdf::resolve("ui.savePdfDialog", params, &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
+    if tagged {
+        check_tagged(&settings).map_err(|e| e.to_string())?;
+    }
     // The flattener preset shows as the list names it: the export finds a name in any case.
     if !settings.flattener_preset.trim().is_empty() {
         let name = flattener_name(&settings.flattener_preset);
@@ -139,6 +151,7 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
         save_mode: None,
         suggested_from: None,
         flattener,
+        tagged,
         selection,
         export_as_scope: app.export_as_scope,
     };
@@ -747,10 +760,14 @@ fn with_pages(mut settings: Value, fields: &Value) -> Value {
     settings
 }
 
-/// The dialog's `settings` with the job's Custom… flattener options, as the export gets them.
+/// The dialog's `settings` with the job's Custom… flattener options and `tagged`, as the export gets them.
 fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
-    if let Some(options) = open.job.as_ref().and_then(|job| job.flattener.as_ref()).and_then(|f| serde_json::to_value(f).ok()) {
+    let Some(job) = &open.job else { return settings };
+    if let Some(options) = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok()) {
         settings["flattener"] = options;
+    }
+    if job.tagged {
+        settings["tagged"] = json!(true);
     }
     settings
 }
@@ -804,6 +821,9 @@ fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -
     }
     if let Some(flattener) = &job.flattener {
         p.insert("flattener".into(), serde_json::to_value(flattener).map_err(|e| e.to_string())?);
+    }
+    if job.tagged {
+        p.insert("tagged".into(), json!(true));
     }
     let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
     let p = Value::Object(p);
@@ -915,13 +935,14 @@ impl Drop for Checking {
 }
 
 /// The document's warnings for `settings` (`document.pdfSettings` with an export in memory), kept
-/// until a field, the document, the saved PDF or flattener presets, the loaded color profiles or the
-/// available fonts change, or the caller needs a scope with different read access. The export runs on a
+/// until a field, the document, the saved PDF or flattener presets, the color settings in use, the loaded color
+/// profiles or the available fonts change, or the caller needs a scope with different read access. The export runs on a
 /// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
 /// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
 /// can replace a stale worker that has not started at once; it waits for one already in the encoder, and for one that
 /// OK or another drawing canceled. A check dropped by a closed dialog is waited for the same way. `None` also when fonts or
-/// a color profile arrived before the check ended, with a result or without one: the next call checks again.
+/// a color profile arrived or the color settings changed before the check ended, with a result or without one: the next
+/// call checks again.
 fn check<'a>(
     app: &VectorcraftApp,
     open: &'a mut SavePdfOpen,
@@ -1055,12 +1076,13 @@ impl Drop for CheckReply {
 
 /// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the
 /// revision of the saved PDF presets (which `preset` can name) and flattener presets (which
-/// `flattenerPreset` can name), the loaded color profiles (which `output.destination` and
-/// `output.outputIntent` can name) and the available fonts (which decide what is embedded or outlined).
+/// `flattenerPreset` can name), the color settings in use and the loaded color profiles (which
+/// `output.destination` and `output.outputIntent` can name; [`crate::panels::color_key`]) and the
+/// available fonts (which decide what is embedded or outlined).
 fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -> egui::Id {
     let document = app.session.active().map(|s| (s.uid, s.revision));
     let presets = app.session.export_presets_revision();
-    let shared = (vectorcraft_color::cms::profiles_generation(), vectorcraft_text::FontDb::global().generation());
+    let shared = (crate::panels::color_key(), vectorcraft_text::FontDb::global().generation());
     egui::Id::unique((option_generation, settings.to_string(), document, presets, shared))
 }
 
@@ -1133,7 +1155,7 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
     write_summary(app, None, path, &text?)
 }
 
-/// How many checks [`check_now`] runs when the fonts or the color profiles keep changing during them.
+/// How many checks [`check_now`] runs when the fonts, the color profiles or the color settings keep changing during them.
 const MAX_CHECKS: usize = 4;
 
 /// Lays out the document's type in the fonts there are now, as the next frame would, the fonts the watch of the
@@ -1144,8 +1166,9 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
 }
 
 /// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
-/// during the wait makes the result stale, so the document is laid out and checked again. So does one that arrived after
-/// the document was laid out and before its check started: the document is laid out again before its result counts.
+/// during the wait, or a change of the color settings, makes the result stale, so the document is laid out and checked
+/// again. So does one that arrived after the document was laid out and before its check started: the document is laid
+/// out again before its result counts.
 fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
     let scope = ScopeHandle::capture();
     lay_out_in_fonts_now(app);

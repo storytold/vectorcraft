@@ -22,8 +22,19 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
-/// command runs as its menu item does.
+/// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
+/// through run. The command of a key whose text was typed ([`crate::caches::CanvasCache::typed_first_text`]) does not run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Option types characters on macOS, and AltGr, which comes as Ctrl+Alt, on Windows and Linux.
+    let types = fired.mods.alt || !(fired.mods.cmd || fired.mods.ctrl);
+    if app.canvas.typed_first_text && fired.source == FireSource::Key && fired.phase != FirePhase::Release && types {
+        return;
+    }
+    // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
+    // hold of its key.
+    if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
+        return;
+    }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
@@ -115,14 +126,24 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
-    // commands did.
-    if fired.source == FireSource::Key
-        && fired.phase != FirePhase::Release
-        && crate::canvas::busy_tool(app)
-        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    {
+    // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
+    // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
+    let waits = |app: &VectorcraftApp| {
+        fired.source == FireSource::Key
+            && fired.phase != FirePhase::Release
+            && !app.window_stopped()
+            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
+            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    };
+    if waits(app) && crate::doc_windows::current_stopped(app) {
+        app.end_canvas_work();
+        if crate::panels::retype::scan::dragging(app) {
+            crate::panels::retype::scan::escape(app);
+        }
+    }
+    if waits(app) {
         let active = app.session.tool_id().to_owned();
-        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
+        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !crate::canvas::press_held(app) {
             app.select_tool(&active);
         }
         return;
@@ -234,7 +255,12 @@ pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
 /// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
 /// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
+/// The key of a framework component's own command, such as the raw develop dialog's rating keys 0 to 5, does nothing
+/// while that component is not shown or can't take it.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if app.menus.states.get(&fired.command).is_none() && engine_id(&fired.command.id).is_none() {
+        return;
+    }
     if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
@@ -273,16 +299,18 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     let chord = craft::keymap::Chord::new(Mods::CMD, craft::keymap::Key::Comma);
-    let bound = || {
-        craft::ui::runtime::commands::keymap(ctx)
-            .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
-    };
     if pressed
-        && !bound()
+        && !is_shortcut(ctx, chord)
         && let Err(e) = app.run("edit.preferences", json!({}))
     {
         app.status(e);
     }
+}
+
+/// Whether a command's shortcut has `chord` wherever the focus is, in the shortcut set in use.
+pub(crate) fn is_shortcut(ctx: &egui::Context, chord: craft::keymap::Chord) -> bool {
+    craft::ui::runtime::commands::keymap(ctx)
+        .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
@@ -325,6 +353,17 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         }
         return;
     }
+    // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.
+    if crate::canvas::font_comparison::cancel(app) {
+        return;
+    }
+    if crate::canvas::context_widget::close(app) {
+        return;
+    }
+    // The Retype panel's scan mode runs in place of the tool, so it ends before the tool gets the key.
+    if crate::panels::retype::scan::escape(app) {
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -338,9 +377,11 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
 /// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
 /// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
-/// can run on the art ([`leave_to_labels`]).
+/// can run on the art ([`leave_to_labels`]). The keys the Layers panel holds after a click in its rows, and an arrow
+/// pressed then, run first ([`crate::panels::layers::keys`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
+    crate::panels::layers::keys(app, ctx);
     escape(app, ctx);
     if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
         && app.ui.screen_mode != 3
@@ -427,10 +468,90 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         if patterns_only {
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
+        } else if mods.is_none()
+            && let Some(delta) = keyboard_grid_delta(app, direction)
+        {
+            params["gridDelta"] = json!([delta.x, delta.y]);
         }
         let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
+}
+
+/// The directional displacement from the selected anchors or the Transform panel's reference
+/// point. Special nudge modes keep their existing keyboard increment and coordinate behavior.
+fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Option<craft_geom::Vec2> {
+    let prefs = &app.session.prefs;
+    if !prefs.snap_keyboard_nudges_to_grid || !prefs.allow_snapping || !app.ui.view.snap_to_grid || prefs.constrain_angle != 0.0 {
+        return None;
+    }
+    let st = app.session.active()?;
+    let selection = &st.selection;
+    if !selection.guides.is_empty() || !selection.segments.is_empty() || selection.objects.is_empty() {
+        return None;
+    }
+    let step = st.doc.grid.spacing / f64::from(st.doc.grid.subdivisions.max(1));
+    if !step.is_finite() || step <= 0.0 {
+        return None;
+    }
+    let point = if !selection.anchors.is_empty() {
+        selection.drawn_anchors_box(&st.doc)?.center()
+    } else {
+        let bounds = app.selection_page_box()?;
+        crate::panels::transform::panel_reference(app, &bounds).point
+    };
+    // The displacement to the next gridline, or `past` gridlines farther.
+    let offset = |value: f64, sign: f32, past: u32| {
+        let grid = value / step;
+        let line = grid.round();
+        let tolerance = (f64::EPSILON * grid.abs()).clamp(1e-9, 0.25);
+        let on_line = (grid - line).abs() <= tolerance;
+        let target = if sign == 0.0 {
+            return 0.0;
+        } else if on_line {
+            line + f64::from(sign.signum())
+        } else if sign > 0.0 {
+            grid.ceil()
+        } else {
+            grid.floor()
+        };
+        (target + f64::from(sign) * f64::from(past)) * step - value
+    };
+    let delta = |past: u32| craft_geom::Vec2::new(offset(point.x, direction.x, past), offset(point.y, direction.y, past));
+    let next = delta(0);
+    if !(next.x.is_finite() && next.y.is_finite()) {
+        return None;
+    }
+    let held = |past: u32| app.session.pixel_grid_holds_nudge(delta(past));
+    if !held(0) {
+        return Some(next);
+    }
+    // Pixel-aligned art goes back where it was after a short move, so it takes the first gridline it can leave for.
+    // That is about half a point away, or farther for art of a symbol edited at a larger size. Art that would not
+    // leave for a gridline within the canvas's 16384 points takes the keyboard increment.
+    let farthest = (16384.0 / step) as u32;
+    let mut stays = 0;
+    let mut leaves = (((0.5 - next.hypot()) / step).ceil() as u32).max(1).min(farthest);
+    let mut stride = 1_u32;
+    while held(leaves) {
+        if leaves == farthest {
+            return None;
+        }
+        stays = leaves;
+        leaves = leaves.saturating_add(stride).min(farthest);
+        stride = stride.saturating_mul(2);
+    }
+    // The gridline before the one found is usually too near; otherwise the first is between the two.
+    let mut middle = leaves.saturating_sub(1);
+    while leaves - stays > 1 {
+        if held(middle) {
+            stays = middle;
+        } else {
+            leaves = middle;
+        }
+        middle = stays + (leaves - stays) / 2;
+    }
+    Some(delta(leaves))
 }
 
 /// Whether the selection is only type, and then whether all of it is vertical.
@@ -464,8 +585,12 @@ fn menu_target(c: &CommandRef) -> Option<(String, serde_json::Value)> {
 }
 
 /// What a click on the menu bar's or the canvas menu's row `c` runs ([`crate::menus::click_target`]): a "…" row with
-/// params opens its dialog on them (Clean Up…). `None` for a command that no menu fired.
+/// params opens its dialog on them (Clean Up…). A key given to such a row runs the same
+/// ([`crate::shortcut_editor::item_row_target`]). `None` for a command that neither fired.
 fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Option<(String, serde_json::Value)> {
+    if source == FireSource::Key {
+        return crate::shortcut_editor::item_row_target(&c.id, &c.params);
+    }
     if source != FireSource::Menu || c.params.as_object().is_none_or(serde_json::Map::is_empty) {
         return None;
     }

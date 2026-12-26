@@ -297,7 +297,8 @@ fn every_vector_export_warns_of_a_distorted_repeater_that_stays_live() {
         ("a placed document", &*doc, &[][..]),
         ("a mask in a placed document", &masked, &["tiny12", "ai7", "dxf", "emf", "wmf", "pict", "hpgl"][..]),
         ("a pattern in a placed document", &tiled, &["dxf", "wmf", "pict", "hpgl"][..]),
-        ("art at 0% opacity in a placed document", &clear, &["ai7", "hpgl"][..]),
+        // These formats hold no opacity, so their writers leave the art out.
+        ("art at 0% opacity in a placed document", &clear, &["ai7", "emf", "wmf", "pict", "hpgl"][..]),
     ] {
         std::fs::write(&path, vectorcraft_format::save_file(doc)).unwrap();
         let mut s = session();

@@ -142,8 +142,36 @@ fn a_mark_in_the_next_run_is_drawn_in_its_letters_case() {
     t.runs = vec![run("H", whole.style.clone()), run("\u{345}h\u{345}", unfilled)];
     assert_eq!(shaped_texts(&t.runs).iter().map(|(_, text)| text.as_ref()).collect::<Vec<_>>(), ["H\u{345}h\u{345}"]);
     assert_eq!(drawn_clusters(&t.runs), [(2, false), (2, true)]);
+    // A mark with tracking that drops standard ligatures is drawn in its letter's case as well: it
+    // takes the glyph it has without the tracking.
+    let glyph_ids = |t: &TextObject| layout(FontDb::global(), t).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    t.runs = vec![run("h\u{345}", whole.style.clone())];
+    let untracked = glyph_ids(&t);
+    let tracked = CharStyle { tracking: LIGATURE_TRACKING_LIMITS.1 + 1.0, ..whole.style.clone() };
+    t.runs = vec![run("h", whole.style.clone()), run("\u{345}", tracked)];
+    assert_eq!(shaped_texts(&t.runs).iter().map(|(_, text)| text.as_ref()).collect::<Vec<_>>(), ["h\u{345}"]);
+    assert_eq!(drawn_clusters(&t.runs), [(2, true)]);
+    assert_eq!(glyph_ids(&t), untracked);
     let larger = CharStyle { size: 99.0, ..whole.style.clone() };
     t.runs = vec![run("h", whole.style.clone()), run("\u{345}", larger)];
     assert_eq!(shaped_texts(&t.runs).len(), 2);
     assert_eq!(drawn_clusters(&t.runs), [(1, true), (1, false)]);
+}
+
+/// A glyph takes the tracking of one run, so a mark with tracking of its own is a cluster apart from
+/// its letter, whether or not the tracking drops standard ligatures.
+#[test]
+fn a_mark_with_its_own_tracking_is_a_cluster_apart_from_its_letter() {
+    let plain = CharStyle { size: 20.0, ..CharStyle::default() };
+    // Each glyph's source byte and length, with `tracking` on the mark.
+    let clusters = |tracking: f64| {
+        let mut t = TextObject::point(Point::ZERO, "q", plain.clone());
+        t.runs.push(TextRun { text: "\u{301}".into(), style: CharStyle { tracking, ..plain.clone() }, ..t.runs[0].clone() });
+        layout(FontDb::global(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>()
+    };
+    assert_eq!(clusters(plain.tracking), [(0, 3), (0, 3)], "the bundled font sets the acute as a glyph of its own");
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    for tracking in [tight - 1.0, 10.0, loose + 1.0] {
+        assert_eq!(clusters(tracking), [(0, 1), (1, 2)], "tracking {tracking} on the mark");
+    }
 }

@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::host::PickRequest;
+use craft::i18n::{Measurement, Region};
 use craft::print::ui::{
     Destination, DriverControls, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintMode, PrintSection, PrintSheet, Printer, State,
 };
@@ -44,7 +45,8 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
-use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
+use vectorcraft_doc::Unit;
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, document_inks, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -73,7 +75,7 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSe
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
 static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0), Unit::Points).into_iter().flat_map(|s| s.params).collect()
 });
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
@@ -143,6 +145,8 @@ struct Open {
     image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
+    /// The document's inks while the preview is refused (`Null`: none to list).
+    refused_inks: Value,
     preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
@@ -162,6 +166,11 @@ struct Open {
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
     media: Vec<String>,
+    /// The unit the lengths show in, as the Units row beside Size last chose it ([`paper_unit`] when it opens).
+    unit: Unit,
+    /// The unit the Summary's lengths were last written in (`None`: not written yet). It falls behind `unit` while
+    /// another drawing is active, and the Summary is written again on the return to this one.
+    summary_unit: Option<Unit>,
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
@@ -174,7 +183,7 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The settings, output format, document identity and paths, external PPD state, and stroke trimming key of a cached preview.
+/// The settings, output format, document identity and paths, external PPD state, stroke trimming key and fonts of a cached preview.
 #[derive(PartialEq)]
 struct Stamp {
     settings: Value,
@@ -184,6 +193,8 @@ struct Stamp {
     path: Option<String>,
     links_from: Option<String>,
     trim: u64,
+    /// The fonts now, while a tool keeps the open document from being laid out in them.
+    fonts: Option<u64>,
 }
 type Preview = vectorcraft_engine::cmd::print::PreviewArtwork;
 type ShownPreview = Arc<Result<Preview, String>>;
@@ -614,7 +625,8 @@ fn start(
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
+    let unit = paper_unit(app);
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::lengths(app, unit), unit))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -630,6 +642,7 @@ fn start(
     for (key, on) in companions {
         hosted.set_field(key, on.into());
     }
+    hosted.set_field(UNITS, unit.label().to_string().into());
     // The name row is the dialog's own.
     if mode == PrintMode::PresetEditor {
         hosted.set_json_field(&ctx, "name", json!(name))?;
@@ -637,6 +650,8 @@ fn start(
     let id = dialogs.with(|h| h.open(hosted));
     app.print_dialog.open = Some(Open {
         id,
+        unit,
+        summary_unit: None,
         mode,
         document,
         preset,
@@ -648,6 +663,7 @@ fn start(
         marks_warning: false,
         image_warning: false,
         preview: None,
+        refused_inks: Value::Null,
         preview_art: Default::default(),
         links_checked: None,
         submission: None,
@@ -985,11 +1001,15 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         d.settings = s;
     }
     let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
-    if papers_changed || ppd_changed || (!media.is_empty() && !open.media.contains(&media)) {
+    // Another unit chosen beside Size: every length shows in it, with its own arrow step.
+    let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
+    let unit_changed = unit != open.unit;
+    open.unit = unit;
+    if papers_changed || ppd_changed || unit_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        let units = crate::canvas::rulers::general_lengths(app);
-        on(dialogs, |p| p.set_sections(sections(&lists, units)));
+        let units = crate::canvas::rulers::lengths(app, unit);
+        on(dialogs, |p| p.set_sections(sections(&lists, units, unit)));
         ctx.request_repaint();
     }
     let level2 = hold_level2(dialogs, open, &mut d.settings);
@@ -1140,23 +1160,44 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         }
         p.set_message(message.map(Into::into));
     });
-    if changed {
-        let inks = pv.as_ref().ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
-        let [pages, options, warnings] = summary_texts(pv, &d.settings, has_doc);
-        on(dialogs, |p| {
-            p.set_field("__summary.pages", pages.into());
-            p.set_field("__summary.options", options.into());
-            p.set_field("__summary.warnings", warnings.into());
-            p.set_field("__inks", FieldValue::Json(inks));
-            for (key, on) in bitmap_companions(&d.settings) {
-                p.set_field(key, on.into());
-            }
-        });
-    }
+    write_summary(ctx, dialogs, open, pv, &d.settings, has_doc, changed);
     let refreshed_ppd = ppd_changed || shown_ppd != open.ppd_stamp;
     let shown = if shown_linked || open.preview_art.watches_links() || refreshed_ppd { shown } else { Some(current.clone()) };
     finish_dialog(app, ctx, dialogs, open, d, (shown, current, links_changed), discovery_pending);
     true
+}
+
+/// Writes the Summary, the inks and the bitmap companions of the preview `pv` of `settings`, when the preview `changed`
+/// or the Summary's lengths are in another unit than the fields.
+fn write_summary(
+    ctx: &egui::Context,
+    dialogs: &WindowDialogs,
+    open: &mut Open,
+    pv: Result<&Value, &String>,
+    settings: &Value,
+    has_doc: bool,
+    changed: bool,
+) {
+    let unit_changed = open.summary_unit != Some(open.unit);
+    if !changed && !unit_changed {
+        return;
+    }
+    if unit_changed {
+        open.summary_unit = Some(open.unit);
+        // The dialog was drawn before this pass, so the next frame shows the new text.
+        ctx.request_repaint();
+    }
+    let inks = pv.map_or(&open.refused_inks, |v| &v["documentInks"]).clone();
+    let [pages, options, warnings] = summary_texts(pv, settings, has_doc, open.unit);
+    on(dialogs, |p| {
+        p.set_field("__summary.pages", pages.into());
+        p.set_field("__summary.options", options.into());
+        p.set_field("__summary.warnings", warnings.into());
+        p.set_field("__inks", FieldValue::Json(inks));
+        for (key, on) in bitmap_companions(settings) {
+            p.set_field(key, on.into());
+        }
+    });
 }
 
 fn finish_dialog(
@@ -1348,6 +1389,7 @@ fn load_preview(
 ) -> bool {
     let trim = trim_key();
     check_preview_links(app, open, now);
+    app.session.poll_fonts();
     let state = app.session.active();
     let stamp = Stamp {
         settings: settings.clone(),
@@ -1357,22 +1399,30 @@ fn load_preview(
         path: state.and_then(|state| state.path.clone()),
         links_from: state.and_then(|state| state.links_from.clone()),
         trim,
+        fonts: app.session.fonts_not_laid_out_in(),
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp)
         || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now))
         || open.preview_art.found_undecodable();
     if changed {
-        app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
         let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
-        let result =
-            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
+        let art = &mut open.preview_art;
+        let (result, refused_inks) = app.session.with_layout_now(|session| {
+            let result = with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(session, &params, art)).map_err(|e| e.to_string());
+            let refused_inks = match &result {
+                Ok(_) => Value::Null,
+                Err(_) => with_trim_inner_lobes(trim & 1 != 0, || document_inks(session, &params, art)).unwrap_or_default(),
+            };
+            (result, refused_inks)
+        });
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
         }
+        open.refused_inks = refused_inks;
         open.preview_failed = (has_ppd && result.is_err()).then_some(now);
         open.preview = Some((stamp, Arc::new(result)));
     }
@@ -1764,7 +1814,10 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
         None => None,
     };
-    let simulate = plate.is_none() && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
+    // In-RIP Separations print a page without a plate and don't use the Overprints option.
+    let simulate = plate.is_none()
+        && !separates(pv["settings"]["output"]["mode"].as_str())
+        && pv["settings"]["advanced"]["overprints"].as_str() == Some(PrintOverprints::Simulate.id());
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -1787,7 +1840,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         })
         .map(|marked| marked.sheet_image())
         .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
-    let unit = app.session.general_unit();
+    let unit = open.unit;
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
         [w, h] if (w - h).abs() < 1e-6 => format!("{}%", round2(*w)),
@@ -1896,6 +1949,10 @@ pub(super) fn art_image(
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    // Appearances throughout the document print without their template sublayers.
+    if let std::borrow::Cow::Owned(filtered) = doc.without_template_sublayers() {
+        doc = filtered;
+    }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
@@ -1935,9 +1992,58 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text)
 }
 
-/// A length stored in points and shown in `units` (the document's General unit).
-fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
-    Param::number(key, label, 0.0, 1.0, 2).length(units)
+/// The unit the dialog's lengths show in when it opens: [`paper_unit_of`] the document's General unit in the system's
+/// region. The Units row beside Size chooses another.
+pub(super) fn paper_unit(app: &VectorcraftApp) -> Unit {
+    paper_unit_of(app.session.general_unit(), Region::system().measurement)
+}
+
+/// The document's `general` unit when it is one paper is measured in. Paper isn't sold in points or pixels, so a
+/// document in those shows millimeters, or inches where the region measures in inches.
+pub(super) fn paper_unit_of(general: Unit, measurement: Measurement) -> Unit {
+    match (general, measurement) {
+        (Unit::Points | Unit::Pixels, Measurement::Metric) => Unit::Millimeters,
+        (Unit::Points | Unit::Pixels, Measurement::Us) => Unit::Inches,
+        _ => general,
+    }
+}
+
+/// A length stored in points and shown in `units`, whose arrows step by `step` in the shown unit ([`length_step`]).
+fn length(key: &str, label: &'static str, units: LengthUnits, step: f64) -> Param {
+    debug_assert!(LENGTHS.contains(&key), "{key} is a length the Summary shows in the dialog's unit");
+    Param::number(key, label, 0.0, step, 2).length(units)
+}
+
+/// The settings the dialog shows as lengths: stored in points, shown in its unit, in the fields and in the Summary.
+const LENGTHS: [&str; 14] = [
+    "width",
+    "height",
+    "placement.x",
+    "placement.y",
+    "tileOrigin.x",
+    "tileOrigin.y",
+    "overlap",
+    "gutter",
+    "margin",
+    "marks.offset",
+    "bleed.top",
+    "bleed.bottom",
+    "bleed.left",
+    "bleed.right",
+];
+
+/// The Units row beside Size: the unit the dialog's lengths show in. It is the dialog's own, not a print setting.
+const UNITS: &str = "__units";
+
+/// One arrow press in a length shown in `unit`, in that unit: a millimeter in the metric units, a sixteenth of an
+/// inch in the inch-based ones, and a point in points, picas and pixels, as one press added before.
+pub(super) fn length_step(unit: Unit) -> f64 {
+    let points = match unit {
+        Unit::Inches | Unit::FeetInches | Unit::Feet | Unit::Yards => 72.0 / 16.0,
+        Unit::Millimeters | Unit::Centimeters | Unit::Meters | Unit::Q | Unit::Ha => 72.0 / 25.4,
+        Unit::Points | Unit::Picas | Unit::Pixels => 1.0,
+    };
+    unit.from_pt(points)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -1951,9 +2057,14 @@ const BITMAP_ON: &str = "__bitmap.on";
 /// Set by the pump while `advanced.bitmapResolution` is 0: the note on the raster effects resolution shows.
 const BITMAP_AT_DOCUMENT: &str = "__bitmap.atDocument";
 
+/// Whether output mode `mode` separates into inks ([`OutputMode::separates`]).
+fn separates(mode: Option<&str>) -> bool {
+    OutputMode::separating_ids().any(|id| Some(id) == mode)
+}
+
 /// The values of [`BITMAP_ON`] and [`BITMAP_AT_DOCUMENT`] for the print settings `settings`.
 fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
-    let composite = settings["output"]["mode"].as_str() != Some(OutputMode::Separations.id());
+    let composite = !separates(settings["output"]["mode"].as_str());
     let on = composite && settings["advanced"]["printAsBitmap"].as_bool() == Some(true);
     // 0, the default, leaves the resolution to the document.
     let at_document = settings["advanced"]["bitmapResolution"].as_f64().is_none_or(|ppi| ppi == 0.0);
@@ -1978,12 +2089,13 @@ fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
 }
 
-/// The sections of the dialog, with the rows of each; its lengths show in `units`.
-fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
+/// The sections of the dialog, with the rows of each; its lengths show in `units`, the lengths of `unit`.
+fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> {
+    let step = length_step(unit);
+    let unit_choices = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect();
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
-    let separations = OutputMode::Separations.id();
-    let composite: Vec<&str> = OutputMode::IDS.iter().copied().filter(|i| *i != separations).collect();
+    let composite = [OutputMode::Composite.id()];
     let scaling_on: Vec<&str> = tiles.iter().copied().chain([PrintScaling::Custom.id()]).collect();
     let counts: Vec<i64> = (2..=i64::from(vectorcraft_pdf::MAX_COPIES)).collect();
     let media = if lists.media.is_empty() { own_media() } else { lists.media.clone() };
@@ -2015,8 +2127,10 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         Param::custom("__ppd.note", "", move |ui, _, _| Text::new(ppd_note.clone()).shade(Shade::Muted).show(ui)).shown(lists.ppd.is_some()),
         Param::new("ppd.pageSize", tl!("Size:"), ParamKind::choice(ppd_sizes.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(ppd),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(!ppd),
-        length("width", tl!("Width:"), units).enabled_when("media", "custom").shown(!ppd),
-        length("height", tl!("Height:"), units).enabled_when("media", "custom").shown(!ppd),
+        // Paper is measured in millimeters or inches; someone who works in points can show them here.
+        Param::new(UNITS, tl!("Units:"), ParamKind::choice(unit_choices, None)),
+        length("width", tl!("Width:"), units, step).enabled_when("media", "custom").shown(!ppd),
+        length("height", tl!("Height:"), units, step).enabled_when("media", "custom").shown(!ppd),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -2035,11 +2149,11 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units, step).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units, step).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units, step).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units, step).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -2085,19 +2199,19 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units, step).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
         flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
-        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
+        length("gutter", tl!("Gutter:"), units, step).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed(units);
+    let marks = marks_and_bleed(units, step);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
         pick::<PrintImage>("output.image", tl!("Image:")),
-        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when("output.mode", separations),
-        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when("output.mode", separations),
+        flag("output.spotsToProcess", tl!("Convert All Spot Colors to Process")).enabled_when_in("output.mode", OutputMode::separating_ids()),
+        flag("output.overprintBlack", tl!("Overprint Black")).enabled_when_in("output.mode", OutputMode::separating_ids()),
         Param::section(tl!("Document Ink Options")),
         Param::custom("output.inks", "", ink_table),
     ];
@@ -2124,18 +2238,18 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         .collect();
     let color = vec![
         Param::new("color.profile", tl!("Printer profile:"), ParamKind::choice(profiles, None)),
-        note("profileNote", tl!("Composite colours are converted to it; separations separate with it when it is a CMYK profile.")),
+        note("profileNote", tl!("Composite colors are converted to it; separations separate with it when it is a CMYK profile.")),
         Param::new("color.intent", tl!("Rendering intent:"), ParamKind::choice(intents, None)),
-        note("intentNote", tl!("How colours outside the press's gamut are separated.")),
+        note("intentNote", tl!("How colors outside the press's gamut are separated.")),
         flag("color.preserveNumbers", tl!("Preserve CMYK Numbers")),
-        note("preserveNote", tl!("CMYK colours print with their own values; off, they go through the colour settings too.")),
+        note("preserveNote", tl!("CMYK colors print with their own values; off, they go through the color settings too.")),
     ];
     let flatteners: Vec<(String, _)> = std::iter::once((String::new(), tl!(KEEP_TRANSPARENCY).into()))
         .chain(lists.flatteners.iter().map(|p| (p.clone(), p.clone().into())))
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:"), units),
+        length("margin", tl!("Unprintable margin:"), units, step),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed."))
             .shown(!ppd),
         note(
@@ -2143,7 +2257,7 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             tl!("The PPD's imageable area sets the unprintable edges. The margin applies to a PPD page size without an imageable area."),
         )
         .shown(ppd),
-        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
+        flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite),
         Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
             .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
             .unit(UnitKind::PixelsPerInch)
@@ -2191,8 +2305,8 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         .collect()
 }
 
-/// The Marks and Bleed rows, their lengths shown in `units`: no link between the bleed sides.
-fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
+/// The Marks and Bleed rows, their lengths shown in `units` and stepped by `step`: no link between the bleed sides.
+fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -2203,24 +2317,25 @@ fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:"), units),
+        length("marks.offset", tl!("Offset:"), units, step),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units, step).enabled_when("bleed.useDocument", false),
     ]
 }
 
-/// The Document Ink table: every ink of the document (the pump writes them into `__inks` from the preview), the spot
-/// inks printing as process included. Nothing but a note unless the output is separations and there are inks.
+/// The Document Ink table: every ink of the document (the pump writes them into `__inks`, also while the preview is
+/// refused), the spot inks printing as process included. Nothing but a note unless the output separates into inks and
+/// there are some.
 fn ink_table(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
     let inks = match fields.get("__inks") {
         Some(FieldValue::Json(v)) => v.as_array().cloned().unwrap_or_default(),
         _ => Vec::new(),
     };
-    if fields.text("output.mode") != Some(OutputMode::Separations.id()) || inks.is_empty() {
+    if !separates(fields.text("output.mode")) || inks.is_empty() {
         return Text::new(tl!("Separations list the document's inks here: one page per ink that prints.")).shade(Shade::Muted).show(ui);
     }
     let all_spots = fields.bool("output.spotsToProcess") == Some(true);
@@ -2397,12 +2512,15 @@ pub(super) fn labelled(changed: &mut [Value]) {
     }
 }
 
-/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value".
-pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
+/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value". A length, stored
+/// in points, shows in `unit` as the dialog's fields do.
+pub(super) fn changed_lines(changed: &[Value], unit: Unit) -> Vec<String> {
     changed
         .iter()
         .map(|c| {
+            let length = c["option"].as_str().is_some_and(|o| LENGTHS.contains(&o));
             let value = match &c["value"] {
+                Value::Number(n) if length => n.as_f64().map_or_else(|| n.to_string(), |pt| unit.format(pt)),
                 Value::Bool(b) => if *b { tl!("On") } else { tl!("Off") }.to_string(),
                 Value::String(s) => s.clone(),
                 Value::Object(m) => m.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
@@ -2414,7 +2532,7 @@ pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
 }
 
 /// The Summary's pages, options and warnings texts for the preview `pv` of `settings`.
-fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -> [String; 3] {
+fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool, unit: Unit) -> [String; 3] {
     let lang = crate::i18n::current();
     let warn = |w: &str| format!("⚠ {}", crate::i18n::message(lang, w));
     let pages = match pv {
@@ -2430,7 +2548,7 @@ fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -
     vectorcraft_engine::cmd::fileio::pdf::changed("", settings, &DEFAULTS, &mut changed);
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
-    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed).join("\n") };
+    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed, unit).join("\n") };
     let warnings = match pv {
         Ok(v) => {
             let lines: Vec<String> = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(warn).collect();
@@ -3219,6 +3337,49 @@ mod plate_cache_tests {
         assert!(image.contains_rect(egui_rect(&off_paper)), "the image retains the off-paper part of the copy while it moves");
         assert!(paint.size.iter().all(|side| *side <= ART_PX as usize), "the copy grid never exceeds the preview resolution");
         assert_eq!(paint.pixels.first(), Some(&egui::Color32::RED), "the off-paper corner retains its source pixels");
+    }
+
+    /// The art the dialog prepares is what prints. While the Dimension tool waits for its second
+    /// point, it is made from the type laid out in the fonts now, and the open document stays.
+    #[test]
+    fn the_prepared_art_has_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+        use vectorcraft_doc::{Document, NodeId, NodeKind, TextKind};
+        use vectorcraft_engine::ViewInfo;
+        use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+        let height = |doc: &Document, id: NodeId| {
+            let Some(NodeKind::Text(text)) = doc.node(id).map(|node| &node.kind) else { panic!("no type object {id:?}") };
+            let TextKind::Area { frame } = &text.kind else { panic!("{id:?} is not area type") };
+            frame.bounds().unwrap().height()
+        };
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+        let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+        let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+        let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+        let laid_out = height(&app.session.doc().unwrap().doc, id);
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let view = ViewInfo::default();
+        app.session.select_tool("dimension", view).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+        }
+        assert!(app.session.tool_busy(), "the first point waits for the second");
+        // A frame as other fonts sized it.
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+            && let TextKind::Area { frame } = &mut text.kind
+        {
+            *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&DRect::new(0.0, 0.0, 170.0, 500.0), 0.1));
+        }
+        doc.type_measured.set(0);
+        let shown = app.session.doc().unwrap().doc.clone();
+        assert_ne!(height(&shown, id), laid_out);
+        dialog_preview(&mut app, &mut open, &json!({}));
+        let preview = open.preview.as_ref().unwrap().1.clone();
+        let (_, art) = preview.as_ref().as_ref().unwrap();
+        assert!((height(art, id) - laid_out).abs() < 0.01, "the sheet has the frame the other fonts sized: {}", height(art, id));
+        assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &shown), "the open document was replaced");
     }
 
     #[test]

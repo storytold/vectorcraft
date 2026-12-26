@@ -8,7 +8,7 @@ this file describes what is committed. Day-to-day rules (clean-room, never crash
 
 ## Shape
 
-On 2026-12-22, the workspace contains 27 crate manifests under `crates/`, six app manifests under `apps/` and `xtask`. The same engine runs the desktop app, browser build (WASM), headless CLI and MCP server. The additional app packages provide plug-in worker and system preview or thumbnail integration.
+On 2026-12-22, the workspace contains 28 crate manifests under `crates/`, six app manifests under `apps/` and `xtask`. The same engine runs the desktop app, browser build (WASM), headless CLI and MCP server. The additional app packages provide plug-in worker and system preview or thumbnail integration.
 
 ## Layers
 
@@ -24,7 +24,7 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 | L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
 | L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O, the panic guard |
-| L6 | `ui-egui`, `mcp` | the egui front end (menus, panels, dialogs, canvas, i18n); the MCP server (JSON-RPC over stdio) |
+| L6 | `ui-egui`, `mcp`, `overlay-gpu` | the egui front end (menus, panels, dialogs, canvas, i18n); the MCP server (JSON-RPC over stdio); the wgpu drawing that inverts the colors under selected text |
 | Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
 `testkit` holds test helpers (fixtures, generators, render comparison) and is only a dev-dependency.

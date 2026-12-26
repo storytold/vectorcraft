@@ -156,6 +156,45 @@ fn editing_the_parameters_draws_the_art_again_as_one_undo_step() {
     assert_eq!(art(&s, id), ["Small"]);
 }
 
+/// A 3D effect in a generator's art takes a graphic of a symbol the document has, when the art is
+/// made and when it is drawn again; one that names a symbol it lacks makes nothing. Art that has
+/// the graphic is drawn again with it after the symbol is renamed or deleted.
+#[test]
+fn generated_3d_graphics_name_symbols_of_the_document() {
+    let mut s = Session::new();
+    let mut solid: Value = serde_json::from_str(SMALL).unwrap();
+    solid["objects"][0]["effects"] = json!([{"id": "threeD.extrude", "params": {"graphics": [{"symbol": "Mark"}]}}]);
+    let src = tpl::when_given_else(&tpl::generator("test.gen.graphics", PARAMS), Given::Params, r#""size":20"#, &solid.to_string(), SMALL);
+    install(&mut s, &src, false);
+    let id = generated(&mut s, "test.gen.graphics");
+    let before = s.doc().unwrap().doc.clone();
+    for (command, p) in [
+        ("plugin.generate", json!({"id": "test.gen.graphics", "params": {"size": 20}})),
+        ("plugin.editGenerated", json!({"id": id, "params": {"size": 20}})),
+    ] {
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Mark`"), "{command}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+    let mark = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 10, "height": 10})).unwrap();
+    s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [mark["id"]]})).unwrap();
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20}})).unwrap();
+    let symbol = |s: &Session| node(s, id).children().unwrap()[0].appearance.effects[0].params["graphics"][0]["symbol"].clone();
+    assert_eq!(symbol(&s), "Mark");
+    // Renaming the symbol renames it in the art, and the generator still gives "Mark".
+    s.execute("symbol.options", &json!({"name": "Mark", "newName": "Logo"})).unwrap();
+    assert_eq!(symbol(&s), "Logo");
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20, "label": "c"}})).unwrap();
+    assert_eq!(symbol(&s), "Mark");
+    s.edit("Set up", |d, _| {
+        d.symbols.clear();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20, "label": "b"}})).unwrap();
+    assert_eq!(symbol(&s), "Mark");
+}
+
 /// A generator's art: a line with a 2 pt stroke.
 const STROKED: &str = r#"{"objects":[{"type":"path","name":"Stroked","path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[10,0]}]}]},"strokes":[{"paint":{"type":"solid","color":{"model":"rgb","r":0,"g":0,"b":0}},"width":2}]}]}"#;
 
@@ -195,6 +234,106 @@ fn drawing_again_keeps_the_stroke_weights_a_scale_gave_the_art() {
     let id = the_generated(&s);
     s.execute("plugin.editGenerated", &json!({"id": id, "params": {"label": "d"}})).unwrap();
     assert_eq!(stroke_widths(&s, id), [4.0]);
+}
+
+/// With Transform Objects off, generated art without a pattern keeps a transform of the tiles for
+/// the art drawn next, so each one is an undo step, a nudge's too.
+#[test]
+fn a_transform_of_the_tiles_alone_stays_with_generated_art_without_a_pattern() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.tileless", PARAMS), STROKED), false);
+    let id = generated(&mut s, "test.gen.tileless");
+    let kept = |s: &Session| node(s, id).extras().generated.as_ref().unwrap().pattern_transform.as_coeffs();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    for (cmd, p) in [
+        ("object.move", json!({"dx": 5, "dy": 0})),
+        ("object.nudge", json!({"dx": 1, "dy": 0})),
+        ("object.scale", json!({"sx": 200})),
+        ("object.transformEach", json!({"moveH": 10})),
+    ] {
+        let mut p = p;
+        (p["objects"], p["patterns"]) = (json!(false), json!(false));
+        let (was, start) = (kept(&s), steps(&s));
+        s.execute(cmd, &p).unwrap();
+        assert_eq!((kept(&s), steps(&s)), (was, start), "{cmd}: neither transforms");
+        p["patterns"] = json!(true);
+        s.execute(cmd, &p).unwrap();
+        assert_ne!(kept(&s), was, "{cmd}");
+        assert_eq!(steps(&s), start + 1, "{cmd}");
+    }
+    // The journal holds the preference a nudge followed.
+    for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": on})).unwrap();
+        let start = steps(&s);
+        s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "objects": false})).unwrap();
+        assert_eq!(steps(&s), start + usize::from(on));
+        let (cmd, p) = s.journal.last().unwrap();
+        assert_eq!((cmd.as_str(), &p["patterns"]), ("object.nudge", &json!(on)));
+    }
+}
+
+/// A generator's art: a 10 pt square filled with pattern "Tiles", its tiles moved by (3, 4).
+const PATTERNED: &str = r#"{"objects":[{"type":"path","name":"Patterned","path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[10,0]},{"p":[10,10]},{"p":[0,10]}]}]},"fills":[{"type":"pattern","pattern":"Tiles","xf":[1,0,0,1,3,4]}]}]}"#;
+
+/// `pattern.transform` moves the tiles of generated art, and the art drawn again keeps the move.
+#[test]
+fn drawing_again_keeps_the_place_pattern_transform_gave_the_tiles() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.tiles", PARAMS), PATTERNED), false);
+    s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
+    s.execute("object.pattern.make", &json!({"ids": [square["id"]], "name": "Tiles", "edit": false})).unwrap();
+    let id = s.execute("plugin.generate", &json!({"id": "test.gen.tiles"})).unwrap()["id"].as_u64().unwrap();
+    let tiles = |s: &Session| {
+        let n = node(s, id);
+        let vectorcraft_color::Paint::Pattern { xf, .. } = n.children().unwrap()[0].appearance.fill_paint() else { panic!("not a pattern") };
+        xf.as_coeffs()
+    };
+    assert_eq!(tiles(&s), [1.0, 0.0, 0.0, 1.0, 3.0, 4.0]);
+    s.execute("pattern.transform", &json!({"ids": [id], "matrix": [2, 0, 0, 2, 5, 7]})).unwrap();
+    assert_eq!(tiles(&s), [2.0, 0.0, 0.0, 2.0, 11.0, 15.0]);
+    let r = s.execute("plugin.editGenerated", &json!({"id": id, "params": {"label": "b"}})).unwrap();
+    assert_eq!(r["changed"], json!(true));
+    assert_eq!(tiles(&s), [2.0, 0.0, 0.0, 2.0, 11.0, 15.0]);
+}
+
+/// `pattern.transform` of generated art without a pattern keeps the transform for the art drawn next,
+/// as one undo step, and the identity matrix records none.
+#[test]
+fn a_pattern_transform_of_generated_art_without_a_pattern_is_one_undo_step() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.untiled", PARAMS), STROKED), false);
+    let id = generated(&mut s, "test.gen.untiled");
+    let kept = |s: &Session| node(s, id).extras().generated.as_ref().unwrap().pattern_transform.as_coeffs();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let start = steps(&s);
+    for (matrix, added) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0), ([2.0, 0.0, 0.0, 2.0, 5.0, 7.0], 1)] {
+        let r = s.execute("pattern.transform", &json!({"ids": [id], "matrix": matrix})).unwrap();
+        assert_eq!(r["count"], json!(0));
+        assert_eq!((kept(&s), steps(&s)), (matrix, start + added));
+    }
+}
+
+/// A `pattern.transform` that would give the transform generated art keeps a number too large to
+/// store is refused, so the art saved and opened again can still be drawn again.
+#[test]
+fn a_pattern_transform_too_large_to_store_leaves_generated_art_redrawable() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.huge", PARAMS), STROKED), false);
+    let id = generated(&mut s, "test.gen.huge");
+    let kept = |s: &Session, id: u64| node(s, id).extras().generated.as_ref().unwrap().pattern_transform.as_coeffs();
+    let huge = json!({"ids": [id], "matrix": [1e200, 0, 0, 1e200, 0, 0]});
+    s.execute("pattern.transform", &huge).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    let e = s.execute("pattern.transform", &huge).unwrap_err().to_string();
+    assert!(e.contains("coordinates out of range"), "{e}");
+    assert_eq!((kept(&s, id), s.doc().unwrap().history.undo.len()), ([1e200, 0.0, 0.0, 1e200, 0.0, 0.0], steps));
+    reopen(&mut s);
+    let id = the_generated(&s);
+    assert_eq!(s.execute("plugin.generatedInfo", &json!({"id": id})).unwrap()["state"], json!("intact"));
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"label": "b"}})).unwrap();
+    assert_eq!(kept(&s, id), [1e200, 0.0, 0.0, 1e200, 0.0, 0.0]);
 }
 
 #[test]

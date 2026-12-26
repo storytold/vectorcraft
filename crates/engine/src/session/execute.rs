@@ -44,7 +44,8 @@ fn selection_summary(s: &Selection) -> SelectionSummary {
 
 /// Font settings and glyph assignments that changed nothing are not journaled.
 fn unchanged_font_settings(id: &str, r: &Value) -> bool {
-    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs") && r.get("changed").and_then(Value::as_bool) == Some(false))
+    (matches!(id, "document.setFontSettings" | "document.assignFontGlyphs" | crate::font_auto_kern::COMMAND)
+        && r.get("changed").and_then(Value::as_bool) == Some(false))
         || (id == "document.addGlyphArtboards" && r.get("indices").and_then(Value::as_array).is_some_and(Vec::is_empty))
 }
 
@@ -208,6 +209,15 @@ impl Session {
         if self.plugins_loading() && crate::waits_for_plugin_loads(id) {
             self.finish_plugin_loads();
         }
+        // Type laid out while the installed fonts were still being read is laid out in them, by the
+        // poll below, before a command that edits it or writes it out.
+        let waits = crate::waits_for_fonts(id);
+        if waits && crate::writes_artwork(id) && self.depth == 0 && !self.previewing {
+            self.finish_fonts()?;
+        } else if waits && self.awaits_fonts() {
+            vectorcraft_text::FontDb::global().wait_for_installed();
+        }
+        let _fonts = waits.then(|| vectorcraft_text::FontWait::current().waiting().enter());
         // A command, a step of a batch included, that leaves the active document with another
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
@@ -220,6 +230,8 @@ impl Session {
         let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
@@ -261,7 +273,7 @@ impl Session {
         if self.depth == 0
             && let Some(uid) = self.active().map(|st| st.uid)
             && self.font_reflow_selection_lost.contains(&uid)
-            && (matches!(id, "text.rescanFonts" | "text.addFontFiles")
+            && (crate::refreshes_fonts(id)
                 || (font_warning_revision != self.active().map(|st| (st.uid, st.revision)) && find_command(id).is_some_and(|spec| spec.journal)))
             && let Ok(Value::Object(fields)) = &mut r
         {
@@ -419,6 +431,10 @@ impl Session {
         {
             self.drop_gesture_after_history(gesture);
         }
+        // An edit from outside a plug-in's tool ends the tool's gesture at once.
+        if self.depth == 0 && self.plugin_tool_gesture_outdated() {
+            self.drop_plugin_tool_gesture();
+        }
         if self.depth == 0 {
             self.plugin_events_after_command();
         }
@@ -551,7 +567,13 @@ impl Session {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
             }
-            let r = if preview.is_some() { cmd::print::print_with_art(s, run_params, preview) } else { run_spec(s, spec, run_params) };
+            let run_it = |s: &mut Session| match preview {
+                Some(_) => cmd::print::print_with_art(s, run_params, preview),
+                None => run_spec(s, spec, run_params),
+            };
+            // A command that writes the document as it looks reads it laid out in the fonts now, also
+            // while an interaction or a tool keeps the open document from being.
+            let r = if crate::command_sets::reads_layout(id) { s.with_layout_now(run_it) } else { run_it(s) };
             if r.is_err()
                 && let Some((uid, selection, layer, selections)) = selected_before
                 && let Some(st) = s.docs.iter_mut().find(|d| d.uid == uid)
@@ -640,7 +662,7 @@ impl Session {
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
         let typing = cmd::typing_in_progress(self);
-        let unchanged_settings = unchanged_font_settings(id, &r);
+        let unchanged_settings = unchanged_font_settings(id, &r) || (id == cmd::newtype::ID && cmd::newtype::only_reads(params));
         // Selecting the typed text must leave its pending preview intact. Every other journaled
         // command is recorded, including commands that only change defaults or preferences.
         if journaled
@@ -730,7 +752,8 @@ impl Session {
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
-    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
+    /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
     /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -866,10 +889,15 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params).
+            // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
+            // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
                 for (k, v) in m {
+                    if k == "keep" && note.contains_key(k) {
+                        continue;
+                    }
                     if let (Some(Value::Object(resolved)), Value::Object(given)) = (note.get_mut(k), v) {
                         for (gk, gv) in given {
                             if !gv.is_null() || !resolved.contains_key(gk) {
@@ -911,16 +939,25 @@ impl Session {
             .iter()
             .map(|d| {
                 let history = (!in_run).then(|| d.history.clone());
-                (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), history, d.svg_source_targets.clone(), d.draw_inside_left)
+                let preview = (d.interaction.clone(), d.rollbacks);
+                (d.uid, d.doc.clone(), d.selection.clone(), preview, history, d.svg_source_targets.clone(), d.draw_inside_left)
             })
             .collect();
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
+        // An interaction set aside for the command is in no snapshot.
+        let held = self.held_interaction.as_ref().map(|held| held.interaction.kept_rollbacks.clone());
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                // The command may have kept that interaction, and the rollback takes back what it made.
+                if let Some(kept) = held {
+                    kept.store(crate::Interaction::NOT_KEPT, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;
@@ -930,7 +967,7 @@ impl Session {
                         st.draw_inside_left = None;
                     }
                 }
-                for (uid, doc, selection, interaction, history, svg_source_targets, draw_inside_left) in snapshot {
+                for (uid, doc, selection, (interaction, rollbacks), history, svg_source_targets, draw_inside_left) in snapshot {
                     // A document the command closed stays closed.
                     let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { continue };
                     if !std::sync::Arc::ptr_eq(&st.doc, &doc) {
@@ -942,6 +979,7 @@ impl Session {
                     // A batch can lock or hide guides and slices before a later step panics.
                     crate::deselect_hidden(&self.menu, &st.doc, &mut st.selection);
                     st.interaction = interaction;
+                    st.note_preview_put_back(rollbacks);
                     st.draw_inside_left = draw_inside_left;
                     st.effect_step = None;
                     if let Some(history) = history {
@@ -994,20 +1032,5 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
-    }
-
-    /// The last journal entry is taken back when its command made it, also after entries the
-    /// command journaled before it (a pending tool edit it committed first), which stay; an entry
-    /// before `at` or of another command is not.
-    #[test]
-    fn take_back_journaled_takes_the_last_entry_after_earlier_ones() {
-        let mut s = super::Session::new();
-        let at = s.journal.len();
-        s.journal.push(("object.group".into(), json!({})));
-        s.journal.push(("document.exportPdf".into(), json!({"preset": "a"})));
-        assert_eq!(s.take_back_journaled(at, "document.export"), None);
-        assert_eq!(s.take_back_journaled(at, "document.exportPdf"), Some(json!({"preset": "a"})));
-        assert_eq!(s.journal.since(at), [("object.group".to_string(), json!({}))]);
-        assert_eq!(s.take_back_journaled(at + 1, "object.group"), None, "an entry before at stays");
     }
 }

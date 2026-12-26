@@ -42,7 +42,11 @@ struct Mode {
 const MODES: [Mode; 4] = [
     Mode { id: "gray", label: "Grayscale", channels: &[("gray", "Black")] },
     Mode { id: "rgb", label: "RGB", channels: &[("r", "Red"), ("g", "Green"), ("b", "Blue")] },
-    Mode { id: "cmyk", label: "CMYK", channels: &[("c", "Cyan"), ("m", "Magenta"), ("y", "Yellow"), ("k", "Black")] },
+    Mode {
+        id: "cmyk",
+        label: "CMYK",
+        channels: &[("c", tl_later!("Cyan")), ("m", tl_later!("Magenta")), ("y", tl_later!("Yellow")), ("k", "Black")],
+    },
     Mode { id: "global", label: "Global", channels: &[("tint", "Tint")] },
 ];
 
@@ -504,8 +508,9 @@ mod tests {
         confirm(&mut app, &ctx);
         assert!(!app.session.in_interaction());
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
-        // #808080 holds less than 50% black, so taking 50% away leaves none.
-        assert_eq!(fill_hex(&app, id), "#ffffff");
+        // The CMYK profile gives #808080 less than 50% black next to its other inks, so taking 50% black away
+        // leaves the gray of those inks.
+        assert_eq!(fill_hex(&app, id), "#8a8a8a");
     }
 
     /// The channel labels share one column: in each mode the sliders start at one x and end at one x, whatever the

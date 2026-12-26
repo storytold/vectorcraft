@@ -8,11 +8,16 @@ pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
 }
 
 /// Deselect the ruler guides and the paths made into guides: while View → Guides → Lock Guides is
-/// on, they can't be selected (#1534), whatever selects them. → whether any was selected.
+/// on, they can't be selected (#1534), whatever selects them. A targeted layer stays targeted, as it
+/// does with locked objects in it. → whether any was selected.
 pub(crate) fn deselect_guides(d: &Document, sel: &mut Selection) -> bool {
     let paths: Vec<NodeId> = sel.objects.iter().copied().filter(|id| is_guide_path(d, *id)).collect();
     let any = !paths.is_empty() || !sel.guides.is_empty();
+    let layer = sel.target.filter(|t| d.node(*t).is_some_and(vectorcraft_doc::Node::is_layer));
     sel.remove_all(paths);
+    if layer.is_some() {
+        sel.target = layer;
+    }
     sel.guides.clear();
     sel.key_guide = None;
     // A key object kept only for the guides to line up on goes with them.

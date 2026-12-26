@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
 use std::sync::Arc;
 
+use craft::artcraft_account::{AccountConfig, ArtCraftAccount};
+use craft::artcraft_ui::Installation;
 use craft::dialogs::ShowHook;
 use craft::dialogs::service::{ExtensionPolicy, FilePanels, FileService};
 use craft::host::Wake;
 use craft::platform::clipboard::ClipboardBackend;
+use craft::suite_account::paths;
 use craft::ui::runtime::pen::PenSource;
+use vectorcraft_ui_egui::artcraft_account::{ArtCraftHost, SharedStore};
 use vectorcraft_ui_egui::hang_beacon::{Activity, BEACON, Beacon};
 
 #[cfg(target_os = "macos")]
@@ -632,15 +635,23 @@ fn route_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: i
 /// session's picks chose, so a pick of this one starts where that ended.
 pub(crate) fn file_service(wake: Wake, folders: HashMap<String, PathBuf>) -> (FileService, FilePanels) {
     let (service, panels) = FileService::new(wake);
-    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(marking_dialogs(&BEACON));
+    let hook = marking_dialogs(&BEACON, showing_dialog_on(std::env::consts::OS));
+    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(hook);
     (service.with_last_folders(folders), panels)
 }
 
-/// A hook that marks `beacon` as in a dialog while the dialog shows: it waits for the user, so the
-/// hang report (`hang_watch`) doesn't take the wait for a stall. Making the dialog stays timed.
-fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
+/// What the interface thread does during a dialog's show on `os` ([`std::env::consts::OS`]). On
+/// macOS the show makes the panel and begins it, then returns before the user answers, so all of it
+/// is timed. Elsewhere a show may last until the user answers.
+fn showing_dialog_on(os: &str) -> Activity {
+    if os == "macos" { Activity::DialogOpening } else { Activity::Dialog }
+}
+
+/// A hook that marks `beacon` as in `showing` ([`showing_dialog_on`]) during a dialog's show, for
+/// the hang report (`hang_watch`).
+fn marking_dialogs(beacon: &'static Beacon, showing: Activity) -> ShowHook {
     Box::new(move |show: &mut dyn FnMut()| {
-        let _mark = beacon.activity(Activity::Dialog);
+        let _mark = beacon.activity(showing);
         show();
     })
 }
@@ -648,7 +659,7 @@ fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
 /// Starts the host's tablet reader for `window`: the pen source it writes the pen's pressure and end
 /// into. XInput2 under X11 and XWayland, the compositor's tablet v2 protocol on native Wayland
 /// with a pen attached ([`crate::tablet::wayland_reader_wanted`]), AppKit's events on macOS, the
-/// pen's pointer messages on Windows; other windows read the pen from touch events only (`None`).
+/// pen's pointer messages on Windows (and the driver's Wintab interface, [`super::windows_tablet`]); other windows read the pen from touch events only (`None`).
 /// For a native Wayland window it also returns the reader, which the host starts once the runtime
 /// is installed ([`WaylandPenStart::start`]).
 pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPenStart>) {
@@ -685,13 +696,36 @@ pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPe
 
 #[cfg(test)]
 #[test]
-fn a_dialog_is_marked_while_it_shows_and_not_after() {
-    let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
-    let mut hook = marking_dialogs(beacon);
-    let mut showing = None;
-    hook(&mut || showing = Some(beacon.sample().activity));
-    assert_eq!(showing, Some(Activity::Dialog), "a dialog waiting for the user is not a stall");
-    assert_eq!(beacon.sample().activity, Activity::None, "the mark ends with the dialog");
+fn a_dialog_that_is_slow_to_open_is_a_stall_on_macos_and_a_wait_for_the_user_elsewhere() {
+    use super::hang_watch::{Event, STALL, Watch};
+    use std::time::Duration;
+    use vectorcraft_ui_egui::hang_beacon::Stage;
+
+    // What the watch finds during a show on `os` that lasts STALL, and the activity it reads then.
+    let slow_show = |os: &str| {
+        let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
+        beacon.enter(Stage::Interface);
+        let mut watch = Watch::new(STALL);
+        let mut hook = marking_dialogs(beacon, showing_dialog_on(os));
+        let mut found = None;
+        hook(&mut || {
+            assert_eq!(watch.check(Duration::ZERO, beacon.sample()), None, "{os}: the show has just begun");
+            found = Some((watch.check(STALL, beacon.sample()), beacon.sample().activity));
+        });
+        assert_eq!(beacon.sample().activity, Activity::None, "{os}: the mark ends with the show");
+        // The frame ends with the dialog open, and the window waits for the user.
+        beacon.enter(Stage::Idle);
+        watch.check(STALL * 2, beacon.sample());
+        assert_eq!(watch.check(STALL * 4, beacon.sample()), None, "{os}: an open dialog that waits for the user");
+        found
+    };
+    let (stall, activity) = slow_show("macos").unwrap();
+    assert_eq!(stall, Some(Event::Stalled(STALL)), "the system does not finish opening the panel");
+    let opening = activity.describe().unwrap();
+    assert!(opening.contains("opening") && !opening.contains("user"), "the report says the dialog is opening: {opening}");
+    for os in ["windows", "linux"] {
+        assert_eq!(slow_show(os), Some((None, Activity::Dialog)), "{os}: the show may be waiting for the user");
+    }
 }
 
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
@@ -889,6 +923,8 @@ pub(crate) fn services(window: Parent) -> Services {
         clipboard: Some(Box::new(vectorcraft_ui_egui::hang_beacon::Marked(clipboard::system_clipboard(window)))),
         #[cfg(windows)]
         clipboard_read_later: Some(Box::new(clipboard::prepare_paste)),
+        #[cfg(windows)]
+        clipboard_check: Some(Box::new(clipboard::check_clipboard)),
         #[cfg(target_os = "macos")]
         clipboard_changes: Some(Box::new(clipboard::change_count)),
         // Linux checks whether Paste has something to take on a background thread: an X11 clipboard
@@ -924,12 +960,112 @@ pub(crate) fn services(window: Parent) -> Services {
         open_in_application: Some(Box::new(open_in_application)),
         // File → Print: the system's printers and print queue.
         print: Some(Box::new(print)),
-        // The tablet driver's Wintab context, which reads an airbrush pen's finger wheel, opens
-        // only while the active tool uses the wheel.
+        // The tablet driver's Wintab contexts, which read an airbrush pen's finger wheel beside
+        // Windows Ink and a whole pen without it, open only while the active tool uses them.
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        stylus_wheel: Some(Box::new(super::windows_wintab::set_wheel_used)),
+        pen_use: Some(Box::new(|used| {
+            super::windows_wintab::set_wheel_used(used.wheel);
+            super::windows_tablet::set_used(used.pen);
+        })),
         ..Default::default()
     }
+}
+
+/// Preferences › ArtCraft Account: the account service and the sign-in the Craft apps on this computer share. Makes no
+/// request and does not open the password storage. The error [`open_link`] gives names the address, which for the
+/// approval page is a secret, so it is dropped. `None` in a Flatpak: its sandbox does not reach the password storage, so
+/// no sign-in could be kept.
+pub(crate) fn artcraft() -> Option<ArtCraftHost> {
+    if std::path::Path::new("/.flatpak-info").exists() {
+        return None;
+    }
+    let account = match ArtCraftAccount::new(AccountConfig::default()) {
+        Ok(account) => account,
+        Err(error) => {
+            log::warn!("no ArtCraft account page: {error}");
+            return None;
+        }
+    };
+    let (folder, installation) = sign_in_folder(paths::resolve(&paths::Probe::default()), crate::prefs_dir::profile::portable_dir());
+    Some(ArtCraftHost { account, store: Arc::new(SharedStore::at(folder)), open_page: Arc::new(opens_in_browser), installation })
+}
+
+/// The folder of the account list and which Craft apps use it. A copy with `portable` settings keeps the list beside
+/// them, in the folder the other portable Craft apps there use, also where only VectorCraft's own rule finds the copy
+/// portable: by `VectorCraft.portable`, or beside an AppImage.
+fn sign_in_folder(suite: paths::Resolved, portable: Option<std::path::PathBuf>) -> (Option<std::path::PathBuf>, Installation) {
+    match (suite.rule, portable.as_deref().and_then(std::path::Path::parent)) {
+        (paths::Rule::Platform | paths::Rule::Nowhere, Some(beside)) => (Some(beside.join(paths::PORTABLE_DIR)), Installation::PortableFolder),
+        (paths::Rule::Portable, _) => (suite.dir, Installation::PortableFolder),
+        _ => (suite.dir, Installation::Shared),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_portable_copy_keeps_its_sign_in_in_its_own_folder() {
+    let resolved = |dir: &str, rule| paths::Resolved { dir: Some(dir.into()), rule };
+    let portable = || Some(std::path::PathBuf::from("/usb/VectorCraft/VectorCraftData"));
+    let beside = || Some(std::path::Path::new("/usb/VectorCraft").join(paths::PORTABLE_DIR));
+    assert_eq!(sign_in_folder(resolved("/home/artcraft", paths::Rule::Platform), None), (Some("/home/artcraft".into()), Installation::Shared));
+    assert_eq!(sign_in_folder(resolved("/home/artcraft", paths::Rule::Platform), portable()), (beside(), Installation::PortableFolder));
+    assert_eq!(sign_in_folder(resolved("/usb/suite", paths::Rule::Portable), portable()), (Some("/usb/suite".into()), Installation::PortableFolder));
+    // A folder the launch names wins.
+    assert_eq!(sign_in_folder(resolved("/named", paths::Rule::EnvVar), portable()), (Some("/named".into()), Installation::Shared));
+}
+
+/// Opens `url` in the browser and says whether it opened, as far as the system tells. Not for the interface thread:
+/// xdg-open gets a few seconds to report that it found no browser.
+fn opens_in_browser(url: &str) -> bool {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let Ok(mut c) = link_command(url) else { return false };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let Ok(Some(reaper)) = spawn_detached(&mut c) else { return false };
+        !fails_within(&reaper_status(reaper), XDG_OPEN_SECS)
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        open_link(url).is_ok()
+    }
+}
+
+/// How long xdg-open may take to report a failure. It stays for as long as the browser when it starts one itself.
+#[cfg(not(any(target_os = "macos", windows)))]
+const XDG_OPEN_SECS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The exit status of the process `reaper` waits for, as a message.
+#[cfg(any(not(any(target_os = "macos", windows)), all(test, unix)))]
+fn reaper_status(reaper: Reaper) -> std::sync::mpsc::Receiver<bool> {
+    let (send, ended) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("browser opener".into()).spawn(move || {
+        let _ = send.send(matches!(reaper.join(), Ok(Ok(status)) if status.success()));
+    });
+    ended
+}
+
+/// Whether a failure comes within `most`. A process that still runs has not failed.
+#[cfg(any(not(any(target_os = "macos", windows)), all(test, unix)))]
+fn fails_within(ended: &std::sync::mpsc::Receiver<bool>, most: std::time::Duration) -> bool {
+    ended.recv_timeout(most) == Ok(false)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_browser_opener_fails_by_its_exit_status_and_not_by_staying() {
+    let run = |script: &str, input: std::process::Stdio| {
+        let mut c = std::process::Command::new("sh");
+        reaper_status(spawn_detached(c.arg("-c").arg(script).stdin(input)).unwrap().expect("a reaper"))
+    };
+    let long = std::time::Duration::from_secs(60);
+    assert!(fails_within(&run("exit 3", std::process::Stdio::null()), long));
+    assert!(!fails_within(&run("exit 0", std::process::Stdio::null()), long));
+    // It waits for its input, which ends when `keep` is dropped.
+    let (input, keep) = std::io::pipe().unwrap();
+    let staying = run("read line; exit 3", input.into());
+    assert!(!fails_within(&staying, std::time::Duration::ZERO));
+    drop(keep);
+    assert!(fails_within(&staying, long));
 }
 
 /// Windows passes `path` to Explorer inside quotes it adds itself, so a path holding a quote (which

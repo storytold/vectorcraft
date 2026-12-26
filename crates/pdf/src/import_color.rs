@@ -266,6 +266,9 @@ pub(crate) struct Colors<'p> {
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Some colour was painted in an `ICCBased` CMYK space (the document may take its profile,
+    /// [`crate::import_profile`]).
+    pub icc_cmyk: bool,
 }
 
 /// `v`'s `Debug` text, or `None` past [`DEBUG_LIMIT`] (formatting stops there).
@@ -297,6 +300,42 @@ pub(crate) fn split_color(t: &str) -> Option<(&str, Vec<f32>)> {
     comps.iter().all(|c| c.is_finite()).then_some((space, comps))
 }
 
+/// The kind of the space a `ColorSpace(…)` `Debug` text names (`ICCBased`), and the rest of its text.
+fn space_kind(text: &str) -> (&str, &str) {
+    let inner = text.strip_prefix("ColorSpace(").unwrap_or(text);
+    (inner.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default(), inner)
+}
+
+/// Whether `c` is in an `ICCBased` CMYK space, as [`Colors::space_of`] tells them.
+pub(crate) fn paints_icc_cmyk(c: &craft::pdf::interpret::color::Color) -> bool {
+    icc_cmyk(c).is_some()
+}
+
+/// The components of `c` in an `ICCBased` CMYK space.
+fn icc_cmyk(c: &craft::pdf::interpret::color::Color) -> Option<[f32; 4]> {
+    let text = debug_text(c)?;
+    let (_, comps) = split_color(&text).filter(|(space, _)| space_kind(space).0 == "ICCBased")?;
+    comps.try_into().ok()
+}
+
+/// The backdrop color `c` of a soft mask, its CMYK as that of the mask's art ([`Colors::native`]):
+/// full black ink is black. It isn't a color the page paints with ([`Colors::count`]).
+pub(crate) fn backdrop_color(c: &craft::pdf::interpret::color::Color) -> Color {
+    let [r, g, b, _] = c.to_rgba().components();
+    icc_cmyk(c).map_or_else(
+        || Color::rgb(round3(r), round3(g), round3(b)),
+        |ink| {
+            let [c, m, y, k] = ink.map(|v| round3(v.clamp(0.0, 1.0)));
+            Color::cmyk(c, m, y, k)
+        },
+    )
+}
+
+/// Whether `cs` is an `ICCBased` CMYK space.
+pub(crate) fn is_icc_cmyk(cs: &ColorSpace) -> bool {
+    cs.components() == 4 && debug_text(cs).is_some_and(|t| space_kind(&t).0 == "ICCBased")
+}
+
 impl<'p> Colors<'p> {
     pub fn new(pdf: &'p Pdf, taken: Vec<String>) -> Self {
         Self {
@@ -312,6 +351,7 @@ impl<'p> Colors<'p> {
             mixed: false,
             lost_tints: false,
             uncalibrated_rgb: false,
+            icc_cmyk: false,
         }
     }
 
@@ -374,13 +414,16 @@ impl<'p> Colors<'p> {
     /// names of the space the page's walk found the color painted in; of the spaces whose tint
     /// transform matches, the one with these names is taken.
     pub(crate) fn space_of(&mut self, text: &str, n: usize, inks: Option<&[String]>) -> Space {
-        let inner = text.strip_prefix("ColorSpace(").unwrap_or(text);
-        let kind = inner.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+        let (kind, inner) = space_kind(text);
         match (kind, n) {
             ("DeviceGray" | "ICCBased", 1) => Space::Gray,
             ("DeviceRgb", 3) => Space::Rgb,
             ("ICCBased", 3) if self.uncalibrated_rgb => Space::IccRgb,
-            ("DeviceCmyk" | "ICCBased", 4) => Space::Cmyk,
+            ("ICCBased", 4) => {
+                self.icc_cmyk = true;
+                Space::Cmyk
+            }
+            ("DeviceCmyk", 4) => Space::Cmyk,
             ("Separation", 1) | ("DeviceN", _) => {
                 self.scan();
                 let device_n = kind == "DeviceN";

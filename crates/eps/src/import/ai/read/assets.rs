@@ -41,11 +41,20 @@ struct Record {
 #[derive(Debug, Default)]
 pub(super) struct Assets {
     records: Vec<Record>,
+    /// The ids that the records list, all together.
+    listed: HashSet<u64>,
     /// The objects with each `artId`.
     ids: HashMap<u64, Vec<NodeId>>,
     tagged: usize,
     /// Whether a collection was found: only the first `/Document` dictionary's is read, empty or not.
     present: bool,
+}
+
+impl Assets {
+    /// The objects that the ids name.
+    pub(super) fn members_mut(&mut self) -> impl Iterator<Item = &mut NodeId> {
+        self.ids.values_mut().flatten()
+    }
 }
 
 /// A whole, non-negative id.
@@ -69,7 +78,7 @@ impl Reader<'_> {
             cut |= arts.entries.len() > MAX_ARTS;
             // An id listed twice is the same art: it is looked up once.
             let mut seen = HashSet::new();
-            let arts = arts
+            let arts: Vec<u64> = arts
                 .entries
                 .iter()
                 .take(MAX_ARTS)
@@ -77,11 +86,18 @@ impl Reader<'_> {
                 .filter_map(|(k, _)| k.as_deref()?.trim().parse::<f64>().ok().and_then(id_of))
                 .filter(|id| seen.insert(*id))
                 .collect();
+            self.assets.listed.extend(&arts);
             self.assets.records.push(Record { key: key.clone().unwrap_or_default(), name, arts });
         }
         if cut {
             self.warn(CUT);
         }
+    }
+
+    /// Whether an asset lists the `artId` that an object's dictionary `o` has, or may: no collection
+    /// has been read yet, and one can follow the art.
+    pub(super) fn asset_may_list(&self, o: &Obj) -> bool {
+        o.nums("artId").first().copied().and_then(id_of).is_some_and(|id| !self.assets.present || self.assets.listed.contains(&id))
     }
 
     /// The `artId` an object's dictionary `o` gives the last object (not a layer).
@@ -110,6 +126,10 @@ pub(super) fn apply(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>) 
 fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limit: usize) -> bool {
     let mut records: Vec<&Record> = found.records.iter().collect();
     records.sort_by_key(|r| r.key.trim().parse::<u64>().map_or((1, 0), |n| (0, n)));
+    // Looked up together, in one walk of the document: the ids of objects that aren't on its layers (in an
+    // opacity mask, say) would take a walk each.
+    let listed = records.iter().flat_map(|r| &r.arts).filter_map(|a| found.ids.get(a)).flatten().copied();
+    let there = doc.index_paths(listed.take(limit));
     let (mut left, mut cut) = (limit, false);
     for r in records {
         let mut seen = HashSet::new();
@@ -120,7 +140,7 @@ fn apply_within(doc: &mut Document, found: &Assets, held: &HashSet<NodeId>, limi
                 break;
             }
             left -= 1;
-            if (doc.node(*id).is_some() || held.contains(id)) && seen.insert(*id) {
+            if (there.contains_key(id) || held.contains(id)) && seen.insert(*id) {
                 nodes.push(*id);
             }
         }
@@ -160,8 +180,13 @@ mod tests {
             })
             .collect();
         let record = |key: &str, name: &str| Record { key: key.into(), name: name.into(), arts: vec![7] };
-        let found =
-            Assets { records: vec![record("1", "A"), record("2", "B")], ids: HashMap::from([(7, objects.clone())]), tagged: 3, present: true };
+        let found = Assets {
+            records: vec![record("1", "A"), record("2", "B")],
+            listed: HashSet::from([7]),
+            ids: HashMap::from([(7, objects.clone())]),
+            tagged: 3,
+            present: true,
+        };
         let members = |doc: &Document| doc.assets.iter().map(|a| (a.name.clone(), a.nodes.clone())).collect::<Vec<_>>();
         let mut whole = doc.clone();
         assert!(!apply_within(&mut whole, &found, &HashSet::new(), 6));
@@ -169,5 +194,35 @@ mod tests {
         let mut cut = doc.clone();
         assert!(apply_within(&mut cut, &found, &HashSet::new(), 4));
         assert_eq!(members(&cut), [("A".to_string(), objects.clone()), ("B".to_string(), vec![objects[0]])]);
+    }
+
+    /// The assets' objects are looked up in one walk of the document, however many of their ids name
+    /// objects that aren't on its layers. An object that waits for its envelope is still held.
+    #[test]
+    fn asset_ids_that_are_not_on_the_layers_take_one_walk() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let there: Vec<NodeId> = (0..3)
+            .map(|i| {
+                let id = doc.alloc_id();
+                doc.insert(Some(layer), i, Node::group(id, vec![])).unwrap()
+            })
+            .collect();
+        let gone: Vec<NodeId> = (0..20).map(|_| doc.alloc_id()).collect();
+        let waiting = doc.alloc_id();
+        let record = |key: &str, arts: &[u64]| Record { key: key.into(), name: key.into(), arts: arts.to_vec() };
+        let found = Assets {
+            records: vec![record("1", &[1, 2, 3]), record("2", &[2]), record("3", &[3, 1])],
+            listed: HashSet::from([1, 2, 3]),
+            ids: HashMap::from([(1, there.clone()), (2, gone), (3, vec![waiting])]),
+            tagged: 24,
+            present: true,
+        };
+        let walks = vectorcraft_doc::tree_walks();
+        assert!(!apply(&mut doc, &found, &HashSet::from([waiting])));
+        assert_eq!(vectorcraft_doc::tree_walks() - walks, 1, "walks of the document");
+        let members: Vec<(&str, &[NodeId])> = doc.assets.iter().map(|a| (a.name.as_str(), a.nodes.as_slice())).collect();
+        let (all, turned) = ([&there[..], &[waiting][..]].concat(), [&[waiting][..], &there[..]].concat());
+        assert_eq!(members, [("1", &all[..]), ("3", &turned[..])]);
     }
 }

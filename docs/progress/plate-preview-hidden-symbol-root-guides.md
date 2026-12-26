@@ -1,0 +1,1 @@
+Separations Preview showing one plate in its ink color keeps the color of guides in a symbol whose art is hidden as a whole, as it does when the art is visible: in an instance inside an object with a raster effect, in an instance inside another symbol, and in an inline graphic. Before, a black guide there took the ink color (#13972).

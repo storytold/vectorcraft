@@ -118,7 +118,7 @@ impl PortFrame {
                 };
                 (PortGeometry::Bounds(path.bounds()?), *xf)
             }
-            (NodeKind::SymbolInstance { symbol, xf }, _) => (PortGeometry::Bounds(symbols.art(symbol)?.geometric), *xf),
+            (NodeKind::SymbolInstance { symbol, xf }, _) => (PortGeometry::Bounds(symbols.instance_art_box(node, symbol)?), *xf),
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => path_port_frame(node, symbols)?,
             _ => return None,
         };

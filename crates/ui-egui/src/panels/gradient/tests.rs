@@ -23,6 +23,21 @@ fn contour_controls_appear_only_after_opt_in_and_edit_the_art() {
     assert!(rig.number("Distance").is_some());
 }
 
+/// With Show Contour Gradient Type off, art that already has a contour gradient still shows its
+/// type and settings, and the type leaves the row once the art has another one.
+#[test]
+fn a_contour_gradient_shows_its_type_while_the_type_is_not_offered() {
+    let mut rig = Rig::new(app(json!({"gradient": {"kind": "contour", "contour": {"distance": 14.0}}})));
+    assert!(!rig.app().session.prefs.show_contour_gradient);
+    let on = |rig: &Rig, label: &str| rig.fixture.tree().toggled_of(rig.target(label).node);
+    assert_eq!(on(&rig, "Contour Gradient"), Some(Mixed::Same(true)));
+    assert_eq!(on(&rig, "Linear Gradient"), Some(Mixed::Same(false)));
+    assert!(rig.fixture.by_label("Distance").is_some());
+    rig.click("Linear Gradient");
+    assert_eq!(current(&rig.app()).map(|g| g.gradient.kind), Some(GradientKind::Linear));
+    assert!(rig.fixture.by_label("Contour Gradient").is_none());
+}
+
 #[test]
 fn text_range_fill_drafts_use_only_selected_characters() {
     for (start, end) in [(0, 2), (2, 4), (1, 3)] {
@@ -4641,6 +4656,7 @@ fn the_gradient_rows_stay_on_one_line_in_a_wide_panel() {
     let panel = shown("en", Place::Floating(400.0), select_a_stop, &names);
     for row in rows {
         let middles = panel.middles(row);
+        assert!(middles.len() >= 2, "{row:?}: {middles:?}");
         assert!(middles.windows(2).all(|m| (m[0] - m[1]).abs() < 1.0), "{row:?} is not on one line: {middles:?}");
     }
     let (thumb, linear) = (panel.rects("Gradient Fill")[0], panel.rects("Linear Gradient")[0]);
@@ -4666,6 +4682,17 @@ fn gradient_fill_and_stroke() -> VectorcraftApp {
     let mut app = app(json!({"gradient": {}}));
     app.run("paint.setStroke", json!({"gradient": {}, "focus": false})).unwrap();
     app
+}
+
+/// The Presets picker's list only picks: a secondary click on a preset opens no menu.
+#[test]
+fn a_preset_of_the_presets_list_has_no_rename_or_delete() {
+    let mut panel = crate::tests::panel_harness::Panel::new(app(json!({"gradient": {}})), show);
+    panel.click("Presets");
+    panel.frame();
+    panel.secondary_click("Soft Spectrum");
+    assert!(panel.shows("Soft Spectrum"), "the picker is still open");
+    assert!(!panel.shows("Rename…") && !panel.shows("Delete"), "no menu opens");
 }
 
 /// With appearance row `active` active and the Fill (`front_fill`) or Stroke proxy in front,

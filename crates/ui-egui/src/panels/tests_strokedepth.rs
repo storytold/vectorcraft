@@ -123,7 +123,7 @@ fn listed(panel: &mut Panel) -> Vec<&'static str> {
 fn the_live_paint_bucket_stroke_decides_whether_the_dropdown_is_dimmed() {
     let mut panel = panel();
     let id = panel.app().session.active().unwrap().selection.objects[0].0;
-    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "Bristle Round"}));
     assert!(dimmed(&panel));
     panel.app().session.select_tool("livePaintBucket", Default::default()).unwrap();
     assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_none()), "the bucket's stroke has no brush");
@@ -137,7 +137,7 @@ fn the_live_paint_bucket_stroke_decides_whether_the_dropdown_is_dimmed() {
 fn the_active_stroke_row_decides_whether_the_dropdown_is_dimmed() {
     let mut panel = panel();
     let id = panel.app().session.active().unwrap().selection.objects[0].0;
-    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "Bristle Round"}));
     run(&mut panel.app(), "appearance.addStroke", json!({}));
     let items = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.items.clone();
     let rows: Vec<(usize, bool)> = items
@@ -168,7 +168,7 @@ fn a_groups_own_brushed_stroke_dims_the_dropdown() {
         .app()
         .session
         .edit("Brush", |d, _| {
-            d.node_mut(vectorcraft_doc::NodeId(g)).unwrap().appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            d.node_mut(vectorcraft_doc::NodeId(g)).unwrap().appearance.stroke_mut().unwrap().brush = Some("Bristle Round".into());
             Ok(())
         })
         .unwrap();
@@ -186,7 +186,7 @@ fn selecting_another_object_without_an_edit_updates_the_dimming() {
     let a = panel.app().session.active().unwrap().selection.objects[0].0;
     run(&mut panel.app(), "shape.line", json!({"x1": 10, "y1": 150, "x2": 150, "y2": 150}));
     let b = panel.app().session.active().unwrap().selection.objects[0].0;
-    run(&mut panel.app(), "brush.apply", json!({"ids": [a], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [a], "name": "Bristle Round"}));
     run(&mut panel.app(), "select.set", json!({"ids": [a]}));
     assert!(dimmed(&panel));
     run(&mut panel.app(), "select.set", json!({"ids": [b]}));
@@ -206,7 +206,7 @@ fn flip_buttons_leave_a_brushed_strokes_profile_alone() {
     let flipped = profile_points(&panel.app());
     assert_ne!(flipped, Some(custom().points), "Flip Along flips a plain stroke's profile");
     let id = panel.app().session.active().unwrap().selection.objects[0].0;
-    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [id], "name": "Bristle Round"}));
     panel.frame();
     assert!(dimmed(&panel));
     assert!(!panel.enabled("Flip Along") && !panel.enabled("Flip Across"), "the buttons are off on a brushed stroke");
@@ -223,14 +223,14 @@ fn mixed_selection_dims_the_dropdown_only_when_every_stroke_has_a_brush() {
     let a = panel.app().session.active().unwrap().selection.objects[0].0;
     run(&mut panel.app(), "shape.line", json!({"x1": 10, "y1": 150, "x2": 150, "y2": 150}));
     let b = panel.app().session.active().unwrap().selection.objects[0].0;
-    run(&mut panel.app(), "brush.apply", json!({"ids": [a], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [a], "name": "Bristle Round"}));
     // The first selected object is the brushed one, whose stroke the panel shows.
     run(&mut panel.app(), "select.set", json!({"ids": [a, b]}));
     assert!(current_stroke(&panel.app()).and_then(|s| s.brush).is_some());
     assert!(!dimmed(&panel));
     assert_eq!(listed(&mut panel).len(), WidthProfile::PRESETS.len());
 
-    run(&mut panel.app(), "brush.apply", json!({"ids": [b], "name": "3 pt. Round"}));
+    run(&mut panel.app(), "brush.apply", json!({"ids": [b], "name": "Bristle Round"}));
     run(&mut panel.app(), "select.set", json!({"ids": [a, b]}));
     assert!(dimmed(&panel));
     assert_eq!(listed(&mut panel), Vec::<&str>::new());
@@ -321,6 +321,36 @@ fn arrowhead_select_lists_the_notched_arrow_after_arrow() {
     assert_eq!(current_stroke(&panel.app()).and_then(|s| s.end_arrow), Some(vectorcraft_doc::Arrowhead::NotchedArrow));
 }
 
+/// Where the open Profile list paints `name` inside the row of that name, and whether each run is cut.
+/// The closed control may paint the same name.
+fn names_in_row(panel: &Panel, name: &str) -> Vec<(egui::Rect, bool)> {
+    let row = panel.rect(name);
+    panel.painted_runs(name).into_iter().filter(|(at, _, _)| row.contains(at.center())).map(|(at, _, cut)| (at, cut)).collect()
+}
+
+/// A saved name too long for the list ends in an ellipsis inside its row, and a rest on the row shows it whole.
+#[test]
+fn dropdown_cuts_a_long_saved_name_and_shows_it_whole_on_hover() {
+    use craft::ui::contract::Role;
+    let mut app = app_with_line();
+    set_profile(&mut app, custom());
+    let name = "Tapered ribbon with a late swell ".repeat(4).trim_end().to_owned();
+    run(&mut app, "stroke.widthProfile.add", json!({"name": name}));
+    let mut panel = Panel::new(app, stroke::profile_select);
+    panel.click_role("Profile", Role::COMBO_BOX);
+    let (row, window) = (panel.rect(&name), panel.ctx().content_rect());
+    assert!(row.width() < window.width() / 2.0, "the list does not grow with the name: {row:?} in {window:?}");
+    let shown = names_in_row(&panel, &name);
+    let [(at, true)] = shown.as_slice() else { panic!("the row shows the name once, cut: {shown:?}") };
+    assert!(row.contains_rect(*at), "the cut name stays inside its row: {at:?} in {row:?}");
+    panel.hover(&name);
+    panel.advance(craft::ui::contract::tooltip::DELAY);
+    panel.frame();
+    panel.frame();
+    let runs = panel.painted_runs(&name);
+    assert!(runs.iter().any(|(at, clip, cut)| !cut && clip.contains_rect(*at)), "a rest on the row shows the whole name: {runs:?}");
+}
+
 #[test]
 fn dropdown_footer_manages_profiles_and_confirms_reset() {
     use craft::ui::contract::Role;
@@ -354,8 +384,8 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     panel.click_role("Profile", Role::COMBO_BOX);
     assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
 
-    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and user-added rows hide
-    // their text captions in the dropdown.
+    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and the dropdown shows
+    // the saved name beside its thumbnail.
     panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
     panel.frame();
     assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
@@ -374,10 +404,11 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
         panel.click_role("Profile", Role::COMBO_BOX);
     }
     assert!(panel.enabled("Delete Profile"), "the saved profile the stroke uses can be deleted");
-    let face_rect = panel.rect("Profile");
-    let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
-    assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
-    assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
+    let (saved_names, built_in_names) = (names_in_row(&panel, &saved_label), names_in_row(&panel, "Wave"));
+    let ([(saved_name, false)], [(built_in_name, false)]) = (saved_names.as_slice(), built_in_names.as_slice()) else {
+        panic!("each row shows its profile's name once and whole: {saved_names:?} {built_in_names:?}");
+    };
+    assert!((saved_name.left() - built_in_name.left()).abs() < 0.5, "saved and built-in names line up: {saved_name:?} {built_in_name:?}");
 
     // No three-dot menu buttons appear next to any profile row.
     assert!(!panel.shows("More (Uniform)"));

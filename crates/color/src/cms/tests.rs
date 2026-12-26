@@ -16,9 +16,9 @@ fn os_opt_out_reconciles_only_unavailable_working_models() {
     let rgb = IccProfile::from_bytes(Some("Reconciliation RGB".into()), &icc::builtin_rgb_bytes(DISPLAY_P3).unwrap()).unwrap();
     let press = GenericCmyk::new(generic::swop_like());
     let separate = |l| press.from_lab(l, Intent::RelativeColorimetric, false);
-    let cmyk_bytes =
-        icc::encode(&icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate))
-            .unwrap();
+    let cmyk_bytes = icc::encode(
+        &icc::cmyk_profile("Reconciliation CMYK", press.paper_xyz(), icc::NO_COPYRIGHT, |c| press.to_lab_rel(c), separate, separate).unwrap(),
+    );
     let cmyk = IccProfile::from_bytes(None, &cmyk_bytes).unwrap();
     let settings = ColorSettings {
         rgb: rgb.name.clone(),
@@ -69,8 +69,8 @@ fn intents_parse_and_name() {
 }
 
 #[test]
-fn srgb_via_moxcms_matches_analytic() {
-    // The built-in sRGB ICC profile through moxcms agrees with our analytic sRGB maths.
+fn srgb_via_craft_cms_matches_analytic() {
+    // The built-in sRGB ICC profile through craft-cms agrees with our analytic sRGB maths.
     let p = icc::builtin_rgb(SRGB).unwrap();
     for rgb in [[0.2, 0.5, 0.8], [1.0, 0.0, 0.0], [0.5, 0.5, 0.5]] {
         let out = p.to_srgb(&rgb, Intent::RelativeColorimetric).unwrap();
@@ -150,6 +150,51 @@ fn intents_differ() {
     let pr = c.cmyk_to_lab(c.srgb_to_cmyk([0.8, 0.25, 0.25], Intent::Perceptual));
     let rr = c.cmyk_to_lab(c.srgb_to_cmyk([0.8, 0.25, 0.25], Intent::RelativeColorimetric));
     assert!(delta_e2000(rr, red) < delta_e2000(pr, red), "relative is closer for in-gamut colours");
+}
+
+/// Light tints of every hue print as light tints, and white prints as the bare paper.
+#[test]
+fn compressing_intents_keep_light_tints() {
+    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+        let c = Cms::new(&ColorSettings { cmyk: press.into(), ..Default::default() }).unwrap();
+        for intent in [Intent::Perceptual, Intent::Saturation] {
+            assert_eq!(c.srgb_to_cmyk([1.0; 3], intent), [0.0; 4], "{press} {intent:?}");
+            for (saturation, limit) in [(0.02, 2.0), (0.05, 4.5), (0.1, 9.0)] {
+                for hue in 0..24u8 {
+                    // Red, green and blue of the HSB color with full brightness.
+                    let tint = [5.0, 3.0, 1.0].map(|n: f32| {
+                        let k = (n + f32::from(hue) / 4.0) % 6.0;
+                        1.0 - saturation * k.min(4.0 - k).clamp(0.0, 1.0)
+                    });
+                    let shown = c.cmyk_display_lab(c.srgb_to_cmyk(tint, intent));
+                    let off = delta_e2000(shown, lab::srgb_to_lab(tint));
+                    assert!(off < limit, "{press} {intent:?}: {tint:?} prints as {shown:?}, ΔE2000 {off:.1}");
+                }
+            }
+        }
+    }
+}
+
+/// Colors on fine ramps to white and to black change evenly, also from colors of a wide space.
+#[test]
+fn compressing_intents_have_no_steps_on_ramps_to_white_and_black() {
+    let strong = [[0.0, 0.0, 1.0], [0.5, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
+    for press in [GENERIC_CMYK, FOGRA51_CMYK, FOGRA52_CMYK] {
+        for space in [SRGB, PROPHOTO_RGB] {
+            let c = Cms::new(&ColorSettings { rgb: space.into(), cmyk: press.into(), ..Default::default() }).unwrap();
+            for intent in [Intent::Perceptual, Intent::Saturation] {
+                for (from, to) in strong.into_iter().flat_map(|from| [(from, 1.0), (from, 0.0)]) {
+                    let shown = |i: u16| {
+                        let [r, g, b] = from.map(|v: f32| v + (to - v) * f32::from(i) / 1024.0);
+                        c.cmyk_display_lab(c.lab_to_cmyk(c.lab(&Color::rgb(r, g, b)), intent))
+                    };
+                    let shown: Vec<_> = (0..=1024).map(shown).collect();
+                    let step = shown.windows(2).map(|w| delta_e76(w[0], w[1])).fold(0.0, f32::max);
+                    assert!(step < 2.5, "{press} {intent:?}: ΔE {step:.1} from {from:?} to {to} in {space}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -249,8 +294,8 @@ fn simulate_black_ink_shows_the_press_black_as_gray() {
     let device = ProofSetup { target: ProofTarget::Cmyk(GENERIC_CMYK.into()), ..Default::default() };
     let black = ProofSetup { simulate_black: true, ..device.clone() };
     let paper = ProofSetup { simulate_paper: true, ..device.clone() };
-    let plain = c.proof_srgb([0.0; 3], &device);
-    let gray = c.proof_srgb([0.0; 3], &black);
+    let plain: [f32; 3] = c.proof_srgb([0.0; 3], &device);
+    let gray: [f32; 3] = c.proof_srgb([0.0; 3], &black);
     assert!(plain.iter().all(|v| *v < 0.02), "black stays black: {plain:?}");
     assert!(gray.iter().all(|v| *v > 0.05), "the press black shows as a gray: {gray:?}");
     assert_eq!(c.proof_srgb([1.0; 3], &black), [1.0; 3], "the paper stays white");
@@ -344,7 +389,7 @@ fn tritanopia_proof_follows_brettel_1997() {
     assert_eq!(ProofTarget::parse("tritanopia"), Some(ProofTarget::Tritanopia));
     assert_eq!(ProofTarget::Tritanopia.id(), "tritanopia");
     for g in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        let out = c.proof_srgb([g; 3], &t);
+        let out: [f32; 3] = c.proof_srgb([g; 3], &t);
         assert!(out.iter().all(|v| (v - g).abs() < 1e-4), "gray {g} stays gray: {out:?}");
     }
     let cases = [
@@ -359,6 +404,7 @@ fn tritanopia_proof_follows_brettel_1997() {
     ];
     for (rgb, want) in cases {
         let got = c.proof_srgb(rgb, &t);
+        // test-lint: allow all-unguarded got and want are [f32; 3]
         assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{rgb:?}: {got:?}, expected {want:?}");
     }
 }
@@ -403,7 +449,7 @@ fn generic_cmyk_black_round_trips_with_bpc() {
     assert_eq!(back, [0, 0, 0], "{cmyk:?}");
     // The paper still shows as white, and without compensation the press black stays a dark grey.
     assert_eq!(c.cmyk_to_srgb([0.0; 4], false), [1.0, 1.0, 1.0]);
-    let raw = cms_no_bpc().cmyk_to_srgb(cmyk, false);
+    let raw: [f32; 3] = cms_no_bpc().cmyk_to_srgb(cmyk, false);
     assert!(raw.iter().all(|v| *v > 0.05), "{raw:?}");
 }
 
@@ -633,6 +679,42 @@ fn repeated_document_sync_preserves_context_until_settings_or_profiles_change() 
     assert!(unregister_icc(&profile.name));
 }
 
+/// A thread that finds an earlier version of a profile leaves the contexts the other threads share
+/// on the version the app has now.
+#[test]
+fn a_retained_profile_stays_out_of_the_shared_contexts() {
+    const CHILD: &str = "VC_COLOR_RETAINED_PROFILE_CHILD";
+    const TEST: &str = "cms::tests::a_retained_profile_stays_out_of_the_shared_contexts";
+    if std::env::var_os(CHILD).is_none() {
+        // Working settings and profile generations are process-wide.
+        let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST]).env(CHILD, "1").output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&child.stderr));
+        return;
+    }
+    let register = |builtin, name: &str| drop(register_icc(&icc::builtin_rgb_bytes(builtin).unwrap(), Some(name.into())).unwrap());
+    let is = |cms: &Cms, profile: &IccProfile| matches!(&cms.rgb, RgbSpace::Icc(p) if std::ptr::eq(p.as_ref(), profile));
+    let (work, assigned) = ("Retained working RGB", "Retained document RGB");
+    register(DISPLAY_P3, work);
+    register(DISPLAY_P3, assigned);
+    set_active(&ColorSettings { rgb: work.into(), ..Default::default() }).unwrap();
+    let old = [work, assigned].map(|name| RetainedProfile::resolve(name).unwrap());
+    let old_assigned = old[1].icc.clone();
+    register(PROPHOTO_RGB, work);
+    register(PROPHOTO_RGB, assigned);
+
+    let on_thread = RetainedProfile::with_lookups(old.into(), || {
+        working();
+        active();
+        for_document(Some(assigned), None)
+    });
+    assert!(is(&on_thread, &old_assigned), "the thread's own context has the version it retained");
+    let now = |name| loaded_or_carried(name).unwrap();
+    assert!(is(&working(), &now(work)));
+    assert!(is(&active(), &now(work)));
+    assert!(is(&for_document(Some(assigned), None), &now(assigned)));
+}
+
 #[test]
 fn a_document_gets_the_same_context_for_the_same_profiles() {
     // Other tests load profiles meanwhile, and a load makes the contexts again: try until one pair
@@ -752,10 +834,26 @@ fn absolute_cmyk_conversion_keeps_the_absolute_appearance() {
 #[test]
 fn tagged_builtin_cmyk_keeps_its_ink_values() {
     let values = [0.4, 0.3, 0.2, 0.8];
-    for name in [GENERIC_CMYK, DEVICE_CMYK] {
+    for name in BUILTIN_CMYK {
         let destination = Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap();
         let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(name).unwrap()).unwrap();
         assert_eq!(destination.tagged_cmyk(&Arc::new(profile), values), Some(Color::cmyk(values[0], values[1], values[2], values[3])));
+    }
+}
+
+/// RGB numbers tagged with the file written for a built-in space keep their values in that space, and
+/// convert into the other ones.
+#[test]
+fn tagged_builtin_rgb_keeps_its_values() {
+    let values = [32.0 / 255.0, 224.0 / 255.0, 48.0 / 255.0];
+    for name in BUILTIN_RGB {
+        let destination = Cms::new(&ColorSettings { rgb: name.into(), ..Default::default() }).unwrap();
+        for source in BUILTIN_RGB {
+            let profile = IccProfile::from_bytes(None, &builtin_icc_bytes(source).unwrap()).unwrap();
+            let same = source == name;
+            assert_eq!(destination.uses_rgb_icc(&profile), same && name != SRGB, "{source} in {name}");
+            assert_eq!(destination.tagged_to_rgb(&profile, &values).unwrap() == values, same, "{source} in {name}");
+        }
     }
 }
 

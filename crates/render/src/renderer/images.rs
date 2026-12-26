@@ -140,7 +140,8 @@ impl Renderer {
     /// Draw an image, or with `area` (a region in the document inside the image's frame, see
     /// [`plain_image`]) the image painted into that region; colorized with `tint` when given. The
     /// image object's `extras` say how its pixels show: with
-    /// [`vectorcraft_doc::NodeExtras::pixelated`] without smoothing, with
+    /// [`vectorcraft_doc::NodeExtras::pixelated`] without smoothing (a colorized one drawn
+    /// magnified), with
     /// [`vectorcraft_doc::NodeExtras::embedded_profile`] a CMYK image's inks through the profile it
     /// embeds.
     pub(super) fn draw_image_in(
@@ -152,7 +153,12 @@ impl Renderer {
         tint: Option<images::Tint>,
         extras: &vectorcraft_doc::NodeExtras,
     ) {
-        let (pixelated, embedded) = (extras.pixelated, extras.embedded_profile);
+        // A colorized image marked pixelated is smoothed where it is drawn reduced, as one that
+        // isn't marked: a dithered image mask shows its tone, and a stack's images draw alike. The
+        // pieces of a warped image, each at its own scale, keep hard pixels throughout.
+        let magnified = images::magnified(f.view * im.xf);
+        let hard_scale = magnified || tint.is_none() || self.in_warp_piece || extras.warp_piece;
+        let (pixelated, embedded) = (extras.pixelated && f.opts.hard_image_masks && hard_scale, extras.embedded_profile);
         let rect = Rect::new(0.0, 0.0, im.width as f64, im.height as f64);
         // Outline mode draws the image's frame, and with Document Setup → Show Images in Outline
         // Mode ([`Self::shows_outline_images`]) its pixels in grayscale under the frame.
@@ -170,11 +176,21 @@ impl Renderer {
         let stack = self.stacked.take().filter(|_| tint.is_some());
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
         let in_stack = stack.is_some();
+        let deferred = self.stats.stacks_deferred;
+        // A frame of made stacks only is of no use once it has left an image out: the stacks of the
+        // images after it are not looked up.
+        if in_stack && self.leaves_stacks_out() {
+            self.stats.stacks_deferred += 1;
+            return;
+        }
         let (stacked, hard) = match (stack, tint.clone()) {
             (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
             (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
             _ => (None, false),
         };
+        if self.made_stacks_only && self.stats.stacks_deferred > deferred {
+            return;
+        }
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
         // an undecoded image.
         let mut pending = false;
@@ -195,7 +211,7 @@ impl Renderer {
             && extras.colorize_clear_on_screen
             && tint.as_ref().is_some_and(|t| t.paper.is_some());
         let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
-        let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
+        let magnified = magnified && mask && !in_stack && f.opts.hard_image_masks;
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         let shown = if let Some(pm) = stacked {
             Some(pm)
@@ -373,7 +389,7 @@ impl Renderer {
         if let Some(keys) = self.stack_keys(f.doc, stack) {
             let &(_, (w, h)) = keys.own.get(stack.at)?;
             let level = mip_level(m, w, h).max(1);
-            if f.opts.kept_images_only {
+            if f.opts.kept_images_only && !self.made_stacks_only {
                 let s = images::store();
                 return (1..=level)
                     .rev()
@@ -389,6 +405,10 @@ impl Renderer {
                 return None;
             }
             charged = true;
+        } else if self.made_stacks_only {
+            // An image never decoded is in no stack made.
+            self.stats.stacks_deferred += 1;
+            return None;
         } else if f.opts.kept_images_only {
             return None;
         }
@@ -492,6 +512,11 @@ impl Renderer {
                     entry.1 = stamp;
                     Some(entry.0)
                 }
+                None if self.made_stacks_only => {
+                    let undecodable = self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref());
+                    self.stats.stacks_deferred += usize::from(!undecodable);
+                    undecodable.then_some(false)
+                }
                 None if f.opts.kept_images_only => None,
                 None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
                     Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
@@ -551,9 +576,11 @@ impl Renderer {
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
     /// ([`Self::stack_budget`]): `false`, spending nothing, when it would pass the budget and some
-    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work.
+    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work. A
+    /// frame that draws only the stacks made ([`Self::set_made_stacks_only`]) spends nothing.
     pub(crate) fn charge_stack_work(&mut self, work: u64) -> bool {
-        if (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget {
+        let past = (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget;
+        if past || self.made_stacks_only {
             self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
             return false;
         }
@@ -969,9 +996,7 @@ fn reduced_opaque(doc: &Document, im: &vectorcraft_doc::ImageObject, embedded: b
         let pm = match crate::paint::decode_reduced_tinted(&blob.bytes, tint) {
             Ok(pm) => pm,
             Err(why) => {
-                if why == crate::paint::Undecoded::Unreadable {
-                    images::store().set_undecodable(key.content.clone());
-                }
+                crate::paint::note_undecoded(&key.content, why);
                 return None;
             }
         };

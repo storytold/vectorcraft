@@ -759,6 +759,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -1155,6 +1156,7 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.
@@ -1272,14 +1274,14 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("sv")), 0, "Swedish has no break points");
     assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the French one doesn't
+    // both in one paragraph: the English run breaks and the Swedish one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("sv".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
@@ -1289,16 +1291,34 @@ fn each_run_hyphenates_in_its_own_language() {
 /// points with either composer, and not at all with Hyphenate off.
 #[test]
 fn a_russian_run_hyphenates_at_russian_break_points() {
-    let text = "Государственное законодательство регулирует достопримечательности.";
+    breaks_at_the_languages_points("ru-RU", "Государственное законодательство регулирует достопримечательности.");
+}
+
+/// So does a paragraph in each language with bundled patterns, whose long word is wider than the
+/// frame.
+#[test]
+fn bundled_language_runs_hyphenate_with_both_composers() {
+    for (language, text) in [
+        ("fr", "Les mots anticonstitutionnellement longs."),
+        ("es", "Una electroencefalografista internacional."),
+        ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
+        ("da", "En speciallægepraksisplanlægning begynder."),
+        ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+    ] {
+        breaks_at_the_languages_points(language, text);
+    }
+}
+
+fn breaks_at_the_languages_points(language: &str, text: &str) {
     let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
-    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    let st = CharStyle { language: Some(language.into()), ..style(14.0) };
     for composer in [Composer::EveryLine, Composer::SingleLine] {
         let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
         t.para.composer = composer;
         t.para.hyphenate = true;
         let l = layout(db(), &t);
         let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
-        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        assert!(!at.is_empty(), "{language} {composer:?}: some words hyphenated");
         for b in at {
             // The word the hyphen splits, and where in it the line ends.
             let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
@@ -1306,12 +1326,12 @@ fn a_russian_run_hyphenates_at_russian_break_points() {
             let word = &text[start..end];
             let point = text[start..b].chars().count();
             assert!(
-                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
-                "{composer:?}: {word} broken after {point} letters"
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some(language)).contains(&point),
+                "{language} {composer:?}: {word} broken after {point} letters"
             );
         }
         t.para.hyphenate = false;
-        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
 }
 
@@ -2012,6 +2032,83 @@ fn tracking_or_kerning_on_one_character_keeps_the_kerning_before_it() {
     assert_eq!((kerned[2].2, kerned[3].2), (plain[2].2, plain[3].2), "the A and V after it keep their kerning");
 }
 
+/// Checks that tracking on the first or second letter of the "AVAV" in `plain` (one run), just past
+/// the limit at which it drops standard ligatures, changes that letter's advance by the tracking
+/// and no other: the letter keeps the font's kerning on both of its sides.
+fn assert_tracking_past_the_ligature_limits_keeps_kerning(plain: &TextObject) {
+    let advances = |t: &TextObject| {
+        let mut advances: Vec<(usize, f64)> = layout(db(), t).glyphs.iter().map(|g| (g.byte, g.advance)).collect();
+        advances.sort_by_key(|a| a.0);
+        advances
+    };
+    let restyled = |byte: usize, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = plain.clone();
+        edit::style_range(&mut t.runs, byte, byte + 1, restyle);
+        advances(&t)
+    };
+    let kerned = advances(plain);
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    let first = plain.runs[0].text.find("AVAV").unwrap();
+    for byte in [first, first + 1] {
+        assert_ne!(restyled(byte, &|s| s.kerning = Some(0.0)), kerned, "the font kerns the letter at {byte} with the next");
+        for tracking in [tight - 1.0, loose + 1.0] {
+            let tracked = restyled(byte, &|s| s.tracking = tracking);
+            assert_eq!(tracked.len(), kerned.len());
+            for (own, before) in tracked.iter().zip(&kerned) {
+                let added = if own.0 == byte { tracking / 1000.0 * plain.runs[0].style.size } else { 0.0 };
+                assert_eq!(own.0, before.0);
+                assert!((own.1 - before.1 - added).abs() < 1e-9, "tracking {tracking} on byte {byte}: {tracked:?}, untracked {kerned:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning() {
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&TextObject::point(Point::ZERO, "AVAV", style(100.0)));
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_right_to_left() {
+    // A right-to-left override, which sets the letters after it right to left.
+    let t = TextObject::point(Point::ZERO, "\u{202E}AVAV", style(100.0));
+    let letters: Vec<bool> = layout(db(), &t).glyphs.iter().filter(|g| g.byte >= '\u{202E}'.len_utf8()).map(|g| g.rtl).collect();
+    assert_eq!(letters, [true; 4], "the letters are set right to left");
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_keeps_kerning_in_vertical_type() {
+    let mut t = TextObject::point(Point::ZERO, "AVAV", style(100.0));
+    t.vertical = true;
+    assert_tracking_past_the_ligature_limits_keeps_kerning(&t);
+}
+
+#[test]
+fn tracking_past_the_ligature_limits_drops_the_ligatures_of_its_own_characters_only() {
+    let serif = CharStyle { font_family: "Source Serif 4".into(), ..style(20.0) };
+    // Each glyph's source byte and length, in "fifi" with `restyle` on the bytes `range`.
+    let set = |range: std::ops::Range<usize>, restyle: &dyn Fn(&mut CharStyle)| {
+        let mut t = TextObject::point(Point::ZERO, "fifi", serif.clone());
+        edit::style_range(&mut t.runs, range.start, range.end, restyle);
+        layout(db(), &t).glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>()
+    };
+    let (tight, loose) = LIGATURE_TRACKING_LIMITS;
+    for tracking in [tight - 1.0, loose + 1.0] {
+        let track = |s: &mut CharStyle| s.tracking = tracking;
+        assert_eq!(set(0..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first fi");
+        assert_eq!(set(2..4, &track), [(0, 2), (2, 1), (3, 1)], "{tracking} on the second fi");
+        assert_eq!(set(0..1, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first f: no ligature across its end");
+        assert_eq!(set(1..2, &track), [(0, 1), (1, 1), (2, 2)], "{tracking} on the first i: no ligature across its start");
+        let explicit = |s: &mut CharStyle| {
+            s.tracking = tracking;
+            s.features = vec!["liga".into()];
+        };
+        assert_eq!(set(0..2, &explicit), [(0, 2), (2, 2)], "{tracking} on the first fi with ligatures turned on");
+        assert_eq!(set(0..1, &explicit), [(0, 1), (1, 1), (2, 2)], "{tracking} on an f with ligatures turned on: none across its end");
+    }
+}
+
 #[test]
 fn manual_kerning_after_a_small_caps_break_replaces_the_fonts_kerning() {
     // Small Caps shapes the lowercase a apart from "AVA", which has manual kerning while the a has
@@ -2182,6 +2279,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.

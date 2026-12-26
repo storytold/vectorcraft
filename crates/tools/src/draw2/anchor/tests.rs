@@ -327,6 +327,11 @@ fn scissors_splits_at_segment() {
 }
 
 fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
+    scissors_crossing_at(150.0)
+}
+
+/// The rectangle of [`doc_with_rect`], selected, with a line above it that crosses its top edge at `x`.
+fn scissors_crossing_at(x: f64) -> (vectorcraft_doc::Document, NodeId, Selection) {
     let (mut d, rect) = doc_with_rect();
     let line = d.alloc_id();
     d.insert(
@@ -334,7 +339,7 @@ fn scissors_crossing() -> (vectorcraft_doc::Document, NodeId, Selection) {
         1,
         vectorcraft_doc::Node::path(
             line,
-            craft_geom::shapes::line(Point::new(145.0, 90.0), Point::new(165.0, 130.0)),
+            craft_geom::shapes::line(Point::new(x - 5.0, 90.0), Point::new(x + 15.0, 130.0)),
             vectorcraft_doc::Appearance::default_art(),
         ),
     )
@@ -602,13 +607,16 @@ fn scissors_cursor_and_press_use_current_snaps() {
     let actions = fresh.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
 
-    let (crossing, _, selected) = scissors_crossing();
+    // The crossing is away from the middle of the edge, which takes the press too.
+    let (crossing, crossed, selected) = scissors_crossing_at(170.0);
     let before = cx(&crossing, &selected, &paint);
     let mut tool = AnchorTool::new("scissors");
-    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 152.0, 101.5));
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, 172.0, 101.5));
+    let actions = AnchorTool::new("scissors").pointer(&before, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&crossing, crossed, &actions).distance(Point::new(170.0, 100.0)) < 1e-6, "CONTROL: {actions:?}");
     let after = ToolContext { revision: (0, 1), ..cx(&d, &selected, &paint) };
-    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 152.0, 101.5));
-    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(152.0, 100.0)) < 1e-6, "{actions:?}");
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, 172.0, 101.5));
+    assert!(scissors_cut_at(&d, rect, &actions).distance(Point::new(172.0, 100.0)) < 1e-6, "{actions:?}");
 }
 
 /// Ending the hover, release, Escape (including a dropped touch) and switching tools clear the
@@ -685,6 +693,37 @@ fn scissors_with_alt_adds_an_anchor() {
     assert!(matches!(&a[..], [Action::Exec(c, v)] if c == "path.split" && v["id"] == id.0 && v["segment"] == 1));
     assert_eq!(t.cursor(&cx, Point::new(200.0, 150.0), Mods::default()), Cursor::Scissors);
     assert_eq!(t.cursor(&cx, Point::new(400.0, 400.0), Mods::default()), Cursor::ScissorsNotAllowed);
+}
+
+/// With Shift+Alt held the Scissors tool marks the cut and shows its cursors as a plain hover does, and a click cuts
+/// there with the width profile cut too. Away from every path it does nothing.
+#[test]
+fn scissors_with_shift_alt_cuts_the_width_profile_too() {
+    let (d, id) = doc_with_rect();
+    let (selected, paint) = (Selection::default(), paint());
+    let cx = cx(&d, &selected, &paint);
+    let shift_alt = Mods { shift: true, alt: true, ..Mods::default() };
+    let hover = |mods| {
+        let mut tool = AnchorTool::new("scissors");
+        tool.pointer(&cx, &PointerEvent::new(PointerKind::Move, 204.0, 140.0).with_mods(mods));
+        tool
+    };
+    let (plain, mut tool) = (hover(Mods::default()), hover(shift_alt));
+    assert_eq!(review_8655_markers(&tool, &cx).len(), 1, "the cut is marked");
+    assert_eq!(tool.overlays(&cx), plain.overlays(&cx));
+    let at = Point::new(204.0, 140.0);
+    assert_eq!(tool.cursor(&cx, at, shift_alt), Cursor::Scissors);
+
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(shift_alt));
+    assert!(scissors_cut_at(&d, id, &actions).distance(Point::new(200.0, 140.0)) < 1e-6);
+    let cuts_profile = |actions: &[Action]| matches!(actions, [Action::Exec(_, args)] if args["cutWidthProfile"] == true);
+    assert!(cuts_profile(&actions), "{actions:?}");
+    let actions = tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(!cuts_profile(&actions), "a plain click leaves the profile alone: {actions:?}");
+
+    let away = Point::new(400.0, 400.0);
+    assert_eq!(tool.cursor(&cx, away, shift_alt), Cursor::ScissorsNotAllowed);
+    assert_eq!(tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, away.x, away.y).with_mods(shift_alt)), vec![]);
 }
 
 /// The Add Anchor Point, Delete Anchor Point, Anchor Point and Scissors tools pick anchors and
@@ -1141,7 +1180,8 @@ fn anchor_point_shift_drag_honors_measurement_labels() {
 }
 
 /// Disabled Drawing pixel snapping must behave like the same effective art-snap mode.
-/// Drawing enabled is the ordinary pixel-priority control at this integer cut point.
+/// Drawing enabled is the ordinary pixel-priority control at this integer cut point, where a label
+/// says what the cut lies on.
 #[test]
 fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
     let (mut d, rect) = doc_with_rect();
@@ -1178,8 +1218,17 @@ fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
         assert!(!actions.is_empty(), "drawing={drawing}: expected a valid isolated cut");
         assert!(scissors_cut_at(&d, rect, &actions).distance(at) < 1e-6, "drawing={drawing}: {actions:?}");
         assert_eq!(cursor, Cursor::Scissors, "drawing={drawing}");
-        assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
-        assert!(scissors_labels(&tool, &c).is_empty(), "the press also discards its rejected guide");
+        let pressed = scissors_labels(&tool, &c);
+        if drawing {
+            assert!(!labels.is_empty(), "the cut on a whole pixel says what it lies on");
+            assert!(!pressed.is_empty(), "the press still says what the cut lies on");
+            for (text, p) in labels.iter().chain(&pressed) {
+                assert_eq!(*p, at, "{text}");
+            }
+        } else {
+            assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
+            assert!(pressed.is_empty(), "the press also discards its rejected guide");
+        }
     }
 }
 
@@ -1847,6 +1896,24 @@ fn scissors_pref_on_nearest_search_counts_validations() {
         assert_eq!(scissors_nearest_marks(&tool, &on), marks);
         assert_eq!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()), 0, "grid={grid}: a redraw searches again");
     }
+}
+
+/// With Smart Guides and Snap to Pixel on, the search for the nearest cut gathers no guides for its
+/// candidates: only the hover itself gathers the art, once.
+#[test]
+fn scissors_nearest_search_on_whole_pixels_gathers_no_guides() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let on = ToolContext { highlight_nearest_scissors_cut: true, snap_to_pixel: true, ..cx(&d, &s, &p) };
+    super::CLICK_CUTS_AT_CALLS.with(|calls| calls.set(0));
+    crate::guides::DRAWING_GATHERS.with(|gathers| gathers.set(0));
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&on, &PointerEvent::new(PointerKind::Move, 250.0, 150.0));
+    let marks = scissors_nearest_marks(&tool, &on);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(marks[0].distance(Point::new(200.0, 150.0)) < 1e-6, "{marks:?}");
+    assert!(super::CLICK_CUTS_AT_CALLS.with(|calls| calls.get()) > 0, "the search validated a candidate");
+    assert_eq!(crate::guides::DRAWING_GATHERS.with(|gathers| gathers.get()), 1);
 }
 
 /// On a segment shorter than twice an end's hit region, the highlighted point is the

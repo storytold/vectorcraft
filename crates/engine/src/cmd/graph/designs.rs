@@ -345,7 +345,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         if s.doc()?.doc.graph_designs.len() >= GraphDesign::MAX {
             return Err(bad(C, format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
         }
-        let art = crate::cmd::brushsym::selection_art(s, p)?.ok_or_else(|| bad(C, "select the art for the design"))?;
+        let art = crate::cmd::brushsym::selection_art(s, p, C)?.ok_or_else(|| bad(C, "select the art for the design"))?;
         if art.count_with_masks() > GraphDesign::MAX_NODES {
             return Err(bad(C, format!("a design holds at most {} objects", GraphDesign::MAX_NODES)));
         }
@@ -417,6 +417,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
             let n = d.reid(&art);
             let id = n.id;
             d.insert(parent, usize::MAX, n)?;
+            crate::cmd::intertwine::check_placed(d, &[id], C)?;
             sel.set([id]);
             Ok(id)
         })?;

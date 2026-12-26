@@ -655,6 +655,71 @@ fn a_page_of_the_arts_bounds_has_no_artboards_section_and_takes_the_options() {
     assert!(url.ends_with("/tmp/art.pdf"), "{url}");
 }
 
+/// Whether the last file written is a tagged PDF.
+fn last_has_tags(written: &Log) -> bool {
+    String::from_utf8_lossy(&written.borrow().last().expect("a written file").1).contains("/StructTreeRoot")
+}
+
+/// The dialog, which has no control for `tagged`, writes the tags it is opened with, a page of the art's bounds
+/// included. Once a version without tags is chosen, the Summary and OK are refused and the dialog stays open.
+#[test]
+fn a_dialog_opened_with_tagged_writes_a_tagged_pdf() {
+    let (mut app, written) = app();
+    for (given, tags) in [
+        (json!({"path": "/tmp/t.pdf", "tagged": true}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": true, "useArtboards": false}), true),
+        (json!({"path": "/tmp/t.pdf", "tagged": false}), false),
+        (json!({"path": "/tmp/t.pdf"}), false),
+    ] {
+        let files = written.borrow().len();
+        app.run("ui.savePdfDialog", given.clone()).unwrap();
+        confirm(&mut app);
+        assert!(!is_open(&app), "{given}: closes after saving");
+        assert_eq!(written.borrow().len(), files + 1, "{given}: writes one file");
+        assert_eq!(last_has_tags(&written), tags, "{given}");
+    }
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/t.pdf", "tagged": true})).unwrap();
+    let files = written.borrow().len();
+    set_field(&app, "compatibility", json!("1.3"));
+    let e = app.run(SAVE_SUMMARY, json!({"path": "/tmp/t.txt"})).unwrap_err();
+    assert!(e.contains("PDF 1.4 or later"), "{e}");
+    confirm(&mut app);
+    assert!(is_open(&app), "OK is refused");
+    assert_eq!(written.borrow().len(), files, "nothing is written without the tags asked for");
+    set_field(&app, "compatibility", json!("1.4"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), files + 1);
+    assert!(last_has_tags(&written), "PDF 1.4 has them");
+}
+
+/// Save As of a document last saved as a tagged PDF writes the tags again.
+#[test]
+fn save_as_keeps_the_tags_of_the_last_save() {
+    let (mut app, written) = app();
+    app.run("file.saveAs", json!({"path": "/tmp/a.pdf", "options": {"tagged": true}})).unwrap();
+    assert!(last_has_tags(&written), "the first save");
+    io::ask_pdf_options(&mut app, SaveMode::SaveAs, "/tmp/b.pdf").unwrap();
+    confirm(&mut app);
+    assert_eq!(written.borrow().last().unwrap().0, "/tmp/b.pdf");
+    assert!(last_has_tags(&written), "Save As through the dialog");
+}
+
+/// `tagged` that is not true or false, or that the file's version can't have, is refused, as
+/// `document.exportPdf` refuses it, and no dialog opens.
+#[test]
+fn a_dialog_refuses_a_tagged_the_export_refuses() {
+    let (mut app, _) = app();
+    for (given, message) in [
+        (json!({"tagged": null}), "tagged must be true or false"),
+        (json!({"tagged": "true"}), "tagged must be true or false"),
+        (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later"),
+    ] {
+        let e = app.run("ui.savePdfDialog", given.clone()).unwrap_err();
+        assert!(e.contains(message), "{given}: {e}");
+        assert!(!is_open(&app), "{given}: no dialog opens");
+    }
+}
+
 /// `useArtboards` other than true, false or null is refused, as `document.exportPdf` refuses it,
 /// and no dialog opens.
 #[test]
@@ -1099,7 +1164,7 @@ fn save_summary_retries_a_dropped_check() {
     let ctx = app.ui_ctx.clone().unwrap();
     // Drain the repaints already requested while the Summary was showing the check.
     for _ in 0..3 {
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
     }
     assert!(!ctx.has_requested_repaint());
     jobs.drop_all();
@@ -2031,10 +2096,63 @@ fn the_document_check_keeps_its_color_context() {
     cms::with_active(context(DISPLAY_P3), || pump(&mut app));
     assert_eq!(jobs.count(), 1);
     cms::with_active(context(SRGB), || jobs.run_all());
-    pump(&mut app);
+    // The settings the check started with are in use again, in a context of their own: its result still counts.
+    cms::with_active(context(DISPLAY_P3), || pump(&mut app));
 
     let text = summary(&app);
     assert!(text.lines().any(|line| line.contains(missing) && line.contains(DISPLAY_P3)), "{text}");
+}
+
+/// Color settings that change without the document changing, here from another session in the process, make the
+/// warnings stale. The shown Summary and `ui.pdfSummary.save` then name the working space in use now, and a check still
+/// running for the settings before is dropped.
+#[test]
+fn the_summary_follows_the_color_settings_in_use() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_summary_follows_the_color_settings_in_use") {
+        return;
+    }
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB};
+
+    let (mut app, written) = app();
+    let missing = "Unavailable PDF Summary Test Profile";
+    app.session
+        .edit("Assign profile", |doc, _| {
+            doc.color_profiles.rgb = Some(missing.into());
+            Ok(())
+        })
+        .unwrap();
+    let use_rgb = |name: &str| drop(Session::new().execute("edit.colorSettings", &json!({ "rgb": name })).unwrap());
+    // The end of the installed fonts scan also makes a check stale, so it ends first.
+    let _ = vectorcraft_text::FontDb::global().catalog().families();
+    let names = |text: &str, space: &str| text.lines().any(|line| line.contains(missing) && line.contains(space));
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    settle(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, SRGB) && !names(&text, DISPLAY_P3), "{text}");
+
+    use_rgb(DISPLAY_P3);
+    settle(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, DISPLAY_P3) && !names(&text, SRGB), "the shown Summary: {text}");
+
+    use_rgb(SRGB);
+    let text = save_summary_to(&mut app, &written, "/tmp/color-settings-summary.txt");
+    assert!(names(&text, SRGB) && !names(&text, DISPLAY_P3), "the saved Summary: {text}");
+
+    // The settings change while a check runs.
+    let jobs = holding_jobs(&mut app);
+    set_field(&app, "thumbnails", json!(true));
+    pump(&mut app);
+    assert_eq!(jobs.count(), 1);
+    use_rgb(DISPLAY_P3);
+    jobs.run_all();
+    pump(&mut app);
+    assert!(!names(&summary(&app), SRGB), "the result for the settings before is dropped");
+    jobs.run_all();
+    pump(&mut app);
+    let text = summary(&app);
+    assert!(names(&text, DISPLAY_P3) && !names(&text, SRGB), "the Summary after the change: {text}");
 }
 
 /// A worker canceled before it starts reports cancellation before the encoder checks the artboard range.

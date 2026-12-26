@@ -1,4 +1,4 @@
-use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, select, xform};
+use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,28 +28,26 @@ pub struct PaintDefaults {
     /// The document `style` is in (its session id): new art in another document is not linked.
     pub style_doc: Option<u64>,
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
-    /// the option on again, new art takes only its basic fill and stroke.
+    /// the option on again, new art takes nothing from it ([`PaintDefaults::template`]).
     pub inherited: bool,
     /// The patterns taken out of these paints while the document in front lacks them
-    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    /// ([`PaintDefaults::settle_patterns`]), and whether the fill and stroke are untouched defaults
+    /// ([`PaintDefaults::follow_color_mode`]); every value equals every other.
     pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
-    /// White fill, 1 pt black stroke, nothing else.
+    /// White fill, 1 pt black stroke, nothing else, in RGB ([`PaintDefaults::for_mode`]).
     fn default() -> Self {
-        Self {
-            fill: Paint::solid(vectorcraft_color::Color::WHITE),
-            stroke: Paint::solid(vectorcraft_color::Color::BLACK),
-            stroke_width: 1.0,
-            appearance: None,
-            opacity: 1.0,
-            blend: Default::default(),
-            style: None,
-            style_doc: None,
-            inherited: false,
-            patterns: Default::default(),
-        }
+        Self::for_mode(vectorcraft_doc::ColorMode::Rgb)
+    }
+}
+
+impl PaintDefaults {
+    /// The template as new art takes it now: with New Art Has Basic Appearance on (`basic`), one
+    /// inherited from a selection gives new art nothing, so it gets one plain fill and stroke.
+    pub fn template(&self, basic: bool) -> Option<&vectorcraft_doc::Appearance> {
+        self.appearance.as_ref().filter(|_| !(basic && self.inherited))
     }
 }
 
@@ -84,7 +82,7 @@ impl ScreenFrame {
     pub fn to_screen(&self, p: Point) -> Option<(f64, f64)> {
         let (r, d, v) = (self.right, self.down, p - self.origin);
         let det = r.x * d.y - d.x * r.y;
-        (det.is_finite() && det.abs() > 1e-12).then(|| ((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
+        (det.is_finite() && det.abs() > 1e-12).then_some(((v.x * d.y - d.x * v.y) / det, (r.x * v.y - v.x * r.y) / det))
     }
 }
 
@@ -238,8 +236,21 @@ pub struct ToolContext<'a> {
     pub marquee_mode: MarqueeMode,
     pub isolation: Option<NodeId>,
     pub paint: &'a PaintDefaults,
+    /// New Art Has Basic Appearance is on ([`PaintDefaults::template`]).
+    pub new_art_basic: bool,
     pub outline: bool,
+    /// View → Show Artboards: the canvas draws the artboard backgrounds.
+    pub show_artboards: bool,
+    /// The transparency grid replaces the artboard paper outside Outline view.
+    pub show_transparency_grid: bool,
+    /// View Opacity Mask: the canvas shows only the edited opacity mask, in grayscale.
+    pub mask_view: bool,
     pub smart_guides: bool,
+    /// A marked width and height used by selection resize snapping.
+    pub snap_size_reference: Option<[f64; 2]>,
+    /// Smart Guides › Snap to Slices while the slices are shown (View → Show Slices): with Smart
+    /// Guides on, the edges and centers of the user slices are snap targets too.
+    pub snap_to_slices: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
@@ -314,6 +325,9 @@ pub struct ToolContext<'a> {
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
+    /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
+    /// instance scales the strokes in its art too.
+    pub scale_symbol_art_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
@@ -346,9 +360,6 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
-    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
-    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
-    pub scissors_cut_width_profile: bool,
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
@@ -367,6 +378,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection hits blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
     /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
     /// starting a marquee.
@@ -404,6 +417,18 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
     /// Selection shows and drags handles only while a single anchor is selected.
     pub handles_multiple: bool,
+    /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
+    /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
+    /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
+    pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
+    /// default): on, a drag that has shown a copy goes on copying once Alt is let go
+    /// ([`Self::drag_copies`]).
+    pub alt_drag_keeps_copy: bool,
+    /// The drag in progress has shown a copy to keep. It has shown none while each preview that asked for
+    /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
+    /// or came in the batch of samples being handled now.
+    pub copy_shown: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -417,6 +442,9 @@ pub struct ToolContext<'a> {
     /// Type → Fill New Type Objects With Placeholder Text: type the Type tools place starts with
     /// placeholder text, selected.
     pub placeholder_text: bool,
+    /// The character settings chosen with no type selected (`text.newTypeStyle`), which the type the
+    /// Type tools place starts with: the `attrs` of `text.create`. `None` when none is chosen.
+    pub new_type_attrs: Option<&'a serde_json::Map<String, serde_json::Value>>,
     /// Type → Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list ([`crate::text::TypeTool`]).
     pub typed_lists: bool,
@@ -425,11 +453,11 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Alignment Guides: the lines along the edges and centres the art lines up
     /// with show. Off, the art still snaps into line.
     pub alignment_guides: bool,
-    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "path"… labels show.
+    /// Smart Guides → Anchor/Path Labels: the "anchor", "center", "midpoint", "path"… labels show.
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
-    pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options → Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
@@ -455,6 +483,17 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snap Moved Objects by Nearest Point: a selection dragged from inside its art
+    /// lands its nearest anchor or edge on the other art's paths
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_nearest: bool,
+    /// Smart Guides → Snap Moved Objects Tangent to Paths: with [`Self::snap_tangent`], the outline of
+    /// a dragged selection lands tangent to the other art's paths, wherever it was grabbed
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_tangent: bool,
+    /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
+    /// snap targets ([`Self::snap_art`]); the whole document by default.
+    pub snap_scope: guides::SnapScope,
     /// Smart Guides → Snapping Tolerance (screen pixels): how near a smart guide target pulls the
     /// pointer, a dragged edge or a drawn point.
     pub snapping_tolerance: f64,
@@ -482,13 +521,37 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+    /// While an interaction is in progress: the selection its previews start from, without the objects
+    /// that a command run during it removed, hid or locked, and the document revision
+    /// ([`Self::revision`]) at which it began or such a command last changed [`Self::interaction_doc`].
+    pub interaction_base: Option<(&'a Selection, u64)>,
+}
+
+impl<'a> ToolContext<'a> {
+    /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
+    /// Scope asks ([`Self::snap_scope`]), with the art its clipping masks show in the current view.
+    pub fn snap_art(&self) -> guides::SnapArt<'a> {
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope, masks: self.hit_options() }
+    }
 }
 
 impl ToolContext<'_> {
+    /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
+    /// `copied`, whether the drag's last preview asked for a copy, which
+    /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends once one has shown
+    /// ([`Self::copy_shown`]).
+    pub fn drag_copies(&self, alt: bool, copied: bool) -> bool {
+        alt || (copied && self.alt_drag_keeps_copy && self.copy_shown)
+    }
     /// How the bounding box measures the selection: [`Self::preview_bounds`] and
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {
         vectorcraft_effects::preview::Measure { preview: self.preview_bounds, glyphs: self.glyph_bounds }
+    }
+    /// The geometric edges of the box [`Self::bounds_measure`] measures, which Smart Guides line up
+    /// in a resize and on whole pixels: the same measure without Use Preview Bounds.
+    pub(crate) fn edges_measure(&self) -> vectorcraft_effects::preview::Measure {
+        vectorcraft_effects::preview::Measure { preview: false, ..self.bounds_measure() }
     }
     /// The side (screen points) of the bounding box's handles as the canvas draws them:
     /// [`box_handle_side`] of [`Self::theme_handle_side`] and [`Self::anchor_size`].
@@ -621,8 +684,11 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            hides_below: false,
+            erases_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,
@@ -639,13 +705,26 @@ impl ToolContext<'_> {
     /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
     /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
     /// ([`HitOptions::unfilled_interiors`]).
-    /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
-    /// acts on what is drawn and takes [`Self::hit_options`].
+    /// Only for what a press or a hover selects: loaded text acts on what is drawn and takes
+    /// [`Self::hit_options`], and a double-click or a guide's release takes
+    /// [`Self::double_click_hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions {
+            clip_outlines: true,
+            unfilled_interiors: self.unfilled_interiors,
+            painted_live_art_only: self.painted_live_art_only,
+            ..self.hit_options()
+        }
+    }
+
+    /// [`Self::hit_options`] for a double-click with a selection tool: it acts on what is drawn, not
+    /// on a clipping path's outline, and passes through the gaps of a blend or an envelope where a
+    /// press does ([`Self::painted_live_art_only`]).
+    pub fn double_click_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
+        vectorcraft_doc::hit::HitOptions { painted_live_art_only: self.painted_live_art_only, ..self.hit_options() }
     }
 }
 

@@ -10,7 +10,7 @@
 //! The tangents of each pair are worked out once, and the last [`MAX_KEPT`] pairs' are kept for
 //! the rest of the drag.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use craft_pathops::addons::pathtools::{Outline, Tangent, common_tangents};
 
@@ -132,11 +132,14 @@ impl TangentLine {
             }
             _ => None,
         };
-        // The subpaths under the press: at most as many segments as Smart Guides gather.
+        // The subpaths under the press: at most as many segments as Smart Guides gather. Within the
+        // Snapping Scope, as the subpaths the line may end on.
+        let art = cx.snap_art();
+        let outside = art.outside();
         let mut on: Option<(f64, (NodeId, usize), SubPath)> = None;
         let mut budget = BUDGET;
-        walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
-            if budget == 0 || !offered(cx, n) || !closed(n).is_some_and(|b| b.inflate(tol, tol).contains(start)) {
+        walk_but(&cx.doc.layers, &outside, &mut |n| {
+            if budget == 0 || !offered(cx, n) || !closed(n).is_some_and(|b| art.keeps(b) && b.inflate(tol, tol).contains(start)) {
                 return;
             }
             for (si, sp) in closed_subpaths(n) {
@@ -162,13 +165,15 @@ impl TangentLine {
         }
         self.from = Some((from_key, outline));
         // The subpaths the line may end on: closed ones with a curve, of the paths in the window,
-        // with separate budgets for art and guide objects.
+        // with separate budgets for art and guide objects, within the Snapping Scope.
         let window = visible(cx);
         let (listed, placed) = (&mut self.listed, &mut self.placed);
         let (mut art_budget, mut guide_budget) = (BUDGET, BUDGET);
-        walk_but(&cx.doc.layers, &HashSet::new(), &mut |n| {
+        walk_but(&cx.doc.layers, &outside, &mut |n| {
             let budget = if n.is_guide() { &mut guide_budget } else { &mut art_budget };
-            if *budget == 0 || !closed(n).is_some_and(|b| window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center()))) {
+            if *budget == 0
+                || !closed(n).is_some_and(|b| art.keeps(b) && window.is_none_or(|v| b.intersect(v).area() > 0.0 || v.contains(b.center())))
+            {
                 return;
             }
             for (si, sp) in closed_subpaths(n) {

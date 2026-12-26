@@ -36,15 +36,22 @@
 //!   only its first 3 numbers (its scale is the third).
 //!   - Scatter: the size (2, 3), spacing (5, 6) and scatter (8, 9) as (low, high) factors of the
 //!     art, the rotation in degrees (11, 12), how each varies (4, 7, 10, 13) and whether the
-//!     rotation follows the path (14), and 1 Tints (1).
+//!     rotation follows the path (14), and the colorization (1).
 //!   - Art: numbers 2 to 15 are the settings a path's art style holds as entries ([`ArtSettings`]):
-//!     the colorization (2: 0 None, 1 Tints; other codes color the art otherwise), the width as a factor
+//!     the colorization (2), the width as a factor
 //!     (3), `Spacing` (4), `Adjustment` (5), flipped along (6) and across (7), Scale Proportionately
 //!     (8), the lowest and highest width when the width follows the pen (9, 10, not drawn otherwise),
 //!     how the width varies (11, 0 Fixed), Stretch Between Guides (12) and the lengths of the art
 //!     before its first guide and after its second (13, 14, in the art's units, measured before
 //!     the art is flipped along the path), and `FoldAdjustment` (15).
-//!   - Pattern: its scale as a factor (3).
+//!   - Pattern: the colorization (2: 1 Tints, read only from 15 numbers) and its scale as a factor
+//!     (3). Its sections are, in order, the side tile, the two corner tiles (which is the outer one
+//!     isn't known), the end tile and the start tile ([`PatternTiles`]). A tile repeats at its frame
+//!     ([`tile_frame`]).
+//!   - The colorization codes of Scatter and Art brushes: 0 None, 1 Tints and 2 Tints and Shades, 2
+//!     by the order of the Brush Options menu, so a path in it is read only when its drawn look has the
+//!     colors the brush gives ([`drawn_paints`]). Other codes aren't read: a Hue Shift's key color
+//!     isn't known.
 //! - A Bristle brush's parameters start with 8 numbers: two codes, then the stiffness, bristle
 //!   thickness, density, paint opacity and bristle length as fractions and the size in
 //!   millimeters.
@@ -53,17 +60,19 @@
 //!   at the art's bounds isn't kept ([`without_frame`]); a wider one is.
 //!
 //! What isn't read keeps its default: an Art brush's settings that VectorCraft doesn't draw as the
-//! file does ([`art_options`]) apart from its colorization, the pattern brush's tiles
-//! (which slot is which tile isn't known) and the colorization of the other brushes, which is left
-//! at None so the art keeps its own colors.
+//! file does ([`art_options`]) apart from its colorization, a Pattern brush's options other than its
+//! scale and Tints, and a colorization whose code isn't read, which is left at None so the art keeps
+//! its own colors.
 
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use kurbo::Affine;
-use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
+use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, PatternBrush, Scatter, Variation};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, LineCap, Node, NodeId, NodeKind, Scaling, StrokeLayer};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -89,6 +98,25 @@ pub(super) const MAX_BRUSH_ART: usize = 5 * MAX_BRUSHES;
 pub(super) const MAX_BRUSH_ART_COLORS: usize = 20_000;
 /// Most [`art_weight`] copied into the brushes of one file, each brush counting its own copy.
 const MAX_BRUSH_ART_NODES: usize = 250_000;
+
+/// Most colors of an Art brush's art compared with a path's drawn look ([`drawn_paints`]): a path
+/// whose brush draws with more and is in Tints and Shades keeps its drawn look.
+pub(super) const MAX_LOOK_COLORS: usize = 256;
+
+/// Most work one import does comparing the colors of brushes in Tints and Shades with drawn looks:
+/// past it, such paths keep their drawn looks. Counted ([`spend`]): each object visited, in a look
+/// or in a brush's art ([`BrushArt::paints`], once per art section); each color of the art compared
+/// with those found before it; each of a brush's colors for a path ([`drawn_paints`]); and each of a
+/// look's colors compared with each of those. A comparison counts for more with a long swatch name
+/// ([`paint_work`]).
+#[cfg(not(test))]
+pub(super) const MAX_LOOK_COMPARISONS: usize = 1 << 26;
+/// The same for tests, which reach it with a small file.
+#[cfg(test)]
+pub(super) const MAX_LOOK_COMPARISONS: usize = 1 << 18;
+/// How much of it a writer counts on for the paths of one file ([`BrushesRead`]): less than all, as
+/// it works out what the reader does before the looks are written.
+const WRITTEN_LOOK_COMPARISONS: usize = MAX_LOOK_COMPARISONS - MAX_LOOK_COMPARISONS / 16;
 
 /// Most bytes of a plug-in object's parameters read (the brush manager's order of [`MAX_BRUSHES`]
 /// brushes with long names fits): the rest is left out.
@@ -135,11 +163,13 @@ pub(super) enum DraftKind {
         art: String,
         settings: Option<ArtSettings>,
     },
-    /// The five art sections the brush names, in its order (which is which tile isn't known), and
-    /// its scale (%).
+    /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%), its
+    /// colorization, and whether those are all the settings it has ([`all_settings_read`]).
     Pattern {
         tiles: [Option<String>; 5],
         scale: f64,
+        colorization: Colorization,
+        all_read: bool,
     },
     Bristle(Bristle),
 }
@@ -152,6 +182,30 @@ impl DraftKind {
             DraftKind::Art { .. } => Tool::Art,
             DraftKind::Pattern { .. } => Tool::Pattern,
             DraftKind::Bristle(_) => Tool::Bristle,
+        }
+    }
+
+    /// Name the art section `to` wherever this names `name`.
+    pub(super) fn rename_art(&mut self, name: &str, to: &str) {
+        let rename = |art: &mut String| {
+            if art == name {
+                *art = to.to_string();
+            }
+        };
+        match self {
+            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => rename(art),
+            DraftKind::Pattern { tiles, .. } => tiles.iter_mut().flatten().for_each(rename),
+            DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => {}
+        }
+    }
+
+    /// The section of each copy of art the brush holds; `None` for a Pattern brush whose tiles aren't
+    /// all known ([`PatternTiles::of`]).
+    pub(super) fn copies(&self) -> Option<Vec<&str>> {
+        match self {
+            DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => Some(vec![]),
+            DraftKind::Pattern { tiles, .. } => PatternTiles::of(tiles).map(|t| t.copies()),
+            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => Some(vec![art.as_str()]),
         }
     }
 }
@@ -252,38 +306,302 @@ pub(super) enum PathBrush {
 /// Does an Art brush draw `art` as the file does? It bends paths in solid colors: other objects
 /// are left out of the pieces, a gradient or pattern stays where it was and takes no color from the
 /// stroke, an effect isn't bent with its path, a stroke's outline isn't stretched along it, and art
-/// with no length along the path draws nothing.
+/// with no length along the path draws nothing. A plain stroke with butt caps on a path that is one
+/// point draws nothing in either, so it doesn't count.
 pub(super) fn art_bends(art: &Node) -> bool {
     let mut bends = art.geometric_bounds().is_some_and(|b| b.width() > 1e-9);
     art.walk(&mut |n| {
-        bends &= matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
-            && n.extras().mask.is_none()
+        let stroked = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none() && (marks_a_point(s) || !points_alone(n)));
+        bends &= paints_alone(n)
             && n.appearance.effects.is_empty()
-            && n.appearance.items.iter().all(|i| i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if !s.paint.is_none()))
+            && n.appearance.items.iter().all(|i| i.effects().is_empty() && !stroked(i))
             && vectorcraft_doc::swatches::node_paints(n).all(|p| matches!(p, Paint::Solid { .. } | Paint::None));
     });
     bends
 }
 
-/// The art sections of `drafts`' Art brushes that an Art brush draws as the file does, with the
-/// length of each (its width, the art running left to right).
-pub(super) fn bending_art(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> HashMap<String, f64> {
-    let names: HashSet<&String> = drafts
+/// What a Scatter or Art brush needs to know of its art section, worked out once ([`note_art`]).
+#[derive(Clone, Debug)]
+pub(super) struct BrushArt {
+    /// What a copy of the art costs ([`art_weight`]).
+    weight: usize,
+    /// The art's width, which runs left to right, when an Art brush draws the art as the file does
+    /// ([`art_bends`]).
+    length: Option<f64>,
+    /// [`Self::paints`], once a path in Tints and Shades has asked for them.
+    paints: OnceCell<Option<ArtPaints>>,
+    /// The most work that was left when that was too little to collect [`Self::paints`].
+    short: Cell<usize>,
+    /// [`Self::copy`], once a writer has asked for it.
+    copy: OnceCell<CopyWork>,
+    /// A path opened with a brush that has the art ([`Self::take`]).
+    taken: Cell<bool>,
+}
+
+/// Solid paints, each once: the first [`Self::shown`] of [`Self::paints`] draw, and the others are
+/// only in hidden objects. What draws nowhere, not even in a hidden look, is in neither: guides,
+/// points alone, hidden fills and strokes, and those or objects with an opacity of 0.
+#[derive(Clone, Debug)]
+pub(super) struct ArtPaints {
+    pub(super) paints: Vec<Paint>,
+    pub(super) shown: usize,
+}
+
+/// There was too little work left to collect the colors of a brush's art ([`BrushArt::paints`]).
+struct OutOfWork;
+
+/// What comparing the colors of one copy of a brush's art in a drawn look takes, its hidden objects
+/// counted too: what [`Self::compared`] works the number out from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CopyWork {
+    /// The objects visited.
+    objects: usize,
+    /// The paints the reader compares ([`shown_paints`]), repeats included.
+    paints: usize,
+    /// The sum of those paints' [`paint_work`].
+    paint_work: usize,
+}
+
+impl CopyWork {
+    /// The work of comparing a copy with `colors` colors, one more for the group the copy is in.
+    /// `solid`: the stroke is a solid color, which colors the art in shades that no swatch gives.
+    pub(super) fn compared(self, colors: usize, solid: bool) -> usize {
+        let each = if solid { self.paints } else { self.paint_work };
+        each.saturating_mul(colors).saturating_add(self.objects).saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`walk_painted`] has visited on this thread.
+    pub(crate) static PAINTED_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Take `n` off the work `left` ([`MAX_LOOK_COMPARISONS`]): with less than that left, nothing is
+/// left, and the answer is no.
+pub(super) fn spend(left: &mut usize, n: usize) -> bool {
+    let rest = left.checked_sub(n);
+    *left = rest.unwrap_or(0);
+    rest.is_some()
+}
+
+/// The work of copying `p` or comparing it with another paint: 1, and more with a long swatch name.
+pub(super) fn paint_work(p: &Paint) -> usize {
+    match p {
+        Paint::Solid { swatch: Some(s), .. } => 1 + byte_units(s.len()),
+        _ => 1,
+    }
+}
+
+/// Visit `n` and the objects in it that paint until `f` breaks: `f` tells whether to visit what the
+/// object it is given holds. A compound path paints with its own paints and not with its members'.
+pub(super) fn walk_painted<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> ControlFlow<(), bool>) -> ControlFlow<()> {
+    #[cfg(test)]
+    PAINTED_VISITS.set(PAINTED_VISITS.get() + 1);
+    if f(n)? && !matches!(n.kind, NodeKind::Compound { .. }) {
+        for c in n.children().into_iter().flatten() {
+            walk_painted(c, f)?;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Do the fills and strokes of `n` give every color it draws, apart from what the objects in it draw?
+/// Not those of an image, type, a symbol instance and other such objects, nor under an opacity mask
+/// or effects that are shown.
+pub(super) fn paints_alone(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
+        && n.extras().mask.is_none()
+        && n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).all(|e| !e.visible)
+}
+
+/// What the fills and strokes of `n` paint with, without those that are hidden, have an opacity of 0
+/// or paint nothing. `point`: what [`points_alone`] says of `n`. A point fills nothing and a plain
+/// stroke with butt caps draws nothing on it, so those are left out too. Round or square caps may draw
+/// a dot, and arrowheads and brushes their art.
+pub(super) fn shown_paints(n: &Node, point: bool) -> impl Iterator<Item = &Paint> {
+    let draws = move |i: &&AppearanceItem| !point || matches!(i, AppearanceItem::Stroke(s) if marks_a_point(s));
+    n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0).filter(draws).map(AppearanceItem::paint).filter(|p| !p.is_none())
+}
+
+/// May stroke `s` draw something on a path that is one point: a cap, an arrowhead or a brush's art?
+fn marks_a_point(s: &StrokeLayer) -> bool {
+    s.cap != LineCap::Butt || s.start_arrow.is_some() || s.end_arrow.is_some() || s.brush.is_some()
+}
+
+/// Does `n` have a stroke that draws with a brush, whose art may have colors other than the stroke's?
+pub(super) fn draws_brushed(n: &Node) -> bool {
+    n.appearance
+        .items
         .iter()
-        .filter_map(|d| match &d.kind {
-            DraftKind::Art { art, .. } => Some(art),
-            _ => None,
+        .any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) && i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
+}
+
+/// Is `n` a path or a compound path with no length and no height, which fills nothing?
+pub(super) fn points_alone(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. }) && n.geometric_bounds().is_none_or(|b| b.width().max(b.height()) <= 1e-9)
+}
+
+impl BrushArt {
+    pub(super) fn of(art: &Node) -> Self {
+        let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
+        Self { weight: art_weight(art), length, paints: OnceCell::new(), short: Cell::new(0), copy: OnceCell::new(), taken: Cell::new(false) }
+    }
+
+    /// What a copy of the art `art` (the one this was worked out from) in a drawn look takes to
+    /// compare.
+    pub(super) fn copy(&self, art: &Node) -> CopyWork {
+        *self.copy.get_or_init(|| {
+            let mut work = CopyWork::default();
+            let _ = walk_painted(art, &mut |n| {
+                work.objects += 1;
+                for p in shown_paints(n, points_alone(n)) {
+                    work.paints += 1;
+                    work.paint_work = work.paint_work.saturating_add(paint_work(p));
+                }
+                ControlFlow::Continue(true)
+            });
+            work
         })
-        .collect();
-    names.into_iter().filter_map(|n| art.get(n).filter(|a| art_bends(a)).and_then(|a| a.geometric_bounds()).map(|b| (n.clone(), b.width()))).collect()
+    }
+
+    /// Note that a path opened with a brush that has the art.
+    pub(super) fn take(&self) {
+        self.taken.set(true);
+    }
+
+    /// Has a path opened with a brush that has the art?
+    pub(super) fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// The solid paints of the art `art` (the one this was worked out from): `None` for art an Art
+    /// brush doesn't draw as the file does, that draws a clipping group (what its clip leaves of a color
+    /// isn't worked out; a hidden one is left out), that draws with more than [`MAX_LOOK_COLORS`]
+    /// (hidden ones past it are left out), or with more work than `left`, which collecting them the first time
+    /// takes its work off. The answer is kept, `None` too. Colors that were too much to collect stay so
+    /// until more work is left than at any time before: a writer gives some back
+    /// ([`BrushesRead::compare_back`]).
+    fn paints(&self, art: &Node, left: &mut usize) -> Option<&ArtPaints> {
+        self.length?;
+        if let Some(paints) = self.paints.get() {
+            return paints.as_ref();
+        }
+        let had = *left;
+        if had <= self.short.get() {
+            return None;
+        }
+        let Ok(paints) = Self::collect_paints(art, left) else {
+            self.short.set(had);
+            return None;
+        };
+        self.paints.get_or_init(|| paints).as_ref()
+    }
+
+    /// [`Self::paints`] of `art`, without keeping them. An error when it takes more work than `left`.
+    fn collect_paints(art: &Node, left: &mut usize) -> Result<Option<ArtPaints>, OutOfWork> {
+        let (mut paints, mut shown): (Vec<Paint>, usize) = (vec![], 0);
+        let mut short = false;
+        // What draws first, then the rest where there is any.
+        for rest in [false, true] {
+            let mut left_out = false;
+            let all = walk_painted(art, &mut |n| {
+                if !spend(left, 1) {
+                    short = true;
+                    return ControlFlow::Break(());
+                }
+                // A guide, or at an opacity of 0, it draws in no look, not even a hidden one.
+                if n.opacity <= 0.0 || n.is_guide() {
+                    return ControlFlow::Continue(false);
+                }
+                // Hidden, it leaves nothing in a look that isn't.
+                if !rest && !n.visible {
+                    left_out = true;
+                    return ControlFlow::Continue(false);
+                }
+                if matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+                    return if rest { ControlFlow::Continue(false) } else { ControlFlow::Break(()) };
+                }
+                for p in shown_paints(n, points_alone(n)) {
+                    if !spend(left, paints.len().saturating_mul(paint_work(p))) {
+                        short = true;
+                        return ControlFlow::Break(());
+                    }
+                    if !paints.contains(p) {
+                        if paints.len() < MAX_LOOK_COLORS {
+                            paints.push(p.clone());
+                        } else if !rest {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                ControlFlow::Continue(true)
+            });
+            if all.is_break() {
+                return if short { Err(OutOfWork) } else { Ok(None) };
+            }
+            if !rest {
+                shown = paints.len();
+            }
+            if !left_out {
+                break;
+            }
+        }
+        Ok(Some(ArtPaints { paints, shown }))
+    }
+}
+
+/// Do Art brush settings `s` color the art in Tints and Shades?
+pub(super) fn shades(s: &ArtSettings) -> bool {
+    colorization(s[0]) == Some(Colorization::TintsAndShades)
+}
+
+/// What the Art brush `draft` with settings `s` paints its art with on a path stroked in `stroke`:
+/// the art's paints as [`vectorcraft_brush::colorize`] colors them. `None` when `s` gives a
+/// colorization that isn't read, for art that doesn't bend or that has more than
+/// [`MAX_LOOK_COLORS`], or with more work than `left`, which this takes its work off. `sections`: the
+/// art sections; `art`: what [`note_art`] worked out about them.
+pub(super) fn drawn_paints(
+    draft: &BrushDraft,
+    s: &ArtSettings,
+    stroke: &Paint,
+    sections: &HashMap<String, Node>,
+    art: &HashMap<String, BrushArt>,
+    left: &mut usize,
+) -> Option<ArtPaints> {
+    let DraftKind::Art { art: name, .. } = &draft.kind else { return None };
+    let ArtPaints { paints, shown } = art.get(name)?.paints(sections.get(name)?, left)?;
+    // Each comes out with its own swatch name or the stroke's.
+    let work = paints.iter().fold(0usize, |sum, p| sum.saturating_add(paint_work(p).max(paint_work(stroke))));
+    if !spend(left, work) {
+        return None;
+    }
+    let items = paints.iter().map(|p| AppearanceItem::Fill(FillLayer::new(p.clone()))).collect();
+    let mut n = Node::path(NodeId(0), craft_geom::PathData::new(vec![]), Appearance { items, ..Appearance::default() });
+    vectorcraft_brush::colorize(&mut n, colorization(s[0])?, stroke);
+    Some(ArtPaints { paints: vectorcraft_doc::swatches::node_paints(&n).cloned().collect(), shown: *shown })
+}
+
+/// Work out what `drafts`' Scatter and Art brushes need to know of their art `sections` that `art`
+/// doesn't have yet: a section already in it isn't looked at again.
+pub(super) fn note_art(drafts: &[BrushDraft], sections: &HashMap<String, Node>, art: &mut HashMap<String, BrushArt>) {
+    for d in drafts {
+        if let DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } = &d.kind
+            && !art.contains_key(name)
+            && let Some(section) = sections.get(name)
+        {
+            art.insert(name.clone(), BrushArt::of(section));
+        }
+    }
 }
 
 /// Does the brush `draft` draw as `settings`, the settings a path's art style gives it? A path whose
 /// settings differ (Options of Selected Object) keeps its drawn look: a stroke names a brush, and
 /// has no settings of its own. An Art brush's settings that don't draw ([`drawn`]) may differ, and
 /// the path's own settings must be ones the brush would open with ([`art_options`], [`opens_live`]).
-/// `bending`: [`bending_art`].
-pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, bending: &HashMap<String, f64>) -> bool {
+/// `art`: [`note_art`]. In Tints and Shades, the path's drawn look must have the brush's colors too
+/// ([`drawn_paints`]), which `read::ops`' `shaded_as_look` checks.
+pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, art: &HashMap<String, BrushArt>) -> bool {
     let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs()).max(1.0);
     match (&draft.kind, settings) {
         (DraftKind::Calligraphic(d), PathBrush::Calligraphic(c)) => {
@@ -296,13 +614,13 @@ pub(super) fn draws_as(draft: &BrushDraft, settings: &PathBrush, bending: &HashM
         (DraftKind::Art { settings: Some(d), art: name, .. }, PathBrush::Art(s)) => {
             let (dd, ds) = (drawn(d), drawn(s));
             art_options(s).is_some()
-                && bending.get(name).is_some_and(|length| {
+                && art.get(name).and_then(|a| a.length).is_some_and(|length| {
                     // The guides match as lengths and as fractions of the art's length, so they differ
                     // neither on short art nor near the ends of long art.
                     dd.iter().zip(ds).all(|(a, b)| close(*a, b))
                         && [11, 12].iter().all(|&i| close(dd[i] / length, ds[i] / length))
-                        && opens_live(d, *length)
-                        && opens_live(s, *length)
+                        && opens_live(d, length)
+                        && opens_live(s, length)
                 })
         }
         _ => false,
@@ -322,23 +640,29 @@ fn drawn(s: &ArtSettings) -> ArtSettings {
     out
 }
 
+/// The colorization a brush's code gives: `None` for codes that aren't read.
+fn colorization(code: f64) -> Option<Colorization> {
+    match code {
+        0.0 => Some(Colorization::None),
+        1.0 => Some(Colorization::Tints),
+        2.0 => Some(Colorization::TintsAndShades),
+        _ => None,
+    }
+}
+
 /// What an Art brush's settings give VectorCraft's Art brush, its guides apart ([`guides`]): `None`
-/// when VectorCraft doesn't draw them as the file does: a colorization other than None or Tints, a
+/// when VectorCraft doesn't draw them as the file does: a [`colorization`] that isn't read, a
 /// width outside [`ArtBrush::WIDTH_RANGE`] or one that varies, both Scale Proportionately and Stretch
 /// Between Guides, a flip or scale that isn't 0 or 1, or a `Spacing`, `Adjustment` or
 /// `FoldAdjustment` other than 0, 1 and 1 (what other values change isn't known).
 fn art_options(s: &ArtSettings) -> Option<ArtBrush> {
-    let [colorization, scaling, spacing, adjustment, along, across, proportional, _, _, varies, segmented, _, _, fold] = *s;
+    let [color, scaling, spacing, adjustment, along, across, proportional, _, _, varies, segmented, _, _, fold] = *s;
     let switch = |v: f64| match v {
         0.0 => Some(false),
         1.0 => Some(true),
         _ => None,
     };
-    let colorization = match colorization {
-        0.0 => Colorization::None,
-        1.0 => Colorization::Tints,
-        _ => return None,
-    };
+    let colorization = colorization(color)?;
     let width = scaling * 100.0;
     let (low, high) = ArtBrush::WIDTH_RANGE;
     if !(low..=high).contains(&width) || varies != 0.0 || spacing != 0.0 || adjustment != 1.0 || fold != 1.0 {
@@ -371,12 +695,45 @@ fn guides_fit(s: &ArtSettings, length: f64) -> bool {
     s[10] == 0.0 || guides(s, length).is_some()
 }
 
-/// Does a path with Art brush settings `s`, its art of length `length`, open with the brush on its
-/// stroke? Its guides must fit ([`guides_fit`]). Scale Proportionately keeps the drawn look:
-/// VectorCraft's Art brush sizes proportional art by the path's length and not by the stroke's
-/// weight.
+/// Does a path with Art brush settings `s` and art of length `length` open with the brush on its
+/// stroke, its colors in Tints and Shades apart ([`shades_compare`])? Its guides must fit
+/// ([`guides_fit`]). Scale Proportionately keeps the drawn look: VectorCraft's Art brush sizes
+/// proportional art by the path's length and not by the stroke's weight.
 fn opens_live(s: &ArtSettings, length: f64) -> bool {
     s[6] == 0.0 && guides_fit(s, length)
+}
+
+/// For writers: the work of the reader comparing the colors of a path with settings `s` and the art
+/// section `name` with its drawn look, which is taken off the work `left`; `None` when it doesn't
+/// compare them within `left`, or the art has more than [`MAX_LOOK_COLORS`]. The work is worked out
+/// from the art, before the look is written: a copy of the art on each of the path's `parts`
+/// subpaths, in the color `stroke`, and its `fills`. A path with too much for what is left takes nothing off it but the collecting of the
+/// art's colors, once per section ([`BrushArt::paints`]): it is written without its brush, and the
+/// reader compares nothing for it. The art is looked at once per section, however many paths are
+/// asked about, and again only when more work is left than when its colors were too much to collect. Settings other than Tints and Shades compare nothing.
+fn shades_compare(
+    s: &ArtSettings,
+    name: &str,
+    sections: &HashMap<String, Node>,
+    art: &HashMap<String, BrushArt>,
+    (parts, stroke, fills): (usize, &Paint, &[&Paint]),
+    left: &mut usize,
+) -> Option<usize> {
+    if !shades(s) {
+        return Some(0);
+    }
+    let (section, a) = sections.get(name).zip(art.get(name))?;
+    let before = *left;
+    let Some(ArtPaints { paints, .. }) = a.paints(section, left) else {
+        *left = before;
+        return None;
+    };
+    let colors = paints.len() + fills.len();
+    let drawn = paints.iter().fold(0usize, |sum, p| sum.saturating_add(paint_work(p).max(paint_work(stroke))));
+    let copy = a.copy(section).compared(colors, stroke.color().is_some());
+    let filled = fills.iter().fold(1usize, |sum, p| sum.saturating_add(1).saturating_add(paint_work(p).saturating_mul(colors)));
+    let all = copy.saturating_mul(parts.max(1)).saturating_add(filled).saturating_add(drawn);
+    (all <= *left && spend(left, all)).then_some(all)
 }
 
 /// The brush named `name` of kind `kind` from its parameters `params`.
@@ -424,8 +781,7 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                         scatter,
                         rotation,
                         rotation_relative_to_path: *p14 == 1.0,
-                        // The first of the 15 numbers: 1 is Tints.
-                        colorization: if n.first() == Some(&1.0) { Colorization::Tints } else { Colorization::None },
+                        colorization: n.first().and_then(|c| colorization(*c)).unwrap_or(Colorization::None),
                         modes: Some(modes),
                         ..Scatter::default()
                     };
@@ -440,7 +796,7 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                         match art_options(settings).filter(|_| first == 1.0) {
                             Some(brush) => (brush, Some(*settings)),
                             None => {
-                                let colorization = if settings[0] == 1.0 { Colorization::Tints } else { Colorization::None };
+                                let colorization = colorization(settings[0]).unwrap_or(Colorization::None);
                                 (ArtBrush { colorization, ..ArtBrush::default() }, None)
                             }
                         }
@@ -452,9 +808,16 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     DraftKind::Art { brush, art: art()?, settings }
                 }
                 _ => {
-                    let [_, _, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
+                    let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };
                     let tiles: [Option<String>; 5] = tiles.try_into().map_err(|_| BrushError::Values)?;
-                    DraftKind::Pattern { tiles, scale: p3 * 100.0 }
+                    // Of the older form's 8 numbers only the scale is known.
+                    let tints = n.len() == 15 && *p2 == 1.0;
+                    let colorization = if tints { Colorization::Tints } else { Colorization::None };
+                    // The newer form's field after the tiles isn't known; it is `0 0` in the files read
+                    // so far. Fields past that form's aren't known either.
+                    let extra_plain =
+                        fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).is_some_and(|f| f.trim() == "0 0"));
+                    DraftKind::Pattern { tiles, scale: p3 * 100.0, colorization, all_read: extra_plain && all_settings_read(&n) }
                 }
             }
         }
@@ -504,8 +867,8 @@ fn turn_unlinked_masks(n: &mut Node) {
 /// The brushes of `drafts`, their art from the sections `art` (by name), in the brush manager's
 /// `order` (brushes it doesn't list after those it does, in the order of their objects), each
 /// kept within its ranges → the brushes and how many were left out: those whose art isn't read,
-/// pattern brushes (which slot holds which tile isn't known), a second brush of the same name, and
-/// brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`].
+/// Pattern brushes whose tiles aren't all known ([`PatternTiles::of`]), a second brush of the same
+/// name, and brushes whose copies of art go past [`MAX_BRUSH_ART_NODES`].
 pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node>, order: Option<&[(Tool, String)]>) -> (Vec<Brush>, usize) {
     finish_brushes_within(drafts, art, order, MAX_BRUSH_ART_NODES)
 }
@@ -539,7 +902,7 @@ fn byte_units(bytes: usize) -> usize {
 /// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
 /// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
 /// numbers, a placed document's link). Children and masks' art are nodes of their own.
-fn held(n: &Node) -> usize {
+pub(super) fn held(n: &Node) -> usize {
     let kind = match &n.kind {
         NodeKind::Path { path, .. } => path.anchor_count(),
         NodeKind::Text(t) => {
@@ -563,6 +926,11 @@ fn held(n: &Node) -> usize {
         NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => 0,
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::RulerGuide { .. } => 0,
     };
+    kind.saturating_add(held_extras(n))
+}
+
+/// The part of [`held`] that isn't in `n`'s kind: its object tags and its graph.
+pub(super) fn held_extras(n: &Node) -> usize {
     let extras = n.extras();
     let tags = extras.attrs.as_deref().map_or(0, |a| {
         let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
@@ -572,7 +940,7 @@ fn held(n: &Node) -> usize {
         .graph
         .as_deref()
         .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
-    kind.saturating_add(tags).saturating_add(graph)
+    tags.saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.
@@ -580,36 +948,150 @@ pub(super) fn kept(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> Vec<bo
     kept_brushes(drafts, art, MAX_BRUSH_ART_NODES)
 }
 
-/// Which of `drafts` become brushes, with at most `budget` of [`art_weight`] copied into them: not
-/// a pattern brush, a brush whose art isn't read, a brush whose art would go past `budget`, or a
-/// brush named as one kept before it.
+/// [`kept`] for all but Pattern brushes, from what [`note_art`] worked out about the art sections: it
+/// doesn't note the tiles of Pattern brushes, whose paths keep their drawn look and which take nothing
+/// from the others.
+pub(super) fn kept_noted(drafts: &[BrushDraft], art: &HashMap<String, BrushArt>) -> Vec<bool> {
+    kept_weighed(drafts, |name| art.get(name).map(|a| a.weight), MAX_BRUSH_ART_NODES)
+}
+
+/// Which of `drafts` become brushes, with at most `budget` of [`art_weight`] copied into them.
 pub(super) fn kept_brushes(drafts: &[BrushDraft], art: &HashMap<String, Node>, budget: usize) -> Vec<bool> {
-    let mut copied = 0usize;
     let mut weights: HashMap<&str, usize> = HashMap::new();
+    let weigh = |name: &str| art.get_key_value(name).map(|(key, a)| *weights.entry(key.as_str()).or_insert_with(|| art_weight(a)));
+    kept_weighed(drafts, weigh, budget)
+}
+
+/// Which of `drafts` become brushes, with at most `budget` of the weights `weigh` gives art sections
+/// by name (`None` for art that isn't read) copied into them: not a Pattern brush whose tiles aren't
+/// all known ([`PatternTiles::of`]), a brush with art that isn't read, a brush whose art would go past
+/// `budget`, or a brush named as one kept before it. The Pattern brushes come after all the others:
+/// their paths keep their drawn look, so they don't take the name or the budget of a brush whose paths
+/// come in brushed.
+fn kept_weighed(drafts: &[BrushDraft], mut weigh: impl FnMut(&str) -> Option<usize>, budget: usize) -> Vec<bool> {
+    let mut copied = 0usize;
     let mut names: HashSet<&str> = HashSet::new();
-    drafts
-        .iter()
-        .map(|d| {
-            let fits = match &d.kind {
-                _ if names.contains(d.name.as_str()) => false,
-                DraftKind::Calligraphic(_) | DraftKind::Bristle(_) => true,
-                DraftKind::Pattern { .. } => false,
-                DraftKind::Scatter { art: name, .. } | DraftKind::Art { art: name, .. } => art.get_key_value(name).is_some_and(|(key, a)| {
-                    let weight = *weights.entry(key.as_str()).or_insert_with(|| art_weight(a));
-                    let total = copied.saturating_add(weight);
-                    let fits = total <= budget;
-                    if fits {
-                        copied = total;
-                    }
-                    fits
-                }),
-            };
-            if fits {
+    let (pattern, others): (Vec<_>, Vec<_>) = drafts.iter().enumerate().partition(|(_, d)| matches!(d.kind, DraftKind::Pattern { .. }));
+    let mut kept: Vec<(usize, bool)> = others
+        .into_iter()
+        .chain(pattern)
+        .map(|(i, d)| {
+            let copies = if names.contains(d.name.as_str()) { None } else { d.kind.copies() };
+            let total = copies.and_then(|copies| {
+                copies.into_iter().try_fold(copied, |sum, name| Some(sum.saturating_add(weigh(name)?)).filter(|sum| *sum <= budget))
+            });
+            if let Some(total) = total {
+                copied = total;
                 names.insert(&d.name);
             }
-            fits
+            (i, total.is_some())
         })
-        .collect()
+        .collect();
+    kept.sort_unstable();
+    kept.into_iter().map(|(_, kept)| kept).collect()
+}
+
+/// How many of the brushes [`finish_brushes`] makes of `drafts` lose settings of the file: Pattern
+/// brushes whose numbers hold more than is read ([`all_settings_read`]).
+pub(super) fn settings_unread(drafts: &[BrushDraft], art: &HashMap<String, Node>) -> usize {
+    drafts.iter().zip(kept(drafts, art)).filter(|(d, kept)| *kept && matches!(d.kind, DraftKind::Pattern { all_read: false, .. })).count()
+}
+
+/// The note for the Pattern brushes [`settings_unread`] counts.
+pub(super) fn settings_unread_note(n: usize) -> String {
+    format!("Pattern brushes came in without the settings VectorCraft can't read yet ({n})")
+}
+
+/// Do a Pattern brush's numbers `n` hold nothing past what is read, its scale and None or Tints? The
+/// others are then as a brush has them that sets no option: 1 for the first and for `Adjustment` (5),
+/// the scale again (9, 10) and 0. Numbers past the 15th aren't known, whatever they are.
+fn all_settings_read(n: &[f64]) -> bool {
+    let [first, colorization, scale, rest @ ..] = n else { return false };
+    let plain = [0.0, 1.0, 0.0, 0.0, 0.0, *scale, *scale, 0.0, 0.0, 0.0, 0.0, 0.0];
+    *first == 1.0 && (*colorization == 0.0 || (n.len() == 15 && *colorization == 1.0)) && plain.starts_with(rest)
+}
+
+/// The art sections of a Pattern brush's tiles.
+struct PatternTiles<'a> {
+    side: &'a str,
+    /// The tile at both kinds of corner.
+    corner: Option<&'a str>,
+    start: Option<&'a str>,
+    end: Option<&'a str>,
+}
+
+impl<'a> PatternTiles<'a> {
+    /// The tiles of a brush whose object names the sections `slots`, in its order: the side tile, two
+    /// corner tiles, the end tile and the start tile. Which corner slot is the outer corner's isn't
+    /// known, so a brush whose two corner slots differ is `None`, as is one without a side tile.
+    fn of(slots: &'a [Option<String>; 5]) -> Option<Self> {
+        let [side, corner, other_corner, end, start] = slots.each_ref().map(|s| s.as_deref());
+        if corner != other_corner {
+            return None;
+        }
+        Some(Self { side: side?, corner, start, end })
+    }
+
+    /// The section of each copy of art [`pattern_brush`] makes: the corner tile's at both corners.
+    fn copies(&self) -> Vec<&'a str> {
+        [Some(self.side), self.corner, self.corner, self.start, self.end].into_iter().flatten().collect()
+    }
+}
+
+/// The Pattern brush of the sections `slots` ([`PatternTiles::of`]) of `art`, at `scale` (%):
+/// `None` when its tiles aren't all known or one's art isn't read.
+fn pattern_brush(slots: &[Option<String>; 5], scale: f64, colorization: Colorization, art: &HashMap<String, Node>) -> Option<PatternBrush> {
+    let tiles = PatternTiles::of(slots)?;
+    // The tile's art without its frame, and the frame.
+    let tile = |name: &str| {
+        let mut a = art.get(name)?.clone();
+        // Found before the art is turned over, which leaves a setting on each path.
+        let frame = tile_frame(&a);
+        if frame.is_some() {
+            // The reader finds the sections the brushes use by their art's ids.
+            let id = a.id;
+            a = without_first(a);
+            a.id = id;
+        }
+        // The side of the section with y up draws on the right of the path, as an Art brush's does.
+        // Turned over, a corner tile meets the side tiles on its right and below it, as
+        // [`PatternBrush::outer_corner`] takes it.
+        turn_over(&mut a);
+        Some((a, frame.map(|f| kurbo::Rect::new(f.x0, -f.y1, f.x1, -f.y0))))
+    };
+    // No tile when the slot names none, and no brush when the tile it names isn't read.
+    let named = |name: Option<&str>| match name {
+        Some(name) => tile(name).map(|(a, frame)| (Some(a), frame)),
+        None => Some((None, None)),
+    };
+    let (side, side_frame) = tile(tiles.side)?;
+    let (corner, corner_frame) = named(tiles.corner)?;
+    let (start, start_frame) = named(tiles.start)?;
+    let (end, end_frame) = named(tiles.end)?;
+    Some(PatternBrush {
+        side_frame,
+        outer_corner_frame: corner_frame,
+        inner_corner_frame: corner_frame,
+        start_frame,
+        end_frame,
+        side,
+        outer_corner: corner.clone(),
+        inner_corner: corner,
+        start,
+        end,
+        scale,
+        colorization,
+        ..PatternBrush::default()
+    })
+}
+
+/// The box a tile repeats at, that its frame gives: the unpainted rectangle behind the tile's art.
+/// Art can reach past it. `None` for a tile without a frame, or with one at its art's bounds
+/// ([`without_frame`]), which repeats at those bounds.
+fn tile_frame(tile: &Node) -> Option<kurbo::Rect> {
+    let NodeKind::Group { children, clip: false } = &tile.kind else { return None };
+    let [first, _, ..] = children.as_slice() else { return None };
+    first.geometric_bounds().filter(|_| unpainted_rectangle(first))
 }
 
 /// [`finish_brushes`] with at most `budget` of [`art_weight`] copied into the brushes (each brush
@@ -646,7 +1128,7 @@ pub(super) fn finish_brushes_within(
                 }
                 BrushKind::Art(ArtBrush { art: a, ..brush })
             }),
-            DraftKind::Pattern { .. } => None,
+            DraftKind::Pattern { tiles, scale, colorization, .. } => pattern_brush(&tiles, scale, colorization, art).map(BrushKind::Pattern),
             DraftKind::Bristle(b) => Some(BrushKind::Bristle(b)),
         };
         match kind {
@@ -730,6 +1212,14 @@ pub(super) fn without_frame(art: Node) -> Node {
     if !exact || !unpainted_rectangle(first) {
         return art;
     }
+    without_first(art)
+}
+
+/// The group `art` without its first object, or the one object left in it when the group has no look
+/// or state of its own ([`without_frame`]).
+fn without_first(art: Node) -> Node {
+    let NodeKind::Group { children, .. } = &art.kind else { return art };
+    let Some((_, rest)) = children.split_first() else { return art };
     let plain = art.opacity >= 1.0
         && art.visible
         && !art.locked
@@ -775,6 +1265,8 @@ pub(crate) struct BrushRead {
     /// its stroke: a Calligraphic brush, or an Art brush whose art an Art brush draws as the file
     /// does ([`art_bends`]) and whose settings VectorCraft draws as the file does ([`art_options`],
     /// with guides that leave art between them and without Scale Proportionately: [`opens_live`]).
+    /// For a brush in Tints and Shades, [`BrushesRead::style_reads`] also counts what each path
+    /// written with it takes to compare; nothing is collected here for a brush no path has.
     pub live: bool,
 }
 
@@ -788,12 +1280,12 @@ pub(crate) fn read_brush_object(plugin: &str, name: &str, params: &str, art: Opt
         sections.insert(section.clone(), a.clone());
     }
     let drafts = [draft];
-    let live = kept(&drafts, &sections).first().copied().unwrap_or(false)
+    let mut art = HashMap::new();
+    note_art(&drafts, &sections, &mut art);
+    let live = kept_noted(&drafts, &art).first().copied().unwrap_or(false)
         && match &drafts[0].kind {
             DraftKind::Calligraphic(_) => true,
-            DraftKind::Art { settings: Some(s), art: section, .. } => {
-                bending_art(&drafts, &sections).get(section).is_some_and(|length| opens_live(s, *length))
-            }
+            DraftKind::Art { settings: Some(s), art: name, .. } => art.get(name).and_then(|a| a.length).is_some_and(|length| opens_live(s, length)),
             _ => false,
         };
     let [draft] = drafts;
@@ -832,8 +1324,16 @@ pub(crate) struct BrushesRead {
     /// The brush a stroke that names a brush is drawn with, by name: the first one kept
     /// ([`kept`]), as an index in [`Self::drafts`].
     by_name: HashMap<String, usize>,
-    /// The art an Art brush draws as the file does, with its length ([`bending_art`]).
-    bending: HashMap<String, f64>,
+    /// The brushes' art, by section name.
+    sections: HashMap<String, Node>,
+    /// What [`note_art`] works out about [`Self::sections`].
+    art: HashMap<String, BrushArt>,
+    /// How much more work the reader may do comparing the colors of the paths written after those
+    /// checked ([`WRITTEN_LOOK_COMPARISONS`]).
+    look_comparisons: usize,
+    /// The work of comparing the colors of the paths checked, without that of collecting their art's
+    /// ([`Self::compare_back`]).
+    compared: usize,
 }
 
 impl BrushesRead {
@@ -849,32 +1349,64 @@ impl BrushesRead {
             }
             drafts.push(d);
         }
+        let mut art = HashMap::new();
+        note_art(&drafts, &sections, &mut art);
         let mut by_name = HashMap::new();
-        for (i, (d, k)) in drafts.iter().zip(kept(&drafts, &sections)).enumerate() {
+        for (i, (d, k)) in drafts.iter().zip(kept_noted(&drafts, &art)).enumerate() {
             if k {
                 by_name.entry(d.name.clone()).or_insert(i);
             }
         }
-        let bending = bending_art(&drafts, &sections);
-        Self { drafts, by_name, bending }
+        Self { drafts, by_name, sections, art, look_comparisons: WRITTEN_LOOK_COMPARISONS, compared: 0 }
+    }
+
+    /// The work of comparing the colors of the paths checked so far.
+    pub(crate) fn compared(&self) -> usize {
+        self.compared
+    }
+
+    /// Of the paths checked, those written take the work `compared` ([`Self::compared`]): the rest is
+    /// left for others. The colors of a brush's art are collected once, so that work stays taken.
+    pub(crate) fn compare_back(&mut self, compared: usize) {
+        self.look_comparisons += self.compared.saturating_sub(compared);
+        self.compared = self.compared.min(compared);
     }
 
     /// Does the reader read every stroke of art style `parsed` ([`crate::import::parse_art_style`])
-    /// that names a brush with that brush on it, at the brush's own settings? A style the reader
-    /// doesn't read, or that names a brush no object gives, or an Art brush in a style with effects,
-    /// isn't read so.
-    pub(crate) fn style_reads(&self, parsed: &crate::import::ParsedStyle) -> bool {
+    /// that names a brush with that brush on it, at the brush's own settings, on a path of `parts`
+    /// subpaths? A style the reader doesn't read, or that names a brush no object gives, or an Art
+    /// brush in a style with effects, isn't read so, nor is one in Tints and Shades once the paths
+    /// checked before it have spent the reader's comparisons ([`shades_compare`]). Asked once for each
+    /// path written, and again for one taken out and written once more ([`Self::compare_back`]).
+    pub(crate) fn style_reads(&mut self, parsed: &crate::import::ParsedStyle, parts: usize) -> bool {
         use super::style::StyleItem;
         let st = &parsed.style;
         if !st.plain {
             return false;
         }
-        st.items.iter().all(|item| match item {
-            StyleItem::Stroke { brush: Some((name, settings)), .. } => {
+        let before = self.compared;
+        let reads = st.items.iter().all(|item| match item {
+            StyleItem::Stroke { paint, brush: Some((name, settings)), .. } => {
                 let Some(draft) = self.by_name.get(name).and_then(|i| self.drafts.get(*i)) else { return false };
-                draws_as(draft, settings, &self.bending) && !(matches!(settings, PathBrush::Art(_)) && !st.effects.is_empty())
+                draws_as(draft, settings, &self.art)
+                    && match (&draft.kind, settings) {
+                        (DraftKind::Art { art, .. }, PathBrush::Art(s)) => {
+                            let fills: Vec<&Paint> =
+                                st.items.iter().filter_map(|i| if let StyleItem::Fill(p) = i { Some(p) } else { None }).collect();
+                            st.effects.is_empty()
+                                && shades_compare(s, art, &self.sections, &self.art, (parts, paint, &fills), &mut self.look_comparisons)
+                                    .inspect(|work| self.compared += work)
+                                    .is_some()
+                        }
+                        _ => true,
+                    }
             }
             _ => true,
-        })
+        });
+        if !reads {
+            // It is written without its brushes, so the reader compares nothing for it.
+            self.compare_back(before);
+        }
+        reads
     }
 }

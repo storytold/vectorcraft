@@ -2,7 +2,7 @@
 //! fixed ones (`__params`, not shown) added. One row per parameter the command takes, its kind from the value the
 //! dialog opens with; the tables below say which are distances, choices and in what order.
 
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
@@ -10,10 +10,12 @@ use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 
+use super::centerline_preview::CenterlinePreview;
 use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
+use crate::i18n::Lang;
 
 /// A document's place in its history: its uid, its revert count and its undo step (`History::step`).
 pub(crate) type UndoStep = (u64, u64, (u64, u64));
@@ -65,6 +67,8 @@ struct Open {
     linked: Option<f64>,
     previews: bool,
     preview: LivePreview,
+    /// Centerline: the trace its preview waits for.
+    centerline: CenterlinePreview,
     /// Set Role Swatch: the role the Swatch row was last filled for.
     filled_for: Option<String>,
     /// The uid of the document whose objects the dialog edits and its revert count when the dialog opened.
@@ -86,21 +90,26 @@ struct Open {
 
 /// What the rows are built against: the document's colour model and its length units.
 #[derive(Clone, Copy)]
-struct Setting {
+pub(super) struct Setting {
     cmyk: bool,
     units: LengthUnits,
     /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
     /// that unit's field rounds the narrowest width to 0.
     sliver_units: LengthUnits,
+    /// The Type and Stroke units (Preferences › Units), for a recorded step's rows ([`step_units`]).
+    type_units: LengthUnits,
+    stroke_units: LengthUnits,
 }
 
 impl Setting {
-    fn of(app: &VectorcraftApp) -> Self {
+    pub(super) fn of(app: &VectorcraftApp) -> Self {
         Self {
             cmyk: app.session.active().is_some_and(|s| s.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk),
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
             sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
+            type_units: crate::canvas::rulers::type_lengths(app),
+            stroke_units: crate::canvas::rulers::stroke_lengths(app),
         }
     }
 
@@ -194,6 +203,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         linked,
         previews,
         preview: LivePreview::default(),
+        centerline: CenterlinePreview::default(),
         filled_for: None,
         doc,
         reverts_of,
@@ -210,6 +220,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
 /// calls it first: an edit made on that preview would go away with it when the new dialog opens.
 pub(crate) fn cancel_open_preview(app: &mut VectorcraftApp) {
     let Some(mut open) = app.command_dialog.open.take() else { return };
+    open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         std::mem::take(&mut open.preview).cancel(app);
     }
@@ -263,12 +274,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 fn step(app: &mut VectorcraftApp, open: &mut Open) {
     if !on_document(app, open) {
+        open.centerline.stop(app);
         return;
     }
     let Some(dialogs) = app.dialogs() else { return };
     let id = open.id;
     let seen = dialogs.with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| (d.fields().clone(), d.is_previewing())));
     let Some((fields, previewing)) = seen else {
+        open.centerline.stop(app);
         return;
     };
     let params = command_params(&open.command, &open.opening, Setting::of(app));
@@ -309,12 +322,37 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             return;
         }
         let value = call(&open.command, &open.fixed, open.linked, json);
+        // Centerline runs only once its values are traced, off the UI thread.
+        if open.command == crate::addons::pathtools::CENTERLINE {
+            // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
+            // art to trace.
+            if !open.preview.due(app, previewing, &open.command, &value) {
+                if open.preview.refused(app, &open.command, &value) {
+                    open.centerline.stop_on_refusal(app);
+                } else {
+                    open.centerline.stop(app);
+                }
+                return;
+            }
+            if app.session.tool_editing() {
+                open.centerline.stop(app);
+                return;
+            }
+            if !open.centerline.ready(app, &value) {
+                return;
+            }
+        }
         // The preview reports a refusal in the status bar itself.
-        let _ = open.preview.run(app, previewing, &open.label, &open.command, &value);
+        let answer = open.centerline.with_found(app, |app| open.preview.run(app, previewing, &open.label, &open.command, &value));
+        if let Some(answer) = answer {
+            open.centerline.previewed(app, answer.is_err());
+        }
         if open.history_restores.is_some() {
             // Repeat Options keeps edits made outside the dialog.
             open.preview.keep_outside_edits(app);
         }
+    } else {
+        open.centerline.stop(app);
     }
 }
 
@@ -326,7 +364,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
 /// dialogs also refuse to run after a rollback. Repeat Options also refuses to run after a change to the selected
 /// repeats or their kinds.
 fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> Result<Value, String> {
-    let open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
+    let mut open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
         app.command_dialog.open = Some(open);
         return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
@@ -345,7 +383,11 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
     let result = if open.previews {
-        open.preview.clone().commit(app, &open.command, value)
+        // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
+        if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
+            open.centerline.finish(app, &value);
+        }
+        open.centerline.with_found(app, |app| open.preview.clone().commit(app, &open.command, value))
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
         let at = |x: &str, y: &str| Some(craft_geom::Point::new(value.get(x)?.as_f64()?, value.get(y)?.as_f64()?));
@@ -366,7 +408,8 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
 /// stopped recording put the make in an Action. When both the make and Undo will be taken out of the journal, Cancel
 /// needs no free recording step.
 fn cancel(app: &mut VectorcraftApp, token: &Arc<()>) {
-    let Some(open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    let Some(mut open) = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)) else { return };
+    open.centerline.stop(app);
     if on_document(app, &open) && !reverted(app, &open) {
         open.preview.cancel(app);
     }
@@ -495,17 +538,326 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
 
+/// The rows of the dialog that playback shows for a recorded step of `command` with `params`: one for each switch,
+/// number, color, listed choice and text in them, a distance in the unit [`step_units`] gives. A param that names an
+/// object, a place in the document or the order ([`STEP_REFERENCES`]) and a word of the command's own have none, and
+/// stay as recorded.
+pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
+    let mut rows = command_params(command, params, setting);
+    rows.retain(|row| match params.get(&row.key) {
+        Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
+        Some(Value::String(text)) => {
+            (is_step_text(command, &row.key) && !is_step_value(command, &row.key))
+                || (hex_rgb(text).is_some() && is_color_param(command, &row.key))
+                || choices(command, &row.key).is_some()
+                || is_text_flow(command, &row.key)
+                || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
+        }
+        _ => false,
+    });
+    let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
+    let in_units = |mut row: Param| {
+        // Blend Options' `value` is a count of steps, except as a distance between them.
+        let blend_steps = command == "object.blend.options" && row.key == "value" && units_of("value").is_none();
+        let counts = blend_steps || STEP_COUNTS.contains(&row.key.as_str());
+        if let Some(count) = params.get(&row.key).and_then(form::whole_number).filter(|_| counts) {
+            row.kind = ParamKind::int(None, None, count);
+            return row;
+        }
+        // A step records 45 for 45.0, and the person can type a fraction in its place.
+        if let ParamKind::Number { decimals, .. } = &mut row.kind {
+            *decimals = (*decimals).max(3);
+        }
+        match units_of(&row.key) {
+            Some(units) => row.length(units),
+            None => row,
+        }
+    };
+    rows.into_iter().map(in_units).collect()
+}
+
+/// Whether `key` of `command` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is
+/// its name, as is the new name of a graph design or a width profile. The value of an object's tag is no color either.
+fn is_color_param(command: &str, key: &str) -> bool {
+    match command {
+        "graph.design" | "stroke.widthProfile.rename" if key == "to" => return false,
+        "object.tag.add" | "object.tag.set" if key == "value" => return false,
+        _ => {}
+    }
+    key == "color"
+        || key.ends_with("Color")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
+}
+
+/// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
+/// Change All puts in place of each word.
+fn is_step_text(command: &str, key: &str) -> bool {
+    STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
+}
+
+/// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
+pub(super) fn step_params(params: &Map<String, Value>) -> Cow<'_, Map<String, Value>> {
+    let recorded = params.get("color").filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value);
+    let Some(color) = recorded else { return Cow::Borrowed(params) };
+    let mut params = params.clone();
+    params.insert("color".into(), Value::String(color.to_hex()));
+    Cow::Owned(params)
+}
+
+/// The `#rrggbb` `picked` in the color model of the color `recorded` as its components; `None` for one that was
+/// recorded as text.
+pub(super) fn in_recorded_model(recorded: &Value, picked: &Value) -> Option<Value> {
+    let recorded = Some(recorded).filter(|color| !color.is_string()).and_then(vectorcraft_engine::cmd::color_value)?;
+    let picked = vectorcraft_color::Color::from_display_rgb_in(hex_rgb(picked.as_str()?)?, recorded.model());
+    Some(crate::panels::color_json(&picked))
+}
+
+/// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
+/// not list: no menu item opens this dialog on them. Each is in the unit that the command's own dialog or panel shows
+/// it in. The place and size of what a step draws, moves or spaces are in the General unit, a stroke's weight in the
+/// Stroke unit, and a type size, leading and baseline shift in the Type unit.
+fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Setting) -> Option<LengthUnits> {
+    let general: &[&str] = match command {
+        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => &["x", "y", "width", "height", "radius"],
+        "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
+        "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
+        "shape.flare" => &["cx", "cy", "x2", "y2"],
+        "shape.editFlare" => &["cx", "cy", "x2", "y2", "diameter", "pathLength"],
+        "pattern.options" => &["width", "height", "hSpacing", "vSpacing"],
+        "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" => &["dx", "dy"],
+        "object.slice.move" | "object.slice.duplicate" | "text.touchType" | "text.reshapeArea" => &["dx", "dy"],
+        "edit.paste" | "edit.pasteWithoutFormatting" | "symbol.duplicateLinked" => &["dx", "dy"],
+        "path.reshapeSegment" | "object.mesh.movePoint" | "object.mesh.movePoints" => &["dx", "dy"],
+        "object.slice.create" | "object.slice.setRect" => &["x", "y", "width", "height"],
+        "guide.add" | "guide.move" => &["pos", "dx", "dy"],
+        "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
+        // Absolute scales are the size each object becomes.
+        "object.transformEach" if params.get("relative").and_then(Value::as_bool) == Some(false) => &["moveH", "moveV", "scaleH", "scaleV"],
+        "object.transformEach" => &["moveH", "moveV"],
+        "object.stepAndRepeat" => &["margin", "gap", "gapX", "gapY"],
+        "addon.arrange.grid" | "addon.arrange.offset" => &["gap", "gapX", "gapY"],
+        "object.path.splitIntoGrid" => &["gutter", "rowGutter", "columnGutter", "totalWidth", "totalHeight", "width", "height"],
+        "object.slice.divide" => &["rowHeight", "columnWidth"],
+        "object.createTrimMarks" => &["offset", "length", "bleed"],
+        "object.objectsOnPath.options" => &["spacing", "start"],
+        "object.setLength" => &["length"],
+        "object.setLiveShape" => &["radius", "polygonRadius", "sideLength", "lineLength"],
+        "object.distribute"
+        | "object.distributeSpacing"
+        | "object.pushTogether"
+        | "artboard.distribute"
+        | "artboard.distributeSpacing"
+        | "artboard.rearrange" => &["spacing"],
+        "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
+        "object.path.simplify" => &["tolerance"],
+        "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "spaceBefore", "spaceAfter"],
+        "object.repeat.radial" => &["radius"],
+        "object.repeat.grid" => &["hSpacing", "vSpacing"],
+        "object.repeat.mirror" => &["offset"],
+        // `value` is a count of steps with the other spacings.
+        "object.blend.options" if params.get("spacing").and_then(Value::as_str) == Some("distance") => &["distance", "value"],
+        "object.blend.make" | "object.blend.options" => &["distance"],
+        "shapeBuilder.merge" | "shapeBuilder.copyRegion" => &["gap"],
+        "path.eraseSegments" => &["width"],
+        "path.smoothRegion" => &["radius"],
+        "perspective.grid.set" => &["leftOffset", "rightOffset", "groundOffset"],
+        "text.create" => &["x", "y", "width", "height"],
+        "graph.create" | "symbol.place" | "symbol.placeFromDocument" | "object.mesh.slidePoint" | "threeD.mapArt" => &["x", "y"],
+        // With Resize Using Percentages, the size is a percentage of the image's.
+        "object.createObjectMosaic" if params.get("percentages").and_then(Value::as_bool) == Some(true) => &["spacingX", "spacingY"],
+        "object.createObjectMosaic" => &["width", "height", "spacingX", "spacingY"],
+        "object.repeater.make" | "object.repeater.options" => &["extentW", "extentH", "spaceX", "spaceY"],
+        "file.new" => &["width", "height", "spacing", "bleed"],
+        "document.setup" => &["bleed"],
+        "dimension.create" | "dimension.update" => &["offset"],
+        "perspective.plane.move" => &["offset", "by"],
+        "perspective.transform" => &["depth"],
+        "path.quickPenLength" => &["length"],
+        "shape.circleThroughPoints" => &["diameter", "radius"],
+        "type.dynamicText" => &["lineGap"],
+        "addon.arrange.markBounds" => &["length"],
+        "addon.cleanup.rejoin" => &["gap"],
+        "addon.color.screenMarks" => &["size", "inset"],
+        "addon.color.swatchLegend" => &["size", "gap", "x", "y"],
+        "addon.contour.set" => &["offset"],
+        "addon.pathtools.bridge" | "addon.pathtools.commonTangents" => &["gap", "reach"],
+        "addon.pathtools.cornerSet" | "addon.pathtools.tangentCircle" | "addon.shapes.configure" => &["radius"],
+        "addon.pathtools.divideDashes" => &["dash", "gap"],
+        "addon.pathtools.extend" => &["length"],
+        "addon.pathtools.setAnchor" => &["x", "y", "inLength", "outLength"],
+        "addon.pathtools.shape.create" | "addon.pathtools.shape.set" => &["width", "height", "radius"],
+        "addon.pen.reshape" => &["dx", "dy"],
+        "addon.shapes.rectangle" | "addon.shapes.ellipse" | "addon.shapes.box3d" => &["x", "y", "width", "height", "radius"],
+        "addon.shapes.polygon" | "addon.shapes.star" | "addon.shapes.spiral" => &["cx", "cy", "radius", "radius1", "radius2"],
+        "addon.type.fontSheet" => &["gap", "margin"],
+        _ => &[],
+    };
+    match key {
+        _ if general.contains(&key) => Some(setting.units),
+        "weight" if matches!(command, "stroke.set" | "appearance.setItem" | "object.createTrimMarks") => Some(setting.stroke_units),
+        "weight" if matches!(command, "appearance.setNewArt" | "addon.color.screenMarks") => Some(setting.stroke_units),
+        "dashOffset" if matches!(command, "stroke.set" | "appearance.setItem" | "appearance.setNewArt") => Some(setting.stroke_units),
+        "strokeWidth" if matches!(command, "text.setStyle" | "text.setRangeStyle") => Some(setting.stroke_units),
+        "left" | "right" | "outLeft" | "outRight" if command == "stroke.widthPoint.set" => Some(setting.stroke_units),
+        "width" if command == "livePaint.strokeEdge" => Some(setting.stroke_units),
+        "lineWidth" if command == "graph.setType" => Some(setting.stroke_units),
+        "weightTolerance" if command == "magicWand.set" => Some(setting.stroke_units),
+        "hyphenationZone" if command == "text.setFormat" => Some(setting.units),
+        "size" | "leading" | "baselineShift" | "warichuGap" | "tcyUpDown" | "tcyLeftRight"
+            if matches!(command, "text.create" | "text.createInPath" | "text.setStyle" | "text.setRangeStyle" | "text.setFormat") =>
+        {
+            Some(setting.type_units)
+        }
+        "textSize" if command == "addon.color.screenMarks" => Some(setting.type_units),
+        _ => None,
+    }
+}
+
+/// Whether `key` is a value of `command` though [`STEP_REFERENCES`] or [`STEP_TEXTS`] lists its name: the first, step
+/// and last number of a sequence, a place along a path, the densities of a symbol set, Expand's Object switch, and the
+/// word that says what a sequence replaces.
+fn is_step_value(command: &str, key: &str) -> bool {
+    match command {
+        "object.expand" => key == "object",
+        "symbol.setDensity" => matches!(key, "from" | "to"),
+        "addon.type.numbers" => matches!(key, "start" | "step" | "end" | "replace"),
+        "addon.type.textTweaker" => matches!(key, "from" | "to"),
+        "type.pathOptions" => matches!(key, "start" | "end"),
+        "stroke.widthProfile.setStart" | "object.objectsOnPath.options" => key == "start",
+        _ => false,
+    }
+}
+
+/// Whether `key` is Area Type Options' Text Flow, whose two choices are radio buttons.
+fn is_text_flow(command: &str, key: &str) -> bool {
+    command == "text.areaOptions" && key == "flow"
+}
+
+/// The params of a recorded step that say which object, item or place it acts on ([`step_rows`]).
+const STEP_REFERENCES: &[&str] = &[
+    "action",
+    "activeArtboard",
+    "after",
+    "aligned",
+    "anchor",
+    "artboard",
+    "asset",
+    "at",
+    "before",
+    "beside",
+    "boundary",
+    "byte",
+    "caret",
+    "child",
+    "contour",
+    "cutId",
+    "doc",
+    "effect",
+    "end",
+    "from",
+    "fromItem",
+    "gid",
+    "glyph",
+    "graphic",
+    "group",
+    "guide",
+    "id",
+    "image",
+    "imageId",
+    "index",
+    "item",
+    "job",
+    "layer",
+    "line",
+    "matchedArt",
+    "member",
+    "neighbor",
+    "node",
+    "object",
+    "onLayer",
+    "outIndex",
+    "page",
+    "palette",
+    "parent",
+    "path",
+    "revision",
+    "row",
+    "segment",
+    "set",
+    "slice",
+    "source",
+    "sourceDocument",
+    "start",
+    "step",
+    "stop",
+    "subpath",
+    "tag",
+    "target",
+    "templateId",
+    "to",
+    "toItem",
+    "typePath",
+    "uid",
+    "version",
+];
+
+/// The params that count things ([`step_rows`]): their fields take whole numbers only.
+const STEP_COUNTS: &[&str] = &[
+    "cols",
+    "columns",
+    "concentric",
+    "copies",
+    "count",
+    "fixedSegments",
+    "hyphenLimit",
+    "instances",
+    "points",
+    "radial",
+    "rays",
+    "repeats",
+    "rings",
+    "rows",
+    "seed",
+    "segments",
+    "sides",
+    "steps",
+    "tickMarks",
+    "ticks",
+    "warichuCharsAfter",
+    "warichuCharsBefore",
+    "warichuLines",
+];
+
+/// The params that hold text a person writes ([`step_rows`]).
+const STEP_TEXTS: &[&str] = &["find", "message", "note", "replace", "text", "title"];
+
+/// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
+/// search: each as [`row_name`] gives it.
+pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening: &Map<String, Value>) -> Vec<(String, String)> {
+    command_params(command, opening, Setting::of(app)).iter().map(|row| row_name(lang, command, &row.key)).collect()
+}
+
+/// The label of the row of parameter `key` in English and in `lang`.
+pub(crate) fn row_name(lang: Lang, command: &str, key: &str) -> (String, String) {
+    let english = if command == "text.areaOptions" && key == "flow" {
+        tl_later!("Text Flow").to_string()
+    } else {
+        form::humanize(key).trim_end_matches(':').to_string()
+    };
+    let shown = crate::i18n::tr(lang, &english).to_string();
+    (english, shown)
+}
+
 /// The row of parameter `key` that opens with `value`; none for a value no row edits.
 fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Param> {
-    let label = if command == "text.areaOptions" && key == "flow" {
-        tl!("Text Flow").to_string()
-    } else {
-        let humanized = form::humanize(key);
-        tl!(humanized.trim_end_matches(':')).to_string()
-    };
+    let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
-        return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
+        let param = Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string)));
+        // Custom names the switches in use and is no preset to apply.
+        let presets = command == crate::menus::snapping_presets::COMMAND;
+        return Some(if presets { param.disabled_options([crate::menus::snapping_presets::CUSTOM.0]) } else { param });
     }
     if command == "text.areaOptions" && key == "flow" {
         let options =
@@ -538,7 +890,8 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             }
             param
         }
-        Value::String(s) => match hex_rgb(s) {
+        // Text that reads as a color is still text.
+        Value::String(s) => match hex_rgb(s).filter(|_| !is_step_text(command, key)) {
             Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
             None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
             None => Param::new(key, label, ParamKind::text(s.clone())),
@@ -562,7 +915,7 @@ fn heading_label(label: &str) -> String {
 /// `label` as a heading in `lang`. A menu item opens the dialog with its label less the "…", so
 /// the menu item's row (the label with "…") is looked up first, without its "…", and then the
 /// plain row, as the effect dialog's heading is (`effect.rs`, `heading_label`).
-fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
+pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     use crate::i18n::{has, tr};
     let dotted = format!("{label}…");
     if has(lang, &dotted) {
@@ -632,7 +985,7 @@ fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut para
 }
 
 /// Does `command` take parameter `key` (its params description names it)?
-fn takes(command: &str, key: &str) -> bool {
+pub(crate) fn takes(command: &str, key: &str) -> bool {
     // An app command (Rotate View) is checked against its own params doc.
     let params = vectorcraft_engine::find_command(command)
         .map(|c| c.params)
@@ -732,6 +1085,7 @@ fn choices(command: &str, key: &str) -> Option<form::Choices> {
         ("object.rasterize", "background") => Some(RASTERIZE_BACKGROUNDS),
         ("object.mesh.create", "appearance") => Some(MESH_APPEARANCES),
         ("object.repeat.options", "gridType") => Some(REPEAT_GRID_TYPES),
+        (crate::menus::snapping_presets::COMMAND, "preset") => Some(crate::menus::snapping_presets::CHOICES),
         _ => None,
     }
 }
@@ -1677,10 +2031,10 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), steps);
     }
 
-    /// Params that are not an object go to the command as they do with Open Repeat Options After Making a Repeat
-    /// off: the preference opens no dialog for them.
+    /// Params that are not an object are refused with Open Repeat Options After Making a Repeat on as they are with
+    /// it off: no repeat is made and no dialog opens.
     #[test]
-    fn repeat_make_with_params_that_are_not_an_object_ignores_the_preference() {
+    fn repeat_make_with_params_that_are_not_an_object_is_refused() {
         let run = |on: bool| {
             let mut app = windowed();
             app.run("file.new", json!({"width": 400, "height": 400, "created": null})).unwrap();
@@ -1693,7 +2047,7 @@ mod tests {
         };
         let (off, on) = (run(false), run(true));
         assert!(!on.0, "no dialog opens");
-        assert_eq!(on.2, 2, "the command makes the repeat with its defaults");
+        assert_eq!(on.2, 1, "the rectangle is the only undo step: no repeat is made");
         assert_eq!(on, off, "the call does what it does with the preference off");
     }
 
@@ -2538,6 +2892,370 @@ mod tests {
         opened.unwrap();
         assert!(after, "the plug-in installed before the dialog opened");
         assert!(shown, "the plug-in's dialog opens");
+    }
+
+    /// An app whose previews trace off the UI thread, with the Centerline dialog open on a selected bar `width` by
+    /// `height` points.
+    fn centerline(width: f64, height: f64) -> VectorcraftApp {
+        let mut app = windowed();
+        app.trace_runs.off_the_ui_thread = true;
+        app.run("file.new", json!({"width": 1200, "height": 1200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": width, "height": height})).unwrap();
+        let params = json!({"tolerance": 0.5, "minimumBranchLength": 1.0, "keepOriginal": false, "variableWidth": false});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        app
+    }
+
+    fn tracing(app: &mut VectorcraftApp) -> &mut CenterlinePreview {
+        &mut app.command_dialog.open.as_mut().expect("a command dialog is open").centerline
+    }
+
+    fn art(app: &VectorcraftApp) -> Arc<vectorcraft_doc::Document> {
+        app.session.active().unwrap().doc.clone()
+    }
+
+    /// The tolerance on show, and `None` while no preview shows.
+    fn shown_tolerance(app: &VectorcraftApp) -> Option<f64> {
+        app.session.active().unwrap().interaction.as_ref()?.preview.as_ref()?.1["tolerance"].as_f64()
+    }
+
+    /// The window goes on while a preview is traced, a new value cancels the trace of the old one, and only the last
+    /// value's result shows. OK keeps it as one step.
+    #[test]
+    fn centerline_preview_traces_off_the_ui_thread_and_drops_stale_values() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let first = tracing(&mut app).token().expect("a trace is in progress");
+        assert_eq!(art(&app), before);
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        pump(&mut app);
+        assert!(!first.is_cancelled(), "the same values go on");
+
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(first.is_cancelled(), "the trace of the old value stops");
+        set(&mut app, "tolerance", json!(2.0));
+        assert_eq!(tracing(&mut app).started, 1, "the canceled trace ends before another starts");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(1.0));
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        pump(&mut app);
+        let second = tracing(&mut app).token().expect("the last value is traced");
+        assert!(!second.is_cancelled());
+        assert_eq!(tracing(&mut app).started, 2);
+        assert_eq!(shown_tolerance(&app), None);
+
+        drop(held);
+        tracing(&mut app).wait();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(1.0));
+        assert_ne!(art(&app), before);
+        assert_eq!(app.ui.status, "");
+
+        // Another row that does not change the trace shows its result again.
+        let source = before.layers[0].children().unwrap()[0].id;
+        assert!(art(&app).node(source).is_none());
+        set(&mut app, "keepOriginal", json!(true));
+        assert!(art(&app).node(source).is_some());
+        assert_eq!(tracing(&mut app).started, 2);
+
+        let shown = art(&app);
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        let state = app.session.active().unwrap();
+        assert_eq!((state.doc.layers.clone(), state.history.undo.len()), (shown.layers.clone(), undo + 1));
+        assert!(state.interaction.is_none());
+    }
+
+    /// Preview off, an edit of the document and Cancel each stop the trace in progress.
+    #[test]
+    fn centerline_preview_stops_with_the_dialog_and_restarts_on_an_edit() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "preview", json!(false));
+        assert!(token.is_cancelled() && tracing(&mut app).token().is_none());
+        assert_eq!(app.ui.status, "");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        app.run("shape.rectangle", json!({"x": 40, "y": 200, "width": 100, "height": 16})).unwrap();
+        pump(&mut app);
+        assert!(token.is_cancelled(), "the traced art is out of date");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        pump(&mut app);
+        let token = tracing(&mut app).token().expect("the new art is traced");
+        assert!(!token.is_cancelled());
+
+        let before = art(&app);
+        answer_cancel(&mut app);
+        assert!(token.is_cancelled());
+        assert_eq!((art(&app), app.ui.status.as_str()), (before, ""));
+        assert!(!app.session.in_interaction());
+    }
+
+    /// A refusal of the traced shape shows in the status bar and is not traced again until a value changes.
+    #[test]
+    fn centerline_preview_reports_a_refusal_from_its_thread_once() {
+        let mut app = centerline(1000.0, 1000.0);
+        let before = art(&app);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert!(app.ui.status.contains("sampling budget"), "{}", app.ui.status);
+        assert_eq!(art(&app), before);
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("sampling budget")
+        ));
+        assert_eq!(tracing(&mut app).started, 1);
+        assert_eq!(art(&app), before);
+    }
+
+    /// Back on refused values while another value is traced, the status bar gives the reason again, and a message shown
+    /// in the meantime stays.
+    #[test]
+    fn centerline_preview_gives_a_refusal_again_when_its_values_return() {
+        let mut app = centerline(1000.0, 1000.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        let refusal = app.ui.status.clone();
+        assert!(refusal.contains("sampling budget"), "{refusal}");
+
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        let token = tracing(&mut app).token().expect("the new value is traced");
+        assert_eq!(app.ui.status, "Updating the centerline preview…");
+        set(&mut app, "tolerance", json!(0.5));
+        assert!(token.is_cancelled());
+        assert_eq!(app.ui.status, refusal);
+        assert_eq!(tracing(&mut app).started, 2, "the refused values are not traced again");
+
+        drop(held);
+        tracing(&mut app).wait();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(2.0));
+        assert!(tracing(&mut app).token().is_some());
+        app.status("another message");
+        set(&mut app, "tolerance", json!(0.5));
+        assert_eq!(app.ui.status, "another message");
+    }
+
+    /// Values with a key the command does not take are refused without a trace.
+    #[test]
+    fn centerline_preview_traces_nothing_for_a_key_the_command_does_not_take() {
+        let mut app = centerline(100.0, 16.0);
+        let params = json!({"tolerance": 0.5, "__params": {"tolerence": 1}});
+        open(&mut app, crate::addons::pathtools::CENTERLINE, "Centerline", params.as_object().unwrap().clone()).unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+        assert!(app.ui.status.contains("tolerence"), "{}", app.ui.status);
+        assert_eq!(shown_tolerance(&app), None);
+    }
+
+    /// OK before the trace is done waits for it and keeps its result as one step.
+    #[test]
+    fn centerline_ok_waits_for_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let (before, undo) = (art(&app), app.session.active().unwrap().history.undo.len());
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _held = gate.lock().unwrap();
+            locked.send(()).unwrap();
+            released.recv().unwrap();
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert!(tracing(&mut app).token().is_some());
+        assert_eq!(art(&app), before);
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_ne!(art(&app), before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+        assert_eq!(app.ui.status, "");
+    }
+
+    /// The preview waits for an edit a tool computes on another thread, and traces the art that edit leaves.
+    #[test]
+    fn centerline_preview_traces_after_a_merge_on_another_thread() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = centerline(20.0, 20.0);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), view).unwrap();
+        app.session.tool_poll(view, true).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), view).unwrap();
+        }
+        assert!(app.session.tool_editing());
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+
+        app.session.finish_tool_edit().unwrap();
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        assert!(tracing(&mut app).token().is_some());
+    }
+
+    /// OK on other values than the ones being traced lets the canceled trace end and keeps the final values.
+    #[test]
+    fn centerline_ok_on_new_values_ends_the_canceled_trace_first() {
+        let mut app = centerline(100.0, 16.0);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let freed = freed.clone();
+            move || {
+                let _held = gate.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+                freed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(token.is_cancelled());
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "OK waited for the canceled trace");
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// OK during a gesture that suspended the preview is refused at once and leaves the trace in progress.
+    #[test]
+    fn centerline_ok_during_a_gesture_waits_for_no_trace() {
+        let mut app = centerline(100.0, 16.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        let trace = tracing(&mut app).token().unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().over_dialog_preview = true;
+        let (id, token) = (id_of(&app), app.command_dialog.open.as_ref().unwrap().token.clone());
+        let fields = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().fields().clone());
+        assert!(confirm(&mut app, &token, &fields).is_err());
+        assert!(!trace.is_cancelled());
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+    }
+
+    /// OK takes the result of the trace in progress: here that trace was canceled, which tracing again would not give.
+    #[test]
+    fn centerline_ok_takes_the_result_of_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        tracing(&mut app).token().unwrap().cancel();
+        drop(held);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 1));
+    }
+
+    /// A thread that ends without a result leaves the trace to the command.
+    #[test]
+    fn centerline_preview_traces_at_once_after_a_lost_result() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(shown_tolerance(&app), None);
+        tracing(&mut app).lose_result();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        assert_eq!((tracing(&mut app).started, app.ui.status.as_str()), (1, ""));
+    }
+
+    /// Another document in front and a dialog that takes this one's place each cancel the trace.
+    #[test]
+    fn centerline_trace_stops_with_its_document_and_its_dialog() {
+        for replaced in [false, true] {
+            let mut app = centerline(100.0, 16.0);
+            let gate = tracing(&mut app).gate.clone();
+            let _held = gate.lock().unwrap();
+            set(&mut app, "preview", json!(true));
+            let token = tracing(&mut app).token().unwrap();
+            if replaced {
+                open(&mut app, "object.path.cleanUp", "Clean Up", Map::new()).unwrap();
+                assert_eq!(app.ui.status, "");
+            } else {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                pump(&mut app);
+                assert!(tracing(&mut app).token().is_none(), "nothing is selected in the new document");
+            }
+            assert!(token.is_cancelled(), "replaced: {replaced}");
+        }
+    }
+
+    /// The preview and OK apply the result the thread handed back, and trace nothing on the UI thread: here that
+    /// result is a cancellation, which tracing again would not give.
+    #[test]
+    fn centerline_preview_and_ok_take_the_threads_result() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let canceled = vectorcraft_doc::cancel::CancelToken::new();
+        canceled.cancel();
+        let run = vectorcraft_engine::cmd::CenterlineRun::prepare(&app.session, &json!({})).unwrap();
+        tracing(&mut app).set_found(run.run(&canceled));
+        set(&mut app, "preview", json!(true));
+        assert!(app.ui.status.contains("cancelled"), "{}", app.ui.status);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 0));
     }
 
     /// `tool.options` without a tool, or with one that is not a string, is an error that names the parameter.

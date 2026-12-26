@@ -468,12 +468,35 @@ fn baked_stains_keep_only_written_source_inks() {
         let mut art = square(&mut d, paint);
         art.visible = visible;
         art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        // A symbol shows its art's root whatever its visibility, so the hidden object is a member.
+        let art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
         let inst = stained_symbol(&mut d, "Moved", art, Paint::solid(Color::rgb8(0, 0, 255)), amount);
         insert_ink(&mut d, inst);
         assert_inks(&d, count);
         // Exporting must not mutate the original document or retain attribution in a later run.
         assert_inks(&d, count);
     }
+}
+
+/// A symbol whose art's root is hidden is drawn shown, so the ink its stain mixes with is reported,
+/// in art with an effect and in the art of a nested symbol.
+#[test]
+fn stained_art_with_a_hidden_root_reports_its_ink() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut art = square(&mut d, ink());
+    art.visible = false;
+    let mut moved = art.clone();
+    moved.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+    let moved = stained_symbol(&mut d, "Moved", moved, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+    let mut nested = d.clone();
+    insert_ink(&mut d, moved);
+    assert_inks(&d, 1);
+    let mut leaf = square(&mut nested, Paint::solid(Color::BLACK));
+    leaf.visible = false;
+    let inner = stained_symbol(&mut nested, "Inner", leaf, ink(), 1.0);
+    let outer = stained_symbol(&mut nested, "Outer", inner, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
+    insert_ink(&mut nested, outer);
+    assert_inks(&nested, 1);
 }
 
 #[test]
@@ -539,6 +562,7 @@ fn nested_stains_pass_inner_ink_to_written_leaf_paints() {
         let mut d = Document::new(200.0, 200.0);
         let mut leaf = square(&mut d, paint);
         leaf.visible = visible;
+        let leaf = Node::group(d.alloc_id(), vec![std::sync::Arc::new(leaf)]);
         let inner = stained_symbol(&mut d, "Inner", leaf, ink(), 1.0);
         let outer = stained_symbol(&mut d, "Outer", inner, Paint::solid(Color::rgb8(0, 0, 255)), 0.5);
         insert_ink(&mut d, outer);

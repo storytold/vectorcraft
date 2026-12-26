@@ -69,6 +69,27 @@ const SLIDERS: [Slider; 12] = [
     ("adjust.temperatureTint", "tint", "Tint", (-100.0, 100.0), tint_rail),
 ];
 
+/// The parameter key of the custom row that draws the adjustment slider table.
+pub(super) const SLIDERS_ROW: &str = "sliders";
+
+/// The parameter key of the curve row of Curves.
+pub(super) const CURVE_ROW: &str = "points";
+
+/// The labels of the settings [`curve_body`] draws, in the current language.
+pub(super) fn curve_labels() -> [&'static str; 2] {
+    [tl!("Curve"), tl!("Points")]
+}
+
+/// The slider definitions drawn for `effect`.
+fn sliders(effect: &str) -> impl Iterator<Item = &'static Slider> {
+    SLIDERS.iter().filter(move |s| s.0 == effect)
+}
+
+/// The labels drawn inside the adjustment slider row, in the current language.
+pub(super) fn slider_labels(effect: &str) -> impl Iterator<Item = &'static str> {
+    sliders(effect).map(|&(_, _, label, _, _)| tl!(label))
+}
+
 /// The value under `key` as JSON, in whatever form the dialog stored it: the one reader of the rows
 /// that keep structured values (tones, corners, curve points).
 pub(super) fn json_value(fields: &DialogFields, key: &str) -> Option<Value> {
@@ -80,9 +101,7 @@ pub(super) fn json_value(fields: &DialogFields, key: &str) -> Option<Value> {
 pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
     let effect = cx.id.as_str();
     let defaults = default_params(effect).unwrap_or_default();
-    let table: Vec<AdjustField> = SLIDERS
-        .iter()
-        .filter(|s| s.0 == effect)
+    let table: Vec<AdjustField> = sliders(effect)
         .map(|&(_, key, label, (min, max), rail)| {
             let stops = (0..RAIL_STOPS).map(|k| DataColor::new(rail(k as f32 / (RAIL_STOPS - 1) as f32))).collect();
             AdjustField::new(key, tl!(label), min..=max, defaults.get(key).and_then(Value::as_f64).unwrap_or(min)).track(AdjustTrack::Colors(stops))
@@ -101,8 +120,8 @@ pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
             .collect();
         rows.push(Param::new("channel", tl!("Channel"), ParamKind::choice(options, None)));
     }
-    if fields.contains("points") {
-        rows.push(curve_row(255, "points"));
+    if fields.contains(CURVE_ROW) {
+        rows.push(curve_row(255, CURVE_ROW));
     }
     if fields.contains("color") {
         rows.push(Param::new("color", tl!("Color"), ParamKind::color(None)));
@@ -120,7 +139,7 @@ pub(super) fn params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> {
 
 /// The slider table as one row over the `table`'s keys, which it reads and writes as numbers.
 fn sliders_row(table: Vec<AdjustField>) -> Param {
-    Param::custom("sliders", tl!("Adjustments"), move |ui, fields, _| {
+    Param::custom(SLIDERS_ROW, tl!("Adjustments"), move |ui, fields, _| {
         let values: Vec<f64> = table.iter().map(|f| fields.number(f.key).unwrap_or(f.default)).collect();
         let edit = AdjustSliders::new(tl!("Adjustments"), &table, Bind::given(values)).show(ui);
         if let Some(now) = edit.events.landed() {

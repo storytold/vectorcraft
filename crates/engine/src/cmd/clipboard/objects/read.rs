@@ -1,6 +1,6 @@
 //! Paste: a decoded craft-objects payload as a [`Clipboard`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect};
@@ -18,11 +18,32 @@ use super::super::Clipboard;
 use super::text;
 use super::write::ARROWHEAD_WIDTHS;
 
+/// The most swatches the paints of a paste link to, those made for spot inks included: VectorCraft's
+/// own limit. Paints of the others keep their colors without a link.
+pub(super) const MAX_LINKED: usize = 10_000;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Reader::has_swatch`] has looked a swatch up by name on this thread.
+    pub(super) static SWATCH_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
+    let fonts = crate::cmd::fonts::generation();
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
-    let mut r =
-        Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new(), destination, profiles: HashMap::new() };
+    let mut r = Reader {
+        doc: Document::new(100.0, 100.0),
+        swatch_names: HashSet::new(),
+        payload,
+        report,
+        next_id: 0,
+        texts: HashMap::new(),
+        frame_ids: HashMap::new(),
+        threads: Vec::new(),
+        destination,
+        profiles: HashMap::new(),
+    };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
@@ -38,12 +59,23 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let roots = std::mem::take(&mut r.payload.nodes);
     text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
+    for thread in &r.threads {
+        if let Some(frames) = thread.iter().map(|id| r.frame_ids.get(id).copied()).collect::<Option<Vec<_>>>() {
+            r.doc.text_threads.push(frames);
+        } else {
+            r.report.drop_feature(Feature::ThreadedText);
+        }
+    }
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = nodes;
     }
+    // The strokes have the scale of every transform they paste through.
+    layer.keep_strokes_in_range();
     r.doc.layers = vec![Arc::new(layer)];
+    r.limit_links();
     r.doc.fix_next_id();
+    Clipboard::measure_read(&mut r.doc, fonts);
     let mut clip = Clipboard::from_document(&r.doc);
     clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
     clip.source_profiles = Some([destination.settings().rgb.clone(), destination.settings().cmyk.clone()]);
@@ -73,12 +105,16 @@ fn insert_after(nodes: &mut Vec<co::Node>, frame: co::NodeId, xf: Affine, node: 
 pub(super) struct Reader<'a> {
     /// Receives the swatches, images and text styles the nodes use.
     pub(super) doc: Document,
+    /// The names of `doc`'s swatches, which [`Self::add_swatch`] adds.
+    swatch_names: HashSet<String>,
     /// The payload's tables (its nodes are taken out).
     pub(super) payload: Payload,
     pub(super) report: Report,
     next_id: u64,
     /// The type each text node pastes as, in its own space ([`text::prepare`]).
     pub(super) texts: HashMap<co::NodeId, TextObject>,
+    pub(super) frame_ids: HashMap<co::NodeId, NodeId>,
+    pub(super) threads: Vec<Vec<co::NodeId>>,
     destination: &'a Cms,
     profiles: HashMap<co::ProfileId, Option<Arc<IccProfile>>>,
 }
@@ -110,9 +146,31 @@ impl Reader<'_> {
             .map(|s| Swatch { name: s.name.clone(), paint: self.paint(&s.paint, &mut 1.0, false), global: s.global, spot: s.spot })
             .collect();
         for s in list {
-            if !self.doc.swatches.iter().any(|d| d.name == s.name) {
-                self.doc.swatches.push(s);
+            if !self.has_swatch(&s.name) {
+                self.add_swatch(s);
             }
+        }
+    }
+
+    /// Whether the document has a swatch named `name`.
+    fn has_swatch(&self, name: &str) -> bool {
+        #[cfg(test)]
+        SWATCH_LOOKUPS.with(|n| n.set(n.get() + 1));
+        self.swatch_names.contains(name)
+    }
+
+    /// Adds `s`, whose name no swatch of the document has.
+    fn add_swatch(&mut self, s: Swatch) {
+        self.swatch_names.insert(s.name.clone());
+        self.doc.swatches.push(s);
+    }
+
+    /// Limits the swatches that the pasted paints link to ([`MAX_LINKED`]) and reports the links
+    /// removed, a spot ink's as a spot color.
+    fn limit_links(&mut self) {
+        let (_, cut) = self.doc.limit_linked_swatches(MAX_LINKED);
+        for s in self.doc.swatches.iter().filter(|s| cut.contains(&s.name)) {
+            self.report.drop_feature(if s.spot { Feature::SpotColour } else { Feature::Swatch });
         }
     }
 
@@ -366,7 +424,7 @@ impl Reader<'_> {
         match (c.space, profile.kind) {
             (ColourSpace::Rgb, ProfileKind::Rgb) => {
                 let rgb = [component(0), component(1), component(2)];
-                let [r, g, b] = if self.destination.uses_rgb_icc(profile) { rgb } else { self.destination.tagged_to_rgb(profile, &rgb)? };
+                let [r, g, b] = self.destination.tagged_to_rgb(profile, &rgb)?;
                 Some(Color::rgb(r, g, b))
             }
             (ColourSpace::Cmyk, ProfileKind::Cmyk) => {
@@ -383,7 +441,7 @@ impl Reader<'_> {
 
     /// The spot swatch of ink `ink`, made from `color` at `tint` when the document has none.
     fn spot_swatch(&mut self, ink: &str, color: &Colour, tint: f32) -> String {
-        if !self.doc.swatches.iter().any(|s| s.name == ink) {
+        if !self.has_swatch(ink) {
             // Recover the full ink in its own space before applying the profile transform.
             let full = if tint > 0.0 && tint < 1.0 {
                 let mut full = color.clone();
@@ -404,11 +462,15 @@ impl Reader<'_> {
             } else {
                 self.colour(color)
             };
-            self.doc.swatches.push(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
+            self.add_swatch(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
         }
         ink.to_string()
     }
 }
+
+/// The ID of the Display P3 profile that versions up to 0.27 wrote, which they put on the clipboard
+/// without its bytes.
+const EARLIER_DISPLAY_P3: &str = "debc00887d205cb9b3e6824a60bb4dd1";
 
 fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>> {
     let profile = payload.profiles.get(id.0 as usize)?;
@@ -420,10 +482,11 @@ fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>>
         }
         IccProfile::from_bytes(None, bytes).ok()?
     } else {
-        let bytes = [cms::SRGB, cms::DISPLAY_P3]
-            .into_iter()
-            .filter_map(|name| cms::icc_bytes(name).ok())
-            .find(|bytes| super::write::icc_hash(bytes) == profile.icc_hash)?;
+        let known = |name: &&'static str| {
+            let earlier = *name == cms::DISPLAY_P3 && profile.icc_hash == EARLIER_DISPLAY_P3;
+            earlier || cms::icc_bytes(name).is_ok_and(|bytes| super::write::icc_hash(&bytes) == profile.icc_hash)
+        };
+        let bytes = cms::icc_bytes([cms::SRGB, cms::DISPLAY_P3].into_iter().find(known)?).ok()?;
         IccProfile::from_bytes(None, &bytes).ok()?
     };
     parsed.device_or_color_space().then(|| Arc::new(parsed))

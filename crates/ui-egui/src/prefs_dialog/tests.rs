@@ -183,13 +183,10 @@ fn apply_refreshes_untouched_rows_from_current_preferences() {
 /// One row per kind is saved by OK: the model's value conversion reaches `prefs.set` for each.
 #[test]
 fn ok_saves_every_row_kind() {
-    struct Clear;
-    impl Drop for Clear {
-        fn drop(&mut self) {
-            vectorcraft_text::set_hyphenation_exceptions("");
-        }
+    // The hyphenation exceptions are the whole process's: other tests lay out type through them.
+    if !crate::testing::in_own_process("prefs_dialog::tests::ok_saves_every_row_kind") {
+        return;
     }
-    let _clear = Clear;
     let rows = [
         ("marqueeSelection", json!("directional")),
         ("typedLists", json!(false)),
@@ -656,12 +653,19 @@ fn accent_color_shows_each_accents_swatch() {
     assert_ne!(controls::accent_colors(true), controls::accent_colors(false));
 }
 
-/// Labels are in title case, and a label that names a modifier key names Command on a Mac and Ctrl elsewhere.
+/// Labels are in title case, and a label that names a modifier key names Command or Option on a Mac and Ctrl or Alt
+/// elsewhere.
 /// Hyphenation › Exceptions says how to list the words.
 #[test]
 fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     const SMALL: [&str; 14] = ["a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with"];
-    let keys = ["ctrlClickSelectsBehind", "keepDrawingToolDuringSelectionHold", "ctrlWheelScrollsSideways", "cmdRulerDragArtboardGuides"];
+    let keys = [
+        "ctrlClickSelectsBehind",
+        "keepDrawingToolDuringSelectionHold",
+        "ctrlWheelScrollsSideways",
+        "cmdDragScalesHandles",
+        "cmdRulerDragArtboardGuides",
+    ];
     let mut labels: Vec<&str> = PREF_SPECS.iter().map(|s| s.label).chain(UI_FIELDS.iter().map(|f| f.2)).collect();
     labels.push(controls::AUTO_THREADS_LABEL);
     for mac in [true, false] {
@@ -670,6 +674,9 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
             assert_eq!((label.contains("Command"), label.contains("Ctrl"), label.contains("Cmd")), (mac, !mac, false), "{label}");
             labels.push(label);
         }
+        let label = controls::modifier_label("altDragKeepsCopy", mac).expect("a label");
+        assert_eq!((label.contains("Option"), label.contains("Alt")), (mac, !mac), "{label}");
+        labels.push(label);
     }
     let bad: Vec<&str> = labels
         .iter()
@@ -687,7 +694,7 @@ fn labels_are_title_case_and_name_the_platforms_modifier_key() {
     let mut a = app();
     open(&mut a, None);
     let mac = crate::keymap::platform().is_mac();
-    for key in keys {
+    for key in keys.into_iter().chain(["altDragKeepsCopy"]) {
         assert_eq!(built_row(&mut a, key, |r| r.label.to_string()), controls::modifier_label(key, mac).unwrap_or_default(), "{key}");
     }
     let help = built_row(&mut a, "hyphenationExceptions", |r| r.help.map(str::to_string)).unwrap_or_default();
@@ -1452,6 +1459,50 @@ fn regular_width_tab_titles_row_requires_the_condensed_face() {
     }
 }
 
+/// A window without inversion support lets users turn Invert Colors Under Selected Text off.
+#[test]
+fn the_inverted_text_selection_row_needs_a_window_that_can_invert() {
+    let mut a = app();
+    let key = "invertTextSelection";
+    open(&mut a, Some("Type"));
+    let enabled = |a: &mut VectorcraftApp| row_state(a, key).map(|(enabled, _)| enabled);
+    assert_eq!(enabled(&mut a), Some(false));
+    for value in [json!(true), json!("true")] {
+        let reply = crate::testing::control_reply(&mut a, "ui.dialog.set", json!({"field": key, "value": value, "action": "confirm"}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "This window cannot invert the colors under selected text.");
+        assert_eq!(field(&a, key), json!(false));
+        assert!(!a.session.prefs.invert_text_selection);
+    }
+    cancel(&mut a);
+
+    a.run("prefs.set", json!({"key": key, "value": true})).unwrap();
+    open(&mut a, Some("Type"));
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    assert_eq!(field(&a, key), json!(true));
+    assert_eq!(enabled(&mut a), Some(true));
+    let help = row_state(&mut a, key).and_then(|(_, help)| help).unwrap_or_default();
+    assert!(help.starts_with("This window cannot invert the colors under selected text.\n"), "{help}");
+    set_field(&mut a, key, json!("false")).unwrap();
+    assert_eq!(enabled(&mut a), Some(false));
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.invert_text_selection);
+
+    open(&mut a, Some("Type"));
+    a.services.invert_triangles = Some(std::sync::Arc::new(|_, _| egui::Shape::Noop));
+    assert_eq!(enabled(&mut a), Some(true));
+    set_field(&mut a, key, json!(true)).unwrap();
+    assert_eq!(field(&a, key), json!(true));
+
+    let services = Services { invert_triangles: Some(std::sync::Arc::new(|_, _| egui::Shape::Noop)), ..Services::default() };
+    let mut a = VectorcraftApp::new(Session::new(), services);
+    let reply = a.session.execute("prefs.set", &json!({"key": key, "value": true})).unwrap();
+    assert!(reply["warnings"].is_null(), "{reply}");
+}
+
 #[test]
 fn workspace_picas_enable_the_bare_points_preference() {
     let mut a = app();
@@ -1543,8 +1594,8 @@ fn every_category_renders_fields() {
 }
 
 /// Another page opens at the top: after General is scrolled down, a click on Selection & Anchor Display shows that page
-/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "grid" typed while
-/// General is scrolled down shows the Guides & Grid page unscrolled, and clearing the search after that page was
+/// unscrolled, and so does General when `ui.dialog.set` sets the page back to it. A search for "guides & grid"
+/// typed while General is scrolled down shows that page unscrolled, and clearing the search after that page was
 /// scrolled shows General unscrolled. Each check compares a reference row's position with where that row sits before
 /// anything is scrolled.
 #[test]
@@ -1580,7 +1631,7 @@ fn another_page_opens_scrolled_to_the_top() {
     let increment_top = panel.rect("Keyboard Increment").top();
     panel.click("Selection & Anchor Display");
     let tolerance_top = panel.rect("Tolerance").top();
-    search(&mut panel, "grid");
+    search(&mut panel, "guides & grid");
     assert!(panel.in_view("Snap to Grid"), "the search opens Guides & Grid");
     let snap_top = panel.rect("Snap to Grid").top();
     set_field(&mut panel.app(), "__search", json!("")).unwrap();
@@ -1607,8 +1658,8 @@ fn another_page_opens_scrolled_to_the_top() {
 
     // A search that matches the title of Guides & Grid shows that page unscrolled.
     scroll_down(&mut panel, "Keyboard Increment");
-    search(&mut panel, "grid");
-    assert_eq!(field(&panel.app(), "__search"), json!("grid"));
+    search(&mut panel, "guides & grid");
+    assert_eq!(field(&panel.app(), "__search"), json!("guides & grid"));
     assert!(panel.in_view("Snap to Grid"), "the search shows Guides & Grid");
     assert!(at_top(&panel, "Snap to Grid", snap_top), "the search shows Guides & Grid with no scroll");
 
@@ -1878,8 +1929,8 @@ fn ok_refuses_a_typed_folder_outside_the_automation_roots_before_looking_at_it()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Over the categories from General to Devices plus Type, every setting has exactly one non-empty
-/// sentence, and no key is listed twice.
+/// Over the categories from General to Devices plus Type, every setting with a row has exactly one non-empty
+/// sentence, one without a row has none, and no key is listed twice.
 #[test]
 fn every_setting_from_general_to_devices_has_one_description() {
     let mut bad = vec![];
@@ -1900,9 +1951,10 @@ fn every_setting_from_general_to_devices_has_one_description() {
         "Devices",
     ];
     for s in PREF_SPECS.iter().filter(|s| categories.contains(&s.category)) {
-        match descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count() {
-            1 => {}
-            n => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
+        match (descriptions::DESCRIPTIONS.iter().filter(|(k, _)| *k == s.key).count(), s.control.place()) {
+            (1, None) | (0, Some(_)) => {}
+            (n, Some(place)) => bad.push(format!("`{}` has {n} sentences for a row it does not have; its control is: {place}", s.key)),
+            (n, None) => bad.push(format!("`{}` ({}) has {n} sentences", s.key, s.label)),
         }
         if descriptions::description(s.key).is_some_and(|d| d.trim().is_empty()) {
             bad.push(format!("`{}` has an empty sentence", s.key));
@@ -2610,7 +2662,8 @@ fn reset_section(a: &mut VectorcraftApp, page: &str) {
 /// A built group: its title and its rows' keys.
 type Group = (Option<String>, Vec<String>);
 
-/// Every preference, UI-only row and window row has exactly one place; the pages are the categories, in order; a
+/// Every preference with a row, UI-only row and window row has exactly one place, and a preference that another control
+/// or a gesture changes ([`PrefSpec::control`]) has none; the pages are the categories, in order; a
 /// page's sections are built in order with their titles, and only a page's first section may be untitled.
 #[test]
 fn every_setting_has_one_place_under_a_titled_section() {
@@ -2622,9 +2675,12 @@ fn every_setting_has_one_place_under_a_titled_section() {
         *count.entry(key).or_default() += 1;
     }
     let mut bad: Vec<String> = count.iter().filter(|(_, n)| **n > 1).map(|(k, n)| format!("`{k}` is placed {n} times")).collect();
+    let placed_elsewhere = PREF_SPECS.iter().filter_map(|s| Some((s.key, s.control.place()?))).filter(|(k, _)| count.contains_key(k));
+    bad.extend(placed_elsewhere.map(|(k, place)| format!("`{k}` has a row, but its control is: {place}")));
     bad.extend(
         PREF_SPECS
             .iter()
+            .filter(|s| s.control.place().is_none())
             .map(|s| s.key)
             .chain(UI_FIELDS.iter().map(|f| f.0))
             .filter(|k| !count.contains_key(k))
@@ -2791,6 +2847,7 @@ fn search_finds_settings_by_section_title_and_other_words() {
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
+        ("Artboards", "General", "artboardsPanelSelectsTool"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");

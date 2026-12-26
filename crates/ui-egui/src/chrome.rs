@@ -12,8 +12,8 @@ use craft::ui::display::Picture;
 use craft::ui::layout_components::Row;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
-use craft::ui::shell::{Frame, Title, TitleBar};
-use craft::ui::style::{SurfaceKind, Variant};
+use craft::ui::shell::{Frame, MacInset, Title, TitleBar};
+use craft::ui::style::{GlyphRole, SurfaceKind, Variant};
 use egui::Ui;
 use serde_json::json;
 
@@ -21,6 +21,7 @@ use crate::state::{ROTATE_VIEW_ANGLES, zoom_label};
 use crate::{VectorcraftApp, brand, menus};
 
 mod control_bar;
+mod document_bar;
 mod hints;
 mod status_bar;
 mod tabs;
@@ -29,17 +30,19 @@ pub use control_bar::{
     AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
 pub(crate) use control_bar::{control_bar_place, control_version, rank, set_control_bar_place};
+pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
+pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
 use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
-pub(crate) use status_bar::status_version;
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
+pub(crate) use status_bar::{status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
-pub(crate) use tabs::{TabClose, document_window_title, show_document, window_tab};
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
 
 /// The application bar's height, in points (compact).
@@ -95,21 +98,29 @@ impl Trailing {
     }
 }
 
-/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), Home and the menus.
+/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
+/// menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
         let image = || (*brand::image()).clone();
         Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
+    }
+    // A `Picture` takes no click, so the mark is the icon of a button.
+    let about = tl!("About VectorCraft");
+    let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
+    if mark.clicks > 0 {
+        app.run("help.about", json!({})).ok();
     }
     let mut home = menus::home_showing(app);
     let before = home;
     // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
     // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
     ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
-    // A second click returns to the active document; with no document open the Home screen stays.
+    // A second click returns to the active document, or to the desktop while the Application Frame is off; in a window
+    // with no document open the Home screen stays.
     if home && !before {
         app.run("app.home", json!({})).ok();
-    } else if !home && before && app.session.active().is_some() {
+    } else if !home && before && (app.session.active().is_some() || crate::application_frame::see_through(app)) {
         app.ui.home = None;
     }
     // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
@@ -163,7 +174,7 @@ pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option
         ctx,
         "title-slot",
         (
-            (host.frame(), shell.window.state, shell.double_click),
+            (host.frame(), app.titlebar_inset, shell.window.state, shell.double_click),
             native_menu,
             menus::home_showing(app),
             app.session.prefs.alt_selects_menu_bar,
@@ -178,30 +189,53 @@ pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option
     ))
 }
 
-/// The application bar, the body of the shell's title bar: brand mark, Home and menus, then Discord,
+/// macOS: the main window's frame with the room its window buttons take once they are centered on the app bar
+/// ([`VectorcraftApp::titlebar_inset`]). `None` for a frame without them and while they stand where the OS puts them.
+fn centered_buttons_frame(app: &VectorcraftApp, ctx: &egui::Context) -> Option<Frame> {
+    match WindowHost::of(ctx).frame() {
+        Frame::Inset(inset) if app.titlebar_inset > 0.0 => Some(Frame::Inset(MacInset { leading: app.titlebar_inset, ..inset })),
+        _ => None,
+    }
+}
+
+/// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
 /// the search and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
 /// menu bar, where the bar has the room the menus leave.
 pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
     let titled = app.services.native_menu.is_some();
+    let mut bar = TitleBar::new().surface(SurfaceKind::Background);
+    if let Some(frame) = centered_buttons_frame(app, ui.ctx()) {
+        bar = bar.frame(frame);
+    }
     let app = RefCell::new(app);
     // Both closures need the app; the bar runs them one after the other.
     let start = |ui: &mut Ui, _: &mut BodyCx<'_>| leading(ui, &mut app.borrow_mut());
     let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
     // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
     let title = caption_title();
-    let out = if titled {
-        TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(title), start, end)
-    } else {
-        TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, start, end)
-    };
+    let out = if titled { bar.show_titled(ui, Title::new(title), start, end) } else { bar.show_fitted(ui, start, end) };
     // The title bar reports a caption Close click in its output and never acts on it. The window host sends the close,
     // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
     // for an OS close.
     if out.close_requested {
-        let ctx = ui.ctx().clone();
-        WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
+        close_window(ui);
     }
+}
+
+/// The title bar with the title and the caption buttons alone, for a window whose content does not draw
+/// ([`crate::caught`]).
+pub(crate) fn plain_bar(ui: &mut Ui) {
+    let bar = TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(caption_title()), |_, _| {}, |_, _| {});
+    if bar.close_requested {
+        close_window(ui);
+    }
+}
+
+/// Asks the window host to close the window `ui` is in.
+fn close_window(ui: &Ui) {
+    let ctx = ui.ctx().clone();
+    WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix
@@ -279,6 +313,42 @@ mod slot_tests {
         assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
     }
 
+    /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+    /// each pixel it covers. A new density and a new theme each give it a new texture: the blue mark on the dark bar,
+    /// the black one on the light gray bar.
+    #[test]
+    fn the_artcraft_mark_follows_the_density_and_the_theme() {
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        panel.app().session.prefs.ui_brightness = "dark".into();
+        panel.frame();
+        for (brightness, per_point, blue) in [("dark", 2.0_f32, true), ("mediumLight", 2.0, false), ("mediumLight", 1.0, false)] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
+            let (shapes, uploads) = panel.paint_at(per_point);
+            let button = panel.rect("About VectorCraft");
+            let mesh = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && button.contains_rect(mesh.calc_bounds()) => {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .expect("the button shows a picture");
+            assert!(!mesh.vertices.is_empty(), "the picture has corners");
+            assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE), "the mark is tinted");
+            let place = mesh.calc_bounds();
+            assert!((place.width() - place.height()).abs() < 0.01, "the mark is stretched: {place:?}");
+            let upright = |v: &egui::epaint::Vertex| (v.pos - place.min - v.uv.to_vec2() * place.size()).length() < 0.01;
+            assert!(mesh.vertices.iter().all(upright), "the mark is turned or cropped: {:?}", mesh.vertices);
+            let (_, delta) = uploads.iter().find(|(id, _)| *id == mesh.texture_id).expect("the change uploads a new texture");
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.width(), (place.width() * per_point).round() as usize, "one texel for each pixel");
+            let solid = image.pixels.iter().find(|p| p.a() == 255).expect("the mark has solid pixels");
+            assert_eq!(solid.b() > 128, blue, "the {brightness} bar shows the mark in {solid:?}");
+        }
+    }
+
     enum SlotChange {
         Initial,
         Home,
@@ -322,7 +392,7 @@ mod slot_tests {
         }
 
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-        vectorcraft_text::FontDb::global().family_list();
+        let _steady = crate::testing::steady_inputs();
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.select_tool("circle");
         app.session.set_tool_option("roundSizes", &json!(false));
@@ -429,7 +499,7 @@ mod slot_tests {
 
         fn pictures(versioned: bool) -> Vec<Picture> {
             let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            vectorcraft_text::FontDb::global().family_list();
+            let _steady = crate::testing::steady_inputs();
             app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
             app.select_tool("circle");
             app.session.set_tool_option("roundSizes", &json!(false));

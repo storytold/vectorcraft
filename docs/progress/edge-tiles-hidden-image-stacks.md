@@ -1,0 +1,1 @@
+Panning an infinite canvas: a stack of colorized images just outside the view no longer uses the budget of the stacks in view, which were then drawn image by image, the art below showing between them, until the view was still.

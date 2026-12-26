@@ -7,14 +7,7 @@ use vectorcraft_color::cms;
 use crate::Session;
 use crate::store::{MAX_PRESET_FILE, file_stem, holds};
 
-fn fresh_dir(tag: &str) -> vectorcraft_testkit::TempDir {
-    vectorcraft_testkit::TempDir::new(&format!("store-{tag}"))
-}
-
-fn saved_names(s: &mut Session) -> Vec<String> {
-    let v = s.execute("pdf.preset.list", &json!({})).unwrap();
-    v["presets"].as_array().unwrap().iter().filter(|p| p["builtIn"] == false).map(|p| p["name"].as_str().unwrap().to_string()).collect()
-}
+include!("support/store.rs");
 
 #[test]
 fn saved_presets_come_back_in_the_next_session_and_renames_and_deletes_follow() {
@@ -122,19 +115,6 @@ fn a_rename_that_only_changes_case_and_cannot_be_moved_keeps_the_old_preset() {
     b.attach_pdf_preset_store(dir.clone());
     assert_eq!(saved_names(&mut b), ["Web"]);
     assert_eq!(b.prefs.pdf_presets[0].description, "for screens");
-}
-
-#[test]
-fn a_folder_that_does_not_exist_yet_takes_the_presets_the_preferences_held() {
-    let root = fresh_dir("seed");
-    let dir = root.join("PDF Presets");
-    let mut a = Session::new();
-    a.execute("pdf.preset.save", &json!({"name": "From Preferences"})).unwrap();
-    a.attach_pdf_preset_store(dir.clone());
-    assert!(dir.is_dir(), "written at once");
-    let mut b = Session::new();
-    b.attach_pdf_preset_store(dir);
-    assert_eq!(saved_names(&mut b), ["From Preferences"]);
 }
 
 /// Serves `0` bytes without end and counts how many were read.

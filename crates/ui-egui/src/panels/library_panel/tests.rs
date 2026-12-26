@@ -26,6 +26,7 @@ fn the_swatch_libraries_footer_button_uses_the_interface_language() {
         let mut fixture = Fixture::new(move |ui| crate::panels::swatches::show(&mut app, ui));
         fixture.settle();
         assert!(fixture.by_label(label).is_some(), "missing {locale} Swatch Libraries button name: {label}");
+        assert_eq!(fixture.by_label("Swatch Libraries Menu").is_some(), locale == "en", "only English shows the English name, in {locale}");
     }
 }
 
@@ -216,6 +217,26 @@ fn modifier_clicks_select_and_add_to_swatches_adds_the_selection() {
     assert!(selected_names(&app, "library:swatches:brights").is_empty());
 }
 
+/// A library's items are not renamed in its panel, so F2 opens no field on them in any view.
+#[test]
+fn f2_opens_no_rename_field_on_a_library_item() {
+    use craft::ui::contract::Role;
+    use egui::Key;
+
+    for view in ["smallList", "smallThumb"] {
+        let mut app = app();
+        app.run("window.swatchLibrary", json!({"library": "earth-tones"})).unwrap();
+        let id = shown(&app);
+        app.run("ui.libraryPanel", json!({"panel": id, "view": view})).unwrap();
+        let drawn = id.clone();
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |app, ui| show(app, ui, &drawn));
+        panel.click("Clay 1");
+        assert_eq!(selected_names(&panel.app(), &id), ["Clay 1"], "{view}: the click selects the item");
+        panel.key(Key::F2, Modifiers::NONE);
+        assert!(!panel.shows_value("Clay 1") && !panel.shows_role("Clay 1", Role::TEXT_INPUT), "{view}: no field opens");
+    }
+}
+
 #[test]
 fn library_item_menu_adds_the_target_or_its_selection_without_applying_paint() {
     for view in ["smallList", "smallThumb"] {
@@ -400,6 +421,59 @@ fn other_library_opens_browser_pick_contents_for_each_panel_kind() {
         browser_library::<GraphicStyleLibraries>("Browser Studio.vectorcraft", &document, "Studio Style"),
     ];
     assert_eq!(loaded.map(|name| name.unwrap_or_default()), ["Browser Palette", "Browser Studio", "Browser Studio", "Browser Studio"]);
+}
+
+/// An SVG whose HTML content the import leaves out, with a note.
+const NOTED_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="10" height="10"/><foreignObject width="50" height="50"><p xmlns="http://www.w3.org/1999/xhtml">Hi</p></foreignObject></svg>"##;
+
+/// The status bar's line for [`NOTED_SVG`].
+fn noted_status() -> String {
+    crate::io::opened_with_notes(1, "1 object with HTML content (foreignObject) was left out")
+}
+
+/// Loads the noted SVG with Other Library… of `K` → the app and the panel it opened.
+fn noted_library<K: LibraryKind>(path: &std::path::Path) -> (VectorcraftApp, String) {
+    std::fs::write(path, NOTED_SVG).unwrap();
+    let mut app = app();
+    let panel = panel_of(app.run(&format!("{}.other", K::OPEN), json!({ "path": path })).unwrap());
+    (app, panel)
+}
+
+/// The notes show when the file is loaded, and not again when the app starts with the persistent panel.
+fn shows_load_notes_once<K: LibraryKind>(path: &std::path::Path) {
+    let (mut app, panel) = noted_library::<K>(path);
+    assert_eq!(app.ui.status, noted_status(), "{}", K::KIND);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    let next = restarted(&app);
+    let (_, id) = parse(&panel).unwrap();
+    assert!(K::get(&next, id).is_some(), "{}: the file is read again", K::KIND);
+    assert_eq!(next.ui.status, "", "{}", K::KIND);
+}
+
+#[test]
+fn other_library_shows_a_documents_import_notes_once() {
+    use crate::panels::{brushes::BrushLibraries, graphic_styles::GraphicStyleLibraries, symbols::SymbolLibraries};
+
+    let path = std::env::temp_dir().join(format!("vc-library-notes-{}.svg", std::process::id()));
+    shows_load_notes_once::<SwatchLibraries>(&path);
+    shows_load_notes_once::<BrushLibraries>(&path);
+    shows_load_notes_once::<SymbolLibraries>(&path);
+    shows_load_notes_once::<GraphicStyleLibraries>(&path);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn locate_library_shows_the_import_notes_of_the_document_it_loads() {
+    let path = std::env::temp_dir().join(format!("vc-located-notes-{}.svg", std::process::id()));
+    let (mut app, panel) = noted_library::<SwatchLibraries>(&path);
+    app.run("ui.libraryPanel", json!({"panel": panel, "persistent": true})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let mut next = restarted(&app);
+    assert!(next.ui.status.contains("not found"), "{}", next.ui.status);
+    std::fs::write(&path, NOTED_SVG).unwrap();
+    next.run("ui.libraryPanel.locate", json!({"panel": panel, "path": path})).unwrap();
+    assert_eq!(next.ui.status, noted_status());
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

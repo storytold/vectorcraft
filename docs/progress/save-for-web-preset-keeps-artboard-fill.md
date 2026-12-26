@@ -1,0 +1,1 @@
+Picking a preset in Save for Web (Legacy) keeps the remembered `includeArtboardFill`, which the dialog has no checkbox for. `ui.inspect` lists the value in the dialog's fields, and `ui.dialog.set` refuses to change it; `webExport.settings` sets it while the dialog is closed. Headline numbers unchanged.

@@ -8,7 +8,10 @@ mod layers;
 mod profile;
 mod stroke_style;
 
-pub use layers::{Effect, FillLayer, StrokeGradientMode, StrokeLayer, normalize_profile_start, stroke_paint_bounds};
+pub(crate) use layers::read_miter_limit;
+pub use layers::{
+    Effect, FillLayer, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds, stroke_width_in_range,
+};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 
@@ -105,6 +108,32 @@ pub struct Appearance {
     /// [`Self::contents_at`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contents_index: Option<usize>,
+}
+
+/// Give `g` the exact vector and freeform points of `o` where each is within rounding (1e-6 pt) of
+/// them. A radial, conic or diamond gradient's extent across its vector (the vector's length times
+/// the aspect) has to be that near too. Aspects of opposite signs, which turn a conic gradient
+/// opposite ways, are never that near.
+pub(crate) fn snap_gradient(g: &mut vectorcraft_color::GradientPaint, o: &vectorcraft_color::GradientPaint) {
+    use vectorcraft_color::GradientKind::{Conic, Diamond, Radial};
+    let has_extent = matches!(g.gradient.kind, Radial | Conic | Diamond);
+    let across = |geom: &vectorcraft_color::GradientGeom| (geom.end - geom.start) * geom.aspect;
+    if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
+        && ga.start.distance(go.start) <= 1e-6
+        && ga.end.distance(go.end) <= 1e-6
+        && (ga.aspect - go.aspect).abs() <= 1e-6
+        && (!has_extent || (across(ga) - across(go)).hypot() <= 1e-6)
+        && ga.aspect.is_sign_negative() == go.aspect.is_sign_negative()
+        && ga.focal_point().distance(go.focal_point()) <= 1e-6
+    {
+        *ga = *go;
+    }
+    if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
+        && fa.points.len() == fo.points.len()
+        && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
+    {
+        fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
+    }
 }
 
 impl Appearance {
@@ -332,6 +361,14 @@ impl Appearance {
             }
         }
     }
+    /// Keeps the numbers of every stroke within their ranges ([`StrokeLayer::keep_in_range`]).
+    pub fn keep_strokes_in_range(&mut self) {
+        for i in &mut self.items {
+            if let AppearanceItem::Stroke(st) = i {
+                st.keep_in_range();
+            }
+        }
+    }
     /// Scale the distance parameters of every effect (the object's and each fill's and stroke's)
     /// by `s` with `scale` (the effects catalogue knows which parameters are distances).
     pub fn scale_effects(&mut self, s: f64, scale: fn(&mut Effect, f64)) {
@@ -420,20 +457,7 @@ impl Appearance {
         }
         let mut a = self.clone();
         for (g, o) in a.gradients_mut().zip(other.gradients()) {
-            if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
-                && ga.start.distance(go.start) <= 1e-6
-                && ga.end.distance(go.end) <= 1e-6
-                && (ga.aspect - go.aspect).abs() <= 1e-6
-                && ga.focal_point().distance(go.focal_point()) <= 1e-6
-            {
-                *ga = *go;
-            }
-            if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
-                && fa.points.len() == fo.points.len()
-                && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
-            {
-                fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
-            }
+            snap_gradient(g, o);
         }
         a == *other
     }
@@ -592,6 +616,12 @@ impl Appearance {
             show(i.effects_mut());
         }
         had
+    }
+
+    /// The effects that the group of the art of an object with this appearance carries, for an object
+    /// that is no group or layer ([`Effect::goes_on_art`]).
+    pub fn effects_on_art(&self) -> Vec<Effect> {
+        self.effects.iter().filter(|e| e.goes_on_art()).cloned().collect()
     }
 }
 

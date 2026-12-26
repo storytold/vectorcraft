@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use egui::{Key, Modifiers};
 use serde_json::json;
+use vectorcraft_color::{Color, Paint, Swatch};
+use vectorcraft_doc::ColorMode;
 use vectorcraft_engine::Session;
 
 use super::{CHECK, ID, SET_FOLD_ANGLE, SET_ROLE, follow_role, last_check, read_rows, rows, run_check, select_issue, show};
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, duotone, duotones_overprint};
 use crate::{VectorcraftApp, menus};
 
 /// An app with two rectangles, nothing selected → (app, their ids).
@@ -36,6 +38,26 @@ fn the_rows_count_the_roles_for_the_document_then_for_the_selection() {
     assert_eq!(counts(&mut app), expect(2), "the document's two cut lines");
     app.run("select.set", json!({"ids": [a]})).unwrap();
     assert_eq!(counts(&mut app), expect(1), "the selection's one cut line");
+}
+
+/// A role's thumbnail shows the document's swatch of the role's name as the other paint previews do: two spot inks of a
+/// gradient printed over each other, and an out-of-gamut color of a CMYK document as its nearest CMYK reproduction.
+#[test]
+fn a_role_thumbnail_shows_its_swatch_as_the_document_does() {
+    let with_swatches = |swatches: Vec<Swatch>, mode: ColorMode| {
+        let (mut app, a, _) = app();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.color_mode = mode;
+        doc.swatches.extend(swatches);
+        Panel::new(app, show)
+    };
+    let mut panel = with_swatches(duotone("Cut").to_vec(), ColorMode::Rgb);
+    assert_eq!(duotones_overprint(&mut panel), [true]);
+
+    let blue = Color::rgb8(0, 0, 255);
+    let cut = Swatch { name: "Cut".into(), paint: Paint::solid(blue), global: true, spot: true };
+    assert_shown_printable(&mut with_swatches(vec![cut], ColorMode::Cmyk), blue, 1);
 }
 
 #[test]

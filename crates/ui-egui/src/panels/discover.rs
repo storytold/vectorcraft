@@ -67,7 +67,8 @@ fn tool_shortcut_in(chord: &dyn Fn(&craft::keymap::CommandRef) -> Option<craft::
 /// command, a shortcut or the UI language), keeping the query, the results' order and the selected
 /// result. A command result takes its menu item's current label and place (Show Grid becomes Hide
 /// Grid), and leaves the results when no menu lists it any more, such as a recent file that was
-/// removed.
+/// removed. A tool result takes the tool's current label, and leaves the results when the plug-in
+/// that adds the tool was removed.
 fn refresh(app: &mut VectorcraftApp) {
     let stamp = menus::model::state_key(app, None);
     if app.ui.discover.current_for == Some(stamp) {
@@ -89,6 +90,8 @@ fn refresh(app: &mut VectorcraftApp) {
     for (index, mut hit) in results.into_iter().enumerate() {
         match hit.kind {
             "tool" => {
+                let Some(tool) = vectorcraft_tools::tool_info(&hit.id) else { continue };
+                hit.english_label = tool.label.into();
                 hit.label = crate::i18n::tr(lang, &hit.english_label).into();
                 hit.shortcut = tool_shortcut_in(&chord, &hit.id);
             }
@@ -101,10 +104,7 @@ fn refresh(app: &mut VectorcraftApp) {
                 hit.english_path = entry.path.clone();
                 hit.label = menus::shown_label(app, &hit.id, &hit.params, &hit.english_label);
                 hit.path = entry.shown_path.clone();
-                hit.shortcut = menus::item_shortcut_in(&chord, &hit.id, &hit.params)
-                    .or_else(|| chord(&crate::keymap::command_of(&hit.id)))
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
+                hit.shortcut = menus::listed_shortcut_in(&chord, &hit.id, &hit.params).map(|c| c.to_string()).unwrap_or_default();
             }
             "tutorial" => {
                 hit.label = crate::i18n::tr(lang, &hit.english_label).into();
@@ -127,11 +127,12 @@ fn refresh(app: &mut VectorcraftApp) {
 fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
     let lang = crate::i18n::current();
     let chord = menus::command_shortcuts(app);
-    vectorcraft_tools::catalog::all_tools()
+    vectorcraft_tools::catalog::tools()
         .map(|tool| {
             let label: String = crate::i18n::tr(lang, tool.label).into();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())
                 .with_english(tool.label)
+                .with_ids([tool.id])
                 .with_words(tool.id);
             let hit = Hit {
                 kind: "tool",
@@ -188,6 +189,7 @@ fn tutorial_hits() -> Vec<(HelpEntry, Hit)> {
             let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), label.clone())
                 .with_english(tutorial.title)
                 .with_path([path.clone()])
+                .with_ids([tutorial.id])
                 .with_words(format!("{} {}", skill.title, tutorial.id));
             let hit = Hit {
                 kind: "tutorial",

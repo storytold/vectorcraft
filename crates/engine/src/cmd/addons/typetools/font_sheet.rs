@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch};
 
+use super::super::super::compositefonts::lend_active;
 use super::super::super::create::{new_type_para, new_type_style};
 use super::super::super::fonts::font_unavailable;
 use super::super::super::panelcmds::artboard_at;
@@ -161,6 +162,8 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     let all_styles = switch_or(p, "allStyles", false, C)?;
     let labels = switch_or(p, "labels", true, C)?;
     let new_artboards = switch_or(p, "newArtboards", true, C)?;
+    // The fonts listed, checked and laid out are the document's own, and the installed ones.
+    let _fonts = lend_active(s, db);
     let families = families(p, db)?;
 
     // Each entry's font: (family, style); no style for the family's Regular or closest style.

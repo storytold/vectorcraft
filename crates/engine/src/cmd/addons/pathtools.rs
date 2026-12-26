@@ -24,6 +24,8 @@ mod tangents;
 mod tests;
 mod trim;
 
+pub(in crate::cmd) use centerline::sparse_profile;
+pub use centerline::{CenterlineFound, CenterlineRun};
 pub use corners::selection_has_corner_target;
 
 use std::collections::{BTreeMap, BTreeSet};

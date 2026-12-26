@@ -38,13 +38,14 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::gradient::MIDPOINT_RANGE;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, picked_color, working_rgb};
-use crate::panels::gradient::{app_stops, editor_stops};
+use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
 
 /// The dialog kind of Swatch Options.
 pub const KIND: &str = "swatchOptions";
@@ -106,7 +107,7 @@ pub(super) fn mode_of_color(c: &Color) -> ColorPanelMode {
     }
 }
 
-/// The colour model the colour has to be in to be edited in `mode` (HSB and Web Safe RGB are views of RGB).
+/// The colour model the sliders of `mode` edit (HSB and Web Safe RGB are views of RGB).
 fn model_kind(mode: ColorPanelMode) -> Model {
     match mode {
         ColorPanelMode::GrayscaleSlider => Model::Gray,
@@ -198,6 +199,18 @@ pub(super) fn color_of(fields: &DialogFields) -> Color {
         _ => None,
     }
     .unwrap_or(Color::BLACK)
+}
+
+/// The dialog's colour in its Color Mode, which the sliders show and OK gives the swatch: converted through the active
+/// color settings and snapped to the web colours for Web Safe RGB, as `swatch.edit` does with [`colour_params`]. The
+/// field keeps the colour itself until an edit.
+pub(super) fn colour_in_mode(fields: &DialogFields) -> Color {
+    let (mode, color) = (mode_of(fields), color_of(fields));
+    if mode == ColorPanelMode::WebColorSliders {
+        return web_color(&color);
+    }
+    let cms = cms::active();
+    cms.convert(&color, model_kind(mode), cms.settings().intent)
 }
 
 pub(super) fn set_color(fields: &mut DialogFields, c: Color) {
@@ -337,7 +350,8 @@ pub(super) fn colour_fields(fields: &mut DialogFields, color: Color, spot: bool,
     set_color(fields, color);
 }
 
-/// `swatch.edit` and `swatch.new` parameters of the dialog's colour: the colour, its mode, spot and global.
+/// `swatch.edit` and `swatch.new` parameters of the dialog's colour: the colour, its mode (the command converts the
+/// colour to it), spot and global.
 pub(super) fn colour_params(fields: &DialogFields) -> Value {
     let spot = is_spot(fields);
     json!({
@@ -398,12 +412,12 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
 
 /// The preview of a gradient swatch in a thin frame: the mesh of the Swatches panel's chip ([`gradient_mesh`]), which
 /// follows the gradient's kind, angle and color mixing, in the colors of `profiles`. The checkerboard shows where the
-/// gradient is see-through.
-fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<cms::Cms>) -> egui::Response {
+/// gradient is see-through. Two spot inks of `owner` side by side print over each other.
+fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<cms::Cms>, owner: &vectorcraft_doc::Document) -> egui::Response {
     Picture::painter(tl!("Gradient preview"), ThumbAspect::new(16, 9), |cx, rect| {
         let inner = cx.plot_frame(rect);
         cx.checker(inner);
-        cms::with_active(profiles.clone(), || gradient_mesh(cx, inner, gradient));
+        cms::with_active(profiles.clone(), || gradient_mesh(cx, inner, &shown_gradient_paint(owner, gradient)));
     })
     .extent(PictureSize::Sample(ThumbSize::Medium))
     .show(ui)
@@ -533,7 +547,7 @@ fn edit_gradient(
     // editor controls in one column so the ramp cannot push the swatch/tint fields off the dialog.
     let mut response = ui
         .vertical(|ui| {
-            let response = gradient_picture(ui, &draft, profiles);
+            let response = gradient_picture(ui, &draft, profiles, owner);
             if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
                 edit_freeform_swatch(ui, &mut draft, owner.coord_limit(), state, response)
             } else {
@@ -627,10 +641,11 @@ fn edit_ramp_swatch(
 ) -> egui::Response {
     let original_stops = editor_stops(&draft.gradient.stops);
     let source = draft.gradient.clone();
-    let sampler = move |stops: &GradientStops, at| {
-        let mut gradient = source.clone();
-        gradient.stops = app_stops(&source, &source.stops, stops);
-        let (color, opacity) = gradient.sample(at);
+    let base = source.stops.clone();
+    let spots = SpotInks::of(owner, &source);
+    let ramp = ramp_sampler(source, &draft.gradient.stops, base, spots.clone());
+    let sampler = move |stops: &GradientStops, at: f32| {
+        let (color, opacity) = ramp(stops, at);
         let shown = srgba(&color);
         Srgba::new(shown.r, shown.g, shown.b, opacity)
     };
@@ -647,7 +662,7 @@ fn edit_ramp_swatch(
             .iter()
             .map(|stop| usize::try_from(stop.tag).ok().and_then(|tag| tag.checked_sub(1)).and_then(|i| origins.get(i).copied().flatten()))
             .collect();
-        draft.gradient.stops = app_stops(&draft.gradient, &draft.gradient.stops, stops);
+        draft.gradient.stops = app_stops(&draft.gradient, &draft.gradient.stops, stops, spots.as_ref());
         state.color = None;
     }
     if let Some(StopRef::Color(index)) = editor.selected
@@ -998,7 +1013,7 @@ pub(super) fn corrected(
 pub(super) fn correct(app: &mut VectorcraftApp, id: DialogId) {
     let Some((actions, fields)) = with_dialog(app, id, |d| (d.take_actions(), d.fields().clone())) else { return };
     for warning in actions.iter().filter_map(|a| Warning::of(a)) {
-        match corrected(app, warning, mode_of(&fields), &color_of(&fields)) {
+        match corrected(app, warning, mode_of(&fields), &colour_in_mode(&fields)) {
             Ok(Some((c, mode))) => {
                 with_dialog(app, id, |d| {
                     d.set_field("mode", FieldValue::Text(mode_id(mode).to_owned()));
@@ -1012,8 +1027,8 @@ pub(super) fn correct(app: &mut VectorcraftApp, id: DialogId) {
 }
 
 /// The colour row: one slider and value field per component of the dialog's mode, the hex field (RGB, HSB and
-/// Web), a chip of the colour and under it the mode's warnings. The colour follows the mode: a colour in another
-/// model is converted when the mode changes.
+/// Web), a chip of the colour and under it the mode's warnings. They show the colour as [`colour_in_mode`] gives it;
+/// only an edit changes the draft, so picking another mode and going back shows the first values again.
 fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'static>, context: &mut CustomContext) -> egui::Response {
     // A hex colour set from outside the row (automation) replaces the colour once, as one typed in the Hex Color field.
     if let Some(hex) = fields.text("hex").map(str::to_owned) {
@@ -1023,16 +1038,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
         }
     }
     let mode = mode_of(fields);
-    let mut color = color_of(fields);
-    if color.model() != model_kind(mode) {
-        color = color.in_model(model_kind(mode));
-        set_color(fields, color);
-    }
-    // Web Safe RGB edits web colours only: a colour that comes in from another mode or from automation is snapped.
-    if mode == ColorPanelMode::WebColorSliders && web_color(&color) != color {
-        color = web_color(&color);
-        set_color(fields, color);
-    }
+    let color = colour_in_mode(fields);
     let model = channel_model(mode);
     let values = shown_values(mode, &color, fields);
     let web = mode == ColorPanelMode::WebColorSliders;
@@ -1806,6 +1812,56 @@ mod tests {
         });
     }
 
+    /// Going through the color modes and back to the swatch's own edits nothing: OK then records no undo step, with the
+    /// preview on or off.
+    #[test]
+    fn color_modes_there_and_back_leave_the_swatch_and_the_undo_history_alone() {
+        let ink = json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.7, "k": 0.4});
+        for (color, own, others) in [(json!("#0000ff"), "rgb", ["cmyk", "web", "gray"]), (ink, "cmyk", ["rgb", "hsb", "lab"])] {
+            for previews in [true, false] {
+                let (ctx, mut app) = setup();
+                app.run("swatch.new", json!({"name": "Ink", "color": color, "keepModel": true, "global": true})).unwrap();
+                let before = swatch(&app, "Ink");
+                let undo = app.session.active().unwrap().history.undo.len();
+                open(&mut app, "Ink").unwrap();
+                set(&app, &ctx, &[("preview", json!(previews))]);
+                for mode in others.into_iter().chain([own]) {
+                    set(&app, &ctx, &[("mode", json!(mode))]);
+                    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                    let draft = with_dialog(&app, dialog_id(KIND), |d| color_of(d.fields())).unwrap();
+                    assert_eq!(Some(draft), before.0, "{own} in {mode}: the draft keeps the swatch's color");
+                }
+                app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert!(app.ui.swatch_options.is_none(), "OK closes the dialog");
+                assert_eq!(swatch(&app, "Ink"), before, "{own}, preview {previews}");
+                assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "{own}, preview {previews}: no undo step");
+            }
+        }
+    }
+
+    /// OK in another color mode converts the swatch once, through the document's color settings, to the values the
+    /// sliders show.
+    #[test]
+    fn ok_in_another_color_mode_gives_the_color_the_sliders_show() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0000ff", "global": true})).unwrap();
+        let blue = swatch(&app, "Ink").0.unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        open(&mut app, "Ink").unwrap();
+        for mode in ["cmyk", "rgb", "cmyk"] {
+            set(&app, &ctx, &[("mode", json!(mode))]);
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        }
+        let shown = with_dialog(&app, dialog_id(KIND), |d| colour_in_mode(d.fields())).unwrap();
+        let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&app.session.active().unwrap().doc);
+        assert_eq!(shown, profiles.convert(&blue, Model::Cmyk, profiles.settings().intent));
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Ink").0, Some(shown));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "one undo step");
+    }
+
     /// In Swatch Options, a hex value set by automation gives the colour that shows as it, and Web Safe RGB snaps a
     /// colour that is not a web colour in the working RGB space, as OK would. It changes Color Settings, so it runs in
     /// its own process.
@@ -1817,18 +1873,20 @@ mod tests {
         cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
         let (ctx, mut app) = setup();
         let (_, near) = lime_and_near();
-        app.run("swatch.new", json!({"name": "Lime", "color": crate::panels::color_json(&near)})).unwrap();
-        open(&mut app, "Lime").unwrap();
+        app.run("swatch.new", json!({"name": "Near lime", "color": crate::panels::color_json(&near)})).unwrap();
+        open(&mut app, "Near lime").unwrap();
         let draft = |app: &VectorcraftApp| with_dialog(app, dialog_id(KIND), |d| color_of(d.fields())).unwrap();
         set(&app, &ctx, &[("hex", json!("#336699")), ("preview", json!(false))]);
         crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
         assert_eq!(draft(&app).to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "the hex is the colour shown");
         set(&app, &ctx, &[("color", json!(near)), ("mode", json!("web"))]);
         crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
-        assert_eq!(stored_hex(&draft(&app)), "#99cc33");
+        assert_eq!(draft(&app), near, "the mode leaves the draft's color as it is");
+        let shown = with_dialog(&app, dialog_id(KIND), |d| colour_in_mode(d.fields())).unwrap();
+        assert_eq!(stored_hex(&shown), "#99cc33", "the sliders show the web color");
         app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
         crate::dialogs::host::pump(&mut app, &ctx);
-        assert_eq!(swatch(&app, "Lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
+        assert_eq!(swatch(&app, "Near lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
     }
 
     /// The colour a click on the web warning gives is the working-space web colour, whatever mode it is edited in.

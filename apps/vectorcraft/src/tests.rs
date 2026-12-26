@@ -945,7 +945,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
         assert_eq!(decision.overridden, None);
         let family = captions.family;
         let ctx = egui::Context::default();
-        let spec = main_window_spec(desktop_shell_info(backend, false), Arc::new(craft::window::system::NoWindows), |_| Ok(())).frame(decision);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let spec = main_window_spec(desktop_shell_info(backend, false), windows, SystemReader::unwatched(), |_| Ok(())).frame(decision);
         craft::ui::install(&ctx, spec).unwrap();
         window_frame::install_caption_layout(&ctx, read_env);
         let host = WindowHost::of(&ctx);
@@ -1005,7 +1006,8 @@ fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override(
 fn help_links_open_through_the_main_windows_link_opener() {
     let opened = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = Arc::clone(&opened);
-    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), Arc::new(craft::window::system::NoWindows), move |url: &str| {
+    let windows = Arc::new(craft::window::system::NoWindows);
+    let spec = main_window_spec(desktop_shell_info(Backend::X11, false), windows, SystemReader::unwatched(), move |url: &str| {
         seen.lock().unwrap().push(url.to_owned());
         Ok(())
     });
@@ -1018,6 +1020,78 @@ fn help_links_open_through_the_main_windows_link_opener() {
     frames.idle(2, |ui| app.tick(ui.ctx()));
     assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
+/// The main window's interface takes reduced motion from the system reader it is installed with, also in an X11 window
+/// whose scale carries the desktop's text size. The interface keeps that size and sets UI Scaling over it.
+#[test]
+fn the_main_window_follows_the_systems_reduced_motion() {
+    use craft::behavior::MotionMode;
+    use craft::ui::runtime::env::ScaleChoice;
+
+    // Whether the system asks for reduced motion, the window's backend, and whether an X11 window's scale carries the
+    // text size.
+    let motion = |reduced: bool, backend: Backend, carried: bool| {
+        let system = SystemReader::unwatched();
+        system.report_reduced_motion(reduced);
+        system.report_text_in_window(carried);
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(backend, false), windows, system, |_| Ok(()))).unwrap();
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiScaling", "value": 1.5})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
+        let mut motion = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            assert_eq!(input.root.scale_choice, ScaleChoice::OverWindow, "the text size stays in the window's scale");
+            assert_eq!(input.root.scale.0, 1.5, "UI Scaling at 1.5");
+            motion = Some(input.root.resolved(&ctx).motion);
+            input
+        });
+        motion.expect("the frame got its root values")
+    };
+    assert_eq!(motion(true, Backend::Wayland, false), MotionMode::Reduced);
+    assert_eq!(motion(false, Backend::Wayland, false), MotionMode::Full);
+    assert_eq!(motion(true, Backend::X11, false), MotionMode::Reduced);
+    assert_eq!(motion(true, Backend::X11, true), MotionMode::Reduced, "the window's scale carries the text size");
+    assert_eq!(motion(false, Backend::X11, true), MotionMode::Full);
+}
+
+/// With User Interface › Contrast at System the main window's interface takes the contrast of the system reader it is
+/// installed with, from its first frame. Standard and High do not read it.
+#[test]
+fn the_main_window_takes_the_systems_contrast_where_the_preference_asks_for_it() {
+    use craft::platform::appearance::Contrast as Asked;
+    use craft::theme::Contrast;
+
+    // An X11 window whose scale carries the desktop's text size, as under GNOME and Cinnamon, reads it too.
+    let shown = |saved: &str, asked: Option<Asked>| {
+        let system = SystemReader::unwatched();
+        system.report_text_in_window(true);
+        if let Some(asked) = asked {
+            system.report_contrast(asked);
+        }
+        let windows = Arc::new(craft::window::system::NoWindows);
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, main_window_spec(desktop_shell_info(Backend::X11, false), windows, system, |_| Ok(()))).unwrap();
+        let mut session = Session::new();
+        session.execute("prefs.set", &serde_json::json!({"key": "uiContrast", "value": saved})).unwrap();
+        let mut app = VectorcraftApp::new(session, Services::default());
+        app.adopt_context(&ctx);
+        let mut shown = None;
+        embed::before_input(&ctx, |out| {
+            let input = app.frame_input(out);
+            shown = Some(input.root.resolved(&ctx).contrast);
+            input
+        });
+        shown.expect("the frame got its root values")
+    };
+    assert_eq!(shown("system", Some(Asked::High)), Contrast::High);
+    assert_eq!(shown("system", Some(Asked::Standard)), Contrast::Standard);
+    assert_eq!(shown("system", None), Contrast::Standard, "no answer");
+    assert_eq!(shown("standard", Some(Asked::High)), Contrast::Standard);
+    assert_eq!(shown("high", Some(Asked::Standard)), Contrast::High);
 }
 
 /// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved

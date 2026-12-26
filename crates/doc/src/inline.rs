@@ -10,7 +10,7 @@ use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
-use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
+use crate::{Document, Node, NodeId, NodeKind, Scaling, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
 pub const SYMBOL_SIZES: &str = "symbolSizes";
@@ -30,7 +30,55 @@ fn usable(r: Option<Rect>) -> Option<Rect> {
     r.filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) && r.width() >= 0.0 && r.height() > 1e-9)
 }
 
+/// Whether `art` holds a symbol instance, the art of its opacity masks included.
+pub(crate) fn holds_instances(art: &Node) -> bool {
+    matches!(art.kind, NodeKind::SymbolInstance { .. })
+        || art.extras().mask.as_deref().is_some_and(|m| holds_instances(&m.art))
+        || art.children().into_iter().flatten().any(|c| holds_instances(c))
+}
+
+/// How an inline graphic places its symbol's art ([`Document::inline_placement`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InlinePlacement {
+    /// Symbol space → where the type shows the art.
+    pub xf: Affine,
+    /// What the strokes and dashes in the art scale by: the mean scale the type gives the art's
+    /// natural size. The stretch from symbol space to that size leaves them as they are, as it does
+    /// in an instance of the symbol.
+    pub stroke_scale: f64,
+}
+
+impl InlinePlacement {
+    /// What scales with the art besides its geometry: strokes and dashes, by `stroke_scale`.
+    pub fn scaling(self) -> Scaling {
+        Scaling { strokes: true, stroke_scale: Some(self.stroke_scale), ..Scaling::default() }
+    }
+
+    /// Places `art`, a copy of the symbol's art in symbol space.
+    pub fn place(self, art: &mut Node) {
+        art.transform(self.xf, self.scaling());
+    }
+}
+
 impl Document {
+    /// How an inline graphic of the symbol named `symbol` places its art when the type maps the
+    /// art at its natural size by `type_xf`: the type's transform times the graphic's in the type.
+    pub fn inline_placement(&self, symbol: &str, type_xf: Affine) -> InlinePlacement {
+        InlinePlacement { xf: type_xf * self.symbol_natural_xf(symbol), stroke_scale: type_xf.determinant().abs().sqrt() }
+    }
+
+    /// The instance of the symbol named `symbol` that shows the art of an inline graphic placed by
+    /// `placement` ([`Self::inline_placement`]), with id `id`. The strokes keep the weight they have
+    /// in the type. The type scales the art's own strokes and not those of the instances in it, which
+    /// the instance would scale too, so art that holds instances keeps the symbol's weights.
+    pub fn inline_instance(&self, id: NodeId, symbol: &str, placement: InlinePlacement) -> Node {
+        let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: symbol.to_owned(), xf: placement.xf });
+        if self.symbols.iter().find(|s| s.name == symbol).is_some_and(|s| !holds_instances(&s.art)) {
+            instance.scale_art_strokes(placement.stroke_scale);
+        }
+        instance
+    }
+
     /// Symbol space → the symbol's art at its natural size. Symbols made in the app keep their
     /// art in a 20 × 20 square around the origin and their size as drawn in the document's
     /// `symbolSizes` (an instance is placed with that scale); other symbols are as they are.
@@ -115,6 +163,13 @@ impl Document {
         resolve_runs(t, &|name| bounds.bounds(name))
     }
 
+    /// Fill in the art bounds of the inline graphics in `runs` ([`Self::inline_art_bounds`]), such
+    /// as copied type read from JSON, which holds none; returns whether any changed.
+    pub fn resolve_runs_inline(&self, runs: &mut [TextRun]) -> bool {
+        let bounds = self.inline_bounds();
+        fill_bounds(runs, &|name| bounds.bounds(name))
+    }
+
     /// Resolve the inline graphics of every text object in the document (after opening a document
     /// or changing its symbols), without laying the type out again: see
     /// [`Self::resolve_inline_art_with`].
@@ -158,12 +213,7 @@ impl Document {
         let mut unused = vec![];
         let graph = InlineGraph::of(self);
         let measured = Measured::default();
-        for &i in &graph.order {
-            let mut art = self.symbols[i].art.clone();
-            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut unused) {
-                self.symbols[i].art = art;
-            }
-        }
+        self.resolve_symbols_in(&graph, &measured, layout);
         for i in 0..self.layers.len() {
             let mut layer = self.layers[i].clone();
             if resolve_tree(&mut layer, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut out) {
@@ -185,6 +235,36 @@ impl Document {
             }
         }
         InlinePass { changed: out, measured: InlineMeasured(measured.0.into_inner()), partial: false }
+    }
+
+    /// The first part of [`Self::resolve_inline_art_with`], for a caller that only measures symbols:
+    /// resolve the inline graphics of the type in the art of the symbols alone, each symbol
+    /// after the ones its art depends on. The type in the layers, graph designs and pattern tiles
+    /// stays as it is.
+    pub fn resolve_symbols_inline_art_with(&mut self, layout: &mut dyn FnMut(&mut TextObject)) {
+        self.resolve_symbols_in(&InlineGraph::of(self), &Measured::default(), layout);
+    }
+
+    /// Resolve the inline graphics of the type in `art`, trees that can be outside the document (their
+    /// opacity masks included), against this document's symbols, each measured once for all of them.
+    /// Each text whose inline graphics changed is passed to `layout`, as in
+    /// [`Self::resolve_inline_art_with`].
+    pub fn resolve_trees_inline_art_with(&self, art: &mut [Arc<Node>], layout: &mut dyn FnMut(&mut TextObject)) {
+        let bounds = self.inline_bounds();
+        for n in art {
+            resolve_tree(n, &|name| bounds.bounds(name), layout, &mut vec![]);
+        }
+    }
+
+    /// Resolve the type in the art of the symbols in the order of `graph`, this document's, adding
+    /// the bounds measured to `measured`.
+    fn resolve_symbols_in(&mut self, graph: &InlineGraph, measured: &Measured, layout: &mut dyn FnMut(&mut TextObject)) {
+        for &i in &graph.order {
+            let mut art = self.symbols[i].art.clone();
+            if resolve_tree(&mut art, &|n| measured.get(n, || graph.bounds(self, n)), layout, &mut vec![]) {
+                self.symbols[i].art = art;
+            }
+        }
     }
 
     /// Whether the type in this document's layer trees that are the same nodes as `last`'s already
@@ -262,18 +342,25 @@ fn stale_by(t: &TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
 /// Gives `t`'s inline graphics the bounds `bounds` gives their symbols; returns whether any changed
 /// (the text's cached layout is then cleared).
 fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
+    let changed = fill_bounds(&mut t.runs, bounds);
+    if changed {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+        t.cached_ink = None;
+    }
+    changed
+}
+
+/// Gives the inline graphics in `runs` the bounds `bounds` gives their symbols; returns whether any
+/// changed.
+fn fill_bounds(runs: &mut [TextRun], bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
     let mut changed = false;
-    for a in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+    for a in runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
         let b = bounds(&a.symbol);
         if a.bounds != b {
             a.bounds = b;
             changed = true;
         }
-    }
-    if changed {
-        t.cached_bounds = None;
-        t.cached_baselines.clear();
-        t.cached_ink = None;
     }
     changed
 }

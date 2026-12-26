@@ -102,6 +102,13 @@ impl Agents {
         self
     }
 
+    /// Runs the link's file work inside each [`sync`], so a test reads the port and the connection file right after it.
+    #[cfg(test)]
+    fn with_inline_jobs(mut self) -> Self {
+        self.link = self.link.map(|link| link.jobs(Arc::new(craft::host::InlineJobs)));
+        self
+    }
+
     /// `default` replaces the default agent folder (tests).
     pub fn with_default_folder(mut self, default: Option<PathBuf>) -> Self {
         self.default_folder = default;

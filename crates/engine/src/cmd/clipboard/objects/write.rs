@@ -10,8 +10,9 @@ use craft_objects::model::{
 };
 use craft_objects::{Payload, model::Paint as CoPaint};
 use serde_json::json;
-use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, cms};
+use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint, Swatch, cms};
 use vectorcraft_doc::appearance::{AppearanceItem, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{Appearance, Document, Knockout, Node, NodeKind, Scaling};
 
 use super::super::Clipboard;
@@ -87,8 +88,11 @@ pub(super) struct Writer<'a> {
     pub(super) clip: &'a Clipboard,
     /// The objects' resources (swatches, symbols, patterns, images, brushes) as a document.
     pub(super) doc: Document,
+    /// The objects' text styles, over the Normal ones they were copied with.
+    pub(super) styles: TypeStyles,
     pub(super) payload: Payload,
     next_id: u32,
+    text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
     stored_image_bytes: usize,
     offer_limit: usize,
     swatches: HashMap<String, Option<SwatchId>>,
@@ -101,7 +105,7 @@ pub(super) struct Writer<'a> {
     /// outlines, which the canvas clips to, and a node there with features the core can't carry has
     /// the region the canvas clips to as its fallback ([`Self::clip_fallback`]). The art a clip
     /// group clips is not in a clipping path, even when that clip group is one.
-    clipping: bool,
+    pub(super) clipping: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -110,8 +114,10 @@ impl<'a> Writer<'a> {
         let mut w = Self {
             clip,
             doc: clip.to_document(),
+            styles: text::type_styles(clip),
             payload: Payload::new(generator),
             next_id: 0,
+            text_frames: HashMap::new(),
             stored_image_bytes: 0,
             offer_limit,
             swatches: HashMap::new(),
@@ -142,7 +148,9 @@ impl<'a> Writer<'a> {
         self.payload.page = self.clip.source_artboard.map(|r| r.size());
         let mut roots = Vec::new();
         let mut bounds: Option<Rect> = None;
-        for n in &self.clip.nodes {
+        // As [`Self::doc`] holds them: the payload keeps no links of the variants of a symbol.
+        let clip = self.clip.with_template_names();
+        for n in &clip.nodes {
             let mut n = n.clone();
             if origin != Point::ZERO {
                 n.transform(to_page, false);
@@ -155,6 +163,7 @@ impl<'a> Writer<'a> {
                 return None;
             }
         }
+        self.join_text_threads(&mut roots);
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
         Some(self.payload)
@@ -178,6 +187,44 @@ impl<'a> Writer<'a> {
             self.stored_image_bytes = self.stored_image_bytes.saturating_add(len);
         }
         (!self.over_offer_limit()).then_some(asset)
+    }
+
+    fn join_text_threads(&mut self, roots: &mut [co::Node]) {
+        if self.clip.text_threads.is_empty() {
+            return;
+        }
+        let mut supported = std::collections::HashSet::new();
+        editable_text_nodes(roots, &mut supported);
+        let mut joined = HashMap::new();
+        for thread in &self.clip.text_threads {
+            if thread.len() < 2 {
+                continue;
+            }
+            let Some(frames) = thread.iter().map(|id| self.text_frames.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if frames.iter().any(|(id, _)| !supported.contains(id)) {
+                continue;
+            }
+            let Some(story) = text::thread_story(self, thread) else { continue };
+            let first = frames[0].1;
+            self.payload.stories[first.0 as usize] = co::Story { frames: frames.iter().map(|(id, _)| *id).collect(), ..story };
+            for (_, old) in frames.into_iter().skip(1) {
+                joined.insert(old, first);
+            }
+        }
+        if joined.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut stories = Vec::new();
+        for (index, story) in std::mem::take(&mut self.payload.stories).into_iter().enumerate() {
+            let old = co::StoryId(index as u32);
+            ids.push(co::StoryId(stories.len() as u32));
+            if !joined.contains_key(&old) {
+                stories.push(story);
+            }
+        }
+        self.payload.stories = stories;
+        remap_stories(roots, &joined, &ids);
     }
 
     pub(super) fn id(&mut self) -> CoId {
@@ -232,6 +279,14 @@ impl<'a> Writer<'a> {
         own.sort_unstable();
         own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
+        // A reader may fall back an entire story if any frame needs an unsupported feature.
+        if matches!(mode, Mode::Full)
+            && own.is_empty()
+            && !self.clip.text_threads.is_empty()
+            && let CoKind::Text(text) = &node.kind
+        {
+            self.text_frames.insert(n.id, (node.id, text.story));
+        }
         match mode {
             Mode::Core => lost.extend(own),
             Mode::Full if self.clipping && !own.is_empty() => {
@@ -324,7 +379,11 @@ impl<'a> Writer<'a> {
             NodeKind::SymbolInstance { .. } => {
                 // Other apps have no symbols: the instance is the art it shows, on its perspective
                 // plane when it has one.
-                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let projected = on_plane(&self.doc, n);
+                if projected.is_none() && n.projection().is_some() {
+                    own.push(needs::PERSPECTIVE);
+                }
+                let shown = projected.or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
                 let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
                 // The outer node carries the instance's name, visibility, transparency, mask and
                 // effects.
@@ -495,7 +554,7 @@ impl<'a> Writer<'a> {
             Paint::None => CoPaint::None,
             Paint::Solid { color, swatch, tint } => {
                 let linked = swatch.as_deref().and_then(|s| self.swatch(s));
-                let spot = swatch.as_deref().filter(|s| self.clip.swatches.iter().any(|w| w.spot && w.name == *s));
+                let spot = swatch.as_deref().filter(|s| carried(self.clip, s).is_some_and(|w| w.spot));
                 let mut colour = self.colour(color);
                 colour.spot = spot.map(String::from);
                 CoPaint::Solid(Solid { colour, opacity, swatch: linked, tint: linked.map(|_| f64::from(*tint)) })
@@ -579,7 +638,7 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
         }
-        let Some(sw) = self.clip.swatches.iter().find(|s| s.name == name) else {
+        let Some(sw) = carried(self.clip, name) else {
             self.swatches.insert(name.to_string(), None);
             return None;
         };
@@ -612,7 +671,7 @@ impl<'a> Writer<'a> {
         }
         let bytes = cms::icc_bytes(name).ok()?;
         let id = ProfileId(u32::try_from(self.payload.profiles.len()).ok()?);
-        let asset = (name != cms::DISPLAY_P3).then(|| self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
+        let asset = Some(self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
         self.payload.profiles.push(Profile { name: name.to_string(), icc_hash: icc_hash(&bytes), bytes: asset });
         Some(id)
     }
@@ -712,21 +771,47 @@ impl<'a> Writer<'a> {
     }
 
     /// A PNG of `n` as its fallback, at up to [`FALLBACK_SCALE`] pixels a point on the page
-    /// (`unit`: the points one unit of `n`'s space covers).
+    /// (`unit`: the points one unit of `n`'s space covers). It covers all the node draws, its brush
+    /// art and the reach of its effects included. When that is too large for a PNG, it covers the
+    /// node's [`vectorcraft_render::drawn_bounds`].
     fn rendered(&mut self, n: Node, unit: f64) -> Option<Fallback> {
         if self.over_offer_limit() {
             return None;
         }
-        // The PNG covers all the node draws, its effects' reach included.
-        let b = vectorcraft_render::drawn_bounds(&self.doc, &n).filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+        let sized = |b: Option<Rect>| {
+            let b = b.filter(|b| b.width() > 0.0 && b.height() > 0.0)?;
+            let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
+            (scale >= MIN_FALLBACK_SCALE).then_some((b, scale))
+        };
+        let (b, scale) = sized(vectorcraft_render::drawn_bounds_with_brush_art(&self.doc, &n))
+            .or_else(|| sized(vectorcraft_render::drawn_bounds(&self.doc, &n)))?;
         let one = Clipboard { nodes: vec![n], ..self.clip.clone() };
-        let scale = (FALLBACK_SCALE * unit).min(FALLBACK_SIDE / b.width().max(b.height()));
-        if scale < MIN_FALLBACK_SCALE {
-            return None;
-        }
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+/// Collect text that survives resolving every container's requirements in a core reader.
+fn editable_text_nodes(nodes: &[co::Node], supported: &mut std::collections::HashSet<CoId>) {
+    for node in nodes.iter().filter(|node| node.requires.is_empty()) {
+        match &node.kind {
+            CoKind::Text(_) => {
+                supported.insert(node.id);
+            }
+            CoKind::Group(group) => editable_text_nodes(&group.children, supported),
+            _ => {}
+        }
+    }
+}
+
+fn remap_stories(nodes: &mut [co::Node], joined: &HashMap<co::StoryId, co::StoryId>, ids: &[co::StoryId]) {
+    for node in nodes {
+        match &mut node.kind {
+            CoKind::Text(text) => text.story = ids[joined.get(&text.story).copied().unwrap_or(text.story).0 as usize],
+            CoKind::Group(group) => remap_stories(&mut group.children, joined, ids),
+            _ => {}
+        }
     }
 }
 
@@ -762,6 +847,12 @@ pub(super) fn on_plane(doc: &Document, n: &Node) -> Option<Node> {
     let mut plain = n.clone();
     plain.appearance.effects.clear();
     vectorcraft_render::effects::reshape_with_complete_inlines(Some(doc), &plain, art.as_ref())
+}
+
+/// The swatch `name` that `clip` carries for its objects or for the Normal styles its text styles
+/// lie over.
+fn carried<'a>(clip: &'a Clipboard, name: &str) -> Option<&'a Swatch> {
+    clip.swatches.iter().chain(&clip.normal_type.swatches).find(|s| s.name == name)
 }
 
 /// `n` without its own opacity, blending, visibility and lock, which the node of a fallback keeps.

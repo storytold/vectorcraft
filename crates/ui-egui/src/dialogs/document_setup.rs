@@ -322,6 +322,7 @@ fn general() -> Vec<PropertyRow> {
         choice("canvas", tl!("Canvas:"), canvases),
         check("outlineImages", tl!("Show Images in Outline Mode")),
         check("highlightSubstitutedGlyphs", tl!("Highlight Substituted Glyphs")),
+        check("dontFillOpenPaths", tl!("Don't Fill Open Paths")),
     ]
 }
 
@@ -720,6 +721,18 @@ mod tests {
         assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
     }
 
+    #[test]
+    fn dont_fill_open_paths_follows_the_document_and_ok_sets_it() {
+        let (mut app, ctx) = setup_open();
+        assert_eq!(super::json_map(&fields(&app))["dontFillOpenPaths"], json!(false));
+        set(&app, &ctx, "dontFillOpenPaths", json!(true));
+        settle(&app, &ctx);
+        let steps = undo_steps(&app);
+        assert!(press_ok(&mut app, &ctx));
+        assert!(app.session.active().unwrap().doc.setup.dont_fill_open_paths);
+        assert_eq!(undo_steps(&app), steps + 1);
+    }
+
     /// In a translated interface the Units, Grid Size, Grid Colors, flattener Preset and Color Mode menus show their
     /// choices in that language, and a unit or preset picked is stored under its English name.
     #[test]
@@ -1042,6 +1055,58 @@ mod tests {
         panel.frame();
         panel.frame();
         assert_eq!(channels(&panel), ["96", "128", "144"], "once its drawing has closed");
+    }
+
+    /// A grid color's picker fills its CMYK fields through the CMYK profile of the dialog's drawing: the same inks whether
+    /// it opens with that drawing in front, behind another one, or once the drawing has closed. An open one follows a
+    /// profile assigned to the drawing.
+    #[test]
+    fn a_grid_colors_picker_reads_inks_through_its_own_drawings_cmyk_profile() {
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_reads_inks_through_its_own_drawings_cmyk_profile") {
+            return;
+        }
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1280.0, 1100.0));
+        panel.app().run("file.documentSetup", json!({})).unwrap();
+        set(&panel.app(), panel.ctx(), "tab", json!("Transparency"));
+        panel.frame();
+        panel.frame();
+        // The inks a picker opened from the first grid color gives one color, after `assigned` becomes the drawing's
+        // profile while it is open.
+        let inks = |panel: &mut Panel, assigned: Option<&str>| {
+            panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+            panel.frame();
+            if let Some(profile) = assigned {
+                panel.app().run("edit.assignProfile", json!({"cmyk": profile})).unwrap();
+                panel.frame();
+            }
+            let dialogs = panel.app().dialogs().unwrap();
+            let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(craft::ui::dialog::StackDialog::id)).expect("the Color Picker opens");
+            let ctx = panel.ctx().clone();
+            dialogs.with(|h| h.set_json_field(&ctx, picker, "color", json!("#8a9a78"))).unwrap();
+            panel.frame();
+            panel.frame();
+            let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).expect("a CMYK field"));
+            dialogs.with(|h| h.cancel_by_id(&ctx, picker));
+            panel.frame();
+            panel.frame();
+            inks
+        };
+        let generic = inks(&mut panel, None);
+        let open = inks(&mut panel, Some(cms::FOGRA52_CMYK));
+        assert_ne!(open, generic, "an open picker follows the assigned profile");
+        let front = inks(&mut panel, None);
+        assert_eq!(open, front, "in front");
+        panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        panel.frame();
+        assert_eq!(inks(&mut panel, None), front, "behind another drawing");
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        assert_eq!(inks(&mut panel, None), front, "once its drawing has closed");
     }
 
     /// A hex code typed into a grid color's field is the color the field then shows, also where the document's RGB space

@@ -8,7 +8,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, 
 
 use super::super::brushsym::{natural_size, place_xf};
 use super::super::{CommandSpec, Result, Session, bad, cmd, has_doc, id_param, str_param};
-use super::{layouts_valid, repeaters, replacing, validate_containing, validate_template_sources};
+use super::{fit_hex_cell, layouts_valid, repeaters, replacing, validate_containing, validate_template_sources};
 
 const LIST: &str = "object.repeater.sources";
 const EDIT: &str = "object.repeater.editSources";
@@ -49,13 +49,13 @@ pub(super) fn target(s: &Session, params: &Value, command: &str) -> Result<NodeI
     }
 }
 
-fn source_list(id: NodeId, spec: &RepeatSpec) -> Value {
+fn source_list(doc: &Document, id: NodeId, spec: &RepeatSpec) -> Value {
     let sources: Vec<_> = spec
         .repeated()
         .iter()
         .map(|source| {
             let symbol = match &source.kind {
-                NodeKind::SymbolInstance { symbol, .. } => Some(symbol),
+                NodeKind::SymbolInstance { symbol, .. } => Some(doc.base_symbol(symbol)),
                 _ => None,
             };
             json!({ "id": source.id.0, "name": source.name, "symbol": symbol })
@@ -73,8 +73,8 @@ pub(super) fn read(doc: &Document, id: NodeId, command: &str) -> Result<RepeatSp
 
 fn list(s: &mut Session, params: &Value) -> Result<Value> {
     let id = target(s, params, LIST)?;
-    let spec = read(&s.doc()?.doc, id, LIST)?;
-    Ok(source_list(id, &spec))
+    let doc = &s.doc()?.doc;
+    Ok(source_list(doc, id, &read(doc, id, LIST)?))
 }
 
 fn edit(s: &mut Session, params: &Value) -> Result<Value> {
@@ -98,9 +98,9 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
             let index = source_index(doc, &original, params)?;
             let old = &original.source[index];
             if let NodeKind::SymbolInstance { symbol, .. } = &old.kind
-                && Some(symbol.as_str()) == str_param(params, "symbol")
+                && Some(doc.base_symbol(symbol)) == str_param(params, "symbol")
             {
-                return Ok(source_list(id, &original));
+                return Ok(source_list(doc, id, &original));
             }
             let symbols = doc.symbol_boxes();
             let at = old.geometric_bounds_with(&symbols).map_or(Point::ZERO, |bounds| bounds.center());
@@ -132,21 +132,32 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
         _ => return Err(bad(EDIT, "action must be add, replace, remove, or move")),
     };
     if proposal == original {
-        return Ok(source_list(id, &original));
+        return Ok(source_list(doc, id, &original));
+    }
+    if let Some(index) = added {
+        Arc::make_mut(&mut proposal.source[index]).id = NodeId(doc.peek_next_id());
+    }
+    let mut staged = replacing(doc, id, &proposal);
+    if added.is_some() {
+        staged.alloc_id();
     }
     if let RepeatKind::Repeater(grid) = &proposal.kind {
-        validate_template_sources(&proposal, grid, doc, EDIT)?;
+        let mut grid = grid.clone();
+        fit_hex_cell(&proposal, &mut grid, &staged, EDIT)?;
+        proposal.kind = RepeatKind::Repeater(grid);
+        validate_template_sources(&proposal, &staged, EDIT)?;
+        let node = staged.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;
+        node.kind = NodeKind::Repeat(proposal.clone());
     }
-    let staged = replacing(doc, id, &proposal);
     validate_containing(doc, &staged, &[id], EDIT)?;
     if !layouts_valid(&staged, &[id]) {
         return Err(bad(EDIT, "the source list exceeds the Repeater layout limits"));
     }
     s.edit("Edit Repeater Sources", |doc, _| {
-        if let Some(index) = added {
-            Arc::make_mut(&mut proposal.source[index]).id = doc.alloc_id();
+        if added.is_some() {
+            doc.alloc_id();
         }
-        let answer = source_list(id, &proposal);
+        let answer = source_list(doc, id, &proposal);
         let node = doc.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;
         node.kind = NodeKind::Repeat(proposal);
         Ok(answer)

@@ -5,12 +5,12 @@
 
 use std::sync::{Arc, RwLock};
 
-use craft::behavior::{DisplayOrder, ItemSource, SelectionChange};
+use craft::behavior::{DisplayOrder, IconId, ItemSource, Mixed};
 use craft::theme::Srgba;
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
-use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use craft::ui::form::SliderFieldLayout;
 use craft::ui::layout_components::{Row, Stack};
@@ -23,10 +23,12 @@ use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_effects::{BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_REVOLVE, EXTRUDE, INFLATE, REVOLVE, ROTATION_PRESETS};
+use vectorcraft_three_d::DEFAULT_LIGHT;
 
 use super::form::json_of;
 use super::three_d::Data;
 use crate::VectorcraftApp;
+use crate::tab_picks::picked_tab;
 
 /// Where the rows are shown: the dialog has the gizmos' companions (Show axis, Reset all); the panel adds Materials.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +37,14 @@ pub(crate) enum Place {
     Dialog,
     /// The 3D and Materials panel.
     Panel,
+}
+
+impl Place {
+    /// `row` as the Lighting page shows it here: in the panel a slider and its number take only the width they need, so
+    /// that they stand on their label's line at the width the panel opens at. Rows of other kinds stay as they are.
+    pub(super) fn lighting_row(self, row: Param) -> Param {
+        if self == Place::Panel { row.short_slider() } else { row }
+    }
 }
 
 /// `s` as the 3D effects mean it (a solid's cap, not a stroke's; a bevelled edge, not a join).
@@ -84,22 +94,21 @@ impl ItemSource<usize> for Titles {}
 /// The row of page tabs; a pick writes `__page`.
 fn page_row(pages: Vec<(&'static str, &'static str)>) -> Param {
     Param::custom("__page", "", move |ui, fields, _| {
-        let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
-        let out = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(page_at(fields, &pages)).show_items(
-            ui,
-            &titles,
-            &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)),
-        );
-        let picked = out.response.events.into_iter().find_map(|e| match e {
-            CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
-            _ => None,
-        });
-        if let Some((key, _)) = picked.and_then(|k| pages.get(k)) {
-            fields.set("__page", (*key).to_string());
-        }
+        page_tabs(ui, fields, &pages);
         ui.response()
     })
     .full_width()
+}
+
+/// The strip of page tabs over `fields`.
+fn page_tabs(ui: &mut egui::Ui, fields: &mut DialogFields, pages: &[(&'static str, &'static str)]) {
+    let titles = Titles(pages.iter().map(|(_, t)| (*t).to_string()).collect());
+    let shown = page_at(fields, pages);
+    let strip = TabStrip::new(tl!("Page")).id_salt("three-d-page").kind(TabKind::Text).shown(shown);
+    let out = strip.show_items(ui, &titles, &mut |k, _| Tab::new(titles.0[*k].clone()).id_salt(("tab", *k)));
+    if let Some((key, _)) = picked_tab(out, Some(&shown)).and_then(|k| pages.get(k)) {
+        fields.set("__page", (*key).to_string());
+    }
 }
 
 /// A field's value as JSON: structured values as stored, scalars by their kind.
@@ -166,7 +175,7 @@ fn select_row(key: &str, label: &'static str, options: Vec<(Value, String)>, def
 
 /// The Cap row of a solid: Solid or Hollow, kept as the JSON Boolean the effect stores.
 pub(super) fn cap_row() -> Param {
-    select_row("cap", c3("Cap"), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
+    select_row("cap", c3(tl_later!("Cap")), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
         |fields, key, value| {
             let solid = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
             fields.set(key, solid);
@@ -269,7 +278,7 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
             }
             out.push(super::three_d_materials::row(Arc::new(RwLock::new(data.clone()))));
         }
-        "lighting" if classic => out.extend(super::three_d_classic::surface_params(data, fields, effect)),
+        "lighting" if classic => out.extend(super::three_d_classic::surface_params(data, fields, place, effect)),
         "lighting" => out.extend(lighting_rows(data, fields, &rows, place, effect)),
         _ if effect == REVOLVE => out.extend(revolve_rows(&rows, effect, place)),
         _ => out.extend(view_rows(&rows, effect, classic)),
@@ -291,11 +300,36 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     out
 }
 
+/// The labels, in the current language, of the settings `place` shows for `data.effect` with `values`, on every page the
+/// dialog has: the pages' rows, those that Shadows and a custom Shading Color add and the settings of a light. Headings,
+/// the page tabs, Map Art and the panel's Materials page are left out.
+pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value>, place: Place) -> Vec<String> {
+    let Some(effect) = data.effect.as_deref() else { return vec![] };
+    let mut fields = super::form::fields_of(&params(data, &DialogFields::new(), place), values);
+    fields.set("shadow", true);
+    fields.set("shadingColor", "custom".to_string());
+    let mut labels = vec![];
+    for (page, _) in pages(effect, Place::Dialog) {
+        fields.set("__page", page.to_string());
+        for row in params(data, &fields, place) {
+            let heading = matches!(row.kind, ParamKind::Section) || row.key == BEVEL_HEADING;
+            if !row.shown || heading || row.label.as_str().is_empty() {
+                continue;
+            }
+            labels.push(row.label.as_str().to_string());
+            if row.key == LIGHTS_ROW {
+                labels.extend(light_rows(vectorcraft_effects::is_classic_three_d(effect)).iter().map(|r| r.label.as_str().to_string()));
+            }
+        }
+    }
+    labels
+}
+
 /// The Object page of `effect`.
 fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     match effect {
-        CLASSIC_EXTRUDE => return super::three_d_classic::object_params(data, &DialogFields::new(), effect),
-        CLASSIC_REVOLVE => return super::three_d_classic::revolve_params(data, &DialogFields::new(), effect),
+        CLASSIC_EXTRUDE => return super::three_d_classic::object_params(data, place, effect),
+        CLASSIC_REVOLVE => return super::three_d_classic::revolve_params(data, place, effect),
         _ => {}
     }
     let mut out = vec![
@@ -321,7 +355,7 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
     out.push(sized(rows.length("bevelWidth", tl!("Width"), (0.0, 1000.0))));
     out.push(sized(rows.length("bevelHeight", tl!("Height"), (0.0, 1000.0))));
     out.push(sized(rows.plain("bevelRepeat", tl!("Repeat"), (1.0, 32.0), 0)));
-    out.push(sized(rows.percent("bevelSpace", c3("Space"), (0.0, 90.0))));
+    out.push(sized(rows.percent("bevelSpace", c3(tl_later!("Space")), (0.0, 90.0))));
     out.push(sized(rows.flag("bevelInside", tl!("Bevel Inside"))));
     out.push(sized(rows.flag("bevelBothSides", tl!("Bevel both sides"))));
     out
@@ -336,12 +370,15 @@ fn pressed(ui: &mut egui::Ui, label: &str, enabled: bool, tip: Option<&str>) -> 
     clicked(&button.show(ui))
 }
 
+/// The key of the [`bevel_heading`] row.
+const BEVEL_HEADING: &str = "__bevelHeading";
+
 /// The Bevel heading with its Reset button, which puts every bevel setting back to its default and leaves the other
 /// settings as they are. The button is off while every bevel setting is at its default.
 fn bevel_heading() -> Param {
     let defaults = bevel_defaults();
     let keys: Vec<String> = defaults.keys().cloned().collect();
-    Param::custom("__bevelHeading", c3("Bevel"), move |ui, fields, _| {
+    Param::custom(BEVEL_HEADING, c3("Bevel"), move |ui, fields, _| {
         let mut reset = false;
         let changed = differs_from(fields, &defaults);
         let shown = crate::panels::section(c3("Bevel"))
@@ -401,7 +438,8 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
     let options = data.bevels.clone();
     let file = data.bevels_file;
     let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get("bevel").cloned()).unwrap_or(Value::Null);
-    Param::custom("bevel", c3("Bevel Shape"), move |ui, fields, _| {
+    let label = c3(tl_later!("Bevel Shape"));
+    Param::custom("bevel", label, move |ui, fields, _| {
         // Marked by index, not label: a custom bevel's name can match another entry's label.
         let builtin = options.iter().take_while(|(_, _, c)| c.is_none()).count();
         let name = fields.text(BEVEL_NAME).unwrap_or_default().to_owned();
@@ -422,7 +460,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         // The row's body may run more than once in a pass: it reports the pick and the press, which apply after it.
         let (mut picked, mut edit) = (None, false);
         let row = Row::new().show(ui, |ui, _| {
-            picked = pick(ui, c3("Bevel Shape"), &titles, current, default_at);
+            picked = pick(ui, label, &titles, current, default_at);
             edit = place == Place::Panel && pressed(ui, tl!("Edit Bevels…"), file, None);
         });
         if let Some((_, v, c)) = picked.and_then(|i| options.get(i)) {
@@ -473,7 +511,8 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let keep = rows.flag("expandVisibleOnly", tl!("Keep visible surfaces only when expanding")).tooltip(tl!(
         "Trim covered geometry on Expand Appearance. Live preview keeps the full surface. Transparent paints and surfaces exceeding visibility limits retain all faces."
     ));
-    let cap = rows.flag("cap", tl!("Cap")).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
+    let cap =
+        rows.flag("cap", c3(tl_later!("Cap"))).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
     let mut out = vec![
         Param::section(tl!("Shape")),
         rows.degrees("angle", tl!("Revolve angle"), (0.0, 360.0), 1),
@@ -557,13 +596,29 @@ fn lighting_rows(data: &Data, fields: &DialogFields, rows: &Rows, place: Place, 
         rows.flag("shade", tl!("Shading")),
         shaded(lighting_presets_row(effect)),
         shaded(light_editor(data, place, false)),
-        shaded(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0))),
-        shaded(rows.flag("shadow", tl!("Shadows"))),
+        shaded(place.lighting_row(rows.percent("ambient", tl!("Ambient Light"), (0.0, 200.0)))),
     ];
+    let environment = [
+        shaded(rows.choice(effect, "environment", tl!("Environment")).tooltip(tl!(
+            "The surroundings the surface reflects, scaled by Ambient Light. A rendered image shows Studio as even light without reflections."
+        ))),
+        shaded(place.lighting_row(rows.degrees("environmentRotation", tl!("Environment Rotation"), (-180.0, 180.0), 1))),
+        shaded(place.lighting_row(rows.percent("environmentIntensity", tl!("Environment Intensity"), (0.0, 200.0)))),
+    ];
+    if place == Place::Panel {
+        // A frame's rows have a label column of their own: in the page's, these long labels would put every label of the
+        // page above its slider at the width the panel opens at.
+        out.push(Param::framed(""));
+        out.extend(environment);
+        out.push(Param::section_end("environmentEnd"));
+    } else {
+        out.extend(environment);
+    }
+    out.push(shaded(rows.flag("shadow", tl!("Shadows"))));
     if fields.bool("shadow").unwrap_or(false) || fields.is_mixed("shadow") {
         out.push(shaded(rows.choice(effect, "shadowPosition", tl!("Position"))));
-        out.push(shaded(rows.percent("shadowDistance", tl!("Distance from Object"), (0.0, 100.0))));
-        out.push(shaded(rows.percent("shadowBounds", tl!("Shadow Bounds"), (10.0, 400.0))));
+        out.push(shaded(place.lighting_row(rows.percent("shadowDistance", tl!("Distance from Object"), (0.0, 100.0)))));
+        out.push(shaded(place.lighting_row(rows.percent("shadowBounds", tl!("Shadow Bounds"), (10.0, 400.0)))));
     }
     out
 }
@@ -652,7 +707,8 @@ pub(super) fn drop_untaken_light_keys(effect: &str, params: &mut serde_json::Map
     }
 }
 
-const LIGHT_KEYS: [(&str, &str); 6] = [
+/// Each setting of a light in a list, with the effect parameter that holds it for the single light.
+pub(crate) const LIGHT_KEYS: [(&str, &str); 6] = [
     ("color", "lightColor"),
     ("intensity", "lightIntensity"),
     ("rotation", "lightRotation"),
@@ -682,17 +738,25 @@ fn light_index(fields: &DialogFields, count: usize) -> usize {
     fields.int("__light").and_then(|v| usize::try_from(v).ok()).unwrap_or(0).min(count.saturating_sub(1))
 }
 
-/// Only the selected light's six settings are overlaid. Selection is UI state and never enters effect parameters, so
-/// selecting another light creates no document history.
+/// The Intensity, in percent, that every 3D effect draws a light of an explicit list with when the light gives none.
+fn list_light_intensity() -> f64 {
+    vectorcraft_three_d::Light::default().intensity * 100.0
+}
+
+/// Overlays the selected light's settings. For omitted settings the effect supports, use the light-list defaults,
+/// which match modern Revolve's defaults. Selecting another light creates no document history.
 pub(super) fn selected_light(fields: &DialogFields) -> DialogFields {
     let mut selected = fields.clone();
     selected.remove("lights");
     if let Some(list) = explicit_lights(fields)
         && let Some(light) = list.get(light_index(fields, list.len()))
     {
-        let defaults = vectorcraft_effects::default_params(fields.text("__effect").unwrap_or_default()).unwrap_or(json!({}));
+        let effect_defaults = fields.text("__effect").and_then(vectorcraft_effects::default_params);
+        let list_defaults = vectorcraft_effects::default_params(REVOLVE);
         for (key, field) in LIGHT_KEYS {
-            if let Some(value) = light.get(key).or_else(|| defaults.get(field)) {
+            let default = list_defaults.as_ref().and_then(|defaults| defaults.get(field));
+            let supported = effect_defaults.as_ref().and_then(|defaults| defaults.get(field));
+            if let Some(value) = light.get(key).or(supported.and(default)) {
                 set_value(&mut selected, field, value);
             }
         }
@@ -734,33 +798,148 @@ pub(super) fn set_light_value(fields: &mut DialogFields, key: &str, value: Value
     store_selected(fields, &selected);
 }
 
-/// The light's colour: a swatch that asks the host's picker; the answer arrives in `__lightPick`.
+/// Set as mixed in the selected light's rows when the selected objects show different colors for that light of their lists.
+/// `lightColor` keeps the first object's color there, which the rows write back with the light's other settings.
+const LIGHT_COLOR_MIXED: &str = "__lightColorMixed";
+
+/// Picker request keys indexed by light, so the answer goes to the light the picker opened for. The 3D and Materials
+/// panel marks a key as mixed when the selected objects show different colors for that light.
+pub(crate) const LIGHT_PICKS: [&str; vectorcraft_three_d::MAX_LIGHTS] = [
+    "__lightPick0",
+    "__lightPick1",
+    "__lightPick2",
+    "__lightPick3",
+    "__lightPick4",
+    "__lightPick5",
+    "__lightPick6",
+    "__lightPick7",
+    "__lightPick8",
+    "__lightPick9",
+];
+
+/// The light list, or the single light's six settings, for the light targeted by `key`. A missing target has no snapshot.
+pub(super) fn picked_lights(host: &craft::ui::dialog::DialogHost, parent: craft::ui::dialog::DialogId, key: &str) -> Option<Value> {
+    let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
+    let fields = host.get_by_id::<HostedParamDialog>(parent)?.fields();
+    if let Some(list) = explicit_lights(fields) {
+        list.get(index)?.as_object()?;
+        Some(Value::Array(list))
+    } else {
+        (index == 0).then(|| light_record(fields))
+    }
+}
+
+/// Writes the picker answer to the light it opened for, on any page, while the opening lights still match.
+pub(super) fn answer_light_color(
+    host: &mut craft::ui::dialog::DialogHost,
+    parent: craft::ui::dialog::DialogId,
+    key: &str,
+    opened: Option<&Value>,
+    color: Srgba,
+) -> Option<()> {
+    let lights = picked_lights(host, parent, key)?;
+    if Some(&lights) != opened {
+        return None;
+    }
+    let dialog = host.get_mut_by_id::<HostedParamDialog>(parent)?;
+    let hex = color.with_alpha(1.0).to_hex();
+    if let Value::Array(mut list) = lights {
+        let index = LIGHT_PICKS.iter().position(|&pick| pick == key)?;
+        let light = list.get_mut(index)?.as_object_mut()?;
+        if light.get("color").and_then(Value::as_str).is_some_and(|stored| stored.eq_ignore_ascii_case(&hex))
+            || (hex == "#ffffff" && !light.contains_key("color"))
+        {
+            return Some(());
+        }
+        light.insert("color".into(), Value::String(hex));
+        dialog.set_field("lights", FieldValue::Json(Value::Array(list)));
+    } else if dialog.fields().text("lightColor").is_none_or(|stored| !stored.eq_ignore_ascii_case(&hex)) {
+        dialog.set_field("lightColor", FieldValue::Text(hex));
+    }
+    Some(())
+}
+
+/// Parses a stored light or custom shading color in the engine's opaque `#rrggbb` form.
+pub(crate) fn parse_rgb_hex(hex: &str) -> Option<Srgba> {
+    let digits = hex.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Srgba::from_hex(hex)
+}
+
+/// The color swatch of the light in `light`: the color to open the picker with once it is pressed, and its response.
+fn light_swatch(ui: &mut egui::Ui, light: &DialogFields, cx: &CustomContext) -> (Option<Srgba>, egui::Response) {
+    let color = light.text("lightColor").and_then(parse_rgb_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
+    let mixed = light.is_mixed("lightColor") || light.is_mixed(LIGHT_COLOR_MIXED);
+    let fill = if mixed { Mixed::Mixed } else { Mixed::Same(color) };
+    let swatch = Swatch::new(tl!("Color"), fill).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
+    (swatch.clicked.then_some(color), swatch.response)
+}
+
+/// The light's color swatch asks for the picker, which [`light_editor`] passes on under the light's own key.
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
-        let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
-        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
-        if swatch.clicked {
-            cx.pick_color("__lightPick", color);
+        let (pressed, response) = light_swatch(ui, fields, cx);
+        if let Some(color) = pressed {
+            cx.pick_color("lightColor", color);
         }
-        swatch.response
+        response
     })
     .opens_with("#ffffff")
 }
 
-/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
-/// lights with the rings on the artboard) and the selected light's six settings.
-pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+/// The selected light's settings as the editor shows them: marked mixed in color where the selected objects differ.
+fn editor_light(fields: &DialogFields) -> DialogFields {
+    let mut selected = selected_light(fields);
+    let index = light_index(fields, explicit_lights(fields).map_or(1, |list| list.len()));
+    if LIGHT_PICKS.get(index).is_some_and(|key| fields.is_mixed(key)) {
+        selected.set_mixed(LIGHT_COLOR_MIXED);
+    }
+    selected
+}
+
+/// The default Rotation as the Rotation row holds it: the row rounds to a tenth of a degree, and the default has more digits.
+fn default_rotation_in_row() -> f64 {
+    super::revolve_lights::round(DEFAULT_LIGHT.0)
+}
+
+/// Gives the Rotation row of `selected` the default Rotation in the row's own tenths, so its reset mark is clear.
+/// Returns the Rotation from before, for [`rotation_from_row`]; none while it is mixed.
+fn rotation_to_row(selected: &mut DialogFields) -> Option<f64> {
+    let stored = selected.number("lightRotation");
+    if stored == Some(DEFAULT_LIGHT.0) {
+        selected.set("lightRotation", default_rotation_in_row());
+    }
+    stored
+}
+
+/// Stores the exact default Rotation when the row shows it: after a reset, and when the row left the default as it was.
+/// `stored` is what [`rotation_to_row`] returned; the row's rounded default stored in a file stays until an edit.
+fn rotation_from_row(selected: &mut DialogFields, stored: Option<f64>) {
+    let shown = Some(default_rotation_in_row());
+    if stored != shown && selected.number("lightRotation") == shown {
+        selected.set("lightRotation", DEFAULT_LIGHT.0);
+    }
+}
+
+/// The rows of one light's settings. The classic effects' lights have no color.
+fn light_rows(classic: bool) -> Vec<Param> {
     let settings = [
         light_color_row(),
-        Param::new("lightIntensity", tl!("Intensity"), ParamKind::range(0.0, 100.0, 100.0, SliderScale::Linear))
-            .decimals(1)
-            .unit(UnitKind::Percent)
-            .resettable(),
-        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, 0.0, SliderScale::Linear))
+        Param::new(
+            "lightIntensity",
+            tl!("Intensity"),
+            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { list_light_intensity() }, SliderScale::Linear),
+        )
+        .decimals(1)
+        .unit(UnitKind::Percent)
+        .resettable(),
+        Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, default_rotation_in_row(), SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
-        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, 90.0, SliderScale::Linear))
+        Param::new("lightHeight", tl!("Height"), ParamKind::range(0.0, 90.0, DEFAULT_LIGHT.1, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
             .resettable(),
@@ -770,55 +949,106 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
             .resettable(),
         Param::new("lightBehind", tl!("Light behind the object"), ParamKind::bool(false)).resettable(),
     ];
-    // The classic effects' lights have no colour.
-    let settings: Vec<Param> = settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect();
-    Param::custom("lights", tl!("Lights"), move |ui, fields, cx| {
-        if let Some(Value::String(hex)) = fields.color("__lightPick").map(|c| json!(Srgba::from_rgb_array(c).to_hex())) {
-            fields.remove("__lightPick");
-            set_light_value(fields, "lightColor", json!(hex));
-        }
+    settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect()
+}
+
+/// The key of the [`light_editor`] row.
+const LIGHTS_ROW: &str = "lights";
+
+/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
+/// lights with the rings on the artboard) and the selected light's settings, without the Color row in the panel, whose
+/// list has the swatch.
+pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+    let rows = light_rows(classic).into_iter().filter(|row| !(place == Place::Panel && row.key == "lightColor"));
+    let settings: Vec<Param> = rows.map(|row| place.lighting_row(row)).collect();
+    Param::custom(LIGHTS_ROW, tl!("Lights"), move |ui, fields, cx| {
         // The list with its buttons and sphere, then the selected light's settings, a stack gap apart.
         super::form::stacked(ui, fields, |ui, fields| {
             Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
-                let mut selected = selected_light(fields);
+                let mut selected = editor_light(fields);
                 let before = light_record(&selected);
+                let rotation = rotation_to_row(&mut selected);
+                let pick = LIGHT_PICKS.get(light_index(fields, explicit_lights(fields).map_or(1, |list| list.len())));
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
                 let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
-                let mut rows = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders);
+                // Explicit lights share the rendered Light defaults, including for Classic effects.
+                // The legacy single-light Classic fields retain their own intensity default of 100.
+                let list_settings = (classic && explicit_lights(fields).is_some()).then(|| {
+                    let mut rows = settings.clone();
+                    if let Some(intensity) = rows.iter_mut().find(|row| row.key == "lightIntensity") {
+                        intensity.kind = ParamKind::range(0.0, 100.0, list_light_intensity(), SliderScale::Linear);
+                    }
+                    rows
+                });
+                let mut rows = ParamRows::new(tl!("Light Settings"), list_settings.as_deref().unwrap_or(&settings), Bind::bound(&mut selected))
+                    .joined(true)
+                    .sliders(sliders);
                 if let Some(drawn) = cx.drawn_colors() {
                     rows = rows.drawn_colors(drawn);
                 }
                 let out = rows.show(ui);
                 cx.gesture(&out.events);
+                // The nested rows report the swatch's press to this row, which passes it on to the host.
+                if let (Some(request), Some(key)) = (out.pick_color, pick) {
+                    cx.pick_color(key, request.color.unwrap_or(Srgba::rgb(1.0, 1.0, 1.0)));
+                }
+                rotation_from_row(&mut selected, rotation);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);
                 }
             });
         })
     })
-    .companions(LIGHT_KEYS.iter().map(|(_, k)| *k).chain(["__light", "__lightPick"]))
+    .companions(LIGHT_KEYS.iter().map(|(_, k)| *k).chain(["__light"]))
     .on_set(set_light_field)
     .full_width()
 }
 
-/// The light list with Add Light and Delete Light, and the sphere where `place` and `classic` show it.
+/// An icon Button named `label`, in its tooltip too, that reports a press.
+fn icon_pressed(ui: &mut egui::Ui, icon: &'static str, label: &'static str, enabled: bool) -> bool {
+    IconButton::new(IconId::new(icon)).label(label).tooltip(label).enabled(enabled).show(ui).clicked()
+}
+
+/// The light list with Add Light and Delete Light, and the sphere where `place` and `classic` show it. The panel is
+/// narrow and shows the whole page at once, so there the light's color is on the list's line, and Add Light and Delete
+/// Light are icons on one line with the button that moves the light to the other side of the object.
 fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext, place: Place, classic: bool) {
     let mut list = explicit_lights(fields).unwrap_or_else(|| vec![light_record(fields)]);
     let mut index = light_index(fields, list.len());
     let titles: Vec<String> = (1..=list.len()).map(|i| format!("{} {i}", c3("Light"))).collect();
-    if let Some(next) = pick(ui, tl!("Lights"), &titles, Some(index), None) {
-        index = next;
-    }
     // Add Light is off while a setting of the single light is mixed.
     let mixed = explicit_lights(fields).is_none() && LIGHT_KEYS.iter().any(|(_, key)| fields.is_mixed(key));
-    // The row's body may run more than once in a pass: it reports the presses, which apply after it.
-    let (mut add, mut delete) = (false, false);
-    Row::new().show(ui, |ui, _| {
-        add = pressed(ui, tl!("Add Light"), list.len() < vectorcraft_three_d::MAX_LIGHTS && !mixed, None);
-        delete = pressed(ui, tl!("Delete Light"), list.len() > 1, None);
-    });
+    let (can_add, can_delete) = (list.len() < vectorcraft_three_d::MAX_LIGHTS && !mixed, list.len() > 1);
+    // A row's body may run more than once in a pass: it reports the presses, which apply after it.
+    let (mut next, mut color, mut add, mut delete, mut turn) = (None, None, false, false, false);
+    if place == Place::Panel {
+        let shown = editor_light(fields);
+        Row::new().wrap(true).show(ui, |ui, _| {
+            next = next.or(pick(ui, tl!("Lights"), &titles, Some(index), None));
+            if !classic {
+                color = color.or(light_swatch(ui, &shown, cx).0);
+            }
+        });
+        Row::new().wrap(true).show(ui, |ui, _| {
+            add |= icon_pressed(ui, "plus", tl!("Add Light"), can_add);
+            delete |= icon_pressed(ui, "trash", tl!("Delete Light"), can_delete);
+            turn |= super::revolve_lights::side_button(ui, fields, classic);
+        });
+    } else {
+        next = pick(ui, tl!("Lights"), &titles, Some(index), None);
+        Row::new().show(ui, |ui, _| {
+            add |= pressed(ui, tl!("Add Light"), can_add, None);
+            delete |= pressed(ui, tl!("Delete Light"), can_delete, None);
+        });
+    }
+    if let (Some(color), Some(key)) = (color, LIGHT_PICKS.get(index)) {
+        cx.pick_color(key, color);
+    }
+    if let Some(next) = next {
+        index = next;
+    }
     if add {
         let mut added = selected_light(fields);
         let defaults = vectorcraft_effects::default_params(fields.text("__effect").unwrap_or_default()).unwrap_or(json!({}));
@@ -827,6 +1057,8 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
                 set_value(&mut added, key, value);
             }
         }
+        // A light in a list starts at the intensity its reset gives, in the classic effects too.
+        set_value(&mut added, "lightIntensity", &json!(list_light_intensity()));
         set_value(&mut added, "lightRotation", &json!(0.0));
         set_value(&mut added, "lightHeight", &json!(90.0));
         list.push(light_record(&added));
@@ -841,6 +1073,11 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
     fields.set("__light", i64::try_from(index).unwrap_or(0));
     if place == Place::Panel || classic {
         super::revolve_lights::sphere(ui, fields, cx, classic);
+        // The panel has this button beside Add Light and Delete Light.
+        turn |= place == Place::Dialog && super::revolve_lights::side_button(ui, fields, classic);
+    }
+    if turn {
+        super::revolve_lights::turn_side(fields, cx, classic);
     }
 }
 

@@ -4,7 +4,7 @@
 
 use craft_geom::{BezPath, CubicBez, ParamCurve, PathData, Point, Vec2};
 
-use super::rings::{Ring, Span};
+use super::rings::{CURVE_PIECES, Ring, Span};
 
 /// How far a fitted cubic may lie from the outline it follows, in points.
 pub(super) const CURVE_TOLERANCE: f64 = 0.001;
@@ -204,6 +204,39 @@ pub(super) fn face(rings: &[&Ring], points: &[Vec<Point>], step: &Along, budget:
         curved |= contour(&mut path, ring, points, step, budget);
     }
     curved.then(|| PathData::from_bezpath(&path))
+}
+
+/// Each subpath of `path` with two anchors or more moved by `map` as `step` moves it: a straight
+/// segment stays straight and a curve takes the cubics a face's edge along it takes, or
+/// [`CURVE_PIECES`] straight pieces when none fit. With `close`, a straight line closes each open
+/// subpath.
+pub(super) fn lines(path: &PathData, close: bool, map: &dyn Fn(Point) -> Point, step: &Along, budget: &mut Budget) -> PathData {
+    let mut out = BezPath::new();
+    for sp in path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2) {
+        let Some(first) = sp.anchors.first().map(|a| map(a.p)) else { continue };
+        out.move_to(first);
+        let mut p = first;
+        for i in 0..sp.segment_count() {
+            let curve = sp.segment(i);
+            let q = map(curve.p3);
+            let span = Span { curve, t0: 0.0, t1: 1.0 };
+            if sp.segment_is_line(i) {
+                out.line_to(q);
+            } else if let Some(curves) = piece(step, &span, 0.0, 1.0, (1.0, 0.0), p, q, None, budget) {
+                for c in curves {
+                    out.curve_to(c.p1, c.p2, c.p3);
+                }
+            } else {
+                (1..CURVE_PIECES).for_each(|k| out.line_to((step.at)(&span, f64::from(k) / f64::from(CURVE_PIECES))));
+                out.line_to(q);
+            }
+            p = q;
+        }
+        if sp.closed || close {
+            out.close_path();
+        }
+    }
+    PathData::from_bezpath(&out)
 }
 
 /// The outline of a wall's quad `quad` (`a`, `a'`, `b'`, `b` projected: the edge at `near` from

@@ -348,7 +348,8 @@ mod tests {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 120, "height": 100})).unwrap();
-        app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+        // Gray, so every setting changes the dots: solid black gives solid art.
+        app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
         let dir = vectorcraft_testkit::TempDir::new(tag);
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
         app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));

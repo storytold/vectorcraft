@@ -78,14 +78,15 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
+/// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
 #[test]
-fn visible_dialog_options_take_precedence_over_remembered_engine_values() {
-    let options = SaveForWebOptions::default();
-    let shown = serde_json::to_value(&options).unwrap();
-    let kept = json!({"dither": "noise", "engineOnlyOption": true});
-    let settings = settings_of(&options, &Value::Null, &kept, None);
-    assert_eq!(settings["dither"], shown["dither"]);
-    assert_eq!(settings["engineOnlyOption"], kept["engineOnlyOption"]);
+fn the_dialog_gives_every_engine_setting() {
+    let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
+    let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
+    let settings = engine.to_json();
+    let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
+    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
 }
 
 /// One frame of the host and the pump; returns what the frame asked the platform to open.
@@ -482,7 +483,7 @@ fn save_keeps_the_remembered_transparency_dither() {
 }
 
 /// The panes and the saved file show the artboard's background color, and the remembered
-/// `includeArtboardFill: false`, which the dialog has no field for, leaves it out of both.
+/// `includeArtboardFill: false` leaves it out of both.
 #[test]
 fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
     let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
@@ -504,6 +505,158 @@ fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
     }
 }
 
+/// Include Artboard Fill, under Clip to Artboard, opens on the remembered value and Done remembers
+/// the one it shows. It is disabled while Clip to Artboard is off, and keeps its value.
+#[test]
+fn the_include_artboard_fill_checkbox_sets_the_remembered_value() {
+    use craft::behavior::Mixed;
+
+    const FILL: &str = "Include Artboard Fill";
+    const CLIP: &str = "Clip to Artboard";
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-checkbox");
+    let (app, _) = app(&dir, false);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1400.0, 1000.0));
+    panel.app().run("webExport.settings", json!({"format": "png24", "includeArtboardFill": true})).unwrap();
+    panel.app().run("file.saveForWeb", json!({})).unwrap();
+    panel.frame();
+    panel.reveal(FILL);
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(true)), "the remembered value");
+    panel.click(FILL);
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)));
+    assert_eq!(fields(&panel.app())["includeArtboardFill"], false);
+    panel.click(CLIP);
+    assert!(!panel.enabled(FILL), "the art's own bounds have no artboard");
+    panel.click(CLIP);
+    assert!(panel.enabled(FILL));
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)), "Clip to Artboard keeps the value");
+    panel.click("Done");
+    panel.frame();
+    assert!(!is_open(&panel.app()), "Done closes the dialog");
+    assert!(!panel.app().session.last_web_settings().include_artboard_fill, "remembered");
+}
+
+/// The Original view asks for no encodes, and its picture still follows Include Artboard Fill.
+#[test]
+fn the_original_view_follows_the_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-original");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": true})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("original"));
+    settle(&mut app);
+    for (include, corner) in [(false, [0, 0, 0, 0]), (true, [0, 0, 255, 255])] {
+        set(&mut app, "includeArtboardFill", json!(include));
+        settle(&mut app);
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "includeArtboardFill {include}");
+        assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    }
+}
+
+/// A preset picked in the dialog puts its own artboard fill and transparency dither in the panes, the
+/// saved file and the remembered settings: the file is the one `document.exportForWeb` writes with
+/// the preset.
+#[test]
+fn a_picked_preset_exports_its_artboard_fill_and_transparency_dither() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "gif", "transparencyDither": "none", "includeArtboardFill": true})).unwrap();
+    app.run(
+        "webExport.presets.save",
+        json!({"name": "No fill", "transparencyDither": "diffusion", "transparencyDitherAmount": 42, "includeArtboardFill": false}),
+    )
+    .unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    assert_eq!(fields(&app)["includeArtboardFill"], true, "the dialog opens on the remembered value");
+    set(&mut app, "preset", json!("No fill"));
+    let picked = fields(&app);
+    assert_eq!(picked["includeArtboardFill"], false);
+    assert_eq!(picked["transparencyDither"], "diffusion");
+    assert_eq!(picked["transparencyDitherAmount"], 42);
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    let (_, render) = app.web_export.render.as_ref().unwrap();
+    assert_eq!(render.as_ref().unwrap().rgba[..4], [0, 0, 0, 0], "the panes have no background color");
+    save(&mut app);
+    let written = std::fs::read(dir.join("Untitled-1.gif")).unwrap();
+    let expected = app.session.execute("document.exportForWeb", &json!({"preset": "No fill"})).unwrap();
+    assert_eq!(expected["files"][0]["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode), Some(written));
+    let remembered = app.session.last_web_settings();
+    assert!(!remembered.include_artboard_fill, "remembered");
+    assert_eq!((remembered.transparency_dither.id(), remembered.transparency_dither_amount), ("diffusion", 42));
+}
+
+/// A preset saved without `includeArtboardFill` includes the fill when it is picked, as it does in
+/// `document.exportForWeb`, whatever the dialog holds. `ui.dialog.set` changes the value, alone or in a list.
+#[test]
+fn a_preset_saved_without_the_artboard_fill_setting_includes_the_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-older-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "gif", "includeArtboardFill": false})).unwrap();
+    let older = serde_json::from_value(json!({"name": "Older", "settings": {"format": "png24"}})).unwrap();
+    app.session.prefs.web_export_presets.push(older);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    for (params, include) in [
+        (json!({"field": "includeArtboardFill", "value": true}), true),
+        (json!({"fields": [{"field": "quality", "value": 40}, {"field": "includeArtboardFill", "value": false}]}), false),
+    ] {
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", params);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fields(&app)["includeArtboardFill"], include);
+    }
+    set(&mut app, "preset", json!("Older"));
+    assert_eq!(fields(&app)["includeArtboardFill"], true);
+    settle(&mut app);
+    save(&mut app);
+    assert_eq!(pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0, [0, 0, 255, 255], "the file has the background color");
+    assert!(app.session.last_web_settings().include_artboard_fill, "remembered");
+}
+
+/// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
+/// says. A change of that preference while the dialog is open draws the panes and the Original
+/// picture again and drops the Optimize to File Size result.
+#[test]
+fn the_panes_and_the_file_follow_the_black_output_preference() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-black-output");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 60, "height": 40, "colorMode": "cmyk", "name": "Black"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24"})).unwrap();
+    let pane = |app: &VectorcraftApp| {
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        render.as_ref().unwrap().rgba[..3] == [0, 0, 0]
+    };
+    for (value, rich) in [("accurate", false), ("rich", true)] {
+        app.run("prefs.set", json!({"key": "blackOutput", "value": value})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert_eq!(pane(&app), rich, "panes, {value}");
+        save(&mut app);
+        let path = dir.join("Black.png");
+        assert_eq!(pixels(&path).get_pixel(30, 20).0[..3] == [0, 0, 0], rich, "file, {value}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    assert!(pane(&app));
+    app.web_export.optimized = Some(json!({"art": art_key(&app)}));
+    frame(&mut app);
+    assert!(app.web_export.optimized.is_some(), "the result holds for the art it measured");
+    app.run("prefs.set", json!({"key": "blackOutput", "value": "accurate"})).unwrap();
+    frame(&mut app);
+    assert!(!pane(&app), "the open dialog's panes follow the preference");
+    assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    assert!(app.web_export.optimized.is_none(), "the size measured with the other black is dropped");
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");
@@ -517,6 +670,98 @@ fn html_output_with_slices_saves_the_page_and_images() {
     assert!(std::fs::read_to_string(dir.join("Untitled-1.html")).unwrap().contains("images/Untitled-1_01.gif"));
     assert!(dir.join("images/Untitled-1_01.gif").exists());
     assert_eq!(std::fs::read_dir(dir.join("images")).unwrap().count(), n);
+}
+
+/// The dialog's image and slices hold the brush art of a placed file that has not been read when the
+/// dialog opens, as the files Save writes do.
+#[test]
+fn opening_holds_the_brush_art_of_a_placed_file_not_read_yet() {
+    use vectorcraft_color::{Color, Paint};
+    // The file: a line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+    let mut file = Document::new(100.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&file);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 20.0;
+    vectorcraft_brush::store(&mut file, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = craft_geom::shapes::line(craft_geom::Point::new(50.0, 40.0), craft_geom::Point::new(50.0, 60.0));
+    let (id, layer) = (file.alloc_id(), file.layers[0].id);
+    file.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, line, look)).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("sfw-placed-nib");
+    let path = dir.join("nib.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
+
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("file.place", json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    app.run("object.slice.create", json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    // Placing the file read it. Preparing the document with previews only lets the read go.
+    let doc = app.session.active().unwrap().doc.clone();
+    drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+    assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
+
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let (render, slices) = opening(&mut app, &natural);
+    let (_, image) = render.unwrap();
+    // The nib paints 10 pt to each side of the line, from 130 to 170 pt down.
+    assert!(image.width.abs_diff(20) <= 1 && image.height.abs_diff(40) <= 1, "{} × {}", image.width, image.height);
+    let covered = slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let nib = egui::Rect::from_min_max(egui::pos2(190.0, 130.0), egui::pos2(210.0, 170.0));
+    assert!((covered.min - nib.min).length() < 1.0 && (covered.max - nib.max).length() < 1.0, "{covered:?}");
+}
+
+/// The slices the dialog opens with are those of the art in its image. While the Dimension tool waits
+/// for its second point, both are made from the type laid out in the fonts now, and the open document
+/// stays.
+#[test]
+fn opening_has_the_slices_of_type_laid_out_in_the_fonts_now_between_a_tools_clicks() {
+    use vectorcraft_doc::{NodeId, NodeKind, TextKind};
+    use vectorcraft_engine::ViewInfo;
+    use vectorcraft_engine::tools::{PointerEvent, PointerKind};
+    let dir = vectorcraft_testkit::TempDir::new("sfw-slices-fonts");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 600, "height": 600})).unwrap();
+    let area = json!({"width": 170, "height": 40, "fit": "autoHeight"});
+    let story = json!({"x": 10, "y": 10, "text": "word ".repeat(40), "size": 13, "area": area});
+    let id = NodeId(app.run("text.create", story).unwrap()["id"].as_u64().unwrap());
+    app.run("object.slice.create", json!({"x": 20, "y": 20, "width": 30, "height": 20})).unwrap();
+    app.run("object.slice.clipToArtboard", json!({"on": false})).unwrap();
+    let natural = WebSettings { clip_to_artboard: false, ..WebSettings::default() };
+    let covered = |slices: &[WebSlice]| slices.iter().map(|s| s.rect).reduce(egui::Rect::union).unwrap();
+    let (render, slices) = opening(&mut app, &natural);
+    let (laid_out, image) = (covered(&slices), render.unwrap().1);
+
+    let view = ViewInfo::default();
+    app.session.select_tool("dimension", view).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 400.0, 400.0), view).unwrap();
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    // A frame as other fonts sized it.
+    let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    if let Some(NodeKind::Text(text)) = doc.node_mut(id).map(|node| &mut node.kind)
+        && let TextKind::Area { frame } = &mut text.kind
+    {
+        let b = frame.bounds().unwrap();
+        let sized = craft_geom::Rect::new(b.x0, b.y0, b.x1, b.y0 + 500.0);
+        *frame = craft_geom::PathData::from_bezpath(&craft_geom::Shape::to_path(&sized, 0.1));
+        text.cached_bounds = Some(sized);
+    }
+    doc.type_measured.set(0);
+    let open = app.session.doc().unwrap().doc.clone();
+    let bottom = vectorcraft_render::encode::slice_layout(&open).iter().map(|a| a.rect.y1).fold(0.0, f64::max);
+    assert!(bottom > f64::from(laid_out.max.y) + 100.0, "the open document has the other fonts' frame: {bottom} and {laid_out:?}");
+
+    let (render, slices) = opening(&mut app, &natural);
+    let drawn = render.unwrap().1;
+    assert_eq!((drawn.width, drawn.height), (image.width, image.height));
+    let now = covered(&slices);
+    assert!((now.min - laid_out.min).length() < 0.01 && (now.max - laid_out.max).length() < 0.01, "{now:?} is not {laid_out:?}");
+    assert!(app.session.tool_busy() && Arc::ptr_eq(&app.session.doc().unwrap().doc, &open), "the open document was replaced");
 }
 
 /// A page's image that is there already, which the save panel did not ask about, is asked about
@@ -945,7 +1190,8 @@ fn saving_says_in_the_status_bar_when_an_image_could_not_be_decoded() {
     desktop.run("file.saveForWeb", json!({"format": "png24"})).unwrap();
     // The save panel answers on the next poll.
     answer_saves(&mut desktop);
-    assert!(!desktop.ui.status.contains("note"), "{}", desktop.ui.status);
+    // The path is last: a note would follow it.
+    assert!(desktop.ui.status.starts_with("Saved ") && desktop.ui.status.ends_with(".png"), "{}", desktop.ui.status);
     place(&mut desktop);
     for p in [json!({"format": "png24"}), json!({"format": "jpg", "output": "html"})] {
         desktop.status("");

@@ -248,6 +248,40 @@ fn compact_tools_do_not_resize_named_toolbars_or_torn_off_strips() {
     assert!(after[2].x < before[2].x && after[2].y < before[2].y, "the Tools rail's button shrinks: {:?} then {:?}", before[2], after[2]);
 }
 
+/// Tool Icon Size covers every toolbar: the Tools rail, a toolbar made with New Toolbar with its Add Tool… button and a
+/// command's icon, and a torn-off strip grow together, each button inside its toolbar.
+#[test]
+fn tool_icon_size_enlarges_named_toolbars_and_torn_off_strips() {
+    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
+    let _language = Language::english();
+    let mut app = main_toolbar_app(false, Some(false));
+    app.run("window.toolbar.new", json!({"name": "Named"})).unwrap();
+    app.run("toolbar.addTool", json!({"tool": "artboard", "toolbar": "Named"})).unwrap();
+    app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Named"})).unwrap();
+    app.run("window.floatTools", json!({"tool": "pen", "floating": true})).unwrap();
+    let mut frames = ToolbarFrames::new(app, 1600.0);
+    let mut sizes = |size: &str| {
+        frames.app.run("prefs.set", json!({"key": "toolIconSize", "value": size})).unwrap();
+        frames.settled();
+        let toolbars: Vec<Rect> = frames.nodes.iter().filter(|n| n.role() == egui::accesskit::Role::Toolbar).filter_map(access_rect).collect();
+        let named = |label: &str| frames.nodes.iter().find(|n| n.label() == Some(label)).and_then(access_rect);
+        let mut buttons = ["selection", "artboard", "addAnchor"].map(|tool| (tool, frames.tool_rect(tool))).to_vec();
+        for label in ["Add Tool…", "Group"] {
+            buttons.push((label, named(label).unwrap_or_else(|| panic!("{label} is drawn"))));
+        }
+        for (name, rect) in &buttons {
+            assert!(toolbars.iter().any(|bar| bar.expand(0.5).contains_rect(*rect)), "{size}: {name} {rect:?} is inside a toolbar: {toolbars:?}");
+        }
+        buttons.into_iter().map(|(name, rect)| (name, rect.size())).collect::<Vec<_>>()
+    };
+    let (regular, large) = (sizes("regular"), sizes("extraLarge"));
+    for ((name, before), (_, after)) in regular.iter().zip(&large) {
+        assert!(after.x > before.x && after.y > before.y, "{name} grows: {before:?} to {after:?}");
+    }
+    let [rail, named, strip] = [large[0].1, large[1].1, large[2].1];
+    assert!(same(rail, named) && same(rail, strip), "the tools of every toolbar are one size: {large:?}");
+}
+
 /// Removes every member named `key`, wherever it sits in `value`.
 fn strip_key(value: &mut Value, key: &str) {
     match value {

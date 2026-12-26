@@ -91,14 +91,9 @@ fn linear_chip_mesh(gp: &GradientPaint, rect: Rect) -> Option<Mesh> {
             false
         }
     });
-    // Each span between two stops at different offsets, with its midpoint. The sampler clamps the
-    // midpoint even for stored values outside the editor's range.
-    let spans: Vec<_> = g
-        .stops
-        .windows(2)
-        .filter(|w| w[0].offset < w[1].offset)
-        .map(|w| (w[0].offset, w[0].offset + (w[1].offset - w[0].offset) * w[0].midpoint.clamp(0.01, 0.99), w[1].offset))
-        .collect();
+    // Each span between two stops at different offsets, with the offset its midpoint is drawn at.
+    let spans: Vec<_> =
+        g.stops.windows(2).filter(|w| w[0].offset < w[1].offset).map(|w| (w[0].offset, w[0].half_mix_offset(&w[1]), w[1].offset)).collect();
     cuts.extend(spans.iter().map(|&(_, middle, _)| middle));
     cuts.retain(|t| (0.0..=1.0).contains(t));
     cuts.sort_by(f32::total_cmp);
@@ -867,6 +862,9 @@ mod tests {
     /// past the last one, though the mix beside them can't reach it.
     #[test]
     fn linear_face_keeps_end_colors_outside_the_working_space() {
+        if !crate::testing::in_own_process("paint_preview::tests::linear_face_keeps_end_colors_outside_the_working_space") {
+            return;
+        }
         use vectorcraft_color::cms::{Cms, ColorSettings, register_icc, unregister_icc, with_active};
         let (first, last) = (0.3, 0.6);
         let (red, green) = (Color::lab(54.3, 80.8, 69.9), Color::lab(87.8, -79.3, 81.0));

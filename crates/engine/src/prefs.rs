@@ -91,14 +91,29 @@ pub struct Prefs {
     /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
     /// a standalone make only while it is still the document's last edit.
     pub repeat_options_on_make: bool,
+    /// General › Repeat › Start New Repeaters From the Last Settings (off by default).
+    /// With this on, `object.repeater.make` starts from the last Repeater made, changed or
+    /// released in the session. Given `data` always takes precedence. Without `data`, saved
+    /// steps and calls from a running filter plug-in use defaults. Other calls use defaults
+    /// with this off. Call options apply over any starting settings.
+    pub repeater_last_settings: bool,
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
+    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
+    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
+    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
+    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
+    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
+    /// scales, copies included.
+    pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
     /// tool does and its keys, for tools that have a description.
     pub show_tool_cards: bool,
+    /// Help › Search Commands… also finds the settings inside panels, dialogs and Preferences pages.
+    pub search_finds_settings: bool,
     /// Other Script… warns before it runs a chosen script.
     pub show_external_script_warning: bool,
     /// General › Run Startup Scripts: the `.jsx` files of the Startup Scripts folder run when the
@@ -106,7 +121,9 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
@@ -141,6 +158,13 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
+    /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
+    pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -174,6 +198,11 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
+    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
+    /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
+    pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -228,15 +257,16 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    pub select_blends_and_envelopes_by_art: bool,
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
-    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
-    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
-    /// default); off, Shift+Alt adds an anchor point like Alt.
+    /// Stored for older preferences files and scripts; nothing reads it. Shift+Alt with the Scissors
+    /// tool always splits an open path's variable-width profile between the two pieces or rotates a
+    /// closed path's profile, so widths stay in place.
     pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
@@ -256,6 +286,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -263,6 +299,14 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -305,6 +349,10 @@ pub struct Prefs {
     /// Type › Highlight Substituted Fonts: on screen, text drawn in a substitute for a missing
     /// font is highlighted, in every document (on by default).
     pub highlight_substituted_fonts: bool,
+    /// Type › Invert Colors Under Selected Text: text selected with a Type tool is highlighted by
+    /// inverting the colors under it instead of a tint, where the window's renderer can (off by
+    /// default).
+    pub invert_text_selection: bool,
     pub placeholder_text: bool,
     /// Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a
     /// paragraph start a list (on by default). Off, they stay as typed text.
@@ -336,6 +384,11 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
+    pub snap_to_size_reference: bool,
+    /// With Smart Guides on, snap to the edges and centers of the shown user slices.
+    pub snap_to_slices: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -348,7 +401,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -356,6 +412,14 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
+    pub snap_moved_nearest: bool,
+    /// The outline of a dragged selection lands tangent to other paths while `snap_tangent` is on.
+    pub snap_moved_tangent: bool,
+    pub snap_active_artboard_only: bool,
+    pub snap_isolated_group_only: bool,
+    /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
+    pub snap_keyboard_nudges_to_grid: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -374,8 +438,23 @@ pub struct Prefs {
     /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
     /// are listed and used as if installed (#683); empty for none.
     pub fonts_folder: String,
+    /// Set once a caller confined to automation roots chose the folder in `fonts_folder`.
+    /// Not a preference a caller sets or sees: [`Session::apply_prefs`](crate::Session::apply_prefs)
+    /// keeps it with the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    /// `fonts_folder_confined` for `plugins_folder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins_folder_confined: Option<ConfinedFolder>,
+    /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
+    /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
+    pub plugin_zip_archives: bool,
     pub show_centerline_command: bool,
     /// Plug-in Instruction Budget: the instructions each object filter run gets, from
     /// `plugin.run`, a plug-in command and the app alike. Live effects, exporters and importers
@@ -391,7 +470,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
-    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
+    /// contrast the system's settings ask for.
     pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -399,6 +479,12 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
+    /// panel leaves out the Snap Options section it shows with nothing selected.
+    pub hide_properties_snap_options: bool,
     /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
@@ -415,9 +501,12 @@ pub struct Prefs {
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
+    /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
+    /// toolbar and their icons grow together, without UI Scaling.
+    pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -471,15 +560,18 @@ pub struct Prefs {
     // File Handling
     pub background_save: bool,
     pub background_export: bool,
+    /// File Handling › Show Raster Options in Export As. Off by default.
+    pub export_as_raster_options: bool,
     /// File Handling › Export for Screens: Show Extended Options: the dialog also shows Export
     /// Preset with Save and Delete buttons, Folders (all five folder modes, in place of Create
     /// Sub-folders), Insert for the filename pattern's tokens, Start at, an Example of the first
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
@@ -710,6 +802,94 @@ pub struct Prefs {
     pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
 }
 
+/// A folder preference's value chosen by a caller confined to automation roots, saved with the
+/// preferences: after a restart too, the app reads only what is inside the folder, not what links
+/// in it lead to elsewhere.
+///
+/// Once a preference has had such a value it keeps a record, which names the folder it is about. A
+/// saved record about another folder than the saved preference (two windows saved one each) shows
+/// that who chose the folder isn't known, and the folder is not read until it is set again.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfinedFolder {
+    /// The preference's value, trimmed.
+    folder: String,
+    /// Where the folder was when it was chosen, its links followed. Empty when that is not known.
+    real: String,
+    /// The folder was set without roots after a confined caller had set one: it isn't confined.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lifted: bool,
+}
+
+impl ConfinedFolder {
+    /// `folder`, trimmed, as a confined caller chooses it; `real`: where the check of its roots
+    /// found it.
+    pub(crate) fn chosen(folder: &str, real: Option<&std::path::Path>) -> Self {
+        let real = real.and_then(|p| p.to_str()).unwrap_or_default();
+        Self { folder: folder.to_string(), real: real.to_string(), lifted: false }
+    }
+
+    /// `folder`, trimmed, set without roots in place of a folder a confined caller chose.
+    pub(crate) fn lifted(folder: &str) -> Self {
+        Self { folder: folder.to_string(), real: String::new(), lifted: true }
+    }
+
+    /// Whether this is about the preference value `folder`, trimmed.
+    pub(crate) fn is_for(&self, folder: &str) -> bool {
+        std::path::Path::new(&self.folder) == std::path::Path::new(folder)
+    }
+
+    /// The roots to read the folder with: they refuse the folder itself once a link leads it
+    /// elsewhere, and when where it was is not known. `None`: it isn't confined, or no folder is
+    /// set.
+    pub(crate) fn roots(&self) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        (!self.lifted && !self.folder.is_empty()).then(|| crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real)))
+    }
+
+    /// [`ConfinedFolder::roots`] when `folder` is this folder, however its path is written: with
+    /// `..` parts, through a link, or in other letter case where that names the same folder. A path
+    /// that can't be looked up may be this folder, so it gets the roots too.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_for(&self, folder: &str) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{resolve, same_folder};
+        let roots = self.roots()?;
+        let same = |given: std::path::PathBuf| {
+            same_folder(&given, std::path::Path::new(&self.real)) || resolve(&self.folder).is_ok_and(|now| same_folder(&given, &now))
+        };
+        let other = !self.is_for(folder) && resolve(folder).is_ok_and(|given| !same(given));
+        (!other).then_some(roots)
+    }
+
+    /// [`ConfinedFolder::roots_for`] for a caller confined to `here`, whose roots found `folder` at
+    /// `given`, its links followed. The saved folder is compared as text, then looked up only where
+    /// `here` allows it. When it can't be compared, the roots hold `given` alone: the folder may be
+    /// this one, so links in it lead nowhere else.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn roots_within(
+        &self,
+        folder: &str,
+        given: &std::path::Path,
+        here: &crate::file_access::AutomationRoots,
+    ) -> Option<std::sync::Arc<crate::file_access::AutomationRoots>> {
+        use crate::file_access::{Access, AutomationRoots, same_folder, same_path};
+        let roots = self.roots()?;
+        let real = std::path::Path::new(&self.real);
+        if self.is_for(folder) || same_path(given, real) {
+            return Some(roots);
+        }
+        let mut compared = true;
+        // A place that was not known when the folder was set has nothing to compare.
+        for saved in [real, std::path::Path::new(&self.folder)].into_iter().filter(|p| !p.as_os_str().is_empty()) {
+            match here.locate_saved(saved, Access::Read) {
+                Some(now) if same_folder(given, &now) => return Some(roots),
+                Some(_) => {}
+                None => compared = false,
+            }
+        }
+        (!compared).then(|| AutomationRoots::reading(given))
+    }
+}
+
 /// A value a script stored with `app.preferences`, with the type it was stored as. Two real
 /// values are equal when their bits are, so 0 and -0 differ.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -737,6 +917,9 @@ impl PartialEq for ScriptPreference {
 pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
+
+/// The range of the Convert to Artboards Offset, in points (VectorCraft's own values).
+pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
 
 /// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
@@ -802,6 +985,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -829,10 +1018,13 @@ impl Default for Prefs {
             keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
+            repeater_last_settings: false,
             repeat_preview_radial_mirror: false,
+            repeater_resize_changes_count: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
+            search_finds_settings: false,
             show_external_script_warning: true,
             run_startup_scripts: false,
             anti_aliased_artwork: true,
@@ -849,6 +1041,8 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -862,6 +1056,7 @@ impl Default for Prefs {
             scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
+            wireframes_trace_strokes_as_lines: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -880,6 +1075,7 @@ impl Default for Prefs {
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_blends_and_envelopes_by_art: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
             scissors_cut_width_profile: false,
@@ -890,8 +1086,11 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -918,6 +1117,7 @@ impl Default for Prefs {
             highlight_alternate_glyphs: false,
             show_character_alternates: true,
             highlight_substituted_fonts: true,
+            invert_text_selection: false,
             placeholder_text: true,
             typed_lists: true,
             units_general: s("points"),
@@ -947,14 +1147,21 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
+            snap_moved_tangent: true,
+            snap_active_artboard_only: false,
+            snap_isolated_group_only: false,
+            snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
+            snap_to_size_reference: false,
+            snap_to_slices: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
@@ -965,7 +1172,11 @@ impl Default for Prefs {
             hyphenation_language: s("en-US"),
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
+            fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
+            plugins_folder_confined: None,
+            plugin_zip_archives: false,
             show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,
             scratch_primary: s("Startup"),
@@ -978,11 +1189,14 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            hide_status_bar_snapping: false,
+            hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
+            tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
@@ -1004,6 +1218,7 @@ impl Default for Prefs {
             monitor_profile_display: true,
             background_save: true,
             background_export: true,
+            export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
             autosave_recovery: true,

@@ -192,6 +192,10 @@ fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
 /// applies its picks in the pass it receives them, and a memoized view runs in every pass the pointer or the focus engages it.
 fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
     let listed = MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties") {
+        crate::font_library::follow_menu(app, ui.ctx());
+    }
     #[cfg(test)]
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
@@ -345,6 +349,8 @@ struct BodyInputs {
     layers_options: Option<panels::layers::PanelOptions>,
     /// The Color panel's settings, also edited by the paint chip's Color Mixer popover.
     color_options: Option<craft::color_ui::ui::ColorPanelState>,
+    /// The color shown in a picked mode, which a pick changes without a command.
+    color_mode_view: Option<panels::color::ModeView>,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
     stroke_options: Option<StrokeOptions>,
     /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
@@ -405,6 +411,7 @@ impl BodyInputs {
             fill_active: app.session.fill_active,
             layers_options: (id == "layers").then(|| app.ui.layers_panel.clone()),
             color_options: matches!(id, "color" | "gradient").then_some(app.ui.color_panel),
+            color_mode_view: app.ui.color_mode_view.clone().filter(|_| matches!(id, "color" | "gradient")),
             stroke_options: matches!(id, "stroke" | "properties").then(|| {
                 let stroke = &app.ui.stroke_panel;
                 StrokeOptions { hide_options: stroke.hide_options, scale_linked: stroke.scale_linked, dash_last: stroke.dash_last.clone() }
@@ -1137,6 +1144,27 @@ pub(crate) mod tests {
         assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
     }
 
+    /// Picking the mode the settings already hold changes which values show without a command or a new setting.
+    #[test]
+    fn a_picked_color_mode_refreshes_the_body() {
+        let mut panel = panel("color");
+        {
+            let mut app = panel.app();
+            app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+            app.ui.color_panel.mode = craft::color_ui::ui::ColorPanelMode::CmykSliders;
+        }
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Color panel has settled");
+        let values = panel.values();
+        {
+            let mut app = panel.app();
+            let target = crate::panels::color::target_now(&app);
+            crate::panels::color::set_mode(&mut app, &target, craft::color_ui::ui::ColorPanelMode::CmykSliders);
+        }
+        assert!(runs_in(&mut panel, 2) > 0, "the pick runs the body again");
+        assert_ne!(panel.values(), values, "the fields show inks");
+    }
+
     /// A Swatches popover's find field filters the docked browser too, without a command.
     #[test]
     fn swatches_filter_changed_in_a_popover_refreshes_the_body() {
@@ -1827,11 +1855,14 @@ pub(crate) mod tests {
         UNSCROLLED_HEIGHT.with(|h| h.set(ui.min_rect().bottom() - top));
     }
 
-    /// Panel `id` drawn by `draw` over a document with nothing selected, in `room`.
+    /// Panel `id` drawn by `draw` in `room` where it shows only its empty state: Paragraph over a document with
+    /// nothing selected, Character without a document.
     fn empty_panel(id: &'static str, draw: fn(&mut VectorcraftApp, &mut Ui), room: egui::Vec2) -> Panel {
         SHOWN.with(|s| *s.borrow_mut() = id);
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        if id != "character" {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        }
         let mut panel = Panel::new(app, draw);
         panel.room(room);
         panel.frame();
@@ -2185,7 +2216,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 32] = [
+        let changes: [(&str, Change); _] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2250,6 +2281,7 @@ pub(crate) mod tests {
             ("Update While Dragging", |app| {
                 app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
             }),
+            ("Convert to Artboards Offset", |app| app.session.prefs.convert_to_artboards_offset += 1.0),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
@@ -2280,6 +2312,48 @@ pub(crate) mod tests {
         panel.advance(1.0);
         runs_in(&mut panel, 3);
         assert_eq!(runs_in(&mut panel, 5), 0, "the frames after replay it");
+    }
+
+    /// Hide Snap Options in the Properties Panel takes the Snap Options section out of the replayed panel and leaves its
+    /// neighbors and the snapping itself as they were. Turned off, it brings the section back. Hide Snapping Controls in
+    /// the Status Bar leaves the panel alone.
+    #[test]
+    fn hiding_snap_options_removes_only_that_section_from_properties() {
+        let mut app = properties_app();
+        app.run("select.none", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
+        panel.room(egui::vec2(400.0, 1400.0));
+        runs_in(&mut panel, 12);
+        let names = |panel: &Panel| panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        let snaps = |panel: &Panel| {
+            let app = panel.app();
+            (app.ui.view.snap_to_point, app.ui.view.snap_to_grid)
+        };
+        let (shown, before) = (names(&panel), snaps(&panel));
+        let section = ["Snap Options", "Snap to Point", "Snap to Grid"];
+        for name in section {
+            assert!(shown.iter().any(|text| text == name), "the panel shows {name} by default: {shown:?}");
+        }
+        let set = |panel: &mut Panel, key: &str, value: bool| {
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            runs_in(panel, 3)
+        };
+        let measures = || crate::panels::properties::SECTION_MEASURES.with(Cell::get);
+        set(&mut panel, "hideStatusBarSnapping", true);
+        assert_eq!(names(&panel), shown, "the status bar's setting leaves the panel alone");
+
+        assert_eq!(runs_in(&mut panel, 3), 0, "idle frames replay the panel");
+        let measured = measures();
+        assert!(set(&mut panel, "hidePropertiesSnapOptions", true) > 0, "the setting runs the replayed panel");
+        assert!(measures() > measured, "the sections left are measured before they are placed");
+        let rest: Vec<String> = shown.iter().filter(|text| !section.contains(&text.as_str())).cloned().collect();
+        assert_eq!(names(&panel), rest, "only the Snap Options section leaves the panel");
+        assert_eq!(snaps(&panel), before, "hiding the section changes no snapping");
+
+        let measured = measures();
+        set(&mut panel, "hidePropertiesSnapOptions", false);
+        assert!(measures() > measured, "the section is measured before it comes back");
+        assert_eq!(names(&panel), shown, "the section comes back");
     }
 
     /// A saved artboard preset added without a command, with the active artboard's size, names the artboard's size in

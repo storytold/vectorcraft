@@ -30,6 +30,22 @@ fn outlined_text_writes_bitmap_glyphs_as_images() {
     assert!(svg.contains("<path"), "the other glyph is an outline");
 }
 
+/// A bitmap glyph set three times is one image in the file, drawn three times.
+#[test]
+fn repeated_bitmap_glyphs_share_one_image() {
+    let mut d = doc();
+    let id = d.layers[0].editing_children()[0].id;
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+    t.runs[0].text = COLOUR_CHAR.to_string().repeat(3);
+    let svg = export_full(&d, &ExportOptions { outline_text: true, ..Default::default() }, None).svg;
+    assert_eq!((svg.matches("data:image/png;base64,").count(), svg.matches("<use ").count()), (1, 3), "{svg}");
+    let back = vectorcraft_svg::import(&svg).unwrap();
+    let mut placed = vec![];
+    back.visit_images(|_, im| placed.push(im.xf.as_coeffs()[4]));
+    assert_eq!(placed.len(), 3);
+    assert!(placed.windows(2).all(|x| x[0] < x[1]), "each in its place: {placed:?}");
+}
+
 #[test]
 fn scaled_stroked_type_keeps_its_bitmap_glyph_transform() {
     for (size, scale) in [(19.37, 0.0001), (0.014, 1000.0)] {
