@@ -160,8 +160,7 @@ impl Writer<'_> {
         }
         // In a symbol's art, corners are written in the space an image's matrix is written in there.
         let to_art = if self.in_symbol { self.instance_space } else { self.to_art };
-        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
-        let own = if first { 1 } else { patch_objects(m) };
+        let (first, own) = self.mesh_objects(id, patch_objects(m));
         // Without room for the mesh's own objects, or for one anchor of a region, it is left out
         // ([`Self::write_mesh`]) before its corners are measured and a region is cut for it. A mesh none
         // of whose region is near doesn't show, so it isn't art left out.
@@ -181,6 +180,28 @@ impl Writer<'_> {
         let unseen = region.as_ref().is_some_and(|r| r.subpaths.is_empty());
         let record = if unseen || !self.has_art_room(objects, anchors) { None } else { Some(self.mesh_record(m, positive, to_art)?) };
         Some(MeshArt { region, objects, anchors, first, record })
+    }
+
+    /// Whether mesh `id` of `patches` patches, written now, is the document's own written for the first
+    /// time where the art being written is ([`Self::mesh_place`]), and how many objects it counts as.
+    fn mesh_objects(&self, id: NodeId, patches: usize) -> (bool, usize) {
+        let first = self.drawn == 0 && self.own_meshes.get(&id).and_then(|l| l.get(self.mesh_place())).is_some_and(|left| *left > 0);
+        (first, if first { 1 } else { patches })
+    }
+
+    /// Room for mesh `id`, which counts as `objects` objects with a region of `anchors` anchors, taken
+    /// ([`Self::take_art`]): the document's own mesh written for the `first` time where it is counts as
+    /// a copy there afterwards.
+    fn take_mesh(&mut self, id: NodeId, first: bool, objects: usize, anchors: usize) -> bool {
+        if !self.take_art(objects, anchors) {
+            return false;
+        }
+        let place = self.mesh_place();
+        if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
+            *left = left.saturating_sub(1);
+            self.mesh_order.push((id, place));
+        }
+        true
     }
 
     /// Where the art being written is, as an index of an entry of [`Writer::own_meshes`]: 0 on the
@@ -250,16 +271,11 @@ impl Writer<'_> {
     /// written when there is no room, or when the mesh reaches none of the region, which hides it.
     pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
         let MeshArt { region, objects, anchors, first, record } = art?;
-        if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_art(objects, anchors) {
+        if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_mesh(id, first, objects, anchors) {
             return None;
         }
         // Built whenever there is room ([`Self::mesh_art`]).
         let record = record?;
-        let place = self.mesh_place();
-        if first && let Some(left) = self.own_meshes.get_mut(&id).and_then(|l| l.get_mut(place)) {
-            *left = left.saturating_sub(1);
-            self.mesh_order.push((id, place));
-        }
         let cut = region.map(|region| {
             let (locked, hidden) = self.state.unwrap_or_default();
             self.state(false, false);
@@ -270,10 +286,43 @@ impl Writer<'_> {
         });
         self.set_object_xy(xy.object());
         self.body.push_str(&record);
+        self.mesh_block();
+        cut
+    }
+
+    /// The block a mesh's name and opacity mask go before ([`Self::node`]).
+    fn mesh_block(&mut self) {
         self.block_start = self.body.len();
         self.line("0 0 Xd\n6 () XW");
         self.block_end = self.body.len();
-        cut
+    }
+
+    /// Mesh `m`, object `id`, to be written with an art style ([`Self::with_style`]), which only art
+    /// that isn't cut to a clipping object is; `None` when it is written as its drawn look
+    /// ([`Self::mesh_art`]) or there is no room for it.
+    pub(super) fn styled_mesh(&self, id: NodeId, m: &GradientMesh) -> Option<StyledMesh> {
+        let record = self.mesh_art(id, m)?.record?;
+        Some(StyledMesh { id, patches: patch_objects(m), record })
+    }
+
+    /// The drawn look of `mesh`, opaque ([`Self::write_mesh`]). Nothing is written when there is no
+    /// room for it.
+    pub(super) fn mesh_look(&mut self, mesh: &StyledMesh) {
+        if self.write_styled_mesh(mesh, Xy::PLAIN) {
+            self.mesh_block();
+        }
+    }
+
+    /// `mesh` with its transparency before it (`xy`), without the state block: its art style follows
+    /// its dictionary. False when there is no room for it.
+    pub(super) fn write_styled_mesh(&mut self, mesh: &StyledMesh, xy: Xy) -> bool {
+        let (first, objects) = self.mesh_objects(mesh.id, mesh.patches);
+        if !self.take_mesh(mesh.id, first, objects, 0) {
+            return false;
+        }
+        self.set_object_xy(xy.object());
+        self.body.push_str(&mesh.record);
+        true
     }
 
     /// End the clipping group of the mesh just written ([`Self::write_mesh`]), when it is in one: the
@@ -306,6 +355,13 @@ pub(in crate::ai_editing) fn own_meshes(doc: &Document) -> HashMap<NodeId, [usiz
         });
     }
     own
+}
+
+/// A mesh to be written with an art style ([`Writer::styled_mesh`]).
+pub(super) struct StyledMesh {
+    id: NodeId,
+    patches: usize,
+    record: String,
 }
 
 /// A mesh to be written as a mesh ([`Writer::mesh_art`]).
