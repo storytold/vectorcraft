@@ -810,6 +810,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
 
     let placement = control_bar_placement(&app.ui);
     let groups = &app.ui.control_bar_hidden_groups;
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
     let Some(st) = app.session.active() else {
         return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone())));
     };
@@ -851,7 +852,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
         "control-slot",
         (
             (st.uid, st.revision, st.reverts),
-            (placement, groups.clone(), ctx.input(|input| input.modifiers)),
+            (placement, groups.clone(), show_count, ctx.input(|input| input.modifiers)),
             (tool, inputs::tool_options(app, ctx), session.select_similar),
             inputs::editing(app, ctx),
             inputs::alignment(app),

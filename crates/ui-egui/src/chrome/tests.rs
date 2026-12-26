@@ -3728,6 +3728,24 @@ fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
     let r2 = id(app.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 30, "height": 20})).unwrap());
     let open = id(app.run("path.create", json!({"d": "M10 60 L40 60 L60 90"})).unwrap());
     let text = id(app.run("text.create", json!({"x": 10, "y": 130, "text": "Hi"})).unwrap());
+    let intertwine_id = {
+        let st = app.session.active_mut().unwrap();
+        let doc = Arc::make_mut(&mut st.doc);
+        let layer_id = doc.layers[0].id;
+        let ir = doc.node(r1).unwrap().clone();
+        let io = doc.node(open).unwrap().clone();
+        let ir = vectorcraft_doc::Node { id: doc.alloc_id(), ..ir };
+        let io = vectorcraft_doc::Node { id: doc.alloc_id(), ..io };
+        let intertwine_id = doc.alloc_id();
+        doc.insert(
+            Some(layer_id),
+            usize::MAX,
+            vectorcraft_doc::Node::new(intertwine_id, vectorcraft_doc::NodeKind::Intertwine { children: vec![Arc::new(ir), Arc::new(io)] }),
+        )
+        .unwrap();
+        st.revision += 1;
+        intertwine_id
+    };
     let mut bar = control_shown(app);
 
     let hover_tip = |bar: &mut Shown, label: &str| -> (Option<String>, Vec<String>) {
@@ -3768,6 +3786,13 @@ fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
     assert_eq!(described.as_deref(), Some(expected));
     assert!(shown.iter().any(|t| t == expected), "{shown:?}");
 
+    // Intertwine object: walks member paths inside the Intertwine container.
+    bar.app().run("select.set", json!({ "ids": [intertwine_id] })).unwrap();
+    let (described, shown) = hover_tip(&mut bar, "Intertwine");
+    let expected = "Anchor Points: 7\nClosed Paths: 1\nOpen Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
     // Group of 2 rectangles (plus duplicate child in selection) + open path + text:
     // 8 + 3 = 11 anchors, 2 closed paths, 1 open path; child is not double-counted.
     bar.app().run("select.set", json!({ "ids": [r1, r2] })).unwrap();
@@ -3778,10 +3803,98 @@ fn the_control_bar_object_label_shows_path_counts_on_hover_when_enabled() {
     assert_eq!(described.as_deref(), Some(expected));
     assert!(shown.iter().any(|t| t == expected), "{shown:?}");
 
+    // Overlapping appearance subjects (rowless graph series group + one of its child mark paths):
+    // `appearance_selection()` retains both, and the shared visited set ensures the child mark is
+    // counted only once regardless of selection order.
+    let graph_id =
+        id(bar.app().run("graph.create", json!({"type": "column", "x": 10, "y": 10, "width": 100, "height": 80, "csv": ",s1\nQ1,1"})).unwrap());
+    let (series_group, series_mark) = {
+        let app = bar.app();
+        let doc = &app.session.active().unwrap().doc;
+        let graph = doc.node(graph_id).unwrap();
+        let sg = graph.children().unwrap().iter().find(|c| doc.is_graph_series_group(c)).expect("graph has a series group");
+        assert!(sg.appearance.items.is_empty(), "series group is rowless");
+        let mark = sg.children().unwrap().iter().find(|c| matches!(c.kind, vectorcraft_doc::NodeKind::Path { .. })).expect("series has a mark path");
+        (sg.id, mark.id)
+    };
+    bar.app().run("select.set", json!({ "ids": [series_group] })).unwrap();
+    let (sg_desc, sg_shown) = hover_tip(&mut bar, "Group");
+    assert!(sg_desc.is_some() && !sg_shown.is_empty(), "series group has path counts: {sg_desc:?}");
+    for overlapping in [vec![series_group, series_mark], vec![series_mark, series_group]] {
+        bar.app().session.active_mut().unwrap().selection.objects = overlapping;
+        assert_eq!(bar.app().session.appearance_selection().count(), 2);
+        let (described, shown) = hover_tip(&mut bar, "(2) Mixed Objects");
+        assert_eq!(described, sg_desc);
+        assert_eq!(shown, sg_shown);
+    }
+
     // Single text object (no paths): no path counts tooltip.
     bar.app().run("select.set", json!({ "ids": [text] })).unwrap();
     let (described, shown) = hover_tip(&mut bar, "Type");
     assert!(described.is_none() && shown.is_empty(), "text has no paths: described={described:?}, shown={shown:?}");
+}
+
+/// Toggling `showSelectionCountInControlBar` without changing the selection invalidates the
+/// retained Control slot (`control_version`) so a single selected path's hover tooltip updates
+/// immediately even when the Graphic Style group is hidden (#15449).
+#[test]
+fn toggling_selection_count_pref_updates_retained_control_bar_tooltip() {
+    use craft::ui::runtime::env::WindowKey;
+    use craft::ui::shell::AppShell;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    let r1 =
+        vectorcraft_doc::NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({ "ids": [r1] })).unwrap();
+    app.run("window.control.options", json!({ "group": "graphicStyle", "visible": false })).unwrap();
+
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), |app, ui| {
+        let ctx = ui.ctx().clone();
+        AppShell::new(WindowKey::main())
+            .options_bar(true, |app| crate::chrome::control_version(app, &ctx), |ui, _, app| crate::chrome::control_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+    });
+
+    let hover_tip = |bar: &mut Shown| -> (Option<String>, Vec<String>) {
+        bar.settle();
+        let at = bar.find("Rectangle").unwrap_or_else(|| panic!("missing `Rectangle` in {:?}", bar.names())).rect.center();
+        let described = bar.find("Rectangle").and_then(|t| bar.tree().description_of(t.node).map(str::to_owned));
+        bar.frame(vec![egui::Event::PointerMoved(at)]);
+        bar.advance(2.0).frame(Vec::new()).frame(Vec::new());
+        let shown: Vec<String> = bar
+            .texts()
+            .into_iter()
+            .filter(|t| t.text.contains("Anchor Points:") || t.text.contains("Closed Paths:") || t.text.contains("Open Paths:"))
+            .map(|t| t.text)
+            .collect();
+        bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
+        (described, shown)
+    };
+
+    bar.settle();
+    let v_off = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off.is_some(), "single selected path with Graphic Style hidden uses the retained Control slot");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off: described={described:?}, shown={shown:?}");
+
+    // Enable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": true})).unwrap();
+    let v_on = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_on.is_some() && v_on != v_off, "enabling pref must change control_version ({v_off:?} -> {v_on:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    let expected = "Anchor Points: 4\nClosed Paths: 1";
+    assert_eq!(described.as_deref(), Some(expected));
+    assert!(shown.iter().any(|t| t == expected), "{shown:?}");
+
+    // Disable the preference without changing the selection.
+    bar.app().run("prefs.set", json!({"key": "showSelectionCountInControlBar", "value": false})).unwrap();
+    let v_off2 = crate::chrome::control_version(&bar.app(), bar.fixture.ctx());
+    assert!(v_off2.is_some() && v_off2 != v_on, "disabling pref must change control_version ({v_on:?} -> {v_off2:?})");
+    let (described, shown) = hover_tip(&mut bar);
+    assert!(described.is_none() && shown.is_empty(), "pref off again: described={described:?}, shown={shown:?}");
 }
 
 /// A group of options that is off takes no room in the Control bar: with Fill and Stroke, Opacity

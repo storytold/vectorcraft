@@ -1495,7 +1495,10 @@ pub(crate) struct PathCounts {
     pub open_paths: usize,
 }
 
-fn count_path_geometry(n: &Node, counts: &mut PathCounts) {
+fn count_path_geometry(n: &Node, counts: &mut PathCounts, seen: &mut HashSet<NodeId>) {
+    if !seen.insert(n.id) {
+        return;
+    }
     match &n.kind {
         vectorcraft_doc::NodeKind::Path { path, guide: false, .. } => {
             for sp in &path.subpaths {
@@ -1512,9 +1515,10 @@ fn count_path_geometry(n: &Node, counts: &mut PathCounts) {
         }
         vectorcraft_doc::NodeKind::Compound { children, .. }
         | vectorcraft_doc::NodeKind::Group { children, .. }
+        | vectorcraft_doc::NodeKind::Intertwine { children }
         | vectorcraft_doc::NodeKind::Layer { children, .. } => {
             for c in children {
-                count_path_geometry(c, counts);
+                count_path_geometry(c, counts, seen);
             }
         }
         _ => {}
@@ -1523,16 +1527,17 @@ fn count_path_geometry(n: &Node, counts: &mut PathCounts) {
 
 fn path_counts(app: &VectorcraftApp) -> PathCounts {
     let mut counts = PathCounts::default();
+    let mut seen = HashSet::new();
     if type_paths_selected(app) {
         for n in app.session.appearance_selection() {
             if let Some(tp) = type_path_node(n) {
-                count_path_geometry(&tp, &mut counts);
+                count_path_geometry(&tp, &mut counts, &mut seen);
             }
         }
         return counts;
     }
     for n in app.session.appearance_selection() {
-        count_path_geometry(n, &mut counts);
+        count_path_geometry(n, &mut counts, &mut seen);
     }
     counts
 }
