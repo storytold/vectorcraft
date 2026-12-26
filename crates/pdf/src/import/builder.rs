@@ -1632,8 +1632,8 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.opacity, h.stroke, h.overprint)
             {
-                if let Some(glyph) = h.glyph.as_ref().filter(|_| h.actual) {
-                    line.note_stroke(h.opacity, || glyph.ink());
+                if h.actual.is_some() {
+                    line.note_stroke(h.opacity, || h.glyph.as_ref().map(GlyphRun::ink));
                 }
                 // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
@@ -1704,7 +1704,7 @@ impl<'p> Builder<'p> {
     /// over that line ([`TextLine::split_strokes`]), would be over the glyph `drawn` next too if it
     /// went on the line: the file has the glyph on top, so it starts another line.
     pub(super) fn under_strokes(&mut self, drawn: impl FnOnce() -> Option<GlyphRun>) -> bool {
-        let Some(line) = self.text.as_ref().filter(|line| line.has_strokes_over()) else { return false };
+        let Some(line) = self.text.as_mut().filter(|line| line.has_strokes_over()) else { return false };
         drawn().is_some_and(|glyph| line.covers(glyph.reach(), || glyph.ink(), &mut self.line_pairs_left))
     }
 
@@ -2892,7 +2892,7 @@ impl<'p> Builder<'p> {
             && stroking
         {
             let glyph = glyph_run(o, m, drawn.clone(), opacity, ctm, overprint, self.glyph_text(opacity));
-            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
+            let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: None, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
             }

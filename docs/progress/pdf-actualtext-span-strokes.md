@@ -1,0 +1,1 @@
+PDF import puts a stroke in an `ActualText` span on the characters of its own glyphs. A stroke of another glyph at the same origin comes in as an outline. Type drawn after a see-through stroke is an object over it, also where only replacement text wider than its glyph reaches that type. Any kind of space glyph draws any other space of the replacement text.

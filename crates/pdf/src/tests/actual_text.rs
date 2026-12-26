@@ -681,7 +681,7 @@ fn kept_cid_pdf(content: &str, resources: &str, encoding: &str, mappings_count: 
 /// it touches, and one on such a space after a span is kept too. In the substitute font of an import
 /// that keeps no fonts, the space shows nothing and has none. Two spaces in place of the one the file
 /// draws may reach farther than its glyph, so the stroke after them stays over theirs; one in place of
-/// one reaches no farther. A no-break space in place of the space it draws has the stroke on it too.
+/// one reaches no farther.
 #[test]
 fn a_stroke_on_a_space_with_an_outline_keeps_its_place_in_a_kept_font() {
     const HALF: f32 = 128.0 / 255.0;

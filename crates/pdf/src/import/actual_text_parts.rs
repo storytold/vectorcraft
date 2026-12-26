@@ -229,12 +229,15 @@ fn drawn_cuts(text: &str, marks: &[Mark<'_>], starts: &[Start]) -> Option<Vec<(u
         }
         let rest = text.get(at..)?;
         if mark.blank || mark.space() {
-            if rest.starts_with(mark.own) {
-                if !mark.blank && std::mem::take(&mut opens) {
-                    cuts.push((i, at));
-                }
-                at += mark.own.len();
+            // Any kind of space that shows draws any other, a character for each of its own, but no line
+            // break.
+            let line_break = |c: char| matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+            let draws = |&(own, c): &(char, char)| own == c || (!mark.blank && c.is_whitespace() && !line_break(c));
+            let drawn: usize = mark.own.chars().zip(rest.chars()).take_while(draws).map(|(_, c)| c.len_utf8()).sum();
+            if drawn > 0 && !mark.blank && std::mem::take(&mut opens) {
+                cuts.push((i, at));
             }
+            at += drawn;
             continue;
         }
         if hyphen {
@@ -542,6 +545,16 @@ mod tests {
         // Also where the letter's own stroke, which is blank, is drawn before it.
         assert_eq!(parts("a ", &[(Line, "a"), (No, ""), (Along, " ")], &[1]), want(&[(0, "a"), (2, " ")]));
         assert_eq!(parts("  b", &[(Line, " "), (Along, " "), (Along, "b")], &[0]), want(&[(0, " "), (1, " "), (2, "b")]));
+        // Not a line break, which stays with the line before it.
+        assert_eq!(parts("a\nb", &[(Line, "a"), (Line, " "), (No, "b")], &[]), want(&[(0, "a\n"), (2, "b")]));
+        // Any kind of space draws any other, and one of two characters draws two if the text has them.
+        for (text, own, space) in [("a\u{a0}b", " ", "\u{a0}"), ("a b", "\u{a0}", " "), ("a\u{2003} b", "  ", "\u{2003} "), ("a b", "  ", " ")] {
+            let glyphs = [(Line, "a"), (Along, own), (Along, "b")];
+            assert_eq!(parts(text, &glyphs, &[]), want(&[(0, "a"), (1, space), (2, "b")]), "{text:?} drawn with {own:?}");
+        }
+        // One that shows nothing leaves another kind to the space that shows.
+        let glyphs = [(Line, "a"), (Along, " "), (Along, "\u{a0}"), (Along, "b")];
+        assert_eq!(parts("a\u{a0}b", &glyphs, &[1]), want(&[(0, "a"), (2, "\u{a0}"), (3, "b")]));
         // Glyphs that draw something else share the words without it.
         assert_eq!(parts("one two", &[(Line, "x"), (Along, " "), (Along, "x")], &[]), want(&[(0, "one "), (2, "two")]));
         assert_eq!(parts("one", &[(Line, " "), (Along, "x")], &[]), want(&[(1, "one")]));

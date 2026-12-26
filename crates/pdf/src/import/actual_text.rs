@@ -7,7 +7,7 @@ use super::actual_text_parts::{Mark, Start, divide};
 use super::builder::glyph_run;
 use super::state::{Builder, GlyphRun, GlyphText, HeldStroke};
 use super::{Affine, HashMap, HashSet, Look, Paint, Placement, StrokeProps, TextLine, Upright};
-use crate::import_text::{TextContent, draws_spaces, same_opacity};
+use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -684,7 +684,7 @@ impl Builder<'_> {
                 stroke: stroke.clone(),
                 overprint: g.look.overprint_stroke,
                 glyph: glyph_run(&o.glyph, o.m, drawn, g.opacity, o.ctm, o.overprint, self.glyph_text(g.opacity)),
-                actual: true,
+                actual: Some(SpanGlyphId(g.glyph)),
                 first: (0, 0),
             };
             if self.hold_stroke(h) {
@@ -765,6 +765,9 @@ impl Builder<'_> {
         }
         if let Some(line) = &mut self.text {
             line.note_spaces(spaces);
+            if g.look.fill.is_some() && g.look.stroke.is_none() {
+                line.note_filled_glyph(SpanGlyphId(g.glyph));
+            }
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();

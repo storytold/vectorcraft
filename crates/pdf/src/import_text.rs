@@ -130,6 +130,36 @@ impl TypeStroke {
         let around = self.width / 2.0 * corner;
         ink.inflate(around, around)
     }
+
+    /// The most elements of the outline of a glyph whose stroke is outlined ([`ink`](Self::ink)).
+    const MAX_INK_ELEMENTS: usize = 256;
+
+    /// What the stroke of a glyph paints whose outline is `glyph` (document space), of type drawn
+    /// through `xf`: anything within its [reach](Self::reach) where its own outline isn't known, or the
+    /// caps of its dashes may stick out of it. Other dashed strokes count as solid. Slanted type slants
+    /// its stroke too, which then reaches farther.
+    fn ink(&self, glyph: &BezPath, xf: Affine) -> GlyphInk {
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let square = a.hypot(b).max(c.hypot(d)) * 1e-6;
+        if (a - d).abs() > square || (b + c).abs() > square {
+            let most = a.hypot(b).hypot(c.hypot(d));
+            let slanted = Self { width: self.width * most, ..self.clone() };
+            return GlyphInk::new(slanted.reach(glyph.bounding_box()), None);
+        }
+        let within = self.cap == LineCap::Butt || (self.cap == LineCap::Round && self.join == LineJoin::Round);
+        let outlined = self.round_pen && (within || self.dash.is_none()) && glyph.elements().len() <= Self::MAX_INK_ELEMENTS;
+        let outline = outlined.then(|| {
+            let join = match self.join {
+                LineJoin::Miter => kurbo::Join::Miter,
+                LineJoin::Round => kurbo::Join::Round,
+                LineJoin::Bevel => kurbo::Join::Bevel,
+            };
+            let width = self.width.min(vectorcraft_effects::stroke::MAX_IMPORT_OUTLINE_WIDTH);
+            let style = kurbo::Stroke::new(width).with_join(join).with_miter_limit(self.miter_limit);
+            vectorcraft_effects::stroke::expand(glyph, &style, 0.01)
+        });
+        GlyphInk::new(self.reach(glyph.bounding_box()), outline)
+    }
 }
 
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
@@ -335,6 +365,12 @@ pub(crate) struct TextLine {
     /// The last strokes over those glyphs that aren't at the line's opacity
     /// ([`note_stroke`](Self::note_stroke)).
     strokes_over: Vec<GlyphInk>,
+    /// Whether there were any, also over a glyph that shows nothing.
+    strokes_noted: bool,
+    /// What the last of them paint where replacement text that its glyphs don't draw is laid out
+    /// ([`laid_strokes`](Self::laid_strokes)), and how many glyphs and characters the line had then:
+    /// those after such text may space it otherwise. `None`: not told since the last stroke was noted.
+    laid_over: Option<(usize, Vec<GlyphInk>)>,
     /// The strokes over some characters of another line: how many characters that line has before
     /// the first of them, without the spaces read from its gaps ([`LineStrokes::finish`]). `None` for
     /// a line with all the text of its own.
@@ -371,6 +407,8 @@ pub(crate) struct TextLine {
     /// Each run of replacement text on the line, against what its glyphs draw
     /// ([`note_span_glyph`](Self::note_span_glyph)).
     replaced: Vec<ReplacedRun>,
+    /// The glyphs don't [draw](ReplacedRun::draws) all the text of one before the last of them.
+    undrawn: bool,
     /// The gaps between adjacent glyphs that may read as spaces ([`finish`](Self::finish)
     /// decides).
     gaps: Vec<Gap>,
@@ -426,6 +464,15 @@ struct ReplacedRun {
     space: Option<char>,
     /// The whitespace the last such glyph with an outline draws, and its advance (points).
     inked_space: Option<(char, f64)>,
+    /// Its text past this byte offset is whitespace.
+    letters: usize,
+}
+
+impl ReplacedRun {
+    /// Whether the glyphs draw all of its text, and no other, whitespace aside.
+    fn draws(&self) -> bool {
+        self.alike && self.drawn >= self.letters
+    }
 }
 
 /// Where the file put a glyph and how many characters it shows. `advance` is the advance in
@@ -440,7 +487,8 @@ struct Slot {
 /// A glyph filled without a stroke: its font and placement, and where its text is in the line's
 /// runs (the run's index, the text's byte offset in it and its length). A glyph of an ActualText
 /// span has `actual`: `Some(true)` for a glyph whose run holds a part of the replacement text,
-/// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both).
+/// `Some(false)` for the glyphs after it, which add no text (`len` 0 for both), and which `glyph` of
+/// the font it is.
 #[derive(Clone, Copy, Debug)]
 struct Filled {
     font: u128,
@@ -449,7 +497,20 @@ struct Filled {
     start: usize,
     len: usize,
     actual: Option<bool>,
+    glyph: SpanGlyphId,
 }
+
+impl Filled {
+    /// Which glyph of its font it is, for one of an ActualText span.
+    fn span_glyph(&self) -> Option<SpanGlyphId> {
+        self.actual.map(|_| self.glyph)
+    }
+}
+
+/// Which glyph of its font a glyph of an ActualText span is: a span's replacement text doesn't tell
+/// one of its glyphs from another. None for a glyph of a Type 3 font.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpanGlyphId(pub Option<u32>);
 
 /// The text a glyph on a line has.
 #[derive(Clone, Copy, Debug)]
@@ -545,15 +606,23 @@ pub(crate) fn same_opacity(a: f32, b: f32) -> bool {
 }
 
 /// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over a
-/// glyph `fill` filled (its font, placement, whether it is a glyph of an ActualText span, and its
-/// text) on a line that is `opaque` or not ([`TextLine::fills_at`]).
-fn may_stroke(fill: (u128, Placement, bool, Option<&str>), opaque: bool, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
+/// glyph `fill` filled (its font, placement, which glyph it is if it is one of an ActualText span, and
+/// its text) on a line that is `opaque` or not ([`TextLine::fills_at`]).
+fn may_stroke(
+    fill: (u128, Placement, Option<SpanGlyphId>, Option<&str>),
+    opaque: bool,
+    font: u128,
+    at: Placement,
+    opacity: f32,
+    text: &str,
+    actual: Option<SpanGlyphId>,
+) -> bool {
     let (g_font, g_at, g_actual, g_text) = fill;
-    if actual {
+    if actual.is_some() {
         let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
-        return g_actual && g_font == font && same(g_at.origin.x, at.origin.x) && same(g_at.origin.y, at.origin.y) && g_at.same_as(&at);
+        return g_actual == actual && g_font == font && same(g_at.origin.x, at.origin.x) && same(g_at.origin.y, at.origin.y) && g_at.same_as(&at);
     }
-    !g_actual && opacity >= 0.999 && opaque && g_font == font && g_at.same_as(&at) && g_text == Some(text)
+    g_actual.is_none() && opacity >= 0.999 && opaque && g_font == font && g_at.same_as(&at) && g_text == Some(text)
 }
 
 /// The glyphs a stroke could still go over on lines of type finished before their stroke pass
@@ -569,9 +638,9 @@ fn may_stroke(fill: (u128, Placement, bool, Option<&str>), opaque: bool, font: u
 /// not exactly.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LostFills {
-    /// Each glyph's font, placement, whether it is a glyph of an ActualText span, its text and
-    /// whether its line is opaque.
-    fills: Vec<(u128, Placement, bool, Option<String>, bool)>,
+    /// Each glyph's font, placement, which glyph it is if it is one of an ActualText span, its text
+    /// and whether its line is opaque.
+    fills: Vec<(u128, Placement, Option<SpanGlyphId>, Option<String>, bool)>,
 }
 
 impl LostFills {
@@ -586,13 +655,13 @@ impl LostFills {
             if self.fills.len() >= Self::MAX_LOST_FILLS {
                 return;
             }
-            self.fills.push((g.font, g.at, g.actual.is_some(), line.glyph_text(g).map(str::to_string), opaque));
+            self.fills.push((g.font, g.at, g.span_glyph(), line.glyph_text(g).map(str::to_string), opaque));
         }
     }
 
     /// Whether a stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
     /// one of the glyphs kept ([`TextLine::fills_at`]).
-    pub fn may_stroke(&self, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
+    pub fn may_stroke(&self, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
         self.fills.iter().any(|(f, a, act, t, opaque)| may_stroke((*f, *a, *act, t.as_deref()), *opaque, font, at, opacity, text, actual))
     }
 }
@@ -947,6 +1016,8 @@ impl TextLine {
             pens: vec![],
             spans: 0,
             strokes_over: vec![],
+            strokes_noted: false,
+            laid_over: None,
             over_from: None,
             drawn_to: 0,
             letter_spacing: None,
@@ -960,6 +1031,7 @@ impl TextLine {
             ink_areas: vec![],
             ink_chars: vec![],
             replaced: vec![],
+            undrawn: false,
             gaps: vec![],
             drawn_spaces: vec![],
             drawn_space: None,
@@ -1100,7 +1172,10 @@ impl TextLine {
         if !text.is_empty() {
             let start = self.authored.len().saturating_sub(text.chars().count());
             let run = self.runs.len().saturating_sub(1);
-            self.replaced.push(ReplacedRun { run, start, drawn: 0, alike: true, spaces_alike: true, space: None, inked_space: None });
+            self.undrawn |= self.replaced.last().is_some_and(|before| !before.draws());
+            let letters = text.trim_end().len();
+            let own = ReplacedRun { run, start, drawn: 0, alike: true, spaces_alike: true, space: None, inked_space: None, letters };
+            self.replaced.push(own);
         } else if !self.authored.last().copied().unwrap_or(false) {
             return;
         }
@@ -1383,16 +1458,23 @@ impl TextLine {
             TextContent::Actual(_) | TextContent::Divided(_) => (0, 0, Some(true)),
             TextContent::Pen => (0, 0, Some(false)),
         };
-        self.filled.push(Filled { font: look.font, at, run, start, len, actual });
+        self.filled.push(Filled { font: look.font, at, run, start, len, actual, glyph: SpanGlyphId::default() });
+    }
+
+    /// The glyph of an ActualText span just added, filled without a stroke, is `glyph` of its font.
+    pub fn note_filled_glyph(&mut self, glyph: SpanGlyphId) {
+        if let Some(filled) = self.filled.last_mut().filter(|filled| filled.actual.is_some()) {
+            filled.glyph = glyph;
+        }
     }
 
     /// The reader fills a whole Tj/TJ before replaying its glyphs as strokes. A replay
     /// must neither consume the replacement nor rewind the pen. Only the style of a glyph that took
     /// a part of the replacement belongs to it; suppressed glyphs have no text to restyle. The stroke
-    /// goes over the next glyph of the span filled in `font` at `at`, not stroked yet
+    /// goes over the next glyph of the span filled in `font`, a Type 3 one, at `at`, not stroked yet
     /// ([`stroke_filled_at`](Self::stroke_filled_at)).
     pub fn stroke_actual(&mut self, font: u128, at: Placement, opacity: f32, stroke: TypeStroke, overprint: bool) -> bool {
-        let Some(index) = self.next_filled(0, font, at, opacity, "", true) else { return false };
+        let Some(index) = self.next_filled(0, font, at, opacity, "", Some(SpanGlyphId(None))) else { return false };
         self.stroke_filled_at(index, opacity, stroke, overprint)
     }
 
@@ -1539,6 +1621,7 @@ impl TextLine {
     /// a font kept with the document, may have ink anywhere within the line's largest em, an advance and
     /// the glyphs' ink for each from there, and that of other spaces isn't known.
     fn run_inks(&self) -> Vec<Rect> {
+        let undrawn = self.undrawn_runs();
         let mut inks = self.ink.iter().zip(&self.ink_chars).peekable();
         let mut replaced = self.replaced.iter().peekable();
         let mut end = 0usize;
@@ -1554,7 +1637,6 @@ impl TextLine {
             }
             let own = replaced.next_if(|run| run.start < end);
             let rest = |run: &ReplacedRun| text.get(run.drawn..).unwrap_or_default();
-            let drawn = own.is_some_and(|run| run.alike && shown(rest(run)).next().is_none());
             let blank = text.chars().all(is_space);
             // Where the glyphs draw other spaces than the text has, or another number of them, and the font
             // draws those of the text, the glyphs' ink doesn't tell where they are.
@@ -1576,12 +1658,25 @@ impl TextLine {
             if blank {
                 return ink.filter(|_| draws_spaces(self.file_font, look, text)).map_or(NOWHERE, |ink| ink.inflate(around, around));
             }
-            if replaces && !drawn {
+            if undrawn.get(i).copied().unwrap_or(false) {
                 return laid.get_or_insert_with(|| self.laid_inks()).get(i).map_or(EVERYWHERE, |ink| ink.inflate(around, around));
             }
             ink.map_or(EVERYWHERE, |ink| ink.inflate(around, around))
         };
         self.runs.iter().enumerate().map(run_ink).collect()
+    }
+
+    /// Which runs hold replacement text that the file's glyphs don't draw.
+    fn undrawn_runs(&self) -> Vec<bool> {
+        let mut replaced = self.replaced.iter().peekable();
+        let mut end = 0usize;
+        let undrawn = |(.., text): &(Look, f64, String)| {
+            let replaces = !text.is_empty() && self.authored.get(end).copied().unwrap_or(false);
+            end = end.saturating_add(text.chars().count());
+            let own = replaced.next_if(|run| run.start < end);
+            replaces && !own.is_some_and(ReplacedRun::draws)
+        };
+        self.runs.iter().map(undrawn).collect()
     }
 
     /// How many characters the line has up to the last one with ink, where that one is a space its font
@@ -1603,36 +1698,108 @@ impl TextLine {
     /// [`EVERYWHERE`] for a run that lays out without ink. None where that isn't known: the font isn't
     /// kept with the document yet, or the type has the characters in another order.
     fn laid_inks(&self) -> Vec<Rect> {
-        if self.file_font {
+        let mut inks = vec![NOWHERE; self.runs.len()];
+        let known = self.each_laid_glyph(|run, outline, _| {
+            if let Some(all) = inks.get_mut(run) {
+                *all = all.union(outline.map_or(EVERYWHERE, Shape::bounding_box));
+            }
+        });
+        if !known {
             return vec![];
         }
-        let Some((t, ..)) = self.clone().finish() else { return vec![] };
+        inks.into_iter().map(|ink| if ink == NOWHERE { EVERYWHERE } else { ink }).collect()
+    }
+
+    /// Lay out the line's type, spacing included, and call `with` for each glyph that shows, with the
+    /// run each character it stands for is of and its outline (document space; `None` for a picture or
+    /// a glyph in colors), and the matrix the type is drawn through. `false` where the layout isn't
+    /// known ([`laid_inks`](Self::laid_inks)).
+    fn each_laid_glyph(&self, mut with: impl FnMut(usize, Option<&BezPath>, Affine)) -> bool {
+        if self.file_font {
+            return false;
+        }
+        let Some((t, ..)) = self.clone().finish() else { return false };
         let set = t.plain_text();
         if !shown(&set).eq(self.runs.iter().flat_map(|(.., text)| shown(text))) {
-            return vec![];
+            return false;
         }
         // Where each character that shows is in the type (bytes), and which run of the line it is of:
         // the type's own runs are split and joined by its spacing.
         let of = self.runs.iter().enumerate().flat_map(|(i, (.., text))| shown(text).map(move |_| i));
         let chars: Vec<(usize, usize)> = set.char_indices().filter(|(_, c)| !c.is_whitespace()).map(|(byte, _)| byte).zip(of).collect();
-        let mut inks = vec![NOWHERE; self.runs.len()];
         for g in &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).glyphs {
-            let ink = if g.image.is_some() || g.colour.is_some() {
-                EVERYWHERE
+            let outline = if g.image.is_some() || g.colour.is_some() {
+                None
             } else if g.outline.elements().is_empty() {
                 continue;
             } else {
-                t.xf.transform_rect_bbox(g.outline.bounding_box())
+                Some(t.xf * &g.outline)
             };
             let (from, to) = (g.byte, g.byte.saturating_add(g.len.max(1)));
             let first = chars.partition_point(|(byte, _)| *byte < from);
             for (_, run) in chars.iter().skip(first).take_while(|(byte, _)| *byte < to) {
-                if let Some(all) = inks.get_mut(*run) {
-                    *all = all.union(ink);
-                }
+                with(*run, outline.as_ref(), t.xf);
             }
         }
-        inks.into_iter().map(|ink| if ink == NOWHERE { EVERYWHERE } else { ink }).collect()
+        true
+    }
+
+    /// What the strokes with an opacity of their own paint over replacement text that the file's glyphs
+    /// don't draw, where the line's type is laid out: an `A` in place of an `i` is wider. Those of the
+    /// last glyphs, as in [`note_stroke`](Self::note_stroke), with a box round the others, or one that
+    /// may paint anywhere where the layout isn't known. None on a line that comes in as outlines, whose
+    /// strokes are over the file's glyphs. The work comes off `pairs_left` too ([`GlyphInk::meets`]):
+    /// without enough left, those told `before` the line grew stay, if they were.
+    fn laid_strokes(&self, before: Option<Vec<GlyphInk>>, pairs_left: &mut usize) -> Vec<GlyphInk> {
+        /// What laying out a character and outlining its stroke counts as, in pairs of lines.
+        const PAIRS_FOR_CHARACTER: usize = 1024;
+        let undrawn = self.undrawn || self.replaced.last().is_some_and(|run| !run.draws());
+        if !undrawn || self.file_conflict {
+            return vec![];
+        }
+        let anywhere = || vec![GlyphInk::new(EVERYWHERE, None)];
+        let Some(left) = pairs_left.checked_sub(self.runs.len().saturating_add(self.authored.len())) else {
+            return before.unwrap_or_else(anywhere);
+        };
+        *pairs_left = left;
+        // One still to be restyled ([`pending`](Self::pending)) is at the line's opacity.
+        let strokes: Vec<Option<&TypeStroke>> = self
+            .runs
+            .iter()
+            .zip(self.undrawn_runs())
+            .map(|((look, _, text), undrawn)| {
+                let letters = undrawn && shown(text).next().is_some();
+                look.stroke.as_ref().filter(|stroke| letters && stroke.opacity.is_some())
+            })
+            .collect();
+        if strokes.iter().all(Option::is_none) {
+            return vec![];
+        }
+        let Some(left) = pairs_left.checked_sub(self.authored.len().saturating_mul(PAIRS_FOR_CHARACTER)) else {
+            return before.unwrap_or_else(anywhere);
+        };
+        *pairs_left = left;
+        let mut inks = vec![];
+        // Whether each stroke is over a glyph.
+        let mut shows: Vec<bool> = strokes.iter().map(Option::is_none).collect();
+        let known = self.each_laid_glyph(|run, outline, xf| {
+            if let Some(stroke) = strokes.get(run).copied().flatten() {
+                inks.push(outline.map_or_else(|| GlyphInk::new(EVERYWHERE, None), |outline| stroke.ink(outline, xf)));
+                if let Some(shows) = shows.get_mut(run) {
+                    *shows = true;
+                }
+            }
+        });
+        if !known || shows.contains(&false) {
+            return anywhere();
+        }
+        // One box round those before the last ones.
+        let mut last = inks.split_off(inks.len().saturating_sub(Self::MAX_STROKES_OVER));
+        let others = inks.iter().fold(NOWHERE, |all, ink: &GlyphInk| all.union(ink.bounds()));
+        if others != NOWHERE {
+            last.push(GlyphInk::new(others, None));
+        }
+        last
     }
 
     /// The line with its strokes on one `layer` alone ([`split_strokes`](Self::split_strokes)).
@@ -1772,24 +1939,33 @@ impl TextLine {
     /// next to the ones drawn next, for bounded work for each glyph.
     const MAX_STROKES_OVER: usize = 64;
 
-    /// Note a stroke at `opacity` over a glyph of an ActualText span on the line, which paints `ink`:
-    /// type drawn after the span is over it ([`covers`](Self::covers)). A stroke at the line's own
-    /// opacity is on the characters.
-    pub fn note_stroke(&mut self, opacity: f32, ink: impl FnOnce() -> GlyphInk) {
+    /// Note a stroke at `opacity` over a glyph of an ActualText span on the line, which paints `ink`,
+    /// or nothing: type drawn after the span is over it ([`covers`](Self::covers)). A stroke at the
+    /// line's own opacity is on the characters.
+    pub fn note_stroke(&mut self, opacity: f32, ink: impl FnOnce() -> Option<GlyphInk>) {
         if same_opacity(opacity, self.opacity) {
             return;
         }
+        (self.strokes_noted, self.laid_over) = (true, None);
+        let Some(ink) = ink() else { return };
         if self.strokes_over.len() >= Self::MAX_STROKES_OVER {
             self.strokes_over.remove(0);
         }
-        self.strokes_over.push(ink());
+        self.strokes_over.push(ink);
     }
 
     /// Whether a stroke that comes off the line as an object over it
     /// ([`split_strokes`](Self::split_strokes)) paints where a glyph drawn after it does, which paints
-    /// `ink`, all of it within `reach`. `pairs_left`: see [`GlyphInk::meets`].
-    pub fn covers(&self, reach: Rect, ink: impl FnOnce() -> GlyphInk, pairs_left: &mut usize) -> bool {
-        let mut near = self.strokes_over.iter().filter(|stroke| stroke.near(reach)).peekable();
+    /// `ink`, all of it within `reach`: over the file's glyphs, or over the replacement text as it is
+    /// [laid out](Self::laid_strokes). `pairs_left`: see [`GlyphInk::meets`].
+    pub fn covers(&mut self, reach: Rect, ink: impl FnOnce() -> GlyphInk, pairs_left: &mut usize) -> bool {
+        let added = self.pens.len().saturating_add(self.authored.len());
+        if self.laid_over.as_ref().is_none_or(|(at, _)| *at != added) {
+            let before = self.laid_over.take().map(|(_, laid)| laid);
+            self.laid_over = Some((added, self.laid_strokes(before, pairs_left)));
+        }
+        let strokes = self.strokes_over.iter().chain(self.laid_over.iter().flat_map(|(_, laid)| laid));
+        let mut near = strokes.filter(|stroke| stroke.near(reach)).peekable();
         if near.peek().is_none() {
             return false;
         }
@@ -1799,7 +1975,7 @@ impl TextLine {
 
     /// Whether any stroke was noted ([`note_stroke`](Self::note_stroke)).
     pub fn has_strokes_over(&self) -> bool {
-        !self.strokes_over.is_empty()
+        self.strokes_noted
     }
 
     /// Has the baseline turned (more than about 3° from the first glyph to the last)?
@@ -1853,7 +2029,7 @@ impl TextLine {
         // A stroke at another opacity than the fill's (`CA` and `ca` differ), or over a
         // translucent fill, is type of its own.
         let opaque = opacity >= 0.999 && self.opacity >= 0.999;
-        let Some(index) = self.next_filled(0, font, at, opacity, text, false) else {
+        let Some(index) = self.next_filled(0, font, at, opacity, text, None) else {
             // Stroked text of its own (stroke rendering): no later stroke goes back over the
             // glyphs filled before it, so no stroke looks through them again.
             self.stroked = self.filled.len();
@@ -1908,7 +2084,7 @@ impl TextLine {
     /// The first glyph from index `from` of [`filled`](Self::filled) on, not stroked yet, that a
     /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
     /// ([`fills_at`](Self::fills_at)). `None` for a translucent fill or stroke.
-    pub fn next_filled(&self, from: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> Option<usize> {
+    pub fn next_filled(&self, from: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> Option<usize> {
         let from = from.max(self.stroked);
         let i = self.filled.get(from..)?.iter().position(|g| self.fills(g, font, at, opacity, text, actual))?;
         Some(from.saturating_add(i))
@@ -1917,7 +2093,7 @@ impl TextLine {
     /// The last glyph before index `before` of [`filled`](Self::filled), not stroked yet, that a
     /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over
     /// ([`fills_at`](Self::fills_at)).
-    pub fn last_filled(&self, before: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> Option<usize> {
+    pub fn last_filled(&self, before: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> Option<usize> {
         let rest = self.filled.get(self.stroked..before.min(self.filled.len()))?;
         let i = rest.iter().rposition(|g| self.fills(g, font, at, opacity, text, actual))?;
         Some(self.stroked.saturating_add(i))
@@ -1925,13 +2101,13 @@ impl TextLine {
 
     /// Whether the glyph filled at `index` in [`filled`](Self::filled), not stroked yet, is one a
     /// stroke over glyph `text` drawn at `at` in `font` at `opacity` may be drawn over: opaque,
-    /// in the same font, with the same placement and text. With `actual`, a stroke over a glyph
-    /// of an ActualText span instead: a glyph of the span filled in the same font at the same
+    /// in the same font, with the same placement and text. With `actual`, a stroke over that glyph
+    /// of an ActualText span instead: the same glyph of the span filled in the same font at the same
     /// origin and placed the same, at any opacity ([`stroke_actual`](Self::stroke_actual)): the
     /// span's replacement text goes with the glyph filled first, so a stroke kept apart from its
     /// fill here would be type with no text. A stroke at another opacity than the line comes off it,
     /// with the text, as the line is finished ([`split_strokes`](Self::split_strokes)).
-    pub fn fills_at(&self, index: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
+    pub fn fills_at(&self, index: usize, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
         index >= self.stroked && self.filled.get(index).is_some_and(|g| self.fills(g, font, at, opacity, text, actual))
     }
 
@@ -1942,8 +2118,8 @@ impl TextLine {
     }
 
     /// [`fills_at`](Self::fills_at) for glyph `g`.
-    fn fills(&self, g: &Filled, font: u128, at: Placement, opacity: f32, text: &str, actual: bool) -> bool {
-        let (fill, opaque) = ((g.font, g.at, g.actual.is_some(), self.glyph_text(g)), self.opacity >= 0.999);
+    fn fills(&self, g: &Filled, font: u128, at: Placement, opacity: f32, text: &str, actual: Option<SpanGlyphId>) -> bool {
+        let (fill, opaque) = ((g.font, g.at, g.span_glyph(), self.glyph_text(g)), self.opacity >= 0.999);
         may_stroke(fill, opaque, font, at, opacity, text, actual)
     }
 

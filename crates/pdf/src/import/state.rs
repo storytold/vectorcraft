@@ -318,9 +318,14 @@ impl GlyphRun {
     /// The most elements of the outline of a glyph whose stroke is outlined ([`Self::ink`]).
     const MAX_INK_ELEMENTS: usize = 256;
 
-    /// What the glyphs, or the stroke over them, paint; a dashed stroke counts as a solid one.
+    /// What the glyphs, or the stroke over them, paint; a dashed stroke counts as a solid one, or as
+    /// anything within its reach where the caps of the dashes may stick out of that.
     pub(super) fn ink(&self) -> GlyphInk {
-        let outline = (self.path.elements().len() <= Self::MAX_INK_ELEMENTS).then(|| match &self.stroke {
+        let within = |p: &StrokeProps| {
+            p.dash_array.is_empty() || p.line_cap == kurbo::Cap::Butt || (p.line_cap == kurbo::Cap::Round && p.line_join == kurbo::Join::Round)
+        };
+        let outlined = self.stroke.as_ref().is_none_or(within) && self.path.elements().len() <= Self::MAX_INK_ELEMENTS;
+        let outline = outlined.then(|| match &self.stroke {
             None => Some(self.path.clone()),
             Some(p) => {
                 let solid = StrokeProps { dash_array: Default::default(), ..p.clone() };
@@ -487,8 +492,8 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// A stroke over a glyph filled before it (fill and stroke rendering), held with the stroke pass
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
-/// as outlines; none for a glyph that shows nothing), whether it is one of an ActualText span, and
-/// the first glyph filled so it may go over, as its line's place among the parked lines and the open
+/// as outlines; none for a glyph that shows nothing), which glyph it is if it is one of an ActualText
+/// span, and the first glyph filled so it may go over, as its line's place among the parked lines and the open
 /// one and its index in the line's filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
@@ -498,7 +503,7 @@ pub(super) struct HeldStroke {
     pub(super) stroke: TypeStroke,
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
-    pub(super) actual: bool,
+    pub(super) actual: Option<crate::import_text::SpanGlyphId>,
     pub(super) first: (usize, usize),
 }
 

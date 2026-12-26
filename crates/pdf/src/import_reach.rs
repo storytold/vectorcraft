@@ -37,6 +37,11 @@ impl GlyphInk {
         Self { bounds: ink, outline: Some(lines) }
     }
 
+    /// A box round all it paints.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
     /// Does the box round it overlap `reach`?
     pub fn near(&self, reach: Rect) -> bool {
         let both = self.bounds.intersect(reach);

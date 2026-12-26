@@ -924,6 +924,23 @@ fn type_after_a_wide_see_through_stroke_of_a_span_is_over_the_stroke() {
     assert_eq!(type_looks(&with_states("/G << /CA 0.5 >>", &content)), [stroked("AAAABBBB")], "{content}");
 }
 
+/// A `W` in place of the `i` a span draws is laid out wider than that glyph, and so is its see-through
+/// stroke: type drawn after the span within the `W`, though clear of the `i`, is an object of its own
+/// over the stroke. After an `i` that stays an `i`, it goes on the same line.
+#[test]
+fn type_after_a_see_through_stroke_is_over_replacement_text_wider_than_its_glyph() {
+    for (text, want) in [("W", vec!["W", "l"]), ("i", vec!["il"])] {
+        let span = format!("/Span << /ActualText ({text}) >> BDC (i) Tj EMC");
+        let content = format!("/G gs 1 w BT 2 Tr /F1 48 Tf 1 0 0 1 20 80 Tm {span} 0 Tr 1 0 0 1 45 80 Tm (l) Tj ET");
+        let looks = type_looks(&with_states("/G << /CA 0.5 >>", &content));
+        // The filled objects, without the space read from the gap before the `l`.
+        let filled: Vec<String> = looks.iter().filter(|look| look.2.0).map(|look| look.0.replace(' ', "")).collect();
+        assert_eq!(filled, want, "{content}");
+        // The `l` is on top of the stroke only as an object of its own.
+        assert_eq!(looks.last().is_some_and(|look| look.0 == "l"), text == "W", "{content}");
+    }
+}
+
 /// A stroke over the glyphs of its span that comes after a change of blend mode, or after other art,
 /// is type of its own with the replacement text, not left out for having no text.
 #[test]
@@ -1007,6 +1024,21 @@ fn a_stroke_takes_the_text_of_its_own_fill_among_those_at_one_origin() {
     }
 }
 
+/// A stroke of another glyph than the one a span filled at that origin, in the same font and size, is
+/// not on the text of that fill: it comes in as an outline of its own. One of the same glyph is.
+#[test]
+fn a_stroke_of_another_glyph_at_the_origin_of_a_fill_comes_in_as_an_outline() {
+    for (glyph, characters, outlined) in [("A", (true, true), false), ("B", (true, false), true)] {
+        let at = "1 0 0 1 20 80 Tm";
+        let content = format!("BT /F1 48 Tf /Span << /ActualText (A) >> BDC 0 Tr {at} (A) Tj 1 Tr {at} ({glyph}) Tj EMC 0 Tr ET");
+        let d = with_states("", &content);
+        assert_eq!(type_looks(&d), [("A".to_string(), 1.0, characters, vec![])], "{content}");
+        let mut paths = false;
+        d.walk(|n| paths |= n.path_data().and_then(|p| p.bounds()).is_some());
+        assert_eq!(paths, outlined, "{content}: an outline of the stroke");
+    }
+}
+
 /// The letters stroked at each opacity ([`letters_stroked`]).
 type Layers = Vec<(f32, Vec<usize>)>;
 
@@ -1067,7 +1099,9 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     // Near enough for the boxes round the letters to overlap, though the slanted letters are apart.
     let blank = [span("Q", 20, "A"), in_a_span(" ", &show("H", 47, "V")), span("Q", 74, "A")].concat();
     let first = span("H", 20, "A") + &wider("O", 53);
-    let all_wider = [wider("Q", 20), wider("H", 35), wider("Q", 50)].concat();
+    // The boxes round letters this far apart overlap, though each `i` is clear of the `A` before it.
+    let boxes_touch: &[usize] = &[20, 53, 86];
+    let all_wider = [wider("Q", 20), wider("H", 53), wider("Q", 86)].concat();
     let cases: [(String, &[usize], Layers); 13] = [
         (one(&["Q", "H", "Q"], touching), touching, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"]), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),
@@ -1088,7 +1122,7 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
         // Set far from that glyph, it is an object over the first stroke, as a drawn `A` is.
         (first + &span("H", 160, "A"), &[20, 53, 160], vec![(1.0, vec![]), (HALF, vec![0, 2]), (1.0, vec![1])]),
         // See-through strokes of such letters touch too.
-        (all_wider, touching, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
+        (all_wider, boxes_touch, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
     ];
     for (shown, places, want) in cases {
         let content = format!("1 j BT 2 Tr /F1 48 Tf {shown} 0 Tr ET");
