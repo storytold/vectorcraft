@@ -41,7 +41,7 @@ fn linked_key(bytes: &[u8], path: &str) -> String {
 }
 
 /// The bytes and MIME type of the raster image usvg got as `kind`; `None` for an SVG.
-fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
+pub(super) fn raster(kind: &usvg::ImageKind) -> Option<(&Arc<Vec<u8>>, &'static str)> {
     match kind {
         usvg::ImageKind::JPEG(d) => Some((d, "image/jpeg")),
         usvg::ImageKind::PNG(d) => Some((d, "image/png")),
@@ -436,6 +436,7 @@ impl Importer {
         // Nothing is left to check pixels with here ([`Self::with_pixels_checked`]): the real
         // import checks them.
         let checked = std::mem::replace(&mut self.checked, u64::MAX);
+        let held = self.files.held_by_objects();
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -452,6 +453,7 @@ impl Importer {
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.checked = checked;
+        self.files.set_held_by_objects(held);
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -756,7 +758,13 @@ impl Importer {
         if filters.is_empty() {
             return vec![];
         }
-        let Some((effects, live)) = fx::imported(filters, ts, &self.blends, &self.filter_sources) else {
+        let imported = fx::imported(filters, ts, &self.blends, &self.filter_sources);
+        let kept = matches!(imported, Some((_, false))) && self.files.held_by_filters();
+        let fits = !kept || self.files.fits_object(fx::held(filters, &self.filter_sources));
+        if !fits {
+            self.warn(super::files::LINKED_FROM_FILTER.into());
+        }
+        let Some((effects, live)) = imported.filter(|_| fits) else {
             // usvg wraps a filtered element in a group of its own: name the element then.
             let on = match g.children() {
                 [usvg::Node::Group(_)] | [] => label.to_string(),
