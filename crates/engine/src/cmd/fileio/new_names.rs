@@ -16,7 +16,7 @@ fn names() -> MutexGuard<'static, Vec<String>> {
 /// Note that no file is at `path`: the next write there creates the file and never replaces one. A
 /// link whose target is missing is not noted, since a write there goes through the link.
 pub fn expect_new(path: &str) {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) && !std::path::Path::new(path).exists() {
         return settle_new(path);
     }
     let mut names = names();
@@ -115,5 +115,20 @@ mod tests {
         assert!(!expects_new(path));
         write_file(path, b"through").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"through");
+    }
+
+    /// A link another program puts at a free name, to a file that is there, is kept like a file.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_is_there_is_noted() {
+        let dir = vectorcraft_testkit::TempDir::new("expect-new-link-there");
+        let (target, link) = (dir.join("target.svg"), dir.join("link.svg"));
+        std::fs::write(&target, b"theirs").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let path = link.to_str().unwrap();
+        expect_new(path);
+        assert!(expects_new(path));
+        assert!(write_file(path, b"ours").unwrap_err().to_string().contains(NAME_TAKEN));
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
     }
 }

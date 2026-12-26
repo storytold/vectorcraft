@@ -4437,7 +4437,9 @@ The reply is `{"pending": "replaceFiles"}`. A collision found before writing lea
 has created the file named in the save panel since the panel closed, and a save or `file.exportAs` that writes several
 files when one of them appears while it writes. A save that stopped at such a file writes every file again on OK, and asks
 once more about a finished one that has changed meanwhile. A file that appears after the last check, right before it would
-be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. The engine's `document.exportForScreens`, `assets.export`,
+be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. On a
+volume without hard links the save first creates an empty file at the name; what another program puts there in the moment
+between the check of that empty file and the rename over it is replaced. The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard

@@ -2994,6 +2994,7 @@ fn write_plan(
     finished_before.retain(|(path, _)| allowed.contains(path));
     let finished = Arc::new(Mutex::new(Vec::new()));
     let finishing = finished.clone();
+    let rewritten = finished_before.clone();
     let write_file = move |write: Writer| {
         let mut own_refused = false;
         let mut observed = |p: &str, r: vectorcraft_engine::Result<()>| {
@@ -3024,11 +3025,16 @@ fn write_plan(
             Some(json!({ "replaces": replaced }))
         };
         // A file that was free is checked again right before it is written: when another program has
-        // created it by then, the save stops there and asks.
+        // created it by then, the save stops there and asks. So is a file that the save wrote when it
+        // ran before, which may have changed since the OK.
         let mut done_files = Vec::new();
         let mut late = None;
+        let changed = |p: &str| {
+            let was = rewritten.iter().find(|(path, _)| path == p);
+            was.is_some_and(|(_, was)| version_of(p).is_some_and(|now| was.as_ref() != Some(&now)))
+        };
         let mut put = |p: &str, write: &mut dyn FnMut() -> vectorcraft_engine::Result<()>| {
-            if fileio::expects_new(p) && exists.as_ref().is_some_and(|exists| exists(p)) {
+            if changed(p) || fileio::expects_new(p) && exists.as_ref().is_some_and(|exists| exists(p)) {
                 late = Some(p.to_string());
                 return Err(EngineError::Cancelled);
             }
@@ -3149,7 +3155,8 @@ fn write_plan(
         if let Some(files) = r.get("replaces").and_then(Value::as_array) {
             let files: Vec<String> = files.iter().filter_map(Value::as_str).map(str::to_string).collect();
             let mut written: Vec<(String, Version)> = std::mem::take(&mut *finished.lock().unwrap_or_else(PoisonError::into_inner));
-            finished_before.retain(|(path, _)| !written.iter().any(|(again, _)| again == path));
+            // The question names the files that changed, so its OK allows them as they are then.
+            finished_before.retain(|(path, _)| !files.contains(path) && !written.iter().any(|(again, _)| again == path));
             written.append(&mut finished_before);
             let mut asked = ask_to_replace_files(app, uid, &files, &allowed, written, (again.0, &again.1), (asked_scope, by_control))?;
             // `finish` takes in the version of the document's own file that was written.
