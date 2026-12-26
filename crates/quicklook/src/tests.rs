@@ -102,11 +102,19 @@ fn streaming_preview_stops_at_the_end_of_the_requested_blob() {
     bytes.extend_from_slice(&[0; 50]);
     bytes.extend_from_slice(&png);
     let end = bytes.len();
-    bytes.extend_from_slice(&[3; 128]);
+    bytes.resize(end + (128 << 10), 3);
     let mut input = Cursor::new(&bytes);
     assert_eq!(preview_from_reader(&mut input, caps).unwrap(), Some(png));
     assert_eq!(input.position() as usize, end);
     assert!(matches!(preview_from_reader(Cursor::new(&bytes), ReadCaps { blobs: caps.blobs - 1, ..caps }), Err(FormatError::TooBig)));
+
+    let mut input = Cursor::new(&bytes);
+    let picture = thumbnail_from_reader(&mut input, bytes.len() as u64, 64.0, 64.0).unwrap();
+    assert_eq!((picture.width, picture.height), (64, 32));
+    assert_eq!(picture.rgba[..4], [200, 30, 60, 255]);
+    // BufReader may read ahead, but the thumbnail must leave the bulk of the document tail unread.
+    assert!(input.position() < bytes.len() as u64 - (64 << 10));
+    assert!(matches!(thumbnail_from_reader(Cursor::new(&bytes), end as u64 - 1, 64.0, 64.0), Err(QuickLookError::ReadLimit)));
 }
 
 #[test]
@@ -165,6 +173,7 @@ fn reading_stops_at_the_cap() {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(read_file(&path, len).unwrap().len() as u64, len);
     assert!(matches!(read_file(&path, len - 1), Err(QuickLookError::TooLarge(n)) if n == len));
+    assert!(matches!(thumbnail_from_file(&path, len - 1, 64.0, 64.0), Err(QuickLookError::TooLarge(n)) if n == len));
     assert!(matches!(read_file(&dir.join("missing.vectorcraft"), MAX_FILE), Err(QuickLookError::Read(_))));
     let _ = std::fs::remove_dir_all(&dir);
 }
