@@ -8,6 +8,7 @@ use vectorcraft_doc::{MaskId, OpacityMask};
 use crate::tags::Tagging;
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
+use super::paint::CellOverprint;
 use super::transparency::{draws_members, isolates};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -1227,12 +1228,19 @@ impl Exporter<'_> {
     /// `overprints`, paints and overprints are kept (but not a paper white one with Discard White
     /// Overprint, [`Self::discards_white`]).
     pub(super) fn overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
-        if overprints && self.overprint && !paint.is_none() && !self.discards_white(paint) {
+        if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
+            let outer = std::mem::replace(&mut self.tiles_overprint, true);
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
+            self.tiles_overprint = outer;
         } else {
             draw(self, s);
         }
+    }
+
+    /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) does.
+    pub(super) fn overprints(&mut self, overprint: bool, paint: &Paint) -> bool {
+        overprint && !paint.is_none() && !self.discards_white(paint)
     }
 
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
@@ -1499,7 +1507,30 @@ impl Exporter<'_> {
         (opacity, mode): (f32, BlendMode),
         page: Rect,
     ) -> bool {
-        let Some(paint) = self.tiling(s, name, at) else { return false };
+        let inks = self.overprinted_tiles((name, at), (opacity, mode));
+        // Nested cells inherit the enclosing stream's initial state, which can still overprint.
+        let overprint = match inks {
+            Some(inks) => CellOverprint::Overprint(inks),
+            None if self.tiles_overprint || self.tiles_knock_out => CellOverprint::KnockOut,
+            None => CellOverprint::Inherit,
+        };
+        let outer_overprint = std::mem::replace(&mut self.tiles_overprint, inks.is_some());
+        let outer_knock_out = std::mem::replace(&mut self.tiles_knock_out, matches!(overprint, CellOverprint::KnockOut));
+        let paint = self.tiling(s, name, at, overprint);
+        self.tiles_overprint = outer_overprint;
+        self.tiles_knock_out = outer_knock_out;
+        let Some(paint) = paint else { return false };
+        // The PDF writer draws a translucent pattern's cell in an isolated group, in which nothing is
+        // left to overprint: the opacity of an overprinting one is a mask around the fill.
+        let masked = inks.is_some() && opacity < 1.0;
+        let opacity = if masked {
+            let mask = constant_mask(s, page, opacity);
+            s.push_mask(mask);
+            self.masked = true;
+            1.0
+        } else {
+            opacity
+        };
         if mode != BlendMode::Normal {
             s.push_blend_mode(blend(mode));
         }
@@ -1507,6 +1538,9 @@ impl Exporter<'_> {
         self.fill_path(s, clip, Fill { paint, opacity: norm(opacity), rule }, false, page);
         s.set_fill(None);
         if mode != BlendMode::Normal {
+            s.pop();
+        }
+        if masked {
             s.pop();
         }
         true

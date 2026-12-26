@@ -5,7 +5,8 @@
 //! them in the written file: a layer's form is drawn as the layer's optional content (`/OC …
 //! BDC`), an overprinting form sets a graphics state that overprints first, and the text of an
 //! invisible form is drawn in rendering mode 3 (neither filled nor stroked). It also removes the
-//! marks, so no form keeps an empty clip far off the page (#2181).
+//! marks, so no form keeps an empty clip far off the page (#2181). Tiling pattern cells use marks to
+//! turn overprinting on or off at the start of the cell, or of the form that holds what it draws.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -30,6 +31,8 @@ pub(crate) enum Mark {
     Layer(usize),
     /// A fill or stroke that overprints.
     Overprint,
+    /// A pattern cell or its content form that disables inherited overprinting.
+    KnockOut,
     /// Text that draws nothing (rendering mode 3): characters with neither fill nor stroke.
     Invisible,
 }
@@ -64,6 +67,8 @@ const LAYER_X: i32 = -32000;
 const OVERPRINT_X: i32 = -32001;
 /// The x coordinate of an invisible text mark's first point.
 const INVISIBLE_X: i32 = -32002;
+/// The x coordinate of a knockout mark's first point in a pattern cell or its content form.
+const KNOCKOUT_X: i32 = -32003;
 
 impl Mark {
     fn at(self) -> (f32, f32) {
@@ -71,6 +76,7 @@ impl Mark {
             // Exact in `f32` up to 2^24 layers.
             Self::Layer(i) => (LAYER_X as f32, i as f32),
             Self::Overprint => (OVERPRINT_X as f32, 0.0),
+            Self::KnockOut => (KNOCKOUT_X as f32, 0.0),
             Self::Invisible => (INVISIBLE_X as f32, 0.0),
         }
     }
@@ -100,18 +106,7 @@ fn marked(s: &mut Surface, mark: Mark, rest: [(f32, f32); 2], draw: impl FnOnce(
     let (transform, compositing) = (s.group_transform(), s.compositing());
     let mut sb = s.stream_builder();
     let mut fs = Surface::form(sb.surface(), compositing);
-    let (x, y) = mark.at();
-    let mut pb = PathBuilder::new();
-    pb.move_to(x, y);
-    for (x, y) in rest {
-        pb.line_to(x, y);
-    }
-    pb.close();
-    // A form's drawing space is its own: the mark's points are written as they are.
-    if let Some(p) = pb.finish() {
-        fs.push_clip_path(&p, &krilla::paint::FillRule::NonZero);
-        fs.pop();
-    }
+    write_mark(&mut fs, mark, rest);
     fs.push_transform(&transform);
     draw(&mut fs);
     fs.pop();
@@ -120,6 +115,30 @@ fn marked(s: &mut Surface, mark: Mark, rest: [(f32, f32); 2], draw: impl FnOnce(
     s.push_transform(&transform.invert().unwrap_or_default());
     s.draw_graphic(Graphic::new(stream, false));
     s.pop();
+}
+
+/// Mark a tiling pattern cell to set its overprint state before drawing. A cell inherits the graphics
+/// state that the surrounding stream starts with (ISO 32000-1, 8.7.3.1).
+pub(crate) fn mark_cell(cell: &mut Surface, overprint: bool) {
+    let mark = if overprint { Mark::Overprint } else { Mark::KnockOut };
+    let (x, y) = mark.at();
+    write_mark(cell, mark, [(x + 1.0, y), (x + 1.0, y + 1.0)]);
+}
+
+/// Start stream `s` with `mark`: an empty clip from the mark's first point through `rest`. The drawing
+/// space of the stream is its own, so the points are written as they are.
+fn write_mark(s: &mut Surface, mark: Mark, rest: [(f32, f32); 2]) {
+    let (x, y) = mark.at();
+    let mut pb = PathBuilder::new();
+    pb.move_to(x, y);
+    for (x, y) in rest {
+        pb.line_to(x, y);
+    }
+    pb.close();
+    if let Some(p) = pb.finish() {
+        s.push_clip_path(&p, &krilla::paint::FillRule::NonZero);
+        s.pop();
+    }
 }
 
 // ---------- finishing the written file ----------
@@ -167,9 +186,10 @@ impl Object<'_> {
         Ok(())
     }
 
-    /// The mark of a marked form.
+    /// The mark of a form or tiling pattern cell.
     fn mark(&self, pdf: &[u8]) -> Option<Mark> {
-        if self.dict.name(b"Subtype") != Some(b"Form") {
+        let cell = self.dict.get(b"TilingType").is_some();
+        if !cell && self.dict.name(b"Subtype") != Some(b"Form") {
             return None;
         }
         let head = self.data(pdf, HEAD)?;
@@ -178,13 +198,30 @@ impl Object<'_> {
             Some((Tok::Word(w), ..)) => Some(w),
             _ => None,
         };
-        let (Some(b"q"), Some(x), Some(y), Some(b"m")) = (word(), word().and_then(int), word().and_then(int), word()) else { return None };
-        match x {
-            _ if x == i64::from(LAYER_X) => usize::try_from(y).ok().map(Mark::Layer),
+        let [Some(b"q"), Some(x), Some(y), Some(b"m")] = [(); 4].map(|_| word()) else { return None };
+        let [Some(x0), Some(y0), Some(b"l"), Some(x1), Some(y1), Some(b"l"), Some(b"h"), Some(b"W"), Some(b"n")] = [(); 9].map(|_| word())
+        else {
+            return None;
+        };
+        let (Tok::Word(b"Q"), _, end) = lx.next()? else { return None };
+        // The read limit can cut a longer token just after its initial Q.
+        if end as u64 == HEAD {
+            return None;
+        }
+        let (x, y) = (int(x)?, int(y)?);
+        let mark = match x {
             _ if x == i64::from(OVERPRINT_X) && y == 0 => Some(Mark::Overprint),
+            _ if x == i64::from(KNOCKOUT_X) && y == 0 => Some(Mark::KnockOut),
+            _ if cell => None,
+            _ if x == i64::from(LAYER_X) => usize::try_from(y).ok().map(Mark::Layer),
             _ if x == i64::from(INVISIBLE_X) && y == 0 => Some(Mark::Invisible),
             _ => None,
-        }
+        }?;
+        let number = |w| std::str::from_utf8(w).ok()?.parse::<f64>().ok().filter(|v| v.is_finite());
+        let rest = [number(x0)?, number(y0)?, number(x1)?, number(y1)?];
+        let (x, y) = mark.at();
+        (matches!(mark, Mark::Layer(_)) || rest == [f64::from(x + 1.0), f64::from(y), f64::from(x + 1.0), f64::from(y + 1.0)])
+            .then_some(mark)
     }
 
     /// The paper a layer's form's mark gives ([`layer_form`]): its left, top, right and bottom.
@@ -325,9 +362,9 @@ fn invisible_text(content: &[u8]) -> Option<Vec<u8>> {
 /// `layers`, each layer and sublayer (but template layers) becomes an optional content group —
 /// named as the layer, off when it is hidden, not printed (`/PrintState /OFF`) when its Print
 /// option is off, locked when it is locked — and the uses of its forms its optional content;
-/// with `overprint`, the overprinting forms get a graphics state that overprints (`/OP`, `/op`,
-/// `/OPM 1`; `/OPM 0` in PDF/A, which allows no other with ICC-based CMYK colours); with
-/// `invisible`, the text of the invisible forms is drawn in rendering mode 3.
+/// with `overprint`, forms and pattern cells marked to overprint get `/OP true`, `/op true`, and
+/// `/OPM 1` (`/OPM 0` in PDF/A). Forms and pattern cells marked for knockout get `/OP false` and `/op false`.
+/// With `invisible`, the text of the invisible forms is drawn in rendering mode 3.
 pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, layers: bool, overprint: bool, invisible: bool) -> Result<Vec<u8>, PdfError> {
     if !layers && !overprint && !invisible {
         return Ok(pdf);
@@ -338,16 +375,22 @@ pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, layers: bo
     let mut patch = Patch::new(&xref);
     if overprint {
         let opm = u8::from(set.standard != Standard::PdfA2b);
-        let gs = patch.add_object(format!("<</Type/ExtGState/OP true/op true/OPM {opm}>>").into_bytes());
-        for (n, _) in marks.iter().filter(|(_, m)| **m == Mark::Overprint) {
+        let on = patch.add_object(format!("<</Type/ExtGState/OP true/op true/OPM {opm}>>").into_bytes());
+        let mut off = None;
+        for (n, mark) in &marks {
+            let (name, gs) = match mark {
+                Mark::Overprint => (OVERPRINT_GS, on),
+                Mark::KnockOut => ("VCko", *off.get_or_insert_with(|| patch.add_object(b"<</Type/ExtGState/OP false/op false>>".to_vec()))),
+                _ => continue,
+            };
             let Some(o) = objects.get(n) else { continue };
             let (Some(content), Some(res)) = (o.data(&pdf, u64::MAX), resources(&objects, o)) else {
-                return Err(bad("an overprinting form can't be read"));
+                return Err(bad("a form or cell with an overprint mark can't be read"));
             };
-            let mut new = format!("/{OVERPRINT_GS} gs\n").into_bytes();
-            new.extend_from_slice(unmarked(&content).ok_or_else(|| bad("an overprinting form can't be read"))?);
+            let mut new = format!("/{name} gs\n").into_bytes();
+            new.extend_from_slice(unmarked(&content).ok_or_else(|| bad("a form or cell with an overprint mark can't be read"))?);
             o.rewrite(&mut patch, &new)?;
-            add_resources(&mut patch, res, "ExtGState", &format!("/{OVERPRINT_GS} {gs} 0 R"))?;
+            add_resources(&mut patch, res, "ExtGState", &format!("/{name} {gs} 0 R"))?;
         }
     }
     if invisible {
@@ -509,4 +552,21 @@ fn order(children: &HashMap<Option<usize>, Vec<usize>>, groups: &HashMap<usize, 
         }
     }
     out.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_clip_with_art_is_kept() {
+        let cell = |content: &[u8]| Object {
+            dict: Lexer::at(b"<< /TilingType 1 >>", 0).object(0).unwrap(),
+            stream: Some(((0, 0), (0, content.len()))),
+        };
+        let empty = b"q -32001 0 m -32000 0 l -32000 1 l h W n Q";
+        let painted = b"q -32001 0 m -32000 0 l -32000 1 l h W n -32001 0 1 1 re f Q";
+        assert_eq!(cell(empty).mark(empty), Some(Mark::Overprint));
+        assert_eq!(cell(painted).mark(painted), None);
+    }
 }
