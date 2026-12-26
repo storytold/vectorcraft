@@ -692,9 +692,26 @@ pub(crate) fn spend_painted_run(path: &PathData) -> bool {
     spend_geometry_work(path.anchor_count().saturating_mul(ANCHOR_WORK).saturating_add(PLUGIN_WORK))
 }
 
-/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for?
+/// Did the run of live-effect plug-in `plugin` that [`spend_painted_run`] counted give pieces that need a
+/// document ([`vectorcraft_plugins::effect::needs_document`])? `false` once the steps of 3D geometry pass
+/// those left: the run may have been refused, and asking would start it.
+pub(crate) fn painted_run_needs_document(
+    plugin: &str,
+    params: &Value,
+    path: &PathData,
+    bounds: Rect,
+    rule: FillRule,
+    paints: vectorcraft_plugins::effect::Paints,
+) -> bool {
+    spend_geometry_work(0) && vectorcraft_plugins::effect::needs_document(plugin, params, path, bounds, rule, paints)
+}
+
+/// Is `out` a Transform effect's result with fewer copies of `path` than the effect asks for, for
+/// another reason than that there is no room for them ([`vectorcraft_doc::live::copies_left_out`])?
 fn makes_fewer_copies(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomContext, out: &PathData) -> bool {
-    id == "distort.transform" && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
+    id == "distort.transform"
+        && !vectorcraft_doc::live::copies_left_out()
+        && out.anchor_count() < path.anchor_count().saturating_mul(distort::transform_map(b, p, ctx.seed).1.saturating_add(1))
 }
 
 /// [`apply_one`] that reports only a failed plug-in, whose geometry it keeps without `strict`.
@@ -891,8 +908,9 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
 /// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it. `Err` as well
-/// when the steps counted pass those left for 3D geometry
+/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
+/// `Err` as well when the steps counted pass those left for 3D geometry
 /// ([`vectorcraft_three_d::within_geometry_work`]).
 pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, IncompleteEffect> {
     let (output, state) = with_effect_state(Some(false), evaluate);

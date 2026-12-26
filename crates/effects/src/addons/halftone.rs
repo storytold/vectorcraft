@@ -1843,8 +1843,10 @@ pub fn set_art(f: ArtHook) {
 /// The art of `n` with a visible Vector Halftone effect in `d`: the group [`split`] makes, holding
 /// the dot paths ([`dot_nodes`], ids `n`'s). `None` without the effect, while nothing is registered
 /// ([`set_art`]), and when the art has no area or would take too many cells ([`Halftone::plan`]).
-/// The renderer keeps the art for later drawing, so within a limit on 3D geometry it is made whole,
-/// or not at all once the limit is passed ([`whole_geometry_work`]).
+/// The renderer keeps the dots of an object for later, so they are those of the object as it draws,
+/// with all its copies, whatever room there is for copies ([`vectorcraft_doc::live::with_copy_room`]).
+/// Within a limit on 3D geometry they are made whole too, or not at all once the limit is passed
+/// ([`whole_geometry_work`]).
 pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
     if !has_halftone(n) {
         return None;
@@ -1853,7 +1855,7 @@ pub fn halftone_art(d: &Document, n: &Node) -> Option<Node> {
     if !spend_geometry_work(0) {
         return None;
     }
-    whole_geometry_work(|| art(d, n))
+    whole_geometry_work(|| vectorcraft_doc::live::without_copy_room(|| art(d, n)))
 }
 
 #[cfg(test)]

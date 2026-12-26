@@ -1836,8 +1836,10 @@ fn piece_folds_to(c: &CubicBez, at_start: bool, p: Point, (reach, tol): (f64, f6
     piece_folds_to(&a, at_start, p, (reach, tol), depth - 1) || piece_folds_to(&b, at_start, p, (reach, tol), depth - 1)
 }
 
-/// The points of `line` straight across from `seg` within `side` of it, one for each stretch of `seg` that
-/// comes that near.
+/// Points of `line` straight across from `seg` within `side` of it, up to three for each stretch of `seg`
+/// that comes that near: the nearest one, and one on either side of it. Away from the crossings, the nearest
+/// one is where the points across from the stretch turn back along the line. It is at the edge of what the
+/// stretch paints there, where rounding decides whether [`folds_to`] finds it. The other two are inside.
 fn points_across(seg: &PathSeg, line: Line, side: f64) -> Vec<Point> {
     const PIECES: u32 = 32;
     let (along, len) = (unit(line.p1 - line.p0), line.p0.distance(line.p1));
@@ -1860,23 +1862,39 @@ fn points_across(seg: &PathSeg, line: Line, side: f64) -> Vec<Point> {
             continue;
         }
         // The nearest point between the two steps beside this one.
-        let (mut best, mut from, mut to) = ((d, p), at(before), at(after));
+        let (mut best, mut best_t, mut from, mut to) = ((d, p), at(k), at(before), at(after));
         for _ in 0..32 {
             let third = (to - from) / 3.0;
             let (a, b) = (across(from + third), across(to - third));
+            for (found, t) in [(a, from + third), (b, to - third)] {
+                if found.0 < best.0 {
+                    (best, best_t) = (found, t);
+                }
+            }
             if a.0 < b.0 {
                 to -= third;
             } else {
                 from += third;
             }
-            for found in [a, b] {
-                if found.0 < best.0 {
-                    best = found;
-                }
-            }
         }
-        if best.0 <= side {
-            points.push(best.1);
+        if best.0 > side {
+            continue;
+        }
+        points.push(best.1);
+        // Half as far from the nearest point as a place that is still within `side`.
+        let within = |d: f64| d.is_finite() && d <= side;
+        for end in [at(before), at(after)] {
+            let mut off = end - best_t;
+            for _ in 0..32 {
+                if within(across(best_t + off).0) {
+                    break;
+                }
+                off /= 2.0;
+            }
+            let (d, p) = across(best_t + off / 2.0);
+            if within(d) {
+                points.push(p);
+            }
         }
     }
     points
