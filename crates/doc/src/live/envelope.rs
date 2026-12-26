@@ -430,6 +430,10 @@ fn drawn_content_box(n: &Arc<Node>, to: Affine, blank_type_box: bool, symbols: &
 /// turned box of the source, as in [`crate::pattern::RepeatSpec::copies_bounds`]. The copies which
 /// that Repeat lays out again along the document's axes can lie outside it.
 pub(crate) fn geometric_with_drawn_envelopes(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    // These boxes measure every envelope so, and the copies of a Repeat as they are placed.
+    if symbols.measures_drawn_envelopes() {
+        return n.geometric(Some(symbols));
+    }
     let measure = |c: &Arc<Node>| geometric_with_drawn_envelopes(c, symbols);
     let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measure(c)));
     match &n.kind {
@@ -1332,6 +1336,48 @@ mod tests {
                 assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, art at {art:?}, visible {visible}: {got:?}, not {want:?}");
                 assert_eq!(n.geometric_bounds_with(&doc.symbol_boxes()), Some(surface), "{what}, art at {art:?}");
             }
+        }
+    }
+
+    /// Art to fit a pattern tile to is measured where an envelope draws the symbol art it bends: on its
+    /// own, in a group, a blend and a Repeat, and in the art of a symbol or of a symbol nested in one,
+    /// moved, turned, in perspective and bent by another envelope.
+    #[test]
+    fn fitted_art_is_measured_where_an_envelope_draws_symbol_art() {
+        let points = [(0.0, 0.0), (40.0, 0.0), (0.0, 40.0), (40.0, 40.0)].map(|(x, y)| Point::new(x, y)).to_vec();
+        let mut doc = doc_with_symbol(Rect::new(20.0, 25.0, 40.0, 45.0));
+        let envelope = mesh_node(1, points.clone(), vec![Arc::new(art_instance())]);
+        let instance = |symbol: &str, xf| Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        for (name, art) in [("Bent", envelope.clone()), ("Outer", instance("Bent", Affine::translate((0.0, 100.0))))] {
+            doc.symbols.push(crate::Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+        }
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let square = Arc::new(Node::path(NodeId(5), square, crate::Appearance::default()));
+        let members = vec![square, Arc::new(envelope.clone())];
+        let blend = NodeKind::Blend { children: members.clone(), spec: Box::default() };
+        let around = mesh_node(1, points, vec![Arc::new(instance("Bent", Affine::IDENTITY))]);
+        // Two copies side by side, as far apart as the surface is wide.
+        let mut grid = crate::pattern::RepeatSpec::grid(vec![Arc::new(envelope.clone())], 0.0, 0.0);
+        let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 2);
+        // A projection that doubles the art.
+        let mut projected = instance("Bent", Affine::IDENTITY);
+        let projection = Some([2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]);
+        projected.extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment { projection, ..Default::default() }));
+        for (what, n, want) in [
+            ("an envelope", envelope, Rect::new(60.0, 70.0, 100.0, 110.0)),
+            ("a group", Node::group(NodeId(4), members), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a blend", Node::new(NodeId(4), blend), Rect::new(0.0, 0.0, 100.0, 110.0)),
+            ("a Repeat", Node::new(NodeId(4), NodeKind::Repeat(grid)), Rect::new(60.0, 70.0, 140.0, 110.0)),
+            ("a symbol", instance("Bent", Affine::translate((200.0, 0.0))), Rect::new(260.0, 70.0, 300.0, 110.0)),
+            ("a turned symbol", instance("Bent", Affine::rotate(std::f64::consts::FRAC_PI_2)), Rect::new(-110.0, 60.0, -70.0, 100.0)),
+            ("a nested symbol", instance("Outer", Affine::translate((200.0, 0.0))), Rect::new(260.0, 170.0, 300.0, 210.0)),
+            ("a symbol in perspective", projected, Rect::new(120.0, 140.0, 200.0, 220.0)),
+            ("an envelope around a symbol", around, Rect::new(140.0, 160.0, 220.0, 240.0)),
+        ] {
+            let got = crate::live::nodes_bounds_with(&[Arc::new(n)], &doc).unwrap();
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}: {got:?}, not {want:?}");
         }
     }
 

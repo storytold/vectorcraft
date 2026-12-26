@@ -38,12 +38,12 @@ pub(super) use blends::BLENDS;
 pub(super) use blends::unbaked_blends;
 #[cfg(test)]
 pub(super) use brushes::BRUSHES;
-pub(super) use copies::instance_ids;
 #[cfg(test)]
 pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, PIECES_MADE, SHORT_TEXT,
     TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
+pub(super) use copies::{copied_anchor_limit, instance_ids};
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
@@ -117,7 +117,7 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
-pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art past 4,000,000 anchor points and bytes of text in all, and the names of the objects in those copies past 4,000,000 bytes in all are left out of the editing data for other apps";
+pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all, copies of symbol, brush and pattern art and those made by Transform effects, repeats and blends past 4,000,000 anchor points and bytes of text in all, and the names of the objects in copies of symbol, brush and pattern art past 4,000,000 bytes in all are left out of the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes and word spacing the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -237,6 +237,15 @@ struct Charges {
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
+    /// [`Writer::image_shape_bytes`], and those in the definitions written.
+    image_shape_bytes: usize,
+    kept_image_shape_bytes: usize,
+    /// [`Writer::image_effects_short`], and those of them in the definitions written.
+    image_effects_short: usize,
+    kept_image_effects_short: usize,
+    /// [`Writer::effects_left_out`], and those of them in the definitions written.
+    effects_left_out: usize,
+    kept_effects_left_out: usize,
     /// [`Writer::painted`], and the Repeaters written without their distortion with those of them in
     /// the definitions written.
     painted: usize,
@@ -261,6 +270,18 @@ struct EnvelopeContents {
     level: (u32, u32),
     copied: bool,
     member: NodeId,
+}
+
+/// Which images may keep their effects in an art style, which holds their pixels twice or more, but
+/// for a Warp alone ([`Writer::check_left`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImageEffects {
+    /// Those with shadows, glows, feathers, blurs and Transforms, and with a Warp beside the others.
+    All,
+    /// Those with shadows, glows, feathers and blurs alone.
+    Raster,
+    /// None.
+    None,
 }
 
 pub(super) struct Writer<'a> {
@@ -363,6 +384,29 @@ pub(super) struct Writer<'a> {
     /// How many times a symbol wasn't defined because [`MAX_NEST`] others were being defined, or
     /// because it fell short for that ([`Self::still_short`]).
     depth_refusals: usize,
+    /// Which images may keep their effects in an art style ([`Self::check_left`]).
+    pub(super) image_effects: ImageEffects,
+    /// An image was written so with shadows, glows, feathers and blurs alone.
+    image_effects_written: bool,
+    /// An image was written so with Transforms, or with a Warp and such effects.
+    image_shapes_written: bool,
+    /// The image data of those images themselves, beside the data of their drawn looks.
+    image_shape_bytes: usize,
+    /// Those bytes in the pattern and symbol definitions written.
+    definition_image_shape_bytes: usize,
+    /// How many images with shadows, glows, feathers and blurs alone were written without them for the
+    /// limit on image data, which has room for them without [`Self::image_shape_bytes`].
+    image_effects_short: usize,
+    /// How many of those are in the pattern and symbol definitions written.
+    definition_image_effects_short: usize,
+    /// How many objects were written without their effects ([`Self::effects`], [`EFFECTS`]), and how
+    /// many of them are in the pattern and symbol definitions written.
+    effects_left_out: usize,
+    definition_effects_left_out: usize,
+    /// An image was left out for the limit on image data.
+    image_left_out: bool,
+    /// How many times a definition fell short of a limit ([`Self::shortfall`]).
+    shortfalls: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
     definition_objects: usize,
@@ -376,7 +420,7 @@ pub(super) struct Writer<'a> {
     definition_compared: usize,
     /// The reader's checks the art in those definitions takes ([`Self::checks_left`]).
     definition_checks: usize,
-    /// How many images with a Warp were written as their drawn look with no check left
+    /// How many images with a Warp or Transforms were written as their drawn look with no check left
     /// ([`Self::check_left`]), and how many of them are in those definitions.
     drawn_warps: usize,
     definition_drawn_warps: usize,
@@ -598,8 +642,8 @@ pub(super) struct Writer<'a> {
     /// The object just written is an envelope's distorted art, which the plugin's `XP` follows
     /// ([`Self::envelope`]).
     deform: bool,
-    /// How many more envelopes and images with a Warp may be written live: as many as the reader
-    /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
+    /// How many more envelopes and images with a Warp or Transforms may be written live: as many as
+    /// the reader checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
     /// How many more objects with a Transform that makes copies may be written live, and how much
     /// those may hold: as much as the reader checks in one file.
@@ -769,7 +813,7 @@ impl<'a> Writer<'a> {
             symbol_styled: BTreeMap::new(),
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
-            styles: styles::Styles::default(),
+            styles: styles::Styles::new(doc),
             in_look: false,
             drawn: 0,
             wrap_moved: false,
@@ -811,6 +855,17 @@ impl<'a> Writer<'a> {
             replaced: 0,
             missing_anchors: 0,
             depth_refusals: 0,
+            image_effects: ImageEffects::All,
+            image_effects_written: false,
+            image_shapes_written: false,
+            image_shape_bytes: 0,
+            definition_image_shape_bytes: 0,
+            image_effects_short: 0,
+            definition_image_effects_short: 0,
+            effects_left_out: 0,
+            definition_effects_left_out: 0,
+            image_left_out: false,
+            shortfalls: 0,
             definition_objects: 0,
             definition_links: 0,
             definition_brushed: 0,
@@ -954,6 +1009,12 @@ impl<'a> Writer<'a> {
             kept_checks: self.definition_checks,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
+            image_shape_bytes: self.image_shape_bytes,
+            kept_image_shape_bytes: self.definition_image_shape_bytes,
+            image_effects_short: self.image_effects_short,
+            kept_image_effects_short: self.definition_image_effects_short,
+            effects_left_out: self.effects_left_out,
+            kept_effects_left_out: self.definition_effects_left_out,
             painted: self.painted,
             undistorted: self.undistorted,
             kept_undistorted: self.definition_undistorted,
@@ -965,6 +1026,43 @@ impl<'a> Writer<'a> {
             copies_left: self.copies_left,
             kept_copies: self.definition_copies,
         }
+    }
+
+    /// The images that may keep their effects when the data is written again, fewer than now
+    /// ([`Self::image_effects`]): Transforms and Warps are given up before the shadows, glows, feathers
+    /// and blurs of images without them. `None` when no image was written with effects.
+    fn fewer_image_effects(&self) -> Option<ImageEffects> {
+        if self.image_shapes_written {
+            return Some(ImageEffects::Raster);
+        }
+        self.image_effects_written.then_some(ImageEffects::None)
+    }
+
+    /// [`Self::fewer_image_effects`] when data that holds images with effects twice or more left an
+    /// image out for the limit on image data, or went past it with the first copies of other images:
+    /// without those effects the limit may have room for every image. So too where Transforms and Warps
+    /// left no room for the shadows, glows, feathers and blurs of another image.
+    pub(super) fn image_effects_cut(&self) -> Option<ImageEffects> {
+        let cut = self.image_left_out || self.payload_bytes > images::max_image_data();
+        let short = self.image_shapes_written && self.image_effects_short > 0;
+        self.fewer_image_effects().filter(|_| cut || short)
+    }
+
+    /// [`Self::fewer_image_effects`] when data that holds images with effects, which take two more
+    /// objects each, left art out for the object limit with nothing else written in its place
+    /// ([`Self::replaced`]): there is room for more of it without those effects. Art left out for the
+    /// anchors of copies alone ([`Self::missing_anchors`]) doesn't count.
+    pub(super) fn image_effects_crowd(&self) -> Option<ImageEffects> {
+        self.fewer_image_effects().filter(|_| self.left_out.saturating_sub(self.replaced) > self.missing_anchors)
+    }
+
+    /// [`Self::image_effects_crowd`] for the definitions, once all of them are written: whether a
+    /// symbol, pattern or brush is missing from its panel for the object limit. Art that uses it is
+    /// written another way, but nothing stands in the panel for it.
+    pub(super) fn image_effects_crowd_panels(&self) -> Option<ImageEffects> {
+        let symbols = self.short_symbols.iter().any(|(name, short)| short.lacked_objects() && !self.defined_symbols.contains(name));
+        let patterns = self.short_patterns.iter().any(|(name, short)| short.lacked_objects() && self.patterns.written_name(name).is_none());
+        self.fewer_image_effects().filter(|_| symbols || patterns || self.brush_set.lacked_objects)
     }
 
     /// Whether art was left out for a limit ([`Self::left_out`]) since `c`.
@@ -988,6 +1086,9 @@ impl<'a> Writer<'a> {
         self.definition_compared = c.kept_compared + (self.brush_set.compared() - c.compared);
         self.definition_checks = c.kept_checks + (c.checks_left - self.checks_left);
         self.definition_drawn_warps = c.kept_drawn_warps + (self.drawn_warps - c.drawn_warps);
+        self.definition_image_shape_bytes = c.kept_image_shape_bytes + (self.image_shape_bytes - c.image_shape_bytes);
+        self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
+        self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
         self.definition_piece_stops = c.kept_piece_stops + (c.piece_stops - self.piece_stops);
@@ -1015,6 +1116,7 @@ impl<'a> Writer<'a> {
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
+        self.image_shape_bytes = c.image_shape_bytes + (self.definition_image_shape_bytes - c.kept_image_shape_bytes);
         if self.drawn_warps == 0 {
             self.warnings.retain(|w| w != styles::WARPED_IMAGES);
         }
@@ -1305,6 +1407,7 @@ impl<'a> Writer<'a> {
         self.hidden_effects(n);
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
+            self.effects_left_out += 1;
             self.warn(EFFECTS);
         }
     }
@@ -1569,14 +1672,15 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it but on type and on objects whose style only
-    /// holds their fills and strokes ([`styles::only_stacked`]): both are written without one there
+    /// graph, and without an art style anywhere in it but on type, on objects whose style only
+    /// holds their fills and strokes ([`styles::only_stacked`]) and on images with other effects than
+    /// a Warp alone ([`styles::live_effects_image`]): these are written without one there
     /// ([`Self::with_style`]). `None` when it is written as its art.
     /// They come with the definitions of its graph designs ([`Self::design_texts`]).
     fn graph_records(&mut self, n: &Node) -> Option<LiveGraph> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.get(&n.id).is_some_and(|orig| !matches!(orig.kind, NodeKind::Text(_)) && !styles::only_stacked(orig))
-                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            let plain = |orig: &Node| matches!(orig.kind, NodeKind::Text(_)) || styles::only_stacked(orig) || styles::live_effects_image(orig);
+            styled.get(&n.id).is_some_and(|orig| !plain(orig)) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {
@@ -1725,7 +1829,10 @@ impl<'a> Writer<'a> {
         // image, which hold nothing: they are written at any depth.
         if self.nest < MAX_NEST || matches!(n.kind, NodeKind::Mesh(_)) || n.is_distorted_image() {
             let written = vectorcraft_effects::WrittenArt { hidden: true, ..Default::default() };
-            let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, Affine::IDENTITY);
+            let doc = self.doc;
+            let expand = || vectorcraft_effects::expand_with_undistorted_copies(doc, n, written, Affine::IDENTITY);
+            let ((g, copies), made) = self.expanded_in_room(expand, |(g, _)| g);
+            self.take_made_copies(made);
             let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
             let painted = self.painted;
             self.nest += 1;
