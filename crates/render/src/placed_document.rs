@@ -540,6 +540,20 @@ struct NestedReads {
     files: HashMap<NestedKey, NestedRead>,
     /// How many of them are being read or wait for a worker.
     reading: usize,
+    /// When each pause of [`NESTED_READS_PAUSE`] that has not been counted yet ends, in order.
+    pauses: VecDeque<u64>,
+    /// [`pauses_ended`].
+    ended: u64,
+}
+
+impl NestedReads {
+    /// Counts the pauses that have ended by now.
+    fn count_ended(&mut self) {
+        let now = crate::clock::now();
+        let over = self.pauses.partition_point(|end| *end <= now);
+        self.pauses.drain(..over);
+        self.ended = self.ended.wrapping_add(over as u64);
+    }
 }
 
 /// The status of a placed-file read requested by a canvas frame.
@@ -643,10 +657,21 @@ fn pause_over(key: &NestedKey) -> bool {
     nested.files.get(key).is_none_or(|file| !file.reading && crate::clock::now().saturating_sub(file.last_read) >= NESTED_READS_PAUSE)
 }
 
+/// How many pauses of placed files ([`NESTED_READS_PAUSE`]) have ended. A pattern tile or an effect
+/// raster made with the preview of such a file is out of date once the number changes: making it
+/// again asks for the file again.
+pub(crate) fn pauses_ended() -> u64 {
+    let mut nested = lock(&NESTED);
+    nested.count_ended();
+    nested.ended
+}
+
 /// End the pauses of all files ([`NESTED_READS_PAUSE`]).
 #[cfg(test)]
 pub(crate) fn end_pauses() {
-    lock(&NESTED).files.values_mut().for_each(|file| file.last_read = 0);
+    let mut nested = lock(&NESTED);
+    nested.files.values_mut().for_each(|file| file.last_read = 0);
+    nested.pauses.iter_mut().for_each(|end| *end = 0);
 }
 
 /// Have a canvas frame that draws `depth` placed documents deep ask for `p`'s file (`blob`) for an
@@ -672,10 +697,13 @@ fn read_nested(mut job: NestedJob) {
     let key = nested_key(&job.object, &job.blob, job.reshaped);
     let scope = job.scope.take();
     let mut found = false;
+    // Whether a frame has the file read again after the pause ([`leave_reshaped_file`]).
+    let mut again = false;
     let mut body = || {
         found = if job.reshaped {
             // [`wants_read`] tells of a file that could not be read; its saved preview is read then.
             read_file(&job.object, &job.blob, true);
+            again = !wants_read(&job.object, true) && wants_read_after_pause(&job.object);
             true
         } else {
             read_in_turn(&job.object, &job.blob).is_some()
@@ -691,7 +719,8 @@ fn read_nested(mut job: NestedJob) {
     loop {
         let hosts = {
             let mut nested = lock(&NESTED);
-            let NestedReads { files, reading } = &mut *nested;
+            nested.count_ended();
+            let NestedReads { files, reading, pauses, .. } = &mut *nested;
             let Some(file) = files.get_mut(&key) else { return };
             let hosts = std::mem::take(&mut file.hosts);
             if !done || hosts.is_empty() {
@@ -699,6 +728,9 @@ fn read_nested(mut job: NestedJob) {
                 file.failed = !done;
                 file.reads = file.reads.saturating_add(u8::from(done));
                 file.last_read = crate::clock::now();
+                if !done || again || file.reads >= MAX_NESTED_READS {
+                    pauses.push_back(file.last_read.saturating_add(NESTED_READS_PAUSE));
+                }
                 *reading -= 1;
                 #[cfg(test)]
                 if *reading == 0 {
@@ -1171,8 +1203,7 @@ thread_local! {
 pub(crate) type Unread = HashMap<String, bool>;
 
 /// Run `draw`, which draws a pattern tile, and list the placed files that it draws from their saved
-/// previews, or leaves out, because they are not read: once one is ([`any_read`]), the tile is out of
-/// date.
+/// previews, or leaves out, because they are not read ([`out_of_date`]).
 pub(crate) fn with_unread<T>(draw: impl FnOnce() -> T) -> (T, Unread) {
     /// The list of the tile around this one, put back when dropped, also when the draw panics.
     struct Outer(Option<(u64, Unread)>);
@@ -1224,8 +1255,15 @@ fn can_show(key: &str, needs_bytes: bool) -> bool {
 }
 
 /// Can one of `files` be shown now, so that a tile drawn without it is out of date?
-pub(crate) fn any_read(files: &Unread) -> bool {
+fn any_read(files: &Unread) -> bool {
     files.iter().any(|(key, needs_bytes)| can_show(key, *needs_bytes))
+}
+
+/// Is a tile that shows `files` without having them read out of date? It is once one of them can be
+/// shown ([`any_read`]), and once a pause has ended since `pauses` had ([`pauses_ended`]), when
+/// drawing it asks for the files again.
+pub(crate) fn out_of_date(files: &Unread, pauses: u64) -> bool {
+    !files.is_empty() && (any_read(files) || pauses != pauses_ended())
 }
 
 /// What came of reading a file for the art that effects and live objects make of it.
@@ -1236,8 +1274,10 @@ struct FileReads {
     /// The reads of those nested files, or of the saved preview of a file that could not be read,
     /// each gone once it is let go.
     nested: Vec<Weak<ReadDocument>>,
-    /// The keys of those of the files that could not be read.
+    /// The keys of those of the files that could not be read, or are past the limits on them.
     unread: Vec<String>,
+    /// Whether a file could not be read, other than one past the limits.
+    failed: bool,
     /// How many times it was read in the background, [`MOST_READS`] once it could not be; from then
     /// on, only its saved preview is, as many times again.
     times: u32,
@@ -1271,6 +1311,18 @@ fn wants_read(p: &PlacedDocument, background: bool) -> bool {
         // Its saved preview, kept in place of the file, was let go.
         None => again || (known.times < 2 * MOST_READS && known.nested.iter().any(|n| n.strong_count() == 0)),
     }
+}
+
+/// Whether the last read of `p`'s file ([`read_file`]) could not read it or a file placed in it.
+pub(crate) fn holds_unreadable(p: &PlacedDocument) -> bool {
+    lock(&FILE_READS).get(&unread_key(p)).is_some_and(|known| known.failed)
+}
+
+/// Whether a canvas frame has `p`'s file read again once [`NESTED_READS_PAUSE`] has elapsed, though
+/// nothing else in the background does ([`wants_read`]): the last read could not read it or a file
+/// placed in it, or it was read [`MOST_READS`] times and let go.
+fn wants_read_after_pause(p: &PlacedDocument) -> bool {
+    wants_read(p, false) || holds_unreadable(p)
 }
 
 /// Note the files that the last read of `p`'s could not read ([`FileReads::unread`]) for the pattern
@@ -1311,11 +1363,13 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
     let mut tiles = VecDeque::new();
     // Whether a file that is not at hand was left out, which a background read gets.
     let mut left_out = false;
+    let mut failed = false;
     while let Some((q, blob, at)) = left.pop_front().or_else(|| tiles.pop_front()) {
         let outer = q.key == p.key;
         // Used last, it stays read when there is no room for all the files placed in it.
         let _ = read_of_file(p);
-        let file = if (outer && given_up) || (!outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS)) {
+        let past_limits = !outer && (at >= MAX_DEPTH || files >= MAX_PLACED_READS);
+        let file = if (outer && given_up) || past_limits {
             None
         } else if background {
             read_in_turn(&q, &blob)
@@ -1329,6 +1383,7 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             note_unread(&q.key, false);
             nested.extend(read_saved_preview(&q, &blob).map(|read| Arc::downgrade(&read)));
             unread.push(q.key);
+            failed |= !past_limits;
             continue;
         };
         if !file.doc.images.is_empty() {
@@ -1364,7 +1419,7 @@ fn read_file(p: &PlacedDocument, blob: &ImageBlob, background: bool) {
             true => MOST_READS,
             false => k.times,
         };
-        (k.whole, k.nested, k.unread) = (whole.unwrap_or_default(), nested, unread);
+        (k.whole, k.nested, k.unread, k.failed) = (whole.unwrap_or_default(), nested, unread, failed);
     }
 }
 
@@ -1417,10 +1472,11 @@ pub(crate) fn read_reshaped_files(symbols: &SymbolBoxes, art: &Node) {
 
 /// Have a worker read `p`'s file (`blob`), which an effect or a live object makes art of, for a later
 /// canvas frame. This frame makes that art of the saved preview. A file that a background read has
-/// given up on is tried again once [`NESTED_READS_PAUSE`] has elapsed since.
+/// given up on, or that has a file placed in it that could not be read, is tried again once
+/// [`NESTED_READS_PAUSE`] has elapsed since.
 fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
     if !wants_read(p, true) {
-        if !wants_read(p, false) || !pause_over(&nested_key(p, blob, true)) {
+        if !wants_read_after_pause(p) || !pause_over(&nested_key(p, blob, true)) {
             return note_known_unread(p);
         }
         if let Some(known) = lock(&FILE_READS).get_mut(&unread_key(p)) {
@@ -1440,12 +1496,13 @@ fn leave_reshaped_file(p: &PlacedDocument, blob: &ImageBlob) {
 }
 
 /// The placed documents that `n` shows ([`any_placed_document`]) whose files are still to be read
-/// (in the `background`: [`wants_read`]), one for each file.
+/// (in the `background`: [`wants_read`]), one for each file. For a canvas frame, those with a file
+/// that could not be read are among them ([`leave_reshaped_file`]).
 fn unread_files(symbols: &SymbolBoxes, n: &Node, background: bool) -> Vec<PlacedDocument> {
     let mut unread: Vec<PlacedDocument> = vec![];
     any_placed_document(symbols, n, &mut |p| {
         if !unread.iter().any(|u| u.key == p.key) && !symbols.document().prepared_placement(&p.key) {
-            if wants_read(p, background) {
+            if wants_read(p, background) || (!background && reads_later() && holds_unreadable(p)) {
                 unread.push(p.clone());
             } else {
                 note_known_unread(p);

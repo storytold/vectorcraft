@@ -1074,7 +1074,8 @@ impl Renderer {
     /// ([`crate::placed_document::progressive_bitmaps`]) and, when progressive previews are on,
     /// how many bitmaps are ready ([`crate::placed_document::generation`]), which a canvas frame also
     /// reads for symbol and pattern art when the document's holds placed documents
-    /// ([`crate::placed_document::reads_later`]); for placed documents in the content or its opacity
+    /// ([`crate::placed_document::reads_later`]), with how many pauses of files that could not be read
+    /// have ended ([`crate::placed_document::pauses_ended`]); for placed documents in the content or its opacity
     /// masks, in the symbol and pattern art it shows and in the brush art it uses, the installed
     /// plug-ins that effects in the placed art draw with; for type and
     /// placed documents the fonts, hyphenation exceptions, overprint preview, Discard White
@@ -1160,9 +1161,10 @@ impl Renderer {
             }
         }
         // A canvas frame's pattern tiles and sampled art draw with progressive previews off, but show
-        // the preview of a file placed in a placed file until it has been read.
+        // the preview of a file placed in a placed file until it has been read. A raster that shows the
+        // preview of a file that could not be read is made again once the file can be tried again.
         if crate::placed_document::reads_later() && (hashed.placed_documents || (doc.placed_documents && hashed.shows_definitions())) {
-            crate::placed_document::generation().hash(&mut h);
+            (crate::placed_document::generation(), crate::placed_document::pauses_ended()).hash(&mut h);
         }
         let library = hashed.brushes.then(|| library.unwrap_or_else(|| self.brushes.library_key(f.doc, self.stamp)));
         if let Some(key) = library {

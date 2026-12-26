@@ -52,7 +52,8 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// With the `nib` suffix the inner file is a `nib` file under a key of its own.
 /// A file starting with `places ` places the file whose key follows, of which it stores only a white
-/// preview; one starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
+/// preview, moved by an effect with `places-moved ` and in an envelope with `places-bent `; one
+/// starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
@@ -105,13 +106,13 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     if bytes.starts_with(b"nested-extent") {
         return Some(nested_extent_page(bytes));
     }
-    if let Some(key) = bytes.strip_prefix(b"places ").or_else(|| bytes.strip_prefix(b"places-moved ")) {
+    if let Some(key) = [b"places ".as_slice(), b"places-moved ", b"places-bent "].into_iter().find_map(|start| bytes.strip_prefix(start)) {
         let key = std::str::from_utf8(key).ok()?;
         let mut d = Document::new(40.0, 20.0);
         d.images.insert(key.into(), white_preview());
         let mut art = placed_node(2, key, 40.0, 20.0, Affine::IDENTITY);
-        if bytes.starts_with(b"places-moved") {
-            art = reshaped(Arc::new(art), "effect");
+        if !bytes.starts_with(b"places ") {
+            art = reshaped(Arc::new(art), if bytes.starts_with(b"places-bent") { "envelope" } else { "effect" });
         }
         return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
@@ -475,6 +476,8 @@ static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The tracked placed files and the threads that read or parse them.
 static LATER_READS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
 static LOADER_STARTED: std::sync::Condvar = std::sync::Condvar::new();
+/// Whether the files whose names start with `later-back-` can be read ([`read_draft_files_again`]).
+static LATER_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Wait for the worker to enter the loader while the gate is shut.
 fn wait_for_loader(key: &str) {
@@ -489,14 +492,20 @@ fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
 }
 
 /// The files the draft tests read again; `draft-3d-missing` cannot be read. Also those whose key
-/// starts with `later-`, once the gate is open: each reads as its key, `later-missing` cannot be
-/// read, and the first read of `later-restored` fails.
+/// starts with `later-`, also when a file placed in another shows them, once the gate is open: each
+/// reads as its key, `later-missing` cannot be read, the first read of `later-restored` fails, those
+/// starting with `later-back-` can be read while [`LATER_BACK`] is set, and `later-holds-back`
+/// places one of them.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
-    if p.key.starts_with("later-") {
-        LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
+    let name = p.key.rsplit('/').next().unwrap_or(&p.key);
+    if name.starts_with("later-") {
+        LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name.to_string(), std::thread::current().id()));
         wait_for_gate();
-        let missing = p.key == "later-missing" || (p.key == "later-restored" && later_reads(&p.key).len() == 1);
-        return (!missing).then(|| p.key.as_bytes().to_vec());
+        let missing = name == "later-missing"
+            || (name == "later-restored" && later_reads(name).len() == 1)
+            || (name.starts_with("later-back-") && !LATER_BACK.load(std::sync::atomic::Ordering::SeqCst));
+        let bytes = if name == "later-holds-back" { "places later-back-deep" } else { name };
+        return (!missing).then(|| bytes.as_bytes().to_vec());
     }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -625,30 +634,75 @@ fn a_nested_file_that_cannot_be_read_is_tried_once() {
     assert_ne!(reads[0], std::thread::current().id(), "tried by a worker");
 }
 
+/// A 100×100 document whose rectangle is filled with a pattern of the placed file `key` (`bytes`),
+/// which is read already.
+fn tiled_placed(key: &str, bytes: &str) -> Document {
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", bytes.as_bytes().to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+    parse_file(&d, &art);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
+    def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+    d.patterns.push(def);
+    let fill = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Cards"), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), fill);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// Pattern tiles and effect rasters kept with the preview of a nested file that could not be read are
+/// used during the pause and made again after it. That asks for the file again, and then its art
+/// shows, also when it is placed in a file that an envelope shows.
+#[test]
+fn kept_tiles_and_rasters_show_a_nested_file_that_can_be_read_after_the_pause() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let can_read = |on: bool| LATER_BACK.store(on, std::sync::atomic::Ordering::SeqCst);
+    for (d, inner) in [
+        (tiled_placed("nested-back-tile", "places later-back-tile"), "later-back-tile"),
+        (tiled_placed("nested-back-moved", "places-moved later-back-moved"), "later-back-moved"),
+        (blurred_placed("nested-back-blur", b"places later-back-blur"), "later-back-blur"),
+        (doc_with("nested-back-deep", b"places-bent later-holds-back"), "later-back-deep"),
+    ] {
+        can_read(false);
+        let mut r = Renderer::new();
+        let mut frame = || {
+            let pixel = r.render(&d, 100, 100, Affine::IDENTITY, &exact_canvas_opts()).pixel(50, 30);
+            settle();
+            pixel
+        };
+        for _ in 0..4 {
+            assert_eq!(frame(), [255; 4], "{inner}: the preview");
+        }
+        let (tried, tiles) = (later_reads(inner).len(), crate::pattern::tiles_drawn());
+        assert_ne!(tried, 0, "{inner}: a worker tried it");
+        can_read(true);
+        assert_eq!(frame(), [255; 4], "{inner}: the preview during the pause");
+        assert_eq!(later_reads(inner).len(), tried, "{inner}: not tried again during the pause");
+        assert_eq!(crate::pattern::tiles_drawn(), tiles, "{inner}: the kept tile is used");
+        placed_document::end_pauses();
+        frame();
+        assert!(later_reads(inner).len() > tried, "{inner}: tried again after the pause");
+        assert_ne!(frame(), [255; 4], "{inner}: the file's art");
+    }
+}
+
 /// Pattern tiles and effect rasters made with the preview of a nested file are made again once the
 /// file has been read.
 #[test]
 fn a_pattern_tile_and_an_effect_show_a_nested_file_once_it_is_read() {
     let _serial = serial();
     vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
-    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     for blurred in [false, true] {
         let (key, inner) = if blurred { ("nested-later-blur", "later-blur") } else { ("nested-later-tile", "later-tile") };
-        let mut d = Document::new(100.0, 100.0);
-        d.images.insert(key.into(), ImageBlob::new("application/json", format!("places {inner}").into_bytes()));
-        let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
-        parse_file(&d, &art);
-        let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
-        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
-        d.patterns.push(def);
-        let fill = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Cards"), Paint::None, 0.0);
-        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), fill);
+        let mut d = tiled_placed(key, &format!("places {inner}"));
         if blurred {
-            n.appearance.effects =
+            let filled = d.layers[0].children().and_then(|c| c.first()).expect("the rectangle").id;
+            d.node_mut(filled).unwrap().appearance.effects =
                 vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
         }
-        let l = d.layers[0].id;
-        d.insert(Some(l), 0, n).unwrap();
         let opts = exact_canvas_opts();
         let mut r = Renderer::new();
         let gate = shut_gate();
