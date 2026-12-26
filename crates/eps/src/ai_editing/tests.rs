@@ -22415,6 +22415,60 @@ fn brushes_in_tints_and_shades_are_read_back_in_them() {
     assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
 }
 
+/// In a CMYK document a path with an Art brush in Tints or in Tints and Shades keeps its brush where
+/// the brush colors its art from the stroke's CMYK color as it is drawn; else it is written as the
+/// brush's art, with the warning that brushed strokes are. An RGB red's shades mix toward black in
+/// RGB, and its CMYK equivalent's toward black ink. A shade the art hides doesn't count. In an RGB
+/// document each path keeps its brush.
+#[test]
+fn a_cmyk_documents_shaded_brush_stays_where_it_draws_the_same_colors() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    use vectorcraft_doc::ColorMode;
+
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
+    let (tints, shades) = (Colorization::Tints, Colorization::TintsAndShades);
+    let (red, dark, ink) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.5, 0.0, 0.0), Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    with_active(Arc::new(Cms::new(&settings).unwrap()), || {
+        // The art's second gray is hidden or not.
+        for (colorization, grays, hidden, stroke, live) in [
+            (shades, [1.0, 0.25], false, red, false),
+            (shades, [1.0, 0.25], true, red, true),
+            (shades, [1.0, 0.25], false, ink, true),
+            // The stroke's own color and white.
+            (shades, [1.0, 0.5], false, red, true),
+            (tints, [1.0, 0.5], false, red, true),
+            (tints, [1.0, 0.5], false, dark, false),
+        ] {
+            let block = |(i, v): (usize, f32)| {
+                let x = 10.0 * i as f64;
+                let id = vectorcraft_doc::NodeId(i as u64 + 2);
+                let fill = Appearance::basic(solid(Color::rgb(v, v, v)), Paint::None, 0.0);
+                let mut n = Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 8.0)), fill);
+                n.visible = i == 0 || !hidden;
+                Arc::new(n)
+            };
+            let art = Node::group(vectorcraft_doc::NodeId(1), grays.into_iter().enumerate().map(block).collect());
+            let brush = Brush { name: "Shaded".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..ArtBrush::default() }) };
+            let mut doc = Document::new(300.0, 200.0);
+            vectorcraft_brush::store(&mut doc, &[brush]);
+            brushed(&mut doc, "Shaded", (20.0, 50.0), (280.0, 60.0), 1.0);
+            let id = doc.layers[0].children().unwrap()[0].id;
+            doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().paint = solid(stroke);
+            for (mode, live) in [(ColorMode::Rgb, true), (ColorMode::Cmyk, live)] {
+                doc.color_mode = mode;
+                let what = format!("{colorization:?} of {stroke:?} on {grays:?} (hidden: {hidden}) in {mode:?}");
+                let out = export_ai_editing(&doc, &opts()).unwrap();
+                assert_eq!(!out.warnings.iter().any(|w| w == writer::STROKES), live, "{what}: {:?}", out.warnings);
+                let back = read_back(&doc);
+                let n = &back.layers[0].children().unwrap()[0];
+                let brush = n.appearance.stroke().and_then(|s| s.brush.as_deref());
+                assert_eq!(brush, live.then_some("Shaded"), "{what}: {n:#?}");
+            }
+        }
+    });
+}
+
 /// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
 fn many_shades(name: &str) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
