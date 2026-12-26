@@ -1,5 +1,4 @@
-//! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
-//! the document's raster effects resolution, one per object of the document.
+//! PDF export warnings for reduced raster effect resolution and images whose staging exceeds the export's budget.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +20,7 @@ pub(super) struct FlattenReport {
     pub mask_definitions: BTreeSet<String>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
+    staging_fallbacks: Vec<NodeId>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -124,6 +124,7 @@ impl FlattenReport {
             mask_definitions: Default::default(),
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
+            staging_fallbacks: vec![],
             own_resolution: Default::default(),
             lost: vec![],
             staged_images: vec![],
@@ -239,15 +240,21 @@ impl FlattenReport {
         }
     }
 
-    /// How many reductions and objects with lost images are recorded.
-    pub fn checkpoint(&self) -> (usize, usize) {
-        (self.reductions.len(), self.lost.len())
+    pub fn record_staging_fallback(&mut self, original: &Node) {
+        if !vectorcraft_doc::cancel::is_cancelled() {
+            self.staging_fallbacks.push(original.id);
+        }
     }
 
-    /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
-    /// made to `original`, a document object (the innermost one, as the walk returns from it). A
+    /// How many reductions, objects with lost images, and staging fallbacks are recorded.
+    pub fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.reductions.len(), self.lost.len(), self.staging_fallbacks.len())
+    }
+
+    /// Attribute warnings since `checkpoint` on pieces the flattening makes to
+    /// `original`, the innermost document object as the walk returns from it. A
     /// reduction on a piece with the id of `original` but no name takes its name.
-    pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
+    pub fn attribute_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
@@ -261,6 +268,9 @@ impl FlattenReport {
         for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
             *id = original.id;
         }
+        for id in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|id| id.0 >= first_new_id) {
+            *id = original.id;
+        }
     }
 
     pub fn warnings(self) -> Vec<String> {
@@ -272,7 +282,7 @@ impl FlattenReport {
                 lowest.push(reduction);
             }
         }
-        lowest
+        let mut warnings: Vec<_> = lowest
             .into_iter()
             .map(|r| {
                 // The id and the name are one value of the message, so a catalog can match it.
@@ -283,7 +293,21 @@ impl FlattenReport {
                 let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
                 format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
-            .collect()
+            .collect();
+        let count = self.staging_fallbacks.into_iter().collect::<BTreeSet<_>>().len();
+        match count {
+            0 => {}
+            1 => warnings.push(
+                "One live object holds more turned images than the export can make, so its Transform effects move the art \
+                 and the images stay unturned."
+                    .into(),
+            ),
+            _ => warnings.push(format!(
+                "{count} live objects hold more turned images than the export can make, so their Transform effects move the art \
+                 and the images stay unturned."
+            )),
+        }
+        warnings
     }
 }
 
@@ -380,7 +404,7 @@ mod tests {
         let mut report = FlattenReport::new(Which::All, &doc);
 
         report.record(&generated, &image(36.0));
-        report.attribute_since((0, 0), original);
+        report.attribute_since((0, 0, 0), original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
@@ -400,7 +424,7 @@ mod tests {
 
         report.record(&other, &image(150.0));
         report.record(&Node::group(id, vec![]), &image(72.0));
-        report.attribute_since((0, 0), &original);
+        report.attribute_since((0, 0, 0), &original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 2, "{warnings:?}");

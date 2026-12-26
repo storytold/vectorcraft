@@ -19956,11 +19956,13 @@ when any other raster effect follows. They also keep the placed images of the ob
 Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
 4,004 places and 64,000,000 pixels in all. A blend, repeat or Intertwine group past those limits is not written this
 way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
-effects move the art of its members, and only its own raster effects make an image. A color adjustment on a group,
-layer, symbol instance, blend, repeat or Intertwine group recolors the art before these images are made, so the white
-background of Rasterize stays white. Expand Appearance and `object.rasterize` make one image of the object. When a
-geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the reshaped art. With
-a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
+effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
+the number of objects past the limits. A color adjustment on a group, layer, symbol instance, blend, repeat or
+Intertwine group recolors the art before these images are made, so the white background of Rasterize stays white. The
+images in a symbol instance past the limits are made of its moved and recolored art. Expand Appearance and
+`object.rasterize` make one image of the object. When a geometry effect such as Roughen follows the Transform effects,
+Rasterize makes its image of the reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it
+makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels

@@ -1426,12 +1426,16 @@ fn recolored_instance(out: &mut Document, n: &Node, report: &mut FlattenReport, 
         (art, used)
     });
     report.live_left -= limit - left;
-    let (art, _) = placed?;
+    let Some((art, _)) = placed else {
+        report.record_staging_fallback(n);
+        return None;
+    };
     let art = art?;
     let mut budget = report.live_raster;
     let reserved = reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_some();
     let recolored = effects::adjust_in_document(out, &art, None)?;
     if !reserved {
+        report.record_staging_fallback(n);
         return Some(recolored);
     }
     report.live_raster = budget;
@@ -1481,31 +1485,13 @@ fn holds_raster_clip(n: &Node) -> bool {
 /// or the members' images exceed the export's remaining work. The flag tells the caller whether
 /// to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, in_definition: bool) -> Option<(Node, bool)> {
-    if !moves_live_images(n) || report.live_raster.images == 0 || report.live_raster.pixels == 0 {
+    if !moves_live_images(n) {
         return None;
     }
-    // A translated grid uses the same image sizes in each cell. Check one cell before making copies, unless
-    // the images are made of recolored art, which can have other spot inks.
-    if let NodeKind::Repeat(r) = &n.kind
-        && !effects::has_adjustment(n)
-        && matches!(&r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
-    {
-        let copies = r.instances(Some(out));
-        let mut budget = report.live_raster;
-        for source in r.repeated() {
-            reserve_stage_images(out, source, copies, Some(&report.spot_plates), &mut budget)?;
-        }
-    }
-    // Bound the expansion itself, including copy groups and members that make no images.
-    let limit = report.live_left.min(2 * effects::MAX_IMAGE_DRAWS + 1);
-    let mut left = limit;
-    let expanded = effects::expanded_live_group_charged(Some(out), n, &mut left);
-    report.live_left -= limit - left;
-    let (mut group, _) = expanded?;
-    group.take_effects_as_group(n);
-    let mut budget = report.live_raster;
-    reserve_stage_images(out, &group, 1, Some(&report.spot_plates), &mut budget)?;
-    report.live_raster = budget;
+    let Some(mut group) = reserve_live_images_group(out, n, report) else {
+        report.record_staging_fallback(n);
+        return None;
+    };
     let stage_own = if effects::has_adjustment(&group)
         && let Some(recolored) = effects::adjust_in_document(out, &group, None)
     {
@@ -1539,6 +1525,35 @@ fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport, i
         group.knockout = Knockout::Off;
     }
     Some((group, stage_own))
+}
+
+fn reserve_live_images_group(out: &Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
+    if report.live_raster.images == 0 || report.live_raster.pixels == 0 {
+        return None;
+    }
+    // A translated grid uses the same image sizes in each cell. Check one cell before making copies, unless
+    // the images are made of recolored art, which can have other spot inks.
+    if let NodeKind::Repeat(r) = &n.kind
+        && !effects::has_adjustment(n)
+        && matches!(&r.kind, vectorcraft_doc::RepeatKind::Grid { flip_rows: false, flip_cols: false, .. })
+    {
+        let copies = r.instances(Some(out));
+        let mut budget = report.live_raster;
+        for source in r.repeated() {
+            reserve_stage_images(out, source, copies, Some(&report.spot_plates), &mut budget)?;
+        }
+    }
+    // Bound the expansion itself, including copy groups and members that make no images.
+    let limit = report.live_left.min(2 * effects::MAX_IMAGE_DRAWS + 1);
+    let mut left = limit;
+    let expanded = effects::expanded_live_group_charged(Some(out), n, &mut left);
+    report.live_left -= limit - left;
+    let (mut group, _) = expanded?;
+    group.take_effects_as_group(n);
+    let mut budget = report.live_raster;
+    reserve_stage_images(out, &group, 1, Some(&report.spot_plates), &mut budget)?;
+    report.live_raster = budget;
+    Some(group)
 }
 
 /// Estimate the images that staging makes in this subtree. Nested live objects reserve their own work.
@@ -1577,9 +1592,9 @@ fn reserve_stage_images(
         if copies > budget.images.min(budget.placements) {
             return None;
         }
-        let (images, pixels, placements) = stage_raster_work(out, n, spot_plates);
-        budget.placements = budget.placements.checked_sub(copies.checked_mul(placements)?)?;
+        let (images, pixels, maps) = stage_raster_work(out, n, spot_plates);
         let images = copies.checked_mul(images as usize)?;
+        budget.placements = budget.placements.checked_sub(images.checked_mul(maps)?)?;
         budget.images = budget.images.checked_sub(images)?;
         budget.pixels = budget.pixels.checked_sub(pixels.checked_mul(images as u64)?)?;
     } else if is_container(n) {
@@ -1600,7 +1615,7 @@ fn reserve_stage_members(
     members[first..].iter().try_for_each(|child| reserve_stage_images(out, child, copies, spot_plates, budget))
 }
 
-/// The image count, pixels per image including earlier stages, and exported placements.
+/// The image count, pixels per image including earlier stages, and placements per image.
 fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<String>>) -> (u32, u64, usize) {
     const MAX_NESTED_STAGES: usize = 8;
     let images = |art: &Node| spots::Spots::for_plates(out, art, spot_plates).map_or(1, |s| s.images());
@@ -1617,28 +1632,52 @@ fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<Str
 }
 
 /// Estimate each placed image on its own pixel grid before its Transform effects place it.
+/// A traversal that exceeds a work limit or revisits a symbol on the same branch exceeds the pixel budget.
 fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
-    if left == 0 || !art.visible {
-        return 0;
+    fn visit(out: &Document, art: &Node, left: usize, depth: usize, visits: &mut usize, symbols: &mut Vec<usize>) -> Option<u64> {
+        *visits = visits.checked_sub(1)?;
+        if !art.visible || matches!(art.kind, NodeKind::Layer { template: true, .. }) {
+            return Some(0);
+        }
+        let depth = depth.checked_sub(1)?;
+        let earlier = left.checked_sub(1)?;
+        let mut pixels = 0u64;
+        if let Some(mask) = art.extras().mask.as_ref().filter(|m| !m.disabled) {
+            pixels = visit(out, &mask.art, left, depth, visits, symbols)?;
+        }
+        let group = effects::placed_image_group(art);
+        if group.is_none()
+            && let Some((stage, _)) = vectorcraft_render::rasterize_stage(out, art).filter(|(_, maps)| maps.iter().any(|m| places(*m)))
+            && let Some(at) = stage.appearance.effects.iter().rposition(|e| e.visible && e.id == effects::RASTERIZE)
+            && let [RasterFx::Rasterize(r)] = effects::raster_effects_of(&stage.appearance.effects[at..=at], stage.id.0)[..]
+        {
+            let mut source = effect_source(&stage);
+            source.appearance.effects.truncate(at);
+            let inner = visit(out, &source, earlier, depth, visits, symbols)?;
+            let own = rasterize_pixels(out, &mut source, r)
+                .unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
+            return pixels.checked_add(inner)?.checked_add(own);
+        }
+        for child in group.as_ref().unwrap_or(art).children().into_iter().flatten() {
+            pixels = pixels.checked_add(visit(out, child, left, depth, visits, symbols)?)?;
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &art.kind
+            && group.is_none()
+            && let Some(index) = out.symbols.iter().position(|s| s.name == *symbol)
+        {
+            if symbols.contains(&index) {
+                return None;
+            }
+            symbols.push(index);
+            let inner = visit(out, &root_shown(&out.symbols[index].art), left, depth, visits, symbols);
+            symbols.pop();
+            pixels = pixels.checked_add(inner?)?;
+        }
+        Some(pixels)
     }
-    if let Some(group) = effects::placed_image_group(art) {
-        return group
-            .children()
-            .into_iter()
-            .flatten()
-            .fold(0u64, |pixels, child| pixels.saturating_add(nested_stage_pixels(out, child, left)));
-    }
-    let Some((stage, _)) = vectorcraft_render::rasterize_stage(out, art).filter(|(_, maps)| maps.iter().any(|m| places(*m))) else {
-        return 0;
-    };
-    let list = &stage.appearance.effects;
-    let Some(at) = list.iter().rposition(|e| e.visible && e.id == effects::RASTERIZE) else { return 0 };
-    let [RasterFx::Rasterize(r)] = effects::raster_effects_of(&list[at..=at], stage.id.0)[..] else { return 0 };
-    let mut source = effect_source(&stage);
-    source.appearance.effects.truncate(at);
-    let pixels = rasterize_pixels(out, &mut source, r)
-        .unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
-    pixels.saturating_add(nested_stage_pixels(out, &source, left - 1))
+
+    let mut visits = 2 * effects::MAX_IMAGE_DRAWS + 1;
+    visit(out, art, left, MAX_DEPTH, &mut visits, &mut Vec::new()).unwrap_or(u64::MAX)
 }
 
 /// A clipping path keeps its live outlines and its symbol instances. Images contribute their boxes

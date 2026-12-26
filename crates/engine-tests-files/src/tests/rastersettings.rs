@@ -1157,6 +1157,13 @@ fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
     let flat = crate::flatten_raster_effects(&d).unwrap();
     assert!(flat.images.is_empty());
     assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)));
+
+    let mut s = session();
+    s.doc_mut().unwrap().doc = Arc::new(d);
+    let exported = s.execute("document.exportPdf", &json!({})).unwrap();
+    let mut warnings = exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images"));
+    assert!(warnings.next().is_some_and(|w| w.starts_with("One live object holds") && w.ends_with("the images stay unturned.")));
+    assert_eq!(warnings.next(), None);
 }
 
 /// A repeat stays live when its high-resolution inner stages exceed the pixel budget, even though its final images are small.
