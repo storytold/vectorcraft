@@ -27865,6 +27865,24 @@ fn a_graph_with_a_series_tile_that_rounds_flat_is_written_as_art() {
 }
 
 #[test]
+fn a_graph_with_a_series_tile_past_the_readers_coordinate_limit_is_written_as_art() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+
+    let mut doc = dotted(sample::inked(GraphKind::Column, &dots(), false));
+    doc.patterns[0].tile.x1 = crate::import::MAX_AI_ART_COORD + 1.0;
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    let text = String::from_utf8_lossy(&out.program);
+    assert!(!text.contains("%AI3_BeginPattern: (Dots)"));
+    assert!(!text.contains("%_Gs"));
+    assert!(out.warnings.iter().any(|w| w == writer::GRAPHS));
+    assert!(out.warnings.iter().any(|w| w == writer::PATTERN_UNDEFINED));
+    let read = crate::ai_alone(&out.program).unwrap().0;
+    assert!(sample::graphs(&read).is_empty());
+    assert!(!read.layers[0].children().unwrap().is_empty());
+}
+
+#[test]
 fn a_valid_pattern_without_room_for_its_definition_keeps_the_pattern_warning() {
     let mut doc = dotted(Document::new(100.0, 100.0));
     filled_with(&mut doc, "Dots", Rect::new(10.0, 10.0, 90.0, 90.0));
@@ -27998,7 +28016,7 @@ fn a_graph_keeps_its_art_when_the_series_pattern_uses_the_object_budget() {
 }
 
 /// A pattern the records alone give a series, over art drawn by default, is the series' paint. An undefined pattern or
-/// a malformed pattern matrix leaves the graph live with the paint of its art and adds a warning. The export leaves a
+/// missing or malformed placement operands leave the graph live with the paint of its art and add a warning. The export leaves a
 /// pattern that the art doesn't show out of the records, and says so.
 #[test]
 fn a_pattern_in_a_series_paint_style_is_read_when_the_file_defines_it() {
@@ -28032,6 +28050,8 @@ fn a_pattern_in_a_series_paint_style_is_read_when_the_file_defines_it() {
     let (operands, _) = style.split_once('[').unwrap();
     let malformed = fill(&text.replace(style, &format!("{operands}[1 0 0 1 0] p")), true);
     assert_eq!(malformed, gone);
+    let truncated = fill(&text.replace(style, "%_(Dots) p"), true);
+    assert_eq!(truncated, gone);
 
     let slot = vectorcraft_doc::SeriesPaint { fill: Some(dots()), ..Default::default() };
     let doc = dotted(sample::painted_in_records(sample::spec(GraphKind::Column), vec![slot]));

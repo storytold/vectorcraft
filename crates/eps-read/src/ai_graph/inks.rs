@@ -577,7 +577,7 @@ mod tests {
         assert!(shared(&marks(common.clone()), false).is_some());
         let shifted = GradientPaint { geom: Some(at((0.0, 10.0), (30.0, 30.0))), ..common.clone() };
         assert!(shared(&marks(shifted), false).is_none());
-        let mut other = common;
+        let mut other = common.clone();
         other.gradient.stops[0].color = Color::rgb(1.0, 0.0, 0.0);
         assert!(shared(&marks(other), false).is_none());
     }
