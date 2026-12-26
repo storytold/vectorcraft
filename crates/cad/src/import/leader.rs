@@ -20,9 +20,11 @@ const SHORT_LEADERS: &str = "leaders without two different points are left out";
 const NO_TEXT_WIDTH: &str = "leaders whose text gives no width come in without the line along it";
 const LEADER_BOXES: &str = "boxes around the text of leaders are left out";
 const ARROW_BLOCKS: &str = "leaders whose arrowhead block is missing come in with a filled arrow";
+const LONG_ARROW_BLOCKS: &str = "leaders whose arrowhead block has a name longer than 1,024 bytes come in with a filled arrow";
 const LEADER_BREAKS: &str = "breaks in multileader lines are drawn through";
 const LINE_LOOKS: &str = "multileader lines with a look of their own take their multileader's";
 const LEADER_BLOCKS: &str = "multileaders whose block is missing come in without it";
+const LONG_LEADER_BLOCKS: &str = "multileaders whose block has a name longer than 1,024 bytes come in without it";
 const LEADER_ATTRIBS: &str = "attributes of multileaders that their block doesn't define are left out";
 const CONSTANT_ATTRIBS: &str = "values that multileaders give the constant attributes of their block are left out: the block's own text shows";
 const LEADER_TOLERANCES: &str = "the tolerances of multileaders are left out";
@@ -45,22 +47,24 @@ const LINE_TO_TIP: [&str; 5] = ["_ARCHTICK", "_OBLIQUE", "_DOTSMALL", "_SMALL", 
 /// What a leader's lines end in.
 enum Head {
     None,
-    /// The closed filled arrow, drawn for a block that the drawing does not define when `missing`.
+    /// The closed filled arrow. `instead`: the warning to give when it is drawn instead of a block
+    /// that the drawing does not define or whose name is too long.
     Filled {
-        missing: bool,
+        instead: Option<&'static str>,
     },
     /// A block (upper case) with its tip at the origin, pointing along x, one unit long.
     Block(String),
 }
 
 impl Head {
-    /// The arrowhead of block record `handle`: the filled arrow when none is named, or the
-    /// drawing does not define it.
+    /// The arrowhead of block record `handle`: the filled arrow when none is named, or `refs` does
+    /// not have it.
     fn new(refs: &Refs, handle: Option<u64>) -> Self {
-        match handle.map(|h| refs.blocks.get(&h)) {
-            Some(Some(name)) if name == NO_ARROW => Self::None,
-            Some(Some(name)) => Self::Block(name.clone()),
-            missing => Self::Filled { missing: missing.is_some() },
+        let Some(handle) = handle else { return Self::Filled { instead: None } };
+        match refs.blocks.get(&handle) {
+            Some(name) if name == NO_ARROW => Self::None,
+            Some(name) => Self::Block(name.clone()),
+            None => Self::Filled { instead: Some(if refs.long_blocks.contains(&handle) { LONG_ARROW_BLOCKS } else { ARROW_BLOCKS }) },
         }
     }
 
@@ -128,9 +132,10 @@ impl Lead {
         true
     }
 
-    /// Is a filled arrow drawn for a block that the drawing does not define?
-    fn misses_block(&self) -> bool {
-        matches!(self.head, Head::Filled { missing: true }) && !self.filled.elements().is_empty()
+    /// The warning to give when a filled arrow is drawn instead of a block.
+    fn missed_block(&self) -> Option<&'static str> {
+        let Head::Filled { instead } = self.head else { return None };
+        instead.filter(|_| !self.filled.elements().is_empty())
     }
 
     /// The lines, in `linetype` when that names one, then the arrowheads.
@@ -210,8 +215,8 @@ impl Converter {
         if !lead.add(pts, hook) {
             self.warn(SHORT_LEADERS);
         }
-        if lead.misses_block() {
-            self.warn(ARROW_BLOCKS);
+        if let Some(w) = lead.missed_block() {
+            self.warn(w);
         }
         lead.items(&line_props(own, dim.color, dim.lineweight), dim.linetype.and_then(|h| refs.linetypes.get(&h)))
     }
@@ -244,8 +249,8 @@ impl Converter {
                     }
                 }
             }
-            if lead.misses_block() {
-                self.warn(ARROW_BLOCKS);
+            if let Some(w) = lead.missed_block() {
+                self.warn(w);
             }
             out = lead.items(&line_props(own, more.line_color, more.lineweight), more.linetype.and_then(|h| refs.linetypes.get(&h)));
         }
@@ -290,9 +295,10 @@ impl Converter {
 
     /// The block of multileader `m`, with the text of its attributes.
     fn leader_block(&mut self, m: &MLeader, more: &More, refs: &Refs, own: &Props) -> Option<Item> {
-        let block = m.context_block.or(m.block).and_then(|h| refs.blocks.get(&h));
+        let record = m.context_block.or(m.block);
+        let block = record.and_then(|h| refs.blocks.get(&h));
         let (Some(block), Some(at)) = (block, m.block_location.or(m.base).map(point)) else {
-            self.warn(LEADER_BLOCKS);
+            self.warn(if record.is_some_and(|h| refs.long_blocks.contains(&h)) { LONG_LEADER_BLOCKS } else { LEADER_BLOCKS });
             return None;
         };
         let [sx, sy, _] = m.context_block_scale.or(m.block_scale).unwrap_or([1.0; 3]);

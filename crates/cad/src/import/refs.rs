@@ -35,6 +35,9 @@ pub(crate) struct Refs {
     pub points: PointStyle,
     /// The upper-case names of the blocks the drawing defines, by the handle of their record.
     pub blocks: HashMap<u64, String>,
+    /// The records of the blocks the drawing defines that `blocks` leaves out for a name longer than
+    /// [`MAX_NAME`], by handle.
+    pub long_blocks: HashSet<u64>,
     /// The upper-case names of the text styles, by handle.
     pub styles: HashMap<u64, String>,
     /// The upper-case names of the linetypes, by handle.
@@ -52,6 +55,10 @@ pub(crate) struct Refs {
     mlines: Vec<MLineStyle>,
     mline_handles: HashMap<u64, usize>,
     mline_names: HashMap<String, usize>,
+    /// The handles and upper-case names of the multiline styles left out for a linetype name longer
+    /// than [`MAX_NAME`].
+    long_mline_handles: HashSet<u64>,
+    long_mline_names: HashSet<String>,
     /// The widths of the multiline texts of leaders that don't store them, by the text's handle.
     text_widths: HashMap<u64, TextWidth>,
     /// The layers of the multiline texts that leaders point to and that aren't invisible or blank,
@@ -288,9 +295,16 @@ impl Refs {
             ..Refs::default()
         };
         let defined: HashSet<String> = doc.blocks.iter().filter(|b| !b.name.is_empty()).filter_map(|b| upper(b.name)).collect();
+        let long_defined: HashSet<String> = doc.blocks.iter().filter(|b| b.name.len() > MAX_NAME).map(|b| b.name.to_uppercase()).collect();
         for (handle, name) in doc.block_names() {
+            let Some(name) = upper(name) else {
+                if long_defined.contains(&name.to_uppercase()) {
+                    refs.long_blocks.insert(handle);
+                }
+                continue;
+            };
             // The block of the arrowhead "none" is empty: a file may name it without defining it.
-            if let Some(name) = upper(name).filter(|n| n == NO_ARROW || defined.contains(n)) {
+            if name == NO_ARROW || defined.contains(&name) {
                 refs.blocks.insert(handle, name);
             }
         }
@@ -311,8 +325,12 @@ impl Refs {
             }
             refs.dims.insert(style.name.to_uppercase(), dim);
         }
-        let named = |s: &MLineStyle| s.elements.iter().all(|e| e.linetype.len() <= MAX_NAME);
-        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read).filter(named) {
+        for mut style in doc.objects_of("MLINESTYLE").filter_map(MLineStyle::read) {
+            if style.elements.iter().any(|e| e.linetype.len() > MAX_NAME) {
+                refs.long_mline_handles.extend(style.handle);
+                refs.long_mline_names.extend(upper(&style.name));
+                continue;
+            }
             for e in &mut style.elements {
                 e.linetype = e.linetype.trim().to_uppercase();
             }
@@ -389,6 +407,11 @@ impl Refs {
         let by_handle = m.style_handle.and_then(|h| self.mline_handles.get(&h));
         let at = by_handle.or_else(|| self.mline_names.get(&m.style.trim().to_uppercase()))?;
         self.mlines.get(*at)
+    }
+
+    /// Whether the drawing has the style of a multiline, left out for a linetype name that is too long.
+    pub fn has_long_mline(&self, m: &model::MLine) -> bool {
+        m.style_handle.is_some_and(|h| self.long_mline_handles.contains(&h)) || self.long_mline_names.contains(&m.style.trim().to_uppercase())
     }
 }
 

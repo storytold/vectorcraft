@@ -1183,6 +1183,43 @@ fn a_multiline_whose_style_is_missing_is_plain_lines_with_a_warning() {
 }
 
 #[test]
+fn names_past_the_limit_are_not_reported_as_missing() {
+    // A lookup keeps names of up to 1,024 bytes.
+    let own = |t: &[(i32, &str)]| t.iter().map(|(c, v)| (*c, v.to_string())).collect::<OwnedTags>();
+    for (bytes, long) in [(1024, false), (1025, true)] {
+        // The linetype of a multiline style, named (2) or by its handle (340).
+        let name: &'static str = Box::leak("L".repeat(bytes).into_boxed_str());
+        let by_handle = wall(false, "1").into_iter().map(|t| if t.0 == 2 { (340, "D1") } else { t }).collect();
+        for e in [wall(false, "1"), by_handle] {
+            let mut p = Parts::entities(&e);
+            p.objects = wall_style("0");
+            p.objects.iter_mut().filter(|t| t.0 == 6).for_each(|t| t.1 = name);
+            let r = p.open();
+            assert_eq!(stroke(&parts(&r.document)[0]), if long { RED } else { GREEN });
+            assert_eq!(warned(&r, "style has a linetype name longer"), long, "{:?}", r.warnings);
+            assert!(!warned(&r, "whose style is missing"), "{:?}", r.warnings);
+        }
+        // The block of a multileader.
+        let (tables, blocks) = tag_block(1);
+        let renamed = |t: &[(i32, String)]| t.iter().map(|t| if t.1 == "Tag" { (t.0, "T".repeat(bytes)) } else { t.clone() }).collect::<OwnedTags>();
+        let (tables, blocks) = (renamed(&tables), renamed(&blocks));
+        let r = owned_drawing(&tables, &blocks, &block_note(1));
+        assert_eq!(warned(&r, "whose block has a name longer"), long, "{:?}", r.warnings);
+        assert!(!warned(&r, "whose block is missing"), "{:?}", r.warnings);
+        // The arrowhead of a leader.
+        let mut leader = own(LEADER);
+        leader.extend(own(&overrides(&[("41", (1040, "10")), ("341", (1005, "B1"))])));
+        let r = owned_drawing(&tables, &blocks, &leader);
+        assert_eq!(warned(&r, "arrowhead block has a name longer"), long, "{:?}", r.warnings);
+        assert!(!warned(&r, "arrowhead block is missing"), "{:?}", r.warnings);
+        // A record without a block is missing one, however long its name is.
+        let r = owned_drawing(&tables, &[], &leader);
+        assert!(warned(&r, "arrowhead block is missing"), "{:?}", r.warnings);
+        assert!(!warned(&r, "has a name longer"), "{:?}", r.warnings);
+    }
+}
+
+#[test]
 fn cuts_in_a_multilines_lines_stay_open() {
     let r = Parts::entities(&wall(true, "1")).open();
     let rails = parts(&r.document);
