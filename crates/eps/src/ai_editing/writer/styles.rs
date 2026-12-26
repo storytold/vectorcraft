@@ -1488,9 +1488,7 @@ impl Writer<'_> {
                 n.children().into_iter().flatten().fold(0_usize, |bytes, c| bytes.saturating_add(room(w, c, false).bytes))
             };
             let art = ImageRoom { objects, bytes };
-            if include_masks
-                && (objects > 0 || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. }))
-            {
+            if include_masks && (objects > 0 || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::RulerGuide { .. })) {
                 art.plus(w.mask_room(n))
             } else {
                 art

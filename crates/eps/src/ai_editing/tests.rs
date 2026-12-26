@@ -19361,9 +19361,8 @@ fn a_masked_shadow_takes_the_room_of_effects_only_where_its_whole_mask_fits() {
         let below = warped_photo(&mut doc, effects);
         put(&mut doc, below);
         let above = warped_photo(&mut doc, vec![drop_shadow()]);
-        let mut members: Vec<_> = (0..4)
-            .map(|i| square(&mut doc, Rect::new(20.0 * f64::from(i), 10.0, 20.0 * f64::from(i) + 10.0, 90.0), SKY))
-            .collect();
+        let mut members: Vec<_> =
+            (0..4).map(|i| square(&mut doc, Rect::new(20.0 * f64::from(i), 10.0, 20.0 * f64::from(i) + 10.0, 90.0), SKY)).collect();
         members.push(Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(SKY), Paint::None, 0.0)));
         if with_symbol {
             members.push(instance(&mut doc, "Tile", Affine::translate((0.0, 10.0))));
