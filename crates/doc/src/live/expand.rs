@@ -1,5 +1,7 @@
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
@@ -55,16 +57,17 @@ pub struct Hooks<'a> {
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing and
     /// a placed document gives its frame instead of its art.
     pub clipping: bool,
-    /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
-    /// when it has none to bake).
+    /// Distort Appearance: a path's strokes and geometry effects baked into filled art, or a
+    /// group's or layer's geometry effects, Pathfinder effects, fills and strokes into art its
+    /// members make, whose own strokes are baked in turn (`None` when it has none to bake).
     pub appearance: Outliner<'a>,
     /// Distort Appearance for the pieces of type's glyph outlines: their geometry effects baked
     /// as [`Hooks::appearance`] bakes them, their strokes left as strokes, which then paint along
     /// the bent outlines at their own weight (#6644). `None` when a piece has nothing to bake, and
     /// without this hook nothing in type's outlines is baked.
     pub type_appearance: Outliner<'a>,
-    /// Distort Appearance for a clipping path: bake geometry effects into the shape it clips to,
-    /// whether or not it paints, and keep its fills and strokes.
+    /// Distort Appearance for a clipping path of any kind: bake geometry effects into the shape it
+    /// clips to, whether or not it paints, and keep a path's fills and strokes.
     pub clip_appearance: Outliner<'a>,
     /// Expand artwork and bake appearance only for visible envelope output.
     pub visible_appearance_only: bool,
@@ -254,10 +257,11 @@ pub(super) struct Warper<'a> {
     /// How many hooks the art being mapped came through.
     pub(super) depth: u32,
     /// Are groups marked as type's glyph outlines ([`crate::NodeExtras::type_outlines`]) in the art
-    /// being mapped type that live evaluation outlined: the type of the envelope's contents, or of
-    /// a live object in them, such as an envelope inside the envelope? Their strokes then paint
-    /// along the bent outlines at their own weight (#6644). Groups so marked in the contents as
-    /// they are, art an earlier Expand made of type, are plain art.
+    /// being mapped type that live evaluation outlined: the type of the envelope's contents, of a
+    /// live object in them, such as an envelope inside the envelope, or of a group or layer whose
+    /// appearance [`Hooks::appearance`] baked? Their strokes then paint along the bent outlines at
+    /// their own weight (#6644). Groups so marked in the contents as they are, art an earlier
+    /// Expand made of type, are plain art.
     pub(super) type_outlines: bool,
     /// Reservations made by the expansion or hook whose result the envelope is mapping.
     pub(super) prepaid: Option<&'a Cell<usize>>,
@@ -431,17 +435,140 @@ fn combine_item_faces(n: &mut Node, effects: &[crate::Effect]) {
     }
 }
 
-/// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects that go on its pieces ([`Node::add_effects_on_pieces`]), which run on the
-/// bent art as those of type and symbol instances do ([`carry_look`]). They follow the distortion
-/// effects that a Repeater's group keeps from its boundary. In a clipping path the art has only its
-/// shape, without `n`'s effects, except in art that a clip group there clips ([`Hooks::clipped_art`]).
+/// The plain art of `n`, a live object or placed document that an envelope bends
+/// ([`expanded_group_hooks`]), with `n`'s own effects that go on its pieces
+/// ([`Node::add_effects_on_pieces`]), which apply as those of type and symbol instances do
+/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// boundary. A placed document draws flat, so its 3D effects are left out. In a clipping path the art
+/// has only its shape, without `n`'s effects, except in art that a clip group there clips
+/// ([`Hooks::clipped_art`]).
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     if (!hooks.clipping || hooks.clipped_art) && !n.appearance.effects.is_empty() {
         group.add_effects_on_pieces(n);
+        if matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            group.appearance.effects.retain(|e| !e.id.starts_with("threeD."));
+        }
     }
     group
+}
+
+/// The marked glyph outlines of type in some art and in the art of the symbols it shows, by the ids
+/// of the document they come from. An id names one object only within its own document, so each
+/// placed document has its own.
+#[derive(Default)]
+struct OutlineMarks {
+    /// The ids of the groups marked as type's glyph outlines.
+    stored: HashSet<NodeId>,
+    /// The ids of the type.
+    live: HashSet<NodeId>,
+    /// The marks in the art of each placed document, by the id of the object that places it.
+    placed: HashMap<NodeId, Rc<OutlineMarks>>,
+    /// All of these together, when there are placed documents, for the art of an object without an
+    /// id, such as a step of a blend: nothing tells which document it came from.
+    generated: Option<Rc<OutlineMarks>>,
+}
+
+/// A placed document, under the key it has in the document that shows it, and its file's resources.
+type InFile<'a> = Option<(&'a crate::PlacedDocument, &'a crate::Document)>;
+
+impl OutlineMarks {
+    /// The marks in `n`, art of `doc` or of the file `within` that `doc` shows. `files` has those of
+    /// the placed documents read already, by their keys, and none for one that is being read.
+    fn of(n: &Node, doc: Option<&crate::Document>, within: InFile, files: &mut HashMap<String, Rc<Self>>) -> Self {
+        let mut marks = Self::default();
+        marks.add(n, doc, within, &mut HashSet::new(), files);
+        marks.stored.retain(|id| !marks.live.contains(id));
+        if !marks.placed.is_empty() {
+            let mut all = Self { stored: marks.stored.clone(), placed: marks.placed.clone(), ..Self::default() };
+            for file in marks.placed.values() {
+                all.stored.extend(&file.stored);
+                for (id, inner) in &file.placed {
+                    all.placed.entry(*id).or_insert_with(|| Rc::clone(inner));
+                }
+            }
+            // An id that is type's in one of them keeps the mark, so that its strokes keep their weight.
+            let typed = |id: &NodeId| marks.live.contains(id) || marks.placed.values().any(|file| file.live.contains(id));
+            all.stored.retain(|id| !typed(id));
+            marks.generated = Some(Rc::new(all));
+        }
+        marks
+    }
+
+    /// Add those in `n` and in the symbols it shows. `seen` has the names of the symbols added.
+    fn add(&mut self, n: &Node, doc: Option<&crate::Document>, within: InFile, seen: &mut HashSet<String>, files: &mut HashMap<String, Rc<Self>>) {
+        let (mut instances, mut placed) = (vec![], vec![]);
+        crate::swatches::walk_with_masks(n, &mut |c| match &c.kind {
+            NodeKind::Text(_) => {
+                self.live.insert(c.id);
+            }
+            NodeKind::SymbolInstance { symbol, .. } => instances.push(symbol.clone()),
+            NodeKind::PlacedDocument(p) => placed.push((c.id, within.map_or_else(|| (**p).clone(), |(outer, _)| p.within(outer)))),
+            _ if c.extras().type_outlines => {
+                self.stored.insert(c.id);
+            }
+            _ => {}
+        });
+        let symbols = within.map(|(_, file)| file).or(doc);
+        for name in instances {
+            if let Some(symbol) = symbols.and_then(|d| d.symbols.iter().find(|s| s.name == name))
+                && seen.insert(name)
+            {
+                self.add(&symbol.art, doc, within, seen, files);
+            }
+        }
+        for (id, p) in placed {
+            let marks = match files.get(&p.key) {
+                Some(marks) => Rc::clone(marks),
+                None => {
+                    let (Some(read), _) = p.art_read(doc) else { continue };
+                    files.insert(p.key.clone(), Rc::default());
+                    let marks = Rc::new(Self::of(&read.art, doc, Some((&p, &read.doc)), files));
+                    files.insert(p.key.clone(), Rc::clone(&marks));
+                    marks
+                }
+            };
+            if !(marks.is_empty() && marks.live.is_empty()) {
+                self.placed.insert(id, marks);
+            }
+        }
+    }
+
+    /// Are there no marked outlines?
+    fn is_empty(&self) -> bool {
+        self.stored.is_empty() && self.placed.values().all(|file| file.is_empty())
+    }
+
+    /// Take the marks off the groups in `art` that had them. `placed` is the id of the object whose
+    /// placed document has these marks, when `art` is directly in the group of its art: the root of
+    /// the file's art has that id as well.
+    fn remove_from(&self, art: &mut Node, placed: Option<NodeId>) {
+        let (marks, placed) = match self.placed.get(&art.id) {
+            Some(file) if placed != Some(art.id) => (&**file, Some(art.id)),
+            _ => (self.generated.as_deref().filter(|_| art.id == NodeId(0)).unwrap_or(self), None),
+        };
+        if art.extras().type_outlines && marks.stored.contains(&art.id) {
+            art.extras_mut().type_outlines = false;
+        }
+        if let Some(mask) = art.extras_if_any().and_then(|e| e.mask.as_mut()) {
+            // The mask of a placed document is art of the document that places it.
+            self.remove_from(Arc::make_mut(&mut mask.art), None);
+        }
+        for c in art.children_mut().into_iter().flatten() {
+            marks.remove_from(Arc::make_mut(c), placed);
+        }
+    }
+}
+
+/// Take the mark of type's glyph outlines ([`crate::NodeExtras::type_outlines`]) off the groups in
+/// `art`, made of group, layer, symbol instance or placed document `n`, that marked groups in `n`
+/// became, or those in the art of the symbols and placed documents it shows: an earlier Expand made
+/// those of type. The outlines that making `art` gave live type keep theirs.
+fn unmark_stored_outlines(n: &Node, symbols: Option<&crate::Document>, art: &mut Node) {
+    let marks = OutlineMarks::of(n, symbols, None, &mut HashMap::new());
+    if !marks.is_empty() {
+        marks.remove_from(art, None);
+    }
 }
 
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
@@ -506,8 +633,14 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     let before = PlacementBudget::left();
     if w.options.distort_appearance
         && let Some(d) = &deeper
-        && let Some(o) = w.hooks.appearance.and_then(|h| h(n))
+        && let Some(mut o) = w.hooks.appearance.and_then(|h| h(n))
     {
+        // Baking a group or layer outlines the type in it, whose strokes keep their own weight
+        // (#6644). Outlines already in its members are plain art.
+        if !d.type_outlines && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+            return Warper { type_outlines: true, ..*d }.map_generated(&o, before);
+        }
         return d.map_generated(&o, before);
     }
     if PlacementBudget::refused() {
@@ -539,7 +672,10 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 // An instance of a symbol in that symbol's own art bends without end, so it is left
                 // out, as the canvas leaves it out.
                 let Some(_bending) = BendingSymbol::enter(n, w.hooks.symbols) else { return Some(Node::group(n.id, vec![])) };
-                let Some(o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
+                let Some(mut o) = w.hooks.outline_node(n) else { return map_plain_node(n, w) };
+                if d.type_outlines && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    unmark_stored_outlines(n, w.hooks.symbols, &mut o);
+                }
                 let d = Warper { type_outlines: d.type_outlines || matches!(n.kind, NodeKind::Text(_)), ..d };
                 return d.map_generated(&art_to_bend(n, o, w.hooks.clipping), before);
             }
@@ -547,7 +683,11 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         // Its art is plain, so it warps at this depth.
         NodeKind::PlacedDocument(_) => {
             let hooks = if w.hooks.clipped_art { w.hooks.painted_art() } else { w.hooks };
-            return Warper { hooks, ..*w }.map_generated(&expanded_member(n, hooks), before);
+            let mut art = expanded_member(n, hooks);
+            if w.type_outlines {
+                unmark_stored_outlines(n, hooks.symbols, &mut art);
+            }
+            return Warper { hooks, ..*w }.map_generated(&art, before);
         }
         _ => {}
     }

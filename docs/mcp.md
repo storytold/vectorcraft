@@ -16906,8 +16906,8 @@ Pathfinder effects, or with a fill or stroke of its own that has geometry effect
 effects, is measured by its evaluated art. A blend, envelope or repeat whose objects have geometry effects is
 measured by its evaluated art, with those objects measured after their effects, which run before the geometry effects of
 the blend, envelope or repeat itself. The own effects of a blend, envelope, repeat, intertwine or placed document
-in the contents of an envelope are drawn on the bent art and measured with it, except in a clipping path, which takes
-only the object's shape. A 100 pt square without a stroke,
+in the contents of an envelope are measured as they draw there: a placed document draws without its 3D effect, and an
+object that is itself a clipping path gives only its shape, without its own effects. A 100 pt square without a stroke,
 with Offset Path 10, measures 120 pt, and type with Outline Object is measured by its glyph outlines.
 Extrude & Bevel, Revolve, Inflate and Rotate are measured by their projected vector art, including effects on
 individual fills or strokes and geometry effects after projection. Groups and symbol instances include their
@@ -26835,12 +26835,26 @@ VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
 image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art
 (an instance in a clipping path stays an instance and adds nothing to the region, and one among the clipped art bends
-as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects. With
-Distort Appearance, an image or gradient mesh with geometry effects bends as the art those effects make of it outside
-an envelope: each copy of a Transform effect bends where it stands, and the gradient mesh bends as flat pieces.
-When the bent pieces of an object's images need more room than one evaluation has left of its 4,000,000 objects, a
-Warp effect on it leaves its images unwarped. The pieces count when they are made and again in the finished art.
-Without Distort Appearance, the effects apply to the bent image or mesh. Also with Distort Appearance, Distort Linear
+as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of
+paths, groups, type, symbol instances, images, gradient meshes, blends, envelopes, repeats, Intertwine objects and
+placed documents, and a group's own fills and strokes. An image or gradient mesh with geometry effects bends as the art
+those effects make of it outside an envelope: each copy of a Transform effect bends where it stands, and the gradient
+mesh bends as flat pieces. When the bent pieces of an object's images need more room than one evaluation has left of
+its 4,000,000 objects, a Warp effect on it leaves its images unwarped. The pieces count when they are made and again in
+the finished art. A 3D effect builds its solid from the bent art, and the effects listed with it apply in order, with
+Distort Appearance on too. As outside an envelope, a placed document draws without its 3D effect. The own effects of a
+live object that is itself a clipping path do not change the region it clips to. Without Distort Appearance all these
+effects, fills and strokes apply to the bent art. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
+and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
+art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
+printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
+effects of the contents first and then fit the envelope to the result. There a Transform effect that moves all the
+contents of an envelope made with a mesh or a top object does not move them, because the mesh or the top object's path
+stays where it is. A warp envelope moves with its contents, by the full distance. Three kinds of effects follow the
+canvas in these outputs too, so with Distort Appearance they bend with the art: those inside the art of a symbol
+instance that has no effects of its own, in HP-GL files, Flatten Transparency and output that flattens transparency;
+those in an envelope inside symbol art, in printing that flattens transparency and simulates overprint; and those in
+a linked opacity mask of an object in the envelope, in PDF and SVG files. With Distort Appearance, Distort Linear
 Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip

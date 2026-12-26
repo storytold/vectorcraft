@@ -2452,6 +2452,12 @@ pub(crate) fn bake_appearance_for_effects(doc: Option<&Document>, n: &Node) -> O
     bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
 }
 
+/// [`bake_appearance`] that leaves a stroke at 0% opacity, which does not draw, a stroke.
+pub(crate) fn bake_appearance_showing(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    let outline: OutlineStroke = |path, rule, st| Ok((st.opacity > 0.0).then(|| crate::geometry::live_outline_region(path, rule, st)));
+    bake_appearance_as(doc, n, Some(outline), false).ok().flatten()
+}
+
 /// [`bake_appearance`] with an error if a stroke it outlines is too complex to outline completely.
 pub fn try_bake_appearance(doc: Option<&Document>, n: &Node) -> Result<Option<Node>, TooComplex> {
     crate::try_live_outlines(|| bake_appearance_as(doc, n, Some(|path, rule, st| try_outline_region(path, rule, st).map(Some)), false))?
@@ -2471,6 +2477,39 @@ pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// ([`crate::draws_effects`]), on a piece of its own.
 pub fn bake_whole_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
     bake_appearance_as(doc, n, None, true).ok().flatten()
+}
+
+/// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
+/// group an envelope makes of type, a symbol instance, a live object or a placed document, which has
+/// that object's effects: its Pathfinder and geometry effects and its own fills and strokes made
+/// into art ([`evaluate_container`]) before the envelope bends it. The strokes of the paths in that
+/// art stay strokes, and [`bake_appearance`] then bakes them path by path. `None` for other objects,
+/// for a group or layer with none of these, for one with a 3D effect, whose effects all apply in order
+/// to its bent art ([`crate::group::members_as_drawn`]), and for the group of a distorted Repeater's
+/// copies in art marked for a writer that leaves the boundary's effects out
+/// ([`expand_with_undistorted_copies`]). Envelopes among the members bend what they bend on their
+/// own, and hidden live objects keep the effects of their own
+/// ([`crate::reshape::container_members_as_art`]). With `visible_only`, for art that is only drawn,
+/// what does not draw is left out of that.
+pub fn bake_container_appearance(doc: Option<&Document>, n: &Node, visible_only: bool) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+    if !container || is_undistorted_group(n) || crate::has_solid(n) || crate::has_revolve(n) || !reserve_placement_work(|| 0) {
+        return None;
+    }
+    let reshaped = !crate::reshape::geometry_effects(n).is_empty();
+    if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
+        return None;
+    }
+    // The geometry effects of `n` reshape its live members, which are then no live objects that the
+    // envelope could bend with what they bend and draw themselves.
+    let members = if reshaped { crate::reshape::container_members_as_art(doc, n, visible_only) } else { None };
+    let mut art = evaluate_container(doc, members.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))?;
+    if members.is_some() {
+        crate::reshape::unmark_symbol_art(&mut art);
+    }
+    Some(art)
 }
 
 /// The filled outline of a stroke along a path; `None` for a stroke that stays a stroke.

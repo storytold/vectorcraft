@@ -2167,15 +2167,15 @@ fn member_art_within(doc: Option<&Document>, n: &Node, fits: Option<&dyn Fn(u64)
 /// as their symbols' art from `doc`; a clip group or clipping layer (`n` itself or one among its
 /// members) as the region its clipping path clips to ([`crate::clip::clip_outline`]), so members
 /// it hides add nothing. Images and other symbol instances, also those drawn with their own effects
-/// ([`crate::reshape::is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]), and guides
-/// add nothing. A Repeat
+/// ([`crate::reshape::is_drawn_image`], [`vectorcraft_doc::NodeExtras::drawn_instance`]) or bent by an
+/// envelope ([`vectorcraft_doc::NodeExtras::symbol_art`]), and guides add nothing. A Repeat
 /// counts the Repeats in the art of `doc`'s symbols that its instances show toward its instance
 /// budget.
 pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRule)> {
     // `live` is the count of placed art that the live objects so far have reached. They share one total,
     // which leaves the areas of the compound shapes between them their own.
     fn push(doc: Option<&Document>, n: &Node, out: &mut Vec<(PathData, FillRule)>, live: &mut Option<u64>) {
-        if !n.visible || n.extras().drawn_instance || crate::reshape::is_drawn_image(n) {
+        if !n.visible || n.extras().symbol_art || n.extras().drawn_instance || crate::reshape::is_drawn_image(n) {
             return;
         }
         match &n.kind {
@@ -2543,7 +2543,8 @@ fn prepare_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceItem)
 /// are drawn before the geometry effects of `n` ([`with_three_d_members_drawn`]). The original shapes
 /// that a Shaper group keeps take part only in what its own fills and strokes paint, and with a
 /// Pathfinder effect, whose result those paint, not there either: the art holds the shapes the group
-/// draws and is no Shaper group.
+/// draws and is no Shaper group. `None` as well when the placement work limit refuses the art of its
+/// own fills and strokes.
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     evaluate_container_rows(doc, n, paints)
 }
@@ -2617,6 +2618,11 @@ fn evaluated_container(doc: Option<&Document>, n: &Node, keep: fn(&AppearanceIte
         // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
         let charges = RepeaterCharges::now();
         let shapes = member_shapes(doc, &m);
+        // Every fill and stroke paints a copy of each shape, in a group.
+        let rows = m.appearance.items.iter().filter(|i| keep(i)).count();
+        if !vectorcraft_doc::live::reserve_placement_work(|| rows.saturating_mul(shapes.len().saturating_add(1))) {
+            return None;
+        }
         drop_shaper_sources(&mut m);
         let bounds = crate::reshape::clip_bounds(&m);
         charges.take_back();
@@ -2899,6 +2905,7 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
         }
         #[cfg(test)]
         OBJECTS_WALKED.with(|w| w.set(w.get() + 1));
+        let _hidden = c.draws_nothing().then(crate::HiddenArt::enter);
         let image = matches!(c.kind, NodeKind::Image(_)) && crate::reshape::has_own_effects_art(c);
         let instance = matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::reshape::has_own_effects_art(c);
         if (image || instance) && (doc.is_none() || instance && instances_stay() || DrawnPlaced::stays(c)) {
@@ -3143,9 +3150,10 @@ fn holds_live(n: &Node) -> bool {
 /// What the art of linked opacity mask `mask` draws: type and live objects outlined and evaluated, with
 /// the own effects of its objects applied ([`members_as_drawn`]). An enabled mask draws the root of its
 /// art whether it is shown or hidden ([`vectorcraft_doc::OpacityMask::drawn_art`]), and the root keeps
-/// its visibility. `None` when the calls running have no more members to visit
-/// ([`DrawnFrame::spent`]) before all of the art is drawn.
+/// its visibility. The art of a disabled mask does not draw ([`crate::HiddenArt`]). `None` when the
+/// calls running have no more members to visit ([`DrawnFrame::spent`]) before all of the art is drawn.
 fn drawn_mask(doc: Option<&Document>, mask: &vectorcraft_doc::OpacityMask) -> Option<Node> {
+    let _hidden = mask.disabled.then(crate::HiddenArt::enter);
     let shown = if mask.disabled { mask.art.clone() } else { mask.drawn_art() };
     let outlined = crate::reshape::outlined_mask_art(doc, &shown, None);
     let mut holder = Node::group(outlined.id, vec![Arc::new(outlined)]);

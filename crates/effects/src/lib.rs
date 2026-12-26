@@ -79,10 +79,11 @@ pub use adjust::{
 pub use bake::with_repeater_allowance;
 pub use bake::{
     BakedCopies, GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art,
-    bake_copies_again, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance, bake_whole_appearance,
-    builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with, group_effects_left_out,
-    holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path, settle_object_pieces,
-    settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit, written_anchors,
+    bake_container_appearance, bake_copies_again, bake_document, bake_document_placing_symbols, bake_isolated_document, bake_type_appearance,
+    bake_whole_appearance, builds_faces, expand_art, expand_carrying_solids, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
+    group_effects_left_out, holds_distorted_repeater, in_faces, is_undistorted_group, needs_bake, needs_reshaping, separate_type_path,
+    settle_object_pieces, settle_object_pieces_in, take_group_effects, take_live_effects, try_bake_appearance, with_copied_anchor_limit,
+    written_anchors,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paint_effects, clip_paints, expand_clipping,
