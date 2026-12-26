@@ -1897,12 +1897,12 @@ fn a_mask_with_an_instance_left_out_is_not_kept() {
     let most = d.symbols[0].art.count_with_masks() as u64;
     let placing = Placing {
         symbols: HashSet::from(["S".to_string()]),
-        repeaters: HashSet::new(),
+        repeaters: vec![],
         symbol_ids: HashSet::new(),
         clip_slices: true,
         most_nodes: 1_000,
         heights: Default::default(),
-        layers: ALL,
+        layers: ALL.into(),
         masks: Default::default(),
         live_masks: Default::default(),
         in_tiles: Default::default(),
@@ -1952,12 +1952,12 @@ fn masks_shared_at_many_levels_are_looked_into_once() {
         assert_eq!(draws_tiles(&art, &mut HashSet::new()), !live);
         let placing = Placing {
             symbols: HashSet::new(),
-            repeaters: HashSet::new(),
+            repeaters: vec![],
             symbol_ids: HashSet::new(),
             clip_slices: true,
             most_nodes: 1_000,
             heights: Default::default(),
-            layers: ALL,
+            layers: ALL.into(),
             masks: Default::default(),
             live_masks: Default::default(),
             in_tiles: Default::default(),

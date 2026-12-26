@@ -1031,7 +1031,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         if keep.before { crate::try_live_outlines(|| bake_expanded(d)).ok() } else { Some(bake_expanded(d)) }
     };
     let placed = SymbolCounts::now();
-    let charged = |d: &Document| if IN_REPEATER.with(std::cell::Cell::get) { expanded(d) } else { charged_to_repeaters(|| expanded(d)).ok().flatten() };
+    let charged =
+        |d: &mut Document| if IN_REPEATER.with(std::cell::Cell::get) { expanded(d) } else { charged_to_repeaters(|| expanded(d)).ok().flatten() };
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
     if baked.is_none() {
         placed.drop_since();

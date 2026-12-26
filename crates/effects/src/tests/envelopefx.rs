@@ -1305,6 +1305,19 @@ fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
     rows
 }
 
+/// A placed document in an envelope builds the solid of its 3D effect, as outside one. The crossed box
+/// that Outline mode shows for it draws flat.
+#[test]
+fn a_placed_document_in_an_envelope_builds_the_solid_of_its_3d_effect() {
+    let doc = Document::new(400.0, 400.0);
+    let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+    let object = extruded(&placed("envelope-solid", Document::new(400.0, 400.0), square), false);
+    let faces = || painted_faces(&doc, &expand_live_deep(Some(&doc), &squeezed(object.clone(), EnvelopeOptions::default())));
+    assert!(!faces().is_empty());
+    let _crossed = vectorcraft_doc::placed_document::Crossed::set(true);
+    assert!(faces().is_empty());
+}
+
 /// A Pathfinder effect combines the faces that a 3D effect builds from an object in an envelope,
 /// as from the object outside one: on the object itself, and on a fill of type.
 #[test]
