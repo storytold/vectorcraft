@@ -10275,6 +10275,9 @@ fn a_gradient_given_to_a_whole_label_again_is_kept_for_its_kind() {
         let before = steps(&s);
         // A stop the gradient does not have: the edit changes nothing, on the label or on the graph.
         s.set_tool_option("textSelection", &json!({"id": q2.0, "start": 0, "end": 2}));
+        let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(q2).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("Q2 is not type") };
+        t.cached_bounds = None;
         s.execute("paint.editGradient", &json!({"stop": {"index": 99, "color": "#ff0000"}, "stroke": stroke})).unwrap();
         assert_eq!((spec(&s, id).label_styles.categories, steps(&s)), (None, before), "stroke {stroke}: nothing to keep");
         edit(&mut s, 0, 2);

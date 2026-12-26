@@ -257,6 +257,20 @@ impl Session {
             .collect()
     }
 
+    /// The paint of each selected type path at the proxy's row.
+    pub fn proxy_type_path_paints(&self, stroke: bool) -> Vec<(NodeId, Paint)> {
+        let Some(st) = self.active().filter(|st| st.selection.is_type_paths()) else { return vec![] };
+        let Some((_, item)) = self.proxy_source(stroke) else { return vec![] };
+        st.selection
+            .objects
+            .iter()
+            .map(|&id| {
+                let paint = st.doc.node(id).and_then(super::typepath::shape_of).map_or(Paint::None, |n| proxy_paint(&n, stroke, item));
+                (id, paint)
+            })
+            .collect()
+    }
+
     /// First paint and mixed state per proxy for the characters selected with the Type tool.
     fn selected_character_paints(&self) -> [Option<(&Paint, bool)>; 2] {
         let Some((scope, st)) = self.proxy_text_selection().zip(self.active()) else { return [None, None] };

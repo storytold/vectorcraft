@@ -730,6 +730,56 @@ fn freeform_points_are_edited_on_the_selected_characters() {
     assert_ne!(s.proxy_freeform(false).unwrap().0.points[0].color, green, "other characters show their own points");
 }
 
+#[test]
+fn a_stop_edit_remembers_the_first_changed_text_gradient() {
+    for whole in [false, true] {
+        let mut s = session();
+        let t = gradient_text(&mut s);
+        select_characters(&mut s, t, 0, 2);
+        s.execute("paint.setFill", &json!({"color": "#800080"})).unwrap();
+        select_characters(&mut s, t, 0, 4);
+        let last_solid = Color::rgb8(0, 0, 0);
+        s.last_solid = last_solid;
+        let before = run_paints(&s, t, false);
+        let mut params = json!({"stop": {"index": 0, "color": "#00ff00"}});
+        if whole {
+            params["ids"] = json!([t.0]);
+        }
+        s.execute("paint.editGradient", &params).unwrap();
+        let after = run_paints(&s, t, false);
+        assert_eq!(after[0], before[0], "whole {whole}: the solid run");
+        let Paint::Gradient(edited) = &after[1].1 else { panic!("expected an edited gradient") };
+        assert_eq!(edited.gradient.stops[0].color.to_hex(), "#00ff00", "whole {whole}");
+        assert_eq!(&s.last_gradient, edited.as_ref(), "whole {whole}");
+        assert_eq!(s.last_solid, last_solid, "whole {whole}");
+    }
+}
+
+#[test]
+fn a_stop_edit_remembers_the_gradient_after_a_solid_object() {
+    for text in [false, true] {
+        let mut s = session();
+        let solid = rect(&mut s);
+        s.execute("paint.setFill", &json!({"ids": [solid.0], "color": "#800080"})).unwrap();
+        let gradient = if text {
+            gradient_text(&mut s)
+        } else {
+            let id = rect(&mut s);
+            s.execute("paint.setFill", &json!({"ids": [id.0], "gradient": {"kind": "linear"}})).unwrap();
+            id
+        };
+        let last_solid = Color::rgb8(0, 0, 0);
+        s.last_solid = last_solid;
+        let params = json!({"ids": [solid.0, gradient.0], "stop": {"index": 0, "color": "#00ff00"}});
+        s.execute("paint.editGradient", &params).unwrap();
+        let target = node(&s, gradient);
+        let Some(Paint::Gradient(edited)) = target.proxy_paint_only(false, None) else { panic!("expected an edited gradient") };
+        assert_eq!(edited.gradient.stops[0].color.to_hex(), "#00ff00", "text {text}");
+        assert_eq!(&s.last_gradient, edited.as_ref(), "text {text}");
+        assert_eq!(s.last_solid, last_solid, "text {text}");
+    }
+}
+
 /// `skipFreeform` leaves out the characters with a freeform gradient, in a selected range and in whole type.
 #[test]
 fn skip_freeform_leaves_out_characters_with_a_freeform_gradient() {
@@ -760,6 +810,9 @@ fn skip_freeform_leaves_out_characters_with_a_freeform_gradient() {
             s.execute("paint.editGradient", &json!({"ids": [t.0], "kind": "freeform"})).unwrap();
         } else {
             select_characters(&mut s, t, 0, 2);
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(text) = &mut doc.node_mut(t).unwrap().kind else { panic!("not text") };
+            text.cached_bounds = None;
         }
         let (doc, steps, last, default) = (s.doc().unwrap().doc.clone(), undo_steps(&s), s.last_gradient.clone(), s.paint.fill.clone());
         params["stops"] = json!([{"offset": 0, "color": "#112233"}, {"offset": 1, "color": "#445566"}]);

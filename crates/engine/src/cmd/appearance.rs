@@ -1156,8 +1156,8 @@ fn edit_items_writing_then(
     edit_item_targets(s, &targets, cmd, label, fill, writes, f, after)
 }
 
-/// The item [`edit_items`] changes in each of `ids`, `None` where it leaves the object out, or its error for an item
-/// that is not there.
+/// Match the item to each object, using `None` for skipped objects. Checks the listed anchor
+/// and aligned design reference. [`edit_item_targets`] checks explicit indices on each object.
 pub(crate) fn item_targets(
     s: &Session,
     ids: &[NodeId],

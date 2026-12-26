@@ -135,6 +135,27 @@ impl Session {
             .collect()
     }
 
+    /// Each selected type path's freeform gradient in document coordinates.
+    pub fn proxy_type_path_freeforms(&self, stroke: bool) -> Vec<(NodeId, Option<Freeform>)> {
+        let Some(st) = self.active().filter(|st| st.selection.is_type_paths()) else { return vec![] };
+        let row = if self.tool_id() == "gradient" {
+            self.proxy_source(stroke).map(|(_, item)| item)
+        } else {
+            let params = json!({});
+            super::typepath::gradient_targets(self, &params)
+                .ok()
+                .and_then(|ids| super::typepath::item(self, &params, &ids, !stroke, "paint.freeform.get").ok())
+        };
+        st.selection
+            .objects
+            .iter()
+            .map(|&id| {
+                let freeform = row.and_then(|item| st.doc.node(id).and_then(super::typepath::shape_of)?.proxy_freeform(stroke, item));
+                (id, freeform.map(|(f, _)| f))
+            })
+            .collect()
+    }
+
     fn frame_freeform_proxy(&self, stroke: bool) -> Option<(Node, Option<usize>)> {
         if self.tool_id() == "gradient" {
             let (frame, item) = self.proxy_source(stroke)?;

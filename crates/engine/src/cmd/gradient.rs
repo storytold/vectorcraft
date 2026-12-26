@@ -518,20 +518,20 @@ impl Session {
     /// A character selection reads the selected ranges, including Select All across threaded
     /// frames. A caret keeps whole-object scope.
     pub fn gradient_fill_paints(&self) -> Result<(Paint, GradientEditPaints)> {
-        if let Some(out) = self.character_edit_paints(false)? {
+        if let Some((id, start, end)) = super::textedit::selected_range(self)
+            && start != end
+        {
+            let story = super::textedit::editing_story(self);
+            let ranges = if story.is_empty() { vec![(id, start, end)] } else { story.into_iter().map(|id| (id, 0, usize::MAX)).collect() };
+            let out = self.character_edit_paints(false, ranges)?;
             let first = out.iter().flat_map(|target| &target.paints).next().cloned().unwrap_or(Paint::None);
             return Ok((first, GradientEditPaints(out)));
         }
         Ok((self.proxy_paints().0, self.gradient_edit_paints(false)?))
     }
 
-    /// The fills (or strokes) of the characters selected with the Type tool, by type object, in
-    /// document coordinates. None without selected characters.
-    fn character_edit_paints(&self, stroke: bool) -> Result<Option<Vec<EditedPaint>>> {
-        let ranges = character_ranges(self);
-        if ranges.is_empty() {
-            return Ok(None);
-        }
+    /// The fills (or strokes) of the given text ranges, by type object, in document coordinates.
+    fn character_edit_paints(&self, stroke: bool, ranges: Vec<(NodeId, usize, usize)>) -> Result<Vec<EditedPaint>> {
         let doc = &self.doc()?.doc;
         let mut out = Vec::with_capacity(ranges.len());
         for (id, start, end) in ranges {
@@ -549,7 +549,7 @@ impl Session {
             });
             out.push(EditedPaint { id, item: None, paints });
         }
-        Ok(Some(out))
+        Ok(out)
     }
 
     /// Snapshot the paints a gradient edit without explicit targets would write, by object and
@@ -561,8 +561,9 @@ impl Session {
         if super::paint::for_tool(self, &p, stroke) {
             return Ok(GradientEditPaints(Vec::new()));
         }
-        if let Some(out) = self.character_edit_paints(stroke)? {
-            return Ok(GradientEditPaints(out));
+        let ranges = character_ranges(self);
+        if !ranges.is_empty() {
+            return Ok(GradientEditPaints(self.character_edit_paints(stroke, ranges)?));
         }
         let doc = &self.doc()?.doc;
         let paths = super::typepath::gradient_targets(self, &p)?;
@@ -1464,7 +1465,9 @@ pub(super) fn edit_characters(
             if done? {
                 targets.push(id);
             }
-            super::typecmd::refresh_bounds(t);
+            if matches!(before.node(id).map(|n| &n.kind), Some(NodeKind::Text(old)) if old.runs != t.runs) {
+                super::typecmd::refresh_bounds(t);
+            }
         }
         let mut labels = super::graph::capture_label_changes(&before, d, &whole, false, None);
         // An edit of one stop or point can leave the paint out, so it is kept only when it changed the label.
@@ -1676,9 +1679,12 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             if left_out(cur, Some(b))? {
                 return Ok(false);
             }
-            *cur = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
+            let next = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
                 .map_err(|e| bad(C, e))?;
-            shown.get_or_insert_with(|| cur.clone());
+            if !stop_edit || next != *cur {
+                shown.get_or_insert_with(|| next.clone());
+            }
+            *cur = next;
             Ok(true)
         })?;
         // The gradient of the first characters edited is the last one used.
@@ -1743,6 +1749,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         let shapes: std::collections::BTreeMap<_, _> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
         let mut skipped = vec![];
+        let mut first_changed_frame = None;
         let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
             let Some(&index) = rows.get(&id) else { return Ok(()) };
             let painted = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
@@ -1766,8 +1773,11 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             let old = ap.paint_at(index, !stroke).unwrap_or(&Paint::None);
             let np =
                 apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref(), true).map_err(|e| bad(C, e))?;
-            if stop_edit && np == *old {
-                return Ok(());
+            if stop_edit {
+                if np == *old {
+                    return Ok(());
+                }
+                first_changed_frame.get_or_insert(id);
             }
             ap.set_paint_at(index, !stroke, np);
             if let Some(m) = mode
@@ -1780,7 +1790,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         let type_paths: Vec<NodeId> = type_paths.into_iter().filter(|id| rows.contains_key(id) && !skipped.contains(id)).collect();
         // With every frame left out, the defaults and the remembered paint stay as they are too.
         if !type_paths.is_empty() && (!stop_edit || changed > 0) {
-            if let Some(shown) = type_paths.first().and_then(|id| {
+            let shown_id = if stop_edit { first_changed_frame.as_ref() } else { type_paths.first() };
+            if let Some(shown) = shown_id.and_then(|id| {
                 let index = *rows.get(id)?;
                 let n = super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?;
                 Some(super::paint::proxy_paint(&n, stroke, index))
@@ -1839,9 +1850,8 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let freeform = str_param(p, "kind").and_then(GradientKind::parse) == Some(GradientKind::Freeform);
     let shown_at = targets.iter().find_map(|(id, row)| Some((*id, (*row)?)));
-    let mut stop_changed = false;
-    // With `skipFreeform`, the first gradient edited on the characters of the first object, whose first run can be left out.
-    let mut first_run = None;
+    // Remember the first changed stop, or the first kept run of the first object with skipFreeform.
+    let mut first_paint = None;
     // The objects returned: with a design's art, those with a row equal to the art's.
     let edited = super::appearance::edit_items_at(s, &targets, C, "Gradient", !stroke, |n, index| {
         if index.is_none()
@@ -1855,10 +1865,10 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let next = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
                     .map_err(|e| bad(C, e))?;
-                stop_changed |= stop_edit && next != *cur;
+                let changed_stop = stop_edit && next != *cur;
                 *cur = next;
-                if skip_freeform && first_run.is_none() && shown_at.is_some_and(|(id, _)| id == n.id) {
-                    first_run = Some(cur.clone());
+                if first_paint.is_none() && (changed_stop || (!stop_edit && skip_freeform && shown_at.is_some_and(|(id, _)| id == n.id))) {
+                    first_paint = Some(cur.clone());
                 }
             }
             return Ok(());
@@ -1872,11 +1882,15 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let old = n.appearance.paint_at(index, !stroke).unwrap_or(&Paint::None);
         let np = apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref(), true).map_err(|e| bad(C, e))?;
-        if stop_edit && np == *old {
-            return Ok(());
+        if stop_edit {
+            if np == *old {
+                return Ok(());
+            }
+            if first_paint.is_none() {
+                first_paint = Some(np.clone());
+            }
         }
         n.appearance.set_paint_at(index, !stroke, np);
-        stop_changed |= stop_edit;
         if let Some(m) = mode
             && let Some(st) = n.appearance.stroke_at_mut(index)
         {
@@ -1885,7 +1899,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let answer = json!({"ids": edited.iter().map(|i| i.0).collect::<Vec<_>>()});
-    if stop_targets_art && !stop_changed {
+    if stop_targets_art && first_paint.is_none() {
         return Ok(answer);
     }
     if let Some(m) = mode
@@ -1894,9 +1908,9 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.edit_new_art_stroke(|st| st.gradient_mode = m);
     }
-    // The last gradient is the one the first object now shows (the defaults' without objects).
+    // Otherwise, remember the first object's paint, or the default without objects.
     let shown = match shown_at {
-        _ if first_run.is_some() => first_run,
+        _ if first_paint.is_some() => first_paint,
         Some((id, item)) => {
             s.doc()?.doc.node(id).map(|n| super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, C).ok().flatten()))
         }
@@ -2251,13 +2265,14 @@ mod tests {
         s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
         s.execute("text.thread.create", &json!({})).unwrap();
         let red = Paint::solid(Color::rgb8(200, 20, 30));
+        let blue = Paint::solid(Color::rgb8(30, 20, 200));
         for empty_first in [false, true] {
             s.edit("Text fixture", |doc, _| {
                 for (id, empty) in [(a, empty_first), (b, !empty_first)] {
                     let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text frame") };
                     text.runs.truncate(1);
                     text.runs[0].text = if empty { "" } else { "AB" }.into();
-                    text.runs[0].style.fill = red.clone();
+                    text.runs[0].style.fill = if empty { blue.clone() } else { red.clone() };
                 }
                 Ok(())
             })
@@ -2266,17 +2281,16 @@ mod tests {
             s.set_tool_option("textSelection", &json!({"id": if empty_first { b } else { a }, "start": 0, "end": 1}));
             s.set_tool_option("selectAll", &json!({"story": [a, b], "editing": if empty_first { b } else { a }}));
             let (first, paints) = s.gradient_fill_paints().unwrap();
-            assert_eq!(first, red, "an empty first frame supplies its actual fill");
-            assert!(paints.all_paints_match(|p| p == &red), "an empty frame retains its fill in either story position");
+            assert_eq!(first, if empty_first { blue.clone() } else { red.clone() }, "the first frame supplies its actual fill");
+            assert!(paints.all_paints_match(|p| p == &red || p == &blue), "each frame retains its fill");
+            let empty = NodeId(if empty_first { a } else { b });
+            assert_eq!(paints.0.iter().find(|target| target.id == empty).unwrap().paints.as_slice(), std::slice::from_ref(&blue));
+            let color = first.color().unwrap();
             let ramp = s.gradient_from_fill_color(&first).unwrap();
             s.execute("paint.setFill", &json!({"gradient": vectorcraft_tools::params::gradient_params(&ramp)})).unwrap();
             for id in [a, b] {
                 let NodeKind::Text(text) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text frame") };
-                assert!(
-                    text.runs
-                        .iter()
-                        .all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == Color::rgb8(200, 20, 30)))
-                );
+                assert!(text.runs.iter().all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == color)));
             }
         }
     }
