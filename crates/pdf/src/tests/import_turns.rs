@@ -10,8 +10,10 @@ use crate::*;
 /// The page entries of a PDF-compatible `.ai`.
 const AI: &str = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
 
-/// A square of 30 points in red, blue or green, its left edge at `x`, in the group `/MC0` or `/MC1`, or
-/// outside them.
+/// The font `/F1` of the pages.
+const FONT: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+/// A square of 30 points in red, blue or green, its left edge at `x`, in `group` ([`in_group`]).
 fn square(group: &str, color: char, x: i32) -> String {
     let rgb = match color {
         'r' => "1 0 0",
@@ -21,7 +23,7 @@ fn square(group: &str, color: char, x: i32) -> String {
     in_group(group, &format!("{rgb} rg {x} 10 30 30 re f"))
 }
 
-/// `content` in the group `/MC0` or `/MC1`, or outside them.
+/// `content` in the group `/MC0`, `/MC1` or `/MC2`, or outside them for "".
 fn in_group(group: &str, content: &str) -> String {
     match group {
         "" => format!("{content} "),
@@ -29,14 +31,14 @@ fn in_group(group: &str, content: &str) -> String {
     }
 }
 
-/// A file of pages with these contents, 200 points wide, whose groups "A" (`/MC0`), "B" (`/MC1`) and "C",
-/// which paints nothing, the catalog lists with the default configuration `config`. There `{0}` to `{2}`
+/// A file of pages with these contents, 200 points wide, whose groups "A" (`/MC0`), "B" (`/MC1`) and "C"
+/// (`/MC2`) the catalog lists with the default configuration `config`. There `{0}` to `{2}`
 /// stand for the groups. `entries`: more entries of the pages.
 fn file(contents: &[&str], config: &str, entries: &str) -> Vec<u8> {
     let refs = [0, 1, 2].map(|i| format!("{} 0 R", first_extra(contents.len()) + i));
     let config = refs.iter().enumerate().fold(config.to_string(), |s, (i, r)| s.replace(&format!("{{{i}}}"), r));
     let page = |content: &&str| PdfPage {
-        resources: format!("/Properties << /MC0 {} /MC1 {} >>", refs[0], refs[1]),
+        resources: format!("/Properties << /MC0 {} /MC1 {} /MC2 {} >> {FONT}", refs[0], refs[1], refs[2]),
         entries: entries.into(),
         ..PdfPage::new(200.0, 100.0, content)
     };
@@ -119,6 +121,32 @@ fn layers_stack_in_the_order_that_overlapping_art_needs() {
     }
 }
 
+/// Where shown layers restack, the art of a hidden layer keeps its order too, so that it is right once
+/// the layer is shown. Where no order does that for all art, the shown layers alone decide, without a
+/// warning, and so they do past the limit on the boxes compared.
+#[test]
+fn a_hidden_layer_keeps_its_order_where_the_shown_ones_allow() {
+    let below = [square("MC0", 'r', 20), square("MC2", 'b', 0), square("MC1", 'b', 70)].concat();
+    let shown = square("MC0", 'g', 90);
+    let over_hidden = [shown.clone(), square("MC0", 'r', 25)].concat();
+    for (over, limit, order) in [
+        (&shown, 1000, vec!["B b", "A r", "A g", "C b"]),
+        (&over_hidden, 1000, vec!["C b", "B b", "A r", "A g", "A r"]),
+        // Enough for the one pair of boxes that overlap in the shown layers, not for the two in all.
+        (&shown, 20, vec!["C b", "B b", "A r", "A g"]),
+    ] {
+        let content = format!("{below}{over}");
+        let bytes = file(&[&content], "/OFF [{2}]", "");
+        let old = crate::import::TEST_MAX_COMPARISONS.replace(limit);
+        let r = crate::import::read(&bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_COMPARISONS.set(old);
+        let r = r.unwrap();
+        let (art, notes) = drawn(&r);
+        assert_eq!(art, order, "{limit}: {content}");
+        assert_eq!(notes.len(), 0, "{limit}: {notes:?}");
+    }
+}
+
 /// Art outside the groups that a page paints below and above a layer: its layer stays below, and the
 /// warning names it.
 #[test]
@@ -129,6 +157,46 @@ fn art_outside_the_layers_below_and_above_one_warns() {
     assert_eq!(art, ["Page 1 r", "Page 1 g", "A b"]);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].ends_with(" `Page 1`, `A`"), "{notes:?}");
+}
+
+/// Invisible text over a layer, as a scanned page's recognized text, paints nothing: the layers stay as
+/// the page marks them, without a warning. Visible text there restacks them or warns.
+#[test]
+fn invisible_text_over_a_layer_does_not_count_as_overlapping() {
+    let marked = ["Page 1 r", "A b"];
+    for (x, mode, order, warned) in [(20, 3, marked, 0), (0, 3, marked, 0), (20, 0, marked, 1), (0, 0, ["A b", "Page 1 r"], 0)] {
+        let text = format!("BT 0 0 0 rg /F1 10 Tf {mode} Tr 45 20 Td (Scan) Tj ET");
+        let content = [square("", 'r', x), square("MC0", 'b', 40), text].concat();
+        let r = open(&file(&[&content], "", ""));
+        let mut texts = 0;
+        r.document.walk(|n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        assert_eq!(texts, 1, "{content}: the text is type");
+        let (art, notes) = drawn(&r);
+        assert_eq!(art, order, "{content}");
+        assert_eq!(notes.len(), warned, "{content}: {notes:?}");
+    }
+}
+
+/// An object that a page paints and the import leaves out, the white page of a `.ai` or art beside the
+/// page of a file with several, doesn't count in the turns of its layer: the art over the other layer
+/// is still told from the art below it.
+#[test]
+fn objects_left_out_of_a_page_do_not_shift_its_turns() {
+    let page = "1 1 1 rg 0 0 200 100 re f ".to_string();
+    let white = [page, square("", 'r', 10), square("MC0", 'b', 30), square("", 'g', 50)].concat();
+    let beside = [square("MC0", 'r', 260), square("MC0", 'r', 10), square("MC1", 'b', 30), square("MC0", 'g', 50)].concat();
+    for (contents, entries, order, layers) in [
+        (vec![white.as_str()], AI, ["Page 1 r", "Page 1 g", "A b"], " `Page 1`, `A`"),
+        (vec![beside.as_str(), ""], "", ["A r", "A g", "B b"], " `A`, `B`"),
+    ] {
+        let r = open(&file(&contents, "", entries));
+        let below = r.document.layers.iter().find(|l| l.name.as_deref().is_some_and(|n| order[0].starts_with(n)));
+        assert_eq!(below.and_then(|l| l.children()).map(|c| c.len()), Some(2), "{layers}: one object is left out");
+        let (art, notes) = drawn(&r);
+        assert_eq!(art, order, "{layers}");
+        assert_eq!(notes.len(), 1, "{layers}: {notes:?}");
+        assert!(notes[0].ends_with(layers), "{layers}: {notes:?}");
+    }
 }
 
 /// A sublayer goes between the art of its layer that is below it and above it, and sublayers of one layer

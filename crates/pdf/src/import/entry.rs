@@ -249,14 +249,7 @@ fn merge_order(order: &mut Vec<usize>, known: &mut HashSet<usize>, page: &[usize
 }
 
 /// The layer of group `g`, in `color`: its art and sublayers. `None` for a group that isn't read.
-fn group_layer(
-    b: &mut Builder<'_>,
-    g: usize,
-    ocgs: &Ocgs,
-    nesting: &Nesting,
-    art: &mut GroupArt,
-    color: LayerColor,
-) -> Option<Node> {
+fn group_layer(b: &mut Builder<'_>, g: usize, ocgs: &Ocgs, nesting: &Nesting, art: &mut GroupArt, color: LayerColor) -> Option<Node> {
     let ocg = ocgs.list.get(g)?;
     let mut l = Node::layer(b.id(), &ocg.name, color);
     (l.visible, l.locked) = (ocg.on, ocg.locked);
