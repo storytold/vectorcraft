@@ -3,7 +3,7 @@
 //! never written back.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hasher as _};
 use std::rc::Rc;
@@ -397,7 +397,7 @@ impl Builder {
         for run in &text.runs {
             match &run.shape {
                 Some(shape) => runs.extend(self.shape_run(run, shape)),
-                None => runs.push(TextRun::new(run.text.clone(), style_of(run))),
+                None => runs.push(TextRun::new(run.text.clone(), style_of(run, &mut self.doc.unresolved_fonts))),
             }
         }
         let first = runs.first()?;
@@ -417,7 +417,7 @@ impl Builder {
     /// `shape` as an inline graphic in the style of `run`: its baseline on the baseline of the text,
     /// at the size and with the room that the type size gives it.
     fn shape_run(&mut self, run: &fh::TextRun, shape: &Arc<fh::TextShape>) -> Option<TextRun> {
-        let mut style = style_of(run);
+        let mut style = style_of(run, &mut self.doc.unresolved_fonts);
         let Some((art, bounds)) = self.shape_symbol(shape, &style) else {
             self.art_lost += 1;
             self.warn("shapes in a line of text that could not be drawn were left out");
@@ -518,12 +518,16 @@ fn seat(art: &mut InlineArt, style: &CharStyle) {
 pub(super) fn seat_shapes(doc: &mut Document) {
     for layer in &mut doc.layers {
         crate::session::each_text_where(layer, &mut |text| text.runs.iter().any(|run| run.inline.is_some()), &mut |text| {
-            for run in &mut text.runs {
-                if let Some(art) = &mut run.inline {
-                    seat(art, &run.style);
-                }
-            }
+            text.runs.iter_mut().for_each(seat_shape);
         });
+    }
+}
+
+/// Put the shape that `run` of a FreeHand drawing holds, if any, back on the baseline after the run
+/// got another font.
+pub(crate) fn seat_shape(run: &mut TextRun) {
+    if let Some(art) = &mut run.inline {
+        seat(art, &run.style);
     }
 }
 
@@ -658,13 +662,26 @@ fn tiff_color_map_is_gray(file: &[u8]) -> Option<bool> {
     Some(reds == greens && greens == blues)
 }
 
-fn style_of(run: &fh::TextRun) -> CharStyle {
+/// The family and style of the font a FreeHand file names `name`, in the style `requested`.
+pub(crate) fn freehand_font(name: &str, requested: &str) -> (String, String) {
+    let fonts = vectorcraft_text::FontDb::global();
+    fonts.by_postscript_name(name).unwrap_or_else(|| fonts.canonical(name, requested))
+}
+
+/// The style of `run`. While its font can't be looked up among the installed fonts, it keeps the
+/// name the file gives it, noted in `unresolved` ([`Document::unresolved_fonts`]).
+fn style_of(run: &fh::TextRun, unresolved: &mut BTreeSet<(String, String)>) -> CharStyle {
     let mut style = CharStyle::default();
     if !run.font.is_empty() {
-        let fonts = vectorcraft_text::FontDb::global();
         // FreeHand stores the family name for this face. Its upright style is Light.
         let requested_style = if run.font.eq_ignore_ascii_case("BookmanITC Lt BT") { "Light" } else { &style.font_style };
-        (style.font_family, style.font_style) = fonts.by_postscript_name(&run.font).unwrap_or_else(|| fonts.canonical(&run.font, requested_style));
+        (style.font_family, style.font_style) = if vectorcraft_text::FontDb::global().answers_without_installed() {
+            let name = (run.font.clone(), requested_style.to_string());
+            unresolved.insert(name.clone());
+            name
+        } else {
+            freehand_font(&run.font, requested_style)
+        };
     }
     if run.size.is_finite() && run.size > 0.0 {
         style.size = run.size;
@@ -779,6 +796,38 @@ mod tests {
                 let next = laid.glyphs.iter().find(|g| g.run == 1).expect("the letter");
                 assert!((next.xf.translation().x - 36.0).abs() < 1e-6, "{:?}", next.xf);
             }
+        }
+    }
+
+    /// The state of a drawing opened before the installed fonts were read: its type has the name the
+    /// file gives the font, and its shapes stand where another font puts them. `measured`: whether the
+    /// shapes have their bounds, which they do not in a recovered document.
+    #[test]
+    fn shapes_in_text_are_on_the_baseline_once_the_font_is_found() {
+        use crate::session::each_text_where;
+        use vectorcraft_freehand::synth::{ShapeDamage, shapes_in_text_of};
+
+        const MONO: &str = "JetBrainsMono-Regular";
+        for measured in [true, false] {
+            let (mut doc, _) = import(&shapes_in_text_of(MONO, 9, false, ShapeDamage::None)).unwrap();
+            doc.unresolved_fonts.insert((MONO.into(), "Regular".into()));
+            each_text_where(&mut doc.layers[0], &mut |_| true, &mut |text| {
+                for run in &mut text.runs {
+                    (run.style.font_family, run.style.font_style) = (MONO.into(), "Regular".into());
+                    if let Some(art) = &mut run.inline {
+                        art.baseline_shift += 3.0;
+                        art.bounds = art.bounds.filter(|_| measured);
+                    }
+                }
+            });
+            assert!(crate::Session::resolve_fonts_if_read(&mut doc));
+            let mut bottoms = Vec::new();
+            each_text_where(&mut doc.layers[0], &mut |_| true, &mut |text| {
+                assert_eq!(text.runs[0].style.font_family, "JetBrains Mono");
+                let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+                bottoms.extend(laid.inlines.iter().map(|art| text.xf.transform_rect_bbox(art.bounds).y1));
+            });
+            assert!(bottoms.len() == 2 && bottoms.iter().all(|y| (y - 116.0).abs() < 0.01), "{measured}: {bottoms:?}");
         }
     }
 

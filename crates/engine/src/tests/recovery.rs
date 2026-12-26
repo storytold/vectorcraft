@@ -12,6 +12,94 @@ use crate::*;
 
 include!("support/recovery.rs");
 
+/// A copy written before the installed fonts had been read has the names its file gave the fonts.
+#[test]
+fn a_restored_copy_looks_up_the_font_names_still_as_its_file_gave_them() {
+    const AS_IN_THE_FILE: &str = "SourceSans3-Regular";
+    let (family, _) = vectorcraft_text::FontDb::global().by_postscript_name(AS_IN_THE_FILE).expect("the bundled font");
+    let (mut s, store) = session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let style = vectorcraft_doc::CharStyle { font_family: AS_IN_THE_FILE.into(), ..Default::default() };
+    let unresolved = json!([[AS_IN_THE_FILE, style.font_style]]);
+    let (layer, id) = (doc.layers[0].id, doc.alloc_id());
+    let text = vectorcraft_doc::TextObject::point((20.0, 60.0).into(), "Words", style);
+    doc.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(text)))).unwrap();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let details = store.list().unwrap().into_iter().find(|name| name.ends_with(".json")).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_slice(&store.read(&details).unwrap()).unwrap();
+    meta["unresolved_fonts"] = unresolved;
+    store.write(&details, &serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(s.execute("file.recovery.restore", &json!({})).unwrap()), 1);
+    let doc = &s.doc().unwrap().doc;
+    let Some(vectorcraft_doc::NodeKind::Text(text)) = doc.node(id).map(|n| &n.kind) else { panic!("the type is restored") };
+    assert_eq!(text.runs[0].style.font_family, family);
+    assert!(doc.unresolved_fonts.is_empty());
+}
+
+/// A copy the fonts change under while it is restored is not marked as laid out in the new ones, so
+/// it is laid out again.
+#[test]
+fn a_copy_the_fonts_change_under_as_it_is_restored_is_laid_out_again() {
+    use crate::cmd::fonts::{fonts_changed, generation};
+
+    /// The fonts change each time a copy is written to it.
+    struct FontsChange(Arc<MemoryStore>);
+
+    impl RecoveryStore for FontsChange {
+        fn list(&self) -> std::result::Result<Vec<String>, String> {
+            self.0.list()
+        }
+        fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+            self.0.read(name)
+        }
+        fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
+            fonts_changed();
+            self.0.write(name, bytes)
+        }
+        fn remove(&self, name: &str) -> std::result::Result<(), String> {
+            self.0.remove(name)
+        }
+        fn location(&self) -> String {
+            self.0.location()
+        }
+        fn lock(&self, area: &str) -> std::result::Result<cmd::recovery::Lock, String> {
+            self.0.lock(area)
+        }
+    }
+
+    let (mut s, store) = session();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let mut s = Session::new();
+    s.recovery.set_store(Arc::new(FontsChange(store)));
+    // Not through `execute`, which lays the document out again right after the command.
+    assert_eq!(restored(crate::cmd::recovery::restore(&mut s, &json!({})).unwrap()), 1);
+    assert_ne!(s.doc().unwrap().doc.type_measured.get(), generation());
+}
+
+/// A copy made before the installed fonts had been read is laid out again as it is restored: the
+/// Repeater backdrops in it may have been sampled from type in other fonts.
+#[test]
+fn a_copy_made_before_the_installed_fonts_were_read_is_laid_out_again() {
+    let (mut s, store) = session();
+    s.execute("file.recovery.save", &json!({})).unwrap();
+    drop(s);
+    let details = store.list().unwrap().into_iter().find(|name| name.ends_with(".json")).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_slice(&store.read(&details).unwrap()).unwrap();
+    assert!(meta.get("before_installed_fonts").is_none(), "the fonts had been read, or it has no type");
+    meta["before_installed_fonts"] = json!(true);
+    store.write(&details, &serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let mut s = relaunch(&store);
+    assert_eq!(restored(crate::cmd::recovery::restore(&mut s, &json!({})).unwrap()), 1);
+    assert_eq!(s.doc().unwrap().doc.type_measured.get(), u64::MAX, "measured in no fonts there are now");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().doc.type_measured.get(), u64::MAX, "laid out by the next command");
+}
+
 /// A removal that finds the copy missing because a file is on the way to it (how Windows reports a
 /// file in the way) names that file. A copy that is just not there still counts as removed.
 #[test]
