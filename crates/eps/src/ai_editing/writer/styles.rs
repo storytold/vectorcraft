@@ -133,10 +133,78 @@ fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool) -> Styled
     out
 }
 
-/// The type of `nodes`, a copy of a symbol's art, that may be written with an art style
-/// ([`styled_objects`]), by id. Type that baking would change is left out, because its drawn look
-/// isn't baked, and so is type whose id other objects there have, as the pieces that 9-slice guides
-/// cut it into do.
+/// The type in each of `doc`'s symbols' art that baking changes, by symbol name and id, as it is before
+/// baking: the type that may be written with an art style ([`styled_objects`]) and whose id no other
+/// object of the art has. Type that is a clipping path, or in one, is left out, because baking makes it
+/// the path that clips, and so is type with a color adjustment and inline graphics, whose images it
+/// adds to the document.
+pub(in crate::ai_editing) fn unbaked_type(doc: &Document) -> BTreeMap<String, StyledMap> {
+    let of = |art: &Arc<Node>| {
+        let mut types = styled_in(std::slice::from_ref(art), is_type, false);
+        types.retain(|_, n| {
+            let inline = type_of(n).is_some_and(|t| t.runs.iter().any(|r| r.inline.is_some()));
+            vectorcraft_effects::needs_bake(n) && !(inline && vectorcraft_effects::has_adjustment(n))
+        });
+        if types.is_empty() {
+            return types;
+        }
+        let times = id_counts(art);
+        let mut clipping = HashSet::new();
+        art.walk(&mut |n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|c| c.first())
+            {
+                clip.walk(&mut |n| {
+                    clipping.insert(n.id);
+                });
+            }
+        });
+        types.retain(|id, _| times.get(id) == Some(&1) && !clipping.contains(id));
+        types
+    };
+    doc.symbols.iter().map(|s| (s.name.clone(), of(&s.art))).filter(|(_, types)| !types.is_empty()).collect()
+}
+
+/// How many objects of `art` have each id, those of opacity masks' art aside.
+fn id_counts(art: &Node) -> HashMap<NodeId, usize> {
+    let mut times: HashMap<NodeId, usize> = HashMap::new();
+    art.walk(&mut |n| *times.entry(n.id).or_default() += 1);
+    times
+}
+
+/// `n` with what `new` gives for it, or else for the objects in its layers and groups, in their place;
+/// `None` when nothing changes.
+fn with_objects(n: &Arc<Node>, new: &mut dyn FnMut(&Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+    if let Some(made) = new(n) {
+        return Some(made);
+    }
+    let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
+    let made: Vec<Option<Arc<Node>>> = children.iter().map(|c| with_objects(c, new)).collect();
+    if made.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut out = (**n).clone();
+    for (c, made) in out.children_mut()?.iter_mut().zip(made) {
+        if let Some(made) = made {
+            *c = made;
+        }
+    }
+    Some(Arc::new(out))
+}
+
+/// Give the objects of `n` that have the id `from` the id `to`.
+fn change_id(n: &mut Node, from: NodeId, to: NodeId) {
+    if n.id == from {
+        n.id = to;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        change_id(Arc::make_mut(c), from, to);
+    }
+}
+
+/// The type of `nodes`, art that baking made of a symbol instance or an envelope's contents, that may
+/// be written with an art style ([`styled_objects`]), by id. Type that baking would change is left out,
+/// because its drawn look isn't baked, and so is type whose id other objects there have.
 pub(super) fn styled_copies(nodes: &[Arc<Node>]) -> StyledMap {
     let mut out = styled_in(nodes, is_type, false);
     out.retain(|_, n| !vectorcraft_effects::needs_bake(n));
@@ -1604,6 +1672,7 @@ impl Writer<'_> {
                 (Some(name), Some(typed)) => Some(self.styled_object(n, orig, name, Some(typed), self.copies_left)),
                 _ => None,
             };
+            self.note_definition_type(orig.id, styling == Some(Styling::Written));
             if styling != Some(Styling::Written) {
                 self.texts_back(before, definitions);
             }
@@ -1674,14 +1743,112 @@ impl Writer<'_> {
         }
     }
 
-    /// Write `art`, the art of a symbol as an instance places it, one level deeper than the instance:
-    /// when the instance is `on_layers` ([`Self::on_live_layers`]), its type keeps its art styles.
-    pub(super) fn instance_art(&mut self, art: Node, on_layers: bool) {
+    /// The art `art` of the document's symbol `symbol` with the type that baking changed as it was before
+    /// ([`Self::unbaked_type`]), and how many objects baking made of that type.
+    pub(super) fn unbaked_art(&mut self, symbol: &str, art: &Arc<Node>) -> (Arc<Node>, u64) {
+        let Some(types) = self.unbaked_type.get(symbol) else { return (art.clone(), 0) };
+        if let Some(known) = self.unbaked_symbols.get(symbol) {
+            return known.clone();
+        }
+        let mut baked = 0_u64;
+        let unbaked = with_objects(art, &mut |n| {
+            let before = types.get(&n.id)?;
+            baked = baked.saturating_add(n.count() as u64);
+            Some(before.clone())
+        });
+        let made = (unbaked.unwrap_or_else(|| art.clone()), baked);
+        self.unbaked_symbols.insert(symbol.to_string(), made.clone());
+        made
+    }
+
+    /// The art of symbol `symbol`, `art`, that an instance written as its art places, and how many more
+    /// objects its type may be written as. On the layers ([`Self::on_live_layers`]) it is the art before
+    /// baking changed its type ([`Self::unbaked_art`]): that type is baked where the instance puts it
+    /// ([`Self::placed_type`]), as the canvas draws it. An instance cut by 9-slice guides (`sliced`) can
+    /// have the type in each of its nine cells.
+    pub(super) fn instance_source(&mut self, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Arc<Node>, u64) {
+        if !self.on_live_layers() {
+            return (art.clone(), 0);
+        }
+        let (art, baked) = self.unbaked_art(symbol, art);
+        (art, baked.saturating_mul(if sliced { 9 } else { 1 }))
+    }
+
+    /// `art`, the art of a symbol as an instance places it, ready for [`Self::instance_art`]: when the
+    /// instance is `on_layers` ([`Self::on_live_layers`]), its type is as baking leaves it there, and the
+    /// type that may be written with an art style ([`styled_objects`]) comes with it, by id, as it is
+    /// before baking. Type whose id other objects of the art have, as the pieces that 9-slice guides cut
+    /// it into do, gets an id of its own, but for the frames of a thread, which have no style here.
+    pub(super) fn placed_type(&mut self, art: Node, on_layers: bool) -> (Arc<Node>, StyledMap) {
         let art = Arc::new(art);
-        let lent = if on_layers { styled_copies(std::slice::from_ref(&art)) } else { StyledMap::new() };
+        if !on_layers || !holds_type(&art) {
+            return (art, StyledMap::new());
+        }
+        let times = id_counts(&art);
+        let shared = |id: NodeId| times.get(&id).is_some_and(|t| *t > 1);
+        // The ids that the pieces had, by their own.
+        let mut from = HashMap::new();
+        let art = with_objects(&art, &mut |n| {
+            if !is_type(n) || !shared(n.id) || !candidate(n, false) || self.thread_of(n.id).is_some() {
+                return None;
+            }
+            let mut own = (**n).clone();
+            own.id = self.scratch_doc().alloc_id();
+            from.insert(own.id, n.id);
+            Some(Arc::new(own))
+        })
+        .unwrap_or(art);
+        let mut lent = styled_in(std::slice::from_ref(&art), is_type, false);
+        lent.retain(|id, _| !shared(*id));
+        let baked = with_objects(&art, &mut |n| {
+            if !is_type(n) || !vectorcraft_effects::needs_bake(n) {
+                return None;
+            }
+            // Random effects draw by the id that the type has in the symbol.
+            let mut source = (**n).clone();
+            source.id = from.get(&n.id).copied().unwrap_or(n.id);
+            let Some(mut baked) = self.baked_type(&source) else {
+                lent.remove(&n.id);
+                return None;
+            };
+            change_id(&mut baked, source.id, n.id);
+            let baked = Arc::new(baked);
+            // No style holds a color adjustment. Type that baking only recolors keeps its style in its
+            // new colors.
+            if vectorcraft_effects::has_adjustment(n) && is_type(&baked) && lent.remove(&n.id).is_some() {
+                lent.extend(styled_copies(std::slice::from_ref(&baked)));
+            }
+            Some(baked)
+        });
+        (baked.unwrap_or(art), lent)
+    }
+
+    /// The type of the symbol being defined was `written` with an art style as object `id`, when it is
+    /// type of its own in the symbol's art ([`Self::in_symbols_own_art`]).
+    fn note_definition_type(&mut self, id: NodeId, written: bool) {
+        if written && self.in_symbols_own_art() {
+            self.definition_type.insert(id);
+        }
+    }
+
+    /// Symbol `symbol` of art `art` is defined with the objects `typed` written as type with an art
+    /// style. Those whose id another object of the art has too are left out.
+    pub(super) fn keep_definition_type(&mut self, symbol: &str, art: &Arc<Node>, mut typed: HashSet<NodeId>) {
+        if typed.is_empty() {
+            return;
+        }
+        let times = id_counts(&self.unbaked_art(symbol, art).0);
+        typed.retain(|id| times.get(id) == Some(&1));
+        self.symbol_type.insert(symbol.to_string(), typed);
+    }
+
+    /// Write `art`, the art of a symbol as an instance places it, one level deeper than the instance:
+    /// when the instance is `on_layers` ([`Self::on_live_layers`]), its type in `lent` keeps its art
+    /// styles ([`Self::placed_type`]).
+    pub(super) fn instance_art(&mut self, art: &Node, lent: StyledMap, on_layers: bool) {
         let lent = self.lend_styles(lent);
         let around = std::mem::replace(&mut self.instance_nest, on_layers.then_some(self.nest));
-        self.node(&art);
+        self.node(art);
         self.instance_nest = around;
         self.styles_back(lent);
     }

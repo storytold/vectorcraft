@@ -214,7 +214,7 @@ private editing data. VectorCraft:
   are written in VectorCraft's own entries, which VectorCraft reads back and other apps leave out; writing the
   changes gives a warning, and writing the dynamic type alone does not. The changes name the symbol's parts by
   their place, so they are reproduced only where the editing copy keeps the symbol's parts as they are: fill and
-  stroke changes to type, which the copy holds as outlines, are not reproduced (opacity and blend changes are), and
+  stroke changes to type that the copy holds as outlines are not reproduced (opacity and blend changes are), and
   when the copy leaves out an earlier part, such as an empty path, a change applies to a different part or to none. When an instance's
   changes together take more than 1 MiB, none of them is written, without a warning. Paths, compound paths and groups with live effects keep them as art styles: the drawn look, the object
   itself and the style it names, for fills and strokes in solid colors and at most one gradient fill (a stroke
@@ -411,8 +411,8 @@ private editing data. VectorCraft:
   type on a path, threads whose frames differ in orientation, type and stories past the sizes VectorCraft's reader reads, and
   type with inline graphics, ruby or gradient paint, type painted
   with a pattern that isn't written as a pattern, type with fills, strokes or effects of its own that
-  is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has geometry
-  effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
+  is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has
+  effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns,
   brushes, dashes aligned to corners and Warps among them) or that has attributes the text document leaves out (underlines and a painted
   type path among them), every frame of a thread with such a frame, other patterns, other clipping objects and other live
   objects (placed documents included) are written as plain filled and stroked paths, and gradients without stops, with more
@@ -445,8 +445,8 @@ private editing data. VectorCraft:
   one with a brush on a stroke or one with dashes fitted to corners, it is written as outlines. A dynamic symbol's
   instance is written as its art when it changes the fill or stroke of a part written as several paths, of a part with a
   stroke written as its outline, of a part with a gradient written as a gradient mesh or as pieces of its stroke or of type with
-  a fill, stroke or effect on the type object itself, when it gives unstroked type a stroke that isn't 1 pt wide at the size the
-  symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
+  a fill, stroke or effect on the type object itself that the symbol's definition holds as outlines, when it gives
+  unstroked type a stroke that isn't 1 pt wide at the size the symbol is written at, or when it changes anything of a part whose one shown fill or stroke has an opacity or a blending mode of
   its own, anything in a clipping group whose clipping path's fills are paths of their own, or a clipping path whose
   strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a

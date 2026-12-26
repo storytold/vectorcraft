@@ -32,7 +32,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, with_copy_room, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
-use vectorcraft_effects::{BakedCopies, written_anchors};
+use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
 use super::texts::TextMark;
@@ -757,6 +757,35 @@ impl Writer<'_> {
         if copies.left_out {
             self.leave_out(true);
         }
+    }
+
+    /// Type `n`, as an instance on the layers places it, as baking leaves it; `None` when baking doesn't
+    /// change it. The copies that its Transforms make count as made. When they don't fit in the room for
+    /// copies, the type is baked without them, with a warning, and the whole room counts as made. Type
+    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]).
+    pub(super) fn baked_type(&mut self, n: &Node) -> Option<Node> {
+        let room = if self.uncopied_type.contains(&n.id) { 0 } else { self.copied_anchor_room().min(self.made_room()) };
+        let doc = self.scratch_doc();
+        let (baked, copies) = with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
+        self.made_anchors = self.made_anchors.saturating_add(made);
+        if copies.left_out {
+            // The type itself is written, so the copy of art it is in lacks nothing.
+            self.uncopied_type.insert(n.id);
+            self.warn(OBJECT_LIMIT);
+        }
+        baked
+    }
+
+    /// A copy of the document without its layers, in which art is baked and from which copies of objects
+    /// take ids that no object of the document has.
+    pub(super) fn scratch_doc(&mut self) -> &mut Document {
+        let doc = self.doc;
+        self.scratch.get_or_insert_with(|| {
+            let mut copy = doc.clone();
+            copy.layers.clear();
+            copy
+        })
     }
 
     /// What `expand` makes of a live object, of which `art` is the art, and the anchors that the copies

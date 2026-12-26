@@ -56,7 +56,9 @@ pub(super) use meshes::{MESH_RECORDS, MESHES, REGIONS_CUT};
 #[cfg(test)]
 pub(super) use on_path::ON_PATH;
 pub(super) use on_path::unbaked_on_path;
-pub(super) use styles::{LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_layer_type, styled_objects};
+pub(super) use styles::{
+    LARGE_CANVAS_STYLES, StyledMap, applied_groups, style_links, styled_definitions, styled_layer_type, styled_objects, unbaked_type,
+};
 #[cfg(test)]
 pub(super) use styles::{OUTLINES_READ, PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, TYPE_STYLES_TRIED, WARPED_IMAGES, same_appearance};
 pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
@@ -96,7 +98,7 @@ pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in
 pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written as one color in the editing data for other apps";
 pub(super) const PATTERN_NESTED: &str = "patterns nested more than 4 deep, or 8 deep in symbols, live objects and pattern tiles together, are written as one color in the editing data for other apps";
-pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has geometry effects in an instance written as its symbol's art or effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "threaded type in opacity masks and type there with attributes the editing data doesn't hold, type in the opacity masks of symbols' art, type in pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), type painted with a pattern that can't be written as a pattern, type with inline graphics, ruby or gradient paint, and type with fills, strokes or effects of the object's own that is in perspective, a blend or an opacity mask, that is threaded or in an instance's art in a graph, that has effects, gradients or patterns in an envelope, or whose fills, strokes or effects an art style doesn't hold (gradients, patterns, brushes, dashes aligned to corners and Warps among them), or that has attributes the editing data leaves out (underlines and a painted type path among them), is written as its outlines in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
@@ -591,6 +593,22 @@ pub(super) struct Writer<'a> {
     /// a definition's art with its own as [`Self::styled`].
     pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
     pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
+    /// The type in each symbol's art that baking changed, as it was before, by the symbol's name
+    /// ([`styles::unbaked_type`]).
+    pub(super) unbaked_type: BTreeMap<String, styles::StyledMap>,
+    /// The art of the symbols in [`Self::unbaked_type`] with that type, and how many objects baking made
+    /// of it ([`Self::unbaked_art`]). It is kept because [`Self::symbol_omissions`] names its groups by
+    /// their address.
+    unbaked_symbols: HashMap<String, (Arc<Node>, u64)>,
+    /// The type written with an art style so far in the definition being written
+    /// ([`Self::note_definition_type`]), and that of each definition by its symbol's name.
+    definition_type: HashSet<NodeId>,
+    symbol_type: HashMap<String, HashSet<NodeId>>,
+    /// The type of symbols' art whose Transforms' copies didn't fit in an instance's art, by its id in
+    /// the symbol ([`Self::baked_type`]).
+    uncopied_type: HashSet<NodeId>,
+    /// The document that [`Self::scratch_doc`] makes.
+    scratch: Option<Document>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -816,6 +834,12 @@ impl<'a> Writer<'a> {
             instance_entries: None,
             styled: HashMap::new(),
             symbol_styled: BTreeMap::new(),
+            unbaked_type: BTreeMap::new(),
+            unbaked_symbols: HashMap::new(),
+            definition_type: HashSet::new(),
+            symbol_type: HashMap::new(),
+            uncopied_type: HashSet::new(),
+            scratch: None,
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),
@@ -1571,13 +1595,14 @@ impl<'a> Writer<'a> {
                 {
                     #[cfg(test)]
                     INSTANCES_PLACED.with(|c| c.set(c.get() + 1));
-                    // Stained by the instance's fill, as the canvas draws it.
-                    let stained = vectorcraft_brush::instance_art(&sym.art, n);
                     // Through the symbol's 9-slice guides when it has them, as the canvas draws it;
                     // placing through them needs room for the most objects it can make, and the
-                    // objects it makes count.
+                    // objects it makes count. So do those that baking makes of its type afterwards.
                     let map = doc.symbol_slice_map(symbol, *xf);
-                    let most = map.map_or(stained.count() as u64, |m| m.most_placed(&stained, doc));
+                    let (source, type_objects) = self.instance_source(symbol, &sym.art, map.is_some());
+                    // Stained by the instance's fill, as the canvas draws it.
+                    let stained = vectorcraft_brush::instance_art(&source, n);
+                    let most = map.map_or(stained.count() as u64, |m| m.most_placed(&stained, doc)).saturating_add(type_objects);
                     let placed = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
                         let art = match map {
                             Some(m) => m.place(&stained, doc),
@@ -1588,19 +1613,20 @@ impl<'a> Writer<'a> {
                             }
                         };
                         let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
-                        (art, count)
+                        (art, count.saturating_add(type_objects))
                     });
                     if let Some(mut art) = placed {
                         art.visible = true;
                         art.locked = false;
                         art.name = None;
                         let on_layers = self.on_live_layers();
+                        let (art, lent) = self.placed_type(art, on_layers);
                         self.nest += 1;
                         self.drawn += 1;
                         self.copied += 1;
                         let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                         let copy = self.copy_start();
-                        self.instance_art(art, on_layers);
+                        self.instance_art(&art, lent, on_layers);
                         self.copy_whole(copy);
                         self.expanded_mask_art = expanded_mask_art;
                         self.copied -= 1;

@@ -554,6 +554,7 @@ fn export_held_inner(
     let mut styled = writer::styled_objects(doc);
     let mut large_type = if scale == 1.0 { writer::StyledMap::new() } else { writer::styled_layer_type(doc) };
     let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let mut unbaked_type = writer::unbaked_type(doc);
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -566,7 +567,8 @@ fn export_held_inner(
     // with art styles too. The copies they make have the room that the writer has for copies.
     let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
         let mask_images = if scale == 1.0 {
-            bake_styled_masks(doc, std::iter::once(&mut styled).chain(symbol_styled.values_mut()).chain(pattern_styled.values_mut()))
+            let in_symbols = symbol_styled.values_mut().chain(unbaked_type.values_mut());
+            bake_styled_masks(doc, std::iter::once(&mut styled).chain(in_symbols).chain(pattern_styled.values_mut()))
         } else {
             bake_styled_masks(doc, std::iter::once(&mut large_type))
         };
@@ -580,11 +582,13 @@ fn export_held_inner(
     if let Some((_, copies)) = &apart {
         use read_symbols::Tree;
         let on_layers = styled.values_mut().chain(large_type.values_mut()).map(|n| (Tree::Layers, n));
-        let in_symbols = symbol_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
+        let symbol_objects = symbol_styled.iter_mut().chain(unbaked_type.iter_mut());
+        let in_symbols = symbol_objects.flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Symbol(name), n)));
         let in_patterns = pattern_styled.iter_mut().flat_map(|(name, m)| m.values_mut().map(move |n| (Tree::Pattern(name), n)));
         let kept = on_layers.chain(in_symbols).chain(in_patterns);
         let left_out = read_symbols::join(baked.get_or_insert_with(|| doc.clone()), &drawn, copies, kept);
         symbol_styled.retain(|name, _| !left_out.contains(name));
+        unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
     }
     let links = writer::style_links(&unbaked);
@@ -655,6 +659,7 @@ fn export_held_inner(
         w.applied_groups = applied_groups;
         w.styled = styled.clone();
         (w.symbol_styled, w.pattern_styled) = (symbol_styled, pattern_styled);
+        w.unbaked_type = unbaked_type;
         w.panel_styles();
     } else {
         // The type on the layers is among the objects in `styled`.

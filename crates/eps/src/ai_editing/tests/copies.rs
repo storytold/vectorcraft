@@ -1970,6 +1970,40 @@ fn tiles_of_type_are_soon_not_laid_out() {
     assert!((1..=20).contains(&cut) && left_out, "{cut} tiles laid out, left out: {left_out}");
 }
 
+/// Type whose Transform makes more copies than fit is written without them, with the warning, in each
+/// instance written as its symbol's art, and the art beside it and the instances after it are written.
+#[test]
+fn type_whose_copies_do_not_fit_leaves_the_rest_of_the_instances_art_in_place() {
+    let mut doc = Document::new(400.0, 100.0);
+    let mut copied = type_of(&mut doc, 12.0, "Hi");
+    copied.appearance.effects = vec![fx("distort.transform", serde_json::json!({"moveH": 1.0, "copies": 100}))];
+    let beside = square(&mut doc, Rect::new(0.0, 20.0, 10.0, 30.0), SKY);
+    let art = group(&mut doc, vec![copied, beside], false);
+    add_symbol(&mut doc, "Copied", art);
+    let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), SKY);
+    add_symbol(&mut doc, "Plain", plain);
+    for (symbol, at) in [("Copied", 0.0), ("Copied", 100.0), ("Copied", 200.0), ("Plain", 300.0)] {
+        let n = isolated(&mut doc, symbol, at);
+        put(&mut doc, n);
+    }
+    let out = with_copied_anchors(1000, || export_ai_editing(&doc, &opts()).unwrap());
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let held: Vec<usize> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let mut all = vec![];
+            paths(std::slice::from_ref(n), &mut all);
+            all.len()
+        })
+        .collect();
+    assert_eq!(held.len(), 4, "{held:?}");
+    assert!(held[0] > 1 && held[1] == held[0] && held[2] == held[0], "the type and the square beside it: {held:?}");
+    assert_eq!(held[3], 1, "{held:?}");
+}
+
 /// The pieces of a brush made of type count by their text: with room for one byte, no more than two of
 /// 8 bytes are made for five strokes on a large canvas, where each is written as its pieces alone.
 #[test]
