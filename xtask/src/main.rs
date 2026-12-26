@@ -11,6 +11,7 @@ mod cache_units;
 mod cursors;
 mod doc_tests;
 mod font_folder;
+mod gate_groups;
 mod grant_sites;
 mod ico;
 mod layers;
@@ -30,6 +31,8 @@ mod web_fonts;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+
+use gate_groups::Selection;
 
 const USAGE: &str = "\
 usage: cargo xtask <command>
@@ -59,6 +62,12 @@ commands:
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, ui-commands --check, layers, wasm (stops at first failure)
+  ci group <group> [build | tests | clean]
+                  build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
+                  as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
+                  `build` only builds the tests, and `tests` runs them after that; with
+                  CRAFT_CACHE_UNITS set, appends Cargo's JSON messages for the build to that file,
+                  and `clean` deletes the integration test executables the cache does not keep
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
@@ -73,8 +82,9 @@ commands:
                   when $GATE_TESTS is none, or is some and the pull request touches no fonts code
   ci checks       the ci steps other than the tests, the doctests, the i18n report,
                   no-bundled-fonts-tests and font-folder-tests
-  shards          list the crates each shard tests; fails when a member is in no shard or in two,
-                  or builds with other features in its shard than in the whole workspace
+  shards          list the crates each shard and each group tests; fails when a member is in no
+                  shard or group or in two, or builds with other features there than in the whole
+                  workspace, and when ci.yml does not run every group
   corpus [--download | --affinity | --scripts]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite,
                   --affinity the pinned public Affinity documents into corpus/affinity, --scripts
@@ -139,13 +149,14 @@ fn main() -> ExitCode {
         Some("pdf-deps") => pdf_deps::run(&root()),
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
+        Some("ci") if rest.first() == Some(&"group") => cmd_ci_group(&rest[1..]),
         Some("ci") if rest.first() == Some(&"shard") => cmd_ci_shard(),
         Some("ci") if rest.first() == Some(&"archive") => cmd_ci_archive(),
         Some("ci") if rest.first() == Some(&"doctests") => cmd_ci_doctests(),
         Some("ci") if rest.first() == Some(&"font-tests") => cmd_ci_font_tests(),
         Some("ci") if rest.first() == Some(&"checks") => cmd_ci_checks(),
         Some("ci") => cmd_ci(),
-        Some("shards") => shards::run().map(drop),
+        Some("shards") => shards::run().and_then(|_| gate_groups::run()),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
@@ -440,7 +451,7 @@ fn gate_shards(what: &str) -> Result<usize, String> {
     let count = gate_number(what, "GATE_SHARDS")?;
     if count != shards::GROUPS.len() {
         return Err(format!(
-            "ci {what}: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/ci.yml)",
+            "ci {what}: GATE_SHARDS is {count}, and xtask/src/shards.rs has {} shards (test-shards in .github/workflows/windows-tests.yml)",
             shards::GROUPS.len()
         ));
     }
@@ -565,6 +576,100 @@ fn cmd_ci_archive() -> Result<(), String> {
     }
     cache_units::drop_units(&integration);
     Ok(())
+}
+
+/// `cargo xtask ci group <group> [build | tests | clean]`: a test job of ci.yml, for one group of
+/// xtask/src/gate_groups.rs. `build` runs the checks of [`gate_groups::check`] and builds the group's
+/// tests ([`group_build`]), with its units recorded as `ci archive` records them. `tests` runs what
+/// was built, the i18n report for the interface, and the doctests, each even when the one before it
+/// fails. They select the packages and targets of the build, so they find every unit fresh. Without
+/// a word the command does both. `clean` deletes the integration test executables that `build` left
+/// out of the record, for the job that saves the cache; it is a command of its own, so that it also
+/// runs after a timeout has stopped `tests`.
+fn cmd_ci_group(args: &[&str]) -> Result<(), String> {
+    let (group, build, tests) = match *args {
+        [group] => (group, true, true),
+        [group, "build"] => (group, true, false),
+        [group, "tests"] => (group, false, true),
+        [group, "clean"] => {
+            gate_groups::assigned(group)?;
+            cache_units::drop_kept_units();
+            return Ok(());
+        }
+        _ => return Err(format!("`ci group {}` is not a command: it takes a group, then `build`, `tests` or `clean`", args.join(" "))),
+    };
+    let what = format!("ci group {group}");
+    if !has_nextest() {
+        return Err(format!("{what}: cargo-nextest is not installed"));
+    }
+    let crates = if build { gate_groups::check(group)? } else { gate_groups::assigned(group)? };
+    let meta = metadata()?;
+    let selection = group_selection(crates, &selection_skip(), &meta, &what)?;
+    eprintln!("{what}: the tests of {}", shards::names(selection.crates()));
+    if build {
+        cache_units::record_xtask()?;
+        let lock = rustc_lock::lock_folder()?;
+        let built = group_build(&selection, lock.path()).and_then(|(c, what)| cache_units::run_split(c, &what));
+        drop(lock);
+        cache_units::keep_units(&built?)?;
+    }
+    if !tests {
+        return Ok(());
+    }
+    let ran = nextest_tests(&|sub: &str| group_nextest(sub, &selection), &selection.shown(), None);
+    let report = group_i18n_report(&selection).map_or(Ok(()), |(c, what)| run(c, &what));
+    let doctests = group_doctests(&selection, &members_without_library(&meta)).map_or(Ok(()), |(c, what)| run(c, &what));
+    ran.and(report).and(doctests)
+}
+
+/// What `ci group` builds and runs of a group's `crates`: those that are not in `skip` ([`selected`]),
+/// with the desktop app selected beside them ([`Selection::with_app`]). `skip` can also name crates of
+/// other groups, which are left out of the comparison; `meta` is `cargo metadata`'s output.
+fn group_selection(crates: Vec<shards::Member>, skip: &[String], meta: &serde_json::Value, what: &str) -> Result<Selection, String> {
+    let members = shards::members(meta)?;
+    let elsewhere = |s: &String| members.iter().any(|m| &m.name == s) && !crates.iter().any(|m| &m.name == s);
+    let own: Vec<String> = skip.iter().filter(|s| !elsewhere(s)).cloned().collect();
+    Selection::with_app(selected(crates, &own, what), meta)
+}
+
+/// The `cargo test --no-run` command that builds the tests of `selection`, with its compiles going
+/// through [`rustc_lock`] and its lock files in the folder `lock`; and its description.
+fn group_build(selection: &Selection, lock: &Path) -> Result<(Command, String), String> {
+    let mut c = archive_cargo();
+    c.arg("test").args(selection.packages()).args(selection.targets()).arg("--no-run");
+    rustc_lock::locked(&mut c, lock)?;
+    Ok((c, format!("cargo test --no-run {}", selection.shown())))
+}
+
+/// `cargo nextest <sub>` over what [`group_build`] built for `selection`.
+fn group_nextest(sub: &str, selection: &Selection) -> Command {
+    let mut c = archive_cargo();
+    c.args(["nextest", sub]).args(selection.packages()).args(selection.targets());
+    c
+}
+
+/// The command that prints the i18n report ([`cmd_i18n_report`]) from the build of `selection`, and
+/// its description; `None` when `selection` does not test vectorcraft-ui-egui.
+fn group_i18n_report(selection: &Selection) -> Option<(Command, String)> {
+    const REPORT: [&str; 3] = ["--no-capture", "-E", "package(=vectorcraft-ui-egui) & test(=i18n::tests::untranslated_report)"];
+    if !selection.crates().iter().any(|m| m.name == "vectorcraft-ui-egui") {
+        return None;
+    }
+    let mut c = group_nextest("run", selection);
+    c.args(REPORT);
+    Some((c, format!("cargo nextest run {} {} {} '{}'", selection.shown(), REPORT[0], REPORT[1], REPORT[2])))
+}
+
+/// The `cargo test --doc` command over the packages of `selection`, and its description; `None` when
+/// none of its crates has a library, as [`archive_doctests`] does.
+fn group_doctests(selection: &Selection, without_library: &[String]) -> Option<(Command, String)> {
+    let crates = selection.crates();
+    if crates.iter().all(|m| without_library.contains(&m.id)) {
+        return None;
+    }
+    let mut c = archive_cargo();
+    c.arg("test").args(selection.packages()).arg("--doc");
+    Some((c, format!("cargo test --doc ({} crates: {})", crates.len(), shards::names(crates))))
 }
 
 /// The workspace members whose tests a pull request's test selection leaves out: the gate's
@@ -842,7 +947,7 @@ fn touches_fonts(files: &[String], lines: &[String]) -> bool {
 }
 
 /// `cargo xtask ci checks`: every `ci` step other than [`TEST_STEPS`] and [`FONT_TEST_STEPS`], for
-/// the shared gate's `lint` leg.
+/// ci.yml's `lint` job.
 fn cmd_ci_checks() -> Result<(), String> {
     run_steps(&checks_steps())
 }
@@ -1225,25 +1330,39 @@ mod tests {
     /// Only the `cdylib` crate `plugin` enables `shared`'s `plug` feature. Omitting either `app` or
     /// `plugin` from the doctest command changes `shared`'s features and forces a rebuild.
     fn doctest_workspace() -> (tempfile::TempDir, serde_json::Value) {
-        let dir = tempfile::Builder::new().prefix("xtask-ci-doctests-").tempdir().unwrap();
+        workspace(
+            &[
+                ("shared", "[features]\nextra = []\nplug = []\n"),
+                ("lib", "[dependencies]\nshared = { path = \"../shared\" }\n"),
+                ("app", "[dependencies]\nlib = { path = \"../lib\" }\nshared = { path = \"../shared\", features = [\"extra\"] }\n"),
+                ("plugin", "[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nshared = { path = \"../shared\", features = [\"plug\"] }\n"),
+            ],
+            &[
+                ("shared/src/lib.rs", ""),
+                ("lib/src/lib.rs", "/// ```\n/// assert_eq!(lib::two(), 2);\n/// ```\npub fn two() -> u8 {\n    2\n}\n"),
+                ("app/src/main.rs", "fn main() {}\n"),
+                ("plugin/src/lib.rs", ""),
+            ],
+        )
+    }
+
+    /// A workspace of the crates `packages` (a name and the rest of its manifest) with the source
+    /// `files`, and its `cargo metadata`.
+    fn workspace(packages: &[(&str, &str)], files: &[(&str, &str)]) -> (tempfile::TempDir, serde_json::Value) {
+        let dir = tempfile::Builder::new().prefix("xtask-ci-workspace-").tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let file = dir.path().join(path);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, text).unwrap();
         };
-        let package = |name: &str, rest: &str| {
-            let manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}");
-            write(&format!("{name}/Cargo.toml"), &manifest);
-        };
-        write("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"shared\", \"lib\", \"app\", \"plugin\"]\n");
-        package("shared", "[features]\nextra = []\nplug = []\n");
-        package("lib", "[dependencies]\nshared = { path = \"../shared\" }\n");
-        package("app", "[dependencies]\nlib = { path = \"../lib\" }\nshared = { path = \"../shared\", features = [\"extra\"] }\n");
-        package("plugin", "[lib]\ncrate-type = [\"cdylib\"]\n[dependencies]\nshared = { path = \"../shared\", features = [\"plug\"] }\n");
-        write("shared/src/lib.rs", "");
-        write("lib/src/lib.rs", "/// ```\n/// assert_eq!(lib::two(), 2);\n/// ```\npub fn two() -> u8 {\n    2\n}\n");
-        write("app/src/main.rs", "fn main() {}\n");
-        write("plugin/src/lib.rs", "");
+        let names: Vec<&str> = packages.iter().map(|(name, _)| *name).collect();
+        write("Cargo.toml", &format!("[workspace]\nresolver = \"3\"\nmembers = {names:?}\n"));
+        for (name, rest) in packages {
+            write(&format!("{name}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}"));
+        }
+        for (path, text) in files {
+            write(path, text);
+        }
         let args = ["metadata", "--no-deps", "--format-version", "1"].map(String::from);
         let meta = serde_json::from_str(&cargo_stdout(dir.path(), &args)).unwrap();
         (dir, meta)
@@ -1293,6 +1412,92 @@ mod tests {
         assert!(compiled.is_empty(), "the doctests compile what the archive built again: {compiled:?}");
         assert!(["shared", "lib"].iter().all(|t| fresh.iter().any(|f| f == t)), "{fresh:?}");
         assert!(ran.contains("test result: ok. 1 passed"), "{ran}");
+    }
+
+    /// The gate's cache entry holds a build with the whole workspace's features. A group's build and
+    /// its doctests find it fresh, and build nothing of the app that the group selects for them.
+    #[test]
+    fn a_group_reuses_the_whole_workspace_s_build_and_does_not_build_the_app() {
+        let (dir, meta) = workspace(
+            &[
+                ("shared", "[features]\nextra = []\n"),
+                ("lib", "[dependencies]\nshared = { path = \"../shared\" }\n"),
+                // The real app also turns the features on in its dev-dependencies.
+                (
+                    "vectorcraft",
+                    "[dependencies]\nlib = { path = \"../lib\" }\n[dev-dependencies]\nshared = { path = \"../shared\", features = [\"extra\"] }\n",
+                ),
+            ],
+            &[
+                ("shared/src/lib.rs", ""),
+                ("lib/src/lib.rs", "/// ```\n/// assert_eq!(lib::two(), 2);\n/// ```\npub fn two() -> u8 {\n    2\n}\n"),
+                ("lib/tests/it.rs", ""),
+                ("vectorcraft/src/main.rs", "fn main() {}\n"),
+                ("vectorcraft/tests/app_it.rs", ""),
+            ],
+        );
+        let members = shards::members(&meta).unwrap();
+        // The arguments alone: the build's rustc wrapper is xtask itself, not this test binary.
+        let cargo_run = |c: &Command| {
+            let args = c.get_args().map(|a| a.to_string_lossy().into_owned()).chain(["--message-format".into(), "json".into()]).collect::<Vec<_>>();
+            cargo_stdout(dir.path(), &args)
+        };
+        let build = |selection: &Selection| {
+            let (c, _) = group_build(selection, Path::new("/tmp/rustc-locks")).unwrap();
+            compiled_and_fresh(&cargo_run(&c))
+        };
+        let (compiled, _) = build(&Selection::of(members.clone(), Targets::All.args()));
+        assert!(compiled.iter().any(|t| t == "app_it"), "{compiled:?}");
+        // The app is tested elsewhere, and a pull request's selection can name it.
+        let crates: Vec<_> = members.into_iter().filter(|m| m.name != "vectorcraft").collect();
+        let group = group_selection(crates.clone(), &["vectorcraft".into(), "shared".into()], &meta, "test").unwrap();
+        assert_eq!(shards::names(group.crates()), "lib");
+        let (compiled, fresh) = build(&group);
+        assert!(compiled.is_empty(), "{compiled:?}");
+        assert!(fresh.iter().any(|t| t == "it") && !fresh.iter().any(|t| t == "vectorcraft" || t == "app_it"), "{fresh:?}");
+        let (doctests, _) = group_doctests(&group, &members_without_library(&meta)).unwrap();
+        let ran = cargo_run(&doctests);
+        assert!(compiled_and_fresh(&ran).0.is_empty() && ran.contains("test result: ok. 1 passed"), "{ran}");
+        // The same crate alone builds `shared` without the app's feature.
+        let (compiled, _) = build(&Selection::of(group.crates().to_vec(), Targets::All.args()));
+        assert!(compiled.iter().any(|t| t == "shared"), "{compiled:?}");
+        // A name that no member has leaves the whole group in.
+        let open = group_selection(crates, &["renamed".into(), "shared".into()], &meta, "test").unwrap();
+        assert_eq!(shards::names(open.crates()), "shared, lib");
+    }
+
+    #[test]
+    fn a_group_s_commands_select_what_its_build_built() {
+        let meta = metadata().unwrap();
+        let selection = |group: &str| group_selection(gate_groups::assigned(group).unwrap(), &[], &meta, "test").unwrap();
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let interface = selection("interface");
+        let lock = Path::new("/tmp/rustc-locks");
+        let (build, _) = group_build(&interface, lock).unwrap();
+        // Its compiles go through xtask, which keeps the memory they need together within the runner's.
+        let env = |key: &str| build.get_envs().find(|(k, _)| *k == key).and_then(|(_, v)| v);
+        assert_eq!(env(rustc_lock::LOCK_ENV), Some(lock.as_os_str()));
+        let built = args(&build);
+        let chosen = &built[1..built.len() - 1];
+        assert_eq!((built[0].as_str(), built[built.len() - 1].as_str()), ("test", "--no-run"));
+        let tests = group_nextest("run", &interface);
+        assert_eq!(&args(&tests)[2..], chosen);
+        let (report, _) = group_i18n_report(&interface).unwrap();
+        assert_eq!(&args(&report)[2..2 + chosen.len()], chosen);
+        let (doctests, _) = group_doctests(&interface, &members_without_library(&meta)).unwrap();
+        assert_eq!(args(&doctests)[1..], [interface.packages(), vec!["--doc".to_owned()]].concat());
+        // Another font setting would build the text crate, and everything above it, again.
+        let embeds = |c: &Command| c.get_envs().any(|(k, v)| k == font_folder::EMBED_VAR && v == Some(std::ffi::OsStr::new("1")));
+        assert!([&build, &tests, &report, &doctests].into_iter().all(embeds));
+        assert!(group_i18n_report(&selection("engine")).is_none());
+    }
+
+    #[test]
+    fn a_group_command_with_other_words_is_refused() {
+        let cases: [&[&str]; 3] = [&[], &["engine", "test"], &["engine", "build", "tests"]];
+        for args in cases {
+            assert!(cmd_ci_group(args).unwrap_err().contains("is not a command"), "{args:?}");
+        }
     }
 
     #[test]
@@ -1357,7 +1562,7 @@ mod tests {
         let (checks, fonts) = (names(checks_steps()), names(font_tests_steps()));
         assert_eq!(fonts, ["no-bundled-fonts-tests", "font-folder-tests"]);
         assert!(checks.contains(&"no-bundled-fonts"), "{checks:?}");
-        // The archives, the doctests, the lint leg and the font tests hold every step once.
+        // The groups' tests and doctests, the lint job and the font tests hold every step once.
         let mut split: Vec<&str> = TEST_STEPS.into_iter().chain(checks).chain(fonts).collect();
         let mut all = names(ci_steps());
         split.sort_unstable();
@@ -1374,22 +1579,17 @@ mod tests {
             let lines: Vec<&str> = workflow.lines().collect();
             let at = lines.iter().position(|l| *l == "  font-tests:").expect("ci.yml's font-tests job");
             let (gate, font_tests) = lines.split_at(at);
-            let has = |job: &[&str], line: &str| job.iter().any(|l| l.trim() == line);
-            for line in
-                ["archive-command: cargo xtask ci archive", "after-archive-command: cargo xtask ci doctests", "lint-command: cargo xtask ci checks"]
-            {
-                assert!(has(gate, line), "ci.yml's gate job: {line}");
-            }
-            assert!(has(font_tests, "command: cargo xtask ci font-tests"));
-            // A shard of this job would upload its result under the name of the gate's own shard 1.
-            assert!(!font_tests.iter().any(|l| l.contains("test-shards:")));
-            // With a turn of its own, a job could be canceled after the other job's turn had ended.
-            for job in [gate, font_tests] {
-                assert!(has(job, "needs: turn") && has(job, "main-ci-interval-minutes: 0"), "both jobs wait for the one `turn` job");
-            }
-            let fonts = |job: &[&str]| job.iter().find_map(|l| l.trim().strip_prefix("craft-fonts-ref: ").map(str::to_owned));
-            assert!(fonts(gate).is_some());
-            assert_eq!(fonts(gate), fonts(font_tests), "both jobs read the same craft-fonts commit");
+            let count = |job: &[&str], line: &str| job.iter().filter(|l| l.trim() == line).count();
+            assert_eq!((count(gate, "command: cargo xtask ci checks"), count(font_tests, "command: cargo xtask ci font-tests")), (1, 1));
+            // Every job that runs `cargo xtask ci` waits for the one `turn` job: the groups, `lint` and
+            // the font tests, whose own turn could be canceled after the others had started.
+            assert_eq!(count(gate, "needs: turn"), gate_groups::GATE_GROUPS.len() + 1);
+            assert_eq!((count(font_tests, "needs: turn"), count(font_tests, "main-ci-interval-minutes: 0")), (1, 1));
+            // The groups' steps, the lint job and the font tests.
+            let mut fonts: Vec<&str> = lines.iter().filter_map(|l| l.trim().strip_prefix("craft-fonts-ref: ")).collect();
+            assert_eq!(fonts.len(), 3);
+            fonts.dedup();
+            assert_eq!(fonts.len(), 1, "every job reads the same craft-fonts commit: {fonts:?}");
         }
     }
 
