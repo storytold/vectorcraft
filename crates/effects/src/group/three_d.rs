@@ -75,9 +75,40 @@ thread_local! {
         })
     };
 
+    /// How many members [`draw`] made 3D art for on this thread ([`counting_three_d_members`]).
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
     /// How many members the 3D art was built for.
     #[cfg(test)]
     pub(super) static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How the 3D effects of members are drawn at one moment. Two evaluations of the same members give the
+/// same shapes only when it is the same for both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct MembersArt {
+    paths_only: bool,
+    /// `None` where members keep their 3D effects ([`State::kept`]).
+    drawn: Option<DrawnArt>,
+}
+
+/// What the 3D art of members is made with, and how much of its limits is taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnArt {
+    beside: bool,
+    build: Build,
+    nodes: u64,
+    flat: u64,
+    /// Have dropped evaluations made too much for another try ([`limiting_dropped_work`])?
+    no_more_tries: bool,
+}
+
+impl MembersArt {
+    pub(super) fn now() -> Self {
+        let State { nodes, flat, kept, paths_only, beside, build, dropped, .. } = STATE.get();
+        let no_more_tries = dropped.is_some_and(|dropped| dropped.objects >= crate::SYMBOL_ART_MAX_NODES);
+        Self { paths_only, drawn: (!kept).then_some(DrawnArt { beside, build, nodes, flat, no_more_tries }) }
+    }
 }
 
 /// Run `f` with the state that `change` makes of the current one, and then put the current one back,
@@ -109,6 +140,14 @@ pub fn drawing_three_d_members<T>(draft: bool, f: impl FnOnce() -> T) -> T {
 /// [`drawing_three_d_members`] have their size and no pixels ([`crate::three_d_bounds_art_in`]).
 pub fn measuring_three_d_members<T>(f: impl FnOnce() -> T) -> T {
     with_state(|s| s.build = Build::Bounds, f)
+}
+
+/// Run `f`, which can evaluate groups or layers, and count the members whose 3D art those evaluations made,
+/// the art of dropped evaluations included.
+pub fn counting_three_d_members<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = MADE.get();
+    let out = f();
+    (out, MADE.get().wrapping_sub(before))
 }
 
 /// Run `f`, whose limits count the work ([`vectorcraft_doc::live::counts_work`]). A dropped evaluation
@@ -187,6 +226,26 @@ pub(super) fn under_effects<T>(effects: &[vectorcraft_doc::Effect], f: impl FnOn
     with_state(|s| s.paths_only |= crate::rendered::reshapes_paths_only(effects), f)
 }
 
+/// Run `f`, which draws objects taken out of the groups and layers around them. `faces` is whether the
+/// effects of those reshape paths and leave images unchanged ([`crate::rendered::reshapes_paths_only`]).
+pub(crate) fn taken_from_around<T>(faces: bool, f: impl FnOnce() -> T) -> T {
+    with_state(|s| s.paths_only = faces, f)
+}
+
+/// Is `n` drawn under effects that reshape paths and leave images unchanged, and do the objects in it
+/// keep their 3D effects past those ([`keeps_members_three_d`])?
+pub(crate) fn ends_paths_only(n: &Node) -> bool {
+    STATE.get().paths_only && keeps_members_three_d(n)
+}
+
+/// Do the objects in `n` keep their 3D effects past the geometry effects of the groups and layers around
+/// `n`? They do in a group or layer whose members' 3D art does not follow ([`reshapes_three_d_members`])
+/// and in a symbol instance that those effects leave live ([`crate::reshape::has_own_effects_art`]).
+pub fn keeps_members_three_d(n: &Node) -> bool {
+    let live = matches!(n.kind, NodeKind::SymbolInstance { .. }) && !crate::reshape::has_own_effects_art(n);
+    live || is_container(n) && !reshapes_three_d_members(n)
+}
+
 /// Start the count of the objects in 3D art again, unless a group or layer around is being evaluated.
 pub(super) fn start_count() {
     let state = STATE.get();
@@ -207,7 +266,7 @@ pub(super) fn note_members_left() {
 /// `n`? Not for an object other than a group or layer, a compound shape, a group or layer with a
 /// Pathfinder effect or a fill or stroke of its own that paints (they take the geometry of the
 /// members, not their faces), and one with crop marks, a Vector Halftone or a 3D effect of its own.
-pub(crate) fn reshapes_three_d_members(n: &Node) -> bool {
+pub fn reshapes_three_d_members(n: &Node) -> bool {
     is_container(n) && !n.is_compound_shape() && !has_pathfinder(n) && !has_own_paint(n) && !is_marked(n) && !has_three_d(n)
 }
 
@@ -298,6 +357,7 @@ fn draw(doc: &Document, n: &mut Node, faces: bool) -> Result<(), NoRoom> {
         BUILT.set(BUILT.get() + 1);
         let build = if faces { Build::Vector } else { state.build };
         if let Some(mut art) = with_state(|s| s.beside = false, || crate::rendered::three_d_art(Some(doc), n, build)) {
+            MADE.set(MADE.get().wrapping_add(1));
             let nodes = STATE.get().nodes.saturating_add(art.count_with_masks() as u64);
             let fits = nodes <= crate::SYMBOL_ART_MAX_NODES;
             STATE.set(State { nodes: if fits { nodes } else { u64::MAX }, ..STATE.get() });
@@ -464,7 +524,7 @@ pub(crate) fn with_three_d_members_drawn<T>(doc: Option<&Document>, n: &Node, ev
 
 /// Does `n`, a member with a 3D effect, draw its shaded faces for the effects of a group or layer around it
 /// in `doc`, which reshape paths and leave images unchanged?
-pub(crate) fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
+pub fn has_paths_only_effects_around(doc: &Document, n: &Node) -> bool {
     reshaped_around(doc, n, |p| crate::rendered::reshapes_paths_only(&p.appearance.effects))
 }
 
