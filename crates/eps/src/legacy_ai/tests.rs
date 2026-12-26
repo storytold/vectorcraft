@@ -713,6 +713,24 @@ fn picture(doc: &mut Document, r: Rect) -> Node {
     )
 }
 
+#[test]
+fn deeply_nested_symbol_art_is_left_out_with_a_warning() {
+    for (depth, left_out) in [(MAX_NEST, false), (MAX_NEST + 1, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut art = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+        for i in 0..depth {
+            let name = format!("S{i}");
+            doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
+            art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
+        }
+        doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
+        let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == DEEP_ART), left_out, "{:?}", out.warnings);
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert_eq!(text.matches("\nf\n").count(), usize::from(!left_out));
+    }
+}
+
 /// A distorted image as deep as the writer goes, the art of the innermost of 8 nested symbols, is
 /// written as one image at the placement nearest its corners, with a warning, not left out.
 #[test]
@@ -2225,6 +2243,25 @@ fn art_at_opacity_0_is_not_painted() {
     let text = String::from_utf8(write(&doc).bytes).unwrap();
     assert!(text.contains("1 0 0 Xa\n"), "the opaque square is painted: {text}");
     assert!(!text.contains("0 1 0 Xa") && !text.contains("0 1 0 XA"), "nothing at opacity 0 is painted: {text}");
+}
+
+/// The transparency of a layer with art to write gives the warning that an object's gives, and that
+/// of a layer without art, or at opacity 0, does not.
+#[test]
+fn the_transparency_of_a_layer_is_warned_about() {
+    let warned = |doc: &Document| write(doc).warnings.iter().any(|w| w == TRANSPARENCY);
+    let mut doc = Document::new(100.0, 100.0);
+    let layer = doc.layers[0].id;
+    Arc::make_mut(&mut doc.layers[0]).opacity = 0.5;
+    assert!(!warned(&doc), "nothing on the layer");
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    doc.insert(Some(layer), usize::MAX, square).unwrap();
+    assert!(warned(&doc), "opacity");
+    Arc::make_mut(&mut doc.layers[0]).opacity = 0.0;
+    assert!(!warned(&doc), "opacity 0");
+    let l = Arc::make_mut(&mut doc.layers[0]);
+    (l.opacity, l.blend) = (1.0, vectorcraft_color::BlendMode::Multiply);
+    assert!(warned(&doc), "blending mode");
 }
 
 /// A paint that isn't a color is written as a color, not black: a gradient as its stops' average

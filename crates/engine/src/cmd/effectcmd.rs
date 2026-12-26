@@ -1511,6 +1511,7 @@ struct OverBudget;
 /// What one Expand Appearance has left of [`MAX_RASTER_IMAGES`] and [`MAX_RASTER_PIXELS`], and the
 /// objects it left as they are because of those limits, a failed stroke outline, a pattern
 /// that could not be rendered, or a geometry effect that could not be applied in full.
+#[derive(Clone)]
 pub(crate) struct RasterBudget {
     images: u32,
     pixels: u64,

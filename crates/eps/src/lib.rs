@@ -65,7 +65,7 @@ pub use import::{
     import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, layered_ai_with_mismatch, page,
     page_widths_note,
 };
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
+pub use legacy_ai::{HiddenObjects, LIVE as LEGACY_AI_LIVE, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
 pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
 pub use print::{DataFormat, DeviceInk, PrintFonts, PrintJob, PrintPage, print};
 

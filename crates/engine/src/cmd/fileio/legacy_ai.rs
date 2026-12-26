@@ -6,10 +6,11 @@
 //! The format has one artboard: each chosen artboard (default all) is a file of its own, holding
 //! the art that touches it, named `{stem}-{artboard}.ai` beside the path when there are several.
 //! Appearances the format can't hold (several fills or strokes, effects, brushes) are expanded into
-//! objects. Transparency isn't flattened: flattening merges the art that overlaps transparent
-//! objects, across layers, into one flattened result, which empties the layers under them, and
-//! editable layers are what this format is saved for. Transparent objects are written opaque (a
-//! warning says so).
+//! objects, those in the art of symbols too, and a layer stays a layer when its own effects expand
+//! (Crop Marks are above its art, outside its clipping). Transparency isn't flattened: flattening
+//! merges the art that overlaps transparent objects, across layers, into one flattened result,
+//! which empties the layers under them, and editable layers are what this format is saved for.
+//! Transparent objects and layers are written opaque (a warning says so).
 //!
 //! Images are the exception (`transparentImages`): an image with see-through pixels, an enabled
 //! opacity mask, opacity or a blending mode written opaque is a box hiding the art under it
@@ -49,6 +50,8 @@ use vectorcraft_eps::{AiVersion, HiddenObjects};
 
 use super::super::{Affine, EngineError, NodeId, Result, bad};
 use super::{ArtboardPick, Encoded, Format};
+
+mod symbols;
 
 /// The versions `aiVersion` names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +174,10 @@ const FIDELITY: &str = "a legacy .ai (version 7) keeps layers, groups, compound 
 const FLATTENED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are flattened with the art under them into opaque images";
 const OMITTED: &str = "transparent images (see-through pixels, an enabled opacity mask, opacity or a blending mode) are left out";
 const SEPARATE: &str = "legacy .ai files have one artboard: each artboard is saved to a file of its own";
+const SYMBOLS_LEFT: &str = "some symbol instances are written without effects and without all the fills and strokes of their art: \
+    expanded they would hold more than 100,000 objects in all, they are more than 8 deep in one another, \
+    a random Transform effect stays in them, they are in a blend, repeat or other live object, \
+    or too much art was made and not used";
 
 pub(super) fn check_save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<()> {
     save_options(cmd, f, doc, p).map(drop)
@@ -214,7 +221,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let source = full.into_owned();
         // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
         let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
-        let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
+        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
         // The expanded art is where the effects drew it.
         if let Some(page) = d.artboards.first().map(|a| a.rect) {
             let drawn = super::save::DrawnBoxes::of(&d);
@@ -231,6 +238,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         }
         if raster.effects_left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
+        }
+        if symbols.left {
+            note(&mut enc.warnings, SYMBOLS_LEFT);
         }
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
@@ -255,6 +265,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let out = vectorcraft_eps::export_legacy_ai(&d, &o).map_err(|e| bad(cmd, e))?;
         for w in placed.iter().chain(&out.warnings) {
             note(&mut enc.warnings, w);
+        }
+        if symbols.any {
+            note(&mut enc.warnings, vectorcraft_eps::LEGACY_AI_LIVE);
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
@@ -317,11 +330,11 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
 /// Art that an appearance reads from symbols, graph designs, pattern tiles and mounted brush art is
 /// read without its template sublayers ([`Document::without_template_sublayers`]).
+/// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
-pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> super::super::effectcmd::RasterBudget {
+pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
     let brushes = vectorcraft_brush::library(d);
-    // The layers are expanded as they are held, so the instances that an appearance reads show their
-    // copies of the symbols first.
+    // Expand the layers first so their appearances can read the symbol instances they contain.
     let apart = match d.with_read_symbols_apart() {
         Cow::Owned(apart) => Some(apart),
         Cow::Borrowed(_) => None,
@@ -340,7 +353,7 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> sup
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut raster = super::super::effectcmd::RasterBudget::new();
     expand_around_templates(d, &layers, hidden, &brushes, &mut raster);
-    if let Some(held) = held {
+    if let Some(held) = &held {
         let mut templates = HashSet::new();
         for layer in &held.layers {
             layer.walk(&mut |n| {
@@ -352,6 +365,11 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> sup
         for layer in &mut d.layers {
             empty_guide_templates(layer, &templates);
         }
+    }
+    // The art of the symbols as the writer writes it.
+    let art = held.as_ref().map_or_else(|| d.symbols.clone(), |held| held.symbols.clone());
+    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster);
+    if let Some(held) = held {
         // The document keeps this art as it holds it, and the writer draws that of symbols and
         // pattern tiles so.
         for (symbol, was) in d.symbols.iter_mut().zip(held.symbols) {
@@ -367,7 +385,7 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> sup
             *art = was;
         }
     }
-    raster
+    (raster, placed)
 }
 
 /// Hide and empty the template layers in `n` that hold only guides, but for those in `held`. An
@@ -396,7 +414,7 @@ fn empty_guide_templates(n: &mut Arc<Node>, held: &HashSet<NodeId>) {
 /// Expand Appearance of the layers `ids` of `d`, listed in paint order. A layer's or group's own
 /// fills, strokes and effects are expanded without the template sublayers in it
 /// ([`Document::empty_template_sublayers`]). Those are then put back ([`put_back_templates`]) and
-/// expanded by themselves in the same way.
+/// expanded by themselves in the same way. A layer stays a layer ([`keep_layer`]).
 fn expand_around_templates(
     d: &mut Document,
     ids: &[NodeId],
@@ -428,11 +446,65 @@ fn expand_around_templates(
         });
     }
     for &id in ids {
+        let was = d.node(id).filter(|n| n.is_layer()).cloned();
         super::super::effectcmd::expand_node(d, id, brushes, &mut vec![], raster);
+        if let Some(was) = was {
+            keep_layer(d, was);
+        }
     }
     if let Some(held) = held {
         put_back_templates(d, &held, &templates, hidden);
         expand_around_templates(d, &templates, hidden, brushes, raster);
+    }
+}
+
+/// Make the object that expanding layer `was` put in its place a layer again, with the settings of
+/// `was` and with the name, state and transparency of that object. Crop Marks make a group of the
+/// layer and its marks: the layer then holds its own members, in a clipping group when it clips
+/// them, and the marks above. The members of another plain group, such as halftone dots or several
+/// layers, become the layer's, and any other object its one member.
+fn keep_layer(d: &mut Document, was: Node) {
+    let Some(mut now) = d.node(was.id).filter(|n| !n.is_layer()).cloned() else { return };
+    let mut layer = Node { kind: was.kind, appearance: Default::default(), ..now.clone() };
+    if layer.name.is_none() {
+        layer.name = was.name;
+    }
+    let bare = |n: &Node| n.appearance.items.is_empty() && n.appearance.effects.is_empty();
+    let plain = matches!(now.kind, NodeKind::Group { clip: false, .. }) && bare(&now);
+    let mut members = match now.children_mut().filter(|_| plain) {
+        Some(members) => std::mem::take(members),
+        None => {
+            now.id = d.alloc_id();
+            now.name = None;
+            (now.visible, now.locked) = (true, false);
+            (now.opacity, now.blend, now.isolate) = (1.0, BlendMode::Normal, false);
+            (now.knockout, now.knockout_shape) = Default::default();
+            now.extras_mut().mask = None;
+            vec![Arc::new(now)]
+        }
+    };
+    let whole = |n: &Node| n.is_layer() && n.visible && n.has_default_transparency() && bare(n);
+    if members.first().is_some_and(|n| whole(n)) && members.iter().filter(|n| n.is_layer()).count() == 1 {
+        let mut inner = Arc::unwrap_or_clone(members.remove(0));
+        let clips = inner.clips();
+        let mut art = inner.children_mut().map(std::mem::take).unwrap_or_default();
+        // Ruler guides stay above the art.
+        let guides = art.split_off(Node::guide_run_start(&art));
+        if clips {
+            let mut clipped = Node::group(inner.id, art);
+            clipped.set_clips(true);
+            art = vec![Arc::new(clipped)];
+        }
+        art.append(&mut members);
+        art.extend(guides);
+        members = art;
+    }
+    if let Some(children) = layer.children_mut() {
+        *children = members;
+    }
+    layer.set_clips(false);
+    if let Some(slot) = d.node_mut(was.id) {
+        *slot = layer;
     }
 }
 
@@ -1013,3 +1085,6 @@ fn note(warnings: &mut Vec<String>, w: &str) {
         warnings.push(w.to_string());
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -141,9 +141,12 @@ const STROKES: &str = "strokes a plain line can't draw (inside or outside the pa
 const TYPE_STROKES: &str = "strokes on the characters of stretched or sheared type that are too complex or too thin to outline are written as thick in every direction, and, where they still can't be outlined, as plain lines of one color, centered on the characters' edges and solid if their dash pattern is too complex";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
 const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
-const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
+/// The warning for symbols and live objects written as their art. A caller that puts the art of a
+/// symbol in the document before writing it gives the warning itself.
+pub const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
+const DEEP_ART: &str = "art more than 8 deep in symbols and live objects is left out";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
 const SERIES_PAINT: &str = "the fill and stroke kept for graph series that are drawn with a graph design are left out";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
