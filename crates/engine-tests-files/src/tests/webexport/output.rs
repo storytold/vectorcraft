@@ -544,6 +544,7 @@ fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
         // The first `</script>` ends the inner pair.
         ("<script><!--<script></script>\"→\"</script>", "script"),
         ("<svg><text><![CDATA[a < b →]]></text></svg>", "CDATA section"),
+        ("<![CDATA[a > <!-- → -->]]>", "CDATA section"),
     ] {
         let mut s = sliced(json!({"kind": "noImage", "text": text}));
         let e = refused(&mut s, json!({"encoding": "latin1"}));
@@ -557,6 +558,26 @@ fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
     let mut s = sliced(json!({"kind": "noImage", "text": "<script src=\"a>→.js\"></script>"}));
     let files = page_files(&mut s, json!({"encoding": "latin1"}));
     assert!(String::from_utf8_lossy(&files[0].1).contains("<script src=\"a>&#8594;.js\"></script>"));
+}
+
+/// A script or a style sheet in a comment is none: a Western page is written with it.
+#[test]
+fn a_western_page_takes_other_characters_in_a_slices_comment() {
+    for (text, written) in [
+        ("<!-- <style>p::before { content: \"→\" }</style> --><b>→</b>", "content: \"&#8594;\" }</style> --><b>&#8594;</b></div>"),
+        ("a<!--<script>'→'--!>b", "a<!--<script>'&#8594;'--!>b</div>"),
+        ("<style>p { color: red }</style><!-- <![CDATA[→]]> -->", "</style><!-- <![CDATA[&#8594;]]> --></div>"),
+    ] {
+        let mut s = sliced(json!({"kind": "noImage", "text": text}));
+        let files = page_files(&mut s, json!({"encoding": "latin1"}));
+        let html = String::from_utf8_lossy(&files[0].1);
+        assert!(html.contains(written), "{html}");
+    }
+    // These comments end before the element, or are text of another one.
+    for text in ["<!--><style>→</style> -->", "<textarea><!--</textarea><style>→</style> -->", "<p title=\"<!--\"><style>→</style> --></p>"] {
+        let mut s = sliced(json!({"kind": "noImage", "text": text}));
+        assert!(refused(&mut s, json!({"encoding": "latin1"})).contains("a slice's style has `→`"), "{text}");
+    }
 }
 
 /// A page without images is the one file of its export: it is written at the path given, whatever its extension.

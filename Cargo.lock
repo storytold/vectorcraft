@@ -2185,6 +2185,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-html"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=42439cfceb6a8278da61ec4f8c79baa960912d06#42439cfceb6a8278da61ec4f8c79baa960912d06"
+
+[[package]]
 name = "craft-http-url"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=42439cfceb6a8278da61ec4f8c79baa960912d06#42439cfceb6a8278da61ec4f8c79baa960912d06"
@@ -9669,6 +9674,7 @@ dependencies = [
  "craft-font-metrics",
  "craft-font-store",
  "craft-geom",
+ "craft-html",
  "craft-image-codecs",
  "craft-jxl",
  "craft-material-source",
