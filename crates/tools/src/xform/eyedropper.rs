@@ -67,9 +67,7 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{
-    HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, hits_without_own_effects, painted_stroke_hit,
-};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, own_effects_reshape, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObjectSample, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
@@ -484,7 +482,7 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         let Some(h) = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id)) else {
             return composite_sample(s, &front, None);
         };
-        let live = drawn_live(s, doc, &h.ancestry, p, opts);
+        let live = drawn_live(s, doc, &h.ancestry, opts);
         // Only the first source uses selection tolerance. Backdrops must paint the point,
         // even when the source was chosen in Outline view or on an outline-only layer.
         opts = HitOptions { tol: 0.0, outline: false, ignore_layer_preview: true, ..opts };
@@ -759,12 +757,12 @@ fn fill_covers(n: &Node, p: Point) -> bool {
     }
 }
 
-/// The outermost object in `ancestry`, a hit's path through `doc` at `p` with `opts`, of which the
-/// canvas draws evaluated art, not the objects it holds: a blend, an envelope (other than one whose
-/// contents are being edited), or a repeat, a mesh or a placed document that geometry effects of its own
-/// reshape. The flag tells whether such effects reshape the art `p` was hit in: not for a source that
+/// The outermost object in `ancestry`, a hit's path through `doc` with `opts`, of which the canvas
+/// draws evaluated art, not the objects it holds: a blend, an envelope (other than one whose contents
+/// are being edited), or a repeat, a mesh or a placed document that geometry effects of its own
+/// reshape. The flag tells whether such effects reshape the art that was hit: not for a source that
 /// isolation mode edits, nor for a placed document that is not read, whose effects draw nothing.
-fn drawn_live<'d>(s: &Sampler, doc: &'d Document, ancestry: &[NodeId], p: Point, opts: HitOptions) -> Option<(&'d Node, bool)> {
+fn drawn_live<'d>(s: &Sampler, doc: &'d Document, ancestry: &[NodeId], opts: HitOptions) -> Option<(&'d Node, bool)> {
     let depth = |id: NodeId| ancestry.iter().position(|a| *a == id);
     // A page can also draw its saved preview, which is not read here.
     let draws = |n: &Node| {
@@ -774,7 +772,7 @@ fn drawn_live<'d>(s: &Sampler, doc: &'d Document, ancestry: &[NodeId], p: Point,
     ancestry.iter().filter_map(|id| doc.node(*id)).find_map(|n| {
         let edited = ancestry.last() != Some(&n.id) && opts.scope.is_some_and(|scope| depth(scope) >= depth(n.id));
         let reshaped = !edited
-            && hits_without_own_effects(doc, n.id, p, opts).is_some()
+            && own_effects_reshape(doc, n.id, opts)
             && !matches!(&n.kind, NodeKind::PlacedDocument(pd) if (s.placed)(s.doc, pd).is_none() && !draws(n));
         (reshaped || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. })).then_some((n, reshaped))
     })
@@ -799,14 +797,17 @@ fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, res
     let drawn = if reshaped { vectorcraft_effects::preview::drawn_own_art(&boxes, n) } else { None };
     let art = drawn.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(s.doc), n));
     s.spend(art.count())?;
-    // The art of a placed document names the images, symbols and patterns of its file.
-    let mut files = None;
-    if reshaped && matches!(n.kind, NodeKind::PlacedDocument(_)) {
-        files = boxes.placed_resources();
-    }
+    // The art made of a placed document, `n` itself or one in it, names the images, symbols and patterns
+    // of its file.
+    let files = if placed::names_file_resources(&art) { boxes.placed_resources() } else { None };
     match files {
-        // Placed documents still in that art show their saved previews.
-        Some(doc) => color_in(s, &doc, &|_, _| None, levels.len(), art, p),
+        Some(files) => {
+            // A placed document that a symbol or a pattern shows is read from the document it is in. Those
+            // of a placed file show their saved previews.
+            let (doc, find) = (s.doc, s.placed);
+            let read = |of: &Document, pd: &PlacedDocument| find(if std::ptr::eq(of, &*files) { doc } else { of }, pd);
+            color_in(s, &files, &read, levels.len(), art, p)
+        }
         None => art_color_at(s, levels, [art], p),
     }
 }
@@ -4464,6 +4465,50 @@ mod tests {
             if name == "placed document" {
                 let color = sample_at(&cx(&d, &s, &p), Point::new(342.0, 142.0), false).map(|(c, _)| c.to_hex());
                 assert_eq!(color, Some("#0000ff".into()), "the image on the moved page");
+            }
+        }
+        // The page inside another live object, with that object's Transform and, in a blend or an envelope,
+        // without it, and in the art of a symbol.
+        let page = || Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed.clone()))));
+        let instance = NodeKind::SymbolInstance { symbol: "Page".into(), xf: Affine::IDENTITY };
+        let below = PlacedDocument { xf: Affine::translate((100.0, 300.0)), ..placed.clone() };
+        let below = Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(below))));
+        let blend = |first, last| NodeKind::Blend { children: vec![first, last], spec: Default::default() };
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![page()],
+            kind: Box::new(warp),
+            fidelity: 100.0,
+            editing: false,
+            options: EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let grid =
+            RepeatKind::Grid { h_spacing: 0.0, v_spacing: 10.0, rows: 2, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        let holders = [
+            ("blend", blend(square(100.0, 200.0), page())),
+            ("envelope", envelope),
+            ("repeat", NodeKind::Repeat(RepeatSpec { kind: grid, source: vec![page()] })),
+            ("blend of a page and an instance", blend(below, Arc::new(Node::new(NodeId(0), instance)))),
+        ];
+        for (name, kind) in holders {
+            let mut d = Document::new(500.0, 500.0);
+            d.images.insert(
+                placed.key.clone(),
+                ImageBlob { mime: "application/pdf".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+            );
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Page".into(), art: page() });
+            let mut live = Node::new(NodeId(0), kind);
+            live.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+            renumber(&mut d, &mut live);
+            let id = d.insert(Some(d.layers[0].id), usize::MAX, live).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let at = |d: &Document, x: f64, y: f64| sample_at(&cx(d, &s, &p), Point::new(x, y), false).map(|(c, _)| c.to_hex());
+            assert_eq!(at(&d, 342.0, 142.0), Some("#0000ff".into()), "{name}: the image on the page it draws");
+            assert_eq!(at(&d, 325.0, 125.0), Some(red.to_hex()), "{name}: the page it draws");
+            if name != "repeat" {
+                d.node_mut(id).unwrap().appearance.effects.clear();
+                assert_eq!(at(&d, 142.0, 142.0), Some("#0000ff".into()), "{name}: the image at its own place");
             }
         }
     }

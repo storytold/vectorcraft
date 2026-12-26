@@ -1467,6 +1467,24 @@ fn the_grid_of_a_moved_mesh_is_found_outside_the_mask_of_an_isolated_clip_group(
     assert_eq!(at(10.0, tools), Some(true), "inside the mask");
 }
 
+/// Whether an object's own effects reshape it is told without testing a point: for a visible object that
+/// shows in Preview only.
+#[test]
+fn whether_own_effects_reshape_an_object_is_told_without_a_hit_test() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let mesh = live_object(&mut d, "mesh");
+    let id = d.insert(Some(l), 0, mesh).unwrap();
+    let opt = HitOptions::default();
+    LEAVES_TESTED.with(|c| c.set(0));
+    assert!(own_effects_reshape(&d, id, opt));
+    assert!(!own_effects_reshape(&d, id, HitOptions { outline: true, ..opt }), "in Outline view");
+    assert!(!own_effects_reshape(&d, l, opt), "a layer");
+    d.node_mut(id).unwrap().visible = false;
+    assert!(!own_effects_reshape(&d, id, opt), "hidden");
+    assert_eq!(LEAVES_TESTED.with(std::cell::Cell::get), 0, "no object is hit-tested");
+}
+
 /// A layer whose own geometry effect moves its art is clicked and marqueed where the art is
 /// drawn. With the layer's Preview off, its art is clicked at its own place, in outline.
 #[test]
@@ -2586,6 +2604,30 @@ fn the_painted_edge_of_adjoining_pieces_is_hit_within_the_whole_tolerance() {
             assert!(!at(0.0, 3.0, 0.0), "no tolerance: on the shared edge");
             assert!(!at(-9.9, 3.0, 0.0), "no tolerance: inside");
         }
+    }
+}
+
+/// Where many pieces lie within the tolerance, the outline of the whole is hit and the edges between
+/// them are not.
+#[test]
+fn the_painted_edge_of_many_small_pieces_is_the_outline_of_the_whole() {
+    let d = Document::new(100.0, 100.0);
+    let symbols = d.kept_symbol_boxes();
+    let mut art = vec![];
+    for i in 0..40 {
+        for j in 0..40 {
+            let (x, y) = (f64::from(i) * 0.0625, f64::from(j) * 0.0625);
+            let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            art.push(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, y, x + 0.0625, y + 0.0625)), filled));
+        }
+    }
+    let at = |x: f64, y: f64| on_painted_edge(&art, Point::new(x, y), HitOptions { path_only: true, tol: 1.0, ..Default::default() }, &symbols);
+    for (x, y) in [(0.97, 1.25), (1.53, 1.25), (1.25, 0.97), (1.25, 1.53), (-0.97, 1.25)] {
+        assert!(at(x, y), "within the tolerance at ({x}, {y})");
+    }
+    // The second and third are within the tolerance of the edge next to the outline.
+    for (x, y) in [(1.25, 1.25), (1.04, 1.25), (1.25, 1.46), (-1.1, 1.25)] {
+        assert!(!at(x, y), "off the outline at ({x}, {y})");
     }
 }
 

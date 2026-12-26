@@ -1451,6 +1451,32 @@ pub fn uses_resources(n: &Node) -> bool {
     renamed != *n
 }
 
+/// Does art `n` name an image, a symbol, a pattern, a font or a placed file of a file that is placed in
+/// its document, as the art made of a placed document does ([`RESOURCE_PREFIX`])? Opacity masks are not
+/// looked into. [`crate::SymbolBoxes::placed_resources`] then holds what is named.
+pub fn names_file_resources(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+
+    let of_file = |name: &str| name.starts_with(RESOURCE_PREFIX);
+    n.try_walk(&mut |c| {
+        let named = match &c.kind {
+            NodeKind::Image(im) => of_file(&im.key),
+            NodeKind::PlacedDocument(p) => of_file(&p.key),
+            NodeKind::SymbolInstance { symbol, .. } => of_file(symbol),
+            NodeKind::Text(t) => {
+                t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| of_file(&i.symbol)) || t.file_fonts_in_use().iter().any(|f| of_file(&f.key))
+            }
+            _ => false,
+        };
+        let mut paints = crate::swatches::node_paints(c).chain(crate::swatches::override_paints(c));
+        if named || paints.any(|p| matches!(p, Paint::Pattern { pattern, .. } if of_file(pattern))) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    })
+    .is_break()
+}
+
 fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
     let brush_owner = brush_owner.map(Arc::<str>::from);
     let paint = |p: &mut Paint| {
