@@ -231,7 +231,7 @@ impl Shelf {
     }
 
     /// The way to the pictures of the account the shelf is about. A reading can have found another account's already.
-    fn library(&self) -> Option<Library> {
+    pub(super) fn library(&self) -> Option<Library> {
         self.opened.as_ref().filter(|opened| Some(&opened.id) == self.of.as_ref()).map(|opened| opened.library.clone())
     }
 
@@ -893,8 +893,15 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<Librar
                 shelf.view.folders = LibraryFolders::Loading;
                 shelf.folders = None;
                 shelf.list_anew(LibraryShown::AllPictures);
+                // A picture of the account before is not placed any more.
+                shelf.view.placing = LibraryPlacing::No;
+                let stopped = shelf.placing.take().is_some();
                 runtime.first_page(ctx);
-                return runtime.read_folders(ctx);
+                runtime.read_folders(ctx);
+                if stopped {
+                    app.status("The picture from your ArtCraft library was not placed.");
+                }
+                return;
             }
             ErrorKind::RateLimited => LibraryTrouble::Busy,
             _ => LibraryTrouble::Failed,
