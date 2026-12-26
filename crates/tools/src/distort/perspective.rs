@@ -798,7 +798,8 @@ pub fn release(n: &mut Node) {
 /// clipping path, other objects by the corners that [`super::plane_corners`] gives them. When its
 /// shown objects and clipping paths have no box, its clip groups and layers are measured by all of
 /// their members instead, so that it can still be moved. `None` when part of it maps beyond the
-/// horizon.
+/// horizon. An Intertwine group is measured by its members, and is beyond the horizon when a corner of
+/// its box is.
 fn mapped_bounds(n: &Node, hi: &Homography, symbols: &SymbolBoxes) -> Option<Rect> {
     let mut mapped = MappedBounds { hi, symbols, shown: true, bounds: None };
     mapped.add(n)?;
@@ -835,6 +836,17 @@ impl MappedBounds<'_, '_> {
         {
             self.add_path(&line)?;
         }
+        // An Intertwine group is moved as a whole, so its box has to be in front of the viewer, the
+        // corners without art included. The box on the plane is that of its members, or of those
+        // corners when the handle of a member reaches out of the box and behind the viewer.
+        if matches!(n.kind, NodeKind::Intertwine { .. }) {
+            let mut whole = MappedBounds { bounds: None, ..*self };
+            whole.add_corners(super::bounds_in_perspective(n, self.symbols).map(super::rect_corners))?;
+            let mut members = MappedBounds { bounds: None, ..*self };
+            let measured = super::drawn_members(n).into_iter().flatten().try_for_each(|c| members.add(c));
+            self.bounds = craft_geom::union_opt(self.bounds, measured.and(members.bounds).or(whole.bounds));
+            return Some(());
+        }
         if let Some(mut members) = super::drawn_members(n) {
             return members.try_for_each(|c| self.add(c));
         }
@@ -870,8 +882,8 @@ impl MappedBounds<'_, '_> {
     }
 
     /// The union of the shapes `clip` clips by ([`Node::clip_shapes`]): its paths and compound paths
-    /// by their mapped curves, type by its own box, images and placed documents by their frame, other
-    /// objects by the corners of [`Node::clip_box`].
+    /// by their mapped curves, type by the corners it is drawn at, images and placed documents by their
+    /// frame, other objects by the corners of [`Node::clip_box`].
     fn add_clip_shapes(&mut self, clip: &Arc<Node>) -> Option<()> {
         if let NodeKind::Group { children, clip: true } = &clip.kind {
             return children.first().map_or(Some(()), |c| self.add_clip_shapes(c));
@@ -1978,6 +1990,80 @@ mod tests {
             assert!(super::super::project_node(&mut n, &h));
             assert_eq!(mapped_bounds(&n, &hi, &symbols), None, "{what}: the plane cannot measure it");
         }
+    }
+
+    /// Type drawn as a quad on the page is measured by the corners of that quad. A corner of the page
+    /// box around the quad can be behind the viewer, as beside the slanted horizon of a three-point
+    /// grid, while all of the type is in front.
+    #[test]
+    fn plane_bounds_of_projected_type_are_those_of_its_drawn_corners() {
+        let mut d = Document::new(500.0, 500.0);
+        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Hg", Default::default());
+        text.cached_bounds = Some(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        // The type is drawn as a diamond about (50, 50), 70.7 pt from there to each corner.
+        let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_4, Point::new(50.0, 50.0));
+        assert!(super::super::project_node(&mut n, &Homography::from_affine(turn)));
+        // The horizon is x + y = 200: the diamond reaches 170.7, and the box around it 241.4.
+        let hi = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, -0.01, 2.0]]);
+        let page = n.geometric_bounds().unwrap();
+        assert!(hi.apply(Point::new(page.x1, page.y1)).is_none(), "{page:?} reaches behind the viewer");
+        let symbols = d.symbol_boxes();
+        let drawn = n.projected_corners(&symbols).unwrap();
+        let mut points = vec![];
+        super::super::collect_points_with(&n, &symbols, &mut points);
+        assert_eq!(points, drawn);
+        let [a, b, c, e] = drawn.map(|p| hi.apply(p).unwrap());
+        let want = Rect::from_points(a, b).union_pt(c).union_pt(e);
+        assert_eq!(mapped_bounds(&n, &hi, &symbols), Some(want));
+        // While Edit Text shows the type flat, the points are still those of its projection.
+        let mut flat = n.clone();
+        flat.extras_mut().perspective.as_deref_mut().unwrap().editing = true;
+        assert_ne!(flat.projected_corners(&symbols).unwrap(), drawn);
+        points.clear();
+        super::super::collect_points_with(&flat, &symbols, &mut points);
+        assert_eq!(points, drawn);
+        // The type has the same box as the clipping path of a clip group.
+        let art = craft_geom::shapes::rectangle(Rect::new(40.0, 40.0, 60.0, 60.0));
+        let art = Node::path(vectorcraft_doc::NodeId(900), art, vectorcraft_doc::Appearance::default_art());
+        let children = vec![Arc::new(n), Arc::new(art)];
+        let clip = Node::new(vectorcraft_doc::NodeId(901), NodeKind::Group { children, clip: true });
+        assert_eq!(mapped_bounds(&clip, &hi, &symbols), Some(want));
+    }
+
+    /// An Intertwine group has the box of its members on a plane while all four corners of its box on
+    /// the page are in front of the viewer, and none once a corner without art is behind the viewer. A
+    /// plain group of the same members has their box in both places.
+    #[test]
+    fn plane_bounds_of_an_intertwine_group_need_its_whole_box_in_front_of_the_viewer() {
+        // `behind` puts the top right corner of the 100 pt box at depth -1, and the members at the
+        // other three corners at 0.6 and more. `before` puts the whole box at depth 0.8 and more.
+        let behind = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.02, 0.02, 1.0]]);
+        let before = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.002, 0.002, 1.0]]);
+        let mut d = Document::new(500.0, 500.0);
+        let members = [(0.0, 0.0), (0.0, 80.0), (80.0, 80.0)].map(|at| {
+            let member = craft_geom::shapes::rectangle(Rect::from_origin_size(at, (20.0, 20.0)));
+            Arc::new(Node::path(d.alloc_id(), member, vectorcraft_doc::Appearance::default_art()))
+        });
+        let woven = Node::new(d.alloc_id(), NodeKind::Intertwine { children: members.to_vec() });
+        let plain = Node::group(d.alloc_id(), members.to_vec());
+        let symbols = d.symbol_boxes();
+        let on = |n: &Node, hi: &Homography| mapped_bounds(n, hi, &symbols);
+        assert!(on(&plain, &behind).is_some(), "every member is in front of the viewer");
+        assert_eq!(on(&woven, &behind), None);
+        assert!(on(&plain, &before).is_some());
+        assert_eq!(on(&woven, &before), on(&plain, &before));
+        // The curve of this member reaches x = 124.4 and its handle x = 180, with the horizon at 150.
+        // The group is measured by the corners of its box, which are in front of the viewer.
+        let mut bow = craft_geom::SubPath::polyline(&[Point::new(80.0, 90.0), Point::new(80.0, 100.0)], true);
+        bow.anchors[0].h_out = Point::new(180.0, 90.0);
+        let bow = craft_geom::PathData::single(bow);
+        let bow = Node::path(vectorcraft_doc::NodeId(900), bow, vectorcraft_doc::Appearance::default_art());
+        let bowed = Node::new(vectorcraft_doc::NodeId(901), NodeKind::Intertwine { children: vec![Arc::new(bow)] });
+        let beside = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0 / 150.0, 0.0, 1.0]]);
+        let page = bowed.geometric_bounds().unwrap();
+        assert!(page.x1 > 120.0 && page.x1 < 130.0, "{page:?}");
+        assert_eq!(on(&bowed, &beside), beside.map_rect_bbox(page));
     }
 
     /// A blend's own spine goes onto the plane with its key objects, as the blend draws it, and each key
