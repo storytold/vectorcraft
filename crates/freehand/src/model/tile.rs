@@ -64,12 +64,10 @@ impl Builder<'_> {
     /// The fill `rec` gives a shape whose parent `outer` places on the page. `placed` is true for a
     /// shape with a transform of its own, which the fill's transform does not follow.
     pub(super) fn tile_fill(&mut self, rec: TileRec, outer: Matrix, placed: bool) -> Result<Fill, Error> {
-        let Some(tile) = self.tile(rec.art)? else {
-            self.note("tile fills were left unfilled");
-            return Ok(Fill::None);
-        };
-        let local = self.xform(rec.xform);
-        let Some(xf) = placement(&rec, &tile, mul(outer, local)) else {
+        let matrix = mul(outer, self.xform(rec.xform));
+        // The art of a fill that no tile can have a size in is not read, so it does not count toward the limits.
+        let tile = if can_place(&rec, matrix) { self.tile(rec.art)? } else { None };
+        let Some((tile, xf)) = tile.and_then(|tile| placement(&rec, &tile, matrix).map(|xf| (tile, xf))) else {
             self.note("tile fills were left unfilled");
             return Ok(Fill::None);
         };
@@ -134,14 +132,19 @@ impl Builder<'_> {
     }
 }
 
+/// Whether a tile can have a size with the scale of `rec` and the transform `matrix`: both scales are above 0,
+/// and `matrix` does not put everything on one line.
+fn can_place(rec: &TileRec, matrix: Matrix) -> bool {
+    let [sx, sy] = rec.scale;
+    let [a, b, _, c, d, _] = matrix;
+    sx > 0.0 && sy > 0.0 && (a * d - b * c).abs() > 0.0
+}
+
 /// Where the tile's top-left corner and its sides go on the page, for [`Fill::Tile`]. FreeHand puts
 /// the lower left corner of the art at the origin, then scales it, turns it, adds the offset and
-/// applies `matrix`. `None` when the tile placed that way has no size.
+/// applies `matrix`. `None` when the tile placed that way has no size. [`can_place`] checks the scale first.
 fn placement(rec: &TileRec, tile: &Tile, matrix: Matrix) -> Option<[f64; 6]> {
     let [sx, sy] = rec.scale;
-    if !(sx > 0.0 && sy > 0.0) {
-        return None;
-    }
     let height = tile.bounds[3] - tile.bounds[1];
     let (sin, cos) = rec.turn.to_radians().sin_cos();
     let turned = [cos * sx, -sin * sy, rec.offset[0], sin * sx, cos * sy, rec.offset[1]];
@@ -339,6 +342,25 @@ mod tests {
             assert!(filled(&mut builder, rec, false).is_none(), "{what}");
             assert_eq!(builder.notes.into_iter().collect::<Vec<_>>(), [("tile fills were left unfilled".to_string(), 1)], "{what}");
         }
+    }
+
+    #[test]
+    fn the_art_of_a_tile_that_cannot_be_placed_does_not_count_toward_the_limits() {
+        let file = tile_file(vec![Rec::Xform([1.0, 1.0, 0.0, 1.0, 1.0, 0.0])]);
+        // The two rectangles of the tile have eight sides.
+        let limits = Limits { max_geometry: 7, ..Limits::default() };
+        for (what, rec) in [
+            ("no scale across", TileRec { scale: [0.0, 1.0], ..rec(8) }),
+            ("a negative scale", TileRec { scale: [1.0, -1.0], ..rec(8) }),
+            ("a scale that is no number", TileRec { scale: [f64::NAN, 1.0], ..rec(8) }),
+            ("a flat transform", TileRec { xform: 10, ..rec(8) }),
+        ] {
+            let mut builder = Builder::new(&file, &limits);
+            assert!(filled(&mut builder, rec, false).is_none(), "{what}");
+            assert_eq!(builder.geometry, 7, "{what}");
+            assert_eq!(builder.notes.into_iter().collect::<Vec<_>>(), [("tile fills were left unfilled".to_string(), 1)], "{what}");
+        }
+        assert!(Builder::new(&file, &limits).tile_fill(rec(8), FLIP, false).is_err(), "a tile that can be placed is read");
     }
 
     /// Square 10 is filled with the art of group 14, which holds the black square and square 15 with
