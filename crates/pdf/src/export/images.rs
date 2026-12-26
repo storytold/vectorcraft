@@ -288,7 +288,7 @@ impl Exporter<'_> {
 
     /// Whether the art being drawn shows on the page itself: it is in no opacity mask and isn't art
     /// that shows nothing ([`Self::unseen_art`]).
-    fn on_page(&self) -> bool {
+    fn draws_visibly(&self) -> bool {
         self.image_left_out.is_none() && !self.unseen_art
     }
 
@@ -327,7 +327,7 @@ impl Exporter<'_> {
             return None;
         }
         let plates = blob.try_separated();
-        self.lacks_inks |= plates.is_err() && self.on_page();
+        self.lacks_inks |= plates.is_err() && self.draws_visibly();
         let Ok(Some(image)) = plates else {
             self.warn(PLATES_IN_PROCESS);
             return None;
@@ -486,9 +486,9 @@ impl Exporter<'_> {
         } else if img.is_none() {
             self.warn(UNDECODED);
         }
-        self.lacks_inks |= no_memory && self.on_page();
+        self.lacks_inks |= no_memory && self.draws_visibly();
         // Not cached without its inks until that is noted for the page.
-        if !no_memory || self.on_page() {
+        if !no_memory || self.draws_visibly() {
             self.images.insert(cache, img.clone());
         }
         img
@@ -584,12 +584,12 @@ impl Exporter<'_> {
             // A colorized image is drawn from the shown pixels anyway.
             let colorized = matches!(extras.colorize.as_deref(), Some(Paint::Solid { .. })) && hidden.is_some_and(|b| b.takes_colorize());
             if !colorized {
-                self.lacks_inks |= self.on_page();
+                self.lacks_inks |= self.draws_visibly();
                 self.warn(CMYK_SHOWN_NO_MEMORY);
             }
             // Not cached until reported for the page: another object can show the image there in its
             // own colors.
-            if colorized || !self.on_page() {
+            if colorized || !self.draws_visibly() {
                 return None;
             }
         }
