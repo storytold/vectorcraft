@@ -48,8 +48,8 @@ pub const MAP_RUNS: &str = "mapRuns";
 /// surface.
 pub const MAX_RUN_SURFACES: usize = 256;
 
-/// Why the side of a profile with more than [`MAX_RUN_SURFACES`] parts is one surface.
-pub const SIDE_STAYS_WHOLE: &str = "The profile has more than 256 parts between corners, so its side stays one surface";
+/// Why the side of an object with more than [`MAX_RUN_SURFACES`] surfaces is one surface.
+pub const SIDE_STAYS_WHOLE: &str = "The object has more than 256 surfaces, so its side stays one surface";
 
 /// The most surfaces of one 3D effect that carry a map.
 pub const MAX_MAPS: usize = 64;
