@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Knockout, LayerColor, MAX_DEPTH, Node, NodeId, NodeKind, OpacityMask};
 
+use super::super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
 use super::*;
 
 /// What a test changes in a layer to give it a look of its own.
@@ -211,23 +212,76 @@ fn guides_of_a_layer_with_a_look_paste_with_its_art() {
     }
 }
 
+/// Adds a template sublayer that holds a square above the contents of `layer`.
+fn add_template_sublayer(d: &mut Document, layer: NodeId) {
+    let mut traced = Node::layer(d.alloc_id(), "Traced", LayerColor::Preset(2));
+    if let NodeKind::Layer { template, .. } = &mut traced.kind {
+        *template = true;
+    }
+    let traced = d.insert(Some(layer), usize::MAX, traced).unwrap();
+    let square = centered_square(d, 70.0, "#000000");
+    d.insert(Some(traced), usize::MAX, square).unwrap();
+}
+
 /// The template sublayers of a layer with a look of its own are left out of its group with a warning.
 #[test]
 fn a_template_sublayer_of_a_layer_with_a_look_is_left_out_with_a_warning() {
     let mut s = styled_layer_document(|l| l.opacity = 0.4);
     let d = doc_mut(&mut s);
-    let mut traced = Node::layer(d.alloc_id(), "Traced", LayerColor::Preset(2));
-    if let NodeKind::Layer { template, .. } = &mut traced.kind {
-        *template = true;
-    }
     let layer = d.layers[1].id;
-    let traced = d.insert(Some(layer), usize::MAX, traced).unwrap();
-    let square = centered_square(d, 70.0, "#000000");
-    d.insert(Some(traced), usize::MAX, square).unwrap();
+    add_template_sublayer(d, layer);
     let (mut t, read) = ai_on_the_clipboard(&mut s);
-    assert_eq!(read["warnings"], json!(["the template sublayers of layers with a look of their own were left out"]));
+    assert_eq!(read["warnings"], json!([OMITTED_TEMPLATE_SUBLAYERS_WARNING]));
     let ids = paste_in_place(&mut t);
     assert_eq!((ids.len(), node(&t, ids[1]).children().unwrap().len()), (2, 2));
+}
+
+/// The error explains why the import omits all objects in a direct or nested template sublayer.
+#[test]
+fn import_reports_when_template_sublayers_hold_all_the_objects() {
+    for (case, nested) in [("template directly in Look", false), ("template inside an ordinary sublayer of Look", true)] {
+        let mut s = styled_layer_document(|l| l.opacity = 0.4);
+        let d = doc_mut(&mut s);
+        let look = d.layers[1].id;
+        for layer in [d.layers[0].id, look] {
+            d.node_mut(layer).unwrap().children_mut().unwrap().clear();
+        }
+        let parent = if nested {
+            let sublayer = Node::layer(d.alloc_id(), "Ordinary", LayerColor::Preset(2));
+            d.insert(Some(look), usize::MAX, sublayer).unwrap()
+        } else {
+            look
+        };
+        add_template_sublayer(d, parent);
+        let ai = saved_ai(&mut s);
+        let error = session().execute("clipboard.importPdf", &json!({"dataBase64": ai, "editingData": true})).expect_err(case).to_string();
+        assert!(error.contains("nothing is left to paste without the template sublayers of layers with a look of their own"), "{case}: {error}");
+    }
+}
+
+/// The template sublayer of a layer with a look of its own that holds no art is left out with the
+/// same warning, and a guide beside it pastes.
+#[test]
+fn a_template_sublayer_of_a_layer_without_art_is_left_out_with_a_warning() {
+    for with_guide in [false, true] {
+        let mut s = styled_layer_document(|l| l.opacity = 0.4);
+        let d = doc_mut(&mut s);
+        let layer = d.layers[1].id;
+        d.node_mut(layer).unwrap().children_mut().unwrap().clear();
+        if with_guide {
+            let mut made = centered_square(d, 60.0, "#000000");
+            if let NodeKind::Path { guide, .. } = &mut made.kind {
+                *guide = true;
+            }
+            d.insert(Some(layer), usize::MAX, made).unwrap();
+        }
+        add_template_sublayer(d, layer);
+        let (mut t, read) = ai_on_the_clipboard(&mut s);
+        assert_eq!(read["warnings"], json!([OMITTED_TEMPLATE_SUBLAYERS_WARNING]), "guide: {with_guide}");
+        let guides: Vec<bool> = paste_in_place(&mut t).into_iter().map(|id| node(&t, id).is_guide()).collect();
+        let expected: &[bool] = if with_guide { &[false, true] } else { &[false] };
+        assert_eq!(guides, expected);
+    }
 }
 
 /// A clipping layer of an SVG another app copied pastes as a clip group.
@@ -303,26 +357,134 @@ fn deep_art_in_a_layer_with_a_look_is_merged_with_a_warning() {
     }
 }
 
+/// Isolates a new group of one square in the first layer that is 31 deep, so that what it holds is as
+/// deep as an object can be → the group.
+fn deepest_isolated_group(s: &mut Session) -> NodeId {
+    let d = doc_mut(s);
+    let square = centered_square(d, 80.0, "#000000");
+    let innermost = d.alloc_id();
+    let mut nest = Node::group(innermost, vec![square.into()]);
+    for _ in 0..MAX_DEPTH - 3 {
+        nest = Node::group(d.alloc_id(), vec![nest.into()]);
+    }
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, nest).unwrap();
+    s.execute("object.isolate", &json!({"id": innermost.0})).unwrap();
+    innermost
+}
+
 /// The group of a layer pastes nowhere that has room for the group but not for what it holds.
 #[test]
 fn the_group_of_a_layer_is_refused_where_its_art_does_not_fit() {
     let (mut t, _) = ai_on_the_clipboard(&mut styled_layer_document(|l| l.opacity = 0.4));
-    let d = doc_mut(&mut t);
-    let mut nest = centered_square(d, 80.0, "#000000");
-    // The innermost group is 31 deep, and what it holds 32.
-    let mut innermost = nest.id;
-    for i in 0..MAX_DEPTH - 2 {
-        nest = Node::group(d.alloc_id(), vec![nest.into()]);
-        if i == 0 {
-            innermost = nest.id;
-        }
-    }
-    let layer = d.layers[0].id;
-    d.insert(Some(layer), usize::MAX, nest).unwrap();
-    t.execute("object.isolate", &json!({"id": innermost.0})).unwrap();
+    let innermost = deepest_isolated_group(&mut t);
     let refused = t.execute("edit.pasteInPlace", &json!({})).unwrap_err();
     assert_eq!(refused.to_string(), crate::TOO_DEEP);
     assert_eq!(node(&t, innermost).children().unwrap().len(), 1);
+}
+
+/// An instance of symbol `i` of [`deep_symbols_document`].
+fn instance(d: &mut Document, i: usize) -> Node {
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Default::default() })
+}
+
+/// An empty document with four symbols, each holding the next. The first draws 3 × 31 + 5 = 98 deep:
+/// within the cap of 128 for an instance 2 deep, and past it for one 32 deep.
+fn deep_symbols_document() -> Document {
+    let mut d = Document::new(400.0, 300.0);
+    for i in 0..4 {
+        let (mut art, groups) = if i < 3 { (instance(&mut d, i + 1), 30) } else { (centered_square(&mut d, 10.0, "#ff0000"), 4) };
+        for _ in 0..groups {
+            art = Node::group(d.alloc_id(), vec![art.into()]);
+        }
+        d.symbols.push(Symbol { name: format!("s{i}"), art: art.into(), dynamic: false });
+    }
+    d
+}
+
+/// The paste is refused if it would supply a missing symbol and make an existing instance draw too
+/// deep. The instance stays in its group at either depth.
+#[test]
+fn a_paste_that_draws_other_art_too_deep_is_refused() {
+    let mut d = deep_symbols_document();
+    let layer = d.layers[0].id;
+    let (square, top) = (centered_square(&mut d, 0.0, "#ff0000"), instance(&mut d, 0));
+    for n in [square, top] {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    for (name, use_parent) in [("innermost group (children 32 deep)", false), ("parent group (children 31 deep)", true)] {
+        let mut t = session();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        let innermost = deepest_isolated_group(&mut t);
+        let group = if use_parent {
+            let parent = t.doc().unwrap().doc.parent_of(innermost).unwrap();
+            t.execute("object.isolate", &json!({"id": parent.0})).unwrap();
+            parent
+        } else {
+            innermost
+        };
+        let held = doc_mut(&mut t);
+        let missing = instance(held, 0);
+        let missing = held.insert(Some(group), usize::MAX, missing).unwrap();
+        let refused = t.execute("edit.pasteInPlace", &json!({})).expect_err(name);
+        assert_eq!(refused.to_string(), crate::TOO_DEEP, "{name}");
+        let ids: Vec<NodeId> = node(&t, group).children().unwrap().iter().map(|c| c.id).collect();
+        assert_eq!((ids.len(), ids.last()), (2, Some(&missing)), "{name}");
+    }
+}
+
+/// Where a pasted object is as deep as an object can be, a symbol instance and a pattern fill drawn
+/// too deep and an opacity mask are left out with a warning, a compound path becomes one path, and
+/// the rest is pasted, the path without its pattern fill too. With only a hidden path besides the
+/// instance, the paste is refused.
+#[test]
+fn art_drawn_too_deep_in_the_deepest_group_is_left_out_with_a_warning() {
+    use vectorcraft_doc::depth::{merged_note, symbols_note};
+    for alone in [false, true] {
+        let mut d = deep_symbols_document();
+        let tile = instance(&mut d, 0);
+        d.patterns.push(PatternDef { tile: Rect::new(100.0, 50.0, 300.0, 250.0), ..PatternDef::new("Deep", vec![tile.into()]) });
+        let layer = d.layers[0].id;
+        if alone {
+            let mut hidden = centered_square(&mut d, 0.0, "#ff0000");
+            hidden.visible = false;
+            d.insert(Some(layer), usize::MAX, hidden).unwrap();
+        } else {
+            let mut filled = centered_square(&mut d, 0.0, "#ff0000");
+            filled.appearance.set_fill(Paint::Pattern { pattern: "Deep".into(), xf: Default::default() });
+            let mut masked = centered_square(&mut d, 20.0, "#00ff00");
+            masked.extras_mut().mask = Some(Box::new(centered_mask()));
+            let members = vec![centered_square(&mut d, 30.0, "#0000ff").into(), centered_square(&mut d, 40.0, "#0000ff").into()];
+            let compound = Node::new(d.alloc_id(), NodeKind::Compound { children: members, rule: Default::default() });
+            for n in [filled, masked, compound] {
+                d.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+        }
+        let top = instance(&mut d, 0);
+        d.insert(Some(layer), usize::MAX, top).unwrap();
+        assert!(!d.too_deep(None), "the file is within the caps");
+
+        let mut t = session();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        let innermost = deepest_isolated_group(&mut t);
+        let pasted = t.execute("edit.pasteInPlace", &json!({}));
+        if alone {
+            assert_eq!(pasted.unwrap_err().to_string(), crate::TOO_DEEP);
+            assert_eq!(node(&t, innermost).children().unwrap().len(), 1);
+            continue;
+        }
+        let pasted = pasted.unwrap();
+        assert_eq!(pasted["warnings"], json!([merged_note(), symbols_note()]));
+        let ids: Vec<NodeId> = pasted["ids"].as_array().unwrap().iter().map(|id| NodeId(id.as_u64().unwrap())).collect();
+        let group = node(&t, innermost);
+        let held: Vec<NodeId> = group.children().unwrap().iter().skip(1).map(|c| c.id).collect();
+        assert_eq!((ids.len(), &ids), (3, &held));
+        let [filled, masked, compound] = [0, 1, 2].map(|i| node(&t, ids[i]));
+        assert_eq!(filled.appearance.fill_paint(), Paint::None);
+        assert!(masked.extras().mask.is_none() && masked.appearance.fill_paint() != Paint::None);
+        assert!(matches!(compound.kind, NodeKind::Path { .. }), "{compound:?}");
+        assert!(!t.doc().unwrap().doc.too_deep(None));
+    }
 }
 
 /// An opacity mask on the group of a layer that is too deep where the group is pasted is left out

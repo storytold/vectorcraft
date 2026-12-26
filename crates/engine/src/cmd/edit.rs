@@ -2286,7 +2286,8 @@ fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, f
 /// Brings the objects `ids`, pasted from `clip` into `parents`, within the caps for nesting when they
 /// were read from another app's data. That art fits in a layer, 2 deep, as it was read. What nests
 /// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
-/// becomes what is left of the objects. An error when that shows no art.
+/// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
+/// it. An error when no object is left, or only hidden ones of art that showed.
 fn limit_pasted(
     d: &mut Document,
     clip: &Clipboard,
@@ -2299,22 +2300,37 @@ fn limit_pasted(
     }
     for parent in parents {
         let depth = d.ancestry(parent).map_or(1, |up| up.len() + 1);
-        // Nothing an object holds fits below the cap: the edit refuses a group there.
-        if !(3..vectorcraft_doc::MAX_DEPTH).contains(&depth) {
+        if !(3..=vectorcraft_doc::MAX_DEPTH).contains(&depth) {
             continue;
         }
         let all: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
-        let mut children = std::mem::take(d.children_mut(Some(parent))?);
-        let (pasted, others): (std::collections::HashSet<_>, std::collections::HashSet<_>) =
-            children.iter().map(|c| c.id).partition(|id| all.contains(id));
-        let changed = d.limit_art_noting(&mut children, depth, notes);
-        let left = children.iter().filter(|c| !others.contains(&c.id));
-        if changed && !left.clone().any(|n| super::place::holds_art(n)) {
-            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        // Nothing an object holds fits at the cap: the edit refuses a group there. A compound path
+        // becomes one path.
+        let group = |c: &Arc<Node>| {
+            all.contains(&c.id) && !matches!(c.kind, NodeKind::Compound { .. }) && c.children().is_some_and(|held| !held.is_empty())
+        };
+        if depth == vectorcraft_doc::MAX_DEPTH && d.node(parent).and_then(Node::children).is_some_and(|held| held.iter().any(group)) {
+            continue;
+        }
+        let held = std::mem::take(d.children_mut(Some(parent))?);
+        let shown = held.iter().any(|c| all.contains(&c.id) && c.visible);
+        let (mut children, mut left, mut changed) = (Vec::with_capacity(held.len()), vec![], false);
+        // Only the pasted objects are limited: the edit refuses a paste that would draw others too deep.
+        for run in held.chunk_by(|a, b| all.contains(&a.id) == all.contains(&b.id)) {
+            let mut run = run.to_vec();
+            if run.first().is_some_and(|c| all.contains(&c.id)) {
+                changed |= d.limit_art_noting(&mut run, depth, notes);
+                left.extend(run.iter().cloned());
+            }
+            children.extend(run);
         }
         if changed {
+            if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n)) {
+                return Err(EngineError::Other(crate::TOO_DEEP.into()));
+            }
+            let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
             ids.retain(|id| !pasted.contains(id));
-            ids.extend(left.map(|c| c.id));
+            ids.extend(left.iter().map(|c| c.id));
         }
         *d.children_mut(Some(parent))? = children;
     }

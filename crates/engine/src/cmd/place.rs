@@ -971,35 +971,46 @@ fn layer_objects(layer: &Arc<Node>, path_guides: bool) -> Vec<Node> {
     art
 }
 
+/// The warning of [`group_styled_layers`] for the template sublayers pasting leaves out.
+pub(crate) const OMITTED_TEMPLATE_SUBLAYERS_WARNING: &str = "the template sublayers of layers with a look of their own were left out";
+
 /// Puts the art of each layer of `doc` with a look of its own in one group with that look, for the
 /// readers that leave the layers out: the objects alone would lose it. Pasting groups every layer
 /// that [`layer_has_look`], hidden ones too, and the group is visible. `placed`: for Place, which
 /// leaves hidden layers out and puts the art in one more group. It groups the knockout layers here
 /// and the others in [`layer_objects`]. The group is unlocked, as the objects of other layers arrive.
 /// That of a clipping layer clips in its place, and hidden sublayers become hidden groups. Ruler
-/// guides and template sublayers are left out. Place leaves out the paths made into guides too,
-/// which paste as those of other layers do; a layer that holds nothing else makes no group. A warning
-/// tells of the template sublayers pasting leaves out. What the added levels nest too deep in the
-/// group is merged, and symbol instances and pattern paints they draw too deep are left out, as
-/// importers do, with a warning.
+/// guides, template sublayers, and sublayers emptied by omitting templates are left out. Place
+/// leaves out the paths made into guides too. These paths paste as those of other layers do, and
+/// a layer that holds nothing else makes no group. A warning tells of the template sublayers
+/// pasting leaves out. What the added levels nest too deep in the group is merged, and symbol
+/// instances and pattern paints they draw too deep are left out, as importers do, with a warning.
 pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &mut Vec<String>) {
-    /// Turns layer `n` into a group, and its sublayers into groups in it, without the paths made
-    /// into guides unless `path_guides` is set. Returns whether it left out a template sublayer.
+    /// Turns layer `n` into a group and converts its sublayers, omitting templates and sublayers
+    /// emptied by their omission. Keeps paths made into guides when `path_guides` is set and
+    /// always keeps clipping paths. Returns whether it omits a template sublayer.
     fn into_group(n: &mut Node, path_guides: bool) -> bool {
         let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return false };
         let mut children = std::mem::take(children);
         // The clipping path of a clipping layer stays, whatever it is.
         let (mut clips, mut templates) = (*clip, false);
-        children.retain(|c| {
-            if std::mem::take(&mut clips) {
-                return true;
+        children.retain_mut(|c| {
+            let clipping_path = std::mem::take(&mut clips);
+            if !clipping_path {
+                if c.is_template() {
+                    templates = true;
+                    return false;
+                }
+                if c.is_guide() && !path_guides {
+                    return false;
+                }
             }
-            templates |= c.is_template();
-            !(c.is_template() || (c.is_guide() && !path_guides))
+            if c.is_layer() && into_group(Arc::make_mut(c), path_guides) {
+                templates = true;
+                return clipping_path || c.children().is_some_and(|children| !children.is_empty());
+            }
+            true
         });
-        for c in children.iter_mut().filter(|c| c.is_layer()) {
-            templates |= into_group(Arc::make_mut(c), path_guides);
-        }
         n.kind = NodeKind::Group { children, clip: *clip };
         templates
     }
@@ -1016,17 +1027,23 @@ pub(crate) fn group_styled_layers(doc: &mut Document, placed: bool, warnings: &m
         group.id = doc.alloc_id();
         (group.visible, group.locked) = (true, false);
         group.strip_ruler_guides();
-        let left_out = into_group(&mut group, !placed);
-        // A layer without art makes no group.
+        let left_out = into_group(&mut group, !placed) && !placed;
+        templates |= left_out;
+        // A layer without art makes no group: its guides paste as those of other layers do.
         if group.children().is_none_or(|children| children.iter().all(|c| c.is_guide())) {
+            if left_out
+                && let Some(converted) = group.children_mut()
+                && let Some(children) = Arc::make_mut(&mut doc.layers[i]).children_mut()
+            {
+                *children = std::mem::take(converted);
+            }
             continue;
         }
-        templates |= left_out && !placed;
         layers.push(i);
         groups.push(Arc::new(group));
     }
     if templates {
-        warnings.push("the template sublayers of layers with a look of their own were left out".into());
+        warnings.push(OMITTED_TEMPLATE_SUBLAYERS_WARNING.into());
     }
     // A layer is 1 deep, what it holds 2. None of the groups is as deep as an object can be, so each
     // stays.

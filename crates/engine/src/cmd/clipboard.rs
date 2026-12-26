@@ -48,7 +48,7 @@ pub(crate) use resources::SwatchChoices;
 pub use resources::{ArtResources, SymbolOptions, art_resources};
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, f64_or, has_doc, point_param, str_param};
-use crate::DocState;
+use crate::{DocState, EngineError};
 
 pub fn specs() -> Vec<CommandSpec> {
     let mut v = vec![
@@ -937,6 +937,18 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "svg": s.clipboard.svg() }))
 }
 
+/// The error of command `cmd` for an import without objects when `warnings` tell that template
+/// sublayers were left out.
+fn only_templates(cmd: &str, warnings: &[String]) -> Option<EngineError> {
+    use super::place::OMITTED_TEMPLATE_SUBLAYERS_WARNING;
+
+    if warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING) {
+        Some(bad(cmd, "nothing is left to paste without the template sublayers of layers with a look of their own"))
+    } else {
+        None
+    }
+}
+
 fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "clipboard.importSvg";
     let svg = match (str_param(p, "svg"), str_param(p, "dataBase64")) {
@@ -957,6 +969,9 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut clip = Clipboard::from_document(&src);
     if clip.is_empty() {
+        if let Some(error) = only_templates(C, &warnings) {
+            return Err(error);
+        }
         return Err(bad(C, "the SVG has no drawable objects"));
     }
     clip.read_warnings.clone_from(&warnings);
