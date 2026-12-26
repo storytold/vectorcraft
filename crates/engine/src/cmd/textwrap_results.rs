@@ -623,4 +623,43 @@ mod tests {
         assert_eq!(painted, [[0, 90, 150, 210], [0, 250, 100, 300]]);
         assert_eq!(lines(&s, t), before);
     }
+
+    /// The covered parts of a flattened wrap object count toward the limit of the outlines that type
+    /// can join. Past it, the result has neither the options nor the covered parts.
+    #[test]
+    fn covered_parts_past_the_outline_limit_leave_a_flattened_wrap_object_without_its_text_wrap() {
+        let near_in = TextWrap { offset: -2.0, invert: false };
+        let inside = TextWrap { offset: 0.0, invert: true };
+        for (wrap, tiles, kept) in [(near_in, 100_i32, true), (near_in, 200, false), (inside, 100, true), (inside, 200, false), (NEAR, 200, true)] {
+            let (mut s, _) = page();
+            let shown = rectangle(&mut s, [0, 250, 100, 50], "#336699", true, None);
+            let mut ids = vec![shown];
+            // Tiles 4 pt wide and high, 5 pt apart, in rows of 20 from (0, 100).
+            s.edit("Add Tiles", |d, _| {
+                let (parent, at, _) = d.position(NodeId(shown)).unwrap();
+                let shape = d.node(NodeId(shown)).cloned().unwrap();
+                for i in 0..tiles {
+                    let (x, y) = (f64::from(i % 20) * 5.0, 100.0 + f64::from(i / 20) * 5.0);
+                    let mut tile = shape.clone();
+                    tile.id = d.alloc_id();
+                    *tile.path_data_mut().unwrap() = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, y, x + 4.0, y + 4.0));
+                    ids.push(tile.id.0);
+                    d.insert(parent, at, tile)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "select.set", json!({"ids": ids}));
+            let wrapped = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+            run(&mut s, "object.textWrap.make", json!({"ids": [wrapped], "offset": wrap.offset, "invert": wrap.invert}));
+            let cover = rectangle(&mut s, [0, 90, 150, 120], "#cc3300", false, None);
+            let made = run(&mut s, "object.flattenTransparency", json!({"ids": [wrapped, cover]}));
+            let flat = node(&s, made["ids"][0].as_u64().unwrap());
+            let found: Vec<TextWrap> = wraps(&flat).into_iter().map(|(w, _)| w).collect();
+            assert_eq!(found, kept.then_some(wrap).into_iter().collect::<Vec<_>>(), "{wrap:?} {tiles}");
+            let mut unpainted = 0;
+            flat.walk(&mut |n| unpainted += i32::from(n.path_data().is_some() && n.appearance.items.iter().all(|i| i.paint().is_none())));
+            assert_eq!(unpainted, if kept { tiles } else { 0 }, "{wrap:?} {tiles}");
+        }
+    }
 }

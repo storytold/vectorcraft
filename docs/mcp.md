@@ -22954,9 +22954,10 @@ none, or with Invert Wrap or a negative offset. When Flatten Transparency makes 
 keeps the options that all of the wrap objects in them have, and has none when these differ. Type runs around the regions
 and the image that part of a wrap object lies in, also under opaque art, unless one opaque fill covers all of that
 object. They are in a group of their own that has the options, over the regions of other art. A part of the object that
-one opaque fill covers stays in that group as a path without paint. An area without paint, such
-as the inside of an object with only a stroke, is open to type, except in an image that is not clipped to the art, as
-with a `balance` of 0 and without `clipComplexRegions`: type runs around the whole rectangle of the image. For Vector
+one opaque fill covers stays in that group as a path without paint. These paths count toward the limits of 20,000 and
+800 anchors and subpaths: a result that has no options because of one of them does not have the paths either. An area
+without paint, such as the inside of an object with only a stroke, is open to type, except in an image that is not
+clipped to the art, as with a `balance` of 0 and without `clipComplexRegions`: type runs around the whole rectangle of the image. For Vector
 Halftone and Flatten Transparency, the options of a clipping path of several shapes count when they are on the group of
 the shapes, on all of the shapes, or on one of them when it clips to where they overlap. The clipping path needs no
 options when all of the visible art that it clips has them. The limit of 20,000 above holds for these groups too. The

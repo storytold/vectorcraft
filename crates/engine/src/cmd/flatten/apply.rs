@@ -4175,25 +4175,23 @@ fn unpainted(d: &mut Document, path: PathData, open: OpenFill) -> Node {
 
 /// The group of `pieces`, what `sources` become, those of wrap objects over the others. It has the
 /// text wrap options `wrap` of the wrap objects when it holds nothing else; next to other pieces,
-/// theirs are in a group of their own that has them, over the paths [`Flat::covered`]. Pieces that
-/// cannot keep the options ([`pieces_keep`]) have none, and those paths are left out.
+/// theirs are in a group of their own that has them, over the paths [`Flat::covered`]. When the
+/// pieces and those paths together cannot keep the options ([`pieces_keep`]), nothing has any, and
+/// the paths are left out.
 fn joined(d: &mut Document, pieces: [Pieces; 2], covered: Vec<PathData>, wrap: Option<TextWrap>, sources: &[NodeId]) -> Node {
-    let [mut children, mut wrapped] = pieces.map(|p| p.into_nodes(d));
+    let [mut children, wrapped] = pieces.map(|p| p.into_nodes(d));
     let source_units = wrap.map_or(0, |_| wrapped_units(sources.iter().filter_map(|r| d.node(*r))));
-    let keeps = |w: &TextWrap, pieces: &[Arc<Node>]| !pieces.is_empty() && pieces_keep(*w, pieces, source_units);
-    if let Some(w) = wrap.filter(|_| !covered.is_empty() && !wrapped.is_empty()) {
-        let mut all: Vec<Arc<Node>> = covered.into_iter().map(|path| Arc::new(unpainted(d, path, OpenFill::Kept))).collect();
+    let mut all: Vec<Arc<Node>> = vec![];
+    if wrap.is_some() && !wrapped.is_empty() {
+        all.extend(covered.into_iter().map(|path| Arc::new(unpainted(d, path, OpenFill::Kept))));
         all.extend(wrapped.iter().cloned());
-        if keeps(&w, &all) {
-            wrapped = all;
-        }
     }
-    let wrap = wrap.filter(|w| keeps(w, &wrapped));
+    let wrap = wrap.filter(|w| !all.is_empty() && pieces_keep(*w, &all, source_units));
     if wrap.is_none() {
         children.extend(wrapped);
         return Node::group(d.alloc_id(), children);
     }
-    let mut around = Node::group(d.alloc_id(), wrapped);
+    let mut around = Node::group(d.alloc_id(), all);
     around.extras_mut().wrap = wrap;
     if children.is_empty() {
         return around;
