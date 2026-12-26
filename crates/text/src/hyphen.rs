@@ -341,7 +341,14 @@ fn is_apostrophe(c: char) -> bool {
 /// Whether every letter of `word` is a capital. Combining marks and apostrophes have no case, so a
 /// decomposed capital ("O" + U+0308) counts by its letter and "L’HYPHÉNATION" is all capitals.
 fn all_capitals(word: &str) -> bool {
-    word.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c) && !is_apostrophe(c)).all(char::is_uppercase)
+    word.chars().filter(|&c| !unicode_normalization::char::is_combining_mark(c) && !is_apostrophe(c)).all(is_capital)
+}
+
+/// Whether `c` is a capital. A Greek capital with an iota below or beside it ("ᾍ" in "ᾍδης") is a
+/// titlecase letter in Unicode, and its decomposed spelling starts with a capital.
+fn is_capital(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    c.is_uppercase() || matches!(get_general_category(c), GeneralCategory::TitlecaseLetter)
 }
 
 /// The language rules' points within the paragraph limits, before any exception.
@@ -360,7 +367,7 @@ fn language_points(word: &str, opts: &HyphenationOptions, language: Language) ->
         return vec![];
     }
     // A capital after an apostrophe starts a name too ("l’Argentine").
-    if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(char::is_uppercase)) {
+    if !opts.capitalized && word.split(is_apostrophe).any(|part| part.starts_with(is_capital)) {
         return vec![];
     }
     let before = usize::try_from(opts.after_first).unwrap_or(usize::MAX).max(1);
@@ -579,8 +586,8 @@ mod tests {
                 assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
             }
         }
-        // A letter the language does not use, and in Greek a letter with a breathing, keep the word whole.
-        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "ἄνθρωπος"), ("uk", "словникы")]
+        // A letter the language does not use keeps the word whole.
+        for (tag, word) in [("et", "arvutiq"), ("lt", "vaikasx"), ("sk", "počítačq"), ("sl", "knjižnicać"), ("el", "σχολείοq"), ("uk", "словникы")]
         {
             assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
         }
@@ -589,6 +596,79 @@ mod tests {
         assert_eq!(hyphen_points_for_language("Άνθρωπος", &open(), Some("el")), vec![2, 5]);
         // The paragraph's own limits still apply: σχο-λεί-ο keeps the point with three letters on each side.
         assert_eq!(hyphen_points_for_language("σχολείο", &HyphenationOptions::default(), Some("el")), vec![3]);
+    }
+
+    /// A Greek word with a mark of the polytonic spelling breaks at the polytonic patterns, whether its
+    /// letters are composed or carry combining marks, and never between a letter and its marks.
+    #[test]
+    fn polytonic_greek_breaks_at_its_own_patterns() {
+        for (word, points) in [
+            ("ἄνθρωπος", vec![2, 5]),
+            ("Ἄνθρωπος", vec![2, 5]),
+            ("ἑλληνικὴ", vec![2, 4, 6]),
+            ("σχολεῖο", vec![3, 6]),
+            ("ᾠδή", vec![1]),
+            ("Πύῤῥος", vec![3]),
+            ("ἀϋπνία", vec![1, 2, 5]),
+            // Breathings next to the acute of the monotonic spelling.
+            ("ἐλευθερία", vec![1, 4, 6, 8]),
+            ("ἄνθρωπός", vec![2, 5]),
+            // The apostrophe of an elision stays with the vowel after it.
+            ("ἀπ’ὅλα", vec![4]),
+            // Combining marks, in the canonical order and not.
+            ("α\u{313}\u{301}νθρωπος", vec![4, 7]),
+            ("σχολει\u{342}ο", vec![3, 7]),
+            ("ω\u{313}\u{345}δή", vec![3]),
+            ("ω\u{345}\u{313}δή", vec![3]),
+            // Capitals that have no composed character.
+            ("Υ\u{313}\u{301}μμες", vec![4]),
+            ("Ω\u{342}τα", vec![2]),
+            // An iota written beside its vowel, and the same word with it below.
+            ("ἀρετῆισι", vec![1, 3, 6]),
+            ("ἀρετῇσι", vec![1, 3, 5]),
+            ("Ἅιδης", vec![2]),
+            ("ἄισματα", vec![2, 5]),
+            // The two spellings divide ντ in their own ways.
+            ("παντὸς", vec![3]),
+            ("πάντων", vec![2]),
+            // An acute by itself, also from the Greek Extended block, is monotonic.
+            ("άνθρωπος", vec![2, 5]),
+            ("\u{1f71}νθρωπος", vec![2, 5]),
+        ] {
+            for tag in ["el", "el-GR", "EL_cy"] {
+                assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+            }
+        }
+        // The paragraph's own limits still apply.
+        assert_eq!(hyphen_points_for_language("ἄνθρωπος", &HyphenationOptions::default(), Some("el")), vec![5]);
+    }
+
+    /// A polytonic word stays whole with a mark or a letter that no pattern names, a breve and a macron
+    /// included, with fewer than two letters, and past the pattern reader's limit.
+    #[test]
+    fn polytonic_greek_words_that_stay_whole() {
+        assert_eq!(hyphen_points_for_language("καλὸς", &open(), Some("el")), vec![2]);
+        for word in ["κ\u{1fb0}λὸς", "κα\u{306}λὸς", "κα\u{304}λὸς", "κα\u{323}λὸς", "καλὸςq", "ἀπ’ὅλαq", "", "ὦ", "ω\u{313}\u{342}"]
+        {
+            assert!(hyphen_points_for_language(word, &open(), Some("el")).is_empty(), "{word}");
+        }
+        assert!(hyphen_points_for_language(&"ὁδός".repeat(2000), &open(), Some("el")).is_empty());
+    }
+
+    /// `ᾍ`, one character in titlecase, is a capital as its decomposed spelling is: a word in capitals
+    /// stays whole, and one that starts with it follows Hyphenate Capitalized Words.
+    #[test]
+    fn a_greek_capital_with_an_iota_is_a_capital() {
+        let lowercase_only = HyphenationOptions { capitalized: false, ..open() };
+        for (mixed, capitals, points) in [
+            ("\u{1f8d}δης", "\u{1f8d}ΔΗΣ", vec![1]),
+            // The same words with combining marks.
+            ("Α\u{314}\u{301}\u{345}δης", "Α\u{314}\u{301}\u{345}ΔΗΣ", vec![4]),
+        ] {
+            assert_eq!(hyphen_points_for_language(mixed, &open(), Some("el")), points, "{mixed}");
+            assert!(hyphen_points_for_language(mixed, &lowercase_only, Some("el")).is_empty(), "{mixed}");
+            assert!(hyphen_points_for_language(capitals, &open(), Some("el")).is_empty(), "{capitals}");
+        }
     }
 
     /// Latvian, Hungarian, Romanian and Icelandic have no bundled patterns: without a Language pack a

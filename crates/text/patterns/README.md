@@ -1,6 +1,6 @@
 # Hyphenation patterns
 
-The twenty-two `hyph-*.tex` files are unmodified upstream files from
+The twenty-three `hyph-*.tex` files are unmodified upstream files from
 [hyphenation/tex-hyphen](https://github.com/hyphenation/tex-hyphen/tree/5684c0f51c0b81133db2efbe60a408b4155a3ff5/hyph-utf8/tex/generic/hyph-utf8/patterns/tex),
 pinned at commit `5684c0f51c0b81133db2efbe60a408b4155a3ff5`.
 
@@ -18,6 +18,7 @@ pinned at commit `5684c0f51c0b81133db2efbe60a408b4155a3ff5`.
 | `hyph-sk.tex` | 1992 Jana Chlebíková | MIT |
 | `hyph-sl.tex` | 1990 Matjaž Vrečko | MIT (the LPPL option is not selected) |
 | `hyph-el-monoton.tex` | 2008-2011 Dimitrios Filippou | MIT (the LPPL option is not selected) |
+| `hyph-el-polyton.tex` | 2008-2011 Dimitrios Filippou | MIT (the LPPL option is not selected) |
 | `hyph-uk.tex` | 1998-2001 Maksym Polyakov | MIT (the LPPL option is not selected) |
 
 The Dutch, Finnish, Slovak, Greek and Ukrainian files name the MIT license
@@ -32,10 +33,18 @@ language does not use stays whole. In
 Dutch there is no break before a letter with a diaeresis, because Dutch spelling
 drops the diaeresis there (`coördinatie`, `co-ordinatie`) and a break only adds
 a hyphen. The Finnish patterns divide syllables as schools teach them and do not
-know where the parts of a compound word meet. The Greek patterns are the ones for
-monotonic spelling, so a word with the breathings and accents of polytonic
-spelling stays whole. In a Ukrainian word the apostrophe stays with the letter
-before it (`бур'-ян`), in any of its characters `'`, `’` and `ʼ`.
+know where the parts of a compound word meet. A Greek word with a breathing, a
+grave, a circumflex or an iota subscript, composed or written with combining
+marks, uses the polytonic patterns, and any other Greek word the monotonic ones.
+In polytonic text a word whose only mark is an acute (`πάντων`) also uses the
+monotonic ones, and the two files divide some consonants differently
+(`παν-τὸς`, `πά-ντων`). In a word that uses the polytonic patterns there is no
+break between an iota and the `η`, the `ω` or the `α` with a circumflex or a
+breathing that it is written beside (`ἀρετῆι-σι`, `Ἅι-δης`). The polytonic file
+has more characters than craft-proof's reader holds, so the matcher described
+under Indian languages reads it. No pattern names a Greek letter with a breve or a
+macron, so a word with one stays whole. In a Ukrainian word the apostrophe stays
+with the letter before it (`бур'-ян`), in any of its characters `'`, `’` and `ʼ`.
 
 The hyph-utf8 files of these languages in the Language menu are not bundled:
 
