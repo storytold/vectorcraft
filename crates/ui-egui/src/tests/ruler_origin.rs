@@ -75,6 +75,152 @@ fn ruler_origin_drag_snaps_onto_the_art() {
     assert!(app.session.overlays(app.view_info()).is_empty());
 }
 
+/// The straight lines a canvas frame with `events` painted, more than half the view long: the x of the upright ones and
+/// the y of the level ones.
+fn long_lines(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<Event>) -> (Vec<f32>, Vec<f32>) {
+    let out = output(app, ctx, events, canvas::show);
+    let view = app.view().unwrap().rect;
+    let (mut upright, mut level) = (vec![], vec![]);
+    for (shape, transform, _) in crate::tests_labels::painted_shapes(&out.shapes) {
+        let ends = match shape {
+            egui::Shape::LineSegment { points, .. } => *points,
+            egui::Shape::Path(path) if path.points.len() == 2 => [path.points[0], path.points[1]],
+            _ => continue,
+        };
+        let [a, b] = ends.map(|p| transform * p);
+        if (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() > view.height() / 2.0 {
+            upright.push(a.x);
+        } else if (a.y - b.y).abs() < 0.5 && (a.x - b.x).abs() > view.width() / 2.0 {
+            level.push(a.y);
+        }
+    }
+    (upright, level)
+}
+
+/// #15516: while the origin is dragged next to a rectangle's corner, its two lines cross on the corner it snaps to,
+/// where the release puts it, and none is drawn through the pointer.
+#[test]
+fn ruler_origin_drag_draws_its_lines_at_the_snapped_point() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let snapped = app.canvas_view().unwrap().to_screen(Point::new(100.0, 100.0));
+    let to = snapped + vec2(2.0, -2.0);
+    let at = corner(&app);
+    frame(&mut app, &ctx, vec![Event::PointerMoved(at)], canvas::show);
+    frame(&mut app, &ctx, vec![press(at, true)], canvas::show);
+    let (upright, level) = long_lines(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+    let near = |lines: &[f32], at: f32| lines.iter().any(|v| (v - at).abs() < 1.0);
+    assert!(near(&upright, snapped.x) && near(&level, snapped.y), "at the corner: {snapped:?} {upright:?} {level:?}");
+    assert!(!near(&upright, to.x) && !near(&level, to.y), "at the pointer: {to:?} {upright:?} {level:?}");
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
+}
+
+/// How near a target pulls the dragged origin counts from the zoom the frame shows: in the frame a pinch moves the
+/// rectangle's corner out of reach, the lines are at the pointer already.
+#[test]
+fn ruler_origin_drag_snaps_at_the_zoom_a_pinch_gives_in_the_same_frame() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let target = Point::new(100.0, 100.0);
+    let to = app.canvas_view().unwrap().to_screen(target) + vec2(2.0, -2.0);
+    start_drag(&mut app, &ctx, to);
+    assert!(!app.session.overlays(app.view_info()).is_empty(), "it snaps before the pinch");
+    let (upright, level) = long_lines(&mut app, &ctx, vec![Event::Zoom(3.0)]);
+    let snapped = app.canvas_view().unwrap().to_screen(target);
+    let reach = app.session.prefs.snapping_tolerance as f32;
+    assert!((snapped.x - to.x).abs() > reach && (snapped.y - to.y).abs() > reach, "the pinch moves the corner away: {snapped:?} {to:?}");
+    let near = |lines: &[f32], at: f32| lines.iter().any(|v| (v - at).abs() < 1.0);
+    assert!(near(&upright, to.x) && near(&level, to.y), "at the pointer: {to:?} {upright:?} {level:?}");
+    assert!(!near(&upright, snapped.x) && !near(&level, snapped.y), "at the corner: {snapped:?} {upright:?} {level:?}");
+}
+
+/// Dragged onto a snap and back over the rulers' corner, the origin is at its start again: the frame that takes it there
+/// paints no guide, and the release records no undo step.
+#[test]
+fn ruler_origin_dragged_back_over_the_corner_shows_no_snapping_guide() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let to = app.canvas_view().unwrap().to_screen(Point::new(100.4, 99.6));
+    start_drag(&mut app, &ctx, to);
+    // The smart guide on a path's corner is its label.
+    let labels = |texts: Vec<(String, Rect)>| texts.iter().filter(|(text, _)| text == "anchor").count();
+    assert_eq!(labels(frame(&mut app, &ctx, vec![], canvas::show)), 1, "the guide shows");
+    let back = corner(&app);
+    assert_eq!(labels(frame(&mut app, &ctx, vec![Event::PointerMoved(back)], canvas::show)), 0, "none is painted over the corner");
+    assert!(app.session.overlays(app.view_info()).is_empty(), "the guide is gone");
+    frame(&mut app, &ctx, vec![press(back, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::ZERO);
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Dropped so that it snaps onto the point it is already at, the origin runs no command: nothing is journaled, so a
+/// recorded action does not set the origin.
+#[test]
+fn ruler_origin_dropped_where_it_already_is_runs_no_command() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 100, "y": 100})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let ran = app.session.journal.len();
+    let to = app.canvas_view().unwrap().to_screen(Point::new(100.4, 99.6));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::new(100.0, 100.0));
+    assert_eq!(app.session.journal.len(), ran);
+}
+
+/// The rulers show the artboard's corner for an artboard origin out of range. An origin dropped on that corner still
+/// clears the stored one.
+#[test]
+fn ruler_origin_dropped_on_the_corner_shown_for_one_out_of_range_clears_it() {
+    let mut app = app();
+    app.select_tool("hand");
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.rulers = vectorcraft_doc::RulerMode::Artboard;
+    let (id, far) = (doc.artboards[0].id, 2.0 * doc.coord_limit());
+    doc.artboard_ruler_origins.insert(id, craft_geom::Vec2::new(far, 0.0));
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::ZERO);
+    let to = app.canvas_view().unwrap().to_screen(Point::new(0.4, 0.4));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert!(app.session.doc().unwrap().doc.artboard_ruler_origins.is_empty());
+}
+
+/// Video rulers count from the artboard's corner whatever the document's origin, so an origin dropped so that it snaps
+/// onto that corner lands where the shown one was: the document's still moves there.
+#[test]
+fn ruler_origin_snapped_onto_the_video_rulers_zero_sets_the_documents_origin() {
+    let mut app = app();
+    app.run("document.setRulerOrigin", json!({"x": 50, "y": 50})).unwrap();
+    app.ui.view.video_rulers = true;
+    app.select_tool("hand");
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    let to = app.canvas_view().unwrap().to_screen(Point::new(0.4, 0.4));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert_eq!(app.session.doc().unwrap().doc.ruler_origin_for(0), Point::ZERO);
+}
+
 #[test]
 fn ruler_origin_double_click_resets_to_the_active_artboard() {
     let mut app = app();

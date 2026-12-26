@@ -272,8 +272,7 @@ impl Document {
         }
         let Some(ab) = self.artboards.get(index).or_else(|| self.artboards.first()) else { return self.ruler_origin_or_zero() };
         let corner = Point::new(ab.rect.x0, ab.rect.y0);
-        let offset = self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO);
-        let origin = corner + offset;
+        let origin = self.stored_ruler_origin_for(index);
         if self.within_limit(origin) {
             origin
         } else if self.within_limit(corner) {
@@ -281,6 +280,14 @@ impl Document {
         } else {
             Point::ZERO
         }
+    }
+
+    /// The zero point the document stores for artboard `index`, also one out of the supported range, where
+    /// [`Self::ruler_origin_for`] gives another point.
+    pub fn stored_ruler_origin_for(&self, index: usize) -> Point {
+        let artboard = if self.rulers == RulerMode::Global { None } else { self.artboards.get(index).or_else(|| self.artboards.first()) };
+        let Some(ab) = artboard else { return self.ruler_origin };
+        Point::new(ab.rect.x0, ab.rect.y0) + self.artboard_ruler_origins.get(&ab.id).copied().unwrap_or(Vec2::ZERO)
     }
 
     /// A new RGB document with one artboard of `size` and one layer ("Layer 1").

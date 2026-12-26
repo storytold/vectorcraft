@@ -1768,16 +1768,12 @@ impl Session {
 
     /// The rulers' origin dragged out of their corner, whatever the tool, with the pointer at `p` in
     /// document space (none off the canvas): where it goes, snapped as a drawn point is
-    /// ([`vectorcraft_tools::rulerguide::OriginDrag`]), the targets gathered on the drag's first
-    /// call. It changes nothing: the caller sets the origin where the button is released
-    /// (`document.setRulerOrigin`) and ends the drag ([`Session::end_ruler_origin_drag`]).
+    /// ([`vectorcraft_tools::rulerguide::OriginDrag`]) onto what `view` shows. It changes nothing:
+    /// the caller sets the origin where the button is released (`document.setRulerOrigin`) and ends
+    /// the drag ([`Session::end_ruler_origin_drag`]).
     pub fn ruler_origin_drag(&mut self, p: Option<Point>, view: ViewInfo) -> Option<Point> {
-        let drag = match self.ruler_origin.take() {
-            Some(d) => Some(d),
-            None => self.with_tool_cx(view, |_, cx| Some(vectorcraft_tools::rulerguide::OriginDrag::new(cx))),
-        };
-        let Some(mut drag) = drag else { return p };
-        let at = self.with_tool_cx(view, |_, cx| drag.pointer(cx, p));
+        let mut drag = self.ruler_origin.take().unwrap_or_default();
+        let Some(at) = self.with_tool_cx(view, |_, cx| Some(drag.pointer(cx, p))) else { return p };
         self.ruler_origin = Some(drag);
         at
     }

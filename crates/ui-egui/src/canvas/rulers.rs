@@ -1,12 +1,12 @@
 //! The rulers of a canvas body: what they read (units, zero point) and the document edits their
 //! gestures make (guides dragged out of a strip, the zero point dragged out of the corner).
 
-use craft::behavior::{Axis, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
+use craft::behavior::{Axis, CanvasView, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
 use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::Point;
-use egui::Ui;
+use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
@@ -122,13 +122,14 @@ pub(crate) fn texts(app: &VectorcraftApp, win: Win) -> (RulerText, RulerText, Po
 }
 
 /// The rulers are hidden: a zero-point drag they were showing for ends, so its snapping guides do not stay.
-pub(super) fn hidden(app: &mut VectorcraftApp) {
+pub(super) fn hidden(app: &mut VectorcraftApp, ctx: &Context) {
+    set_drag(ctx, ZERO, None);
     app.session.end_ruler_origin_drag();
 }
 
 /// The strips of a body's rulers, counting from `zero`. A pane's strips only paint. The zero point is given: the
 /// document keeps it, and a drag edits it once, at its release ([`apply`]).
-pub(super) fn strips(zero: Point, kind: BodyKind) -> Rulers<'static> {
+pub(super) fn strips<'a>(zero: Point, kind: BodyKind) -> Rulers<'a> {
     Rulers::new(tl!("Rulers"), Bind::given(zero)).units(units()).interactive(kind == BodyKind::Live)
 }
 
@@ -159,20 +160,19 @@ impl Drag {
         Self { doc: app.session.active().map(|d| d.uid), trim_view: app.ui.view.trim_view, cancelled: false }
     }
 
-    /// Whether the drag can no longer edit: cancelled, or the document or Trim View changed since it began. The snap
-    /// targets gathered at its start hold the guides or leave them out, so the origin could snap to a guide nobody sees.
+    /// Whether the drag can no longer edit: cancelled, or the document or Trim View changed since it began.
     fn stale(&self, app: &VectorcraftApp) -> bool {
         self.cancelled || self.doc != app.session.active().map(|d| d.uid) || self.trim_view != app.ui.view.trim_view
     }
 }
 
-fn drag_state(ui: &Ui, key: &str) -> Option<Drag> {
-    ui.data(|d| d.get_temp::<Drag>(egui::Id::unique(key)))
+fn drag_state(ctx: &Context, key: &str) -> Option<Drag> {
+    ctx.data(|d| d.get_temp::<Drag>(egui::Id::unique(key)))
 }
 
-fn set_drag(ui: &Ui, key: &str, state: Option<Drag>) {
+fn set_drag(ctx: &Context, key: &str, state: Option<Drag>) {
     let id = egui::Id::unique(key);
-    ui.data_mut(|d| match state {
+    ctx.data_mut(|d| match state {
         Some(state) => {
             d.insert_temp(id, state);
         }
@@ -192,22 +192,27 @@ fn active_artboard(app: &VectorcraftApp) -> usize {
     app.view().map_or(0, |v| v.artboard)
 }
 
-/// Applies what a live body's rulers reported in its pass.
-pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput) {
+/// Applies what a live body's rulers reported in its pass. `snapped`: they asked [`snap_zero`] in it.
+pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput, snapped: bool) {
     if let Some(drag) = &out.guide {
         guide(app, ui, drag);
     }
     for event in out.zero.events.iter() {
         match event {
             EditEvent::Begin { .. } => zero_begin(app, ui),
-            EditEvent::Update { value, .. } => zero_update(app, ui, *value),
-            // A release where it began (a click, or dropped back on the corner) moves nothing.
-            EditEvent::Commit { before: Mixed::Same(start), after, .. } if start == after => zero_cancel(app, ui),
+            EditEvent::Update { .. } => zero_update(app, ui),
+            // A release over the corner moves nothing. One snapped to where the shown zero point was still sets the
+            // document's: with Video Rulers on, the shown one is the artboard's corner.
+            EditEvent::Commit { before: Mixed::Same(start), after, .. } if start == after && !snapped => zero_cancel(app, ui),
             EditEvent::Commit { after, .. } => zero_commit(app, ui, *after),
             EditEvent::Cancel { .. } => zero_cancel(app, ui),
             EditEvent::Set { after, .. } => zero_set(app, *after),
             _ => {}
         }
+    }
+    if !snapped && drag_state(ui.ctx(), ZERO).is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        // The button went up with no release or cancel reported (the canvas it began on is gone).
+        zero_cancel(app, ui);
     }
     if let Some(unit) = out.unit_picked.and_then(unit_of) {
         run(app, "document.setUnits", json!({ "units": unit.label() }));
@@ -215,40 +220,66 @@ pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput) {
 }
 
 fn zero_begin(app: &mut VectorcraftApp, ui: &Ui) {
-    set_drag(ui, ZERO, Some(Drag::begin(app)));
+    set_drag(ui.ctx(), ZERO, Some(Drag::begin(app)));
 }
 
-/// The pointer is at `at`: the engine shows the zero point snapped there as a drawn point is. Nothing is edited before
-/// the release.
-fn zero_update(app: &mut VectorcraftApp, ui: &Ui, at: Point) {
-    let mut state = drag_state(ui, ZERO).unwrap_or_else(|| Drag::begin(app));
-    if state.stale(app) {
-        state.cancelled = true;
-        set_drag(ui, ZERO, Some(state));
-        app.session.end_ruler_origin_drag();
-        return;
+/// Whether the zero-point drag still counts. One that went stale is latched so, and its snapping guides go.
+fn zero_live(app: &mut VectorcraftApp, ctx: &Context) -> bool {
+    // The rulers ask for the snapped point before they report the drag's start.
+    let Some(mut state) = drag_state(ctx, ZERO) else { return true };
+    if !state.stale(app) {
+        return true;
     }
-    set_drag(ui, ZERO, Some(state));
-    let view = app.view_info();
-    app.session.ruler_origin_drag(Some(at), view);
-}
-
-/// The release: the one edit of the drag, at the snapped point.
-fn zero_commit(app: &mut VectorcraftApp, ui: &Ui, at: Point) {
-    let stale = drag_state(ui, ZERO).is_some_and(|d| d.stale(app));
-    set_drag(ui, ZERO, None);
-    if stale {
-        app.session.end_ruler_origin_drag();
-        return;
-    }
-    let view = app.view_info();
-    let at = app.session.ruler_origin_drag(Some(at), view).unwrap_or(at);
+    state.cancelled = true;
+    set_drag(ctx, ZERO, Some(state));
     app.session.end_ruler_origin_drag();
-    run(app, "document.setRulerOrigin", json!({"x": at.x, "y": at.y, "artboard": active_artboard(app)}));
+    false
 }
 
+/// Where the zero point dragged to `at` goes, snapped as a drawn point is, for the rulers' lines, readout and release
+/// (`Rulers::origin_snap`); the engine shows what it snapped to. `view` is the canvas's in this pass, which the app's
+/// takes only after the canvas: it sets which art is a target and how near one pulls. Nothing is edited before the
+/// release.
+pub(super) fn snap_zero(app: &mut VectorcraftApp, ctx: &Context, at: Point, view: &CanvasView) -> Point {
+    if !zero_live(app, ctx) {
+        return at;
+    }
+    let view = app.view_info_on(view);
+    app.session.ruler_origin_drag(Some(at), view).unwrap_or(at)
+}
+
+/// The rulers did not ask [`snap_zero`] in this pass: a zero-point drag still running is over the corner, back at its
+/// start, or ends in this pass. The guides of what it snapped to before go, ahead of the body that paints them; dragged
+/// out again, it gathers its targets anew.
+pub(super) fn drop_zero_guides(app: &mut VectorcraftApp, ctx: &Context) {
+    if drag_state(ctx, ZERO).is_some() && zero_live(app, ctx) {
+        app.session.end_ruler_origin_drag();
+    }
+}
+
+/// The zero point moved: the drag is remembered, or latched when it no longer counts.
+fn zero_update(app: &mut VectorcraftApp, ui: &Ui) {
+    if drag_state(ui.ctx(), ZERO).is_none() {
+        zero_begin(app, ui);
+    }
+    zero_live(app, ui.ctx());
+}
+
+/// The release: the one edit of the drag, at the point [`snap_zero`] gave the rulers. Dropped where the document's origin
+/// already is, it runs no command; a stored origin out of range, which the rulers show elsewhere, is replaced.
+fn zero_commit(app: &mut VectorcraftApp, ui: &Ui, at: Point) {
+    let live = zero_live(app, ui.ctx());
+    zero_cancel(app, ui);
+    let artboard = active_artboard(app);
+    let stored = app.session.active().map(|d| d.doc.stored_ruler_origin_for(artboard));
+    if live && stored != Some(at) {
+        run(app, "document.setRulerOrigin", json!({"x": at.x, "y": at.y, "artboard": artboard}));
+    }
+}
+
+/// The drag ends with no edit of its own: its state and its snapping guides go.
 fn zero_cancel(app: &mut VectorcraftApp, ui: &Ui) {
-    set_drag(ui, ZERO, None);
+    set_drag(ui.ctx(), ZERO, None);
     app.session.end_ruler_origin_drag();
 }
 
@@ -284,7 +315,7 @@ fn guide(app: &mut VectorcraftApp, ui: &Ui, drag: &GuideDrag) {
     let vertical = matches!(drag.along, Axis::Y);
     let mut state = match drag.phase {
         GesturePhase::Begin => Drag::begin(app),
-        _ => drag_state(ui, GUIDE).unwrap_or_else(|| Drag::begin(app)),
+        _ => drag_state(ui.ctx(), GUIDE).unwrap_or_else(|| Drag::begin(app)),
     };
     if app.ui.view.trim_view && !state.cancelled {
         state.cancelled = true;
@@ -316,5 +347,5 @@ fn guide(app: &mut VectorcraftApp, ui: &Ui, drag: &GuideDrag) {
         }
     }
     let ends = matches!(drag.phase, GesturePhase::Commit | GesturePhase::Cancel);
-    set_drag(ui, GUIDE, (!ends).then_some(state));
+    set_drag(ui.ctx(), GUIDE, (!ends).then_some(state));
 }
