@@ -328,17 +328,17 @@ fn noting_incomplete<T>(o: &FlattenOptions, evaluate: impl FnOnce() -> T) -> (T,
 
 /// Which of the objects in the layer of `d`, copies of objects `ids` of `src`, show a geometry effect
 /// that [`effects::bake_isolated_document`], given `faces`, could not apply in full, when it left one of
-/// them incomplete. Each is baked on its own. One that bakes in full only without its art that does not
-/// show ([`drop_hidden_art`]) loses that art in `d`, whose effects could otherwise take the limits that
-/// the rest needs. Those that bake in full alone can still reach a limit that they share: each of them
-/// that is baked then counts.
-fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[bool]) -> Vec<bool> {
+/// them incomplete. Each is baked on its own, and again without its art that does not show
+/// ([`drop_hidden_art`]) when that fails. Those that then bake in full lose that art in `d`, whose effects
+/// could otherwise take the limits that the rest needs. Those that bake in full alone can still reach a
+/// limit that they share: the ones past it count ([`note_past_shared_limit`]).
+fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[bool], o: &FlattenOptions) -> Vec<bool> {
     let mut probe = isolated_doc(d, vec![]);
-    let mut fails = |art: Vec<Arc<Node>>, faces: &[bool]| {
+    let mut fails = |n: &Arc<Node>, faces: bool| {
         if let Some(children) = probe.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
-            *children = art;
+            *children = vec![n.clone()];
         }
-        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&probe, faces)).1
+        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&probe, &[faces])).1
     };
     let mut roots: Vec<Arc<Node>> = d.layers.first().and_then(|l| l.children()).cloned().unwrap_or_default();
     let mut incomplete: Vec<bool> = roots
@@ -346,30 +346,105 @@ fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[b
         .zip(ids.iter().zip(faces))
         .map(|(root, (&id, &faces))| {
             // This bake visits clipping children but does not place symbols or bake mask art separately.
-            if !effects::needs_bake(root) || !fails(vec![root.clone()], &[faces]) {
+            if !effects::needs_bake(root) || !fails(root, faces) {
                 return false;
             }
             let mut shown = (**root).clone();
             drop_hidden_art(&mut shown, clear_shape(src, id));
             let shown = Arc::new(shown);
-            if fails(vec![shown.clone()], &[faces]) {
+            if fails(&shown, faces) {
                 return true;
             }
             *root = shown;
             false
         })
         .collect();
-    let whole = roots.iter().zip(faces).zip(&incomplete).filter(|(_, incomplete)| !**incomplete);
-    let (whole, whole_faces): (Vec<_>, Vec<_>) = whole.map(|((n, &faces), _)| (n.clone(), faces)).unzip();
-    if fails(whole, &whole_faces) {
-        for (incomplete, n) in incomplete.iter_mut().zip(&roots) {
-            *incomplete |= n.visible && effects::needs_bake(n);
+    // A distorted Repeater that does not show takes nothing from the shared limits, and one past them does
+    // not count.
+    let written = effects::WrittenArt { hidden: true, ..Default::default() };
+    for ((root, &id), _) in roots.iter_mut().zip(ids).zip(&incomplete).filter(|(_, incomplete)| !**incomplete) {
+        if effects::holds_distorted_repeater(d, root, written) {
+            drop_hidden_art(Arc::make_mut(root), clear_shape(src, id));
         }
     }
+    let clip_bounds = |id: NodeId| {
+        let (region, _) = effects::clip_outline(src.node(id)?.children()?.first()?)?;
+        PathData::from_bezpath(&region).bounds()
+    };
+    let reaches = roots.iter().zip(ids).map(|(root, &id)| {
+        let shows = !shows_nothing(src, id, root) || (src.is_visible(id) && clear_shape(src, id).shows());
+        let own = reach(root).filter(|_| shows)?;
+        let clipped = clip_ancestors(src, id).into_iter().try_fold(own, |r, clip| clip_bounds(clip).map(|b| r.intersect(b)))?;
+        (clipped.area() > 0.0).then_some(clipped)
+    });
+    let reaches: Vec<Option<Rect>> = reaches.collect();
+    note_past_shared_limit(d, &roots, &reaches, faces, &mut incomplete, o);
     if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
         *children = roots;
     }
     incomplete
+}
+
+/// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
+/// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
+/// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
+/// that do not show: `reaches` gives where each shows. Geometry effects are no transparency: baking
+/// replaces them with their art.
+fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<Rect>], faces: &[bool], incomplete: &mut [bool], o: &FlattenOptions) {
+    fn keep_raster_effects(n: &mut Node) {
+        n.appearance.effects.retain(|e| effects::is_raster(&e.id));
+        n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
+        n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
+    }
+    // An object with an opacity mask shows transparency whatever its mask holds.
+    fn symbols_in(n: &Node) -> HashSet<&str> {
+        if !n.visible {
+            return HashSet::new();
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
+            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
+        }
+    }
+    let shows_transparency = |n: &Node| {
+        let mut n = n.clone();
+        keep_raster_effects(&mut n);
+        o.shows_transparency(d, &n) || o.draws_see_through_image(&n) || shows_transparent_tiles(d, &n, o)
+    };
+    if incomplete.iter().filter(|incomplete| !**incomplete).count() < 2 {
+        return;
+    }
+    // The symbols whose art shows transparency, that of the symbols in it included.
+    let holds: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), symbols_in(&s.art))).collect();
+    let mut clear: HashSet<&str> = d.symbols.iter().filter(|s| shows_transparency(&s.art)).map(|s| s.name.as_str()).collect();
+    loop {
+        let before = clear.len();
+        for (name, inner) in &holds {
+            if !inner.is_disjoint(&clear) {
+                clear.insert(*name);
+            }
+        }
+        if clear.len() == before {
+            break;
+        }
+    }
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
+    let mut flattened = see_through.clone();
+    // A cancelled sweep leaves the order as it is: the plan stops before it is used.
+    for g in flatten_groups(reaches, reaches, &see_through, 0.0).unwrap_or_default() {
+        if g.iter().any(|&i| see_through[i]) {
+            g.into_iter().for_each(|i| flattened[i] = true);
+        }
+    }
+    let mut whole: Vec<usize> = (0..roots.len()).filter(|&i| !incomplete[i]).collect();
+    whole.sort_by_key(|&i| (reaches[i].is_none(), !see_through[i], !flattened[i]));
+    let faces: Vec<bool> = whole.iter().map(|&i| faces[i]).collect();
+    let probe = isolated_doc(d, whole.iter().map(|&i| (*roots[i]).clone()).collect());
+    for (i, past_limit) in whole.into_iter().zip(effects::incomplete_in_isolated_document(&probe, &faces)) {
+        incomplete[i] = past_limit;
+    }
 }
 
 /// Bake whole roots first to preserve their share of the bake budget, then restore paint order.
@@ -431,7 +506,7 @@ fn plan_keeping(
     vectorcraft_doc::cancel::check()?;
     let mut incomplete = vec![false; roots.len()];
     let baked = if failed {
-        incomplete = incomplete_roots(&mut tmp, src, roots, &faces);
+        incomplete = incomplete_roots(&mut tmp, src, roots, &faces, o);
         bake_whole_roots_first(tmp, &faces, &incomplete)
     } else {
         baked.unwrap_or(tmp)
@@ -4826,13 +4901,10 @@ mod tests {
     use super::*;
     use crate::Session;
 
-    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
-    /// when it is above the other. The objects keep their order.
-    #[test]
-    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+    /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
+    fn distorted_repeaters(d: &mut Document) -> ([Node; 2], usize) {
         use vectorcraft_doc::{RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
 
-        let mut d = Document::new(100.0, 100.0);
         let mut square = |side| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
         let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
         let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
@@ -4840,10 +4912,42 @@ mod tests {
         grid.distorted = true;
         let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
         grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
-        let first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        let mut first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        // A geometry effect of its own, which is no transparency.
+        first.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
         let second = d.reid(&first);
+        let cost = effects::bake_art(d, &second).unwrap().count_with_masks();
+        ([first, second], cost)
+    }
+
+    /// Of objects that share the room for one distorted Repeater, only the Repeater past it is incomplete.
+    /// One that shows transparency takes the room before an opaque one under it.
+    #[test]
+    fn only_the_objects_past_a_shared_limit_are_incomplete() {
+        for (see_through, expected) in [(false, [false, true, false]), (true, [true, false, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, mut second], cost) = distorted_repeaters(&mut d);
+            second.opacity = if see_through { 0.5 } else { 1.0 };
+            let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            path.opacity = 0.5;
+            path.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 1}), visible: true });
+            let roots = [first, second, path].map(Arc::new);
+
+            let mut incomplete = [false; 3];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 3], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "see-through: {see_through}");
+        }
+    }
+
+    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
+    /// when it is above the other. The objects keep their order.
+    #[test]
+    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+        let mut d = Document::new(100.0, 100.0);
+        let ([first, second], cost) = distorted_repeaters(&mut d);
         let (first_id, second_id) = (first.id, second.id);
-        let cost = effects::bake_art(&mut d, &second).unwrap().count_with_masks();
         let tmp = isolated_doc(&d, vec![first, second]);
 
         let baked = effects::with_repeater_allowance(cost, || bake_whole_roots_first(tmp, &[false, false], &[true, false]));

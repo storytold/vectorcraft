@@ -12811,11 +12811,13 @@ Expand Appearance, the command fails without changes: "Flatten Transparency: a g
 full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
 pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
 a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
-art does not count when it paints nothing and everything it clips is hidden or at 0% opacity, unless a knockout group or
-a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
+art does not count when it paints nothing and everything it clips is hidden, unpainted or at 0% opacity, unless a
+knockout group or page or a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
-for one on a path whose strokes it outlines. Type on a perspective plane stays type when hidden or in a group at 0%
-opacity, and a hidden path or a path in a group at 0% opacity keeps its strokes.
+for one on a path whose strokes it outlines. When such type or such a path is hidden, the command leaves it as it is:
+the type stays type and the path keeps its strokes. The same goes for one in a group at 0% opacity, unless the group
+removes the art below it in a knockout group or page, or a group or layer around it that is not at 0% opacity has a
+fill or stroke of its own.
 A hidden clipping path still counts where it clips art that shows. An object that the command leaves as it is keeps its
 effects. Exports that flatten transparency draw the art as the canvas does.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art

@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
 
-use super::analysis::fully_transparent;
+use super::analysis::draws_nothing_at_opacity;
 use super::apply::{EFFECT_INCOMPLETE, stroked};
 use super::options::FlattenOptions;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result, effects};
@@ -283,7 +283,8 @@ impl Files {
         vectorcraft_doc::cancel::check()?;
         let (mut left, mut incomplete) = (self.left, false);
         let expanded = expand_drawn_instance(d, id, &mut left, o.whole_effects.then_some(&mut incomplete))?;
-        if incomplete && d.is_visible(id) && !fully_transparent(d, id) {
+        // The fill or stroke of a group around it paints no shape of an instance.
+        if incomplete && d.is_visible(id) && !draws_nothing_at_opacity(d, id) {
             return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
         if expanded.ok_or_else(too_many)? {

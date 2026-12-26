@@ -2650,7 +2650,18 @@ pub fn bake_document(doc: &Document) -> Option<Document> {
 /// it reshape its 3D art and leave images as they are ([`crate::has_paths_only_effects_around`]). Its
 /// 3D effects in Render Settings › Rendered then give their shaded faces instead of their image.
 pub fn bake_isolated_document(doc: &Document, faces: &[bool]) -> Option<Document> {
-    bake_with_faces(doc, None, faces)
+    bake_with_faces(doc, None, faces, None)
+}
+
+/// Whether each object in the one layer of `doc`, in order, has a geometry effect that
+/// [`bake_isolated_document`] could not apply in full. The objects share the limits of one bake, so one
+/// whose effects apply in full on its own can count when those before it used them up.
+pub fn incomplete_in_isolated_document(doc: &Document, faces: &[bool]) -> Vec<bool> {
+    let mut incomplete = vec![];
+    crate::noting_incomplete_effects(|| bake_with_faces(doc, None, faces, Some(&mut incomplete)));
+    // Nothing is baked in a document without anything to bake.
+    incomplete.resize(faces.len(), false);
+    incomplete
 }
 
 /// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
@@ -2778,11 +2789,17 @@ pub(crate) fn uncounted<T>(f: impl FnOnce() -> T) -> T {
 /// [`bake_document`], or with `placing` [`bake_document_placing_symbols`] with that `clip_slices`,
 /// [`Placing::most_nodes`] and [`Placing::layers`].
 fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<Document> {
-    bake_with_faces(doc, placing, &[])
+    bake_with_faces(doc, placing, &[], None)
 }
 
-/// [`bake`] with the `faces` of [`bake_isolated_document`].
-fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, faces: &[bool]) -> Option<Document> {
+/// [`bake`] with the `faces` of [`bake_isolated_document`]. `incomplete` gets a value for each object that
+/// `faces` has one for ([`incomplete_in_isolated_document`]).
+fn bake_with_faces(
+    doc: &Document,
+    placing: Option<(bool, u64, WrittenLayers)>,
+    faces: &[bool],
+    mut incomplete: Option<&mut Vec<bool>>,
+) -> Option<Document> {
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
@@ -2820,13 +2837,21 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     NESTED_DROPPED.with(|c| c.set(0));
     let layers = d.layers.clone();
     let mut bake_layer = |l: &Arc<Node>| {
-        if !faces.contains(&true) {
+        if !faces.contains(&true) && incomplete.is_none() {
             return bake_node(&mut d, l).map(Arc::new).unwrap_or_else(|| l.clone());
         }
         let mut layer = l.clone();
         for (c, faces) in Arc::make_mut(&mut layer).children_mut().into_iter().flatten().zip(faces) {
             FACES.set(*faces);
-            if let Some(baked) = crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c))) {
+            let mut bake = || crate::group::taken_from_around(*faces, || one_deeper(|| bake_node(&mut d, c)));
+            let baked = if let Some(incomplete) = incomplete.as_deref_mut() {
+                let (baked, failed) = crate::noting_incomplete_effects(bake);
+                incomplete.push(failed);
+                baked
+            } else {
+                bake()
+            };
+            if let Some(baked) = baked {
                 *c = Arc::new(baked);
             }
         }
