@@ -150,7 +150,10 @@ fn recorded_steps_come_in_with_their_values() {
             "adobe_scale",
             scale_values(0, "50.0", "-150"),
             "object.scale",
-            json!({"sx": 50.0, "sy": -150.0, "basis": "page", "strokes": true, "copy": false, "guideBox": true, "guideLines": true}),
+            json!({
+                "sx": 50.0, "sy": -150.0, "basis": "page", "pivot": "page", "strokes": true, "copy": false,
+                "guideBox": true, "guideLines": true,
+            }),
         ),
         ("ai_plugin_pathfinder", vec![choice("name", 0)], "object.pathfinder.unite", json!({})),
         ("ai_plugin_pathfinder", vec![choice("name", 3)], "object.pathfinder.minusFront", json!({})),

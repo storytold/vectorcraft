@@ -835,6 +835,32 @@ mod tests {
         }
     }
 
+    /// While the bounding box is turned, Scale and Reflect act along the page's axes: the page bounds of
+    /// the 60 × 20 pt rectangle at 30° (62 × 47 pt) get twice as wide, and a reflected box stands at -30°.
+    #[test]
+    fn scale_and_reflect_act_along_the_page_while_the_box_is_turned() {
+        let turned = || {
+            let mut rig = Rig::new();
+            rig.app.run("object.rotate", json!({"angle": 30})).unwrap();
+            assert_eq!(rig.size(), (62.0, 47.0));
+            rig
+        };
+        let mut rig = turned();
+        rig.open("object.scale");
+        rig.set("uniform", json!(false));
+        rig.set("sx", json!(200));
+        rig.set("sy", json!(100));
+        rig.confirm();
+        assert_eq!(rig.size(), (124.0, 47.0));
+
+        let mut rig = turned();
+        rig.open("object.reflect");
+        rig.set("axis", json!("vertical"));
+        rig.confirm();
+        let angle = rig.app.selection_box().unwrap().angle;
+        assert!((angle + 30.0).abs() < 1e-6, "{angle}");
+    }
+
     /// #1915: Move's Distance and Angle follow Horizontal and Vertical, and they follow them back.
     /// The angle is counter-clockwise on the page and Vertical is down = +, so 90° moves up.
     #[test]

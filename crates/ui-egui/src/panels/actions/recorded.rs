@@ -217,15 +217,18 @@ fn move_by(v: &Values, first_quadrant: bool) -> Option<Value> {
 /// Scale: exactly Uniform (`unfm`) off, the horizontal (`hozn`) and vertical (`vtcl`) scales in
 /// percent, neither giving a factor of 0 (which `object.scale` returns an error for), along the page's
 /// axes, Scale Strokes (`line`) and Copy (`copy`). The values of a step with Uniform on are not
-/// published, so it is left out. `guideBox` and `guideLines` are written because a step without them
-/// plays as one saved before ruler guides could be angled.
+/// published, so it is left out. `pivot`, `guideBox` and `guideLines` are written because a step without
+/// them plays as one saved before they were added: about the center of the turned bounding box, and with
+/// ruler guides that could not be angled.
 fn scale(v: &Values) -> Option<Value> {
     v.are(5)?;
     let percent = |key| v.measure(key, PERCENT, -MAX_SCALE..=MAX_SCALE);
     let (sx, sy) = (percent(key(b"hozn"))?, percent(key(b"vtcl"))?);
     vectorcraft_engine::cmd::scale_factors(sx, sy).ok()?;
     let (strokes, copy) = (v.flag(key(b"line"))?, v.flag(key(b"copy"))?);
-    let params = json!({"sx": sx, "sy": sy, "basis": "page", "strokes": strokes, "copy": copy, "guideBox": true, "guideLines": true});
+    let params = json!({
+        "sx": sx, "sy": sy, "basis": "page", "pivot": "page", "strokes": strokes, "copy": copy, "guideBox": true, "guideLines": true,
+    });
     (!v.flag(key(b"unfm"))?).then_some(params)
 }
 

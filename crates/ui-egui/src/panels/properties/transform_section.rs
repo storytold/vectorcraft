@@ -42,11 +42,11 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             if transform::rotate_field(app, ui, &[], focus) {
                 app.ui.properties_panel.focus_selection = None;
             }
-            // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
-            // its icon follows the selection's turned box ([`transform::flip_icons`]).
-            let [horizontal, vertical] = transform::flip_icons(app);
-            IconButton::command(horizontal, "ui.transform.flipHorizontal").label(tl!("Flip Along Horizontal Axis")).show(ui);
-            IconButton::command(vertical, "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
+            // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910).
+            // Both act along the page's axes, so their icons stay the same while the box is turned.
+            let [horizontal, vertical] = transform::page_flips();
+            IconButton::command(IconId::new(transform::FLIP_LEFT_RIGHT_ICON), horizontal).label(tl!("Flip Along Horizontal Axis")).show(ui);
+            IconButton::command(IconId::new(transform::FLIP_TOP_BOTTOM_ICON), vertical).label(tl!("Flip Along Vertical Axis")).show(ui);
             more_options(app, ui);
         });
         if let Some(angle) = selected_segment_angle(app) {
