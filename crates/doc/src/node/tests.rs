@@ -1688,6 +1688,53 @@ fn the_parts_of_a_clipping_path_share_its_masks() {
     assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
 }
 
+#[test]
+fn clip_paint_keeps_the_identity_of_frames_with_no_fill_copy() {
+    use crate::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_color::{Color, Paint};
+
+    let set_identity = |n: &mut Node, name: &str| {
+        n.name = Some(name.into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/story".into();
+            a.image_map = ImageMap::Polygon;
+            a.data.push(("role".into(), name.into()));
+        });
+    };
+    let frame = |id: u64, name: &str, fill: Paint| {
+        let style = CharStyle { fill, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::ORIGIN, "Ab", style);
+        text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)) };
+        let mut node = Node::new(NodeId(id), NodeKind::Text(Box::new(text)));
+        set_identity(&mut node, name);
+        Arc::new(node)
+    };
+    let both = frame(3, "Both", Paint::solid(Color::BLACK));
+    let stroke_only = frame(4, "Stroke only", Paint::None);
+    let nested = Node::group(NodeId(2), vec![both.clone(), stroke_only.clone()]);
+    let mut story = Node::group(NodeId(1), vec![Arc::new(nested)]);
+    set_identity(&mut story, "Story");
+    story.extras_mut().clip_pieces = true;
+
+    let mut paint = story.clip_paint();
+    paint.keep_shared_stroke_links();
+    let fill = paint.fill.unwrap();
+    let stroke = paint.stroke.unwrap();
+    let fill_frames = fill.children().unwrap()[0].children().unwrap();
+    let stroke_frames = stroke.children().unwrap()[0].children().unwrap();
+    assert_eq!(fill_frames.len(), 1);
+    assert_eq!(stroke_frames.len(), 2);
+    let link = ObjectAttributes { url: "https://example.com/story".into(), image_map: ImageMap::Polygon, ..Default::default() };
+    for (original, fill, stroke) in [(&story, &fill, &stroke), (both.as_ref(), fill_frames[0].as_ref(), stroke_frames[0].as_ref())] {
+        assert_eq!(fill.name, original.name);
+        assert_eq!(fill.extras().attrs, original.extras().attrs);
+        assert_eq!(stroke.name, None);
+        assert_eq!(stroke.extras().attrs.as_deref(), Some(&link));
+    }
+    assert_eq!(stroke_frames[1].name, stroke_only.name);
+    assert_eq!(stroke_frames[1].extras().attrs, stroke_only.extras().attrs);
+}
+
 /// A clipping path that is a group of type paints its members' frames, fills and strokes when it is marked as a group of
 /// pieces, each part holding the members that have it, and nothing without the mark.
 #[test]

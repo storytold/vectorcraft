@@ -1,6 +1,7 @@
 use super::kind::NodeKind;
-use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, Outliner, Rect, shapes};
+use super::{Appearance, Arc, BezPath, FillRule, Node, NodeId, ObjectAttributes, Outliner, Rect, shapes};
 use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, expanded_with_placed_frames, is_live, with_generation_budget};
+use std::collections::HashSet;
 
 /// Unites filled regions (each under its own fill rule) into one path filled non-zero. Booleans
 /// live above this crate (`craft-pathops`), so callers supply it.
@@ -661,4 +662,28 @@ pub struct ClipPaint {
     pub fill: Option<Node>,
     /// The clipping path with only its strokes: painted over the clipped art, not clipped.
     pub stroke: Option<Node>,
+}
+
+impl ClipPaint {
+    /// Keep only the link on each stroke object that also has a fill copy, which carries its name and attributes.
+    pub fn keep_shared_stroke_links(&mut self) {
+        fn keep_links(n: &mut Node, filled: &HashSet<NodeId>) {
+            if filled.contains(&n.id) {
+                n.name = None;
+                if n.extras().attrs.is_some() {
+                    n.edit_attrs(|a| *a = ObjectAttributes { url: std::mem::take(&mut a.url), image_map: a.image_map, ..Default::default() });
+                }
+            }
+            for child in n.children_mut().into_iter().flatten() {
+                keep_links(Arc::make_mut(child), filled);
+            }
+        }
+
+        let (Some(fill), Some(stroke)) = (&self.fill, &mut self.stroke) else { return };
+        let mut filled = HashSet::new();
+        fill.walk(&mut |n| {
+            filled.insert(n.id);
+        });
+        keep_links(stroke, &filled);
+    }
 }

@@ -539,6 +539,39 @@ fn the_frames_of_a_clipping_story_keep_one_identity_each() {
 }
 
 #[test]
+fn a_baked_clipping_story_writes_a_painted_frames_identity_once() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut text = point("Hi");
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)) };
+    for run in &mut text.runs {
+        run.style.stroke = Paint::solid(vectorcraft_color::Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let mut painted = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text.clone())));
+    painted.name = Some("Painted frame".into());
+    painted.edit_attrs(|a| a.data.push(("role".into(), "painted-frame".into())));
+
+    text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(80.0, 0.0, 160.0, 80.0)) };
+    let mut moved = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    moved.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "distort.transform".into(),
+        params: serde_json::json!({"moveH": 10}),
+        visible: true,
+    });
+    let mut story = Node::group(d.alloc_id(), vec![Arc::new(painted), Arc::new(moved)]);
+    story.extras_mut().clip_pieces = true;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(story)]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    assert_eq!(svg.matches("id=\"Painted_frame\"").count(), 1, "{svg}");
+    assert!(!svg.contains("id=\"Painted_frame-2\""), "{svg}");
+    assert_eq!(svg.matches("data-name=\"Painted frame\"").count(), 1, "{svg}");
+    assert_eq!(svg.matches("data-role=\"painted-frame\"").count(), 1, "{svg}");
+}
+
+#[test]
 fn svg_source_marks_the_fill_copy_of_a_path_clipping_with_type() {
     use craft_svg::tree::usvg::roxmltree;
 

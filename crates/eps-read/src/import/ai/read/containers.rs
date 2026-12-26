@@ -429,7 +429,7 @@ impl<'a> Reader<'a> {
         }
         let (masks, rest): (Vec<Indexed>, Vec<Indexed>) = std::mem::take(kids).into_iter().enumerate().partition(|(i, _)| type_masks.contains(i));
         let rest_clips: Vec<usize> = rest.iter().enumerate().filter(|(_, (i, _))| clip_indices.contains(i)).map(|(at, _)| at).collect();
-        if !rest_clips.is_empty() && masks.iter().any(|(_, n)| is_painted(n) || self.type_paints.contains_key(&n.id)) {
+        if !rest_clips.is_empty() && masks.iter().any(|(_, n)| paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
             self.warn(WRAPAROUND_PAINT_CLIP);
         }
         let alone = rest.is_empty();
@@ -468,9 +468,14 @@ impl<'a> Reader<'a> {
         let mut painted_types: HashMap<NodeId, usize> = HashMap::new();
         for &(i, group) in &masks {
             let painted = kids.get(i).map_or(0, |n| {
-                self.type_paints
-                    .get(&n.id)
-                    .map_or_else(|| usize::from(is_painted(n)), |paint| paint.behind.len() + paint.under.len() + paint.over.len())
+                if let Some(paint) = self.type_paints.get(&n.id) {
+                    paint.behind.len() + paint.under.len() + paint.over.len()
+                } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
+                    let paint = n.clip_paint();
+                    usize::from(paint.background.is_some()) + usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
+                } else {
+                    usize::from(is_painted(n))
+                }
             });
             *painted_types.entry(group).or_default() += painted;
         }
@@ -495,7 +500,7 @@ impl<'a> Reader<'a> {
         }
         for &(i, group) in &masks {
             let (Some((state, mask, shared, group_blends)), Some(n)) = (looks.get(&group), kids.get_mut(i)) else { continue };
-            if !(is_painted(n) || self.type_paints.contains_key(&n.id)) {
+            if !(paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
                 continue;
             }
             self.take_wraparound_transparency(n, *state, *shared, *group_blends);
@@ -540,15 +545,20 @@ impl<'a> Reader<'a> {
     }
 
     /// Give type the explicit wrap option of its stand-in, and give the name, attributes and XML id to the first frame
-    /// of linked areas or to the type itself. The type's own settings take precedence.
+    /// of linked areas or to the type itself. The type's own settings take precedence. A marked mask group takes the
+    /// stand-in's Knockout Group setting when its own is neutral.
     fn name_stood_for(&mut self, kids: &mut [Node], masks: &[(usize, NodeId)], stand_ins: &[usize]) {
         let groups: HashMap<NodeId, usize> = stand_ins.iter().filter_map(|&i| kids.get(i).map(|g| (g.id, i))).collect();
         for &(i, group) in masks {
             let (Some(g), Some(id)) = (groups.get(&group).and_then(|&at| kids.get(at)), kids.get(i).map(|n| n.id)) else { continue };
             let wrap = g.extras().wrap;
+            let knockout = g.knockout;
             let first_frame = self.linked_clips.get(&id).is_none_or(|first| *first == id);
             let metadata = (first_frame && !self.legacy_slot_ids.contains_key(&group)).then(|| (g.name.clone(), g.extras().attrs.clone()));
             let Some(n) = kids.get_mut(i) else { continue };
+            if n.knockout == Knockout::Neutral && matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
+                n.knockout = knockout;
+            }
             if wrap.is_some() && n.extras().wrap.is_none() {
                 n.extras_mut().wrap = wrap;
             }
@@ -3757,6 +3767,11 @@ pub(super) const MAX_TYPE_CUT_WORK: usize = 1 << 25;
 
 fn is_type(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Text(_))
+}
+
+/// A painted type mask or a group marked to paint as a clipping path.
+fn paints_wraparound_mask(n: &Node) -> bool {
+    is_painted(n) || (matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces)
 }
 
 /// Is `n`, a clipping path, type or a group with type ([`Reader::type_compound`]), alone or in the group of a linked text

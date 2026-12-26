@@ -3501,8 +3501,8 @@ fn separate_clip_with<E>(
     if !n.clips() {
         return Ok(None);
     }
-    let paint = first.clip_paint();
-    let mut background = paint.background.map(Arc::new);
+    let mut paint = first.clip_paint();
+    let mut background = paint.background.take().map(Arc::new);
     if let Some(frame) = &mut background {
         reserve(frame.count_with_masks())?;
         visit(frame)?;
@@ -3517,6 +3517,9 @@ fn separate_clip_with<E>(
         }
         return Ok(Some(without_clip_region(m, background, stroke)));
     };
+    if matches!(first.kind, NodeKind::Group { .. }) {
+        paint.keep_shared_stroke_links();
+    }
     let mut members = vec![Arc::new(clip)];
     members.extend(paint.fill.map(Arc::new));
     members.extend(rest.iter().cloned());

@@ -1658,7 +1658,11 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
         return Some(baked);
     };
     let mut paint = first.clip_paint();
-    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    if matches!(first.kind, NodeKind::Group { .. }) {
+        paint.keep_shared_stroke_links();
+    } else {
+        keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
+    }
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
     let mut seen = std::collections::HashSet::from([n.id, first.id]);

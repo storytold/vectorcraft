@@ -9187,6 +9187,32 @@ fn painted_legacy_linked_area_type_used_as_a_mask_takes_the_transparency_of_its_
     assert_eq!((warned(MASK_NOT_CLIPPED), warned("group transparency")), (false, true), "{:?}", r.warnings);
 }
 
+#[test]
+fn painted_linked_type_in_a_compound_wraparound_mask_takes_opacity_as_a_group() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    for (mode, own, knockout, expected, warnings) in [
+        ("4", "", 0, Knockout::Off, 0),
+        ("4", "", 1, Knockout::On, 0),
+        ("6", "", 0, Knockout::Off, 1),
+        ("4", "0 1 0 0 0 Xy\n", 1, Knockout::Off, 0),
+    ] {
+        let r = legacy_read(&format!(
+            "q\n*w\n0 0 0 1 k\n1 0 0 XA\n1 w\n*u\n{}*U\n{own}*W\n0 0.5 0 {knockout} 0 Xy\n{square}Q\n",
+            linked_type(mode)
+        ));
+        let a = art(&r.doc);
+        let (clip, clipped) = clip_and_art(&a[0]);
+        assert_eq!((linked_clip_frames(clip).len(), clip.extras().clip_pieces, clipped.len()), (2, true, 1), "{clip:?}");
+        assert_eq!(clip.opacity, 0.5);
+        assert_eq!(clip.children().unwrap().iter().map(|n| n.opacity).collect::<Vec<_>>(), [1.0; 2]);
+        assert_eq!(r.warnings.len(), warnings, "mode {mode}, knockout {knockout}: {:?}", r.warnings);
+        assert_eq!(clip.knockout, expected, "mode {mode}, own state {own:?}, stand-in knockout {knockout}");
+        if warnings == 1 {
+            assert!(r.warnings[0].contains("group transparency"), "{:?}", r.warnings);
+        }
+    }
+}
+
 /// Linked type used as a mask in the art of text that was never updated is one object there: a name after the text is
 /// that of the group of its frames, which clips what is around the text.
 #[test]
