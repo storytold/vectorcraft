@@ -972,6 +972,50 @@ fn a_translucent_fill_rasterized_on_white_expands_with_opaque_white() {
     assert!(diff < 150, "{diff} pixels differ");
 }
 
+/// The image of a Multiply fill's Rasterize effect, moved by a Transform effect of the fill or of the
+/// object, expands blended with the art behind the object, whose opacity stays. An image that also
+/// holds another fill does not blend, and the result says so.
+#[test]
+fn a_moved_rasterize_image_expands_blended_with_the_art_behind_it() {
+    let effect = |id: &str, params: Value| vectorcraft_render::effects::new_effect(id, &params).unwrap();
+    let rasterize = || effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+    let moved = || effect("distort.transform", json!({"moveH": 10}));
+    let cyan = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+        (fill.blend, fill.effects) = (BlendMode::Multiply, effects);
+        AppearanceItem::Fill(fill)
+    };
+    let under = || AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 1.0, 0.0))));
+    for (what, items, own, opacity, lost) in [
+        ("moved by the fill", vec![cyan(vec![rasterize(), moved()])], vec![], 1.0, false),
+        ("moved by the object", vec![cyan(vec![rasterize()])], vec![moved()], 1.0, false),
+        ("on a translucent object", vec![cyan(vec![rasterize(), moved()])], vec![], 0.5, false),
+        ("with a fill under it", vec![under(), cyan(vec![rasterize(), moved()])], vec![], 1.0, true),
+    ] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 180, "height": 180}));
+        run(&mut s, "paint.setFill", json!({"color": "#ffff00"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 40, "y": 50, "width": 80, "height": 70}))["id"].as_u64().unwrap());
+        s.edit("Appearance", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            (n.opacity, n.appearance.items, n.appearance.effects) = (opacity, items, own);
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        // Cyan multiplies with yellow to green, half of it at half the opacity.
+        let red = if opacity < 1.0 { 112..=144 } else { 0..=16 };
+        let green = before.pixels.as_chunks::<4>().0.iter().filter(|p| red.contains(&p[0]) && p[1] > 239 && p[2] < 16).count();
+        assert!(green > 1000, "{what}: {green} pixels are green");
+        let out = run(&mut s, "effect.expandAppearance", json!({}));
+        assert_eq!(out.get("warning").is_some(), lost, "{what}: {out}");
+        // Beside the fill under it, the moved image no longer multiplies with the yellow square.
+        let diff = differing(&before, &render(&s), 40);
+        assert_eq!(diff >= 150, lost, "{what}: {diff} pixels differ");
+    }
+}
+
 /// An image can hold one blend mode: Expand Appearance says so once when a fill has both a Multiply
 /// shadow and a blur, on however many objects.
 #[test]

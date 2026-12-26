@@ -13787,12 +13787,15 @@ a group of its fills and strokes stays locked as that group, and the pieces insi
 inner glow replaces an object or a group with an image, the image replaces its copies and members, locked ones included. Geometry effects are baked; raster effects become an embedded image at
 the document's raster effects resolution (shadows and outer glows under the art, showing through its translucent parts,
 and those of a path's, group's or layer's upper fill or stroke over the art it paints on; a blur, feather or inner
-glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or a shadow or outer glow
-has one, each fill and stroke becomes an object or an image of its own, so it blends with the art behind the object as on
-the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a fill with both a Multiply Drop
-Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the result and the export include a
-`warning` (VectorCraft's own rule). Type with a geometry effect (Outline Object included) or with fills and strokes of its own
-is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
+glow replaces the object with the image). When a fill or stroke of a path, compound path or type has a blend mode, or
+a shadow or outer glow has one, each fill and stroke becomes an object or an image of its own, so it blends with the
+art behind the object as on the canvas, where the pixels that a blur, feather or Rasterize effect makes of a fill or
+stroke have its blend mode. PDF export does the same. When one image has to hold effects with a blend mode, as for a
+fill with both a Multiply Drop Shadow and a Gaussian Blur, the image does not blend with the art behind it, and the
+result and the export include a `warning` (VectorCraft's own rule). When a Transform effect moves the image
+of a fill's or stroke's Rasterize effect, Expand Appearance also makes one image of a path that has several fills and
+strokes, or a shadow or glow beside that image. Type with a geometry effect (Outline Object included) or with fills
+and strokes of its own is outlined; type that has no fills or strokes of its own and whose only effects are shadows or outer glows stays
 type, with the image under it. A group's or layer's own fills and strokes become objects among its members, and its
 members are expanded too. The clipping path of a clip group or clipping layer expands to the region it clips to: its
 geometry effects are baked into that region (on type, fill and stroke effects reshape only their paint). What it paints

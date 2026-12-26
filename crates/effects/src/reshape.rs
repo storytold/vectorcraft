@@ -4994,7 +4994,8 @@ impl<'a> ItemPieces<'a> {
 
     /// `item` as a path of its own whose image its effects and `n`'s place. Its raster effects follow the
     /// Transform effects of `n` that apply before them, as they do on `n` ([`crate::item_effects_in`]).
-    /// `None` when they place none, and past the limits on the images.
+    /// The image has the blend mode of `item` ([`crate::raster::blend_image`]), and the opacity of `item`
+    /// stays in it. `None` when they place none, and past the limits on the images.
     fn image_of(&mut self, item: &AppearanceItem) -> Option<Node> {
         let effects = crate::item_effects_in(&self.before, item.effects(), self.n.id.0);
         let list: Vec<Effect> = self.before.iter().chain(&*effects).chain(&self.after).cloned().collect();
@@ -5002,9 +5003,14 @@ impl<'a> ItemPieces<'a> {
         let moves_art: Vec<usize> = self.after_moves_art.iter().map(|i| after + i).collect();
         let mut alone = item.clone();
         alone.effects_mut().clear();
+        let blend = std::mem::take(match &mut alone {
+            AppearanceItem::Fill(f) => &mut f.blend,
+            AppearanceItem::Stroke(s) => &mut s.blend,
+        });
         let mut image = self.piece(vec![alone], list);
         // The fill or stroke of `image` has no effects left, so no more images are counted from its marks.
         image.extras_mut().image_marks = (!moves_art.is_empty()).then(|| Box::new(ImageMarks { moves_art, ..Default::default() }));
+        crate::raster::blend_image(&mut image, blend);
         (places_own_image(&image) && self.room.take(&image)).then_some(image)
     }
 
@@ -5082,6 +5088,7 @@ fn own_image_group(n: &Node) -> Option<Node> {
     // The raster effects around the image draw what is in it once more each.
     marks.draws = marks.draws.saturating_mul(around.len().saturating_add(1));
     marks.moves_art.retain(|i| *i < end);
+    let blend = std::mem::take(&mut marks.blend);
     let mut group = one_piece(n);
     for piece in group.children_mut()?.iter_mut().map(Arc::make_mut) {
         (piece.name, piece.visible) = (None, true);
@@ -5089,9 +5096,17 @@ fn own_image_group(n: &Node) -> Option<Node> {
         // patterns of the art.
         piece.appearance.effects = effects.iter().take(end).chain(&on_the_art).cloned().collect();
         piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
+        crate::raster::blend_image(piece, blend);
     }
+    // An effect around the image that changes its pixels draws them over nothing, and then its own
+    // with the same mode.
+    let changes = blend != Default::default() && !crate::raster_effects(&around).iter().all(RasterFx::is_below);
     group.appearance.effects = around;
-    Some(dressed_keeping_effects(group, n))
+    let mut group = dressed_keeping_effects(group, n);
+    if changes {
+        group.extras_mut().image_marks = Some(Box::new(ImageMarks { blend, ..Default::default() }));
+    }
+    Some(group)
 }
 
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or

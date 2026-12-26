@@ -1075,6 +1075,51 @@ pub(crate) fn image_marks_within(n: &Node) -> ImageMarks {
     marks
 }
 
+/// The blend mode that the pixels of `n`'s own raster effects are drawn with ([`ImageMarks::blend`]):
+/// Normal but in the art made to place the image of a fill or stroke ([`crate::item_image_group`]).
+pub fn pixels_blend(n: &Node) -> BlendMode {
+    n.extras().image_marks.as_ref().map_or(BlendMode::Normal, |marks| marks.blend)
+}
+
+/// Draw the image that the effects of `n` make with the blend mode `blend` of the fill or stroke that
+/// `n` is: as the mode of `n`, or as that of its pixels alone ([`pixels_blend`]) when shadows or glows
+/// with modes of their own draw beside the image. A Rasterize effect takes earlier shadows and glows
+/// into its image. An effect that changes pixels after the last Transform effect that places the
+/// image ([`placed_image_end`]) also takes the shadows and glows before that placement into its pixels.
+pub(crate) fn blend_image(n: &mut Node, blend: BlendMode) {
+    if blend == BlendMode::Normal {
+        return;
+    }
+    let effects = &n.appearance.effects;
+    let fx = placed_image_end(n)
+        .map(|end| raster_effects(&effects[end..]))
+        .filter(|tail| tail.iter().any(changes_pixels))
+        .unwrap_or_else(|| raster_effects(effects));
+    let beside = fx.iter().rev().take_while(|fx| !matches!(fx, RasterFx::Rasterize(_))).any(paints_with_mode);
+    if beside {
+        n.extras_mut().image_marks.get_or_insert_default().blend = blend;
+    } else {
+        n.blend = blend;
+    }
+}
+
+/// Does `fx` paint a shadow or glow that shows, which has a blend mode of its own?
+pub fn paints_with_mode(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0,
+        _ => false,
+    }
+}
+
+/// Does `fx` draw the content as pixels instead of letting it draw directly?
+pub fn changes_pixels(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => *radius > 0.0,
+        RasterFx::Pixel(_) | RasterFx::Rasterize(_) => true,
+        _ => false,
+    }
+}
+
 /// What is left of [`MAX_IMAGE_DRAWS`] and [`MAX_IMAGE_DEPTH`] for the images that the fills and
 /// strokes of one object place.
 pub(crate) struct ImageRoom {

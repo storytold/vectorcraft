@@ -384,33 +384,82 @@ fn a_fill_made_into_pixels_keeps_its_blend_mode() {
         vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}))],
         vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), blur()],
     ];
-    let over_green = |blend_row: bool, effects: Vec<Effect>| {
-        let mut d = Document::new(200.0, 200.0);
-        let rect = |d: &mut Document, r: Rect, paint: Paint| {
-            let look = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint))], ..Default::default() };
-            Node::path(d.alloc_id(), shapes::rectangle(r), look)
-        };
-        let under = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), solid(0.0, 1.0, 0.0));
-        let mut over = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), solid(1.0, 0.0, 0.0));
-        let AppearanceItem::Fill(fill) = &mut over.appearance.items[0] else { panic!("a fill") };
-        fill.effects = effects;
-        let multiply = vectorcraft_color::BlendMode::Multiply;
-        if blend_row {
-            fill.blend = multiply;
-        } else {
-            over.blend = multiply;
-        }
-        let art = Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over)]);
-        draw(d, art, Affine::IDENTITY)
-    };
     for effects in stacks {
-        let drawn = over_green(true, effects.clone());
-        assert_eq!(drawn.pixel(100, 100), [0, 0, 0, 255], "{effects:?}: red multiplies with green");
-        assert!(worst(&drawn, &over_green(false, effects.clone())) <= 2, "{effects:?}: as an object that multiplies");
+        let drawn = red_over_green(true, effects.clone(), vec![]);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{effects:?}: red multiplies with green"));
+        assert!(worst(&drawn, &red_over_green(false, effects.clone(), vec![])) <= 2, "{effects:?}: as an object that multiplies");
     }
-    let shadowed = over_green(true, vec![blur(), shadow(75.0, 0.0)]);
-    assert_eq!(shadowed.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green");
-    assert_eq!(shadowed.pixel(180, 100), [0, 0, 255, 255], "the Normal shadow covers the green");
+    let shadowed = red_over_green(true, vec![blur(), shadow(75.0, 0.0)], vec![]);
+    assert_near(shadowed.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green");
+    assert_near(shadowed.pixel(180, 100), [0, 0, 255, 255], "the Normal shadow covers the green");
+}
+
+/// A red square with the effects `own`, whose fill has the effects `on_fill`, over green. The fill has
+/// the Multiply blend mode when `blend_row`, else the square does.
+fn red_over_green(blend_row: bool, on_fill: Vec<Effect>, own: Vec<Effect>) -> Rendered {
+    let mut d = Document::new(200.0, 200.0);
+    let rect = |d: &mut Document, r: Rect, item: AppearanceItem| {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance { items: vec![item], ..Default::default() })
+    };
+    let green = AppearanceItem::Fill(FillLayer::new(solid(0.0, 1.0, 0.0)));
+    let under = rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), green);
+    let mut over = rect(&mut d, Rect::new(50.0, 50.0, 150.0, 150.0), red_fill(on_fill));
+    over.appearance.effects = own;
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    if blend_row {
+        let AppearanceItem::Fill(fill) = &mut over.appearance.items[0] else { panic!("a fill") };
+        fill.blend = multiply;
+    } else {
+        over.blend = multiply;
+    }
+    let art = Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over)]);
+    draw(d, art, Affine::IDENTITY)
+}
+
+/// `pixel` is `want`, but for the rounding of the pixels an effect makes.
+fn assert_near(pixel: [u8; 4], want: [u8; 4], what: &str) {
+    let off = pixel.iter().zip(want).map(|(a, b)| a.abs_diff(b)).max();
+    assert!(off.is_some_and(|off| off <= 2), "{what}: {pixel:?}, not {want:?}");
+}
+
+/// The image that a Rasterize effect makes of a Multiply fill multiplies with the art under it where a
+/// Transform effect of the fill or of the object moves it. The shadow of the fill keeps its own mode,
+/// listed before or after that Transform effect.
+#[test]
+fn a_moved_rasterize_image_keeps_the_blend_mode_of_its_fill() {
+    let raster = || fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72}));
+    let moved = || fx("distort.transform", json!({"moveH": 10}));
+    let blur = || fx("blur.gaussian", json!({"radius": 4}));
+    for (on_fill, own) in [
+        (vec![raster(), moved()], vec![]),
+        (vec![raster()], vec![moved()]),
+        (vec![raster(), moved(), blur()], vec![]),
+        (vec![raster(), moved(), raster(), moved()], vec![]),
+    ] {
+        let drawn = red_over_green(true, on_fill.clone(), own.clone());
+        let what = format!("{on_fill:?}, {own:?}");
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &what);
+        assert_near(drawn.pixel(30, 100), [0, 255, 0, 255], &what);
+        assert!(worst(&drawn, &red_over_green(false, on_fill, own)) <= 2, "{what}: as an object that multiplies");
+    }
+    let cast = || shadow(75.0, 0.0);
+    let strokes_only = || fx("distort.transform", json!({"objects": false, "strokes": true, "scaleH": 200, "scaleV": 200}));
+    for (on_fill, own) in [
+        (vec![raster(), cast(), moved()], vec![]),
+        (vec![raster(), moved(), cast()], vec![]),
+        (vec![raster(), cast()], vec![moved()]),
+        (vec![raster(), moved(), cast(), strokes_only(), blur()], vec![]),
+    ] {
+        let what = format!("{on_fill:?}, {own:?}");
+        let drawn = red_over_green(true, on_fill, own);
+        assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], &format!("{what}: red multiplies with green"));
+        assert_near(drawn.pixel(190, 100), [0, 0, 255, 255], &format!("{what}: the Normal shadow covers the green"));
+    }
+    // A blur after the Transform effect makes one image of the shadow and the fill.
+    let on_fill = vec![raster(), cast(), moved(), blur()];
+    let drawn = red_over_green(true, on_fill.clone(), vec![]);
+    assert_near(drawn.pixel(100, 100), [0, 0, 0, 255], "red multiplies with green under the blur");
+    assert!(worst(&drawn, &red_over_green(false, on_fill, vec![])) <= 2, "the blurred image multiplies as one object");
 }
 
 /// The area of a compound shape takes no effect from the fills of the type in it.

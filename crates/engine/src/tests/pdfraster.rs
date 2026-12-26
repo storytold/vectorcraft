@@ -500,6 +500,59 @@ fn pdf_blends_a_fill_with_a_raster_effect_with_the_art_behind_the_object() {
     }
 }
 
+/// The image of a Multiply fill's Rasterize effect, moved by a Transform effect of the fill or of the
+/// object, blends with the art behind the object in PDF. One image can't also hold a shadow that keeps
+/// its own mode, and the export says so.
+#[test]
+fn pdf_blends_a_moved_rasterize_image_with_the_art_behind_the_object() {
+    let rasterize = || Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    let params = json!({"mode": "normal", "color": "#0000ff", "x": 30, "y": 8, "blur": 0, "opacity": 100});
+    let shadow = || Effect { params: params.clone(), ..shadow() };
+    let zero_blur = Effect { params: json!({"radius": 0}), ..blur() };
+    for (on_fill, own, lost) in [
+        (vec![rasterize(), moved()], vec![], 0),
+        (vec![rasterize()], vec![moved()], 0),
+        (vec![rasterize(), moved(), shadow()], vec![], 0),
+        (vec![rasterize(), shadow(), moved()], vec![], 1),
+        (vec![rasterize(), shadow(), moved(), blur()], vec![], 0),
+        (vec![rasterize(), moved()], vec![zero_blur], 1),
+    ] {
+        let what = format!("{on_fill:?}, {own:?}");
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+        n.appearance.effects = own;
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects = on_fill;
+        add(&mut d, n);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; lost], "{what}");
+        // Red multiplies with blue to black inside the image. The image that loses the mode stays red.
+        let black = |drawn: Rendered| drawn.pixel(80, 90)[..3].iter().all(|v| *v < 16);
+        assert!(black(render(&d)), "{what}: the canvas");
+        assert_eq!(black(render(&vectorcraft_pdf::import(&r.bytes).unwrap())), lost == 0, "{what}: the PDF");
+    }
+}
+
+/// The opacity of a fill does not fade the white that its Rasterize effect paints under it.
+#[test]
+fn pdf_keeps_the_white_of_a_translucent_rasterized_fill_opaque() {
+    let (mut d, mut n) = over_blue_square(false);
+    n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    (fill.opacity, fill.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+    let params = json!({"background": "white", "useDocumentResolution": false, "resolution": 72});
+    fill.effects.push(Effect { id: effects::RASTERIZE.into(), params, visible: true });
+    add(&mut d, n);
+    let pdf = crate::cmd::rasterfx::export_pdf(&d, &Default::default()).unwrap();
+    // Half red on white is pink, and pink multiplies with blue to half blue.
+    for (what, drawn) in [("canvas", render(&d)), ("PDF", render(&vectorcraft_pdf::import(&pdf).unwrap()))] {
+        let pixel = drawn.pixel(80, 90);
+        assert!(pixel[0] < 16 && pixel[1] < 16 && (112..=144).contains(&pixel[2]), "{what}: {pixel:?}");
+    }
+}
+
 /// The characters, and the plain stroke next to them, stay type between the images of the fills
 /// that blend with the art behind. Without a blend mode, one image holds all the type.
 #[test]

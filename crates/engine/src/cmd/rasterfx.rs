@@ -844,6 +844,13 @@ fn one_item_image(n: &Node) -> Option<Node> {
     }
 }
 
+/// The blend mode that the image of path or compound path `n` takes from its one fill or stroke that
+/// paints, when Transform effects move that image ([`one_item_image`]). Normal for any other object,
+/// and when the image holds a shadow or glow that the canvas draws with a mode of its own.
+pub(crate) fn item_image_blend(n: &Node) -> BlendMode {
+    one_item_image(n).map_or(BlendMode::Normal, |image| image.blend)
+}
+
 /// Does `map`, one of those a Rasterize image is placed by ([`vectorcraft_render::rasterize_stage`]),
 /// place it? Not when it flattens it to a line or a point: the canvas draws nothing there.
 fn places(map: Affine) -> bool {
@@ -853,7 +860,8 @@ fn places(map: Affine) -> bool {
 
 /// `v` (an object without its raster effects) replaced by `image` of the object with them: the
 /// image takes its place with its id, name and transparency (a layer keeps the image as its only
-/// member).
+/// member). An image with a blend mode of its own gives it to `v`, or is the member of a group when
+/// `v` has transparency that applies to the blended result.
 pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
     // Raster preparation recorded the fallback with the pixels. The source's own
     // opacity mask still carries any fallback in its art independently.
@@ -877,7 +885,15 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // Its images don't knock each other out.
             v.knockout = Default::default();
         }
-        let mut n = Node { kind: image.kind, appearance: Default::default(), ..v };
+        let kind = if image.blend == BlendMode::Normal {
+            image.kind
+        } else if v.has_default_transparency() {
+            v.blend = image.blend;
+            image.kind
+        } else {
+            NodeKind::Group { children: vec![Arc::new(image)], clip: false }
+        };
+        let mut n = Node { kind, appearance: Default::default(), ..v };
         // A clip group's marks do not carry over to an image or a group of images.
         n.drop_marks_of_other_kinds();
         return n;
@@ -1009,13 +1025,14 @@ pub(crate) fn loses_blend(n: &Node) -> bool {
 
 /// Does shadow or outer glow `fx` paint with a blend mode?
 fn blends_below(fx: &RasterFx) -> bool {
-    match fx {
-        RasterFx::DropShadow { mode, opacity, .. } | RasterFx::OuterGlow { mode, opacity, .. } => *mode != BlendMode::Normal && *opacity > 0.0,
-        _ => false,
-    }
+    fx.is_below() && effects::paints_with_mode(fx) && fx.mode() != Some(BlendMode::Normal)
 }
 
 fn loses_row_or_shadow_blend(n: &Node) -> bool {
+    // The image of a fill or stroke whose shadow or glow has a mode of its own.
+    if effects::pixels_blend(n) != BlendMode::Normal {
+        return true;
+    }
     let shadows = |effects: &[Effect]| effects::raster_effects(effects).iter().any(blends_below);
     let row_blends = |i: &AppearanceItem| effects::paints(i) && (i.blend() != BlendMode::Normal || shadows(i.effects()));
     let rows = || row_blends_reach_backdrop(n) && n.appearance.items.iter().any(row_blends);
@@ -1053,14 +1070,14 @@ fn inner_glow_blends(n: &Node) -> bool {
 }
 
 /// Do the fills and strokes of `n` blend with the art behind it on the canvas? Its own shadows and
-/// glows leave them as they are, and its other raster effects draw them as pixels first.
+/// glows let the rows draw directly, as do Gaussian Blur and Feather at radius zero.
 fn row_blends_reach_backdrop(n: &Node) -> bool {
     !n.isolate && draws_rows_directly(n)
 }
 
 /// Do the fills and strokes of `n` blend with the art under them, at least that in the object?
 fn draws_rows_directly(n: &Node) -> bool {
-    let direct = |fx: &RasterFx| fx.is_below() || matches!(fx, RasterFx::InnerGlow { .. });
+    let direct = |fx: &RasterFx| !effects::changes_pixels(fx);
     effects::raster_effects(&n.appearance.effects).iter().all(direct) && !matches!(n.kind, NodeKind::SymbolInstance { .. })
 }
 
@@ -1113,10 +1130,7 @@ pub(crate) fn splits_for_blends(n: &Node) -> bool {
 fn mixes_blends(n: &Node) -> bool {
     n.appearance.items.iter().filter(|i| effects::paints(i)).any(|i| {
         let mut fx = effects::raster_effects(i.effects());
-        fx.retain(|fx| match fx {
-            RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } => *opacity > 0.0,
-            _ => true,
-        });
+        fx.retain(|fx| fx.mode().is_none() || effects::paints_with_mode(fx));
         let blended = i.blend() != BlendMode::Normal;
         !fx.iter().all(RasterFx::is_below) && fx.iter().any(|fx| blends_below(fx) || (blended && fx.mode().is_some()))
     })

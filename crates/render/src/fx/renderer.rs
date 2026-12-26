@@ -1045,7 +1045,7 @@ impl Renderer {
             bounds,
             kept,
             split: None,
-            blend: Default::default(),
+            blend: effects::pixels_blend(n),
         };
         let mut items = cached.map(|cache| &mut cache.items);
         self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
@@ -1307,7 +1307,7 @@ impl Renderer {
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
                     split: None,
-                    blend: Default::default(),
+                    blend: effects::pixels_blend(a),
                 };
                 self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| {
                     r.fx_placed = inside.clone();
