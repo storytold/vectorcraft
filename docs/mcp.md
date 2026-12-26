@@ -13963,6 +13963,10 @@ Two kinds of layers at the top of the document are counted the way EPS export an
 One is a layer whose Isolate Blending or Knockout Group can change how its art looks. The other is a layer with an
 effect that only reshapes its art, such as Transform. Overlapping objects in such a layer form a set. If the layer has
 a clipping mask, an effect, or a gradient or pattern in a fill or stroke of its own, all its art forms one set.
+A locked object is in the set of the objects it overlaps. When all the art of the layer forms one set, a locked object
+is in it also when it overlaps nothing. When a set is flattened, its locked objects are flattened too, and
+`expandedPatterns`, `outlinedStrokes` and `outlinedText` can list them. A set in which every object is locked is not
+counted.
 A set counts as one object in `transparentObjects` and `allAffected` when an object in the set has transparency.
 It also counts as one object in `allAffected` when a see-through object from another layer overlaps it.
 A set uses the layer's `id`. An object that is alone in its set keeps its own `id`. The `id` of a layer can occur

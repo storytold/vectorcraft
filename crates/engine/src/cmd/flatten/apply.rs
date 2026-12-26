@@ -63,8 +63,12 @@ impl Plan {
         // The kept groups with transparency hold see-through objects that paint nothing, or images that
         // Preserve Overprints keeps.
         let (shown, mut transparent): (Vec<_>, Vec<_>) = self.transparent.iter().copied().partition(|id| gone.contains(id));
-        let shows = |id: &NodeId| d.node(*id).is_some_and(|n| baked_art_shows_transparency(d, n, o));
-        transparent.extend(shown.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied().filter(shows));
+        if !shown.is_empty() {
+            // As the planner looks at them: a fill that Don't Fill Open Paths hides shows no transparency.
+            let drawn = d.with_open_fills_hidden();
+            let shows = |id: &NodeId| drawn.node(*id).is_some_and(|n| baked_art_shows_transparency(&drawn, n, o));
+            transparent.extend(shown.iter().filter_map(|id| groups.get(id)).flat_map(|g| &g.objects).copied().filter(shows));
+        }
         transparent.sort_by_cached_key(|id| d.index_path(*id));
         self.transparent = transparent;
         let art = self.kept.iter().filter(|id| gone.contains(id)).filter_map(|id| groups.get(id)).flat_map(|g| g.objects.iter().copied()).collect();

@@ -590,6 +590,29 @@ fn a_preview_counts_an_unpainted_see_through_path_in_a_knockout_layer() {
     }
 }
 
+/// The Flattener Preview does not count an open path of a top layer with Knockout Group on as transparent
+/// when only a fill that Don't Fill Open Paths hides is see-through, also beside a see-through path without
+/// paint. With the fill drawn, the two are flattened together.
+#[test]
+fn a_preview_leaves_out_an_open_path_with_a_hidden_see_through_fill_in_a_knockout_layer() {
+    use vectorcraft_doc::Knockout;
+    let _settings = settings_lock();
+    let mut s = session();
+    let empty = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    run(&mut s, "paint.setFill", json!({"none": true, "ids": [empty]}));
+    run(&mut s, "transparency.set", json!({"ids": [empty], "opacity": 50}));
+    let open = run(&mut s, "path.create", json!({"d": "M20 20 L80 20 L80 80"}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"color": "#0080ff", "ids": [open]}));
+    run(&mut s, "paint.setStroke", json!({"none": true, "ids": [open]}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(open)).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    std::sync::Arc::make_mut(&mut doc.layers[0]).knockout = Knockout::On;
+    let layer = doc.layers[0].id;
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [layer.0], "the fill is drawn");
+    run(&mut s, "document.setup", json!({"dontFillOpenPaths": true}));
+    assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [empty], "the fill is hidden");
+}
+
 /// The Flattener Preview counts nothing for a top layer whose settings do not change its opaque art, and
 /// nothing for a layer at 0% opacity with a see-through object over other art.
 #[test]
