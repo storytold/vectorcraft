@@ -262,6 +262,8 @@ const MAX_RECODE_BYTES: u64 = vectorcraft_doc::MAX_RASTER_ALLOC;
 thread_local! {
     /// [`MAX_EMBED_PIXELS`] on this thread, lowered by tests that need an image past it.
     pub(crate) static TEST_MAX_EMBED_PIXELS: Cell<u64> = const { Cell::new(MAX_EMBED_PIXELS) };
+    /// [`max_color_bytes`] on this thread, lowered by tests that need an image past it.
+    pub(crate) static TEST_MAX_COLOR_BYTES: Cell<u64> = const { Cell::new(vectorcraft_doc::MAX_RASTER_ALLOC) };
     /// The memory budget left on this thread ([`MAX_RECODE_BYTES`]), lowered by tests. Each
     /// [`ImageBudget`] starts from it and writes its balance back, so a reservation that is not
     /// released shows in the next image's budget.
@@ -280,6 +282,16 @@ pub(crate) fn max_embed_pixels() -> u64 {
     let max = TEST_MAX_EMBED_PIXELS.get();
     #[cfg(not(test))]
     let max = MAX_EMBED_PIXELS;
+    max
+}
+
+/// The most bytes the samples of an image written in inks take
+/// ([`vectorcraft_doc::MAX_RASTER_ALLOC`]), or its test value on this thread.
+pub(crate) fn max_color_bytes() -> u64 {
+    #[cfg(test)]
+    let max = TEST_MAX_COLOR_BYTES.get();
+    #[cfg(not(test))]
+    let max = vectorcraft_doc::MAX_RASTER_ALLOC;
     max
 }
 

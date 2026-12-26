@@ -635,6 +635,35 @@ fn a_composite_pdf_warns_of_an_image_with_too_many_spot_plates() {
     }
 }
 
+/// An image whose inks take more bytes together than an image may is written in its composite colors,
+/// with a warning. One at that limit keeps its spot plate.
+#[test]
+fn a_composite_pdf_warns_of_an_image_whose_spot_plates_are_too_large() {
+    use crate::images::TEST_MAX_COLOR_BYTES;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plate = |name: &str, cmyk: [f32; 4], data: [u8; 2]| InkPlate { name: name.into(), cmyk, data: data.to_vec() };
+    let plates = vec![plate("Cyan", [1.0, 0.0, 0.0, 0.0], [255, 0]), plate("Ink", [0.0, 0.6, 1.0, 0.0], [128, 0])];
+    let separated = Separated::new(2, 1, plates).unwrap();
+    let mut d = image_doc(ImageBlob::separated_tiff(&separated, None, &[]).unwrap(), 2, 1);
+    d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });
+    // Two pixels of two inks take four bytes.
+    for (bytes, space) in [(4, "DeviceN"), (3, "DeviceCMYK")] {
+        let old = TEST_MAX_COLOR_BYTES.replace(bytes);
+        let out = export_with_report(&d, &opts(json!({})));
+        TEST_MAX_COLOR_BYTES.set(old);
+        let out = out.unwrap();
+        let images: Vec<_> = written(&out.bytes).into_iter().map(|w| (w.space, w.width)).collect();
+        assert_eq!(images, [(space.to_string(), 2)], "{bytes} bytes");
+        let lost = space == "DeviceCMYK";
+        let warned = out.warnings.iter().any(|w| w.starts_with("the spot plates of an image") && w.contains("are too large"));
+        assert_eq!(warned, lost, "{bytes} bytes: {:?}", out.warnings);
+        if lost {
+            let back = import(&out.bytes).unwrap();
+            assert_eq!(blobs(&back)[0].cmyk().unwrap().data, separated.composite().data);
+        }
+    }
+}
+
 #[test]
 fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
@@ -657,9 +686,9 @@ fn a_composite_pdf_warns_of_unreadable_image_plates_with_a_spot_swatch() {
     let mut d = image_doc(blob, 2, 1);
     let warns = |d: &Document| {
         let out = export_with_report(d, &opts(json!({}))).unwrap();
-        out.warnings
-            .iter()
-            .any(|w| w == "the spot plates of an image that can't be read or don't share a DeviceN color space are written in process colors")
+        out.warnings.iter().any(|w| {
+            w == "the spot plates of an image that can't be read, are too large or don't share a DeviceN color space are written in process colors"
+        })
     };
     assert!(!warns(&d));
     d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.6, 1.0, 0.0)), global: true, spot: true });

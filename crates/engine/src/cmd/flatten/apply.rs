@@ -55,6 +55,37 @@ impl Plan {
         self.flat.iter().flat_map(|f| &f.mixed_spots).any(|path| shows_on(path, regions))
     }
 
+    /// Links the paints and image plates that name a swatch of `placed`, the swatches of placed
+    /// documents' files, to a swatch of `src` or of [`Self::swatches`]. Where neither can hold a kept
+    /// spot ink, its art is in process inks.
+    fn link_placed_swatches(&mut self, src: &Document, placed: &std::collections::BTreeMap<String, Swatch>, o: &FlattenOptions) -> Result<()> {
+        let mut resolved = std::collections::BTreeMap::new();
+        for flat in &mut self.flat {
+            for (path, fill) in &mut flat.regions {
+                let mut unlinked = false;
+                fill.paint.map_links(&mut |_, link, _| {
+                    let Some((key, w)) = link.as_ref().and_then(|key| Some((key, placed.get(key)?))) else { return false };
+                    let name = resolve_placed_swatch(key, src, placed, &mut self.swatches, &mut resolved);
+                    unlinked |= name.is_none() && swatch_ink(w).is_some_and(|_| o.keeps_spots() && !o.converted_spots.contains(key));
+                    *link = name;
+                    true
+                });
+                if unlinked {
+                    flat.mixed_spots.push(path.clone());
+                }
+            }
+            if let Some(raster) = &mut flat.raster {
+                let resolve =
+                    |key: &str| placed.contains_key(key).then(|| resolve_placed_swatch(key, src, placed, &mut self.swatches, &mut resolved));
+                raster.rename_spots(resolve)?;
+                if raster.mixed_spots {
+                    flat.mixed_spots.extend(flat.area.as_ref().map(Area::outline));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Puts the art of each layer of `d` that flattening keeps in the place of the layer, in paint
     /// order: such a layer paints nothing, and the outline and overprint options `o` change the
     /// objects in it one by one. A sublayer that holds the art of a clipping layer
@@ -784,32 +815,7 @@ fn plan_keeping(
         let outlines = outlines(&g);
         out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines, covered, wrap, mixed_spots });
     }
-    let mut resolved = std::collections::BTreeMap::new();
-    for flat in &mut out.flat {
-        for (path, fill) in &mut flat.regions {
-            let mut unlinked = false;
-            fill.paint.map_links(&mut |_, link, _| {
-                let Some((key, w)) = link.as_ref().and_then(|key| Some((key, sc.placed_swatches.get(key)?))) else { return false };
-                let name = resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved);
-                unlinked |= name.is_none() && swatch_ink(w).is_some_and(|_| o.keeps_spots() && !o.converted_spots.contains(key));
-                *link = name;
-                true
-            });
-            if unlinked {
-                flat.mixed_spots.push(path.clone());
-            }
-        }
-        if let Some(raster) = &mut flat.raster {
-            let resolve = |key: &str| {
-                let placed = sc.placed_swatches.contains_key(key);
-                placed.then(|| resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved))
-            };
-            raster.rename_spots(resolve)?;
-            if raster.mixed_spots {
-                flat.mixed_spots.extend(flat.area.as_ref().map(Area::outline));
-            }
-        }
-    }
+    out.link_placed_swatches(src, &sc.placed_swatches, o)?;
     let mut files = Files::new();
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))

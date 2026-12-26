@@ -12640,7 +12640,8 @@ raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is
 document's. Flattening gives that warning: a file or print job that keeps its transparency live makes the images of
 raster effects by the same settings without one. PDF export warns when an image with spot plates that have a spot swatch
 of their ink's name is written without them, in a PDF/A file, in a file whose colors are converted to RGB, or because
-the image has a color profile of its own.
+the image has a color profile of its own, can't be read, holds more inks than a DeviceN color space, or takes more
+than 2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in.
 A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
 the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
 image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an

@@ -7,17 +7,18 @@ use vectorcraft_doc::NodeExtras;
 use crate::images::{JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
-/// The warning for an image whose spot plates don't decode or are more than a DeviceN color space
-/// has inks for.
-const PLATES_IN_PROCESS: &str = "the spot plates of an image that can't be read or don't share a DeviceN color space are written in process colors";
+/// The warning for an image whose spot plates don't decode, are larger than an image is written or
+/// are more than a DeviceN color space has inks for.
+const PLATES_IN_PROCESS: &str =
+    "the spot plates of an image that can't be read, are too large or don't share a DeviceN color space are written in process colors";
 
 /// The warning for an image with spot plates in a file that holds none of them for it.
 const PLATES_LEFT_OUT: &str = "the spot plates of images are written in their composite colors in PDF/A files, in files whose colors are RGB and in images with a color profile of their own";
 
-/// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
+/// The byte count of a repeated color channel, within [`crate::images::max_color_bytes`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
-    (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
+    (u64::try_from(bytes).ok()? <= crate::images::max_color_bytes()).then_some(bytes)
 }
 
 /// What an exporter made an image from. The keys and names in it are kept apart from each other,
@@ -284,9 +285,9 @@ impl Exporter<'_> {
     /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
     /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
     /// other images and where the file can't hold the plates (its colors are RGB, it is a PDF/A file,
-    /// it converts inks from the image's own profile, or the inks don't share a DeviceN space): those
-    /// are written in their composite colors, with a warning except in a print job in sRGB
-    /// ([`Self::plain_rgb`]), where every spot ink is.
+    /// it converts inks from the image's own profile, its plates are too large, or the inks don't
+    /// share a DeviceN space): those are written in their composite colors, with a warning except in
+    /// a print job in sRGB ([`Self::plain_rgb`]), where every spot ink is.
     fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
         if !blob.is_separated() || self.plain_rgb {
             return None;
@@ -316,7 +317,10 @@ impl Exporter<'_> {
             return None;
         }
         let plates: Vec<_> = kept.iter().map(|(plate, _)| *plate).collect();
-        let (width, height, inks, spots) = crate::images::plates_sized(&image, &plates, size, self.compression)?;
+        let Some((width, height, inks, spots)) = crate::images::plates_sized(&image, &plates, size, self.compression) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
         let inks = match out.cmyk_pixels().map(|p| p.convert(&inks)) {
             None => inks,
             Some((inks, ImageColorspace::Cmyk)) => inks,
@@ -332,7 +336,11 @@ impl Exporter<'_> {
             self.warn(PLATES_IN_PROCESS);
             return None;
         };
-        let mut color = Vec::with_capacity(tinted_color_len(device_n.colorants().len(), inks.len())?);
+        let Some(len) = tinted_color_len(device_n.colorants().len(), inks.len()) else {
+            self.warn(PLATES_IN_PROCESS);
+            return None;
+        };
+        let mut color = Vec::with_capacity(len);
         for (i, px) in inks.iter().enumerate() {
             color.extend(process.iter().map(|&ink| px[ink]).chain(spots.iter().map(|plate| plate[i])));
         }
