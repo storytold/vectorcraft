@@ -690,10 +690,11 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut
 }
 
 /// Is the end bracket of type on an open path so near the path's end that the reader reads it as
-/// no bracket (`Story::node`: within 0.02 of a segment)?
+/// no bracket (`Story::node`: within 0.02 of a segment), at its place in the four decimals written?
 fn end_read_as_none(t: &TextObject) -> bool {
     let (Some((_, end)), Some(segs)) = (t.kind.path_span(), shape(t).as_ref().and_then(segments)) else { return false };
-    !closed(&segs) && end < 1.0 - 1e-9 && place_on(&segs, end) >= segs.len() as f64 - 0.02
+    let held = |place: f64| (place * 1e4).round() / 1e4;
+    !closed(&segs) && end < 1.0 - 1e-9 && held(place_on(&segs, end)) >= segs.len() as f64 - 0.02
 }
 
 /// The number that spaces type on a path `t` as it is spaced (its `path_spacing`), at `scale`
