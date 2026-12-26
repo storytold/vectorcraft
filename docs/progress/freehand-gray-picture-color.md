@@ -7,4 +7,4 @@ warning that its color was left off. The size and place of the picture stay the 
 only black or white, and another color is left off with a warning. An animated picture with a palette of grays and a picture
 the drawing only links to keep their own look, with a warning when the drawing gives them see-through white or a color other
 than black. Color pictures keep their own colors.
-Tests: `crates/engine/src/cmd/fileio/freehand.rs`, `crates/freehand/src/tests.rs`. Headline numbers unchanged.
+Tests: `crates/import/src/freehand.rs`, `crates/freehand/src/tests.rs`. Headline numbers unchanged.
