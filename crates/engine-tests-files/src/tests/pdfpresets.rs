@@ -237,8 +237,13 @@ fn export_presets_revision_counts_every_change() {
         assert_eq!(changes(&mut s, import, json!({"data": twice.to_string(), "replace": true})), 1, "{import} that changes it and restores it");
         assert_eq!(changes(&mut s, import, json!({"data": text})), 1, "{import} adds a numbered copy");
         let before = s.export_presets_revision();
-        assert!(s.execute(save, &json!({"name": "Mine", "newName": ""})).is_err());
+        // Without the empty name, these settings would change the preset.
+        let mut unnamed = other.clone();
+        unnamed["newName"] = json!("");
+        let error = s.execute(save, &unnamed).unwrap_err().to_string();
+        assert_eq!(error, format!("invalid parameters for `{save}`: `newName` is empty"));
         assert_eq!(s.export_presets_revision(), before, "a refused {save}");
+        assert_eq!(changes(&mut s, save, first.clone()), 0, "a refused {save} leaves the preset as it was");
         assert_eq!(changes(&mut s, delete, json!({"name": "Mine"})), 1, "{delete}");
     }
     // Replacing the preferences counts only when their presets differ.

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use craft_geom::{PathData, PathEl, Point, Rect, Shape, SubPath};
 use vectorcraft_brush::type_size;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::live::{EnvelopeKind, with_copy_room, without_copies};
+use vectorcraft_doc::live::{EnvelopeKind, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TextKind};
 use vectorcraft_effects::{BakedCopies, written_anchors};
@@ -767,7 +767,7 @@ impl Writer<'_> {
     pub(super) fn expanded_in_room<T>(&self, expand: impl Fn() -> T, art: impl Fn(&T) -> &Node) -> (T, Result<usize, usize>) {
         let room = if self.copied == 0 { self.copied_anchor_room() } else { self.last_room().unwrap_or(usize::MAX) };
         let room = room.min(self.made_room());
-        let (whole, made) = with_copy_room(room, &expand);
+        let (whole, made) = with_copy_room_of(room, self.max_copied_anchors, &expand);
         if !made.copied && !made.cut {
             return (whole, Ok(0));
         }

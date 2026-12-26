@@ -825,7 +825,7 @@ impl Component for HoverTips<'_> {
             cx.part(TIP.at(i as u64), shape)
                 .sense(Sense::HOVER)
                 .priority(HitPriority::new(HitLevel::Background, 1))
-                .tooltip(Label::from(crate::i18n::t(text).to_string()))
+                .tooltip(Label::from(crate::i18n::note(crate::i18n::current(), text)))
                 .pointer_only("a hint for the pointer; the tool's own marks carry the same facts");
         }
     }

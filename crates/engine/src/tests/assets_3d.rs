@@ -192,6 +192,21 @@ fn texture_pixels_are_counted_across_one_export() {
     }
 }
 
+/// A picture drawn at one size takes the pixels it has at the budget's `counted_size`, as the file count draws it.
+#[test]
+fn a_picture_takes_the_pixels_of_the_counted_size() {
+    let (mut s, asset) = painted("usda");
+    fill_with_gradient(&mut s, asset, red_to_blue());
+    let d = &s.doc().unwrap().doc;
+    let parts = meshes_of(&s, asset);
+    let made = |counted_size: Option<u32>| {
+        let mut budget = TextureBudget { counted_size, ..Default::default() };
+        crate::cmd::fileio::textures(d, &parts, 128, &mut budget, &mut crate::cmd::fileio::TextureReads::default()).unwrap();
+        budget.pixels
+    };
+    assert_eq!((made(None), made(Some(1024))), (128 * 128, 1024 * 1024));
+}
+
 #[test]
 fn graphics_are_drawn_over_the_gradient_of_their_face() {
     let (mut s, asset) = mapped("usda");

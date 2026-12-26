@@ -565,13 +565,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// Relink: each row's file, one `links.relink` each (copied into the document's folder with
-/// `copy`). The status line names the first file that fails to relink, and the other files still
-/// relink. From Linked File Not Found, the rows left without a file and the rows that failed to
-/// relink go back to it, then the modified files are offered for update.
+/// `copy`). The status line names the first file that fails to relink, if any, and gives what the
+/// relinked files warn of, and the other files still relink. From Linked File Not Found, the
+/// rows left without a file and the rows that failed to relink go back to it, then the modified
+/// files are offered for update; what the relinked files warn of joins the open's notes.
 fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
     activate(app, d)?;
     let picks = rows(d, "picks");
-    let (mut relinked, mut failed, mut rest) = (vec![], vec![], vec![]);
+    let (mut relinked, mut warnings, mut failed, mut rest): (Vec<Value>, Vec<String>, _, _) = (vec![], vec![], vec![], vec![]);
+    let mut paths = super::missing_links::RealPaths::default();
     for (i, row) in rows(d, "missing").into_iter().enumerate() {
         let Some(path) = picks.get(i).and_then(Value::as_str) else {
             rest.push(row);
@@ -583,7 +585,12 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
             params["copy"] = json!(true);
         }
         match app.run("links.relink", params) {
-            Ok(r) => relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default()),
+            Ok(r) => {
+                relinked.extend(r["relinked"].as_array().cloned().unwrap_or_default());
+                // A file chosen for two rows warns once.
+                let (folder, name) = super::missing_links::folder_and_name(path);
+                super::missing_links::add_warnings(&mut warnings, &r, &folder, &[&name], &mut paths);
+            }
             Err(e) => {
                 failed.push(json!({ "name": row["name"], "error": e }));
                 rest.push(row);
@@ -591,23 +598,29 @@ fn relink(app: &mut VectorcraftApp, d: &Fields) -> Result<Value, String> {
         }
     }
     let n = relinked.len();
-    match failed.first() {
+    let status = match failed.first() {
         Some(f) => {
             let (name, reason) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
-            app.status(crate::i18n::msg_n(
+            Some(crate::i18n::msg_n(
                 n as u64,
                 "Relinked {n} image; {name} couldn't be relinked: {reason}",
                 "Relinked {n} images; {name} couldn't be relinked: {reason}",
                 &[("name", name), ("reason", reason)],
-            ));
+            ))
         }
-        None if n > 0 => app.status(crate::panels::links::relinked_status(n)),
-        None => {}
+        None => (n > 0).then(|| crate::panels::links::relinked_status(n)),
+    };
+    if let Some(status) = status {
+        app.status(crate::panels::links::with_warnings(status, &json!({ "warnings": warnings })));
     }
     if flag(d, "back") {
-        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes(d));
+        let mut notes = notes(d);
+        for warning in &warnings {
+            super::missing_links::add_warning(&mut notes, warning.clone(), &mut paths);
+        }
+        super::missing_links::ask_next(app, rest, rows(d, "modified"), notes);
     }
-    Ok(json!({ "relinked": relinked, "failed": failed }))
+    Ok(json!({ "relinked": relinked, "failed": failed, "warnings": warnings }))
 }
 
 #[cfg(test)]

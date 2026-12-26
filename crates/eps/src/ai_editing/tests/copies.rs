@@ -378,10 +378,11 @@ fn an_instance_too_deep_to_draw_is_left_out_with_a_warning() {
     assert_eq!(written(99), (0, true));
 }
 
-/// An instance with rounded corners linked to a graphic style whose long name doesn't fit is written as
-/// its rounded art without the style, with the limit's warning.
+/// An instance with rounded corners linked to a graphic style with a long name stays live with its style
+/// where its rounded art fits: the name, like the instance, is no part of the copy of art in its drawn
+/// look. Without room for the art, the style goes with it, with the limit's warning.
 #[test]
-fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
+fn an_instances_long_style_name_takes_no_room_from_its_rounded_art() {
     // GUARDS: the instance was left out, though its art fits.
     let mut doc = Document::new(400.0, 100.0);
     let leaf = polygon(&mut doc, 4);
@@ -401,7 +402,8 @@ fn an_instance_whose_styles_name_does_not_fit_is_written_without_the_style() {
         (live, found.iter().filter(|n| n.path_data().is_some()).count(), out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
     };
     assert_eq!(written(writer::MAX_COPIED_ANCHORS), (1, 0, false));
-    assert_eq!(written(99), (0, 1, true));
+    assert_eq!(written(99), (1, 0, false));
+    assert_eq!(written(1), (0, 0, true));
 }
 
 /// The limit holds 400 copies of a path of 10,000 anchors and 40 of one of 100,000, and 300 copies of
@@ -652,6 +654,75 @@ fn an_instance_keeps_its_own_opacity_mask_past_the_anchor_limit() {
             }
         }
     }
+}
+
+/// The art baking makes of an instance with a geometry effect is a copy in its art style's drawn look,
+/// and the instance itself and its opacity mask are not. With room for the anchors of three looks,
+/// three instances keep their effect and mask. With less, the looks that don't fit go with their
+/// style: those instances are empty groups with their mask, with the warning.
+#[test]
+fn an_instance_with_an_art_style_and_its_mask_are_no_part_of_the_copy_in_its_look() {
+    // GUARDS: the mask counted as part of the copy, so the style was left out with room for the look.
+    let mut doc = Document::new(400.0, 100.0);
+    let leaf = polygon(&mut doc, 100);
+    add_symbol(&mut doc, "Leaf", leaf);
+    for i in 0..3 {
+        let mut n = instance(&mut doc, "Leaf", Affine::translate((50.0 * f64::from(i), 0.0)));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 1.0}))], ..Appearance::default() }.into();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(polygon(&mut doc, 10), false)));
+        put(&mut doc, n);
+    }
+    // The instances read back with their effect, the masks written, and whether art was left out.
+    let written = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&doc, &opts()).unwrap());
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let kids = back.layers[0].children().unwrap();
+        let live = kids.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) && n.appearance.effects.len() == 1).count();
+        let masks = String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count();
+        (live, masks, out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT))
+    };
+    let all = (1..200).map(|n| 10 * n).find(|&limit| !written(limit).2).expect("room for three looks");
+    // Without the masks, the looks take as much room.
+    let mut plain = doc.clone();
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id) {
+        plain.node_mut(id).unwrap().extras_mut().mask = None;
+    }
+    let looks_left_out = |limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(&plain, &opts()).unwrap());
+        out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT)
+    };
+    assert!(looks_left_out(all - 10) && !looks_left_out(all), "room for {all} anchors without the masks");
+    assert_eq!(written(all), (3, 3, false));
+    assert_eq!(written(all - 10), (2, 3, true));
+    assert_eq!(written(1), (0, 3, true));
+}
+
+/// An instance with Round Corners in the opacity mask of a styled group's member keeps its art style
+/// when the group is written without its own, although the first try left no room for its art.
+#[test]
+fn an_instance_left_out_of_a_styled_groups_first_try_keeps_its_art_style() {
+    // GUARDS: the instance was written without its style from the first try on.
+    let make = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut doc = Document::new(400.0, 100.0);
+        let leaf = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Leaf", leaf);
+        let mut n = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 1.0}))], ..Appearance::default() }.into();
+        let member = with_mask(polygon(&mut doc, 4), n);
+        let mut g = group(&mut doc, vec![member], false);
+        g.appearance.effects = effects;
+        put(&mut doc, g);
+        doc
+    };
+    let styles = |doc: &Document, limit: usize| {
+        let out = with_copied_anchors(limit, || export_ai_editing(doc, &opts()).unwrap());
+        own_styles(&shown(&out.program).replace("%_", ""))
+    };
+    let (plain, styled) = (make(vec![]), make(vec![drop_shadow()]));
+    assert_eq!((styles(&plain, writer::MAX_COPIED_ANCHORS), styles(&styled, writer::MAX_COPIED_ANCHORS)), (1, 2));
+    // Room for the art once: the group's look takes it all.
+    let once = (1..=400).find(|&limit| styles(&plain, limit) == 1).expect("room for the rounded art");
+    assert_eq!(styles(&styled, once), 1, "room for {once} anchors");
 }
 
 /// The definitions that the art of a clipping object's opacity mask writes stay in the data when the

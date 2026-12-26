@@ -678,7 +678,7 @@ fn a_groups_effects_after_its_members_3d_effects_expand_as_the_canvas_draws_them
     let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "position": "isometricTop"}}));
+    run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30}}));
     let solid = vectorcraft_render::effects::solid_art(&node(&s, NodeId(square))).and_then(|art| art.geometric_bounds()).unwrap();
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
@@ -705,7 +705,7 @@ fn an_instances_expanded_art_keeps_the_rendered_3d_images_in_its_symbols_groups(
     run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}));
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
     run(&mut s, "paint.setStroke", json!({"none": true}));
-    let params = json!({"depth": 60, "position": "isometricTop", "render": {"mode": "rendered", "quality": "low"}});
+    let params = json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
     run(&mut s, "effect.apply", json!({"effect": "threeD.extrude", "params": params}));
     run(&mut s, "object.group", json!({}));
     run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
@@ -1026,6 +1026,24 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
             assert!(mean_diff(&before, &after) < 2.5, "{aspect} {how}: {}", mean_diff(&before, &after));
         }
     }
+}
+
+/// A pattern fill whose tiles would hold more than 10,000,000 objects and points stays a pattern fill,
+/// however few objects the tiles are, and Expand reports that it has nothing to expand.
+#[test]
+fn a_pattern_fill_with_too_many_points_in_its_tiles_stays() {
+    let mut s = session();
+    let id = pattern_rect(&mut s, Rect::new(0.0, 0.0, 220.0, 200.0), false);
+    let points: Vec<_> = (0..99_999).map(|i| craft_geom::Point::new(f64::from(i) / 1e4, 5.0)).collect();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = Node::path(NodeId(1), line, vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap().art = vec![std::sync::Arc::new(art)];
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute("object.expand", &json!({"object": false, "stroke": false})).unwrap_err();
+    assert_eq!(error.to_string(), crate::cmd::expand::NOTHING_TO_EXPAND);
+    assert!(matches!(node(&s, id).appearance.fill_paint(), Paint::Pattern { .. }));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
 /// A gradient that repeats or reflects expands, into objects or a mesh, as the canvas paints it:
