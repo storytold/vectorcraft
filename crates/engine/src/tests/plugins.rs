@@ -1172,7 +1172,30 @@ fn a_reload_replaces_the_record_after_a_later_load_is_taken_back() {
     assert_eq!(listed["folder"]["loaded"], json!([reloaded]), "{listed}");
 }
 
-/// The same when the batch is taken back only after the reload ended: until then its own folder is the one
+/// A session that sets the plug-ins folder and clears it again while a `plugin.reload` loads leaves no folder
+/// listed: the reload is older than both.
+#[test]
+fn a_reload_older_than_a_folder_set_and_cleared_is_not_listed() {
+    if !in_own_process("a_reload_older_than_a_folder_set_and_cleared_is_not_listed") {
+        return;
+    }
+    let (reloaded, later) = ("test.engine.reloadcleared.reloaded", "test.engine.reloadcleared.later");
+    let (reload_folder, _) = store_with("plugin-reload-cleared-reloaded", reloaded);
+    let (later_folder, _) = store_with("plugin-reload-cleared-later", later);
+    let path = later_folder.0.display().to_string();
+    crate::cmd::plugin::BEFORE_RELOAD_INSTALLS.set(Some(Box::new(move || {
+        let mut other = session();
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": path}}));
+        run(&mut other, "prefs.set", json!({"values": {"pluginsFolder": ""}}));
+    })));
+    let mut s = session();
+    run(&mut s, "plugin.reload", json!({"path": reload_folder.0.display().to_string()}));
+    let listed = run(&mut s, "plugin.list", json!({}));
+    assert!(vectorcraft_plugins::registry::remove(reloaded) && vectorcraft_plugins::registry::remove(later));
+    assert_eq!(listed["folder"], json!(null), "{listed}");
+}
+
+/// A folder set by a batch that is taken back only after the reload ended: until then its own folder is the one
 /// listed.
 #[test]
 fn a_reload_that_ended_under_a_later_load_is_listed_once_that_is_taken_back() {

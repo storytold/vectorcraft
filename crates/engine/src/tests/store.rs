@@ -1076,6 +1076,31 @@ fn a_linked_preset_renamed_in_case_keeps_one_entry() {
     assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))]);
 }
 
+/// Renaming a linked preset in case leaves a file of another program beside it alone, also one with the name
+/// that the new file is first written under.
+#[cfg(unix)]
+#[test]
+fn a_linked_preset_renamed_in_case_leaves_other_files_alone() {
+    let root = fresh_dir("linked-preset-case-beside");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    a.attach_pdf_preset_store(dir.clone());
+    a.execute("pdf.preset.save", &json!({"name": "Web"})).unwrap();
+    let (path, target) = (dir.join(format!("{}.vcpdfpresets", file_stem("Web"))), root.join("web.json"));
+    std::fs::rename(&path, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let renamed = format!("{}.vcpdfpresets", file_stem("WEB"));
+    let other = dir.join(format!("{renamed}.new"));
+    std::fs::write(&other, b"other").unwrap();
+
+    let _saved = crate::cmd::prefscmds::SavedPrefs::of(&a);
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    assert_eq!(std::fs::read(&other).unwrap(), b"other");
+    let mut names = file_names(&dir);
+    names.sort();
+    assert_eq!(names, [renamed.clone(), format!("{renamed}.new")]);
+}
+
 /// A failed batch that saved a preset over a file the store can't read leaves no preset there.
 #[test]
 fn a_preset_saved_over_an_unreadable_file_goes_with_its_batch() {

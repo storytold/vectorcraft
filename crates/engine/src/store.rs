@@ -677,6 +677,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     vectorcraft_format::write_atomic(path, bytes)
 }
 
+/// Writes `bytes` to a new file in `dir`, named after `file` with `.new` at the end, leaving any file
+/// there alone → its name. A failure is logged.
+#[cfg(not(target_arch = "wasm32"))]
+fn put_beside(dir: &Path, file: &str, bytes: &[u8]) -> Option<String> {
+    let mut names = std::iter::once(format!("{file}.new")).chain((2..100).map(|n| format!("{file}.{n}.new")));
+    names.find_map(|name| match vectorcraft_format::write_new_with(&dir.join(&name), |f| std::io::Write::write_all(f, bytes)) {
+        Ok(()) => Some(Some(name)),
+        Err(e) if vectorcraft_format::put_in_place(&e) => {
+            log::warn!("{e}");
+            Some(Some(name))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+        Err(e) => {
+            log::warn!("can't save {}: {e}", dir.join(&name).display());
+            Some(None)
+        }
+    })?
+}
+
+/// See [`write_atomic`] on the web.
+#[cfg(target_arch = "wasm32")]
+fn put_beside(_: &Path, _: &str, _: &[u8]) -> Option<String> {
+    None
+}
+
 /// The browser has no folders to keep anything in (the apps there never attach a store).
 #[cfg(target_arch = "wasm32")]
 fn write_atomic(_: &Path, _: &[u8]) -> std::io::Result<()> {
@@ -1252,10 +1277,7 @@ fn change_preset_case(dir: &Path, old: &str, file: String, bytes: Vec<u8>, journ
     // A rename that can be taken back leaves the file that a link leads to alone: the renamed one is a
     // file of its own.
     if recorded && std::fs::symlink_metadata(dir.join(old)).is_ok_and(|m| is_link_entry(&m)) {
-        let new = format!("{file}.new");
-        if !put(dir, &new, &bytes) {
-            return;
-        }
+        let Some(new) = put_beside(dir, &file, &bytes) else { return };
         if !rename_preset(dir, &new, old) {
             take(dir, &new);
             return;
