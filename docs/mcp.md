@@ -3681,7 +3681,9 @@ name of the file its type was opened from when its family and style don't give t
 family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
 encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
 path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
-names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+names the Japanese settings left out of the text (mojikumi, kinsoku, Regular burasagari, Proportional Metrics). Force
+burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written as text, as binding punctuation and
+the repeat character (`Tg`); type written as outlines has no paragraph settings. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
@@ -12638,7 +12640,7 @@ outlines while the open document keeps its links. The options are described in
 that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
-removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
+removed, unless that art or the path has a geometry effect that can't be applied in full (see below). A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
 it. When that layer prints, shows or is a template where the clipping layer differs, the clipping layer or a group
 around the art has opacity, a blend mode or isolation, or the clipping path has a fill,
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
@@ -12729,8 +12731,23 @@ an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows, or that clips visible art the command flattens, does not fit in it, the command fails without
 changes: "Flatten Transparency: the blends, envelopes and repeats make too many objects". For a symbol instance that
-shows, the message is "Flatten Transparency: the symbol instances make too many objects". The objects the command
-flattens take from the limit from back to front, each with the live clipping paths inside it, so art in front is the
+shows, the message is "Flatten Transparency: the symbol instances make too many objects".
+Visible type with inline graphics takes from the same limit, also in objects that the command then keeps, unless it is on
+a perspective plane or only clips. The objects of its graphics and the outlines of its letters both count. When they do
+not fit, the graphics count as instances of their symbols, which take from that limit too, so the command can fail with
+the message for symbol instances.
+When `textToOutlines` then outlines the type of the objects that the command keeps, type with inline graphics also has
+two limits of its own of 16,000,000 objects each: one for visible type, and one for hidden type, type at 0% opacity that
+draws nothing and, in EPS, PDF and print output, type outside the exported area. Except in that output, type that a
+clipping path around it hides by its bounding box takes from the second one too, unless a group or layer around the type
+has a fill or stroke of its own. Each counts the objects of the graphics and the outlines of the letters. Type in a
+clipping path that becomes only a region takes nothing from them. Past either
+limit, graphics become instances of their symbols. Type on a perspective plane that has a shape effect cannot use
+instances. Past the limit for visible type, visible type of that kind makes the command fail without changes: "Flatten
+Transparency: the inline graphics of type make too many objects". Past the other limit, and past either one in EPS, PDF
+and print output, type of that kind stays type, without an error.
+The objects the command
+flattens take from the shared limit from back to front, each with the live clipping paths inside it, so art in front is the
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
@@ -12760,9 +12777,15 @@ expansion limit".
 When a geometry effect that shows in art the command flattens can't be applied in full, for the reasons listed under
 Expand Appearance, the command fails without changes: "Flatten Transparency: a geometry effect could not be applied in
 full". This covers a live-effect plug-in that is missing, fails or is off in Safe Mode, and effects in the symbols,
-pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. `textToOutlines` also
+pattern tiles, opacity masks and placed documents of that art and on the clipping paths around it. Transparent art that
+a clipping path hides entirely counts too, since the effect could have drawn it inside the path. A clipping path in that
+art does not count when it paints nothing and everything it clips is hidden or at 0% opacity, unless a knockout group or
+a fill, stroke or effect of a group around it uses its shape. `textToOutlines` also
 fails with this message for such an effect on type on a perspective plane or in a clipping path, and `strokesToOutlines`
-for one on a path whose strokes it outlines. An object that the command leaves as it is keeps its effects. Exports that flatten transparency draw the art as the canvas does, without the effect.
+for one on a path whose strokes it outlines. Type on a perspective plane stays type when hidden or in a group at 0%
+opacity, and a hidden path or a path in a group at 0% opacity keeps its strokes.
+A hidden clipping path still counts where it clips art that shows. An object that the command leaves as it is keeps its
+effects. Exports that flatten transparency draw the art as the canvas does.
 The result reports `{ids, vector, rasterized, options}`. When an image in the art
 can't be decoded, the image that replaces the art does not show it, and the result also carries `warning`: "an image
 couldn't be decoded and is missing from the picture", the note raster exports give. The result also warns when a
@@ -13493,8 +13516,9 @@ The list must resolve to at least one paintable object. With `ids` omitted and `
 it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
 the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
-samples the ink amounts. In a 16-bit CMYK TIFF, each ink value rounds to the nearest 8-bit value for sampling.
-The stored image retains its 16-bit values. An RGB image's sRGB pixel is converted into the working RGB space.
+samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
+rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
+the working RGB space.
 
 ```json
 {"name":"run_command","arguments":{"command":"eyedropper.setOptions","params":{"pickUp":{"appearance":{"stroke":{"weight":false}}}}}}
@@ -13935,7 +13959,7 @@ flattens with the paint of its clipping path is one object, with the `id` of the
 was too complex to trim and kept its inner stroke lobes. When art cannot be outlined, the preview fails with the error
 that `object.flattenTransparency` gives, including for art without transparency that `textToOutlines` or
 `strokesToOutlines` changes. It does not fail for a geometry effect that can't be applied in full: it reports on the art
-as the canvas draws it, without the effect.
+as the canvas draws it.
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.preview","params":{"highlight":"allRasterized","preset":"low"}}}
@@ -19446,7 +19470,8 @@ and the rectangle is a 40%-opaque child, that same pixel becomes transparent
 where the rectangle is the only art. When Rasterize is on a fill or stroke, another visible raster effect stays
 on the same object, or its own grid exceeds the size limits, Expand Appearance renders the appearance and
 finishes the resulting image with Document Raster Effects Settings. A coarser grid can retain partial alpha in
-dark pixels before the document's color model and background are applied.
+dark pixels before the document's color model and background are applied. The one fill or stroke that a path paints
+uses its Rasterize effect's own options when a Transform effect moves the image, as described below.
 When only Transform effects follow Rasterize in the object's effects of a path, a compound path, type or an image,
 they move the image that Rasterize makes of the art before them. When they make copies, with Random on or off, each
 copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
@@ -19457,6 +19482,18 @@ Transform), for type and
 images in perspective, and for type whose frame has effects, a brush, transparency, more than one fill or stroke, or
 a hidden one. The Transform effects turn and scale type about the box of its letters and its painted frame, without
 its inline graphics.
+On a path or a compound path, Transform effects after Rasterize in the effects of a fill or stroke (`item`) move the
+image that Rasterize makes of that fill or stroke alone. When a geometry effect such as Roughen follows them in that
+list, they move the art instead, and Rasterize makes its image of the result. The object's own Transform effects
+listed after its last other geometry effect, such as Offset Path, come after the effects of its fills and strokes, so
+they move that image too, with the reference point they have on the object. The object's geometry effects up to that
+one apply first, to the art the image is made of. A fill or stroke without a moved image takes the object's Transform
+effects before its own. Each image can have up to 1,001 places, and the fills and strokes of one object share the
+4,004 draws. The object's Feather, Inner Glow and `clippingMask` follow the edges of each placed image on white and the
+outline of the rest of the art, as one area. One past the limits is drawn as an image of its moved art, and so is
+each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
+has more than one fill or stroke that its own Transform effect copies. A fill's or stroke's own Rasterize on type, an
+image, a symbol instance, a group or a layer makes its image of the moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
 object's only visible raster effect and the image is within the size limits above. The group leaves out a copy that a
 Transform flattens to a line or a point, such as with `scaleH: 0`; when one place is left, the result is that
@@ -19986,6 +20023,14 @@ and those in field instructions counted) or runs of
 placed type (blank paragraphs dropped at the end of the main text, of a text box, of a note or of a header or footer count toward the paragraphs of the whole document, and toward the placed characters and runs of that one alone; the characters the document stores are added up over all of these before anything is dropped, so a blank one, or a header or footer that no section uses, can still take a document past the most it may store, 4,194,304 UTF-16 code units, but text boxes, footnotes, endnotes, or headers and footers whose own lists are missing or damaged are left out before their characters are counted), one whose main text holds half of a surrogate pair in 16-bit text, one whose structures lie outside their streams (text boxes, footnotes, endnotes, or headers and footers with either fault are left out as ones that can't be read, and the rest is placed with a warning), one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
+Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
+adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
+text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
+that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
+them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,
+and of the rows after 64 MiB of the paragraph, row and cell marks' properties. When a row's
+definitions start some sets of cells merged across with the `horzMerge` value 1 and others with 2 or 3, they merge no
+cells across, so these keep their text; the cells that they merge down are still blank.
 `file.place` answers `format: "doc"`.
 
 ## PDF presets
@@ -21916,11 +21961,20 @@ Patterns off, the copies are one solid. One Transform makes at most 64 such soli
 Extrude & Bevel or Inflate would have more faces than one object takes, when the group would pass the 4,096 shapes that
 an effect takes, and before a 3D (Classic) effect, the copies are one solid. They are one solid too, however
 many there are, when the 3D effect is on a fill or stroke, with the Transform on the object or on that fill or stroke. A
-paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on. A contour gradient, a gradient along or across a
-stroke, a freeform gradient on art that one of these effects moves, on type that any effect reshapes before the 3D
+paint that would differ between copies that are one solid is one color: a gradient, and a pattern with Transform Patterns on.
+A contour gradient and a gradient along or across a stroke follow the outline of the art as the effects before the 3D
+effect leave it, so each copy of a Transform effect with one is a solid of its own, within the same limits. The texture
+shows the gradient as it is drawn on that flat art. On art that a clipping path cuts, they follow the outline of the
+whole art. They are exported in one color when an effect other than a move, a turn or an even scale reshapes art after a
+clipping path cuts it, for a contour gradient on the characters of stretched or sheared type, and when the outline of a
+contour gradient is too complex to draw. The outlines that these gradients follow take at most 262,144 straight lines in
+one export (VectorCraft's own value), curves counted as the lines they are drawn with. Each texture of such a gradient
+counts as 64 more lines, and each subpath of its outline as another 64 and one for each point of the stroke's width
+profile, so an export with many simple outlines can pass the limit with fewer lines. Past the limit, the gradient is
+exported in one color and `warnings` says that its picture passes the limits. A freeform gradient on art that an effect before the 3D effect moves, on type that any effect reshapes before the 3D
 effect, on art that any effect reshapes after a clipping path cuts it, on type in perspective or on the characters of
 stretched or sheared type, and the paint of a Revolve's or an Extrude & Bevel's side that shows graphics are
-exported in one color, the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
+exported in one color. The one color is the average of the gradient's stops, or gray for a pattern, and `warnings` says so. A pattern that the document does not have is gray
 without a warning, except where copies that are one solid would each have it in a different place: `warnings` then
 reports it as a paint in one color. A solid with a library surface has no texture of its
 gradient or pattern either: the surface's own base color replaces the paint, and a surface without one takes the paint's
@@ -22895,6 +22949,23 @@ of all of the object. These limits are VectorCraft's own. The box that the membe
 so it can leave less room for text around it and more room for text inside it with Invert Wrap.
 For other unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
+The text wrap of an object stays on the art that Create Outlines, Outline Stroke, Expand, Expand Appearance, Break Link
+to Symbol, Rasterize, Image Trace and its Release make of it, and on the type and strokes that Flatten Transparency
+outlines. The outermost object made has the options once. The image that Rasterize makes of several objects has no text
+wrap, and neither has the image of a group that has none itself, even with a wrap object in it. The art of a symbol
+instance that has wrap objects inside it, but no text wrap itself, keeps those in place of the instance's options. When
+the art itself has a text wrap in the symbol, Break Link to Symbol and Expand replace it with the instance's, and wrap
+objects inside the art keep their own. When Expand Appearance turns an instance into the art of its symbol, the art keeps
+its text wrap and the instance's is dropped. When a raster effect other than a drop shadow or outer glow (a blur, feather
+or inner glow, for example), on the instance or on its active fill or stroke, makes Expand Appearance replace the instance
+with an image, that image has the instance's options, or none when the instance has none, and the art's are dropped. Art
+whose outline has more than 20,000 anchors and subpaths, and more than the object had, does not have the object's options;
+a symbol's art that large keeps the options it has in the symbol. An Image Trace object that large leaves them on its
+hidden image, so Release gives them back, tracing again gives them to a smaller result, and Expand drops them. On an
+Image Trace object, `object.textWrap.make`, `object.textWrap.release`, and `object.textWrap.options` with an `offset`
+or `invert` take them off that image. `object.textWrap.options` with neither reads the options of the Image Trace
+object and leaves those of the image. These rules are VectorCraft's own.
+
 ### Vertical alignment
 
 `text.areaOptions {verticalAlign: top|center|bottom|justify}` (Area Type Options › Align) places the lines of each
@@ -23584,13 +23655,17 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
 - `proof.installPack {locale}` downloads a pack, checks its sha256 and installs it (fetching the index first when it
   doesn't list the locale). Every open document is laid out and checked again with it: spelling uses its dictionary,
   and type in its language hyphenates with its patterns, if it has any, within the paragraph's hyphenation settings.
-  A word with a letter that the patterns don't have stays whole, except in Bulgarian, Turkish and Russian, where
-  VectorCraft's own rules break it, as they break every word while no pack with patterns is installed. English,
+  Type tagged with a region reads that region's pack first (`de-AT` reads `de-at`). A word with a letter that its
+  patterns don't have goes on to the pack without the region, which keeps the script of the tag (`sv-FI` reads `sv`
+  next, and `sr-Latn-RS` reads `sr-latn`, not `sr`). In German, Polish, Portuguese, Italian, Croatian, Czech,
+  Indonesian, Turkish, Bulgarian and Russian it goes on to the pack for the language alone, whatever script the tag
+  names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
+  VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
+  and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
   French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
   Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
   no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Type tagged with a region reads that region's pack
-  first (`de-AT` reads `de-at`), then the one for the language. Text in linked frames flows between them again, and the
+  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
   Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
   selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
   An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo

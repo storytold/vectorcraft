@@ -474,9 +474,9 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_a_fill_and_a_failing_plu
 }
 
 /// The art a see-through object draws from elsewhere counts too: a member of a group, the art of a
-/// symbol, the tile of a pattern and an opacity mask. A member that is hidden or at 0% opacity counts
-/// only where it still removes the art below it, in a knockout group. A fill at 0% opacity does not
-/// count either.
+/// symbol, the tile of a pattern and an opacity mask. Hidden members do not count. A visible member at
+/// 0% opacity counts in a knockout group, where it removes the art below it. A fill at 0% opacity does
+/// not count either.
 #[test]
 fn flatten_transparency_refuses_an_incomplete_effect_in_the_art_of_an_object() {
     use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
@@ -564,31 +564,34 @@ fn flatten_transparency_refuses_an_incomplete_effect_in_the_tile_of_a_placed_fil
     use vectorcraft_doc::{Appearance, Document, PatternDef};
 
     let dir = crate::tests_links::Folder::new("flatten-incomplete-tile");
-    for incomplete in [false, true] {
+    for case in ["whole", "incomplete", "incomplete at 0% opacity"] {
         let mut d = Document::new(80.0, 40.0);
         let look = |blue: f32| Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, blue)), Paint::None, 0.0);
         let mut pale = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 10.0)), look(1.0));
         pale.opacity = 0.5;
         let mut other = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 10.0, 20.0, 20.0)), look(0.5));
-        if incomplete {
+        if case != "whole" {
             other.appearance.effects.push(missing_plugin());
+        }
+        if case.ends_with("0% opacity") {
+            other.opacity = 0.0;
         }
         d.patterns.push(PatternDef::new("Pale", vec![Arc::new(pale), Arc::new(other)]));
         d.patterns[0].tile = Rect::new(0.0, 0.0, 20.0, 20.0);
         let fill = Appearance::basic(Paint::Pattern { pattern: "Pale".into(), xf: Default::default() }, Paint::None, 0.0);
         let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 40.0)), fill);
         d.insert(Some(d.layers[0].id), 0, art).unwrap();
-        let path = dir.file(&format!("tile-{incomplete}.vectorcraft"));
+        let path = dir.file(&format!("tile-{}.vectorcraft", case.len()));
         crate::tests_links::write(&path, &vectorcraft_format::save_file(&d));
 
         let mut s = session();
         let placed = s.execute("file.place", &json!({"path": path, "at": [100, 100]})).unwrap()["ids"][0].clone();
         let params = json!({"ids": [placed], "balance": 100});
-        if incomplete {
-            refuses(&mut s, FLATTEN, params, FLATTEN_ERROR, "tile");
+        if case == "incomplete" {
+            refuses(&mut s, FLATTEN, params, FLATTEN_ERROR, case);
         } else {
             let out = s.execute(FLATTEN, &params).unwrap();
-            assert!(out["vector"].as_u64().unwrap() > 0, "{out}");
+            assert!(out["vector"].as_u64().unwrap() > 0, "{case}: {out}");
         }
     }
 }
@@ -609,24 +612,111 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_the_clipping_path_around
     assert!(out["vector"].as_u64().unwrap() > 0, "{out}");
 }
 
+/// See-through art outside the clipping path around it is removed, unless an effect of the art or of
+/// the clipping path that can't be applied could bring the art inside.
+#[test]
+fn flatten_transparency_keeps_art_outside_its_clipping_path_with_an_incomplete_effect() {
+    for on_clip in [false, true] {
+        let mut s = session();
+        let (art, clip) = (rect(&mut s, 20), rect(&mut s, 120));
+        s.execute("object.clippingMask.make", &json!({"ids": [art.0, clip.0]})).unwrap();
+        let with_effect = if on_clip { clip } else { art };
+        add_effect(&mut s, with_effect, missing_plugin());
+        set_opacity(&mut s, art, 50);
+        refuses(&mut s, FLATTEN, json!({"ids": [art.0]}), FLATTEN_ERROR, &format!("on the clipping path: {on_clip}"));
+
+        edit(&mut s, with_effect, |n| n.appearance.effects.clear());
+        s.execute(FLATTEN, &json!({"ids": [art.0]})).unwrap();
+        assert!(s.doc().unwrap().doc.node(art).is_none(), "on the clipping path: {on_clip}");
+    }
+}
+
+/// An effect of a clipping path in a see-through group or in the art of a symbol counts when the path
+/// clips art that shows, removes art below it in a knockout group or paints something itself. One that
+/// does none of these keeps nothing from flattening.
+#[test]
+fn flatten_transparency_counts_an_incomplete_effect_of_a_clipping_path_only_where_it_shows() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Knockout};
+
+    let cases = [
+        ("shown art", true),
+        ("a painted path around hidden art", true),
+        ("hidden art", false),
+        ("art at 0% opacity", false),
+        ("art at 0% opacity in a knockout group", true),
+    ];
+    for in_symbol in [false, true] {
+        for (clipped, refused) in cases {
+            let case = format!("{clipped}, in a symbol: {in_symbol}");
+            let mut s = session();
+            let (shown, art, clip) = (rect(&mut s, 20), rect(&mut s, 60), rect(&mut s, 65));
+            let mask = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, clip.0]})).unwrap());
+            edit(&mut s, art, |n| {
+                n.visible = !clipped.ends_with("hidden art");
+                n.opacity = if clipped.contains("0% opacity") { 0.0 } else { 1.0 };
+            });
+            edit(&mut s, clip, |n| {
+                if clipped.starts_with("a painted path") {
+                    n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                }
+                n.appearance.effects.push(missing_plugin());
+            });
+            select(&mut s, &[shown, mask]);
+            let mut id = id_of(&s.execute("object.group", &json!({})).unwrap());
+            if clipped.ends_with("knockout group") {
+                edit(&mut s, id, |n| n.knockout = Knockout::On);
+            }
+            if in_symbol {
+                s.execute("symbol.new", &json!({"name": "Clip"})).unwrap();
+                id = id_of(&s.execute("symbol.place", &json!({"name": "Clip", "x": 100, "y": 100})).unwrap());
+            }
+            set_opacity(&mut s, id, 50);
+            if refused {
+                refuses(&mut s, FLATTEN, json!({"ids": [id.0]}), FLATTEN_ERROR, &case);
+            } else {
+                let out = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap();
+                assert!(out["vector"].as_u64().unwrap() > 0, "{case}: {out}");
+            }
+        }
+    }
+}
+
 /// Convert All Strokes to Outlines puts outlines in the place of an opaque path and its effects. A
-/// hidden path keeps its strokes instead.
+/// hidden path and one in a group at 0% opacity keep their strokes instead.
 #[test]
 fn flatten_transparency_outlines_strokes_only_without_dropping_an_effect() {
-    let mut s = session();
-    let id = rect(&mut s, 20);
-    add_effect(&mut s, id, missing_plugin());
-    let params = json!({"ids": [id.0], "strokesToOutlines": true});
-    refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "strokes");
+    for hidden in [true, false] {
+        let mut s = session();
+        let id = rect(&mut s, 20);
+        add_effect(&mut s, id, missing_plugin());
+        refuses(&mut s, FLATTEN, json!({"ids": [id.0], "strokesToOutlines": true}), FLATTEN_ERROR, "strokes");
 
-    let other = rect(&mut s, 120);
-    select(&mut s, &[id, other]);
-    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
-    edit(&mut s, id, |n| n.visible = false);
-    let before = node(&s, id);
-    s.execute(FLATTEN, &json!({"ids": [group.0], "strokesToOutlines": true})).unwrap();
-    assert_eq!(node(&s, id), before, "hidden");
-    assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+        let other = rect(&mut s, 120);
+        select(&mut s, &[id, other]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        let ids = if hidden { vec![group.0] } else { vec![id.0, other.0] };
+        if hidden {
+            edit(&mut s, id, |n| n.visible = false);
+        } else {
+            edit(&mut s, group, |n| n.opacity = 0.0);
+            // A group around them that paints their shapes shows the effect.
+            select(&mut s, &[group]);
+            let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+            let fill = vectorcraft_doc::Appearance::basic(
+                vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK),
+                vectorcraft_color::Paint::None,
+                0.0,
+            );
+            edit(&mut s, outer, |n| n.appearance = fill.into());
+            refuses(&mut s, FLATTEN, json!({"ids": ids, "strokesToOutlines": true}), FLATTEN_ERROR, "in a painted group");
+            edit(&mut s, outer, |n| n.opacity = 0.0);
+        }
+        let before = node(&s, id);
+        s.execute(FLATTEN, &json!({"ids": ids, "strokesToOutlines": true})).unwrap();
+        assert_eq!(node(&s, id), before, "hidden: {hidden}");
+        assert!(s.doc().unwrap().doc.node(other).is_none(), "the other path is outlined");
+    }
 }
 
 /// An opaque object that nothing see-through reaches is not flattened: it keeps its effect, and the
@@ -647,10 +737,11 @@ fn flatten_transparency_leaves_an_opaque_object_with_an_incomplete_effect() {
 }
 
 /// Convert All Text to Outlines keeps the effects of flat type on its outlines, and refuses type in
-/// perspective, whose outlines are drawn with its effects. Hidden type in perspective stays type.
+/// perspective, whose outlines are drawn with its effects. Hidden type in perspective stays type, and
+/// so does type in perspective in a group at 0% opacity.
 #[test]
 fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
-    for projected in [false, true] {
+    for (projected, hidden) in [(false, false), (true, true), (true, false)] {
         let (mut s, _) = crate::tests_persp_select::persp_session();
         let id = id_of(&s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HELLO", "size": 48})).unwrap());
         if projected {
@@ -664,10 +755,15 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
             let other = id_of(&s.execute("text.create", &json!({"x": 430, "y": 500, "text": "B", "size": 48})).unwrap());
             select(&mut s, &[id, other]);
             let group = id_of(&s.execute("object.group", &json!({})).unwrap());
-            edit(&mut s, id, |n| n.visible = false);
+            let ids = if hidden { vec![group.0] } else { vec![id.0, other.0] };
+            if hidden {
+                edit(&mut s, id, |n| n.visible = false);
+            } else {
+                edit(&mut s, group, |n| n.opacity = 0.0);
+            }
             let before = node(&s, id);
-            s.execute(FLATTEN, &json!({"ids": [group.0], "textToOutlines": true})).unwrap();
-            assert_eq!(node(&s, id), before, "hidden");
+            s.execute(FLATTEN, &json!({"ids": ids, "textToOutlines": true})).unwrap();
+            assert_eq!(node(&s, id), before, "hidden: {hidden}");
             assert!(s.doc().unwrap().doc.node(other).is_none(), "the other type is outlined");
         } else {
             s.execute(FLATTEN, &params).unwrap();
@@ -681,30 +777,62 @@ fn flatten_transparency_outlines_type_only_without_dropping_its_effect() {
     }
 }
 
+/// When all the clipped art is hidden, Convert All Text to Outlines counts an incomplete effect on
+/// clipping type that paints. At 0% opacity its paint does not count.
+#[test]
+fn flatten_transparency_counts_paint_on_clipping_type_when_outlining_it() {
+    use vectorcraft_color::{Color, Paint};
+
+    for fill in [true, false] {
+        let mut s = session();
+        let art = rect(&mut s, 20);
+        let text = id_of(&s.execute("text.create", &json!({"x": 20, "y": 40, "text": "O", "size": 24})).unwrap());
+        let group = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, text.0]})).unwrap());
+        edit(&mut s, art, |n| n.visible = false);
+        edit(&mut s, text, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("a text clipping path") };
+            for run in &mut t.runs {
+                if fill {
+                    run.style.fill = Paint::solid(Color::BLACK);
+                } else {
+                    run.style.stroke = Paint::solid(Color::BLACK);
+                    run.style.stroke_width = 2.0;
+                }
+            }
+            n.appearance.effects.push(missing_plugin());
+        });
+        let params = json!({"ids": [group.0], "textToOutlines": true});
+        refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, if fill { "fill" } else { "stroke" });
+
+        edit(&mut s, text, |n| n.opacity = 0.0);
+        s.execute(FLATTEN, &params).unwrap();
+    }
+}
+
 /// Convert All Text to Outlines puts the art drawn for a symbol instance in the place of the instance
 /// when it opens the placed file that holds it.
 #[test]
 fn flatten_transparency_refuses_an_incomplete_effect_of_an_instance_in_a_placed_file_it_opens() {
-    use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Appearance;
 
     let dir = crate::tests_links::Folder::new("flatten-incomplete-instance");
     for incomplete in [false, true] {
         let mut file = session();
         let square = rect(&mut file, 20);
-        let text = id_of(&file.execute("text.create", &json!({"x": 20, "y": 90, "text": "AB", "size": 24})).unwrap());
-        select(&mut file, &[square, text]);
-        file.execute("symbol.new", &json!({"name": "Label"})).unwrap();
-        let mut instance = None;
-        file.doc().unwrap().doc.walk(|n| {
-            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-                instance = Some(n.id);
-            }
-        });
-        let mut row = FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
         if incomplete {
-            row.effects.push(missing_plugin());
+            add_effect(&mut file, square, missing_plugin());
         }
-        edit(&mut file, instance.unwrap(), |n| n.appearance.items.push(AppearanceItem::Fill(row)));
+        select(&mut file, &[square]);
+        let envelope = id_of(&file.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
+        file.execute("object.envelope.options", &json!({"distortAppearance": true})).unwrap();
+        let text = id_of(&file.execute("text.create", &json!({"x": 20, "y": 90, "text": "AB", "size": 24})).unwrap());
+        select(&mut file, &[envelope, text]);
+        let instance = id_of(&file.execute("symbol.new", &json!({"name": "Label"})).unwrap());
+        edit(&mut file, instance, |n| {
+            *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+            n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        });
         let path = dir.file(&format!("label-{incomplete}.vectorcraft"));
         crate::tests_links::write(&path, &vectorcraft_format::save_file(&file.doc().unwrap().doc));
 
@@ -729,17 +857,26 @@ fn flatten_transparency_refuses_an_incomplete_effect_of_an_envelope_of_type_that
     select(&mut s, &[dot]);
     s.execute("symbol.new", &json!({"name": "Dot"})).unwrap();
     s.execute("edit.clear", &json!({})).unwrap();
-    let art = rect(&mut s, 20);
     let text = id_of(&s.execute("text.create", &json!({"x": 20, "y": 60, "text": "AB", "size": 24})).unwrap());
     s.execute("text.insertInline", &json!({"id": text.0, "at": 1, "symbol": "Dot"})).unwrap();
     select(&mut s, &[text]);
     let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap());
-    let mask = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [art.0, envelope.0]})).unwrap());
+    let art = rect(&mut s, 20);
+    select(&mut s, &[envelope, art]);
+    let mask = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // Make Clipping Mask takes no envelope, which a file can hold as a clipping path.
+    edit(&mut s, mask, |n| n.set_clips(true));
+    edit(&mut s, envelope, |n| n.set_clipping_path(true));
     add_effect(&mut s, envelope, missing_plugin());
     let params = json!({"ids": [mask.0], "textToOutlines": true});
     refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "envelope");
+    edit(&mut s, envelope, |n| n.visible = false);
+    refuses(&mut s, FLATTEN, params.clone(), FLATTEN_ERROR, "hidden envelope");
 
-    edit(&mut s, envelope, |n| n.appearance.effects.clear());
+    edit(&mut s, envelope, |n| {
+        n.visible = true;
+        n.appearance.effects.clear();
+    });
     s.execute(FLATTEN, &params).unwrap();
     assert!(s.doc().unwrap().doc.node(envelope).is_none_or(|n| n.path_data().is_some()), "the envelope is outlined");
 }
@@ -780,6 +917,17 @@ fn rasterize_refuses_each_kind_of_object_with_an_incomplete_effect() {
         edit(&mut s, id, |n| n.appearance.effects.last_mut().unwrap().visible = false);
         rasterizes(&mut s, id, &case);
     }
+}
+
+/// The image draws a selected object that is hidden, so its effect counts.
+#[test]
+fn rasterize_refuses_an_incomplete_effect_of_a_hidden_selected_object() {
+    let mut s = session();
+    let id = rect(&mut s, 20);
+    add_effect(&mut s, id, missing_plugin());
+    select(&mut s, &[id]);
+    edit(&mut s, id, |n| n.visible = false);
+    refuses(&mut s, RASTERIZE, json!({"ppi": 72}), RASTERIZE_ERROR, "hidden object");
 }
 
 /// The CMYK image of a CMYK document needs whole effects as well.
