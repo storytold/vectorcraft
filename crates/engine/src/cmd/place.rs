@@ -62,7 +62,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use craft_geom::{Affine, Homography, Point, Rect, shapes};
+use craft_geom::{Affine, Homography, Point, Rect, Size, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
@@ -578,6 +578,13 @@ fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rec
         let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(symbols, Arc::new(art.into_owned())));
         craft_geom::union_opt(bounds, measured)
     })
+}
+
+/// The bounds that `file.place` uses to center an imported DXF or DWG drawing.
+pub fn drawing_place_bounds(doc: &Document) -> Option<Rect> {
+    let drawn = doc.without_template_sublayers();
+    let symbols = drawn.symbol_boxes();
+    shown_bounds(&symbols, &art_of(layer_art(&doc.layers)))
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
@@ -1137,8 +1144,14 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
 /// of a thread's frames without one that `nodes` lacks is a thread, when it has two frames or more.
 /// Frames drawn in a font their file carries stay apart: an edit flows a changed thread in the
 /// installed fonts, which would take the carried font from them and move their text.
+///
+/// A connector among the copies is attached to the copies of its objects, and to nothing at an end
+/// whose object `nodes` lacks. It has the path of the file ([`Node::keep_connector_routes`]).
 pub(super) fn copies(d: &mut Document, nodes: &[Node], threads: &[Vec<NodeId>]) -> (Vec<Arc<Node>>, Vec<Vec<NodeId>>) {
-    let children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    let parts: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
+    let mut children = d.reid_connector_parts(&parts);
+    children.iter_mut().for_each(Node::keep_connector_routes);
+    let children: Vec<Arc<Node>> = children.into_iter().map(Arc::new).collect();
     let mut frames = std::collections::HashMap::new();
     let mut in_file_fonts = std::collections::HashSet::new();
     if !threads.is_empty() {
@@ -1845,10 +1858,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, Some(r)) => fit(natural, r),
         // Its artboard's bottom-left corner on the target's.
         (None, None) if let (Some(src), Some(to)) = (loaded.board, target) => Affine::translate((to.x0 - src.x0, to.y1 - src.y1)),
-        (None, None) => {
-            let c = at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default();
-            Affine::translate(c - natural.center())
-        }
+        (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
     let mut retained = natural;
     match &loaded.art {
@@ -1974,6 +1984,18 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
 /// The artboard under `at` (its edges included, [`Document::artboard_holding`]), else the first.
 fn board_at(d: &Document, at: Option<Point>) -> Option<Rect> {
     at.and_then(|c| d.artboard_holding(c, false)).and_then(|i| d.artboards.get(i)).or(d.artboards.first()).map(|a| a.rect)
+}
+
+/// The point where the center of unanchored art goes.
+fn place_center(d: &Document, at: Option<Point>) -> Point {
+    at.or_else(|| d.artboards.first().map(|a| a.rect.center())).unwrap_or_default()
+}
+
+/// The destination artboard's size and where centered art goes relative to its top-left corner.
+pub fn target_board(d: &Document, params: &Value) -> Option<(Size, Vec2)> {
+    let at = at_param(params).ok().flatten();
+    let board = board_at(d, at)?;
+    Some((board.size(), place_center(d, at) - board.origin()))
 }
 
 /// Placed type's frame without `rect` or Replace: the artboard `board` (the one under `at`, else the

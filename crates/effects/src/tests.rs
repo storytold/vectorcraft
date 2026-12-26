@@ -477,6 +477,33 @@ fn stacked_transform_copies_stay_within_the_image_budget() {
     assert_eq!(count(&evaluate_container(None, &g).unwrap()), 1001);
 }
 
+/// The art of an image's linked opacity mask is moved only for the copies that there is room for.
+#[test]
+fn the_mask_of_an_image_is_not_copied_without_room() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room};
+    use vectorcraft_doc::{Appearance, NodeId, OpacityMask};
+
+    use crate::distort::MASKS_MOVED;
+    let mut image = (*warp_test_image(1)).clone();
+    let mask = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    image.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    let copied = |room: usize| {
+        let mut art = Node::group(NodeId(9), vec![Arc::new(image.clone())]);
+        MASKS_MOVED.set(0);
+        let ((), made) = with_copy_room(room, || crate::reshape::transform_placed_within(&mut art, Affine::translate((70.0, 0.0)), 3, 100));
+        let mut xs = vec![];
+        image_xs(&art, &mut xs);
+        (xs.len(), MASKS_MOVED.get(), made)
+    };
+    // Each copy holds the 4 anchors of the mask.
+    assert_eq!(copied(12), (4, 3, CopiesMade { copied: true, cut: false }));
+    // GUARDS: the mask of the copy that was then refused was moved as well.
+    assert_eq!(copied(4), (2, 1, CopiesMade { copied: true, cut: true }));
+    assert_eq!(copied(0), (1, 0, CopiesMade { copied: false, cut: true }));
+}
+
 /// A 40 × 40 px image placed at (0, 0) at one point a pixel, with id `id`.
 fn warp_test_image(id: u64) -> std::sync::Arc<Node> {
     use vectorcraft_doc::{ImageObject, NodeId};
