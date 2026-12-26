@@ -374,7 +374,8 @@ fn page_scale_alone(structure: &Structure, pages: &[(f64, f64)], unit: f64) -> O
 /// The areas left out of the comparisons with `page`: the `restyled` looks', and on a PostScript
 /// page, which draws nothing for them, the linked images' `placeholders`. A PDF part draws those
 /// images' pixels, which the placeholders don't match. Each area goes with its object in `doc`: one
-/// that draws nothing on the page ([`ai::undrawn`]) leaves no area out.
+/// that draws nothing on the page ([`ai::undrawn`]) or is on a layer that the page doesn't draw
+/// ([`off_page`]) leaves no area out.
 fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId, Rect)>, placeholders: Vec<(NodeId, Rect)>) -> Vec<Rect> {
     if page.of_art() {
         restyled.extend(placeholders);
@@ -382,8 +383,8 @@ fn left_out_of_comparisons(page: Page, doc: &Document, mut restyled: Vec<(NodeId
     if restyled.is_empty() {
         return vec![];
     }
-    let undrawn = ai::undrawn(doc);
-    restyled.into_iter().filter(|(id, _)| !undrawn.contains(id)).map(|(_, area)| area).collect()
+    let (undrawn, off_page) = (ai::undrawn(doc), off_page(doc, page.includes_non_printing()));
+    restyled.into_iter().filter(|(id, _)| !undrawn.contains(id) && !off_page.contains(id)).map(|(_, area)| area).collect()
 }
 
 /// The boxes of what `doc`'s symbol instances and groups `ids` show, instances measured by their
@@ -4514,7 +4515,8 @@ mod candidate_tests {
     }
 
     /// The box left out of the comparison for a symbol instance is cut to the clipping objects round it,
-    /// and there is none for one in a hidden group or layer. A clipping path with live effects, on it or
+    /// and there is none for one in a hidden group or layer, or clipped by a path without anchors. A
+    /// clipping path with live effects, on it or
     /// on its fill, and type on a path or point type that isn't laid out, whose glyphs its box may not
     /// hold, leave the box whole.
     #[test]
@@ -4523,6 +4525,7 @@ mod candidate_tests {
         for (case, want) in [
             ("clipped", Some(Rect::new(30.0, 25.0, 50.0, 60.0))),
             ("clipped away", None),
+            ("clip of an empty path", None),
             ("clip with an effect", Some(whole)),
             ("clip with a fill's effect", Some(whole)),
             ("clip of a group", Some(Rect::new(30.0, 20.0, 50.0, 60.0))),
@@ -4557,6 +4560,7 @@ mod candidate_tests {
                         fill.effects.push(effect());
                         Arc::make_mut(&mut clip).appearance.items = vec![vectorcraft_doc::AppearanceItem::Fill(fill)];
                     }
+                    "clip of an empty path" => clip = Arc::new(Node::path(clip.id, Default::default(), Default::default())),
                     "clip of a group" => clip = Arc::new(Node::group(doc.alloc_id(), vec![clip])),
                     "clip of type on a path" | "clip of point type" => {
                         let NodeKind::Path { path, .. } = &clip.kind else { panic!("a square is a path") };
@@ -4615,6 +4619,10 @@ mod candidate_tests {
             doc.layers = vec![Arc::new(layer)];
             let boxes = [false, true].map(|non_printing| super::instance_boxes(&doc, &[id, inner], non_printing).len());
             assert_eq!(boxes, drawn, "template: {is_template}, prints: {prints}");
+            // The boxes of looks there go the same way.
+            let looks = || [id, inner].map(|id| (id, Rect::new(0.0, 0.0, 10.0, 10.0))).to_vec();
+            let left_out = [Page::Artboard, Page::ExportedArt].map(|page| super::left_out_of_comparisons(page, &doc, looks(), vec![]).len());
+            assert_eq!(left_out, drawn, "looks, template: {is_template}, prints: {prints}");
         }
     }
 
