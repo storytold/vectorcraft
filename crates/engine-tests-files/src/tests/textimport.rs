@@ -2093,7 +2093,7 @@ fn doc_symbols_that_cant_be_read_are_left_out_with_a_warning() {
     let warnings = json!(["the Word document's text that names a symbol but isn't marked as one was placed as it is"]);
     let unmarked = prls(&[(0x6A09, &[1, 0, 0xA7, 0xF0])]);
     assert_eq!(place_doc(&mut s, &doc("a(b\r", unmarked)), Ok(("a(b".into(), warnings.clone())), "a parenthesis that is not special");
-    for (text, placed) in [("a*b\r", "a*b"), ("a\tb\r", "a\tb"), ("a\u{1E}b\r", "a\u{2011}b"), ("a\u{1F}b\r", "a\u{AD}b")] {
+    for (text, placed) in [("a*b\r", "a*b"), ("a\tb\r", "a\tb"), ("a\u{B}b\r", "a\nb"), ("a\u{1E}b\r", "a\u{2011}b"), ("a\u{1F}b\r", "a\u{AD}b")] {
         let special = doc(text, symbol_prls(1, 0xF0A7));
         assert_eq!(place_doc(&mut s, &special), Ok((placed.into(), warnings.clone())), "a special character of another kind: {text:?}");
     }

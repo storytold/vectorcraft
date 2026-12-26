@@ -1865,7 +1865,10 @@ impl<'a> Reader<'a> {
             '\u{7}' if para.row_end => self.row_end(para, chars),
             '\u{7}' => self.cell(para, chars),
             '\u{C}' if mark => self.end_paragraph(para, chars),
-            '\u{B}' => self.end_paragraph(para, chars),
+            '\u{B}' => {
+                self.seen.unmarked_symbols |= symbol.is_some();
+                self.end_paragraph(para, chars);
+            }
             '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
