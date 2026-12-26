@@ -3576,14 +3576,15 @@ fn flattens_own_look(n: &Node, o: &FlattenOptions, top: bool) -> bool {
 /// what is below all of its outline ([`Node::knockout_outline`]).
 fn setting_changes_art(n: &Node) -> bool {
     let members = || n.children().into_iter().flatten();
-    let holds = |counts: &dyn Fn(&Node) -> bool| {
-        let mut found = false;
-        members().for_each(|c| c.walk(&mut |m| found = found || counts(m)));
-        found
-    };
+    let holds = |counts: &dyn Fn(&Node) -> bool| members().any(|c| any_shown(c, counts));
     (n.isolate && (members().any(|c| reads_backdrop(c)) || holds(&draws_other_art)))
         || (n.knockout == Knockout::On
             && (members().any(|c| c.shows_transparency()) || holds(&|m| m.knockout_outline().is_some() || draws_other_art(m))))
+}
+
+/// Whether `counts` holds for `n` or an object in it, without a look at hidden objects and guides.
+fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool {
+    n.visible && !n.is_guide() && (counts(n) || n.children().into_iter().flatten().any(|c| any_shown(c, counts)))
 }
 
 /// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
@@ -3596,9 +3597,9 @@ fn draws_other_art(n: &Node) -> bool {
         || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }))
 }
 
-/// Whether `n` is an object or holds one: an empty layer or group draws nothing.
+/// Whether `n` is a visible object or holds one: an empty layer or group and a guide draw nothing.
 fn holds_objects(n: &Node) -> bool {
-    n.children().is_none_or(|members| members.iter().any(|c| holds_objects(c)))
+    any_shown(n, &|m| m.children().is_none())
 }
 
 pub(super) fn clear_transparency(n: &mut Node) {
@@ -3682,7 +3683,7 @@ fn painted_apart(d: &Document, n: &Node, o: &FlattenOptions, art: Vec<Arc<Node>>
         let mut painted = Node::group(n.id, vec![c.clone()]);
         painted.appearance = n.appearance.clone();
         let b = vectorcraft_render::painted_bounds_with(&symbols, &painted).filter(finite).map(|b| b.inflate(1.0, 1.0));
-        if b.is_none() && c.visible && !c.is_guide() && holds_objects(c) {
+        if b.is_none() && holds_objects(c) {
             return vec![art];
         }
         boxes.push(b);
@@ -4626,7 +4627,7 @@ mod tests {
 
     /// Isolate Blending and Knockout Group of a layer count when an object in it draws art kept
     /// elsewhere, which can be see-through or blend. An opaque object and an image do not count. A
-    /// piece of a warped image counts for Knockout Group.
+    /// piece of a warped image counts for Knockout Group. Hidden art does not count.
     #[test]
     fn a_layers_settings_count_with_art_from_a_symbol_pattern_or_brush() {
         let pattern = || Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
@@ -4675,6 +4676,9 @@ mod tests {
             assert_eq!(setting_changes_art(&layer), isolated, "{what} in a layer with Isolate Blending");
             (layer.isolate, layer.knockout) = (false, Knockout::On);
             assert_eq!(setting_changes_art(&layer), knocked_out, "{what} in a layer with Knockout Group");
+            layer.isolate = true;
+            Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = false;
+            assert!(!setting_changes_art(&layer), "{what} in a hidden group");
         }
     }
 

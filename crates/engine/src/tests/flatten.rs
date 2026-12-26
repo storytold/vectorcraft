@@ -1006,11 +1006,15 @@ fn only_a_top_layer_that_shows_its_own_transparency_flattens_as_one_object() {
         run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}));
         let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let window = std::sync::Arc::unwrap_or_clone(doc.remove(NodeId(window)).unwrap());
-        // The object blends, so Isolate Blending acts on it. An empty sublayer joins no object to another.
+        // The object blends, so Isolate Blending acts on it. An empty sublayer and one that holds only a
+        // ruler guide join no object to another.
         doc.node_mut(NodeId(half)).unwrap().blend = BlendMode::Multiply;
         let empty = Node::layer(doc.alloc_id(), "Empty", vectorcraft_doc::LayerColor::Preset(1));
+        let guide = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None });
+        let mut guides = Node::layer(doc.alloc_id(), "Guides", vectorcraft_doc::LayerColor::Preset(2));
+        guides.children_mut().unwrap().push(std::sync::Arc::new(guide));
         let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
-        layer.children_mut().unwrap().push(std::sync::Arc::new(empty));
+        layer.children_mut().unwrap().extend([empty, guides].map(std::sync::Arc::new));
         match kind {
             "disabled mask" => {
                 let mut mask = OpacityMask::new(window, true);
