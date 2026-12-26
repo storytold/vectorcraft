@@ -7,8 +7,8 @@
 //! strokes and geometry effects of groups and layers ([`evaluate_container`]). Raster effects
 //! (shadows, glows, blur) stay on the objects for the exporter to translate (e.g. SVG filters).
 //! Colour adjustments recolour the objects ([`adjust_in_document`]; recoloured embedded images
-//! become images of their own). A blend with a compound shape in a key is evaluated into its steps
-//! before the compound shapes become their areas ([`bake_compound_shape_blend`]).
+//! become images of their own). A blend with a key that baking changes is evaluated into its steps
+//! before the keys are baked, since the canvas applies the effects to each step ([`bake_blend_steps`]).
 //!
 //! Type that Transform effects on it, or on its group or layer, only move and copy stays type in
 //! each place when its characters are in solid colors and the copies do not overlap ([`moved_type`]
@@ -22,12 +22,14 @@ mod copies;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
@@ -158,14 +160,22 @@ thread_local! {
     /// While [`bake_document_placing_symbols`] bakes: the symbols whose instances become their
     /// placed art ([`placed_symbol_art`]).
     static PLACING: std::cell::RefCell<Option<Rc<Placing>>> = const { std::cell::RefCell::new(None) };
+    /// How deep the document's symbols and patterns draw, computed on the first depth check of
+    /// each bake.
+    static DRAWN_HEIGHTS: std::cell::RefCell<OnceCell<DrawnHeights>> = const { std::cell::RefCell::new(OnceCell::new()) };
     /// The objects in the baked art of the instances that [`bake_node`] has replaced by their
     /// placed art for one export ([`placed_symbol_art`]), counted against [`Placing::most_nodes`].
     static PLACED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The objects in the baked art of the instances that [`bake_node`] baked for one export and
     /// then left as they are ([`placed_fits`] refused the art), counted with [`PLACED_NODES`]
     /// against [`Placing::most_nodes`] before more art is baked. Given back only with an attempt that
-    /// is discarded ([`copies::counted`]).
+    /// is discarded ([`copies::counted`], [`bake_blend_steps`]).
     static DROPPED_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many times on this thread so far the art of a symbol instance did not fit in
+    /// [`Placing::most_nodes`] or [`crate::SYMBOL_ART_MAX_NODES`], or would draw too deep
+    /// ([`placed_fits`]), which leaves the instance as it is, or the steps of a blend would
+    /// ([`bake_blend_steps`]).
+    static SYMBOL_ART_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How deep the object [`bake_node`] is baking sits in the tree it returns: a top-level layer
     /// is 1 deep.
     static LEVEL: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
@@ -176,18 +186,25 @@ thread_local! {
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are.
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
-    /// Repeaters and the blends of compound shapes ([`bake_compound_shape_blend`]) it bakes, with the
-    /// live objects in their copies and in nested bakes, may still generate ([`charged_to_repeaters`],
+    /// Repeaters and the blends ([`bake_blend_steps`]) it bakes, with the live objects in their copies
+    /// and steps and in nested bakes, may still generate ([`charged_to_repeaters`],
     /// [`with_repeaters_charged`]), out of [`vectorcraft_doc::live::MAX_GENERATED`].
     static REPEATER_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The steps group's id and how many more baked member objects it can hold. Cleared on overflow.
+    static STEP_ROOM: std::cell::Cell<Option<(NodeId, usize)>> = const { std::cell::Cell::new(None) };
     /// How many objects the hidden Repeaters that [`charged_to_repeaters`] does not take from
     /// [`REPEATER_LEFT`] have generated in the bake that started it: at most
     /// [`vectorcraft_doc::live::MAX_GENERATED`].
     static HIDDEN_REPEATERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater, whose copies' own
-    /// distorted Repeaters are charged to that Repeater's allowance, or [`with_repeaters_charged`]
+    /// Remaining refund for discarded blend attempts in this bake, including generation work and
+    /// baked symbol objects. The refund allowance is shared across attempts, including copy retries.
+    static DISCARDED_STEPS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(vectorcraft_doc::live::MAX_GENERATED) };
+    /// Whether [`charged_to_repeaters`] is baking a distorted Repeater or a blend, and the distorted
+    /// Repeaters and blends in its copies or steps are charged with it, or [`with_repeaters_charged`]
     /// is evaluating an object, which charges every distorted Repeater in it.
     static IN_REPEATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The id of the outer distorted Repeater or blend whose copies or steps are being baked.
+    static REPEATER_SOURCE: std::cell::Cell<NodeId> = const { std::cell::Cell::new(NodeId(0)) };
     /// Whether the art of the next object's own 3D effect is the shaded faces in Render Settings ›
     /// Rendered too ([`bake_isolated_document`]). [`bake_object`] takes it, and passes it on to the
     /// members whose 3D art the effects around the object reshape
@@ -196,7 +213,7 @@ thread_local! {
     /// How many groups and layers [`bake_around_repeaters`] has baked without effects of their own
     /// on this thread so far ([`group_effects_left_out`]).
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The blends that did not fit in [`bake_compound_shape_blend`] on this thread so far
+    /// The blends that did not fit in [`bake_blend_steps`] on this thread so far
     /// ([`blend_steps_left_out`]).
     static BLEND_STEPS_LOST: std::cell::RefCell<LostBlends> = const { std::cell::RefCell::new(LostBlends { count: 0, latest: VecDeque::new() }) };
     /// Whether the art that [`bake_object`] is baking shows.
@@ -209,9 +226,39 @@ thread_local! {
 const MAX_LOST_BLENDS: usize = 1 << 16;
 
 /// How many blends were baked key by key, and the ids of the last [`MAX_LOST_BLENDS`] of them.
+#[derive(Default)]
 struct LostBlends {
     count: u64,
     latest: VecDeque<NodeId>,
+}
+
+/// Keeps losses from a blend attempt separate so discarded steps cannot evict earlier reports.
+struct BlendLosses {
+    before: LostBlends,
+    keep: bool,
+}
+
+impl BlendLosses {
+    fn start() -> Self {
+        Self { before: BLEND_STEPS_LOST.with_borrow_mut(std::mem::take), keep: false }
+    }
+}
+
+impl Drop for BlendLosses {
+    fn drop(&mut self) {
+        let mut before = std::mem::take(&mut self.before);
+        BLEND_STEPS_LOST.with_borrow_mut(|lost| {
+            if self.keep {
+                let count = before.count + lost.count;
+                if lost.count > lost.latest.len() as u64 {
+                    before.latest.clear();
+                }
+                lost.latest.drain(..).for_each(|id| before.add(id));
+                before.count = count;
+            }
+            *lost = before;
+        });
+    }
 }
 
 impl LostBlends {
@@ -347,7 +394,7 @@ impl Drop for Showing {
     }
 }
 
-/// Starts [`REPEATER_LEFT`] for the outermost bake on this thread and ends it with that bake.
+/// Starts the generation allowances for the outermost bake on this thread and resets them when it ends.
 struct RepeaterBudget(bool);
 
 impl RepeaterBudget {
@@ -361,23 +408,26 @@ impl Drop for RepeaterBudget {
         if self.0 {
             REPEATER_LEFT.with(|c| c.set(None));
             HIDDEN_REPEATERS.with(|c| c.set(0));
+            DISCARDED_STEPS_LEFT.set(vectorcraft_doc::live::MAX_GENERATED);
         }
     }
 }
 
-/// Sets [`IN_REPEATER`] until it is dropped.
-struct InRepeater;
+/// Sets [`IN_REPEATER`] and scopes the source id and step room for generated art.
+struct InRepeater(NodeId);
 
 impl InRepeater {
-    fn enter() -> Self {
+    fn enter(source: NodeId) -> Self {
         IN_REPEATER.with(|c| c.set(true));
-        Self
+        Self(REPEATER_SOURCE.replace(source))
     }
 }
 
 impl Drop for InRepeater {
     fn drop(&mut self) {
         IN_REPEATER.with(|c| c.set(false));
+        REPEATER_SOURCE.set(self.0);
+        STEP_ROOM.set(None);
     }
 }
 
@@ -398,10 +448,9 @@ pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without
 pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer with a fill or stroke of its own can be missing, and \
      such a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects";
 
-/// Warning when baking left a blend of compound shapes to be blended from its baked keys
-/// ([`blend_steps_left_out`]).
-pub const BLEND_STEPS_LEFT_OUT: &str = "the steps of a blend between compound shapes can differ from the canvas, because the blends and distorted \
-     Repeaters in the document generate too many objects";
+/// Warning when baking falls back to blending the baked keys ([`blend_steps_left_out`]).
+pub const BLEND_STEPS_LEFT_OUT: &str =
+    "the steps of a blend can differ from the canvas, because the document generates too many objects or nests its artwork too deeply";
 
 /// How many groups and layers this thread has baked so far without geometry or Pathfinder effects of
 /// their own, or as a plain group in the case of a compound shape, because the distorted Repeaters in
@@ -412,15 +461,16 @@ pub fn group_effects_left_out() -> u64 {
     GROUP_EFFECTS_LOST.with(std::cell::Cell::get)
 }
 
-/// How many blends with a compound shape in a key this thread has baked so far key by key, because
-/// their keys and steps did not fit in what one export may generate. An export compares the count
+/// How many blends with a key that baking changes this thread has baked key by key because
+/// generating their steps would exceed the object or depth limit. An export compares the count
 /// before and after it bakes ([`BLEND_STEPS_LEFT_OUT`]). Hidden ones are not counted.
 pub fn blend_steps_left_out() -> u64 {
     BLEND_STEPS_LOST.with_borrow(|lost| lost.count)
 }
 
-/// The ids of the blends that [`blend_steps_left_out`] has counted since it was `before`, each once.
-/// `None` when there are too many to hold.
+/// The source ids for the blends that [`blend_steps_left_out`] has counted since it was `before`,
+/// each once. A blend without an id uses the enclosing distorted Repeater or blend's id, or zero
+/// if there is no such id. `None` when there are too many to hold.
 pub fn blends_left_out_since(before: u64) -> Option<HashSet<NodeId>> {
     BLEND_STEPS_LOST.with_borrow(|lost| lost.first_since(before).map(|_| lost.since(before).into_iter().collect()))
 }
@@ -741,6 +791,7 @@ pub fn with_repeater_allowance<T>(limit: usize, f: impl FnOnce() -> T) -> T {
             REPEATER_LEFT.with(|c| c.set(self.0));
         }
     }
+    let _budget = RepeaterBudget::enter();
     let _outer = Outer(REPEATER_LEFT.with(|c| c.replace(Some(limit))));
     f()
 }
@@ -766,75 +817,180 @@ fn holds_compound_shape(n: &Node) -> bool {
     n.is_compound_shape() || n.children().is_some_and(|ch| ch.iter().any(|c| holds_compound_shape(c)))
 }
 
-/// Blend `n` with a compound shape in a key, baked: a blend of one key, the group of the keys and steps
-/// of `n` as the canvas draws them, each baked. The steps depend on the shape modes and the paint of the
-/// compound shapes, which the areas these bake to do not have. `None` for other objects, inside an object
-/// the export leaves out ([`UNWRITTEN`]) and when the keys and steps do not fit in [`REPEATER_LEFT`]
-/// ([`charged_to_repeaters`]): the keys are then baked one by one, a writer blends the baked keys, and
-/// a blend that shows is counted ([`blend_steps_left_out`]). `place`: where `n` is. `faces` is the
-/// [`FACES`] of `n`.
-fn bake_compound_shape_blend(d: &mut Document, n: &Node, place: Place, faces: bool) -> Option<Node> {
-    let NodeKind::Blend { children: keys, .. } = &n.kind else { return None };
-    if keys.len() < 2 || UNWRITTEN.with(std::cell::Cell::get) || !keys.iter().any(|k| holds_compound_shape(k)) {
-        return None;
-    }
-    let mut bake = || {
-        let steps = std::mem::take(crate::expanded_live_group(Some(d), n).children_mut()?);
-        if steps.is_empty() {
-            return None;
-        }
-        let mut m = n.clone();
-        m.kind = NodeKind::Blend { children: vec![Arc::new(Node::group(d.alloc_id(), steps))], spec: Box::default() };
-        // The new blend takes the place of `n`, and draws its hidden members as hidden.
-        let _around = AtPlace::at(place);
-        let _members = AtPlace::enter(&m);
-        let mut baked = bake_members(d, &m, faces)?;
-        own_piece_ids(d, &mut baked);
-        Some(baked)
-    };
-    if IN_REPEATER.with(std::cell::Cell::get) {
-        return bake();
-    }
-    match charged_to_repeaters(bake) {
-        Ok(baked) => baked,
-        Err(RepeaterRefused) => {
-            if SHOWS.with(std::cell::Cell::get) != Shows::Hidden && !vectorcraft_doc::cancel::is_cancelled() {
-                BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(n.id));
-            }
-            None
-        }
-    }
+/// Does baking key `k` of a blend change what a step made from it is? A step takes the effects, the
+/// fills and strokes of a group, the symbol and the shape modes from the keys as they are, and the
+/// opacity mask of `k` itself is in no step.
+fn changes_steps(k: &Node) -> bool {
+    needs_bake(k) || holds_compound_shape(k) || (!baking_clipping_path() && shows_placed_symbol(k, false, true))
 }
 
-/// `bake` run for a distorted Repeater or a blend of compound shapes ([`bake_compound_shape_blend`]),
-/// with the objects it generates, the live objects in the copies included, charged to
-/// [`REPEATER_LEFT`]. `Err` when they do not fit there. The object stays live, which fails an
-/// evaluation that requires whole effects ([`crate::try_whole_effects`]). In a bake that places no
-/// symbols, a hidden object takes nothing from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
-fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
+/// Blend `n` with a key that baking changes ([`changes_steps`]) as a one-key blend whose key groups
+/// the baked keys and steps as the canvas draws them. `Ok(None)` for other objects, a blend whose
+/// keys stay as they are, a blend at 0% opacity or in an object that is, unless a blend around it can
+/// show it, and inside an object the export leaves out ([`UNWRITTEN`]). `Err` when the generation,
+/// symbol art or depth limits refuse the attempt. An outer attempt stops when its baked members
+/// or a nested blend's steps exceed its generation room. The writer then blends the keys baked
+/// one by one, and a blend that shows is counted ([`blend_steps_left_out`]). A blend in the copies
+/// of a distorted Repeater or in a step of another can keep incomplete symbol art if the steps
+/// draw within the depth limit. A discarded attempt restores copy room and symbol art counters
+/// and removes its new images and loss reports. Inside a distorted Repeater or another blend's
+/// steps, baked symbol objects count against the enclosing attempt's placement limit. Outside,
+/// generation work and baked symbol objects are refunded up to [`DISCARDED_STEPS_LEFT`]. Any excess
+/// is charged to the generation allowance used by the attempt.
+/// With `adjust_steps`, the one-key blend takes its color adjustments through [`bake_object`], so
+/// each step's adjustments apply before the blend's own. `place` and `faces` are `n`'s place and
+/// [`FACES`].
+fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool, adjust_steps: bool) -> Result<Option<Node>, RepeaterRefused> {
+    let NodeKind::Blend { children: keys, .. } = &n.kind else { return Ok(None) };
+    // Clear art draws nothing. A bake that places no symbols cannot tell which hidden art is written.
+    let clear = PLACE.with(std::cell::Cell::get) == Place::Undrawn && !charged_to_hidden();
+    if keys.len() < 2 || clear || UNWRITTEN.with(std::cell::Cell::get) || !keys.iter().any(|k| changes_steps(k)) {
+        return Ok(None);
+    }
+    let count_lost = || {
+        if SHOWS.with(std::cell::Cell::get) != Shows::Hidden && !vectorcraft_doc::cancel::is_cancelled() {
+            let id = if n.id == NodeId(0) { REPEATER_SOURCE.get() } else { n.id };
+            BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(id));
+        }
+    };
+    let images = crate::adjust::ImageAdditions::start(d);
+    let mut too_deep = false;
+    let inside = IN_REPEATER.get();
+    let mut bake = |room: Option<usize>| {
+        let mut expanded = crate::expanded_live_group(Some(d), n);
+        let steps = expanded.children_mut().map(std::mem::take).unwrap_or_default();
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        let group = d.alloc_id();
+        if let Some(room) = room {
+            STEP_ROOM.set(Some((group, room)));
+        }
+        let mut m = n.clone();
+        m.kind = NodeKind::Blend { children: vec![Arc::new(Node::group(group, steps))], spec: Box::default() };
+        // The new blend takes the place of `n`, and draws its hidden members as hidden.
+        let _around = AtPlace::at(place);
+        let baked = if adjust_steps {
+            FACES.set(faces);
+            Some(bake_object(d, &m).unwrap_or(m))
+        } else {
+            let _members = AtPlace::enter(&m);
+            bake_members(d, &m, faces)
+        };
+        if room.is_some() && STEP_ROOM.get().is_none() {
+            return Err(RepeaterRefused);
+        }
+        let Some(mut baked) = baked else { return Ok(None) };
+        // The group around the steps draws them one level deeper than the keys of `n`.
+        too_deep = !draws_within_depth(d, &baked);
+        if too_deep {
+            note_symbol_art_refused();
+        }
+        own_piece_ids(d, &mut baked);
+        Ok(Some(baked))
+    };
+    let refusals = SYMBOL_ART_REFUSED.get();
+    let (nested, placed, dropped) = (nested_counts(), PLACED_NODES.get(), DROPPED_NODES.get());
+    let copies = vectorcraft_doc::live::CopyRoom::now();
+    let group_effects_lost = GROUP_EFFECTS_LOST.get();
+    let mut blend_losses = BlendLosses::start();
+    let _budget = (!inside).then(RepeaterBudget::enter);
+    let (shared, hidden) = (REPEATER_LEFT.get(), HIDDEN_REPEATERS.get());
+    let baked = if inside {
+        let outer = STEP_ROOM.get();
+        let baked = crate::adjust::sharing_recolored_images(|| bake(outer.map(|(_, room)| room)));
+        // The enclosing member pays for the nested objects when the whole member is counted.
+        STEP_ROOM.set(outer.filter(|_| STEP_ROOM.get().is_some()));
+        baked
+    } else {
+        crate::adjust::sharing_recolored_images(|| charged_to_repeaters(n.id, |room| bake(Some(room))))
+    };
+    let refused_symbol_art = SYMBOL_ART_REFUSED.get() != refusals;
+    if let Ok(baked) = baked
+        && !too_deep
+        && (inside || !refused_symbol_art)
+        && (!adjust_steps || baked.is_some())
+    {
+        if refused_symbol_art {
+            count_lost();
+        }
+        blend_losses.keep = true;
+        return Ok(baked);
+    }
+    let placed_objects = PLACED_NODES.get().saturating_sub(placed).saturating_add(DROPPED_NODES.get().saturating_sub(dropped));
+    let (nested_nodes, nested_dropped) = nested_counts();
+    // Placement counts whole baked trees, which can contain the retained nested art. Refused
+    // nested art stays out of those trees and counts separately.
+    let symbol_objects = placed_objects.max(nested_nodes.saturating_sub(nested.0)).saturating_add(nested_dropped.saturating_sub(nested.1));
+    let symbol_objects = usize::try_from(symbol_objects).unwrap_or(usize::MAX);
+    if inside {
+        vectorcraft_doc::live::reserve_placement_work(|| symbol_objects);
+    } else {
+        let shared_spent = shared.unwrap_or_default().saturating_sub(REPEATER_LEFT.get().unwrap_or_default());
+        let hidden_spent = HIDDEN_REPEATERS.get().saturating_sub(hidden);
+        let spent = shared_spent.saturating_add(hidden_spent).saturating_add(symbol_objects);
+        let left = DISCARDED_STEPS_LEFT.get();
+        let excess = spent.saturating_sub(left);
+        DISCARDED_STEPS_LEFT.set(left.saturating_sub(spent));
+        if charged_to_hidden() {
+            HIDDEN_REPEATERS.set(hidden.saturating_add(excess));
+        } else {
+            REPEATER_LEFT.set(shared.map(|room| room.saturating_sub(excess)));
+        }
+    }
+    restore_nested(nested);
+    PLACED_NODES.set(placed);
+    DROPPED_NODES.set(dropped);
+    copies.put_back();
+    images.discard(d);
+    GROUP_EFFECTS_LOST.set(group_effects_lost);
+    drop(blend_losses);
+    crate::note_incomplete_effect();
+    count_lost();
+    Err(RepeaterRefused)
+}
+
+/// Is the object that was entered last hidden, in a bake that places no symbols? What it generates
+/// is counted in [`HIDDEN_REPEATERS`].
+fn charged_to_hidden() -> bool {
+    PLACING.with(|p| p.borrow().is_none())
+        && PLACE.with(std::cell::Cell::get) == Place::Undrawn
+        && SHOWS.with(std::cell::Cell::get) == Shows::Hidden
+}
+
+/// `bake` run for a distorted Repeater or a blend ([`bake_blend_steps`]), with the objects it
+/// generates, the live objects in the copies or steps included, charged to [`REPEATER_LEFT`]. `Err`
+/// when they do not fit there. An early refusal from `bake` spends the room it was given.
+/// The object stays live, which fails an evaluation that requires whole effects
+/// ([`crate::try_whole_effects`]). In a bake that places no symbols, a hidden object takes nothing
+/// from what the shown ones may generate ([`HIDDEN_REPEATERS`]).
+fn charged_to_repeaters(source: NodeId, bake: impl FnOnce(usize) -> Result<Option<Node>, RepeaterRefused>) -> Result<Option<Node>, RepeaterRefused> {
     let _budget = RepeaterBudget::enter();
     let shared = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
-    let hidden = PLACING.with(|p| p.borrow().is_none())
-        && PLACE.with(std::cell::Cell::get) == Place::Undrawn
-        && SHOWS.with(std::cell::Cell::get) == Shows::Hidden;
+    let hidden = charged_to_hidden();
     let by_hidden = HIDDEN_REPEATERS.with(std::cell::Cell::get);
     let before = if hidden { shared.min(vectorcraft_doc::live::MAX_GENERATED.saturating_sub(by_hidden)) } else { shared };
     let mut left = before;
-    let _inside = InRepeater::enter();
+    let _inside = InRepeater::enter(source);
+    let mut attempt = Ok(None);
     let baked = vectorcraft_doc::live::with_placement_work(&mut left, || {
-        let m = bake();
-        let used = m.as_ref().map_or(0, Node::count_with_masks);
-        (m, used)
+        attempt = bake(before);
+        let used = attempt.as_ref().ok().and_then(Option::as_ref).map_or(0, Node::count_with_masks);
+        ((), used)
     });
+    if attempt.is_err() {
+        left = 0;
+    }
     if hidden {
         HIDDEN_REPEATERS.with(|c| c.set(by_hidden + (before - left)));
     } else {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
     }
-    if baked.is_none() {
+    let baked = baked.ok_or(RepeaterRefused).and(attempt);
+    if baked.is_err() {
         crate::note_incomplete_effect();
     }
-    baked.map(|(m, _)| m).ok_or(RepeaterRefused)
+    baked
 }
 
 /// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
@@ -867,7 +1023,7 @@ fn with_repeaters_charged(
     }
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
-    let _inside = InRepeater::enter();
+    let _inside = InRepeater::enter(NodeId(0));
     let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
@@ -917,8 +1073,7 @@ fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut 
     }
 }
 
-/// The objects generated by distorted Repeaters or a blend with compound shapes do not fit in
-/// [`REPEATER_LEFT`].
+/// The objects generated by distorted Repeaters or a blend do not fit in [`REPEATER_LEFT`].
 struct RepeaterRefused;
 
 /// Leaves nothing in [`REPEATER_LEFT`] until it is dropped, so that every distorted Repeater in an
@@ -975,9 +1130,6 @@ struct Placing {
     /// Most objects the baked art of all placed instances may hold together:
     /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] for an export.
     most_nodes: u64,
-    /// How deep the document's symbols and patterns draw, for the instances and pattern paints
-    /// left in placed art.
-    heights: vectorcraft_doc::depth::DrawnHeights,
     /// The hidden layers and layers that do not print that the export writes.
     layers: WrittenLayers,
 }
@@ -1039,14 +1191,28 @@ fn undrawn(n: &Node) -> bool {
 /// objects placed then, when its objects (opacity masks' art included) fit with those within
 /// [`Placing::most_nodes`] and nothing in it, the symbols and patterns it uses included, draws
 /// deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
-fn placed_fits(baked: &Node, spent: u64, dropped: u64) -> Option<u64> {
+fn placed_fits(d: &Document, baked: &Node, spent: u64, dropped: u64) -> Option<u64> {
     PLACING.with(|p| {
         let p = p.borrow();
         let p = p.as_ref()?;
         let spent = spent.saturating_add(baked.count_with_masks() as u64);
-        let deepest = p.heights.deepest(baked, LEVEL.with(|c| c.get()));
-        (spent.saturating_add(dropped) <= p.most_nodes && deepest <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH).then_some(spent)
+        let fits = draws_within_depth(d, baked) && spent.saturating_add(dropped) <= p.most_nodes;
+        if !fits {
+            note_symbol_art_refused();
+        }
+        fits.then_some(spent)
     })
+}
+
+/// Checks whether `baked` at [`LEVEL`] fits within [`MAX_DRAWN_DEPTH`], including the art its
+/// symbols and patterns draw.
+fn draws_within_depth(d: &Document, baked: &Node) -> bool {
+    DRAWN_HEIGHTS.with_borrow(|heights| heights.get_or_init(|| DrawnHeights::of(d)).deepest(baked, LEVEL.get()) <= MAX_DRAWN_DEPTH)
+}
+
+/// Counts one more instance, or a blend whose steps draw too deep, in [`SYMBOL_ART_REFUSED`].
+fn note_symbol_art_refused() {
+    SYMBOL_ART_REFUSED.set(SYMBOL_ART_REFUSED.get().wrapping_add(1));
 }
 
 /// The names of the symbols of `d` whose art needs baking ([`needs_bake`]), and of those whose art
@@ -1109,7 +1275,8 @@ fn symbols_drawing(d: &Document, own: impl Fn(&Node) -> bool, used: impl Fn(&Nod
 
 /// Does `n`'s subtree hold an instance of a symbol that [`bake_document_placing_symbols`] replaces
 /// by its placed art, in the art of its enabled opacity masks too? False outside it, and for
-/// objects the export does not write ([`unwritten`]).
+/// objects the export does not write ([`unwritten`]), except those that a blend's steps show
+/// ([`shows_hidden_members`]).
 fn holds_placed_symbol(n: &Node) -> bool {
     placed_symbol_in(n, true)
 }
@@ -1117,13 +1284,20 @@ fn holds_placed_symbol(n: &Node) -> bool {
 /// [`holds_placed_symbol`], with the art of `n`'s own opacity mask left out unless `own_mask`
 /// (the art of the masks inside `n` is always looked into).
 fn placed_symbol_in(n: &Node, own_mask: bool) -> bool {
-    fn walk(n: &Node, symbols: &HashSet<String>, own_mask: bool) -> bool {
-        !unwritten(n)
+    shows_placed_symbol(n, own_mask, false)
+}
+
+/// [`placed_symbol_in`]. `in_blend`: `n` is in a blend, whose steps can show it when it is hidden.
+fn shows_placed_symbol(n: &Node, own_mask: bool, in_blend: bool) -> bool {
+    fn walk(n: &Node, symbols: &HashSet<String>, own_mask: bool, in_blend: bool) -> bool {
+        let blend = shows_hidden_members(n, in_blend);
+        (in_blend || !unwritten(n))
             && (matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.contains(symbol))
-                || (own_mask && !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && walk(&m.art, symbols, true)))
-                || n.children().is_some_and(|ch| ch.iter().any(|c| walk(c, symbols, true))))
+                || (own_mask && !n.is_ruler_guide() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && walk(&m.art, symbols, true, false)))
+                || n.children().is_some_and(|ch| ch.iter().any(|c| walk(c, symbols, true, blend))))
     }
-    !UNWRITTEN.with(|c| c.get()) && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty() && walk(n, &p.symbols, own_mask)))
+    !UNWRITTEN.with(|c| c.get())
+        && PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| !p.symbols.is_empty() && walk(n, &p.symbols, own_mask, in_blend)))
 }
 
 /// Symbol instance `n`, while [`bake_document_placing_symbols`] bakes and its symbol is one it
@@ -1153,6 +1327,7 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
         None => art.count_with_masks() as u64,
     };
     if PLACED_NODES.with(|c| c.get()).saturating_add(DROPPED_NODES.with(|c| c.get())).saturating_add(most) > most_nodes {
+        note_symbol_art_refused();
         return None;
     }
     let placed = if clip { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
@@ -1181,7 +1356,7 @@ fn bake_placed_symbol_art(d: &mut Document, n: &Node, place: Place) -> Option<No
     if place == Place::InBlend {
         baked.opacity = n.opacity;
     }
-    if let Some(now) = placed_fits(&baked, spent, DROPPED_NODES.with(|c| c.get())) {
+    if let Some(now) = placed_fits(d, &baked, spent, DROPPED_NODES.with(|c| c.get())) {
         PLACED_NODES.with(|c| c.set(now));
         return Some(baked);
     }
@@ -1429,7 +1604,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     let unwritten_repeater = is_distorted_repeater(n) && UNWRITTEN.with(|c| c.get());
     if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !unwritten_repeater {
         FACES.set(faces);
-        return charged_to_repeaters(|| bake_object(d, n)).ok().flatten();
+        return charged_to_repeaters(n.id, |_| Ok(bake_object(d, n))).ok().flatten();
     }
     let own_three_d = crate::has_solid(n) || crate::has_revolve(n);
     // A clipping path clips by the frames of its placed documents, not by their art. An object that
@@ -1454,11 +1629,28 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         fresh_ids(d, &mut baked, &mut HashSet::new());
         return Some(baked);
     }
+    // A blend that has only color adjustments of its own takes them on its steps.
+    let mut blend_steps_refused = false;
+    if matches!(n.kind, NodeKind::Blend { .. })
+        && has_adjustment(n)
+        && !needs_own_reshaping(n)
+        && !n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id))
+    {
+        match bake_blend_steps(d, n, place.0, faces, true) {
+            Ok(Some(baked)) => return Some(baked),
+            Ok(None) => {}
+            Err(RepeaterRefused) => blend_steps_refused = true,
+        }
+    }
     // Colour adjustments: the object recoloured (inside it too), then baked as it is. A symbol
     // instance is a plain group of its art then, copied by its Transform effects.
     if has_adjustment(n)
         && let Some(m) = adjust_in_document(d, n, None)
     {
+        if blend_steps_refused {
+            // The adjusted keys are baked one by one.
+            return Some(bake_members(d, &m, faces).unwrap_or(m));
+        }
         // The recolored object takes the place of `n`.
         let _around = AtPlace::at(place.0);
         let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
@@ -1518,7 +1710,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             let count = symbol.as_ref().map_or(0, |a| a.count() as u64);
             let spent = before.saturating_add(count);
             let dropped = NESTED_DROPPED.with(|c| c.get());
-            if INSTANCE_DEPTH.with(|c| c.get()) >= vectorcraft_doc::depth::MAX_DEPTH || spent.saturating_add(dropped) > crate::SYMBOL_ART_MAX_NODES {
+            if INSTANCE_DEPTH.with(|c| c.get()) >= vectorcraft_doc::depth::MAX_DEPTH {
+                return None;
+            }
+            if spent.saturating_add(dropped) > crate::SYMBOL_ART_MAX_NODES {
+                note_symbol_art_refused();
                 return None;
             }
             NESTED_NODES.with(|c| c.set(spent));
@@ -1581,6 +1777,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             if spent.saturating_add(NESTED_DROPPED.with(|c| c.get())) > crate::SYMBOL_ART_MAX_NODES {
                 NESTED_NODES.with(|c| c.set(before));
                 NESTED_DROPPED.with(|c| c.set(c.get().saturating_add(baked.count() as u64)));
+                note_symbol_art_refused();
                 return None;
             }
             NESTED_NODES.with(|c| c.set(spent));
@@ -1618,7 +1815,12 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_around_repeaters(d, n, place.0));
         }
     }
-    if let Some(m) = bake_distorted_repeater(d, n).or_else(|| bake_compound_shape_blend(d, n, place.0, faces)) {
+    if let Some(m) = bake_distorted_repeater(d, n) {
+        return Some(m);
+    }
+    if !blend_steps_refused
+        && let Ok(Some(m)) = bake_blend_steps(d, n, place.0, faces, false)
+    {
         return Some(m);
     }
     if n.children().is_some() {
@@ -1628,7 +1830,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
-/// members baked. `faces` is the [`FACES`] of `n`.
+/// members baked. Returns `None` if the blend's steps group exceeds [`STEP_ROOM`].
+/// `faces` is the [`FACES`] of `n`.
 fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     if matches!(n.kind, NodeKind::Compound { .. })
         && (has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i))))
@@ -1657,7 +1860,8 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
     // the pieces it is made of then get ids of their own. The symbol instances in it stay as
     // they are.
     let clip = usize::from(n.clips());
-    let baked: Vec<Arc<Node>> = ch
+    let step_group = STEP_ROOM.get().is_some_and(|(id, _)| n.id == id);
+    let baked = ch
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -1674,9 +1878,16 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
             } else {
                 one_deeper(|| bake_node(d, c))
             };
-            baked.map_or_else(|| c.clone(), Arc::new)
+            let baked = baked.map_or_else(|| c.clone(), Arc::new);
+            if step_group {
+                let (id, room) = STEP_ROOM.get()?;
+                let room = room.checked_sub(baked.count_with_masks());
+                STEP_ROOM.set(room.map(|room| (id, room)));
+                room?;
+            }
+            Some(baked)
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     if let Some(ch) = m.children_mut() {
         *ch = baked;
     }
@@ -2772,6 +2983,7 @@ pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
         UNWRITTEN.with(|c| c.replace(false)),
         COUNTING.replace(true),
         CLIPPING_PATH.with(|c| c.replace(false)),
+        DRAWN_HEIGHTS.with_borrow_mut(std::mem::take),
     );
     let _repeaters = RepeaterBudget::enter();
     NESTED_NODES.with(|c| c.set(0));
@@ -2795,8 +3007,8 @@ pub fn bake_document_placing_symbols(doc: &Document, clip_slices: bool, layers: 
     bake(doc, Some((clip_slices, vectorcraft_doc::MAX_SYMBOL_NODES, layers)))
 }
 
-/// Restores what [`bake`] changes in the thread's baking state when it ends.
-struct Restore(Option<Rc<Placing>>, u64, u64, usize, bool, bool, bool);
+/// Restores the thread's baking state when a bake ends.
+struct Restore(Option<Rc<Placing>>, u64, u64, usize, bool, bool, bool, OnceCell<DrawnHeights>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -2807,6 +3019,7 @@ impl Drop for Restore {
         UNWRITTEN.with(|c| c.set(self.4));
         COUNTING.set(self.5);
         CLIPPING_PATH.with(|c| c.set(self.6));
+        DRAWN_HEIGHTS.with_borrow_mut(|heights| *heights = std::mem::take(&mut self.7));
     }
 }
 
@@ -2818,9 +3031,13 @@ pub(crate) fn nested_count(inside: bool) -> Option<u64> {
 }
 
 /// Do `total` objects of nested symbol art, with [`NESTED_DROPPED`], keep to
-/// [`crate::SYMBOL_ART_MAX_NODES`]?
+/// [`crate::SYMBOL_ART_MAX_NODES`]? Counted in [`SYMBOL_ART_REFUSED`] when they do not.
 pub(crate) fn nested_has_room(total: u64) -> bool {
-    total.saturating_add(NESTED_DROPPED.get()) <= crate::SYMBOL_ART_MAX_NODES
+    let fits = total.saturating_add(NESTED_DROPPED.get()) <= crate::SYMBOL_ART_MAX_NODES;
+    if !fits {
+        note_symbol_art_refused();
+    }
+    fits
 }
 
 /// Raise [`NESTED_NODES`] to `total`, unless the art made since has passed it already. `false`, with
@@ -2890,8 +3107,6 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
     let placed = doc.with_placed_art();
     let placing = placing.map(|(clip_slices, most_nodes, layers)| {
         let symbols = drawn_symbols(&placed);
-        // Only placed art is measured.
-        let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
         // Also those that show one in a placed document only, which are not among the symbols above.
         let repeaters = repeater_symbols(&placed, layers);
         let mut symbol_ids = HashSet::new();
@@ -2900,7 +3115,7 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
                 symbol_ids.insert(n.id);
             });
         }
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers }
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(
@@ -2911,6 +3126,7 @@ fn bake_with_faces(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>, 
         UNWRITTEN.with(|c| c.replace(false)),
         COUNTING.replace(true),
         CLIPPING_PATH.with(|c| c.replace(false)),
+        DRAWN_HEIGHTS.with_borrow_mut(std::mem::take),
     );
     let _repeaters = RepeaterBudget::enter();
     if !placed.layers.iter().any(|l| needs_bake(l) || holds_placed_symbol(l)) {

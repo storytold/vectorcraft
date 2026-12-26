@@ -6,7 +6,7 @@ use craft_svg::tree::draw::resvg;
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::blend::blend_rgb;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeKind, OpacityMask, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, OpacityMask, TextObject};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -118,6 +118,63 @@ fn a_blend_from_a_compound_shape_to_a_group_is_written_as_the_canvas_draws_it() 
     for (x, want) in [(20, [255; 3]), (56, [0, 0, 255]), (77, [255; 3]), (110, [255, 0, 0]), (280, [255, 0, 0])] {
         let (c, w) = (canvas.over_white(x, 20), written.over_white(x, 20));
         assert!(within(c, want, 2) && within(w, want, 2), "x {x}: canvas {c:?}, svg {w:?}, want {want:?}");
+    }
+}
+
+/// The steps of a blend are written with the effects and the symbol of the nearer key, as the canvas
+/// draws them.
+#[test]
+fn the_steps_between_keys_with_effects_are_written_as_the_canvas_draws_them() {
+    let blue = || Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0);
+    // The first digit of each id tells the keys and the symbols' art apart.
+    let square = |id: u64, inset: f64, x: f64| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(x + inset, inset, x + 40.0 - inset, 40.0 - inset)), blue())
+    };
+    let group = |id: u64, members: Vec<Node>| Node::group(NodeId(id), members.into_iter().map(Into::into).collect());
+    let with = |mut n: Node, id: &str, params| {
+        n.appearance.effects.push(Effect { id: id.into(), params, visible: true });
+        n
+    };
+    let offset = |n: Node| with(n, "path.offsetPath", serde_json::json!({"offset": 8.0}));
+    let instance = |id: u64, name: &str, x: f64| {
+        Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: craft_geom::Affine::translate((x, 0.0)) })
+    };
+    let filled = |id: u64, x: f64| {
+        let mut n = group(id, vec![square(id + 1, 10.0, x)]);
+        n.appearance = blue().into();
+        n
+    };
+    let mut wide_fill = filled(100, 0.0);
+    wide_fill.appearance.fill_mut().unwrap().effects = offset(square(100, 0.0, 0.0)).appearance.effects.clone();
+    let [ring, unpunched] = [(100, 0.0), (200, 240.0)].map(|(id, x)| group(id, vec![square(id + 1, 0.0, x), square(id + 2, 10.0, x)]));
+    // Between a key 36 px wide with its effect and one 20 px wide: the step next to the first is at 62
+    // to 98, and the one halfway, a step of the second, at 130 to 150.
+    let narrow = [(63, true), (127, false), (137, true)];
+    // The step next to the ring is at 60 to 100, with its hole at 70 to 90. The one halfway has none.
+    let hole = [(65, true), (72, false), (80, false), (140, true)];
+    let cases = [
+        ("a path", offset(square(100, 10.0, 0.0)), square(200, 10.0, 240.0), &narrow[..]),
+        ("a group", offset(group(100, vec![square(101, 10.0, 0.0)])), group(200, vec![square(201, 10.0, 240.0)]), &narrow[..]),
+        ("the fill of a group", wide_fill, filled(200, 240.0), &narrow[..]),
+        ("a symbol", instance(100, "Wide", 0.0), instance(200, "Narrow", 240.0), &narrow[..]),
+        ("a Pathfinder", with(ring, "pathfinder.subtract", serde_json::json!({})), unpunched, &hole[..]),
+    ];
+    for (what, a, b, points) in cases {
+        let mut d = Document::new(300.0, 40.0);
+        for (name, art) in [("Wide", offset(square(300, 10.0, 0.0))), ("Narrow", square(400, 10.0, 0.0))] {
+            d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: art.into() });
+        }
+        d.raise_next_id(1000);
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![a.into(), b.into()], spec: Box::new(spec) });
+        add(&mut d, blend);
+        let canvas = render_artboard(&d);
+        let written = resvg_render(&export(&d, &ExportOptions::default()), 300, 40);
+        for &(x, painted) in points {
+            let want = if painted { [0, 0, 255] } else { [255; 3] };
+            let (c, w) = (canvas.over_white(x, 20), written.over_white(x, 20));
+            assert!(within(c, want, 2) && within(w, want, 2), "{what}, x {x}: canvas {c:?}, svg {w:?}, want {want:?}");
+        }
     }
 }
 

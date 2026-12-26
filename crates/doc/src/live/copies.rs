@@ -95,14 +95,16 @@ pub fn dropping_unused_copies<T>(make: impl FnOnce() -> Option<T>) -> Option<T> 
 }
 
 /// The room for copies at one time, to put back when what was made since is dropped.
-pub(super) struct CopyRoom(Option<Room>);
+pub struct CopyRoom(Option<Room>);
 
 impl CopyRoom {
-    pub(super) fn now() -> Self {
+    /// Saves the current copy allowance and whether copies were made or left out.
+    pub fn now() -> Self {
         Self(ROOM.get())
     }
 
-    pub(super) fn put_back(self) {
+    /// Restores the saved allowance and copy flags in the same evaluation.
+    pub fn put_back(self) {
         ROOM.set(self.0);
     }
 }

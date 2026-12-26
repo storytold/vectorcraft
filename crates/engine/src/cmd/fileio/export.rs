@@ -478,24 +478,28 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
 }
 
 /// Whether the artwork of `doc` that reaches any of `regions`, with only the symbols and patterns that
-/// artwork uses, holds a blend that baking `doc` left out the steps of: one of `lost`
-/// ([`vectorcraft_render::effects::blends_left_out_since`]). An id that `doc` has no blend for is of art
-/// made from it and counts wherever it is. The blends in a placed document have no id of their own in
-/// `doc`: a placed document on those regions counts when `lost` has a blend without an id. A brush counts
-/// when its art, or that of a brush in it, holds a blend with an id in `lost`. A lost blend also counts when a
-/// symbol on those regions lost it only in another instance, when it is off them in an object that
-/// reaches them, and when it is in a symbol whose name the artwork holds ([`without_unused_resources`]).
+/// artwork uses, holds a source of omitted blend steps in `lost`
+/// ([`vectorcraft_render::effects::blends_left_out_since`]). A distorted Repeater can be the source
+/// when its copies contain a blend. An id with no source in `doc` counts wherever it is. A placed
+/// document on those regions counts when `lost` has a blend without an id. A brush counts when its
+/// art, or that of a brush in it, holds a source with an id in `lost`. An omission also counts when
+/// another instance of a symbol on those regions lost steps, when the source is off those regions in
+/// an object that reaches them, or when a symbol named by the artwork holds the source
+/// ([`without_unused_resources`]).
 /// `hidden` says which hidden objects count. An empty region list checks the whole document.
 pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, lost: &HashSet<NodeId>) -> bool {
     use vectorcraft_doc::swatches::walk_with_masks;
 
+    let is_source = |n: &Node| {
+        matches!(n.kind, NodeKind::Blend { .. }) || matches!(&n.kind, NodeKind::Repeat(r) if n.id != NodeId(0) && r.distorted())
+    };
     let no_id = lost.contains(&NodeId(0));
     let mut unknown = lost.clone();
     unknown.remove(&NodeId(0));
     let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
     for part in parts {
         walk_with_masks(part, &mut |n| {
-            if matches!(n.kind, NodeKind::Blend { .. }) {
+            if is_source(n) {
                 unknown.remove(&n.id);
             }
         });
@@ -511,7 +515,7 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
     let brushes = vectorcraft_brush::BrushLookup::default();
-    // Each brush is checked once: one that holds a blend of `lost` ends the search. `brushes` keeps them
+    // Each brush is checked once: one that holds a source in `lost` ends the search. `brushes` keeps them
     // all, so their addresses stay their own.
     let seen = RefCell::new(HashSet::new());
     let unseen_brush = |item: &AppearanceItem| {
@@ -526,7 +530,7 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         while let Some(brush) = left.pop().filter(|_| !held) {
             for part in brush.art() {
                 walk_with_masks(part, &mut |n| {
-                    held |= matches!(n.kind, NodeKind::Blend { .. }) && lost.contains(&n.id);
+                    held |= is_source(n) && lost.contains(&n.id);
                     left.extend(n.appearance.items.iter().filter_map(unseen_brush));
                 });
             }
@@ -538,9 +542,8 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         walk_with_masks(art, &mut |n| {
             let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
             held |= match n.kind {
-                NodeKind::Blend { .. } => lost.contains(&n.id),
                 NodeKind::PlacedDocument(_) => no_id,
-                _ => false,
+                _ => is_source(n) && lost.contains(&n.id),
             };
             held = held || n.appearance.items.iter().chain(type_path.into_iter().flat_map(|a| &a.items)).any(brushed);
         });
