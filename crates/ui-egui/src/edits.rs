@@ -538,7 +538,7 @@ pub(crate) fn commit_panel_preview(
 /// then the Gradient panel's Location field cleans up its tracked stop, then preview records end.
 /// Each removed preview record is removed. Its interaction commits only if the gesture still owns
 /// it, its last preview count matches the session's count, and no tool drag begins or joins it.
-/// The Gradient ramp then clears its tracking and settles selection if its preview committed.
+/// The Gradient ramp then clears its tracking and settles selection if its preview committed, here or by an earlier edit.
 /// A preview another edit runs or queues afterward stays open for that edit. An interaction a tool
 /// drag begins or joins stays open for that drag. A joining gesture records nothing.
 /// The Tabs ruler discards its unapplied drag.
@@ -547,7 +547,11 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::tabs::end_removed_ruler_drag(app, removed);
     crate::panels::tabs::end_removed_position(app, removed);
     for id in removed {
-        app.settled_previews.remove(id);
+        if app.settled_previews.remove(id)
+            && let Some(ramp) = app.ui.gradient_panel.ramp.as_mut().filter(|ramp| ramp.id == *id)
+        {
+            ramp.committed_on_removal = true;
+        }
         note_other_edits(app, id);
         if let Some(open) = app.edit_scopes.remove(id) {
             keep_scope(app, open);

@@ -3,7 +3,7 @@
 //! the paste that reads the offer the user pasted.
 //!
 //! - Copy offers text, SVG, PDF and PNG together on every platform, and on Windows an enhanced
-//!   metafile (`CF_ENHMETAFILE`) and an opaque bitmap beside them; Windows names PDF both
+//!   metafile (`CF_ENHMETAFILE`), legacy editable paths for simple selections and an opaque bitmap beside them; Windows names PDF both
 //!   `Portable Document Format` and `application/pdf`.
 //! - Paste reads text, SVG, PDF, EPS, a bitmap (a PNG as its bytes, any other bitmap as pixels)
 //!   and, on Windows, an enhanced metafile, and FreeHand's own data and legacy `.ai` paths under

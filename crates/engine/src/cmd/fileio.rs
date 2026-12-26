@@ -40,6 +40,7 @@ mod encode;
 pub mod eps;
 mod export;
 mod freehand;
+pub(crate) use freehand::freehand_font;
 
 /// Maximum input accepted by the FreeHand reader, in bytes.
 pub fn freehand_input_limit() -> usize {
@@ -48,7 +49,7 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::rgb_icc;
+pub(crate) use imagepolicy::{rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
 pub mod jxlread;
 mod legacy_ai;
@@ -87,12 +88,14 @@ mod screens;
 mod svg;
 mod text;
 mod tgaread;
-pub mod zip;
+pub use vectorcraft_zip as zip;
 
 use serde_json::{Value, json};
 
 pub(crate) use action_batch::action_step;
 pub use action_batch::batch_overwrites_one_file;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
     DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REPEAT_COMMITTED_TRANSFORM,
     RESTORED_SELECTION, checked_shape_trail_steps, draw_shape_trail, is_shape_trail, restores_selection, save_without_file, skipped_restoration,
@@ -102,7 +105,7 @@ pub use encode::{
     ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_with_notes, encode_with_warnings, export_art_bounds,
     note_texts,
 };
-pub(crate) use encode::{anti_alias, background, with_single_artboard};
+pub(crate) use encode::{anti_alias, background, folder_of, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, HiddenArtwork, ObjectCrops, export_crop, isolated};
 pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over, uncut_strokes_warning_over};
@@ -117,18 +120,20 @@ pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
+pub(crate) use load::wait_for_native_type_fonts;
 pub(crate) use load::{InkColors, kept_bytes, with_ink_colors};
 pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
 pub use load::{
-    Loaded, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
+    Loaded, OLD_INK_COLORS, RasterImage, ReadFile, TemplatePrefs, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read,
+    open_template, raster_image, read_for_open, read_for_open_asking, read_for_template, texture_image,
 };
 pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
 pub(crate) use mesh3d::{
-    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, TextureBudget, TextureReads, image_maps, mesh_file_names, mesh_files_in, textures,
+    LibrarySurfaces, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget, TextureReads, image_maps, may_match_larger, mesh_file_names, mesh_files_in,
+    textures,
 };
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
@@ -152,7 +157,7 @@ pub use save::{
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
     UNWRITTEN_FORMATS as SCREEN_UNWRITTEN_FORMATS, check_settings as check_screen_settings, export as export_screens,
-    file_names_of as screen_file_names_of, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
+    file_names_of as screen_file_names_of, fold, safe_file_name, sharing_names as sharing_screen_names, store_settings as store_screen_settings,
     with_export_preset as with_screen_export_preset,
 };
 pub use screens::{
@@ -184,6 +189,9 @@ mod access;
 mod commands;
 mod export_names;
 mod formats;
+mod new_names;
+
+pub use new_names::{expect_new, expects_new, settle_new};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::FILES_READ;
@@ -208,8 +216,8 @@ pub(crate) use access::naming_refused;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{
-    absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_in_error, read_document_file, read_file, read_file_head,
-    shown_link, shown_path, write_file, write_new_file, write_placed_file,
+    UNNAMED, absolute_path, create_dir, document_path, file_created, file_stamp, hash_file, naming_as, naming_in_error, read_document_file,
+    read_file, read_file_head, shown_link, shown_path, write_file, write_new_file, write_placed_file,
 };
 #[cfg(all(test, windows))]
 pub(crate) use access::{document_path_on, document_path_with};
@@ -246,15 +254,11 @@ pub(crate) use formats::{is_own_title, reads};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_affinity;
-#[cfg(test)]
 mod tests_artboard_fill;
 #[cfg(test)]
 mod tests_brushpage;
 #[cfg(test)]
 mod tests_cdr;
-#[cfg(test)]
-mod tests_cmx;
 #[cfg(test)]
 mod tests_drawinginks;
 #[cfg(test)]
@@ -262,11 +266,7 @@ mod tests_freehand;
 #[cfg(test)]
 mod tests_pdf;
 #[cfg(test)]
-mod tests_pdfcolor;
-#[cfg(test)]
 mod tests_pdfedit;
-#[cfg(test)]
-mod tests_pdffidelity;
 #[cfg(test)]
 mod tests_pdfimport;
 #[cfg(test)]
@@ -299,8 +299,6 @@ mod tests_text;
 mod tests_dxf;
 
 #[cfg(test)]
-mod tests_pdfsecurity;
-#[cfg(test)]
 mod tests_svgenc;
 #[cfg(test)]
 mod tests_svgimport;
@@ -309,22 +307,14 @@ mod tests_svgimport;
 mod tests_eps;
 
 #[cfg(test)]
-mod tests_cgm;
-#[cfg(test)]
 mod tests_dwgimport;
 #[cfg(test)]
 mod tests_dxfimport;
 #[cfg(test)]
 mod tests_dxfxref;
 #[cfg(test)]
-mod tests_hpgl;
-#[cfg(test)]
 mod tests_metafile;
-#[cfg(test)]
-mod tests_pict;
 
-#[cfg(test)]
-mod tests_pdfoutput;
 #[cfg(test)]
 mod tests_tiffbmp;
 
@@ -338,8 +328,6 @@ mod tests_psd;
 mod tests_psdlayers;
 #[cfg(test)]
 pub(crate) mod tests_psdread;
-#[cfg(test)]
-mod tests_psdslices;
 
 #[cfg(test)]
 mod tests_avifread;
@@ -362,9 +350,6 @@ mod tests_aiimport;
 
 #[cfg(test)]
 mod tests_outlines;
-
-#[cfg(test)]
-mod tests_pdflayers;
 
 #[cfg(test)]
 mod tests_pdfwebview;

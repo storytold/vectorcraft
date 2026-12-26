@@ -1310,6 +1310,7 @@ fn transform(f: &Filter, under: Under) -> Option<serde_json::Value> {
 /// corners are measured in: the distorted box is laid over the object's own bounds, as the catalog
 /// effect lays it, also when the frame is another size (a unit square, or bounds with the stroke).
 /// No corners is no change; some but not all, or a frame that isn't an upright rectangle, isn't read.
+/// The file's drawn look moves each anchor and each handle by itself, which is map `version` 1.
 /// The keys are LiveEffect XML's (https://community.adobe.com/questions-652/pageitem-applyeffect-liveeffectxml-769450),
 /// with the corners in that order
 /// (https://raw.githubusercontent.com/mark1bean/live-effect-functions-for-illustrator/master/scripts/LE_Functions.js).
@@ -1327,7 +1328,7 @@ fn free_distort(f: &Filter) -> Option<serde_json::Value> {
         }
     }
     if held == 0 {
-        return Some(json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]}));
+        return Some(json!({"corners": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], "version": 1}));
     }
     let [[tl, tr, bl, br], dst] = corners;
     let (left, top) = (tl[0], tl[1]);
@@ -1350,7 +1351,7 @@ fn free_distort(f: &Filter) -> Option<serde_json::Value> {
         }
         out.push([x, y]);
     }
-    Some(json!({ "corners": out }))
+    Some(json!({"corners": out, "version": 1}))
 }
 
 /// A `0` relative, `1` absolute switch (`absoluteness`), `absolute` when it is missing, and the size
@@ -2109,11 +2110,11 @@ impl Builder<'_> {
 /// Is `e`, on the whole object, an effect any object is read with? Of the Distort & Transform
 /// effects: Transform (Random is never read; with copies, on objects other than type only where it
 /// draws as the drawn look: `read::ops`' `style_marker`), Twist, a Tweak that moves nothing, Free
-/// Distort when its corners make a parallelogram (an affine map), and Pucker & Bloat and Zig Zag (on
-/// objects other than type only where they draw their drawn look's outlines, Pucker & Bloat at 0
-/// aside: `read::ops`' `styled`). Gaussian Blur blurs what the object paints, a group's members
-/// together (`styled` keeps the drawn look of an object whose style gradient it can't place). Which
-/// objects Transform, Twist and Free Distort are read on is `read::ops`' `moves_with`.
+/// Distort, and Pucker & Bloat and Zig Zag (on objects other than type only where they draw their
+/// drawn look's outlines, Pucker & Bloat at 0 aside: `read::ops`' `styled`). Gaussian Blur blurs what
+/// the object paints, a group's members together (`styled` keeps the drawn look of an object whose
+/// style gradient it can't place). Which objects Transform, Twist and Free Distort are read on is
+/// `read::ops`' `moves_with`.
 fn any_object_takes(e: &Effect) -> bool {
     match e.id.as_str() {
         "stylize.dropShadow"
@@ -2128,13 +2129,13 @@ fn any_object_takes(e: &Effect) -> bool {
         | "path.offsetPath"
         | "path.outlineObject"
         | "path.outlineStroke"
+        | "distort.freeDistort"
         | "distort.puckerBloat"
         | "distort.transform"
         | "distort.twist"
         | "distort.tweak"
         | "distort.zigZag"
         | "blur.gaussian" => true,
-        "distort.freeDistort" => affine(&e.params),
         id => is_pathfinder(id),
     }
 }
@@ -2168,8 +2169,8 @@ fn object_takes(e: &Effect, bas_relief: bool) -> bool {
 }
 
 /// Do Free Distort params `p`'s corners (top left, top right, bottom right, bottom left) make a
-/// parallelogram, so that the bilinear map is affine?
-fn affine(p: &serde_json::Value) -> bool {
+/// parallelogram, so that the bilinear map is affine and every map `version` draws the same?
+pub(crate) fn affine(p: &serde_json::Value) -> bool {
     let Some(c) = p["corners"].as_array() else { return false };
     let at = |i: usize, axis: usize| c.get(i).and_then(|c| c.get(axis)).and_then(serde_json::Value::as_f64);
     (0..2).all(|axis| match (at(0, axis), at(1, axis), at(2, axis), at(3, axis)) {

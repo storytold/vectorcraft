@@ -58,6 +58,7 @@ mod solids;
 pub mod stroke;
 mod stylize;
 pub mod svg_filter;
+mod tile_work;
 pub mod trap;
 mod type_overlap;
 mod type_reach;
@@ -106,9 +107,9 @@ pub use group::{
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
 pub use live::{
-    expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted, expand_live_deep_placed,
-    expand_live_for_drawing, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded, expanded_live_group_charged,
-    expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object, text_outliner,
+    bake_clip_appearance, expand_knockout_blend_mounted, expand_live, expand_live_deep, expand_live_deep_for_drawing, expand_live_deep_mounted,
+    expand_live_deep_placed, expand_live_for_drawing, expanded_clipping_live_group, expanded_live_group, expanded_live_group_bounded,
+    expanded_live_group_charged, expanded_live_group_charged_with, expanded_live_group_for_drawing, outline_object, text_outliner,
 };
 pub use marks::{CROP_MARKS, crop_marks_art, has_crop_marks};
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
@@ -120,12 +121,13 @@ pub use raster::{
     item_effects_in, members_outline, nested_places, outline_in_places, outset, pin_transforms, placed_outline, raster_effects, raster_effects_draw,
     raster_effects_of, rasterize_stage, stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
 };
+pub use reshape::builds_solid;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, art_stage_maps,
     clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, copies_carry_raster, drawn_outer_effects, expand_outlined,
     follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
-    has_item_geometry, has_painted_effects, has_transform_art, has_transform_copies, has_transform_options, image_paint, instance_as_art,
-    item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
+    has_item_geometry, has_painted_effects, has_painted_stroke_effect, has_transform_art, has_transform_copies, has_transform_options, image_paint,
+    instance_as_art, item_image_group, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text,
     outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, paint_run_piece,
     paint_type_piece, placed_image_group, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
     reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, try_separate_type_clip,
@@ -157,6 +159,10 @@ pub use solids::{
 };
 pub use stylize::{ScribbleSetting, scribble_setting_id, scribble_settings};
 pub use svg_filter::SVG_FILTER;
+pub use tile_work::{
+    DashPen, MIN_GRADIENT_BAND, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt, TypePieces, TypeStrokes,
+    type_as_outlines, type_beside_text,
+};
 pub use trap::TRAP;
 pub use type_overlap::glyphs_overlap;
 pub use type_reach::{
@@ -167,7 +173,7 @@ pub use util::flag;
 pub use vector_bevel::{VECTOR_BEVEL, has_vector_bevel, vector_bevel_art};
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
-pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, warp_point, warp_version};
+pub use warp::{WARP_NET, WarpNet, WarpStyle, bends as warp_bends, map_version, takes_map_version, warp_point, warp_version};
 
 mod catalog;
 mod geometry;

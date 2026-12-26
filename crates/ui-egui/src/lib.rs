@@ -36,6 +36,7 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
+pub mod ai_enlarge;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
@@ -47,6 +48,7 @@ mod brand;
 pub mod canvas;
 mod caught;
 pub mod chrome;
+mod closed_docs;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -291,6 +293,9 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// When to scan the installed fonts again after a first scan that failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scan_retry: app::fonts::ScanRetry,
     /// The font menu whose live preview the canvas shows, while one does.
     pub(crate) font_preview_owner: Option<font_menu::FontPreviewOwner>,
     /// Saves and exports running in the background (Preferences → File Handling).
@@ -303,6 +308,8 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
+    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
+    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
@@ -336,6 +343,8 @@ pub struct VectorcraftApp {
     pub(crate) closing: Option<unsaved::Closing>,
     /// The closes put off until files being written in the background are done.
     pub(crate) close_waits: unsaved::Waiting,
+    /// What File › Reopen Closed Document needs beside the documents the session keeps.
+    pub(crate) closed_docs: closed_docs::ClosedDocs,
     /// The Preferences window, while it is open.
     pub(crate) prefs: Option<Box<prefs_dialog::PrefsWindow>>,
     /// The preferences the interface last applied, to apply only what changed.

@@ -49,7 +49,7 @@ impl MaskPlaces<'_> {
         let mut content = Vec::with_capacity(infos.len());
         for ((info, story), made) in infos.iter().zip(&stories).zip(made) {
             let story = story.as_deref();
-            let blank = || blank_frame(info, story.filter(|s| s.is_blank())?, self.template?, self.to_doc);
+            let blank = || blank_frame(info, story.filter(|s| s.is_blank())?, self.template?, self.to_doc, &mut read.notes);
             content.push(match made.or_else(blank) {
                 Some((node, region)) => Content::Made(node, region, true),
                 None => {
@@ -143,6 +143,20 @@ pub(super) fn masks_hold_type(n: &Node) -> bool {
 pub(super) fn masks_show_type(n: &Node) -> bool {
     let masked = |m: &vectorcraft_doc::OpacityMask| !m.disabled && (holds_slot(&m.art, 0) || masks_hold_type(&m.art));
     n.visible && (n.extras().mask.as_deref().is_some_and(masked) || n.children().into_iter().flatten().any(|c| masks_show_type(c)))
+}
+
+/// The text slots that [`masks_show_type`] looks for in `n`.
+pub(super) fn shown_mask_slots(n: &Node, out: &mut Vec<SlotInfo>) {
+    if !n.visible {
+        return;
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+        collect_slots(std::slice::from_ref(&mask.art), true, out);
+        for art in mask_arts([&*mask.art], &HashSet::new()) {
+            collect_slots(std::slice::from_ref(art), true, out);
+        }
+    }
+    n.children().into_iter().flatten().for_each(|c| shown_mask_slots(c, out));
 }
 
 /// Is the type of every slot in the masks of `layers` made, with story sizes and frame path elements of
