@@ -1577,6 +1577,14 @@ fn builds_three_d_art(doc: &Document, n: &Node) -> bool {
     crate::measuring_effects(|| crate::geometry::with_drawn_outlines(|| vectorcraft_doc::live::without_second_charge(refusals, built)))
 }
 
+/// Is `n` a blend that has only color adjustments of its own, which it takes on its steps?
+fn adjusts_its_steps(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. })
+        && has_adjustment(n)
+        && !needs_own_reshaping(n)
+        && !n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id))
+}
+
 /// `n` with its geometry effects evaluated (`None` = unchanged); its opacity mask is left to
 /// [`bake_node`].
 fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
@@ -1631,13 +1639,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         fresh_ids(d, &mut baked, &mut HashSet::new());
         return Some(baked);
     }
-    // A blend that has only color adjustments of its own takes them on its steps.
     let mut blend_steps_refused = false;
-    if matches!(n.kind, NodeKind::Blend { .. })
-        && has_adjustment(n)
-        && !needs_own_reshaping(n)
-        && !n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id))
-    {
+    if adjusts_its_steps(n) {
         match bake_blend_steps(d, n, place.0, faces, true) {
             Ok(Some(baked)) => return Some(baked),
             Ok(None) => {}
