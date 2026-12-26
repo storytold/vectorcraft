@@ -143,9 +143,12 @@ impl Look {
                 *stroke = set[1].or(*stroke);
             }
         }
-        let ancestor_has_paint = |n: &Node| paints_members(n) && paints.get(&n.id).is_some_and(|(_, _, set)| set.contains(&Some(true)));
+        let has_paint = |n: &Node| {
+            let set = paints.get(&n.id).filter(|_| paints_members(n)).map_or([None; 2], |(_, _, set)| *set);
+            set.contains(&Some(true)) || keeps_paint(n, set)
+        };
         for (&id, &(n, path, set)) in &paints {
-            if set.contains(&Some(false)) && plain_slot(n) && !in_painted_ancestor(art, path, ancestor_has_paint) {
+            if set.contains(&Some(false)) && plain_slot(n) && !in_painted_ancestor(art, path, has_paint) {
                 look.paints.insert(id, set);
             }
         }
@@ -175,11 +178,21 @@ fn plain_slot(n: &Node) -> bool {
     ai::slot_of(name).is_some() && !ai::is_look_slot(name) && !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty()
 }
 
-/// Does an ancestor of the object at `path` paint its type through its own appearance or an override?
-fn in_painted_ancestor(art: &Node, path: &[u32], ancestor_has_paint: impl Fn(&Node) -> bool) -> bool {
+/// Does `n` still have a fill or stroke with a paint in an instance that sets `set` on it? An instance changes
+/// the paint of the topmost fill and of the topmost stroke, and leaves those below.
+fn keeps_paint(n: &Node, [mut fill, mut stroke]: PaintsSet) -> bool {
+    n.appearance.items.iter().rev().any(|i| {
+        // The first of each kind from the top takes what is set, so nothing is left for those below.
+        let set = if i.is_fill() { fill.take() } else { stroke.take() };
+        set != Some(false) && !i.paint().is_none()
+    })
+}
+
+/// Does an ancestor of the object at `path` paint its type, as `has_paint` says for each?
+fn in_painted_ancestor(art: &Node, path: &[u32], has_paint: impl Fn(&Node) -> bool) -> bool {
     let mut n = art;
     for &i in path {
-        if !n.appearance.items.is_empty() || ancestor_has_paint(n) {
+        if has_paint(n) {
             return true;
         }
         let Some(member) = n.children().and_then(|c| c.get(i as usize)) else { return false };
@@ -892,6 +905,7 @@ mod tests {
             ("a group an override paints", false, false, vec![unfilled.clone(), filled.clone()], [None, None]),
             ("a layer an override paints", true, false, vec![unfilled.clone(), filled.clone()], [None, None]),
             ("a painted sibling group", false, false, vec![unfilled.clone(), sibling_filled], [Some(false), None]),
+            ("a painted group whose override removes its paint", false, true, vec![unfilled.clone(), group_unfilled.clone()], [Some(false), None]),
             ("a group whose override removes paint", false, false, vec![unfilled, filled, group_unfilled], [Some(false), None]),
         ] {
             let mut doc = Document::new(100.0, 100.0);
@@ -912,6 +926,21 @@ mod tests {
             }
             assert_eq!(Look::of(&art, &overrides).paints(id), set, "{what}");
         }
+    }
+
+    /// An instance that removes a group's paint changes its topmost fill and its topmost stroke alone.
+    #[test]
+    fn a_group_keeps_the_paints_that_an_instance_does_not_change() {
+        use vectorcraft_color::{Color, Paint};
+        let black = || Paint::solid(Color::BLACK);
+        let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
+        n.appearance = Appearance::basic(black(), black(), 1.0).into();
+        for (set, kept) in [([None, None], true), ([Some(false), None], true), ([None, Some(false)], true), ([Some(false); 2], false)] {
+            assert_eq!(keeps_paint(&n, set), kept, "{set:?}");
+        }
+        let fill = n.appearance.items[0].clone();
+        n.appearance.items.insert(0, fill);
+        assert!(keeps_paint(&n, [Some(false); 2]), "the fill below the topmost one");
     }
 
     /// Each look is searched once. Past the budget, looks that raise opacity share a look that shows
