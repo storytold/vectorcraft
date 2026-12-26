@@ -539,7 +539,7 @@ impl Renderer {
             }
             None => {
                 let before = self.stats.contour_fallbacks;
-                let drafted = self.stats.drafted;
+                let sized = (self.stats.drafted, self.stats.view_sized);
                 let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
                 let (((pm, lobe_fallback), nesting), band_pixels) = self.record_band_pixels(|r| {
                     crate::pattern::with_nesting(|| {
@@ -549,8 +549,10 @@ impl Renderer {
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
                 // Type whose pattern tiles depend on the frame's remaining band work is not kept, nor is
-                // type drawn with a draft of its contour gradient.
-                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && self.stats.drafted == drafted) {
+                // type drawn with a draft of its contour gradient or with cells that depend on the
+                // frame's size.
+                let same_size = (self.stats.drafted, self.stats.view_sized) == sized;
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks && same_size) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
                     let e = TypeEdgeEntry {

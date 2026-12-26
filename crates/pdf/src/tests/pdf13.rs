@@ -177,6 +177,7 @@ fn pdf13_contour_of_many_parts_takes_a_coarser_image() {
     let width = |compatibility: &str| {
         let result = export_with_report(&d, &options(json!({"compatibility": compatibility}))).unwrap();
         assert!(!result.warnings.iter().any(|w| w.contains("could not be rasterized")), "{:?}", result.warnings);
+        assert_eq!(result.warnings.iter().any(|w| w.contains("lower resolution")), compatibility == "1.3", "{:?}", result.warnings);
         let pdf = String::from_utf8_lossy(&result.bytes).into_owned();
         pdf.split("/Width ").nth(1).and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok())
     };

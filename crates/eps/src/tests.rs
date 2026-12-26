@@ -4452,6 +4452,7 @@ fn eps_contour_coverage_budgets_the_cached_image_reference() {
     assert_eq!(uses.iter().sum::<usize>(), 2, "each ellipse is an image: {uses:?}");
     assert!(coarser.body.len() <= budget, "{} of {budget} bytes", coarser.body.len());
     assert!(!coarser.body.contains("/Width 128 ") && !coarser.setup.contains("/Width 128 "));
+    assert!(coarser.warnings.iter().any(|w| w.contains("lower resolution")), "{:?}", coarser.warnings);
     assert!(!coarser.warnings.iter().any(|w| w.contains("uses its first color stop")), "{:?}", coarser.warnings);
 }
 

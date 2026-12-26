@@ -1004,7 +1004,7 @@ impl Exporter<'_> {
                 && image.keeps_parts_of(finest, PDF13_COVERAGE)
             {
                 if fits(&image) {
-                    image.is_reduced |= finest.is_reduced;
+                    image.is_reduced = true;
                     raster = Ok(Some(image));
                     break;
                 }

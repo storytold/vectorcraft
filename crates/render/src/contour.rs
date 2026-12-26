@@ -97,6 +97,15 @@ thread_local! {
     static WORK_LIMITS: Cell<(usize, usize)> = const { Cell::new((MAX_WORK, DRAFT_WORK)) };
 }
 
+/// Run `f` with pictures of at most `limit` cells on this thread.
+#[cfg(test)]
+pub(crate) fn with_cell_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+    let before = CELL_LIMIT.replace(limit);
+    let out = f();
+    CELL_LIMIT.set(before);
+    out
+}
+
 /// [`DRAFT_WORK`] for a draft and [`MAX_WORK`] otherwise, or the lower limits that a test sets.
 fn max_work(draft: bool) -> usize {
     #[cfg(test)]

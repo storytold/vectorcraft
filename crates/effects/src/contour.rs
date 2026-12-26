@@ -490,14 +490,15 @@ pub struct ContourRaster {
     pub has_stop_transparency: bool,
     /// Whether any covered cell sampled positive ramp opacity, before quantizing alpha.
     pub has_visible_samples: bool,
-    /// Whether the cells are larger than asked for because a dense outline takes too long to sample.
-    /// Parts of it that are thinner than a cell may be missing.
+    /// Whether the cells are larger than asked for, because a dense outline takes too long to sample
+    /// or because a writer has no room for the finer image and sets it. Parts of the paint that are
+    /// thinner than a cell may be missing.
     pub is_reduced: bool,
 }
 
 impl ContourRaster {
-    /// The warning of a file that holds a [`Self::is_reduced`] image.
-    pub const REDUCED_WARNING: &str = "a contour gradient on a dense outline is exported at a lower resolution, and thin parts of it may be missing";
+    /// The warning for a file that holds an image with [`Self::is_reduced`].
+    pub const REDUCED_WARNING: &str = "a contour gradient is exported at a lower resolution, and thin parts of it may be missing";
 
     /// Most cells along a side of an image, as for the other gradients that are exported as images.
     pub const MAX_SIDE: f64 = 4096.0;
