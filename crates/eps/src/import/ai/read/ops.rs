@@ -2167,7 +2167,7 @@ fn only_images(look: &Node, depth: usize) -> bool {
 
 /// Where `look`, the drawn look of an object with style `st`, has its gradients and patterns, and
 /// those it places in more than one way, as the topmost has each ([`placed_paints`]), and the names of
-/// those it draws, not only on copies and hidden objects. A style's
+/// those it draws, not only on copies, hidden objects and objects at 0% opacity. A style's
 /// gradients are written in a space of the object's bounds that isn't documented; its drawn look has
 /// each where the app placed it. `stacked` is for several fills and strokes, `as_look` for Zig Zag
 /// with a look that draws.
@@ -2183,7 +2183,11 @@ fn look_placements(
     let copies = paints.copies.unwrap_or(&none);
     let (mut placed, mut moved) = (HashMap::new(), HashMap::new());
     placed_paints(look, &mut placed, &mut moved, stacked, &|n: &Node| paints.drawn_in(look, n), 0);
-    let drawn = placed.keys().cloned().collect();
+    // Nothing at 0% opacity in the look draws. The look's own opacity is the object's.
+    let mut shown = HashMap::new();
+    let shows = |n: &Node| paints.drawn_in(look, n) && (n.id == look.id || n.opacity > 0.0);
+    placed_paints(look, &mut shown, &mut HashMap::new(), stacked, &shows, 0);
+    let drawn = shown.into_keys().collect();
     // What the look only has on copies and hidden objects is placed as they have it, except under
     // Zig Zag and for a stack when the look draws something: only a fill the style turns off, which
     // a look doesn't draw, is then placed so. Where the look draws one of the others, its copies and
@@ -2392,7 +2396,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                     s.paint = match placed.get(shown) {
                         // A copy or a hidden object says nothing of a stroke that shows beside what the
                         // look draws.
-                        Some(p) if !shows || drawn.contains(shown) || !draws_as_shown(look, copies) => p.clone(),
+                        Some(p) if !shows || drawn.contains(shown) || !draws_opaque(look, copies, !look.visible) => p.clone(),
                         // A stroke that shows has its gradient in the look, unless the look draws it
                         // another way (along the stroke, say) or draws nothing (type of spaces).
                         _ if shows && look.visual_bounds().is_some() => return None,
@@ -3030,6 +3034,16 @@ fn draws_with(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| (all || c.visible) && draws_with(c, hidden, all)),
         (NodeKind::Path { .. }, _) => paints,
         _ => true,
+    }
+}
+
+/// [`draws_with`], without the objects at 0% opacity in the groups of `n`.
+fn draws_opaque(n: &Node, hidden: &HashSet<NodeId>, all: bool) -> bool {
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { .. }, Some(children)) if !hidden.contains(&n.id) => {
+            children.iter().any(|c| (all || c.visible) && c.opacity > 0.0 && draws_opaque(c, hidden, all))
+        }
+        _ => draws_with(n, hidden, all),
     }
 }
 

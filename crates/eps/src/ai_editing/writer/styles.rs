@@ -1809,10 +1809,10 @@ impl Writer<'_> {
     /// thread's one story. Room for its drawn look's group and its text object is kept before the
     /// thread's story is written; without room, for them or for all of its look, the frame is left
     /// out and defines no pattern, and the story written for it is taken out again: the thread is
-    /// looked at for the next frame, [`MAX_TRIES`] times at most. False when the frame has no style:
-    /// its thread is written as its outlines, or this frame alone is when only the tiles of its
-    /// patterns have no room, or it has nothing to draw but its characters and [`Self::text`] writes
-    /// it.
+    /// looked at for the next frame, [`MAX_TRIES`] times at most. When only the tiles of its patterns
+    /// have no room, the frame is written without its fills, strokes and effects. False when the frame
+    /// has no style: its thread is written as its outlines, or it has nothing to draw but its
+    /// characters and [`Self::text`] writes it.
     fn styled_frame(&mut self, n: &Node, orig: &Node, t: &TextObject, thread: &[NodeId]) -> bool {
         // As for the objects of [`Self::with_style`].
         self.define_mask_symbols(orig);
@@ -1854,9 +1854,12 @@ impl Writer<'_> {
             FrameStyle::WithFrame => {
                 let Some(name) = self.style_beside(self.doc.node(orig.id).unwrap_or(orig), orig, own) else {
                     // The tiles fitted when the thread was planned: the objects written since took
-                    // their room.
-                    self.warn(super::TYPE);
-                    return false;
+                    // their room. The thread's story holds the frame's text, which its outlines would
+                    // repeat: it is written as the frame without its fills, strokes and effects. No
+                    // object is left out.
+                    self.warn(super::OBJECT_LIMIT);
+                    self.node(&Node { appearance: Default::default(), ..orig.clone() });
+                    return true;
                 };
                 name
             }
