@@ -48,7 +48,7 @@ pub(super) struct ActualText {
     /// The glyphs filled and not stroked yet, by what is drawn where ([`SpanGlyph::place`]), those
     /// alike in the order they were filled: a stroke that can't go on the line of its fill is type of
     /// its own with the part that one took. One stroke takes each, so strokes repeated over a glyph
-    /// don't repeat a long replacement.
+    /// come in as outlines and don't repeat a long replacement.
     unstroked: HashMap<Place, VecDeque<FilledGlyph>>,
     /// The font and exact origin of each glyph added to [`Self::unstroked`].
     filled_at: HashSet<(u128, [u64; 2])>,
@@ -612,7 +612,9 @@ impl Builder<'_> {
     /// took no part, it is drawn by the type of the stroke that took the part, or, when no stroke did
     /// yet, comes in as an outline (`true`). So do the strokes over the other glyphs of that part
     /// then, whose type would draw it again, and a stroke that starts where a glyph was filled but
-    /// has another glyph, size or angle than any there. A `blank` glyph shows nothing.
+    /// has another glyph, size or angle than any there. The type that strokes a part draws one stroke
+    /// at each place, so every further stroke there comes in as an outline, also where a glyph was filled
+    /// more than once for that part. A `blank` glyph shows nothing.
     fn take_filled_part(&mut self, g: &SpanGlyph, blank: bool) -> bool {
         if !g.strokes() || self.actual.pending.is_some() {
             return false;
@@ -622,7 +624,10 @@ impl Builder<'_> {
             return !blank && self.actual.filled_at.contains(&(place.0, place.2));
         };
         // Each fill there is stroked already.
-        let Some(fill) = fills.pop_front() else { return false };
+        let Some(fill) = fills.pop_front() else { return !blank };
+        while fills.front().is_some_and(|again| again.part == fill.part) {
+            fills.pop_front();
+        }
         match self.actual.stroked.get(&fill.part.start).copied() {
             Some(outlined) if outlined || !fill.owner => outlined && !blank,
             None if !fill.owner => {

@@ -697,6 +697,42 @@ fn the_text_of_an_actual_text_span_goes_to_one_stroke() {
     }
 }
 
+/// Each further stroke over a filled glyph of a span stays on the page as an outline over the ones before
+/// it, with its own color and blend mode, and the replacement text is not repeated: after a change of
+/// blend mode before each stroke, in its text object or in others, with two strokes and with three; with
+/// no such change; and where the glyph is filled twice.
+#[test]
+fn each_further_stroke_of_a_glyph_of_an_actual_text_span_is_an_outline() {
+    const PLACE: &str = "/F1 48 Tf 1 0 0 1 100 80 Tm";
+    let look = |characters| -> TypeLook { ("one".to_string(), 1.0, characters, vec![]) };
+    let apart = [look((true, false)), look((false, true))];
+    let (first, second) = ("/M gs 0 0 1 RG 1 Tr (i) Tj", "/S gs 1 0 0 RG 1 Tr (i) Tj");
+    let third = "/D gs 0 1 0 RG 1 Tr (i) Tj";
+    let red = (BlendMode::Screen, Some(Color::rgb(1.0, 0.0, 0.0)));
+    let green = (BlendMode::Darken, Some(Color::rgb(0.0, 1.0, 0.0)));
+    let plain = (BlendMode::Normal, Some(Color::rgb(1.0, 0.0, 0.0)));
+    for (between, shown, types, outlines) in [
+        ("", vec!["0 Tr (i) Tj", first, second], apart.to_vec(), vec![red]),
+        ("ET BT", vec!["0 Tr (i) Tj", first, second], apart.to_vec(), vec![red]),
+        ("", vec!["0 Tr (i) Tj", first, second, third], apart.to_vec(), vec![red, green]),
+        ("", vec!["2 Tr (i) Tj", second], vec![look((true, true))], vec![red]),
+        ("", vec!["2 Tr (i) Tj", "1 0 0 RG 1 Tr (i) Tj"], vec![look((true, true))], vec![plain]),
+        ("", vec!["0 Tr (i) Tj", "0 Tr (i) Tj", first, second], apart.to_vec(), vec![red]),
+    ] {
+        let shown: String = shown.iter().map(|show| format!("{between} {PLACE} {show} ")).collect();
+        let content = format!("BT /Span << /ActualText (one) >> BDC {shown} EMC 0 Tr ET");
+        let d = with_states("/M << /BM /Multiply >> /S << /BM /Screen >> /D << /BM /Darken >>", &content);
+        assert_eq!(type_looks(&d), types, "{content}");
+        let mut strokes = vec![];
+        d.walk(|n| {
+            if n.path_data().is_some() {
+                strokes.push((n.blend, n.appearance.items.first().and_then(|i| i.paint().color())));
+            }
+        });
+        assert_eq!(strokes, outlines, "{content}");
+    }
+}
+
 /// A stroke over the second glyph of a span's one line, after a change of blend mode, has no text of
 /// its own: the first glyph took all of it. It comes in as an outline, not left out, and so does a
 /// stroke over the first glyph after it, which would draw the whole text. Once the first glyph is
@@ -840,6 +876,39 @@ fn overlapping_spans_whose_strokes_alone_are_see_through_stay_type_with_a_warnin
         let told: Vec<&String> = report.warnings.iter().filter(|w| w.contains("replacement text") || *w == OVERLAPPING_GLYPHS_NOTE).collect();
         assert_eq!(told.len(), usize::from(warning.is_some()), "{shown}: {told:?}");
         assert!(warning.is_none_or(|w| told[0].contains(w)), "{shown}: {told:?}");
+    }
+}
+
+/// With text knockout on, a glyph covers the strokes of the earlier ones of its text object. A line of
+/// spans whose strokes come off it stays type, and a warning tells that they are over its fills when one
+/// is over a later letter, also where one operator shows both letters, which the file fills and strokes one
+/// at a time, and where another text object goes on with the line. There is none for letters apart, for a
+/// stroke over an earlier letter only, and for strokes at the opacity of the fills.
+#[test]
+fn strokes_over_later_letters_of_their_text_object_are_told_with_a_warning() {
+    let span = |mode: u8, x: usize| format!("{mode} Tr 1 0 0 1 {x} 80 Tm /Span << /ActualText (A) >> BDC (A) Tj EMC ");
+    let touching = span(2, 20) + &span(2, 35);
+    let another_object = format!("{touching} ET BT /F1 48 Tf {}", span(2, 160));
+    let one_operator = |kern: i32| format!("2 Tr 1 0 0 1 20 80 Tm /Span << /ActualText (AA) >> BDC [(A) {kern} (A)] TJ EMC ");
+    let see_through = "/ca 1 /CA 0.5";
+    for (state, shown, told) in [
+        (see_through, &touching, true),
+        (see_through, &one_operator(300), true),
+        (see_through, &one_operator(-300), false),
+        ("/ca 0.5 /CA 0.25", &touching, true),
+        ("/ca 0.5 /CA 1", &touching, true),
+        (see_through, &another_object, true),
+        (see_through, &(span(2, 20) + &span(2, 90)), false),
+        (see_through, &(span(0, 20) + &span(2, 35)), false),
+        ("/ca 0.5 /CA 0.5", &touching, false),
+    ] {
+        let report = report_with_states(&format!("/G << {state} >>"), &format!("1 j /G gs BT /F1 48 Tf {shown} 0 Tr ET"));
+        let mut outlines = 0;
+        report.document.walk(|n| outlines += usize::from(n.path_data().is_some()));
+        assert_eq!(outlines, 0, "{state} {shown}: {:?}", report.warnings);
+        assert!(type_looks(&report.document)[0].0.matches('A').count() > 1, "{state} {shown}");
+        let warnings = report.warnings.iter().filter(|w| w.contains("replacement text")).count();
+        assert_eq!(warnings, usize::from(told), "{state} {shown}: {:?}", report.warnings);
     }
 }
 

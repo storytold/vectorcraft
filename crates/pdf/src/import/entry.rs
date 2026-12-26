@@ -64,11 +64,12 @@ pub(super) const GLYPHS_PARTED: &str =
 pub(super) const STROKES_KNOCK_OUT: &str = "some see-through text that is filled and stroked has text knockout turned off: \
      where only the stroke of a letter reaches another letter, the two do not show through each other as in the file";
 
-/// Warning: where glyphs in text with replacement text overlap, their see-through strokes are over the fills
-/// of all of them, and strokes on the same type object do not show through each other ([`super::builder`]).
-pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has see-through strokes: \
+/// Warning: where glyphs in text with replacement text overlap, their strokes at another opacity than the
+/// fills are over the fills of all of them, and strokes show through each other between type objects only
+/// ([`super::builder`]).
+pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement text has strokes at another opacity than its fills: \
      where its letters overlap, the strokes are over the fills of all of them, \
-     and strokes on the same type object do not show through each other";
+     and they show through each other only where they are on different type objects";
 
 /// Warning: the objects of a see-through group over other art of its knockout group became elements of
 /// that group.

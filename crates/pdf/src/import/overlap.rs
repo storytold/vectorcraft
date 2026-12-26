@@ -4,7 +4,7 @@
 //! The boxes of neighboring letters often overlap when their ink does not, so glyphs whose boxes do are
 //! compared along rows across the area that both boxes cover.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, PathEl, Point, QuadBez, Rect, Shape};
 
@@ -64,7 +64,7 @@ pub(super) fn paint_over_each_other(glyphs: &[GlyphRun], with_fills: bool, work:
     }
     let fills = glyphs.iter().filter(|_| with_fills).map(Ink::of_fill);
     let glyph_inks = glyphs.iter().filter(|g| with_fills || g.opacity != 0.0).map(Ink::of);
-    any_overlap(glyph_inks.chain(fills).filter(|i| i.bounds.is_finite()).collect(), work)
+    any_overlap(glyph_inks.chain(fills).filter(|i| i.bounds.is_finite()).collect(), composite, work)
 }
 
 /// [`paint_over_each_other`] for the `glyphs` of a line whose strokes at `opacities` come off it, as type
@@ -80,11 +80,66 @@ pub(super) fn paint_over_without_strokes(glyphs: &[GlyphRun], opacities: &[f32],
     for ink in &mut inks {
         ink.text.see_through = see_through(ink.text);
     }
-    any_overlap(inks, work)
+    any_overlap(inks, composite, work)
 }
 
-/// Do two of `inks` that composite paint over each other ([`paint_over_each_other`])?
-fn any_overlap(mut inks: Vec<Ink<'_>>, work: &mut usize) -> Option<bool> {
+/// Does a glyph of a line cover a stroke before it in the file that is drawn over it once the strokes at
+/// `opacities` come off the line, whose own opacity is `line`? The `glyphs` knock each other out
+/// (ISO 32000-1, 9.3.8): where a later one paints, nothing of an earlier one shows, also not through a
+/// see-through one. The strokes that come off are over all the fills instead, and those of two opacities
+/// show through each other. Pairs that composite do not count ([`paint_over_each_other`] tells those).
+/// `in_group`: the glyphs are elements of a knockout group of the file, as the strokes that come off are,
+/// so every pair counts, and of those strokes a later one replaces an earlier one. `work` and `None`: as for
+/// [`paint_over_each_other`].
+pub(super) fn strokes_cover_later_glyphs(glyphs: &[GlyphRun], line: f32, opacities: &[f32], in_group: bool, work: &mut usize) -> Option<bool> {
+    // One at the line's opacity comes off only to go over another stroke, clear of the later fills. It
+    // counts as one that stays, so where strokes alone meet an earlier one may count that it hides.
+    let comes_off = |ink: &Ink<'_>| ink.opacity != line && opacities.contains(&ink.opacity);
+    let covers = |ink: &Ink<'_>| ink.line.is_some() && ink.opacity != 0.0 && comes_off(ink);
+    let hidden = |earlier: &Ink<'_>, later: &Ink<'_>| {
+        // A later stroke that comes off too is over the earlier one, and replaces it in a group.
+        let shows = later.line.is_none() || (later.opacity != earlier.opacity && !(in_group && comes_off(later)));
+        covers(earlier) && shows && (in_group || !composite(earlier, later))
+    };
+    let inks = glyphs.iter().zip(painted_places(glyphs)).map(|(g, at)| Ink { at, ..Ink::of(g) }).filter(|i| i.bounds.is_finite());
+    any_overlap(inks.collect(), |a, b| if a.at < b.at { hidden(a, b) } else { hidden(b, a) }, work)
+}
+
+/// The place of each of `glyphs` in the order the file paints them. The reader draws all the glyphs that
+/// an operator fills before those it strokes, and the file fills and strokes them one at a time
+/// (ISO 32000-1, 9.3.6): such a stroke is right after the fill of its outline.
+fn painted_places(glyphs: &[GlyphRun]) -> Vec<usize> {
+    let mut fills: HashMap<usize, VecDeque<(usize, &BezPath)>> = HashMap::new();
+    let mut places = Vec::with_capacity(glyphs.len());
+    for (i, g) in glyphs.iter().enumerate() {
+        let mut place = 2 * i;
+        if g.text.fill_stroke {
+            let filled = fills.entry(g.text.operator).or_default();
+            if g.stroke.is_none() {
+                filled.push_back((i, &g.path));
+            } else {
+                // Glyphs are stroked in the order they were filled. A fill without a stroke is passed over.
+                while let Some((fill, path)) = filled.pop_front() {
+                    if *path == g.path {
+                        place = 2 * fill + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        places.push(place);
+    }
+    places
+}
+
+/// Do the glyphs of `a` and `b` composite where they overlap ([`GlyphText::composites_with`])?
+fn composite(a: &Ink<'_>, b: &Ink<'_>) -> bool {
+    a.text.composites_with(b.text)
+}
+
+/// Do two of `inks` that are one of the `pairs` to compare paint over each other
+/// ([`paint_over_each_other`])?
+fn any_overlap(mut inks: Vec<Ink<'_>>, pairs: impl Fn(&Ink<'_>, &Ink<'_>) -> bool, work: &mut usize) -> Option<bool> {
     inks.sort_by(|a, b| a.bounds.x0.total_cmp(&b.bounds.x0));
     // Those that reach as far right as the next one starts.
     let mut open: Vec<Ink<'_>> = vec![];
@@ -99,7 +154,7 @@ fn any_overlap(mut inks: Vec<Ink<'_>>, work: &mut usize) -> Option<bool> {
         });
         spend(work, open.len())?;
         for o in &mut open {
-            if o.text.composites_with(ink.text) && o.overlaps(&mut ink, work, &mut edges_left)? {
+            if pairs(o, &ink) && o.overlaps(&mut ink, work, &mut edges_left)? {
                 return Some(true);
             }
         }
@@ -124,6 +179,10 @@ struct Ink<'a> {
     error: Option<f64>,
     /// The operator that shows its glyph.
     text: GlyphText,
+    opacity: f32,
+    /// Its place among the glyphs in the order they are drawn, where that counts
+    /// ([`strokes_cover_later_glyphs`]).
+    at: usize,
 }
 
 impl<'a> Ink<'a> {
@@ -134,7 +193,7 @@ impl<'a> Ink<'a> {
     /// The fill of the outline of `g`, also when `g` is a stroke.
     fn of_fill(g: &'a GlyphRun) -> Self {
         let (path, bounds) = (&g.path, g.path.bounding_box());
-        Self { path, line: None, line_path: None, bounds, edges: None, error: None, text: g.text }
+        Self { path, line: None, line_path: None, bounds, edges: None, error: None, text: g.text, opacity: g.opacity, at: 0 }
     }
 
     /// Does this paint where `other` does? `None`: the work or memory limits prevent a decision.
@@ -391,7 +450,7 @@ mod tests {
     use smallvec::smallvec;
     use vectorcraft_color::Paint;
 
-    use super::{LEAST_CHORDS, MAX_OVERLAP_WORK, chords, paint_over_each_other, paint_over_without_strokes};
+    use super::{LEAST_CHORDS, MAX_OVERLAP_WORK, chords, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
     use crate::import::StrokeProps;
     use crate::import::state::{GlyphRun, GlyphText};
 
@@ -630,6 +689,54 @@ mod tests {
         assert!(!overlap(&bow, &corner));
         let small = Rect::new(25.6145, 50.5, 25.9, 50.75).to_path(0.1);
         assert!(overlaps(&[corner, bow, small].map(|path| glyph(path, None))));
+    }
+
+    /// Two glyphs of one text object with text knockout on, each filled and stroked 2 points wide, the second
+    /// one `x` along. A stroke that comes off the line counts where it is over the later fill, or over a later
+    /// stroke at another opacity. In a knockout group the text objects do not matter, and a later stroke that
+    /// comes off the line too does not count. Nor do a stroke over an earlier fill, one that stays on the line
+    /// and one that paints nothing.
+    #[test]
+    fn a_stroke_counts_where_it_covers_a_later_glyph() {
+        let line = StrokeProps { line_width: 2.0, ..StrokeProps::default() };
+        let run = |operator: usize, x: f64, stroke: Option<f32>, object: Option<usize>| {
+            let mut glyph = glyph(square(x, 0.0, 10.0), stroke.map(|_| line.clone()));
+            glyph.opacity = stroke.unwrap_or(1.0);
+            glyph.text = GlyphText { operator, object, apart: false, fill_stroke: true, ..glyph.text };
+            glyph
+        };
+        let (one, off, both) = (Some(1), [0.5].as_slice(), [0.5, 0.25].as_slice());
+        for (x, strokes, objects, opacities, in_group, covers) in [
+            (10.5, [0.5, 0.5], [one, one], off, false, true),
+            (11.5, [0.5, 0.5], [one, one], off, false, false),
+            (11.5, [0.5, 0.25], [one, one], both, false, true),
+            (11.5, [0.5, 1.0], [one, one], off, false, true),
+            (13.0, [0.5, 0.25], [one, one], both, false, false),
+            (-10.5, [1.0, 0.5], [one, one], off, false, false),
+            (10.5, [0.25, 0.5], [one, one], off, false, false),
+            (10.5, [0.0, 0.5], [one, one], [0.0, 0.5].as_slice(), false, false),
+            (10.5, [0.5, 0.5], [one, Some(2)], off, false, false),
+            (10.5, [0.5, 0.5], [None, None], off, false, false),
+            (10.5, [0.5, 0.5], [None, None], off, true, true),
+            (11.5, [0.5, 0.25], [None, None], both, true, false),
+            (11.5, [0.5, 1.0], [None, None], off, true, true),
+        ] {
+            let of = |i: usize, x: f64| [run(i, x, None, objects[i]), run(i, x, Some(strokes[i]), objects[i])];
+            let glyphs: Vec<GlyphRun> = of(0, 0.0).into_iter().chain(of(1, x)).collect();
+            let mut work = MAX_OVERLAP_WORK;
+            let told = strokes_cover_later_glyphs(&glyphs, 1.0, opacities, in_group, &mut work);
+            assert_eq!(told, Some(covers), "{x} {strokes:?} {objects:?} {opacities:?} {in_group}");
+        }
+        // One operator does both: the reader draws its fills first, the file each stroke before the next fill.
+        for (x, covers) in [(10.5, true), (-10.5, true), (13.0, false)] {
+            let glyphs = [run(0, 0.0, None, one), run(0, x, None, one), run(0, 0.0, Some(0.5), one), run(0, x, Some(0.5), one)];
+            let mut work = MAX_OVERLAP_WORK;
+            assert_eq!(strokes_cover_later_glyphs(&glyphs, 1.0, off, false, &mut work), Some(covers), "{x}");
+        }
+        let glyphs = [run(0, 0.0, Some(0.5), one), run(1, 10.5, None, one)];
+        let mut work = 10;
+        assert_eq!(strokes_cover_later_glyphs(&glyphs, 1.0, off, false, &mut work), None);
+        assert_eq!(work, 0);
     }
 
     /// The dashes of a line count before it is outlined: strokes with more than there are steps left can't
