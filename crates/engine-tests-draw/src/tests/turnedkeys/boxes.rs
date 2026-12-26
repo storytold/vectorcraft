@@ -429,6 +429,31 @@ fn bounding_box_commands_turn_a_turned_key_s_box_on_the_canvas() {
     assert!(near(shown_angle(&s), 40.0) && near(r["angle"].as_f64().unwrap(), 40.0), "turned by 10° on the canvas: {r}");
 }
 
+/// `selectionRotation` is the angle of the selection's box: that of a blend selected with its key,
+/// whose own angle differs, and 0 with anchors selected. A key alone counts at its stored angle.
+#[test]
+fn the_selection_rotation_of_a_blend_with_its_key_is_the_blend_s() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let blend = s.doc().unwrap().doc.parent_of(bar).unwrap();
+    select(&mut s, &[bar]);
+    s.execute("object.rotateBoundingBox", &json!({"angle": 15})).unwrap();
+    select(&mut s, &[blend]);
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let rotation = |s: &mut Session| s.execute("document.inspect", &json!({})).unwrap()["selectionRotation"].as_f64().unwrap();
+    let near = |a: f64, want: f64| craft_geom::normalize_deg(a - want).abs() < 1e-6;
+    for (ids, want, why) in [(vec![bar], 45.0, "the key alone"), (vec![blend, bar], 30.0, "the blend and its key")] {
+        select(&mut s, &ids);
+        let got = rotation(&mut s);
+        assert!(near(got, want), "{why}: {got}");
+    }
+    let boxed = s.shown_box(&[blend, bar]).unwrap().angle;
+    assert!(near(boxed, 30.0), "the box of the blend and its key: {boxed}");
+    select(&mut s, &[blend]);
+    s.execute("select.anchors", &json!({"id": bar.0, "anchors": [[0, 1], [0, 2]], "mode": "add"})).unwrap();
+    assert_eq!(rotation(&mut s), 0.0, "the box around anchors is square to the page");
+}
+
 /// Reset Bounding Box on a whole blend squares the box of a key it turns where the canvas draws it.
 #[test]
 fn reset_bounding_box_on_a_whole_blend_squares_a_turned_key_on_the_canvas() {

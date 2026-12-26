@@ -620,7 +620,7 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
                 return Some(Err("nothing selected".into()));
             }
             let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
-            let angle = craft_geom::normalize_deg(shown.bbox_angle(&st.selection.objects));
+            let angle = craft_geom::normalize_deg(st.selection.box_angle(&shown));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;
