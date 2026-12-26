@@ -70,10 +70,10 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
     } else {
         frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
     };
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let Some(short) = t.reframe(taller) else { return false };
     // Something else keeps the line out (a frame narrower than a letter): as the source has it.
     if layout(db, t).lines.is_empty() {
-        t.kind = short;
+        t.reframe(short);
         return false;
     }
     true
@@ -119,12 +119,12 @@ fn grow_by_descent(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLay
     // The deepest descent of its lines (a little more, for the rounding of the layout).
     let descent = laid.lines.iter().map(|l| l.descent).reduce(f64::max).filter(|d| d.is_finite() && *d > 0.0)?;
     let taller = frame_of_height(frame, b, b.height() + descent + 0.05);
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let short = t.reframe(taller)?;
     let now = layout(db, t);
     if now.lines.len() > laid.lines.len() && now.lines.len() <= lines {
         return Some(now);
     }
-    t.kind = short;
+    t.reframe(short);
     None
 }
 
@@ -182,10 +182,10 @@ fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayou
     let TextKind::Area { frame } = &t.kind else { return false };
     let frame = frame.clone();
     let Some(b) = frame.bounds() else { return false };
-    let at = |height: f64| TextKind::Area { frame: frame_of_height(&frame, b, height) };
+    let at = |height: f64| frame_of_height(&frame, b, height);
     let mut probe = t.clone();
     let mut fits_at = |height: f64| {
-        probe.kind = at(height);
+        probe.reframe(at(height));
         !misses_lines(&layout(db, &probe), lines)
     };
     // Room for the missing lines and one more, in each row, then twice that. No further: a frame that
@@ -218,15 +218,14 @@ fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayou
     // A frame of columns can gain a line in each at one height, so the least height that shows the
     // source's lines can show more of them: lines the file keeps overset. Such a height isn't kept
     // (with the rounding margin or without), and the frame stays as it was.
-    let short = t.kind.clone();
     for height in [hi + 0.05, hi] {
-        t.kind = at(height);
+        t.reframe(at(height));
         let laid = layout(db, t);
         if !misses_lines(&laid, lines) && laid.lines.len() <= lines {
             return true;
         }
     }
-    t.kind = short;
+    t.reframe(frame);
     false
 }
 
@@ -260,6 +259,72 @@ fn align_outline_directions(out: &mut TextLayout, db: &FontDb, t: &TextObject) {
 /// ([`align_outline_directions`]).
 fn outlines_run_backward(layout: &TextLayout) -> bool {
     layout.glyphs.iter().chain(&layout.ruby).map(|g| g.outline.area()).find(|a| *a != 0.0).is_some_and(|a| a < 0.0)
+}
+
+/// Where the lines of `text` that end before the bytes `ends` end without the spaces they wrap at,
+/// read in one pass over the text. None when the ends are out of order or not in the text.
+fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>> {
+    let (mut from, mut ink) = (0, 0);
+    ends.map(|end| {
+        let line = text.get(from..end)?.trim_end();
+        if !line.is_empty() {
+            ink = from + line.len();
+        }
+        from = end;
+        Some(ink)
+    })
+    .collect()
+}
+
+/// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]) and is
+/// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
+/// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
+/// Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left text or a
+/// Mojikumi set of its own is left as it is, as vertical type is: it doesn't keep its file's lines.
+pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
+    use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
+    let Some(lines) = t.source_lines_in_use() else { return false };
+    if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
+        || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
+    {
+        return false;
+    }
+    let text = t.plain_text();
+    // The lines that wrap: not those that end at a forced break or with the text, seen before their
+    // spaces are left out.
+    let is_break = |c: char| matches!(c, '\n' | '\u{2028}');
+    let forced = |end: usize| {
+        let Some((line, rest)) = text.split_at_checked(end) else { return true };
+        line.ends_with(is_break) || rest.is_empty() || rest.starts_with(is_break)
+    };
+    let wraps_of = |ends: &[usize]| {
+        let ink = ink_ends(&text, ends.iter().copied())?;
+        let mut wraps: Vec<usize> = ends.iter().zip(ink).filter(|(end, _)| !forced(**end)).map(|(_, ink)| ink).collect();
+        wraps.dedup();
+        Some(wraps)
+    };
+    let Some(wraps) = wraps_of(&lines.ends) else { return false };
+    if wraps.is_empty() {
+        return false;
+    }
+    // The room a kept line may run past, since the fonts are as much wider here ([`super::flow`]).
+    let mut probe = t.clone();
+    let TextKind::Area { frame } = &probe.kind else { return false };
+    let slack = frame.bounds().map_or(0.0, |b| b.width()) / probe.area.columns.max(1) as f64 * super::flow::SOURCE_LINE_OVERRUN / 2.0;
+    probe.edit_paras(None, |p| p.right_indent -= slack);
+    let found = |composer| {
+        let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
+        let ends: Vec<usize> = laid.lines.iter().map(|l| l.end).collect();
+        wraps_of(&ends).unwrap_or_default().iter().filter(|end| wraps.binary_search(end).is_ok()).count()
+    };
+    let single = found(Composer::SingleLine);
+    if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {
+        return false;
+    }
+    let (ends, hyphens) = (lines.ends.clone(), lines.hyphens.clone());
+    t.edit_paras(None, |p| p.composer = Composer::SingleLine);
+    t.keep_source_lines(ends, hyphens);
+    true
 }
 
 /// The underline and strikethrough bars of `t` laid out as `layout` (#847): per run and line, a
@@ -410,6 +475,15 @@ fn layout_with_measurement(db: &FontDb, t: &TextObject, opts: &LayoutOptions) ->
     // The sizes the fits step and limit are the ones the Character panel shows (`shown`), whatever
     // em size a font height reference sets them at.
     let shown = t;
+    // The lines the type's file laid it out in are its lines at its own size and composer, while
+    // nothing that decides them was edited (`flow` checks that they fit).
+    let current;
+    let t = if t.source_lines.is_some() && (opts.composer.is_some() || opts.fit.min_scale().is_some() || t.source_lines_in_use().is_none()) {
+        current = TextObject { source_lines: None, ..t.clone() };
+        &current
+    } else {
+        t
+    };
     // Keep the verified faces alive throughout fitting and resolve their height references too.
     let file = in_file_fonts(db, t);
     let t = file.as_ref().map_or(t, |(text, _)| text);

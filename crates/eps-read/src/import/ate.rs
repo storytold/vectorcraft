@@ -657,6 +657,8 @@ pub(super) struct Story {
     anchor: (f64, f64),
     /// Where each of the first frame's lines starts, from the anchor.
     lines: Vec<(f64, f64)>,
+    /// Where the first frame's lines end ([`laid_out_lines`]).
+    laid_out: Vec<(usize, bool)>,
     /// The frames the story flows through, in order.
     frames: Vec<FrameKind>,
     /// `(characters, paragraph)` in order.
@@ -1286,6 +1288,7 @@ impl Texts {
             vec![],
             None,
         );
+        let mut laid_out = vec![];
         if let Some(f) = view.get("2").and_then(|l| find_node(l, "F")) {
             // Vertical type on a path turns its glyphs across the path: their matrices don't give
             // the spacing.
@@ -1301,6 +1304,7 @@ impl Texts {
             }
             let mut found = vec![];
             find_nodes(f, "L", &mut found);
+            laid_out = laid_out_lines(&found, &text);
             for l in found {
                 // [`Story::line_starts`] pairs these with the text's lines by index, so a line with a
                 // segment still counts when an offset of either can't be read: that offset is zero.
@@ -1334,7 +1338,7 @@ impl Texts {
             runs.push((text.chars().count(), self.style(None)));
         }
         let kerns = manual_kerning(s.get("0")?.get("8"));
-        Some(Story { text, anchor, lines, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
+        Some(Story { text, anchor, lines, laid_out, frames, paras, runs, kerns, path_spacing, vertical, tabs_left_out: tabs_left_out.into() })
     }
 
     /// A paragraph run is a direct sheet index or a dictionary of its own attributes (key 5)
@@ -1587,6 +1591,36 @@ fn find_nodes<'a>(v: &'a Val, name: &str, out: &mut Vec<&'a Val>) {
         }
         _ => {}
     }
+}
+
+/// Where the lines `found` (a frame's `L` nodes) end in the story's `text`: the characters up to
+/// each one's end, and whether a hyphen that isn't in the text, or a soft hyphen of it, ends it. A line's segments (`S`, two
+/// or more beside an object it wraps round) are lines of their own here, as they are in our layout.
+/// A segment's key 15 has the characters it holds (key 0), line ends and the spaces a line wraps at
+/// among them, and the hyphens it draws after them (key 2). Empty when a count is missing or the
+/// counts don't agree with the text: each paragraph and forced line break ends a line.
+fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<(usize, bool)> = vec![];
+    let mut from = 0usize;
+    for seg in found.iter().filter_map(|l| l.get("6")).flat_map(Val::list).filter(|c| c.is_node("S")) {
+        let count = |key: &str| seg.get("15").and_then(|c| c.get(key)).and_then(Val::num);
+        let Some(held) = count("0").filter(|n| *n >= 1.0 && n.fract() == 0.0) else { return vec![] };
+        let end = from.saturating_add(held as usize);
+        let Some(line) = chars.get(from..end) else { return vec![] };
+        let Some((last, before)) = line.split_last() else { return vec![] };
+        if before.iter().any(|c| matches!(c, '\r' | '\x03')) {
+            return vec![];
+        }
+        // The letter the line ends with may have accents of its own after it.
+        let letter = line.iter().rev().find(|c| !vectorcraft_text::is_mark(**c));
+        let splits_word = letter.is_some_and(|c| c.is_alphabetic()) && chars.get(end).is_some_and(|c| c.is_alphabetic());
+        // A soft hyphen in the text draws its hyphen where a line wraps at it.
+        let soft_hyphen = *last == '\u{ad}' && chars.get(end).is_some_and(|c| !matches!(c, '\r' | '\x03'));
+        out.push((end, soft_hyphen || (splits_word && count("2").is_some_and(|n| n >= 1.0))));
+        from = end;
+    }
+    out
 }
 
 /// A point of the canvas (y down) in the units of the art (y up), given the centre `template` of
@@ -2271,6 +2305,7 @@ impl Story {
             text: text.to_string(),
             anchor: (0.0, 0.0),
             lines: vec![],
+            laid_out: vec![],
             frames: vec![],
             paras: vec![],
             runs: vec![],
@@ -2493,7 +2528,34 @@ impl Story {
         t.vertical = self.vertical;
         t.kind = kind;
         t.xf = xf;
+        self.keep_lines(&mut t);
         Some(Node::new(id, NodeKind::Text(Box::new(t))))
+    }
+
+    /// Keep the lines the file laid area type `t` out in ([`vectorcraft_doc::SourceLines`]), when it
+    /// is one frame's and some line of it ends inside a paragraph.
+    fn keep_lines(&self, t: &mut TextObject) {
+        if !matches!(self.frames.as_slice(), [FrameKind::Area(..)]) {
+            return;
+        }
+        let text = t.plain_text();
+        // Where each character starts in the text, and where the text ends.
+        let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
+        let (mut ends, mut hyphens, mut wraps) = (vec![], vec![], false);
+        for &(end, hyphen) in &self.laid_out {
+            // The `\r` that ends the story isn't in the text.
+            let Some(&byte) = starts.get(end).or(starts.last()) else { continue };
+            let before = text.get(..byte).and_then(|t| t.chars().next_back());
+            wraps |= byte < text.len() && !matches!(before, Some('\n' | '\u{2028}'));
+            ends.push(byte);
+            if hyphen {
+                hyphens.push(byte);
+            }
+        }
+        ends.dedup();
+        if wraps {
+            t.keep_source_lines(ends, hyphens);
+        }
     }
 
     /// Flips type on a path (`node`, made from frame `frame`) when its frame keeps Flip on. The
@@ -5040,6 +5102,7 @@ mod tests {
             text: text.to_string(),
             anchor: (0.0, 0.0),
             lines: ys.iter().map(|y| (0.0, *y)).collect(),
+            laid_out: vec![],
             frames: vec![FrameKind::Point([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])],
             paras,
             runs: vec![(
@@ -5503,6 +5566,53 @@ mod tests {
         assert!(ys.len() == 3 && ys.windows(2).all(|w| ((w[1] - w[0]).abs() - 15.6).abs() < 1e-6), "{ys:?}");
         // One line.
         assert_eq!(baselines_of(&story("one\r", &[0.0], &Para::default())).len(), 1);
+    }
+
+    /// The lines a story's layout holds end where their segments' character counts say, a hyphen
+    /// the layout adds only where it splits a word. Counts that don't agree with the text (one is
+    /// missing, they run past it, or a line runs on past a paragraph's end) are left out whole.
+    #[test]
+    fn a_layouts_lines_end_where_its_counts_say() {
+        let read_lines = |lines: &[&str], text: &str| {
+            let nodes: Vec<Val> = lines.iter().map(|segs| read(format!("/99 /L /6 [ {segs} ]").as_bytes()).unwrap()).collect();
+            laid_out_lines(&nodes.iter().collect::<Vec<_>>(), text)
+        };
+        let seg = |n: &str| format!("<< /99 /S /15 << /0 {n} >> >>");
+        let text = "Rivers run north\rto sea\r";
+        let (a, b, c, d) = (seg("7"), seg("6 /2 1"), seg("4"), seg("7 /2 1"));
+        assert_eq!(read_lines(&[&a, &b, &c, &d], text), [(7, false), (13, true), (17, false), (24, false)]);
+        // A soft hyphen a line wraps at is drawn, whatever the count of hyphens; one that ends its
+        // paragraph isn't.
+        assert_eq!(read_lines(&[&seg("3"), &seg("6")], "co\u{ad}opera\r"), [(3, true), (9, false)]);
+        assert_eq!(read_lines(&[&seg("4"), &seg("4")], "co\u{ad}\rsea\r"), [(4, false), (8, false)]);
+        // An accented letter before the hyphen, in one character or two.
+        assert_eq!(read_lines(&[&seg("2 /2 1"), &seg("7")], "r\u{e9}action\r"), [(2, true), (9, false)]);
+        assert_eq!(read_lines(&[&seg("3 /2 1"), &seg("7")], "re\u{301}action\r"), [(3, true), (10, false)]);
+        // Two segments beside an object the line wraps round, and lines the frame has no room for.
+        assert_eq!(read_lines(&[&format!("{a} {b}")], text), [(7, false), (13, true)]);
+        for bad in [&["<< /99 /S >>"][..], &[&seg("0")], &[&seg("1.5")], &[&seg("20")], &[&a, &seg("99")]] {
+            assert_eq!(read_lines(bad, text), [], "{bad:?}");
+        }
+    }
+
+    /// Area type keeps the breaks inside its paragraphs, in the bytes of its text; type of paragraphs
+    /// of a line each, and point type, has none to keep.
+    #[test]
+    fn area_type_keeps_the_lines_its_file_laid_out() {
+        let kept = |text: &str, laid_out: &[(usize, bool)], frame: FrameKind| {
+            let mut s = story(text, &[0.0], &Para::default());
+            s.frames = vec![frame];
+            s.laid_out = laid_out.to_vec();
+            let node = s.node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not text") };
+            t.source_lines.map(|l| (l.ends, l.hyphens))
+        };
+        let area = || FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX);
+        let lines = [(6, false), (11, true), (15, false), (18, false)];
+        // The é takes two bytes, and the last paragraph's end isn't in the text.
+        assert_eq!(kept("Caf\u{e9}s openings\rto\r", &lines, area()), Some((vec![7, 12, 16, 18], vec![12])));
+        assert_eq!(kept("one\rtwo\r", &[(4, false), (8, false)], area()), None);
+        assert_eq!(kept("one two\r", &[(4, false), (8, false)], FrameKind::Point(NO_MATRIX)), None);
     }
 
     /// A `\x03` ends a line inside its paragraph: it comes in as a forced line break, and the
