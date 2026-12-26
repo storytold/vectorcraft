@@ -1924,6 +1924,8 @@ fn predefined_parents_give_the_cids_of_their_codes() {
         ("UniJIS-UTF8-H", 0x4142, 2, None),
         ("UniJIS-UTF32-V", 0x3001, 4, Some(7887)),
         ("UniJIS-UTF32-H", 0xd800, 4, None),
+        ("UniJISPro-UCS2-HW-V", 0x41, 2, Some(264)),
+        ("UniJISPro-UCS2-V", 0x41, 2, Some(34)),
         ("UniHojo-UTF16-H", 0x65e5, 2, None),
         ("GBT-H", 0x2121, 2, None),
     ];

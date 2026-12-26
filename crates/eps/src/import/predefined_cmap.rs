@@ -443,10 +443,10 @@ fn unicode_char(form: Unicode, code: u32, len: usize) -> Option<char> {
 
 /// The name of the carried CMap with the CIDs of predefined CMap `cmap`, and the form its codes have
 /// there: `cmap` itself, the horizontal CMap of a vertical one, or its stand-in (the UTF-16 CMap of
-/// the same character collection for a Unicode CMap, else its [`stand_in`]), the vertical one for a
-/// vertical CMap. With whether it gives each code the CID `cmap` gives it, which the encoding forms
-/// of one Unicode CMap and the row-and-cell forms of an EUC CMap do; the others have another form of
-/// some characters.
+/// the same character collection for a Unicode CMap, or the half-width UCS-2 one for a half-width
+/// CMap, else its [`stand_in`]), the vertical one for a vertical CMap. With whether it gives each
+/// code the CID `cmap` gives it, which the encoding forms of one Unicode CMap and the row-and-cell
+/// forms of an EUC CMap do; the others have another form of some characters.
 fn carried(cmap: &str) -> Option<(String, CodeForm, bool)> {
     let in_the_app = |name: String| Some(name).filter(|name| predefined(name).is_some());
     if let Some(name) = in_the_app(cmap.to_string()) {
@@ -460,6 +460,7 @@ fn carried(cmap: &str) -> Option<(String, CodeForm, bool)> {
         Some(form) => {
             let (name, exact) = match cmap.split('-').next()? {
                 "UniJIS" => ("UniJIS-UTF16-H", true),
+                "UniJISPro" if cmap.contains("-UCS2-HW") => ("UniJIS-UCS2-HW-H", false),
                 "UniJISPro" | "UniJIS2004" | "UniJISX0213" | "UniJISX02132004" => ("UniJIS-UTF16-H", false),
                 "UniGB" => ("UniGB-UTF16-H", true),
                 "UniCNS" => ("UniCNS-UTF16-H", true),
