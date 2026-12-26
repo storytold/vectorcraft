@@ -267,12 +267,14 @@ fn zero_update(app: &mut VectorcraftApp, ui: &Ui) {
 }
 
 /// The release: the one edit of the drag, at the point [`snap_zero`] gave the rulers. Dropped where the document's origin
-/// already is, it runs no command.
+/// already is, it runs no command; a stored origin out of range, which the rulers show elsewhere, is replaced.
 fn zero_commit(app: &mut VectorcraftApp, ui: &Ui, at: Point) {
     let live = zero_live(app, ui.ctx());
     zero_cancel(app, ui);
-    if live && at != app.ruler_origin() {
-        run(app, "document.setRulerOrigin", json!({"x": at.x, "y": at.y, "artboard": active_artboard(app)}));
+    let artboard = active_artboard(app);
+    let stored = app.session.active().map(|d| d.doc.stored_ruler_origin_for(artboard));
+    if live && stored != Some(at) {
+        run(app, "document.setRulerOrigin", json!({"x": at.x, "y": at.y, "artboard": artboard}));
     }
 }
 

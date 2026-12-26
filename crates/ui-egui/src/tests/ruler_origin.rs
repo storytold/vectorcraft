@@ -239,6 +239,25 @@ fn ruler_origin_dropped_where_it_already_is_runs_no_command() {
     assert_eq!(app.session.journal.len(), ran);
 }
 
+/// The rulers show the artboard's corner for an artboard origin out of range. An origin dropped on that corner still
+/// clears the stored one.
+#[test]
+fn ruler_origin_dropped_on_the_corner_shown_for_one_out_of_range_clears_it() {
+    let mut app = app();
+    app.select_tool("hand");
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.rulers = vectorcraft_doc::RulerMode::Artboard;
+    let (id, far) = (doc.artboards[0].id, 2.0 * doc.coord_limit());
+    doc.artboard_ruler_origins.insert(id, craft_geom::Vec2::new(far, 0.0));
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], canvas::show);
+    assert_eq!(app.ruler_origin(), Point::ZERO);
+    let to = app.canvas_view().unwrap().to_screen(Point::new(0.4, 0.4));
+    start_drag(&mut app, &ctx, to);
+    frame(&mut app, &ctx, vec![press(to, false)], canvas::show);
+    assert!(app.session.doc().unwrap().doc.artboard_ruler_origins.is_empty());
+}
+
 /// Video rulers count from the artboard's corner whatever the document's origin, so an origin dropped so that it snaps
 /// onto that corner lands where the shown one was: the document's still moves there.
 #[test]
