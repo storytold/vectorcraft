@@ -1019,10 +1019,7 @@ fn edits_sources(n: &Node, scope: Option<NodeId>) -> bool {
 /// such effects reshape on the canvas: any other object, and every object in Outline view or on a layer
 /// whose Preview is off.
 pub fn hits_without_own_effects(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> Option<bool> {
-    let n = doc.node(id).filter(|n| n.visible && live_reshaped(n))?;
-    let chain = doc.ancestry(id)?;
-    let nodes: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
-    let opt = path_options(&nodes, &chain, opt).filter(|o| !o.outline)?;
+    let (n, opt) = shown_reshaped(doc, id, opt)?;
     // The selection tools in isolation mode within a clip group take what its mask hides too.
     let clips = |holder: &Node| !(opt.clip_outlines && edits_inside(holder, opt.scope));
     if !AncestorClips::as_drawn_where(doc, id, opt, clips).contains_inclusive(p) {
@@ -1031,6 +1028,21 @@ pub fn hits_without_own_effects(doc: &Document, id: NodeId, p: Point, opt: HitOp
     let _walk = ArtWalk::open();
     let _off = DrawnOff::set();
     Some(hit_leaf(n, drawn_transform(doc, id).inverse() * p, opt, &doc.kept_symbol_boxes()).is_some())
+}
+
+/// Is `id` a live object of `doc` that geometry effects of its own reshape on the canvas, for which
+/// [`hits_without_own_effects`] gives an answer? No point is tested.
+pub fn own_effects_reshape(doc: &Document, id: NodeId, opt: HitOptions) -> bool {
+    shown_reshaped(doc, id, opt).is_some()
+}
+
+/// Live object `id` of `doc`, when it is visible, geometry effects of its own reshape it and it does not
+/// show in outline, with the options that the objects around it give `opt` ([`path_options`]).
+fn shown_reshaped(doc: &Document, id: NodeId, opt: HitOptions) -> Option<(&Node, HitOptions)> {
+    let n = doc.node(id).filter(|n| n.visible && live_reshaped(n))?;
+    let chain = doc.ancestry(id)?;
+    let nodes: Vec<&Node> = chain.iter().filter_map(|a| doc.node(*a)).collect();
+    Some((n, path_options(&nodes, &chain, opt).filter(|o| !o.outline)?))
 }
 
 /// Blend `n` with its keys where it draws them ([`placed_keys`]), or `None` when they are tested in
@@ -3945,22 +3957,70 @@ fn drawn_leaf_hit(n: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &S
 }
 
 /// Is `p` within the tolerance of the edge of the area that `art`, the drawn art of a mesh, paints as a
-/// whole: on the art, with a point the tolerance away off it? The art is made of adjoining pieces,
-/// whose shared edges are not an outline of the mesh.
+/// whole: on the art, with a point off it the tolerance away, or beside the nearest point of an edge
+/// that lies within the tolerance? The art is made of adjoining pieces, whose shared edges are not an
+/// outline of the mesh.
 fn on_painted_edge(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
     let on = |p: Point, tol: f64| art.iter().any(|a| hit_any(a, p, HitOptions { path_only: false, tol, ..opt }, symbols).is_some());
-    // The small tolerance closes the seams between the pieces.
-    let around = |i: i32| p + craft_geom::Vec2::from_angle(f64::from(i) * std::f64::consts::FRAC_PI_4) * opt.tol;
-    on(p, opt.tol) && (0..8).any(|i| !on(around(i), opt.tol * 0.1))
+    // `steps` points around `q`.
+    let around = |q: Point, radius: f64, steps: u32| {
+        (0..steps).map(move |i| q + craft_geom::Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / f64::from(steps)) * radius)
+    };
+    // How far off a piece still counts as on it, which closes the seams between the pieces, also with
+    // no tolerance.
+    let seam = (opt.tol * 0.1).max(1e-4);
+    if !on(p, opt.tol) {
+        return false;
+    }
+    if around(p, opt.tol, 8).any(|q| !on(q, seam)) {
+        return true;
+    }
+    // The points above miss an edge that only just comes within the tolerance. Past the nearest point of
+    // such an edge the art ends, both right there and farther than a seam: right past a shared edge the
+    // next piece goes on, also where the outline is close behind it, and past a seam the art does.
+    let beside = 2.0 * seam;
+    let half = opt.tol + beside;
+    let pieces = painted_pieces(art, seam, |reach| reach.inflate(half, half).contains(p));
+    // The pieces in each cell of a grid over the points tested below, so that many small pieces do not
+    // each look at all the others. A piece over many cells is in `wide` instead.
+    let side = pieces.len().isqrt().clamp(1, 64);
+    let cell = |at: f64, middle: f64| (((at - middle) / half + 1.0) / 2.0 * side as f64).clamp(0.0, (side - 1) as f64) as usize;
+    let mut cells: Vec<Vec<usize>> = vec![vec![]; side * side];
+    let mut wide = vec![];
+    for (i, (_, _, reach)) in pieces.iter().enumerate() {
+        let (x0, x1, y0, y1) = (cell(reach.x0, p.x), cell(reach.x1, p.x), cell(reach.y0, p.y), cell(reach.y1, p.y));
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 16 {
+            wide.push(i);
+            continue;
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                cells[y * side + x].push(i);
+            }
+        }
+    }
+    // The piece last found under a point is tried first: it mostly covers the next point too, where many
+    // copies lie on each other.
+    let last = std::cell::Cell::new(0);
+    let painted = |q: Point, seam: f64| {
+        let covers = |i: usize| {
+            pieces.get(i).is_some_and(|(bp, rule, reach)| reach.contains(q) && (fill_contains(bp, *rule, q) || stroke_contains(bp, 0.0, seam, q)))
+        };
+        let found = || wide.iter().chain(&cells[cell(q.y, p.y) * side + cell(q.x, p.x)]).copied().find(|i| covers(*i));
+        covers(last.get()) || found().inspect(|i| last.set(*i)).is_some()
+    };
+    pieces.iter().flat_map(|(bp, ..)| bp.segments()).any(|seg| {
+        let near = seg.nearest(p, 1e-9);
+        let q = seg.eval(near.t);
+        let mut past = around(q, 2e-4, 16).zip(around(q, beside, 16));
+        near.distance_sq.sqrt() <= opt.tol && past.any(|(close, far)| !painted(close, 1e-4) && !painted(far, seam))
+    })
 }
 
-/// Does the line `segs` (in `bounds`) cross the edge of the area that `art`, the drawn art of a mesh,
-/// paints as a whole, touch it or run along it? As in [`on_painted_edge`], the edges that adjoining pieces
-/// share do not count: a segment crosses the edge where it is painted in one part and not in another.
-fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> bool {
-    /// How near the edge a segment touches it (document units).
-    const TOUCH: f64 = 1e-3;
-    let mut pieces: Vec<(BezPath, FillRule, Rect)> = Vec::new();
+/// The filled paths and compound paths in `art`, with their subpaths closed, each with its fill rule
+/// and its box grown by `margin`. Only those whose grown box `near` accepts are kept.
+fn painted_pieces(art: &[Node], margin: f64, near: impl Fn(Rect) -> bool) -> Vec<(BezPath, FillRule, Rect)> {
+    let mut pieces = Vec::new();
     for a in art {
         a.walk(&mut |n| {
             let (bp, rule) = match &n.kind {
@@ -3972,12 +4032,22 @@ fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> 
                 return;
             }
             let bp = close_open_subpaths(&bp).into_owned();
-            let reach = bp.bounding_box().inflate(2.0 * TOUCH, 2.0 * TOUCH);
-            if segs_meet_box(segs, bounds, reach) {
+            let reach = bp.bounding_box().inflate(margin, margin);
+            if near(reach) {
                 pieces.push((bp, rule, reach));
             }
         });
     }
+    pieces
+}
+
+/// Does the line `segs` (in `bounds`) cross the edge of the area that `art`, the drawn art of a mesh,
+/// paints as a whole, touch it or run along it? As in [`on_painted_edge`], the edges that adjoining pieces
+/// share do not count: a segment crosses the edge where it is painted in one part and not in another.
+fn crosses_painted_edge(art: &[Node], segs: &[(Point, Point)], bounds: Rect) -> bool {
+    /// How near the edge a segment touches it (document units).
+    const TOUCH: f64 = 1e-3;
+    let pieces = painted_pieces(art, 2.0 * TOUCH, |reach| segs_meet_box(segs, bounds, reach));
     // Is the line from `a` to `b` painted all along, or nowhere? `None` when it is painted in part.
     let painted = |a: Point, b: Point| {
         let mut spans: Vec<(f64, f64)> = pieces

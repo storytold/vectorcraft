@@ -221,9 +221,10 @@ pub fn moved_grid_at(
     hit: Option<NodeId>,
     counts: fn(&Node) -> bool,
 ) -> Option<NodeId> {
+    let editable = doc.editable();
     let takes = |id: &NodeId| {
         doc.node(*id).is_some_and(counts)
-            && doc.is_editable(*id)
+            && editable(*id)
             && in_isolation(doc, opt.scope, *id)
             && hits_without_own_effects(doc, *id, p, opt) == Some(true)
     };
