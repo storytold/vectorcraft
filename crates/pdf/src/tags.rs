@@ -89,49 +89,159 @@ pub(crate) struct LinkTag {
     pub alternate: String,
 }
 
+/// The key that matches an object in the link search with the object the export draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Drawn {
+    /// The object at this address.
+    Object(usize),
+    /// A member by its ID in the place that contains it.
+    Copied(usize, NodeId),
+}
+
+impl Drawn {
+    /// Keys `node` by its address or by its ID in `place`.
+    pub fn new(node: &Node, place: Option<usize>) -> Self {
+        place.map_or_else(|| Self::Object(std::ptr::from_ref(node).addr()), |place| Self::Copied(place, node.id))
+    }
+}
+
+/// The places whose members are drawn as copies.
+#[derive(Debug, Default)]
+pub(crate) struct CopiedPlaces {
+    /// The object IDs in each place.
+    pub(crate) known: HashSet<(usize, NodeId)>,
+    /// The root place by copy source address.
+    sources: HashMap<usize, usize>,
+    /// The nested place by parent place and container ID.
+    within: HashMap<(usize, NodeId), usize>,
+    /// The parent of each place.
+    parents: Vec<Option<usize>>,
+    /// The root of each place.
+    roots: Vec<usize>,
+}
+
+impl CopiedPlaces {
+    /// Adds or finds the root place for a copy source.
+    pub fn source(&mut self, node: &Node) -> usize {
+        *self.sources.entry(std::ptr::from_ref(node).addr()).or_insert_with(|| {
+            let place = self.parents.len();
+            self.parents.push(None);
+            self.roots.push(place);
+            place
+        })
+    }
+
+    /// Adds or finds the place whose members are inside a copied container.
+    pub fn container(&mut self, parent: usize, id: NodeId) -> usize {
+        *self.within.entry((parent, id)).or_insert_with(|| {
+            let place = self.parents.len();
+            self.parents.push(Some(parent));
+            self.roots.push(self.roots[parent]);
+            place
+        })
+    }
+
+    /// The root place of the copy source that contains `place`.
+    pub fn root(&self, place: usize) -> usize {
+        self.roots[place]
+    }
+}
+
+/// What is around the art being drawn.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Around {
+    /// The innermost link.
+    link: Option<usize>,
+    /// The art is that of a symbol, a placed document, a brush or a pattern: none of the linked
+    /// objects, whatever its ids are.
+    apart: bool,
+    /// The place that contains the art.
+    place: Option<usize>,
+}
+
 /// The links of the page being drawn, and the one that what is being drawn is in.
 #[derive(Debug, Default)]
 pub(crate) struct PageLinks {
-    /// The link of each linked object.
-    of: HashMap<NodeId, usize>,
-    /// The innermost link around the members of groups that can be drawn without their group
+    /// Each drawn object's own link.
+    of: HashMap<Drawn, usize>,
+    /// The innermost link around members that can be drawn without their group
     /// ([`Node::passes_knockout_through`]).
-    members: HashMap<NodeId, usize>,
+    members: HashMap<Drawn, usize>,
+    places: CopiedPlaces,
+    /// The first link by copy source and member ID when drawing omits the source container.
+    first: HashMap<(usize, NodeId), usize>,
     tags: Vec<LinkTag>,
     /// The innermost link around each link.
     outer: Vec<Option<usize>>,
-    /// The innermost link around what is being drawn.
-    inside: Option<usize>,
-    /// What is being drawn is art of a symbol, a placed document, a brush or a pattern: none of the
-    /// linked objects, whatever its ids are.
-    apart: bool,
+    around: Around,
 }
 
 impl PageLinks {
-    /// The links of `nodes`, in this order, each with the innermost link around it, and the link
-    /// around each of `members`.
-    pub fn new(nodes: impl Iterator<Item = (NodeId, Option<usize>)>, members: HashMap<NodeId, usize>) -> Self {
-        let mut links = Self { members, ..Self::default() };
-        for (node, outer) in nodes {
-            links.of.insert(node, links.tags.len());
+    /// Indexes the objects' own links in search order, then adds fallback links around members.
+    pub fn new(
+        objects: impl Iterator<Item = (Drawn, Option<usize>)>,
+        members: HashMap<Drawn, usize>,
+        places: CopiedPlaces,
+        first_members: HashMap<(usize, NodeId), usize>,
+    ) -> Self {
+        let mut links = Self { members, places, ..Self::default() };
+        for (object, outer) in objects {
+            let link = links.tags.len();
+            links.of.entry(object).or_insert(link);
+            if let Drawn::Copied(place, id) = object {
+                links.first.entry((links.places.root(place), id)).or_insert(link);
+            }
             links.tags.push(LinkTag { at: usize::MAX, ..Default::default() });
             links.outer.push(outer);
+        }
+        for (key, link) in first_members {
+            links.first.entry(key).or_insert(link);
         }
         links
     }
 
-    /// `node` is drawn next, after `marked` type objects; `None` in a mask or other art whose type
-    /// isn't tagged. Returns what is around it, for [`Self::close`].
-    pub fn open(&mut self, node: &Node, marked: Option<usize>) -> (Option<usize>, bool) {
-        let outer = (self.inside, self.apart);
-        let Some(marked) = marked.filter(|_| !self.apart) else {
+    fn link_for(&self, drawn: Drawn) -> Option<usize> {
+        self.of.get(&drawn).or_else(|| self.members.get(&drawn)).copied()
+    }
+
+    /// Looks for a link in the current place and its parents, stopping where the object stands.
+    /// Uses the first link in the source if none of those places knows the ID.
+    fn copied_link(&self, place: usize, id: NodeId) -> Option<usize> {
+        let first = *self.first.get(&(self.places.root(place), id))?;
+        let mut next = Some(place);
+        while let Some(current) = next {
+            if let Some(link) = self.link_for(Drawn::Copied(current, id)) {
+                return Some(link);
+            }
+            if self.places.known.contains(&(current, id)) {
+                return None;
+            }
+            next = self.places.parents[current];
+        }
+        Some(first)
+    }
+
+    /// Opens the link for `node` after `marked` type objects, with `None` for art whose type has no
+    /// tags. Returns the enclosing state for [`Self::enter`].
+    pub fn open(&mut self, node: &Node, marked: Option<usize>) -> Around {
+        let outer = self.around;
+        let Some(marked) = marked.filter(|_| !outer.apart) else {
             return outer;
         };
-        // Links are looked for in the members of an object, not in other art it draws.
-        self.apart = node.children().is_none();
-        if let Some(&link) = self.of.get(&node.id).or_else(|| self.members.get(&node.id)) {
-            self.inside = Some(link);
-            // The links around it that aren't open yet start with it.
+        let link = if let Some(place) = outer.place {
+            let link = self.copied_link(place, node.id);
+            self.around.place = self.places.within.get(&(place, node.id)).copied().or(Some(place));
+            link
+        } else {
+            let address = std::ptr::from_ref(node).addr();
+            self.around.place = self.places.sources.get(&address).copied();
+            self.link_for(Drawn::Object(address))
+        };
+        // Links apply to the object's members. Other art it draws keeps its enclosing link.
+        self.around.apart = node.children().is_none();
+        if let Some(link) = link {
+            self.around.link = Some(link);
+            // Enclosing links that have no start yet start here.
             let mut next = Some(link);
             while let Some(i) = next {
                 let Some(tag) = self.tags.get_mut(i).filter(|tag| tag.at > marked) else { break };
@@ -142,14 +252,14 @@ impl PageLinks {
         outer
     }
 
-    /// The object [`Self::open`] returned `outer` for is drawn.
-    pub fn close(&mut self, outer: (Option<usize>, bool)) {
-        (self.inside, self.apart) = outer;
+    /// What is drawn next is in `around`. Returns what was around the art drawn before it.
+    pub fn enter(&mut self, around: Around) -> Around {
+        std::mem::replace(&mut self.around, around)
     }
 
     /// The type object `index` is being drawn.
     pub fn add_text(&mut self, index: u32) {
-        if let Some(tag) = self.inside.and_then(|link| self.tags.get_mut(link)) {
+        if let Some(tag) = self.around.link.and_then(|link| self.tags.get_mut(link)) {
             tag.texts.push(index);
         }
     }
@@ -813,6 +923,8 @@ pub(crate) fn finish(pdf: Vec<u8>, doc: &Document, set: &PdfSettings, tags: &[Ta
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_doc::NodeKind;
+
     use super::*;
 
     /// A mark as the writer writes it, between the points `a` and `b`.
@@ -911,26 +1023,95 @@ mod tests {
     #[test]
     fn type_goes_to_the_innermost_link_around_it() {
         let group = |id| Node::group(NodeId(id), vec![]);
-        let instance = Node::new(NodeId(3), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
-        let plain = group(4);
-        let mut links = PageLinks::new([(NodeId(1), None), (NodeId(2), Some(0))].into_iter(), HashMap::new());
-        // A copy of the inner one in a mask, before the art.
-        let outer = links.open(&group(2), None);
-        links.close(outer);
-        let around = links.open(&group(1), Some(4));
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+        let (around, within, plain) = (group(1), group(2), group(4));
+        let objects = [(Drawn::new(&around, None), None), (Drawn::new(&within, None), Some(0))];
+        let mut links = PageLinks::new(objects.into_iter(), HashMap::new(), CopiedPlaces::default(), HashMap::new());
+        // The mask draws the inner object before the page draws it.
+        let outside = links.open(&within, None);
+        links.enter(outside);
+        let page = links.open(&around, Some(4));
         links.add_text(4);
-        // An object of the page, and one with the same id in a symbol's art.
+        // The page and a symbol both draw the inner object.
         for (own, index) in [(true, 5), (false, 6)] {
-            let outer = links.open(if own { &plain } else { &instance }, Some(5));
-            let inner = links.open(&group(2), Some(5));
+            let outside = links.open(if own { &plain } else { &instance }, Some(5));
+            let before = links.open(&within, Some(5));
             links.add_text(index);
-            links.close(inner);
-            links.close(outer);
+            links.enter(before);
+            links.enter(outside);
         }
-        links.close(around);
+        links.enter(page);
         links.add_text(7);
         let links: Vec<(usize, Vec<u32>)> = links.finish(8).into_iter().map(|l| (l.at, l.texts)).collect();
         assert_eq!(links, [(4, vec![4, 6]), (5, vec![5])]);
+    }
+
+    #[test]
+    fn objects_with_one_id_have_links_of_their_own() {
+        let group = |id| Node::group(NodeId(id), vec![]);
+        // Two objects of the page with the id 2, and one in each of two live objects.
+        let (first, second, member) = (group(2), group(2), group(2));
+        let intertwine = |id, children| Node::new(NodeId(id), NodeKind::Intertwine { children });
+        let instances = [8, 9, 11].map(|id| Node::group(NodeId(id), vec![std::sync::Arc::new(member.clone())]));
+        let live = [
+            intertwine(5, vec![std::sync::Arc::new(member.clone())]),
+            intertwine(6, vec![std::sync::Arc::new(member.clone())]),
+            intertwine(10, instances.iter().cloned().map(std::sync::Arc::new).collect()),
+        ];
+        let mut places = CopiedPlaces::default();
+        let [left, right, shared] = live.each_ref().map(|n| places.source(n));
+        let [first_instance, second_instance, third_instance] = instances.each_ref().map(|n| {
+            places.known.insert((shared, n.id));
+            places.container(shared, n.id)
+        });
+        places.known.extend([left, right, first_instance, second_instance, third_instance].map(|place| (place, member.id)));
+        places.container(second_instance, member.id);
+        let objects = [
+            (Drawn::new(&first, None), None),
+            (Drawn::new(&second, None), None),
+            (Drawn::Copied(left, member.id), None),
+            (Drawn::Copied(right, member.id), None),
+            (Drawn::Copied(first_instance, member.id), None),
+            (Drawn::Copied(second_instance, member.id), None),
+        ];
+        let mut links = PageLinks::new(objects.into_iter(), HashMap::new(), places, HashMap::new());
+        for (index, n) in [(0, &first), (1, &second)] {
+            let outside = links.open(n, Some(0));
+            links.add_text(index);
+            links.enter(outside);
+        }
+        // A live object draws copies of its members, in groups of its own.
+        for (index, n) in [(2, &live[0]), (3, &live[1])] {
+            let outside = links.open(n, Some(0));
+            links.open(&group(7), Some(0));
+            links.open(&group(2), Some(0));
+            links.add_text(index);
+            links.enter(outside);
+        }
+        let outside = links.open(&live[2], Some(4));
+        let live_only = links.open(&instances[1].clone(), Some(4));
+        let second_instance = links.enter(live_only);
+        links.open(&instances[0].clone(), Some(4));
+        links.open(&member.clone(), Some(4));
+        links.add_text(4);
+        // The saved instance supplies the link through an added group and a group with the member's ID.
+        links.enter(second_instance);
+        links.open(&group(7), Some(5));
+        links.open(&group(2), Some(5));
+        links.open(&member.clone(), Some(5));
+        links.add_text(5);
+        links.enter(live_only);
+        // Drawing without the instance group uses the first link.
+        links.open(&member.clone(), Some(6));
+        links.add_text(6);
+        links.enter(live_only);
+        // The third instance has no link for its member.
+        links.open(&instances[2].clone(), Some(7));
+        links.open(&member.clone(), Some(7));
+        links.add_text(7);
+        links.enter(outside);
+        let texts: Vec<Vec<u32>> = links.finish(8).into_iter().map(|l| l.texts).collect();
+        assert_eq!(texts, [vec![0], vec![1], vec![2], vec![3], vec![4, 6], vec![5]]);
     }
 
     #[test]

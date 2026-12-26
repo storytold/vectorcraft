@@ -5,7 +5,7 @@ use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
-use crate::tags::Tagging;
+use crate::tags::{Around, Tagging};
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::transparency::{draws_members, isolates};
@@ -658,9 +658,10 @@ impl Exporter<'_> {
         let Some((clip, rest)) = children.split_first() else { return };
         // A clipping path is the lowest object of its group: its link is read before the art, whatever
         // its paint and even with none.
-        let link = self.open_link(clip);
-        self.linked.close(link);
-        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
+        let outside = self.open_link(clip);
+        // Its painted parts use its link state. The clipped art uses the enclosing state.
+        let own = self.linked.enter(outside);
+        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, (clip, own), rest, page) else { return };
         if open {
             self.children(s, rest, page);
             s.pop();
@@ -668,33 +669,37 @@ impl Exporter<'_> {
         if let Some(stroke) = stroke {
             if let Some(stroke_tagging) = stroke_tagging {
                 let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
-                self.clip_part(s, &stroke, page, &mut shared);
+                self.clip_part(s, (&stroke, own), page, &mut shared);
                 self.tagging = tagging;
             } else {
-                self.clip_part(s, &stroke, page, &mut shared);
+                self.clip_part(s, (&stroke, own), page, &mut shared);
             }
         }
     }
 
-    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
-    fn clip_part(&mut self, s: &mut Surface, part: &Node, page: Rect, shared: &mut SharedMasks) {
+    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`. `own` is
+    /// what is around what the clipping path paints ([`crate::tags::PageLinks::open`]).
+    fn clip_part(&mut self, s: &mut Surface, (part, own): (&Node, Around), page: Rect, shared: &mut SharedMasks) {
         std::mem::swap(&mut self.shared_masks, shared);
+        let outside = self.linked.enter(own);
         self.node(s, part, page, false);
+        self.linked.enter(outside);
         std::mem::swap(&mut self.shared_masks, shared);
     }
 
-    /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns whether that clip is open, and the strokes to paint over the artwork. The clip is
-    /// not open when the artwork `rest` was drawn here, in the parts of a long clipping path
-    /// ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the object has no outline.
+    /// Paint what clipping object `clip` paints, in `own` ([`Self::clip_part`]), behind the artwork
+    /// and clip what is drawn next to it. Returns whether that clip is open, and the strokes to paint
+    /// over the artwork. The clip is not open when the artwork `rest` was drawn here, in the parts of
+    /// a long clipping path ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the
+    /// object has no outline.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<(bool, ClipStrokes)> {
+    fn open_clip(&mut self, s: &mut Surface, (clip, own): (&Node, Around), rest: &[Arc<Node>], page: Rect) -> Option<(bool, ClipStrokes)> {
         let paint = clip.clip_paint();
         let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
         let parts = [&background, &fill, &stroke].into_iter().flatten();
         let mut shared: SharedMasks = OpacityMask::shared_by(parts).into_keys().map(|id| (id, None)).collect();
         if let Some(background) = &background {
-            self.clip_part(s, background, page, &mut shared);
+            self.clip_part(s, (background, own), page, &mut shared);
         }
         let outline = vectorcraft_effects::clip_outline(clip)?;
         let p = to_path(s, &outline.0)?;
@@ -706,7 +711,7 @@ impl Exporter<'_> {
         if let Some(fill) = &fill {
             let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
             let before = (self.tags.len(), nested(&self.tagging));
-            self.clip_part(s, fill, page, &mut shared);
+            self.clip_part(s, (fill, own), page, &mut shared);
             if matches!(clip.kind, NodeKind::Text(_)) {
                 if nested(&self.tagging) > before.1 {
                     stroke_tagging = Some(Tagging::Off);
@@ -776,7 +781,7 @@ impl Exporter<'_> {
             }
             pushes += 1;
         }
-        let link = self.open_link(n);
+        let outside = self.open_link(n);
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), isolated_children);
@@ -802,7 +807,7 @@ impl Exporter<'_> {
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
-        self.linked.close(link);
+        self.linked.enter(outside);
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();

@@ -1,7 +1,7 @@
 use super::*;
 use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, TextObject};
+use vectorcraft_doc::{CharStyle, Effect, FillLayer, NodeId, SliceKind, SliceOptions, TextObject};
 
 mod members_3d;
 
@@ -5782,6 +5782,28 @@ fn a_nested_clip_group_with_stroked_type_does_not_run_its_pathfinder_effect() {
         let (got, _) = combined(vec![Arc::new(nested(subtract))], "pathfinder.add");
         assert!((got - 20_000.0).abs() < 0.5, "subtract {subtract}: {got}");
     }
+}
+
+#[test]
+fn clipping_type_with_fill_and_stroke_keeps_one_image_slice() {
+    let mut text = type_h();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+    for r in &mut t.runs {
+        (r.style.stroke, r.style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+    }
+    let slice = SliceOptions { kind: SliceKind::Image, alt: "A blue letter H".into(), ..Default::default() };
+    text.extras_mut().slice = Some(Box::new(slice.clone()));
+    let art = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), black());
+    let mut clip = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(text), Arc::new(art)], clip: true });
+
+    crate::reshape::paint_type_clip(None, &mut clip);
+
+    let inner = crate::reshape::painted_clip_inner(&clip).expect("the stroke is art beside the clip");
+    let fill = &inner.children().unwrap()[1];
+    assert_eq!(fill.extras().slice.as_deref(), Some(&slice));
+    let mut slices = 0;
+    clip.walk(&mut |node| slices += usize::from(node.extras().slice.is_some()));
+    assert_eq!(slices, 1);
 }
 
 /// Past the limits of a live Pathfinder, the members of a nested group with an effect take part

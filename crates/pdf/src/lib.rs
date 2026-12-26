@@ -128,7 +128,8 @@ pub struct PdfOptions {
     /// Ask PDF viewers to display the document title instead of the file name.
     pub display_doc_title: bool,
     /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
-    /// content in reading order, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// content in reading order, an element (`/Link`) for each link annotation, with the type it is
+    /// over in it, and everything else marked as an artifact. Refused in PDF 1.3 files
     /// ([`check_tagged`]).
     pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.

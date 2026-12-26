@@ -3236,7 +3236,8 @@ each in the innermost link around it, and the link is read where the first of th
 in the instance's link. A link over no type is read where its object lies in the stack, and its alternate text (`/Alt`) is
 the description of the object's Image slice (Slice Options › Alt), or its address if the description is absent, blank,
 or longer than 16,382 characters. The annotation's `/Contents` is that text for every link. A PDF 1.4 file has at most 4,095
-links in the tree. The rest stay clickable, and the export warns about them.
+links in the tree. The rest stay clickable but have no `/Link` element, so their type is written as plain paragraphs,
+and the export warns about them.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is

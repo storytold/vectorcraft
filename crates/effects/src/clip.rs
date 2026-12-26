@@ -551,10 +551,10 @@ fn transform_art_pieces(n: &Node) -> Option<Node> {
             return None;
         }
         let mut p = if fill { plain.only_fills() } else { plain.only_strokes() };
-        // The group has the name, the visibility and the attributes.
+        // The group has the name, the visibility, the attributes and the slice options.
         (p.name, p.visible, p.locked) = (None, true, false);
         let mut extras = p.extras_mut();
-        (extras.attrs, extras.trace, extras.wrap) = (None, None, None);
+        (extras.attrs, extras.slice, extras.trace, extras.wrap) = (None, None, None, None);
         drop(extras);
         // The effects below scale a hidden stroke as they do the path's own.
         crate::reshape::keep_outlined_stroke(&plain.appearance, &mut p);

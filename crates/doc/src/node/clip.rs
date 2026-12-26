@@ -399,6 +399,7 @@ impl Node {
                 if fill.is_none() && stroke.is_none() {
                     frame.name = self.name.clone();
                     frame.extras_mut().attrs = self.extras().attrs.clone();
+                    frame.extras_mut().slice = self.slice_for_art();
                 }
                 frame
             });

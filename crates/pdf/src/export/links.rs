@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use vectorcraft_doc::{NodeId, SliceKind};
 
 use super::{Affine, Exporter, Node, NodeKind, PdfVersion, Rect, krilla};
-use crate::tags::{LinkTag, PageLinks, Tagging};
+use crate::tags::{Around, CopiedPlaces, Drawn, LinkTag, PageLinks, Tagging};
 
 /// Most links written on one page: the rest are left out with a warning.
 pub(super) const MAX_LINKS: usize = 10_000;
@@ -34,7 +34,7 @@ fn opens(uri: &str) -> bool {
 
 /// A link to write: its object, the URI it opens, and the area it covers in page space (y down).
 pub(super) struct Link {
-    node: NodeId,
+    object: Drawn,
     /// The innermost link around it, by its place in the page's links.
     outer: Option<usize>,
     uri: String,
@@ -62,7 +62,23 @@ struct Found {
     more: bool,
     /// The innermost link around each member of the groups inside links that a knockout group can
     /// draw as its own ([`Node::passes_knockout_through`]), in a tagged file.
-    members: HashMap<NodeId, usize>,
+    members: HashMap<Drawn, usize>,
+    places: CopiedPlaces,
+    /// The first enclosing link by root place and member ID.
+    first_members: HashMap<(usize, NodeId), usize>,
+}
+
+/// Where an object stands that links are looked for in ([`Exporter::link_node`]).
+#[derive(Clone, Copy)]
+struct Place {
+    /// The part of the art that shows there.
+    within: Rect,
+    /// The innermost link around it, by its place in the page's links.
+    link: Option<usize>,
+    /// The place that contains the object when its art is drawn as a copy.
+    copied: Option<usize>,
+    /// Whether the object is the clipping path of its parent.
+    clipping_path: bool,
 }
 
 /// The most encoded bytes of a string the PDF writer accepts in a PDF/A file (ISO 32000-1, Annex C).
@@ -82,9 +98,9 @@ impl Exporter<'_> {
     /// [`Self::links`] of the page about to be drawn. In a tagged file, the type drawn on it is
     /// then counted to the links it is in ([`Exporter::linked`]).
     pub(super) fn start_links(&mut self, area: Rect, to_page: Affine) -> (Vec<Link>, bool) {
-        let Found { links, more, members } = self.links(area, to_page);
+        let Found { links, more, members, places, first_members } = self.links(area, to_page);
         self.linked = if matches!(self.tagging, Tagging::On) {
-            PageLinks::new(links.iter().map(|l| (l.node, l.outer)), members)
+            PageLinks::new(links.iter().map(|l| (l.object, l.outer)), members, places, first_members)
         } else {
             PageLinks::default()
         };
@@ -92,7 +108,7 @@ impl Exporter<'_> {
     }
 
     /// `n` is drawn next: [`PageLinks::open`].
-    pub(super) fn open_link(&mut self, n: &Node) -> (Option<usize>, bool) {
+    pub(super) fn open_link(&mut self, n: &Node) -> Around {
         self.linked.open(n, matches!(self.tagging, Tagging::On).then_some(self.tags.len()))
     }
 
@@ -135,13 +151,14 @@ impl Exporter<'_> {
     fn links(&self, area: Rect, to_page: Affine) -> Found {
         let mut found = Found::default();
         for layer in &self.doc.layers {
-            self.link_node(layer, area, to_page, None, &mut found);
+            self.link_node(layer, to_page, Place { within: area, link: None, copied: None, clipping_path: false }, &mut found);
         }
         found
     }
 
-    /// Add the links of `n` to `found`; `around` is the innermost one it is in.
-    fn link_node(&self, n: &Node, within: Rect, to_page: Affine, mut around: Option<usize>, found: &mut Found) {
+    /// Adds the links of `n` at `place` to `found`.
+    fn link_node(&self, n: &Node, to_page: Affine, place: Place, found: &mut Found) {
+        let Place { within, mut link, copied, clipping_path } = place;
         if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
             return;
         }
@@ -151,9 +168,10 @@ impl Exporter<'_> {
             return;
         }
         let tagged = matches!(self.tagging, Tagging::On);
+        let clips = n.clips();
         // Only a link and a clipping group read the box.
         let uri = n.url().filter(|u| opens(u));
-        let bounds = (uri.is_some() || n.clips()).then(|| self.measure_for_links(n)).flatten();
+        let bounds = (uri.is_some() || clips).then(|| self.measure_for_links(n)).flatten();
         if let (Some(uri), Some(b)) = (uri, bounds) {
             let shown = b.intersect(within);
             if shown.width() > 0.0 && shown.height() > 0.0 {
@@ -162,28 +180,36 @@ impl Exporter<'_> {
                     // Off any page a reader can show: no link.
                 } else if found.links.len() < MAX_LINKS {
                     let description = if tagged { description(n) } else { None };
-                    let outer = around.replace(found.links.len());
-                    found.links.push(Link { node: n.id, outer, uri: uri_bytes(uri), description, rect });
+                    let outer = link.replace(found.links.len());
+                    found.links.push(Link { object: Drawn::new(n, copied), outer, uri: uri_bytes(uri), description, rect });
                 } else {
                     found.more = true;
                 }
             }
         }
+        let copied = tagged.then(|| copied_place(&mut found.places, n, copied, clipping_path, link.is_some())).flatten();
+        let Some(children) = n.children() else { return };
         // What a clipping group holds shows only inside its clipping path's bounds.
         let within = match bounds {
-            Some(b) if n.clips() => b.intersect(within),
-            None if n.clips() => return,
+            Some(b) if clips => b.intersect(within),
+            None if clips => return,
             _ => within,
         };
         if within.width() <= 0.0 || within.height() <= 0.0 {
             return;
         }
-        let link = around.filter(|_| tagged && n.passes_knockout_through());
-        for child in n.children().into_iter().flatten() {
-            if let Some(link) = link {
-                found.members.insert(child.id, link);
+        let passed = link.filter(|_| tagged && n.passes_knockout_through());
+        for (i, child) in children.iter().enumerate() {
+            if let Some(place) = copied {
+                found.places.known.insert((place, child.id));
             }
-            self.link_node(child, within, to_page, around, found);
+            if let Some(link) = passed {
+                found.members.entry(Drawn::new(child, copied)).or_insert(link);
+                if let Some(place) = copied {
+                    found.first_members.entry((found.places.root(place), child.id)).or_insert(link);
+                }
+            }
+            self.link_node(child, to_page, Place { within, link, copied, clipping_path: clips && i == 0 }, found);
         }
     }
 
@@ -193,6 +219,20 @@ impl Exporter<'_> {
         super::MEASURES.with(|m| m.set(m.get() + 1));
         n.visual_bounds_with(&self.symbols).filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
     }
+}
+
+/// The place that contains the members of `node`, when drawing copies them.
+fn copied_place(places: &mut CopiedPlaces, node: &Node, parent: Option<usize>, clipping_path: bool, in_link: bool) -> Option<usize> {
+    if let Some(parent) = parent {
+        return node.children().map(|_| places.container(parent, node.id));
+    }
+    let live = matches!(node.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. });
+    ((clipping_path || live) && (in_link || has_linked_descendant(node))).then(|| places.source(node))
+}
+
+/// Whether any descendant has a URL that opens. Recursion follows the same document depth limit as `link_node`.
+fn has_linked_descendant(node: &Node) -> bool {
+    node.children().is_some_and(|children| children.iter().any(|child| child.url().is_some_and(opens) || has_linked_descendant(child)))
 }
 
 /// `uri` as a PDF URI (ISO 32000-1 §12.6.4.7: 7-bit ASCII): spaces, control characters and

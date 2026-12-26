@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
     SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
@@ -278,6 +278,11 @@ fn linked(mut n: Node, id: u64, page: &str) -> Node {
     n
 }
 
+/// A Transform effect that moves the art it is on 50 pt to the right.
+fn transform_effect() -> Effect {
+    Effect { id: "distort.transform".into(), params: json!({"moveH": 50.0}), visible: true }
+}
+
 /// The structure tree ([`File::tree`]) of the tagged export of `d` with outlined type, whose
 /// characters name it, and the settings `v`. Its content is checked.
 fn link_tree(d: &Document, mut v: Value) -> Vec<String> {
@@ -459,6 +464,68 @@ fn type_in_a_linked_symbol_instance_is_in_its_link() {
     let id = d.layers[0].children().unwrap()[0].id;
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(linked(type_at(60.0, "Inner"), id.0, "symbol")) });
     let tree = ["P[Link (https://example.com/art)[https://example.com/art]]", r#"P[Link[Span["Inner"] https://example.com/instance]]"#];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+/// The export places the art of a symbol that has geometry effects in it, with the ids of the
+/// symbol's art in each instance: each one has a link of its own.
+#[test]
+fn each_instance_of_a_symbol_has_the_links_of_its_art() {
+    let mut moved = rect(100.0);
+    moved.id = NodeId(202);
+    moved.appearance.effects.push(transform_effect());
+    let text = linked(type_at(60.0, "Inner"), 201, "type");
+    let art = Node::group(NodeId(200), vec![Arc::new(text), Arc::new(moved)]);
+    let instance = |y| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((0.0, y)) });
+    let mut d = doc(vec![instance(0.0), type_at(100.0, "Between"), instance(80.0)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(art) });
+    let link = r#"P[Link[Span["Inner"] https://example.com/type]]"#;
+    assert_eq!(link_tree(&d, json!({})), [link, r#"P["Between"]"#, link]);
+}
+
+/// A linked instance drawn as the art its own effects make, or as the symbol's art with the effects
+/// in it, keeps the description of its image.
+#[test]
+fn a_linked_instance_with_effects_keeps_its_description() {
+    let mut moved = rect(10.0);
+    moved.appearance.effects.push(transform_effect());
+    let instance = |symbol: &str, alt: &str| {
+        let kind = NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY };
+        let mut n = linked(Node::new(NodeId(0), kind), 0, "mark");
+        n.extras_mut().slice = Some(Box::new(SliceOptions { alt: alt.into(), ..Default::default() }));
+        n
+    };
+    let mut own = instance("Plain", "Own effect");
+    own.appearance.effects.push(transform_effect());
+    let mut d = doc(vec![own, instance("Moved", "Effect in the art")]);
+    for (name, art) in [("Plain", rect(10.0)), ("Moved", moved)] {
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let tree = ["P[Link (Own effect)[https://example.com/mark]]", "P[Link (Effect in the art)[https://example.com/mark]]"];
+    assert_eq!(link_tree(&d, json!({})), tree);
+}
+
+/// The type of a clipping path is in its link, and the art it clips is not.
+#[test]
+fn a_linked_clipping_path_holds_its_own_type() {
+    let mut clip = linked(type_at(30.0, "Clip"), 100, "clip");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 1.0);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let tree = [r#"P[Link[Span["Clip"] https://example.com/clip]]"#, r#"P["Clipped"]"#];
+    assert_eq!(link_tree(&doc(vec![group]), json!({})), tree);
+}
+
+#[test]
+fn a_linked_clipping_path_piece_is_read_before_the_clipped_type() {
+    let piece = linked(rect(10.0), 101, "piece");
+    let mut clip = Node::group(NodeId(100), vec![Arc::new(piece)]);
+    clip.extras_mut().clip_pieces = true;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(clip), Arc::new(type_at(30.0, "Clipped"))]);
+    group.set_clips(true);
+    let d = doc(vec![type_at(60.0, "Below"), group, type_at(90.0, "Above")]);
+    let tree = [r#"P["Below"]"#, "P[Link (https://example.com/piece)[https://example.com/piece]]", r#"P["Clipped"]"#, r#"P["Above"]"#];
     assert_eq!(link_tree(&d, json!({})), tree);
 }
 
