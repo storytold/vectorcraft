@@ -381,15 +381,14 @@ fn holds_operation(n: &Node) -> bool {
     vectorcraft_doc::live::is_live(n) && !matches!(n.kind, NodeKind::PlacedDocument(_)) && holds(n)
 }
 
-/// Live object `n`, a clipping path or part of one, as the group of the art it clips by when it
-/// [holds an operation](holds_operation), with the live objects in that art evaluated too and the
+/// Live object `n`, a clipping path or part of one that [holds an operation](holds_operation), as the
+/// group of the art it clips by, with the live objects in that art evaluated too and the
 /// effects of each on its group, but for its visible Pathfinder effects, which do nothing on a live
 /// object ([`vectorcraft_doc::Effect::goes_on_art`]). A placed document in that art is the path of its
 /// frame, with its effects ([`Node::placed_frame`]). The operations and effects in the art are left
 /// for [`clip_effects_applied`], which flattening reaches with the same art. All the objects made
 /// count against one [`vectorcraft_doc::live::MAX_GENERATED`]; a live object past it adds nothing.
-/// `None` for any other object.
-fn operated_live_art(n: &Node) -> Option<Node> {
+fn operated_live_art(n: &Node) -> Node {
     use vectorcraft_doc::intertwine::MarkRaised;
     use vectorcraft_doc::live;
 
@@ -422,7 +421,7 @@ fn operated_live_art(n: &Node) -> Option<Node> {
         }
         art
     }
-    holds_operation(n).then(|| live::with_generation_budget(live::MAX_GENERATED, || evaluated(n)))
+    live::with_generation_budget(live::MAX_GENERATED, || evaluated(n))
 }
 
 /// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect
@@ -446,9 +445,15 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
 /// visited in an inline graphic makes that graphic incomplete
-/// ([`crate::reshape::note_inline_art_left`]).
+/// ([`crate::reshape::note_inline_art_left`]). A live object that [holds an operation](holds_operation)
+/// is evaluated once `take` allows one more visit, and stays as it is, with its effects, otherwise.
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
-    if let Some(art) = operated_live_art(n) {
+    if holds_operation(n) {
+        if !take() {
+            crate::reshape::note_inline_art_left(|| true);
+            return None;
+        }
+        let art = operated_live_art(n);
         return Some(clip_effects_applied(&art, items, take).unwrap_or(art));
     }
     // A Pathfinder operation takes the members with their own effects, before the effects around them.

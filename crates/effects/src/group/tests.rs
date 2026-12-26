@@ -4372,8 +4372,8 @@ fn an_operation_past_its_budget_draws_the_raised_members_of_an_intertwine() {
     }
 }
 
-/// The area that an envelope around a compound shape of `members` clips to.
-fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
+/// An envelope around a compound shape of `members`, as a clipping path.
+fn clipping_bent_shape(members: Vec<Arc<Node>>) -> Node {
     use vectorcraft_doc::{EnvelopeKind, live};
     let mut shape = Node::group(NodeId(41), members);
     shape.extras_mut().compound_shape = true;
@@ -4389,8 +4389,23 @@ fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
     };
     let mut envelope = Node::new(NodeId(42), envelope);
     envelope.set_clipping_path(true);
-    let (path, rule) = crate::clip_outline(&envelope).unwrap();
+    envelope
+}
+
+/// The area that an envelope around a compound shape of `members` clips to.
+fn area_clipped_by_bent_shape(members: Vec<Arc<Node>>) -> f64 {
+    let (path, rule) = crate::clip_outline(&clipping_bent_shape(members)).unwrap();
     po::area(&craft_geom::PathData::from_bezpath(&path), rule).abs()
+}
+
+/// A clipping envelope around a compound shape stays as it is once no more members may be visited, and
+/// is the group of its evaluated art otherwise.
+#[test]
+fn an_envelope_with_an_operation_stays_live_past_the_limit_on_visits() {
+    let envelope = clipping_bent_shape(vec![sq(1, 0.0, Color::BLACK), sq(2, 5.0, Color::BLACK)]);
+    assert_eq!(crate::clip::with_clip_effects_applied_while(&envelope, || false), None);
+    let art = crate::clip::with_clip_effects_applied_while(&envelope, || true).unwrap();
+    assert!(matches!(art.kind, NodeKind::Group { .. }));
 }
 
 /// Area type in a compound shape in an envelope that clips takes part as its glyphs: subtracted from a
