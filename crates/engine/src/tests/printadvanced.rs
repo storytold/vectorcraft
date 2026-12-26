@@ -1456,33 +1456,35 @@ fn simulated_character_outlines_respect_inline_depth_in_a_blend_with_effects() {
 fn simulated_character_outlines_limit_inline_depth_through_live_art() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect, RepeatSpec};
 
-    let mut doc = Document::new(300.0, 100.0);
-    let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
-    let fifth = patch(&mut doc, "Fifth", Color::BLACK, rect);
-    define(&mut doc, "S5", fifth);
-    let fourth = patch(&mut doc, "Fourth", Color::BLACK, rect);
-    let carrier = text(&mut doc, false, &["S5"]);
-    let art = Node::group(doc.alloc_id(), vec![Arc::new(fourth), Arc::new(carrier)]);
-    define(&mut doc, "S4", art);
-    for (name, child) in [("S3", "S4"), ("S2", "S3")] {
-        let art = text(&mut doc, false, &[child]);
-        define(&mut doc, name, art);
+    for (blend_name, blend_key, carrier_name, carrier_child) in [("S1", "S2", "S2", "S3"), ("S2", "S3", "S1", "S2")] {
+        let mut doc = Document::new(300.0, 100.0);
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let fifth = patch(&mut doc, "Fifth", Color::BLACK, rect);
+        define(&mut doc, "S5", fifth);
+        let fourth = patch(&mut doc, "Fourth", Color::BLACK, rect);
+        let carrier = text(&mut doc, false, &["S5"]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(fourth), Arc::new(carrier)]);
+        define(&mut doc, "S4", art);
+        for (name, child) in [("S3", "S4"), (carrier_name, carrier_child)] {
+            let art = text(&mut doc, false, &[child]);
+            define(&mut doc, name, art);
+        }
+        let children = vec![Arc::new(text(&mut doc, false, &[blend_key])), Arc::new(text(&mut doc, false, &[blend_key]))];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+        define(&mut doc, blend_name, blend);
+
+        let carrier = Arc::new(text(&mut doc, true, &["S1"]));
+        let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![carrier], 2.0, 2.0)));
+        repeat.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true });
+        define(&mut doc, "Artwork", repeat);
+        let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
+        insert(&mut doc, placed);
+
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        assert!(named(&doc.layers[0], "Fourth").is_some(), "the fourth inline draws with the blend in {blend_name}");
+        assert!(named(&doc.layers[0], "Fifth").is_none(), "the fifth inline is outside the limit with the blend in {blend_name}");
     }
-    let children = vec![Arc::new(text(&mut doc, false, &["S2"])), Arc::new(text(&mut doc, false, &["S2"]))];
-    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
-    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
-    define(&mut doc, "S1", blend);
-
-    let carrier = Arc::new(text(&mut doc, true, &["S1"]));
-    let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![carrier], 2.0, 2.0)));
-    repeat.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true });
-    define(&mut doc, "Artwork", repeat);
-    let placed = effected_print_instance(&mut doc, Affine::IDENTITY);
-    insert(&mut doc, placed);
-
-    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
-    assert!(named(&doc.layers[0], "Fourth").is_some(), "the fourth inline draws");
-    assert!(named(&doc.layers[0], "Fifth").is_none(), "the fifth inline is outside the limit");
 }
 
 #[test]

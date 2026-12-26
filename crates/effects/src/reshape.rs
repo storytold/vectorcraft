@@ -821,13 +821,12 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
 
 /// [`outline_printed_type`] for `c`, a member of the art at the drawing level of `transfer`. Type becomes
 /// the art that [`as_art`] makes of print's outlines, so its own effects run before those of the live
-/// object. Symbol instances inside inline graphics become their placed art. Hidden members and artwork
-/// past the drawing depth become empty groups.
+/// object. Symbol instances inside inline graphics become their placed art. Hidden members keep their
+/// geometry. Artwork past the drawing depth becomes an empty group.
 fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool {
     let Some((_, reserve, outline)) = transfer.print else { return true };
     if !c.visible {
-        *c = Arc::new(Node { visible: false, ..Node::group(c.id, vec![]) });
-        return true;
+        return outline_hidden_type(c, transfer.doc, reserve);
     }
     let NodeKind::Text(t) = &c.kind else {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) && inline_graphics_held() > 0 {
@@ -835,12 +834,8 @@ fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool 
                 *c = Arc::new(Node::group(c.id, vec![]));
                 return reserve(0);
             };
-            if holds_drawn_live(&art) {
-                let Some(evaluated) = evaluate_row_art(&art, transfer) else { return false };
-                art = evaluated;
-                if !outline_printed_type(&mut art, transfer) {
-                    return false;
-                }
+            if !outline_live_inline_art(&mut art, transfer) {
+                return false;
             }
             *c = Arc::new(art);
             return true;
@@ -880,6 +875,58 @@ fn outline_printed_member(c: &mut Arc<Node>, transfer: RowTransfer<'_>) -> bool 
     reserve(growth)
 }
 
+/// Keep hidden geometry for effect bounds. Outline type without placing its inline graphics.
+fn outline_hidden_type(c: &mut Arc<Node>, doc: Option<&Document>, reserve: ReserveArtwork<'_>) -> bool {
+    match c.kind {
+        NodeKind::Text(_) => {
+            let Some(mut art) = as_art(doc, c, outline_text(c).as_ref()) else { return reserve(0) };
+            {
+                let mut extras = art.extras_mut();
+                (extras.intertwine, extras.intertwine_tiers) = (c.extras().intertwine.clone(), c.extras().intertwine_tiers.clone());
+            }
+            // The type and its opacity mask were already charged.
+            let growth = art.count_with_masks().saturating_sub(c.count_with_masks());
+            *c = Arc::new(art);
+            reserve(growth)
+        }
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            let clips = usize::from(c.clips());
+            Arc::make_mut(c).children_mut().into_iter().flatten().skip(clips).all(|child| outline_hidden_type(child, doc, reserve))
+        }
+        _ => true,
+    }
+}
+
+/// Evaluate live art at the inline depth where it draws, then outline the type in the evaluated art.
+fn outline_live_inline_art(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
+    if !holds_drawn_live(art) {
+        return true;
+    }
+    if !outline_nested_printed_graphics(art, transfer) {
+        return false;
+    }
+    let Some(evaluated) = evaluate_row_art(art, transfer) else { return false };
+    *art = evaluated;
+    outline_printed_type(art, transfer)
+}
+
+/// Process nested inline graphics from the inside out while holding the frames of their enclosing type.
+fn outline_nested_printed_graphics(art: &mut Node, transfer: RowTransfer<'_>) -> bool {
+    if matches!(art.kind, NodeKind::Compound { .. }) {
+        return true;
+    }
+    let outlined_type = matches!(art.kind, NodeKind::Group { .. }) && art.extras().type_outlines;
+    let _frame = if outlined_type { InlineFrame::enter() } else { None };
+    let member = RowTransfer { level: transfer.level + 1, ..transfer };
+    for c in art.children_mut().into_iter().flatten().filter(|c| c.visible && holds_drawn_live(c)) {
+        if !outline_nested_printed_graphics(Arc::make_mut(c), member) {
+            return false;
+        }
+    }
+    let id = art.id;
+    !outlined_type || printed_graphics_as_drawn(art, id, transfer)
+}
+
 /// Give each inline graphic in `art`, print's outlines of type `id` at the drawing level of `transfer`,
 /// as the group that [`placed_inline`] makes: the live objects in it evaluated, the type in them outlined
 /// and the geometry effects of its members applied. Print keeps the ids of the graphics' own art, and the
@@ -891,12 +938,8 @@ fn printed_graphics_as_drawn(art: &mut Node, id: NodeId, transfer: RowTransfer<'
             return false;
         }
         let mut graphic = Node::group(id, vec![Arc::clone(c)]);
-        if holds_drawn_live(&graphic) {
-            let Some(evaluated) = evaluate_row_art(&graphic, transfer) else { return false };
-            graphic = evaluated;
-            if !outline_printed_type(&mut graphic, transfer) {
-                return false;
-            }
+        if !outline_live_inline_art(&mut graphic, transfer) {
+            return false;
         }
         let nodes = graphic.count_with_masks();
         crate::group::members_as_drawn(transfer.doc, &mut graphic);
@@ -11871,6 +11914,13 @@ mod row_effect_transfer_tests {
     fn print_outlines_type_in_a_live_object_with_effects_through_its_outliner() {
         use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
 
+        fn drawn_paths(n: &Node) -> usize {
+            if !n.visible {
+                return 0;
+            }
+            usize::from(n.path_data().is_some()) + n.children().into_iter().flatten().map(|c| drawn_paths(c)).sum::<usize>()
+        }
+
         let mut doc = Document::new(100.0, 100.0);
         let mut chip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         chip.name = Some("Chip".into());
@@ -11878,7 +11928,7 @@ mod row_effect_transfer_tests {
         let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
         text.runs.push(TextRun::inline(InlineArt::new("Inline"), CharStyle::default()));
         let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
-        // Print does not outline hidden type.
+        // The print outliner only receives visible type.
         let hidden = Node { id: doc.alloc_id(), visible: false, ..text.clone() };
         let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(text), Arc::new(hidden)], 0.0, 0.0);
         if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
@@ -11939,8 +11989,7 @@ mod row_effect_transfer_tests {
         assert!(refused.is_none() && placed.is_empty(), "one object too few refuses the graphic before it is placed");
 
         let (art, _, placed, levels) = printed(10_000, false);
-        let mut painted = 0;
-        art.expect("print takes the art").walk(&mut |n| painted += usize::from(n.path_data().is_some()));
+        let painted = drawn_paths(&art.expect("print takes the art"));
         assert_eq!((painted, placed.len(), levels.len()), (0, 0, 1), "type past the drawing depth draws nothing");
     }
 
@@ -11967,6 +12016,44 @@ mod row_effect_transfer_tests {
             }
         });
         assert!(kept, "the compound path keeps its hidden contour");
+    }
+
+    #[test]
+    fn print_outlining_keeps_hidden_path_and_type_in_a_repeat() {
+        let doc = Document::new(100.0, 100.0);
+        let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let hidden_path = Node { id: NodeId(4), name: Some("Hidden path".into()), visible: false, ..path.clone() };
+        let text = TextObject::point(Point::new(10.0, 28.0), "H", vectorcraft_doc::CharStyle::default());
+        let mut hidden_type = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        hidden_type.name = Some("Hidden type".into());
+        hidden_type.visible = false;
+        let source = vec![Arc::new(path), Arc::new(hidden_path), Arc::new(hidden_type)];
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(source, 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        let live = Node::new(NodeId(3), NodeKind::Repeat(grid));
+        let symbols = doc.symbol_boxes().quick();
+        let instance = InstanceEffectTransfer::new(&symbols);
+        let calls = Cell::new(0);
+        let outline = |_: &Node, _: usize, _: usize, _: bool| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        let transfer = instance.print_transfer(&|_| true, &outline);
+        let mut art = evaluate_row_art(&live, transfer).unwrap();
+        assert!(outline_printed_type(&mut art, transfer));
+        let (mut kept_path, mut kept_type) = (false, false);
+        art.walk(&mut |n| {
+            if !n.visible {
+                kept_path |= n.name.as_deref() == Some("Hidden path") && n.path_data().is_some();
+                if n.name.as_deref() == Some("Hidden type") {
+                    n.walk(&mut |piece| kept_type |= piece.path_data().is_some());
+                }
+            }
+        });
+        assert!(kept_path && kept_type, "the hidden path and type keep their geometry");
+        assert_eq!(calls.get(), 0, "hidden type does not reach the print outliner");
     }
 
     #[test]
