@@ -248,6 +248,9 @@ struct Charges {
     kept_image_effects_short: usize,
     image_effects_crowded: usize,
     kept_image_effects_crowded: usize,
+    /// [`Writer::shaped_effects_written`], and how many of them are in the definitions written.
+    shaped_effects_written: usize,
+    kept_shaped_effects_written: usize,
     /// [`Writer::effects_left_out`], and those of them in the definitions written.
     effects_left_out: usize,
     kept_effects_left_out: usize,
@@ -424,8 +427,6 @@ pub(super) struct Writer<'a> {
     /// An image was written so with Transforms, or with a Warp and such effects, another Warp or an
     /// opacity mask.
     image_shapes_written: bool,
-    /// One of those has shadows, glows, feathers or blurs as well, which its drawn look leaves out.
-    shaped_effects_written: bool,
     /// What those images take beside their drawn looks: the image itself and the group of the look.
     image_shapes: ImageRoom,
     /// That room in the pattern and symbol definitions written.
@@ -441,7 +442,12 @@ pub(super) struct Writer<'a> {
     /// The same for the object limit alone.
     image_effects_crowded: usize,
     definition_image_effects_crowded: usize,
-    /// The image data of all images left out for the limit on it, those tried again included.
+    /// How many images with Transforms or a Warp also have shadows, glows, feathers or blurs that
+    /// their drawn looks leave out, and how many of them are in the definitions written.
+    shaped_effects_written: usize,
+    definition_shaped_effects_written: usize,
+    /// The image data of images left out for the limit on it. Images written again another way no
+    /// longer count ([`Self::replaced_since`]).
     image_bytes_left_out: usize,
     /// How many objects were written without their effects ([`Self::effects`], [`EFFECTS`]), and how
     /// many of them are in the pattern and symbol definitions written.
@@ -903,7 +909,6 @@ impl<'a> Writer<'a> {
             image_effects: ImageEffects::All,
             image_effects_written: false,
             image_shapes_written: false,
-            shaped_effects_written: false,
             image_shapes: ImageRoom::default(),
             definition_image_shapes: ImageRoom::default(),
             mask_taken_out: MaskRoom::default(),
@@ -911,6 +916,8 @@ impl<'a> Writer<'a> {
             definition_image_effects_short: 0,
             image_effects_crowded: 0,
             definition_image_effects_crowded: 0,
+            shaped_effects_written: 0,
+            definition_shaped_effects_written: 0,
             image_bytes_left_out: 0,
             effects_left_out: 0,
             definition_effects_left_out: 0,
@@ -1066,6 +1073,8 @@ impl<'a> Writer<'a> {
             kept_image_effects_short: self.definition_image_effects_short,
             image_effects_crowded: self.image_effects_crowded,
             kept_image_effects_crowded: self.definition_image_effects_crowded,
+            shaped_effects_written: self.shaped_effects_written,
+            kept_shaped_effects_written: self.definition_shaped_effects_written,
             effects_left_out: self.effects_left_out,
             kept_effects_left_out: self.definition_effects_left_out,
             painted: self.painted,
@@ -1116,7 +1125,7 @@ impl<'a> Writer<'a> {
     /// images without room for their shadows, glows, feathers and blurs. Not when one of the first has
     /// such effects too, which it would lose.
     fn shapes_cost(&self, short: usize) -> bool {
-        self.image_shapes_written && short > 0 && !self.shaped_effects_written
+        self.image_shapes_written && short > 0 && self.shaped_effects_written == 0
     }
 
     /// Count an image written without its effects that has room for them without
@@ -1178,6 +1187,7 @@ impl<'a> Writer<'a> {
         self.definition_image_shapes = c.kept_image_shapes.plus(self.image_shapes.less(c.image_shapes));
         self.definition_image_effects_short = c.kept_image_effects_short + (self.image_effects_short - c.image_effects_short);
         self.definition_image_effects_crowded = c.kept_image_effects_crowded + (self.image_effects_crowded - c.image_effects_crowded);
+        self.definition_shaped_effects_written = c.kept_shaped_effects_written + (self.shaped_effects_written - c.shaped_effects_written);
         self.definition_effects_left_out = c.kept_effects_left_out + (self.effects_left_out - c.effects_left_out);
         self.definition_undistorted = c.kept_undistorted + (self.undistorted - c.undistorted);
         self.definition_freeform_patches = c.kept_freeform_patches + (c.freeform_patches - self.freeform_patches);
@@ -1192,8 +1202,9 @@ impl<'a> Writer<'a> {
     /// written with their graphic style or a brush, the reader's work comparing the colors of brushed
     /// paths ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`]), the
     /// room taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images they left no
-    /// room for their effects ([`Self::image_effects_short`], [`Self::image_effects_crowded`]) and the
-    /// document's own meshes ([`Self::own_meshes`]) are given back, except those of the definitions
+    /// room for their effects ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the
+    /// shaped images with effects ([`Self::shaped_effects_written`]) and the document's own meshes
+    /// ([`Self::own_meshes`]) are given back, except those of the definitions
     /// written since, and the images `lines` marks are emptied (the others keep their indices) and no
     /// longer count in [`Self::payload_bytes`]. An image whose whole copies are all among them is no
     /// longer written whole ([`Self::whole_images`]), nor one whose previews are as a placed file
@@ -1217,6 +1228,7 @@ impl<'a> Writer<'a> {
         self.piece_stops = c.piece_stops - (self.definition_piece_stops - c.kept_piece_stops);
         self.image_effects_short = c.image_effects_short + (self.definition_image_effects_short - c.kept_image_effects_short);
         self.image_effects_crowded = c.image_effects_crowded + (self.definition_image_effects_crowded - c.kept_image_effects_crowded);
+        self.shaped_effects_written = c.shaped_effects_written + (self.definition_shaped_effects_written - c.kept_shaped_effects_written);
         self.copies_left = c.copies_left.less(self.definition_copies.less(c.kept_copies));
         self.painted = c.painted;
         for (id, place) in self.mesh_order.drain(c.meshes.min(self.mesh_order.len())..) {

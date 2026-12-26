@@ -1972,7 +1972,7 @@ impl Writer<'_> {
                 // Written as its drawn look, one that isn't a group has no group either.
                 let group = usize::from(!matches!(n.kind, NodeKind::Group { clip: false, .. }));
                 self.image_shapes = self.image_shapes.plus(ImageRoom { objects: own + group, bytes: own_bytes });
-                self.shaped_effects_written |= orig.appearance.effects.iter().any(raster_effect);
+                self.shaped_effects_written += usize::from(orig.appearance.effects.iter().any(raster_effect));
             }
             return Styling::Written;
         }
@@ -2583,21 +2583,44 @@ mod tests {
             assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}");
             w.count_short(data);
             assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (before, after), "data: {data}");
-            w.shaped_effects_written = true;
+            w.shaped_effects_written = 1;
             assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), (None, None), "data: {data}, its own shadow");
             for defined in [false, true] {
                 let mut w = writer();
                 let c = w.charges();
                 w.count_short(data);
+                w.shaped_effects_written += 1;
                 if defined {
                     w.keep_since(c);
                 }
                 w.count_short(data);
+                w.shaped_effects_written += 1;
                 w.give_back(c, "");
                 let left = usize::from(defined);
                 let counted = if data { (left, 0) } else { (0, left) };
                 assert_eq!((w.image_effects_short, w.image_effects_crowded), counted, "data: {data}, defined: {defined}");
+                assert_eq!(w.shaped_effects_written, left, "data: {data}, defined: {defined}");
+                w.count_short(data);
+                let retry = if defined { (None, None) } else { (before, after) };
+                assert_eq!((w.image_effects_cut(), w.image_effects_crowd()), retry, "data: {data}, defined: {defined}");
             }
         }
+    }
+
+    #[test]
+    fn replaced_art_no_longer_counts_as_missing_image_data() {
+        let doc = Document::new(200.0, 100.0);
+        let mut w = Writer::new(&doc, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        let start = w.charges();
+        w.left_out += 1;
+        w.image_bytes_left_out += 5;
+        let attempt = w.charges();
+        w.left_out += 1;
+        w.image_bytes_left_out += 10;
+
+        assert_eq!(w.missing_since(attempt), ImageRoom { objects: 1, bytes: 10 });
+        w.replaced_since(attempt);
+        assert_eq!(w.missing_since(attempt), ImageRoom::default());
+        assert_eq!(w.missing_since(start), ImageRoom { objects: 1, bytes: 5 });
     }
 }

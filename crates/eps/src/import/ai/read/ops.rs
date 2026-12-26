@@ -1335,12 +1335,14 @@ pub(super) fn take_attributes(look: &mut Node, object: &Node) {
     }
 }
 
-/// The opacity mask of an image `object` goes to its drawn look unless written masks cover the whole
-/// look. The file can have a mask on the image alone or on only some pieces of the look. Alpha
-/// channels are handled separately ([`written_mask`]).
+/// The opacity mask of an image `object` goes to its drawn look unless the look has its own written
+/// mask or enabled written masks cover all its pieces. Alpha channels are handled separately
+/// ([`written_mask`]).
 fn take_image_mask(look: &mut Node, object: &Node, alpha_masked: &HashSet<NodeId>) {
-    let image = matches!(object.kind, NodeKind::Image(_));
-    let mask = written_mask(object, alpha_masked).filter(|_| image && !covered_by_written_masks(look, alpha_masked, 0));
+    if !matches!(object.kind, NodeKind::Image(_)) || written_mask(look, alpha_masked).is_some() {
+        return;
+    }
+    let mask = written_mask(object, alpha_masked).filter(|_| !covered_by_written_masks(look, alpha_masked, 0));
     let Some(mask) = mask.cloned().map(Box::new) else { return };
     let own_alpha = alpha_masked.contains(&look.id);
     let mut extras = look.extras_mut();
@@ -1357,12 +1359,12 @@ fn written_mask<'a>(n: &'a Node, alpha_masked: &HashSet<NodeId>) -> Option<&'a v
     if alpha_masked.contains(&n.id) { mask?.art.extras().mask.as_deref() } else { mask }
 }
 
-/// A node is covered when it has a [`written_mask`] or is a group whose drawn members are all
+/// A node is covered when it has an enabled [`written_mask`] or is a group whose drawn members are all
 /// covered. The clipping path is skipped, so a group with no drawn members counts as covered.
 /// Art deeper than [`MAX_DEPTH`] also counts as covered.
 fn covered_by_written_masks(n: &Node, alpha_masked: &HashSet<NodeId>, depth: usize) -> bool {
     depth > MAX_DEPTH
-        || written_mask(n, alpha_masked).is_some()
+        || written_mask(n, alpha_masked).is_some_and(|mask| !mask.disabled)
         || matches!(&n.kind, NodeKind::Group { children, clip }
             if children.iter().skip(usize::from(*clip)).all(|c| covered_by_written_masks(c, alpha_masked, depth + 1)))
 }
@@ -3510,6 +3512,11 @@ mod tests {
             n.extras_mut().mask = own;
             n
         };
+        let disabled_mask = |id| {
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(NodeId(id), vec![]), true);
+            mask.disabled = true;
+            Some(Box::new(mask))
+        };
         let look_of = |member: Arc<Node>| Node::group(NodeId(1), vec![member]);
         let two_pieces = |other_mask| Node::group(NodeId(1), vec![Arc::new(image(5, mask(30, None))), Arc::new(image(6, other_mask))]);
         let pieces = || look_of(square(2, Paint::None));
@@ -3529,6 +3536,9 @@ mod tests {
             ("a path", path, pieces(), (None, None)),
             ("one masked piece", image(4, mask(20, None)), two_pieces(None), (Some(20), None)),
             ("two masked pieces", image(4, mask(20, None)), two_pieces(mask(31, None)), (None, None)),
+            ("a disabled mask on a piece", image(4, mask(20, None)), two_pieces(disabled_mask(31)), (Some(20), None)),
+            ("a disabled mask on the look", image(4, mask(20, None)), image(5, disabled_mask(30)), (Some(30), None)),
+            ("a disabled mask on the image", image(4, disabled_mask(20)), pieces(), (Some(20), None)),
         ];
         for (what, object, mut look, want) in cases {
             take_image_mask(&mut look, &object, &alpha_masked);

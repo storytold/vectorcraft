@@ -816,12 +816,14 @@ impl Writer<'_> {
         self.missing_anchors += usize::from(anchors);
     }
 
-    /// The art written since `c` was taken out, and something else is written in its place: what was
-    /// left out of it isn't missing from the art it is in ([`Writer::replaced`]) or from the copy
-    /// ([`Writer::missing_anchors`]).
+    /// Something else is written in place of the art taken out since `c`. Art left out of the first
+    /// attempt no longer counts as missing from its parent ([`Writer::replaced`]) or from the copy
+    /// ([`Writer::missing_anchors`]), and its image data no longer counts as missing
+    /// ([`Writer::image_bytes_left_out`]).
     pub(super) fn replaced_since(&mut self, c: Charges) {
         self.replaced = c.replaced + (self.left_out - c.left_out);
         self.missing_anchors = c.missing_anchors;
+        self.image_bytes_left_out = c.image_bytes_left_out;
     }
 
     /// The art written since `c` was taken out, and is written again another way: none of it counts as
