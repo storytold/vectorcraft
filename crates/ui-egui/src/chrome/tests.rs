@@ -2110,6 +2110,25 @@ fn the_width_tools_start_arrow_switch_sets_its_preference() {
     switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
 }
 
+/// The start arrow switch has no other place, so the Control bar shows it whole before the panel menu from 400 points
+/// up, with an object selected, and takes its clicks at 400.
+#[test]
+fn a_narrow_control_bar_keeps_the_start_arrow_switch() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let name = "Start Arrow";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
+    app.select_tool("width");
+    let mut bar = control_shown(app);
+    for width in (400..=1600).rev().step_by(50) {
+        bar.room(egui::vec2(width as f32, 300.0)).settle();
+        let (switch, menu) = (bar.named(name).rect, bar.named("Panel menu").rect);
+        assert!(switch.min.x >= 0.0 && switch.max.x <= menu.min.x, "{width}: the switch {switch:?} lies before the panel menu {menu:?}");
+    }
+    switches_its_preference(&mut bar, name, |prefs| prefs.width_tool_start_arrow);
+}
+
 /// While anchor points are selected, the Control bar has the switch of the interpolation preference; it has none for a
 /// path selected as a whole. A narrow bar leaves the switch out before the anchor buttons.
 #[test]
