@@ -1488,8 +1488,9 @@ fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
 
 /// The warning for RGB and Lab colors written in CMYK beside a spot ink.
 const SEPARATED: &str = "written in CMYK, so the spot ink keeps its plate";
-/// The warning for a gradient that mixes a spot ink with RGB or Lab colors and leaves the ink out.
-const INK_LEFT_OUT: &str = "RGB or Lab colors are written without the spot ink";
+/// The warning for a gradient that mixes a spot ink with RGB or Lab colors, or with a spot ink named
+/// for a process ink, and leaves the ink out.
+const INK_LEFT_OUT: &str = "or with a spot color named for a process ink, are written without the spot ink";
 
 /// How many of `warnings` contain `what`.
 fn warned(warnings: &[String], what: &str) -> usize {
@@ -1713,17 +1714,221 @@ fn spot_inks_named_all_or_none_are_written_under_names_of_their_own() {
     assert!(ps.contains("%%DocumentCustomColors: (All Spot 2)\n%%+ (All Spot)\n"), "{ps}");
 }
 
+/// [`spot_gradient_doc`] with a spot swatch `name` of the color of Leaf Ink in place of the
+/// document's swatch of that name.
+fn plate_named_doc(name: &str, stops: Vec<GradientStop>) -> Document {
+    let mut d = spot_gradient_doc(stops);
+    d.swatches.retain(|s| s.name != name);
+    d.swatches.push(spot_swatch(name, LEAF));
+    d
+}
+
+/// A spot ink named for a process plate prints on that plate, layered over the stop's own amount
+/// of it, and Gold Ink keeps its plate beside it.
 #[test]
-fn spot_inks_named_like_process_inks_are_not_device_n_colorants() {
+fn a_spot_ink_named_for_a_process_plate_joins_that_plate_in_a_gradient() {
+    let gold = || spot_stop(0.0, "Gold Ink", GOLD, 1.0);
     for name in ["Cyan", "Black"] {
-        // Gold Ink to the spot ink, with no process ink in the stops.
-        let mut d = spot_gradient_doc(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, name, LEAF, 1.0)]);
-        d.swatches.retain(|s| s.name != name);
-        d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(LEAF), global: true, spot: true });
+        let d = plate_named_doc(name, vec![gold(), spot_stop(1.0, name, LEAF, 0.5)]);
         let out = export(&d, &opts(&d), None, None).unwrap();
         let ps = text(&out);
-        assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{name}: {ps}");
-        assert!(out.warnings.iter().any(|w| w.contains("can't share a DeviceN color space")), "{name}: {:?}", out.warnings);
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [/{name} (Gold Ink) cvn ] /DeviceCMYK {{2 array astore")), "{name}: {ps}");
+        assert!(checked_page(&ps).contains("/C0 [0 1] /C1 [0.5 0]"), "{name}: {ps}");
+        assert!(!ps.contains(&format!("({name}) cvn")), "{name} has no plate of its own: {ps}");
+        assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Gold Ink)"), "{name}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{name}: {:?}", out.warnings);
+        // Level 2 has no DeviceN, and Gold Ink needs one.
+        let out = export(&d, &EpsOptions { level: Level::Two, ..opts(&d) }, None, None).unwrap();
+        assert!(!text(&out).contains("/DeviceN") && !text(&out).contains("/Separation"), "{name}");
+        assert_eq!(warned(&out.warnings, "process colors at PostScript Level 2"), 1, "{name}: {:?}", out.warnings);
+    }
+    // 50% over a cyan plate of 50% covers 75%, and magenta comes from a process stop.
+    let over = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..spot_stop(0.5, "Cyan", LEAF, 0.5) };
+    let d = plate_named_doc("Cyan", vec![gold(), over, GradientStop::new(1.0, Color::cmyk(0.0, 0.6, 0.0, 0.0))]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan /Magenta (Gold Ink) cvn ] /DeviceCMYK {3 array astore"), "{ps}");
+    let page = checked_page(&ps);
+    assert!(page.contains("/C0 [0 0 1] /C1 [0.75 0 0]") && page.contains("/C0 [0.75 0 0] /C1 [0 0.6 0]"), "{page}");
+    // The match is exact: this swatch has a plate of its own.
+    let d = plate_named_doc("cyan", vec![gold(), spot_stop(1.0, "cyan", LEAF, 1.0)]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Gold Ink) cvn (cyan) cvn ] /DeviceCMYK"), "{ps}");
+}
+
+/// Mixed with process colors alone, a spot ink named for a process plate needs no spot plate: the
+/// gradient is in process inks at both levels, without a warning.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_and_process_colors_are_process_inks_at_both_levels() {
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 0.5), GradientStop::new(1.0, Color::cmyk(0.2, 0.0, 0.6, 0.0))]);
+    for level in [Level::Two, Level::Three] {
+        let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let ps = text(&out);
+        assert!(!ps.contains("/DeviceN"), "{level:?}: {ps}");
+        assert!(!ps.contains("/Separation") && dsc(&ps, "DocumentCustomColors").is_none(), "{level:?}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{level:?}: {:?}", out.warnings);
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [0.5, 0.0, 0.0, 0.0]) && has_cmyk(&colors, [0.2, 0.0, 0.6, 0.0]), "{level:?}: {colors:?}");
+    }
+}
+
+/// In an RGB export, an RGB or Lab stop mixed with a spot ink named for a process plate is written
+/// in its CMYK amounts, with one warning. An export in CMYK writes the same shading without it.
+#[test]
+fn rgb_and_lab_stops_mixed_with_a_spot_ink_named_for_a_process_plate_are_written_in_cmyk() {
+    let source = vectorcraft_color::cms::active();
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 0.5), GradientStop::new(1.0, other)]);
+        let amounts = source.to_cmyk(&other, source.settings().intent);
+        let [c, m, y, k] = amounts.map(|v| crate::ps::num(f64::from(v)));
+        for (level, cmyk) in [(Level::Two, false), (Level::Two, true), (Level::Three, false), (Level::Three, true)] {
+            let out = export(&d, &EpsOptions { level, cmyk, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            let what = format!("{other:?}, {level:?}, cmyk {cmyk}: {:?}\n{ps}", out.warnings);
+            assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{what}");
+            assert_eq!(warned(&out.warnings, SEPARATED), usize::from(!cmyk), "{what}");
+            assert_eq!(warned(&out.warnings, "spot"), usize::from(!cmyk), "{what}");
+            if level == Level::Three {
+                assert!(checked_page(&ps).contains(&format!("/C0 [0.5 0 0 0] /C1 [{c} {m} {y} {k}]")), "{what}");
+            } else {
+                let colors = fill_colors(&import(&out.bytes).unwrap().document);
+                assert!(has_cmyk(&colors, [0.5, 0.0, 0.0, 0.0]) && has_cmyk(&colors, amounts), "{colors:?}: {what}");
+            }
+        }
+    }
+}
+
+/// A stop without ink linked to such a swatch leaves an RGB export's gradient in RGB.
+#[test]
+fn rgb_export_keeps_stored_colors_beside_a_zero_coverage_cyan_stop() {
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let d = plate_named_doc("Cyan", vec![cyan, GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [1 1 1] /C1 [0.2 0.7 0.4]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// A gradient of that ink alone is a Separation shading with the ink's own color, as its fills are.
+#[test]
+fn a_gradient_of_one_spot_ink_named_for_a_process_plate_keeps_the_color_of_the_ink() {
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), spot_stop(1.0, "Cyan", LEAF, 0.2)]);
+    for level in [Level::Two, Level::Three] {
+        let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{level:?}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{level:?}: {:?}", out.warnings);
+        let colors = fill_colors(&import(&out.bytes).unwrap().document);
+        assert!(has_cmyk(&colors, [1.0, 0.0, 1.0, 0.0]), "{level:?}: {colors:?}");
+    }
+    // Process plates of a stop are other ink, so the gradient is in process inks: 50% over a cyan
+    // plate of 50% covers 75%.
+    let over = GradientStop { plates: Some([0.5, 0.0, 0.0, 0.0]), ..spot_stop(1.0, "Cyan", LEAF, 0.5) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), over]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/Separation") && !ps.contains("/DeviceN"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0.75 0 0 0]"), "{ps}");
+    // At 0% with empty process plates it prints no ink, whatever color the stops store.
+    let bare =
+        |offset: f32, name: &str| GradientStop { swatch: Some(name.into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(offset, LEAF) };
+    let d = plate_named_doc("Cyan", vec![bare(0.0, "Cyan"), bare(1.0, "Cyan")]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(checked_page(&ps).contains("/C0 [0 0 0 0] /C1 [0 0 0 0]"), "{ps}");
+    // Next to a stop of another such ink that prints nothing, it is still the only ink.
+    let mut d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), bare(1.0, "Magenta")]);
+    d.swatches.retain(|s| s.name != "Magenta");
+    d.swatches.push(spot_swatch("Magenta", GOLD));
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+}
+
+/// A stop of Gold Ink at 0% with empty process plates adds no ink: beside a spot ink named for a
+/// process plate that ink is still the only one, and beside an RGB stop an RGB export keeps the
+/// colors the stops store.
+#[test]
+fn a_spot_stop_with_empty_process_plates_adds_no_ink() {
+    let bare = GradientStop { tint: 0.0, plates: Some([0.0; 4]), ..spot_stop(1.0, "Gold Ink", Color::rgb(1.0, 1.0, 1.0), 1.0) };
+    let d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Cyan", LEAF, 1.0), bare.clone()]);
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCsp0 [/Separation (Cyan) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+    assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Cyan)"), "{ps}");
+    // Beside a process color, whatever color the stop stores.
+    let stored = GradientStop { color: LEAF, ..bare.clone() };
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::cmyk(0.2, 0.0, 0.6, 0.0)), stored]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [0.2 0 0.6 0] /C1 [0 0 0 0]"), "{ps}");
+    let d = spot_gradient_doc(vec![GradientStop::new(0.0, Color::rgb(0.2, 0.7, 0.4)), bare]);
+    let out = export(&d, &EpsOptions { level: Level::Three, cmyk: false, ..opts(&d) }, None, None).unwrap();
+    let page = checked_page(&text(&out));
+    assert!(page.contains("/ColorSpace /DeviceRGB") && page.contains("/C0 [0.2 0.7 0.4] /C1 [1 1 1]"), "{page}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// The process ink that a spot ink named for its plate prints on counts toward the 32 colorants.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_counts_toward_the_32_colorants() {
+    for (spots, keeps) in [(31, true), (32, false)] {
+        let names: Vec<String> = (0..spots).map(|i| format!("Ink {i}")).collect();
+        let mut stops: Vec<GradientStop> = names.iter().enumerate().map(|(i, n)| spot_stop(i as f32 / 40.0, n, LEAF, 1.0)).collect();
+        stops.push(spot_stop(1.0, "Cyan", LEAF, 1.0));
+        let mut d = plate_named_doc("Cyan", stops);
+        d.swatches.extend(names.iter().map(|n| spot_swatch(n, LEAF)));
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.contains("/DeviceN [/Cyan (Ink 0) cvn "), keeps, "{spots} spot inks: {ps}");
+        assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), usize::from(!keeps), "{spots} spot inks: {:?}", out.warnings);
+    }
+}
+
+/// Without a solid color, a swatch named for a process plate is no ink: a gradient linked to it is
+/// in the colors its stops store.
+#[test]
+fn a_gradient_of_a_plate_named_swatch_without_a_solid_color_keeps_its_stored_colors() {
+    let link = spot_stop(1.0, "Cyan", LEAF, 1.0);
+    for first in [spot_stop(0.0, "Gold Ink", GOLD, 1.0), GradientStop::new(0.0, GOLD)] {
+        let mut d = plate_named_doc("Cyan", vec![first, link.clone()]);
+        d.swatches.iter_mut().find(|s| s.name == "Cyan").unwrap().paint = Paint::None;
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+        assert!(checked_page(&ps).contains("/C0 [0 0.2 0.8 0.1] /C1 [1 0 1 0]"), "{ps}");
+        assert_eq!(warned(&out.warnings, "can't share a DeviceN color space"), 1, "{:?}", out.warnings);
+    }
+}
+
+#[test]
+fn a_zero_tint_stop_of_a_plate_named_swatch_without_a_solid_color_adds_no_ink() {
+    let link = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: None, ..GradientStop::new(1.0, LEAF) };
+    let mut d = plate_named_doc("Cyan", vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), link]);
+    d.swatches.iter_mut().find(|s| s.name == "Cyan").unwrap().paint = Paint::None;
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCsp0 [/Separation (Gold Ink) cvn /DeviceCMYK") && !ps.contains("/DeviceN"), "{ps}");
+    let page = checked_page(&ps);
+    assert!(page.contains("/ShadingType 2 /ColorSpace VCsp0 /Coords"), "{page}");
+    assert!(page.contains("/C0 [1] /C1 [0]"), "{page}");
+}
+
+/// Along and across a stroke, a mix with a spot ink named for a process plate keeps the colors
+/// shown, with a warning. Within the stroke it is in the inks.
+#[test]
+fn gradients_with_a_spot_ink_named_for_a_process_plate_keep_their_colors_along_and_across_strokes() {
+    use vectorcraft_doc::StrokeGradientMode;
+    for (mode, inks) in [(StrokeGradientMode::Within, true), (StrokeGradientMode::Along, false), (StrokeGradientMode::Across, false)] {
+        let mut d = doc_with(|_| vec![]);
+        d.swatches.retain(|s| s.name != "Cyan");
+        d.swatches.push(spot_swatch("Cyan", LEAF));
+        let stops = vec![spot_stop(0.0, "Cyan", LEAF, 1.0), GradientStop::new(1.0, Color::cmyk(0.0, 0.6, 0.0, 0.0))];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        let mut n = path(&mut d, shapes::ellipse(Rect::new(40.0, 40.0, 160.0, 160.0)), Paint::None, paint, 8.0);
+        n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        let ps = text(&out);
+        assert!(checked_page(&ps).contains("/ShadingType 2"), "{mode:?}: {ps}");
+        assert_eq!(checked_page(&ps).contains("/C0 [1 0 0 0] /C1 [0 0.6 0 0]"), inks, "{mode:?}: {ps}");
+        assert_eq!(warned(&out.warnings, INK_LEFT_OUT), usize::from(!inks), "{mode:?}: {:?}", out.warnings);
     }
 }
 

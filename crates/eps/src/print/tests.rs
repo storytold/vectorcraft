@@ -565,6 +565,121 @@ fn composite_jobs_show_the_rgb_colors_of_spot_gradients() {
     }
 }
 
+/// A linear gradient across the page from 100% of a spot swatch named Cyan to `last`.
+fn from_cyan_swatch(last: GradientStop) -> Paint {
+    let first = GradientStop { swatch: Some("Cyan".into()), ..GradientStop::new(0.0, Color::rgb(1.0, 0.5, 0.0)) };
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![first, last]));
+    g.geom = Some(GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None });
+    Paint::Gradient(Box::new(g))
+}
+
+/// Make the document's swatch named Cyan an orange spot swatch.
+fn name_a_spot_cyan(d: &mut Document) {
+    d.swatches.retain(|s| s.name != "Cyan");
+    d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(Color::rgb(1.0, 0.5, 0.0)), global: true, spot: true });
+}
+
+/// A composite job shows a gradient that mixes a spot ink named Cyan with another color in the
+/// colors of its stops, with a warning.
+#[test]
+fn composite_jobs_show_the_colors_of_a_spot_ink_named_for_a_process_plate() {
+    let mut d = Document::new(200.0, 100.0);
+    name_a_spot_cyan(&mut d);
+    let blue = Color::rgb(0.2, 0.4, 0.8);
+    d.swatches.push(Swatch { name: "Job Ink".into(), paint: Paint::solid(blue), global: true, spot: true });
+    let last = GradientStop { swatch: Some("Job Ink".into()), ..GradientStop::new(1.0, blue) };
+    let look = Appearance::basic(from_cyan_swatch(last), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let out = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    let ps = text(&out);
+    assert!(!ps.contains("/DeviceN") && !ps.contains("/Separation"), "{ps}");
+    assert!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 0.5 0] /C1 [0.2 0.4 0.8]"), "{ps}");
+    let warned = out.warnings.iter().filter(|w| w.contains("named for a process ink") && w.contains("composite print jobs")).count();
+    assert_eq!(warned, 1, "{:?}", out.warnings);
+}
+
+/// A zero-coverage stop linked to a spot swatch named Cyan adds no ink to a composite gradient.
+#[test]
+fn composite_jobs_keep_spot_ink_beside_a_zero_coverage_cyan_stop() {
+    for tint in [0.0, f32::INFINITY] {
+        let mut d = Document::new(200.0, 100.0);
+        name_a_spot_cyan(&mut d);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold Ink".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let ink = GradientStop { swatch: Some("Gold Ink".into()), ..GradientStop::new(0.0, gold) };
+        let cyan = GradientStop { swatch: Some("Cyan".into()), tint, plates: Some([0.0; 4]), ..GradientStop::new(0.5, Color::rgb(1.0, 1.0, 1.0)) };
+        let magenta = GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let g = Gradient::new(GradientKind::Linear, vec![ink, cyan, magenta]);
+        let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let out = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+        let ps = text(&out);
+        assert!(ps.contains("/DeviceN [/Magenta (Gold Ink) cvn ]"), "tint {tint}: {ps}");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "tint {tint}: {:?}", out.warnings);
+    }
+}
+
+/// Beside an RGB color alone, that stop leaves the gradient in the RGB colors its stops store.
+#[test]
+fn composite_jobs_keep_stored_colors_beside_a_zero_coverage_cyan_stop() {
+    let mut d = Document::new(200.0, 100.0);
+    name_a_spot_cyan(&mut d);
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)) };
+    let g = Gradient::new(GradientKind::Linear, vec![cyan, GradientStop::new(1.0, Color::rgb(0.2, 0.7, 0.4))]);
+    let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None, 0.0);
+    let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), look);
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let out = print(&[page(&d, None)], &[0], &PrintJob { level: Level::Three, ..PrintJob::default() }).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/ColorSpace /DeviceRGB") && ps.contains("/C0 [1 1 1] /C1 [0.2 0.7 0.4]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+/// On a page that the output device separates, a spot ink named Cyan is the process ink in a
+/// gradient with another spot ink, which keeps its plate. Overprinting, each ink is drawn alone.
+#[test]
+fn a_spot_ink_named_for_a_process_plate_joins_that_plate_on_an_in_rip_page() {
+    let ink = GradientStop { swatch: Some("Ink".into()), ..GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 1.0)) };
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let plain = Node::path(NodeId(0), rect, Appearance::basic(from_cyan_swatch(ink.clone()), Paint::None, 0.0));
+    let mut d = over(None, &[plain]);
+    name_a_spot_cyan(&mut d);
+    let out = in_rip(&d, serde_json::json!({}), Level::Three);
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [/Cyan (Ink) cvn ] /DeviceCMYK") && ps.contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    assert!(ps.contains("/SeparationColorNames [(Ink) cvn]\n"), "the swatch has no plate of its own: {ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+
+    let mut d = over_cyan(from_cyan_swatch(ink));
+    name_a_spot_cyan(&mut d);
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    let art = overprinted(&ps);
+    assert!(ps.contains("/VCdn1 [/Separation /Cyan "), "{ps}");
+    assert_eq!(art.matches("shfill").count(), 2, "{art}");
+    assert!(art.contains("VCdn1") && art.contains("VCsp0") && !art.contains("VCdn0"), "{art}");
+}
+
+/// On such a page, a stop without ink linked to the swatch named Cyan is written with no ink beside
+/// a Registration stop, whatever color it stores.
+#[test]
+fn registration_keeps_all_process_plates_beside_a_zero_coverage_cyan_stop() {
+    let registration = GradientStop { swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), ..GradientStop::new(0.0, Color::BLACK) };
+    let stored = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let cyan = GradientStop { swatch: Some("Cyan".into()), tint: 0.0, plates: Some([0.0; 4]), ..GradientStop::new(1.0, stored) };
+    let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![registration, cyan]));
+    g.geom = Some(GradientGeom { start: Point::new(30.0, 50.0), end: Point::new(170.0, 50.0), aspect: 1.0, focal: None });
+    let mut d = Document::new(200.0, 100.0);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    name_a_spot_cyan(&mut d);
+    let rect = shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0));
+    let art = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0));
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("/ColorSpace /DeviceCMYK") && ps.contains("/C0 [1 1 1 1] /C1 [0 0 0 0]"), "{ps}");
+}
+
 /// A 200 × 100 pt CMYK document with spot swatch `Ink` (100% K): a rectangle over the whole page
 /// painted `under`, when there is one, then `art`.
 fn over(under: Option<Paint>, art: &[Node]) -> Document {
