@@ -46,6 +46,8 @@ fn nested_extent_page(bytes: &[u8]) -> (Document, Node, Rect) {
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// With the `nib` suffix the inner file is a `nib` file under a key of its own.
+/// A file starting with `places ` places the file whose key follows, of which it stores only a white
+/// preview; one starting with `later-ink` reads as [`spot_page`] with the ink "Later Ink".
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 /// A file starting with `brushed-wide` or `brushed-thin` reads as a white artboard with a black
 /// [`nib_line`] across its middle, along its bottom edge when the bytes end with `edge`, drawn with
@@ -97,6 +99,15 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
     }
     if bytes.starts_with(b"nested-extent") {
         return Some(nested_extent_page(bytes));
+    }
+    if let Some(key) = bytes.strip_prefix(b"places ") {
+        let key = std::str::from_utf8(key).ok()?;
+        let mut d = Document::new(40.0, 20.0);
+        d.images.insert(key.into(), white_preview());
+        return Some((d, placed_node(2, key, 40.0, 20.0, Affine::IDENTITY), Rect::new(0.0, 0.0, 40.0, 20.0)));
+    }
+    if bytes.starts_with(b"later-ink") {
+        return Some(spot_page("Later Ink"));
     }
     if bytes.starts_with(b"bad") {
         return None;
@@ -291,13 +302,26 @@ fn placed_node(id: u64, key: &str, width: f64, height: f64, xf: Affine) -> Node 
 static GATE_SHUT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 /// Signaled when the gate opens.
 static GATE_OPENED: std::sync::Condvar = std::sync::Condvar::new();
-/// The thread drawing while the gate is shut: it never waits (a file read there is drawn exactly).
+/// The thread drawing while the gate is shut: it never waits.
 static GATE_HOLDER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
 
 /// [`blue_page`] once the gate opens, except on the thread that shut it. Every test here
 /// registers it: the first registration stays, so all of them must agree (open, it is
 /// `blue_page`).
 fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
+    if p.key.starts_with("later-outer-") {
+        LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
+        LOADER_STARTED.notify_all();
+    }
+    wait_for_gate();
+    if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
+        return Some(super::widenedcull::far_brushed_file());
+    }
+    blue_page(p, bytes)
+}
+
+/// Wait until the gate is open, except on the thread that shut it.
+fn wait_for_gate() {
     let here = std::thread::current().id();
     let holder = *GATE_HOLDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if holder != Some(here) {
@@ -306,10 +330,6 @@ fn gated_blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, 
             shut = GATE_OPENED.wait(shut).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
-    if bytes.starts_with(super::widenedcull::FAR_BRUSH) {
-        return Some(super::widenedcull::far_brushed_file());
-    }
-    blue_page(p, bytes)
 }
 
 /// The gate shut by [`shut_gate`]; dropping it opens the gate, also when the test fails while it
@@ -348,10 +368,10 @@ fn render(d: &Document, progressive: bool) -> Rendered {
     Renderer::new().render(d, 100, 100, Affine::IDENTITY, &opts)
 }
 
-/// Wait for the background bitmaps.
+/// Wait for background bitmaps and file reads.
 fn settle() {
     placed_document::wait_idle();
-    assert!(!placed_document::busy(), "bitmaps still coming");
+    assert!(!placed_document::busy(), "placed-file work is still pending");
 }
 
 /// A draft ([`RenderOptions::three_d_draft`]) draws a placed document's rendered 3D at Low quality,
@@ -432,8 +452,31 @@ fn a_draft_tries_a_file_it_cannot_read_once() {
 /// How many times the draft tests tried to read `draft-3d-missing` again.
 static MISSING_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The files the draft tests read again; `draft-3d-missing` cannot be read.
+/// The tracked placed files and the threads that read or parse them.
+static LATER_READS: std::sync::Mutex<Vec<(String, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+static LOADER_STARTED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Wait for the worker to enter the loader while the gate is shut.
+fn wait_for_loader(key: &str) {
+    let reads = LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(LOADER_STARTED.wait_while(reads, |reads| !reads.iter().any(|(read, _)| read == key)).unwrap());
+}
+
+/// The threads that read or parse file `key`.
+fn later_reads(key: &str) -> Vec<std::thread::ThreadId> {
+    let reads = LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reads.iter().filter(|(read, _)| read == key).map(|(_, thread)| *thread).collect()
+}
+
+/// The files the draft tests read again; `draft-3d-missing` cannot be read. Also those whose key
+/// starts with `later-`, once the gate is open: each reads as its key, and `later-missing` cannot be
+/// read.
 fn read_draft_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
+    if p.key.starts_with("later-") {
+        LATER_READS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.key.clone(), std::thread::current().id()));
+        wait_for_gate();
+        return (p.key != "later-missing").then(|| p.key.as_bytes().to_vec());
+    }
     if p.key == "draft-3d-missing" {
         MISSING_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return None;
@@ -449,13 +492,182 @@ fn draft_opts(progressive: bool, three_d_draft: bool) -> RenderOptions {
 /// A document showing the placed document under `key` with only a white preview of its file.
 fn preview_only_doc(key: &str) -> Document {
     let mut d = doc_with(key, b"extrude-high");
+    d.images.insert(key.into(), white_preview());
+    d
+}
+
+/// The image of a placed file of which only a white preview is stored.
+fn white_preview() -> ImageBlob {
     let white = craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 4])
         .expect("a 1×1 image");
     let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).expect("a PNG");
     let mut blob = ImageBlob::new("image/png", png.to_vec());
     blob.proxy = Some(blob.bytes.clone());
-    d.images.insert(key.into(), blob);
-    d
+    blob
+}
+
+/// Options for a canvas frame that draws placed files exactly (Overprint Preview), on white.
+fn exact_canvas_opts() -> RenderOptions {
+    RenderOptions { background: Some([255; 4]), progressive_placed: true, overprint_preview: true, ..Default::default() }
+}
+
+/// Parse the placed file without drawing its art.
+fn parse_file(d: &Document, node: &Node) {
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected a placed document") };
+    assert!(vectorcraft_doc::placed_document::read(p, &d.images[&p.key].bytes).is_some());
+}
+
+#[test]
+fn overprint_preview_parses_an_outer_placed_file_on_a_worker() {
+    let _serial = serial();
+    let key = "later-outer-overprint";
+    let d = doc(key);
+    let opts = exact_canvas_opts();
+    let mut r = Renderer::new();
+    let from = placed_document::generation();
+    let gate = shut_gate();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!(first.pixel(50, 30), [255; 4], "the art is still pending");
+    assert!(placed_document::busy(), "the read is pending");
+    wait_for_loader(key);
+    let reads = later_reads(key);
+    assert_eq!(reads.len(), 1, "the loader runs once");
+    assert_ne!(reads[0], std::thread::current().id(), "the loader runs on a worker");
+    drop(gate);
+    settle();
+    let made = placed_document::made_between(from, placed_document::generation()).expect("the files named since");
+    assert!(made.contains(key), "the outer file is named for redraw");
+    let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 30);
+    let exact = RenderOptions { progressive_placed: false, ..opts };
+    assert_ne!(drawn, [255; 4], "the parsed art shows");
+    assert_eq!(drawn, Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &exact).pixel(50, 30));
+}
+
+/// A canvas frame that draws a placed file exactly shows the preview of a file placed in it and reads
+/// nothing on its thread. A worker reads the nested file once, the files that show it are named for
+/// the next frame, and that frame draws the nested file.
+#[test]
+fn a_canvas_frame_shows_the_preview_of_a_nested_file_until_a_worker_has_read_it() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let mut d = doc_with("nested-later-1", b"places later-shared");
+    d.images.insert("nested-later-2".into(), ImageBlob::new("application/json", b"places later-shared".to_vec()));
+    let l = d.layers[0].id;
+    let below = placed_node(51, "nested-later-2", 40.0, 20.0, Affine::translate((10.0, 60.0)));
+    parse_file(&d, d.node(NodeId(50)).unwrap());
+    parse_file(&d, &below);
+    d.insert(Some(l), 0, below).unwrap();
+    let (opts, from) = (exact_canvas_opts(), placed_document::generation());
+    let mut r = Renderer::new();
+    let gate = shut_gate();
+    let first = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_eq!((first.pixel(50, 30), first.pixel(30, 70)), ([255; 4], [255; 4]), "the previews");
+    assert!(placed_document::busy(), "the nested file is being read");
+    drop(gate);
+    settle();
+    let reads = later_reads("later-shared");
+    assert_eq!(reads.len(), 1, "one read for both placements");
+    assert_ne!(reads[0], std::thread::current().id(), "read by a worker");
+    let made = placed_document::made_between(from, placed_document::generation()).expect("the files named since");
+    assert!(made.contains("nested-later-1") && made.contains("nested-later-2"), "both files that show it: {made:?}");
+    let second = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert_ne!(second.pixel(50, 30), [255; 4], "the nested file's art");
+    assert_eq!(second.pixel(50, 30), second.pixel(30, 70), "in both placements");
+    assert_eq!(later_reads("later-shared").len(), 1, "no other read");
+}
+
+/// An export reads a file placed in a placed file at once and draws it.
+#[test]
+fn an_export_reads_a_nested_file_at_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = doc_with("nested-later-export", b"places later-export");
+    assert_eq!(render(&d, false).pixel(50, 30), [0, 0, 255, 255], "the nested file's art");
+    assert_eq!(later_reads("later-export"), [std::thread::current().id()]);
+}
+
+/// A failed nested read is not retried by canvas frames during the pause.
+#[test]
+fn a_nested_file_that_cannot_be_read_is_tried_once() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let d = doc_with("nested-later-missing", b"places later-missing");
+    parse_file(&d, d.node(NodeId(50)).unwrap());
+    let mut r = Renderer::new();
+    for frame in 0..3 {
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &exact_canvas_opts());
+        assert_eq!(drawn.pixel(50, 30), [255; 4], "the preview in frame {frame}");
+        settle();
+    }
+    let reads = later_reads("later-missing");
+    assert_eq!(reads.len(), 1);
+    assert_ne!(reads[0], std::thread::current().id(), "tried by a worker");
+}
+
+/// Pattern tiles and effect rasters made with the preview of a nested file are made again once the
+/// file has been read.
+#[test]
+fn a_pattern_tile_and_an_effect_show_a_nested_file_once_it_is_read() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    for blurred in [false, true] {
+        let (key, inner) = if blurred { ("nested-later-blur", "later-blur") } else { ("nested-later-tile", "later-tile") };
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(key.into(), ImageBlob::new("application/json", format!("places {inner}").into_bytes()));
+        let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::IDENTITY);
+        parse_file(&d, &art);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Cards", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 40.0, 20.0);
+        d.patterns.push(def);
+        let fill = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Cards"), Paint::None, 0.0);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), fill);
+        if blurred {
+            n.appearance.effects =
+                vec![vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true }];
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let opts = exact_canvas_opts();
+        let mut r = Renderer::new();
+        let gate = shut_gate();
+        assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(50, 50), [255; 4], "{inner}: the preview");
+        drop(gate);
+        settle();
+        let reads = later_reads(inner);
+        assert_eq!(reads.len(), 1, "{inner}");
+        assert_ne!(reads[0], std::thread::current().id(), "{inner}: read by a worker");
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_ne!(drawn.pixel(50, 50), [255; 4], "{inner}: the nested file's art");
+        assert!(drawn.pixels == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "{inner}: as a new renderer draws it");
+    }
+}
+
+/// In Separations Preview, a canvas frame reads no nested file for its inks: the plate of an ink that
+/// only a nested file has shows it once a worker has read the file.
+#[test]
+fn the_ink_of_a_nested_file_shows_on_its_plate_once_a_worker_has_read_it() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let mut outer = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+    outer.layers.clear();
+    outer.images.insert("later-ink".into(), white_preview());
+    let inner = placed_node(2, "later-ink", 40.0, 20.0, Affine::IDENTITY);
+    let d = cmyk_host("nested-later-ink", (outer, inner, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let _reads = d.use_prepared_placed_reads();
+    let proof = proof::ProofSetup { separations: Some(vec!["Later Ink".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), smooth_images: false, ..exact_canvas_opts() };
+    let mut r = Renderer::new();
+    let gate = shut_gate();
+    assert_eq!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30), [255; 4], "nothing on the plate yet");
+    drop(gate);
+    settle();
+    let reads = later_reads("later-ink");
+    assert_eq!(reads.len(), 1);
+    assert_ne!(reads[0], std::thread::current().id(), "read by a worker");
+    let [red, green, blue, _] = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixel(30, 30);
+    assert!(red < 20 && green < 20 && blue < 20, "solid ink on its plate: {red}, {green}, {blue}");
 }
 
 #[test]
@@ -1904,15 +2116,15 @@ fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
     let _serial = serial();
     vectorcraft_doc::placed_document::set_loader(gated_blue_page);
     let mut d = Document::new(100.0, 100.0);
-    let key = "whole-object-overprint-preview-1";
+    let key = "later-outer-whole-object-overprint";
     d.images.insert(key.into(), ImageBlob::new("application/json", b"blue whole-object overprint preview".to_vec()));
     let white = Node::path(
         d.alloc_id(),
         shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 250.0)),
         Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
     );
-    let placed = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5));
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), Arc::new(placed)]);
+    let placed = Arc::new(placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((280.0, 170.0)) * Affine::scale(0.5)));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(white), placed.clone()]);
     group.appearance.effects =
         vec![vectorcraft_doc::Effect { id: "blur.radial".into(), params: serde_json::json!({"amount": 1, "quality": "draft"}), visible: true }];
     let l = d.layers[0].id;
@@ -1923,6 +2135,9 @@ fn overprint_preview_filters_the_whole_object_raster_again_after_a_pan() {
     let mut r = Renderer::new();
     let _ = r.render(&d, 1280, 800, view(0.0), &opts);
     let placeholder = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
+    assert!(placed_document::pending_for(key), "the bitmap is pending");
+    wait_for_loader(key);
+    parse_file(&d, &placed);
     let opts = RenderOptions { overprint_preview: true, ..opts };
     let fresh = Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels;
     assert!(fresh != placeholder, "Overprint Preview draws the placed art before its bitmap is ready");
@@ -2277,6 +2492,7 @@ fn nine_large_bitmaps_on_screen_are_not_made_again() {
 fn a_bitmap_not_kept_draws_exactly_without_being_asked_for() {
     let _serial = serial();
     let d = doc("unkept-1");
+    render(&d, false);
     // The box is drawn at 2 pixels a point: zoom step 2.
     placed_document::mark_unkept("unkept-1", 2.0);
     let shown = render(&d, true);

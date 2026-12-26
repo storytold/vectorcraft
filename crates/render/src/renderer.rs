@@ -345,6 +345,7 @@ impl Renderer {
         patch: Option<&std::cell::Cell<bool>>,
     ) -> Rendered<P> {
         let start = now();
+        let _reads = crate::placed_document::CanvasReads::of(opts);
         let drawn = open_fills_hidden(doc);
         let doc = drawn.as_deref().unwrap_or(doc);
         // The supersampled render below makes these for itself, from the same document and options.

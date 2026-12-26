@@ -335,7 +335,12 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     }
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let uncut_before = uncut_strokes();
+    let previews = crate::placed_document::stand_ins();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
+    if crate::placed_document::stand_ins() != previews {
+        // Sampled from the preview of a file that is being read: made again once it is.
+        return art;
+    }
     let uncut = uncut_strokes() != uncut_before;
     let brushes = (brushes.0.cloned(), brushes.1, brushes.2);
     with_cache(|cache| {

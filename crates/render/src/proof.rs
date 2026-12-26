@@ -164,6 +164,8 @@ pub(crate) struct PlacedInks {
     library: Shared<Map<String, Value>>,
     own: Shared<Vec<Swatch>>,
     groups: Shared<Vec<SwatchGroup>>,
+    /// Which placed files the scan looked in.
+    files: PlacedFiles,
     /// The images and kept reads the placed files came from.
     inputs: PlacedInputs,
     /// The placed-file cache revision before the swatch scan.
@@ -175,8 +177,9 @@ pub(crate) struct PlacedInks {
 }
 
 impl PlacedInks {
-    fn is_of(&self, doc: &Document) -> bool {
-        Shared::ptr_eq(&self.own, &doc.swatches)
+    fn is_of(&self, doc: &Document, files: PlacedFiles) -> bool {
+        self.files == files
+            && Shared::ptr_eq(&self.own, &doc.swatches)
             && Shared::ptr_eq(&self.groups, &doc.swatch_groups)
             && Shared::ptr_eq(&self.library, &doc.unknown)
             && self.roots.iter().map(Arc::as_ptr).eq(doc.art_roots().map(Arc::as_ptr))
@@ -186,16 +189,18 @@ impl PlacedInks {
 }
 
 /// `doc` as Separations Preview draws it, with the swatches of its placed files after its own
-/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files are read as
-/// the canvas reads them to draw them.
+/// ([`placed_plates`]); `None` when they bring none or the preview is off. The files looked in are
+/// those that a frame with `opts` draws: a canvas frame ([`RenderOptions::progressive_placed`]) reads
+/// none from disk, and its next frames take the inks of the files read in the background.
 pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut Option<PlacedInks>) -> Option<Document> {
     if doc.images.is_empty() || opts.proof.as_ref().is_none_or(|proof| proof.separations.is_none()) {
         *kept = None;
         return None;
     }
-    if kept.as_ref().is_none_or(|k| !k.is_of(doc)) {
+    let files = if opts.progressive_placed && !cfg!(target_arch = "wasm32") { PlacedFiles::Held } else { PlacedFiles::Drawn };
+    if kept.as_ref().is_none_or(|k| !k.is_of(doc, files)) {
         let reads = reads_revision();
-        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(PlacedFiles::Drawn);
+        let found = vectorcraft_brush::with_placed_brushes(doc).placed_swatches(files);
         let joined = (!found.swatches.is_empty()).then(|| {
             let mut all = doc.swatches.clone();
             all.extend(found.swatches);
@@ -208,6 +213,7 @@ pub(crate) fn with_placed_inks(doc: &Document, opts: &RenderOptions, kept: &mut 
             library: doc.unknown.clone(),
             own: doc.swatches.clone(),
             groups: doc.swatch_groups.clone(),
+            files,
             inputs: doc.placed_inputs(),
             reads,
             complete: found.complete,

@@ -1582,8 +1582,8 @@ pub enum PlacedFiles {
     /// of uses the results of an earlier complete scan of [`Self::Held`] or [`Self::Every`].
     /// A partial scan of [`Self::Every`] can also supply the inks it found.
     Held,
-    /// Those the canvas can draw: the files read already, the files whose bytes are at hand
-    /// ([`full_bytes_cached`]), and the files placed in either.
+    /// Those an exact drawing shows: the files whose bytes are at hand and the files placed in them,
+    /// which are read from disk when only their preview is stored.
     Drawn,
     /// Every file, read again from disk when only its preview is stored, as an export reads them.
     Every,
@@ -2883,7 +2883,7 @@ mod tests {
     fn read_scan_files_again(p: &PlacedDocument) -> Option<Vec<u8>> {
         match p.key.as_str() {
             "scan-inner" => full().retain(|(key, _, _)| key != "scan-outer"),
-            "scan-unread" | "scan-budget-extra" => {}
+            "scan-unread" | "scan-budget-extra" | "scan-shown-inner" => {}
             _ => return None,
         }
         Some(p.key.as_bytes().to_vec())
@@ -2950,6 +2950,36 @@ mod tests {
         assert!(!found.complete, "the file has not been read");
         assert_eq!(found.sources.cached(), [false]);
         assert!(!full().iter().any(|(key, _, _)| key == "scan-unread"), "the scan read no file");
+    }
+
+    /// A scan of the files held reads no nested file, and finds its ink once another caller has read it.
+    #[test]
+    fn a_scan_of_the_held_files_finds_a_nested_ink_once_its_file_has_been_read() {
+        set_file_reader(read_scan_files_again);
+        let swatch = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::gray(0.5)), global: true, spot: true };
+        let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+        let shown = |id: u64, key: &str| Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(key)))));
+        let mut file = inks_file(vec![swatch("Outer")]);
+        file.images.insert("scan-shown-inner".into(), preview_only());
+        let blob = ImageBlob::new("application/json", b"scan-shown-outer".to_vec());
+        prime(&placed("scan-shown-outer"), blob.bytes.clone(), (file, Node::group(NodeId(60), vec![shown(61, "scan-shown-inner")]), frame));
+        let mut host = Document::new(100.0, 100.0);
+        host.images.insert("scan-shown-outer".into(), blob);
+        let layer = host.layers[0].id;
+        host.insert(Some(layer), 0, Node::group(NodeId(80), vec![shown(81, "scan-shown-outer")])).unwrap();
+
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches, [swatch("Outer")]);
+        assert!(!found.complete, "the nested file has not been read");
+        assert!(!full().iter().any(|(key, _, _)| key == "scan-shown-inner"), "the scan read no file");
+
+        let inner = placed("scan-shown-inner");
+        let bytes = full_bytes(&inner, &preview_only()).expect("the nested file is read");
+        prime(&inner, bytes, (inks_file(vec![swatch("Inner")]), Node::group(NodeId(62), vec![]), frame));
+        let found = host.placed_swatches(PlacedFiles::Held);
+        assert_eq!(found.swatches.len(), 2);
+        assert!(found.swatches.contains(&swatch("Inner")) && found.swatches.contains(&swatch("Outer")));
+        assert!(found.complete);
     }
 
     /// A canceled scan of every file stops before the next file and is not complete. A scan that

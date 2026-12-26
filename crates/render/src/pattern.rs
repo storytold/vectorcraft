@@ -950,6 +950,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
+            let previews = crate::placed_document::stand_ins();
             let view_sensitive = view_can_change(doc, &def.art);
             let kept_view = if view_sensitive { view } else { Default::default() };
             let tile_id = {
@@ -999,9 +1000,10 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let deps = crate::fx::Reads::of_all(def.art.iter().map(|a| &**a)).any().then(|| Deps::of(doc));
             // A cancelled export drew part of the tile, which is not kept for later frames. A tile
             // whose Rasterize images depended on the band work left in the frame is kept only until
-            // this render ends.
+            // this render ends. A tile that shows a preview while its file is read is not kept.
+            let previewed = crate::placed_document::stand_ins() != previews;
             CACHE.with(|c| {
-                if !keep || vectorcraft_doc::cancel::is_cancelled() {
+                if !keep || previewed || vectorcraft_doc::cancel::is_cancelled() {
                     return;
                 }
                 let mut c = c.borrow_mut();
