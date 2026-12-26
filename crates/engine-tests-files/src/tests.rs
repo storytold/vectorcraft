@@ -66,6 +66,7 @@ mod pdffidelity;
 mod pdfmarks;
 mod pdfpresets;
 mod pdfraster;
+mod piece_attributes;
 mod place;
 mod placed_connectors;
 mod placed_document;

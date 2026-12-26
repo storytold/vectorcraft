@@ -12,9 +12,9 @@ use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Document, Effect, ImageB
 use crate::*;
 
 /// Makes an object without effects or attributes.
-type Make = fn(&mut Document) -> Node;
+pub(super) type Make = fn(&mut Document) -> Node;
 
-fn filled(d: &mut Document) -> Node {
+pub(super) fn filled(d: &mut Document) -> Node {
     let red = Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
     Node::path(d.alloc_id(), shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 90.0)), Appearance::basic(red, Paint::None, 0.0))
 }
@@ -25,7 +25,7 @@ fn see_through(d: &mut Document) -> Node {
     n
 }
 
-fn filled_and_stroked(d: &mut Document) -> Node {
+pub(super) fn filled_and_stroked(d: &mut Document) -> Node {
     let mut n = filled(d);
     n.appearance = Appearance::default_art_for_mode(ColorMode::Cmyk).into();
     n
@@ -45,7 +45,7 @@ fn image(d: &mut Document) -> Node {
     Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
 }
 
-fn text(d: &mut Document) -> Node {
+pub(super) fn text(d: &mut Document) -> Node {
     let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 60.0, ..Default::default() };
     Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(40.0, 90.0), "HH", style))))
 }
@@ -58,7 +58,7 @@ fn clip_group(d: &mut Document) -> Node {
 }
 
 /// `n` with an SVG id, a data attribute, an event, a link and slice options.
-fn marked(mut n: Node, id: &str) -> Node {
+pub(super) fn marked(mut n: Node, id: &str) -> Node {
     n.edit_attrs(|a| {
         a.svg_id = Some(id.into());
         a.data = vec![("role".into(), "star".into())];
@@ -77,7 +77,7 @@ fn shadowed(mut n: Node) -> Node {
 }
 
 /// A session on a CMYK document that holds what `make` makes, and the id of that object.
-fn session(make: impl FnOnce(&mut Document) -> Node) -> (Session, NodeId) {
+pub(super) fn session(make: impl FnOnce(&mut Document) -> Node) -> (Session, NodeId) {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let mut id = NodeId(0);
@@ -93,12 +93,12 @@ fn session(make: impl FnOnce(&mut Document) -> Node) -> (Session, NodeId) {
     (s, id)
 }
 
-fn document(s: &Session) -> Document {
+pub(super) fn document(s: &Session) -> Document {
     (*s.doc().unwrap().doc).clone()
 }
 
 /// The ids of the objects in `d` with attributes, and of those with slice options.
-fn holders(d: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
+pub(super) fn holders(d: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
     let (mut attrs, mut slices) = (vec![], vec![]);
     d.walk(|n| {
         attrs.extend(n.extras().attrs.is_some().then_some(n.id));
@@ -108,11 +108,11 @@ fn holders(d: &Document) -> (Vec<NodeId>, Vec<NodeId>) {
 }
 
 /// How often `svg` has the id `sun` (or a numbered one of it), the data attribute, the event and a link.
-fn written(svg: &str) -> [usize; 4] {
+pub(super) fn written(svg: &str) -> [usize; 4] {
     [" id=\"sun", " data-role=\"", " onclick=\"", "<a "].map(|what| svg.matches(what).count())
 }
 
-fn svg(s: &mut Session) -> String {
+pub(super) fn svg(s: &mut Session) -> String {
     let r: Value = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
     r["text"].as_str().unwrap().to_string()
 }

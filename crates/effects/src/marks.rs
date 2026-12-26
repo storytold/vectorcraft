@@ -42,7 +42,7 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.extras_mut().attrs = object.extras_mut().attrs.take();
+    crate::reshape::move_attributes(&mut object, &mut g);
     if let Some(ch) = g.children_mut() {
         *ch = vec![Arc::new(object), Arc::new(marks)];
     }

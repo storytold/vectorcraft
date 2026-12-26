@@ -2799,10 +2799,16 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
     Ok(())
 }
 
-/// A plain copy of path `l` (new ids, no transparency, name or mask) painted with `items`.
-/// The copy is shown and unlocked.
+/// A plain copy of path `l` (new ids, no transparency, name, mask or slice options) painted with
+/// `items`. The copy is shown and unlocked. Of the attributes it has the data that tools read from a
+/// path itself ([`vectorcraft_doc::ObjectAttributes::tool_data`]).
 pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
+    // [`assemble`] gives the attributes and slice options to the art that the copy is part of.
+    let tool_data = l.extras().attrs.as_deref().and_then(vectorcraft_doc::ObjectAttributes::tool_data);
+    let mut extras = f.extras_mut();
+    (extras.attrs, extras.slice) = (tool_data, None);
+    drop(extras);
     f.appearance = Appearance { items, ..Default::default() }.into();
     f.opacity = 1.0;
     f.blend = BlendMode::Normal;
@@ -2817,9 +2823,10 @@ pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>
 
 /// What stands for object `l` once its appearance became `parts` (paint order): the one part (in a
 /// group when it has effects of its own) or a group of them, with `l`'s transparency, name, opacity
-/// mask, effects, and hidden, locked and knockout-shape states. A group leaves out `l`'s visible
-/// Pathfinder effects, which do nothing on `l` and would combine the parts, unless its 3D effect
-/// builds faces for them ([`vectorcraft_render::effects::take_group_effects`]). `None` without parts.
+/// mask, attributes, slice options, effects, and hidden, locked and knockout-shape states. A group
+/// leaves out `l`'s visible Pathfinder effects, which do nothing on `l` and would combine the parts,
+/// unless its 3D effect builds faces for them ([`vectorcraft_render::effects::take_group_effects`]).
+/// `None` without parts.
 pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node> {
     let root = match parts.len() {
         0 => return None,
@@ -2830,6 +2837,10 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
+    if l.extras().attrs.is_some() || l.extras().slice.is_some() {
+        let mut extras = root.extras_mut();
+        (extras.attrs, extras.slice) = (l.extras().attrs.clone(), l.extras().slice.clone());
+    }
     if matches!(root.kind, NodeKind::Group { .. }) {
         let clipping = || l.is_clipping_path() || super::flatten::in_clipping_path(d, l.id);
         vectorcraft_render::effects::take_group_effects(d, &mut root, l, clipping);

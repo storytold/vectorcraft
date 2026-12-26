@@ -1086,6 +1086,48 @@ fn a_groups_copies_leave_its_attributes_on_the_group() {
     }
 }
 
+/// Type, a path and an image in a group whose Transform effect copies each of them in its place leave
+/// their attributes and slice options on the group of their copies.
+#[test]
+fn members_copied_in_their_place_leave_their_attributes_on_the_group_of_copies() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut path = Node::path(NodeId(52), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default_art());
+    // Two fills paint the copies apart, so each copy is an object.
+    let fill = path.appearance.items[0].clone();
+    path.appearance.items.push(fill);
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 150.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut members = [type_node(51), path, Node::new(NodeId(53), NodeKind::Image(Box::new(image)))];
+    for n in &mut members {
+        let id = n.id;
+        n.edit_attrs(|a| a.svg_id = Some(format!("member{}", id.0)));
+        n.extras_mut().slice = Some(Box::default());
+    }
+    let mut g = Node::group(NodeId(50), members.into_iter().map(Arc::new).collect());
+    g.appearance.effects = vec![fx("distort.transform", json!({"moveH": 200, "copies": 1}))];
+    let baked = bake_document(&doc_with(g)).unwrap();
+    for id in [51, 52, 53] {
+        let member = baked.node(NodeId(id)).unwrap();
+        assert!(matches!(member.kind, NodeKind::Group { .. }), "{id}: {member:?}");
+        assert_eq!(member.children().unwrap().len(), 2, "{id}: the original and its copy");
+        let (mut attrs, mut slices) = (vec![], vec![]);
+        member.walk(&mut |c| {
+            attrs.extend(c.extras().attrs.as_ref().and_then(|a| a.svg_id.clone()));
+            slices.extend(c.extras().slice.is_some().then_some(c.id));
+        });
+        assert_eq!((attrs, slices), (vec![format!("member{id}")], vec![NodeId(id)]));
+    }
+}
+
 /// The fills and strokes that Expand Appearance makes objects of leave the path's slice options on
 /// their group.
 #[test]

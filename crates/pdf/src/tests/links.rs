@@ -132,6 +132,40 @@ fn a_linked_instance_keeps_its_link_under_its_own_effect() {
     assert!(near(*rect, [110.0, 50.0, 120.0, 60.0]), "{rect:?}");
 }
 
+/// The copies that a Transform effect makes of a linked path or compound path have one link around all
+/// of them, when they are written as one path and when each is a path of its own.
+#[test]
+fn a_linked_objects_copies_share_one_link() {
+    let one = |fills: usize| {
+        let mut n = linked(Rect::new(10.0, 10.0, 30.0, 30.0), "https://example.com/copies");
+        let fill = n.appearance.items[0].clone();
+        // Two fills paint the copies apart.
+        n.appearance.items = vec![fill; fills];
+        n
+    };
+    let compound = {
+        let mut n = one(2);
+        let mut path = rect_node(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(1.0, 0.0, 0.0));
+        path.id = NodeId(1);
+        n.kind = NodeKind::Compound { children: vec![Arc::new(path)], rule: craft_geom::FillRule::NonZero };
+        n
+    };
+    for (what, mut n) in [("one path", one(1)), ("a path for each copy", one(2)), ("compound path", compound)] {
+        n.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 40.0, "copies": 2}),
+            visible: true,
+        });
+        let mut d = doc(200.0, 100.0);
+        let n = d.reid(&n);
+        add(&mut d, n);
+        let pages = links(&export(&d, &PdfOptions::default()).unwrap());
+        let [(uri, rect)] = pages[0].as_slice() else { panic!("{what}: one link: {pages:?}") };
+        assert_eq!(uri, "https://example.com/copies", "{what}");
+        assert!(near(*rect, [10.0, 70.0, 110.0, 90.0]), "{what}: {rect:?}");
+    }
+}
+
 #[test]
 fn each_page_links_its_own_artboard_objects() {
     let mut d = doc(200.0, 100.0);

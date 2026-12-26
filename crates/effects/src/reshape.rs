@@ -4153,21 +4153,48 @@ pub(crate) fn project_onto_plane(art: &mut Node, n: &Node, doc: Option<&Document
     }
 }
 
-/// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
-/// among them) when `n` is drawn through its outlines ([`needs_outline`]). The pieces of a path or
-/// compound path are copies of it that have its attributes already.
-fn with_attributes(mut art: Node, n: &Node) -> Node {
-    if needs_outline(n) && n.extras().attrs.is_some() {
-        art.extras_mut().attrs = n.extras().attrs.clone();
+/// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data, events and tags
+/// among them) and slice options. The pieces in it have none ([`drop_attributes`]), so an object drawn
+/// as several pieces has them once.
+pub(crate) fn with_attributes(mut art: Node, n: &Node) -> Node {
+    if n.extras().attrs.is_some() || n.extras().slice.is_some() {
+        let mut extras = art.extras_mut();
+        (extras.attrs, extras.slice) = (n.extras().attrs.clone(), n.extras().slice.clone());
     }
     art
 }
 
+/// Takes the attributes and slice options off `piece`, a copy of an object that becomes a piece of the
+/// group that has them ([`with_attributes`]). The data that tools read from a path itself stays on it
+/// ([`ObjectAttributes::tool_data`]).
+pub(crate) fn drop_attributes(piece: &mut Node) {
+    if piece.extras().attrs.is_none() && piece.extras().slice.is_none() {
+        return;
+    }
+    let tool_data = piece.extras().attrs.as_deref().and_then(ObjectAttributes::tool_data);
+    let mut extras = piece.extras_mut();
+    (extras.attrs, extras.slice) = (tool_data, None);
+}
+
+/// Moves the attributes and slice options of `object` to `group`, the group around the pieces it
+/// becomes, and leaves `object` what [`drop_attributes`] does.
+pub(crate) fn move_attributes(object: &mut Node, group: &mut Node) {
+    if object.extras().attrs.is_none() && object.extras().slice.is_none() {
+        return;
+    }
+    let mut to = group.extras_mut();
+    (to.attrs, to.slice) = (object.extras().attrs.clone(), object.extras().slice.clone());
+    drop(to);
+    drop_attributes(object);
+}
+
 /// Leaves `stroke`, the strokes of a clipping path ([`Node::clip_paint`]), only the link of its
-/// attributes when `fills`: the clipping path's fills then have all of them, and the SVG id, data
-/// and events go on one element.
+/// attributes when `fills`: the clipping path's fills then have all of them and its slice options, and
+/// the SVG id, data and events go on one element.
 pub(crate) fn keep_stroke_link(stroke: &mut Option<Node>, fills: bool) {
-    if let Some(stroke) = stroke.as_mut().filter(|s| fills && s.extras().attrs.is_some()) {
+    let Some(stroke) = stroke.as_mut().filter(|_| fills) else { return };
+    stroke.extras_mut().slice = None;
+    if stroke.extras().attrs.is_some() {
         stroke.edit_attrs(|a| *a = ObjectAttributes { url: std::mem::take(&mut a.url), image_map: a.image_map, ..Default::default() });
     }
 }
@@ -4206,8 +4233,8 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// Transform effect, each copy an object of its own carrying those raster effects moved, turned,
 /// reflected and scaled with it ([`follow_art`], and [`map_filters`] for SVG filters), and then
 /// reshaped by the geometry effects after it. The art keeps `n`'s id and carries the raster effects
-/// from `t` on, without `n`'s name, visibility, lock, transparency and opacity mask, and the copies
-/// of type, an image or a symbol instance are without its attributes. The copies stop where
+/// from `t` on, without `n`'s name, visibility, lock, transparency and opacity mask, and neither the
+/// art nor the copies have `n`'s attributes ([`with_attributes`]). The copies stop where
 /// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before `t`
 /// make each copy of a path an object of its own ([`copy_leaf`]). Type, an image or a symbol
 /// instance becomes its art through `outlined` ([`as_art_carrying`]) before it is copied: type as its
@@ -4246,9 +4273,8 @@ fn copied_raster_art(
             art.name = None;
             (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);
-            let mut extras = art.extras_mut();
-            (extras.mask, extras.attrs) = (None, None);
-            drop(extras);
+            art.extras_mut().mask = None;
+            drop_attributes(&mut art);
             (art, carry)
         }
         None => {
@@ -4374,11 +4400,12 @@ pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
     Cow::Owned(out)
 }
 
-/// A group with `n`'s id holding `n` without its lock, transparency, opacity mask and effects: the
-/// one piece that `n`'s own geometry effects reshape. The art made of it takes `n`'s lock
-/// ([`dressed`]), so its copies are unlocked.
+/// A group with `n`'s id holding `n` without its lock, transparency, opacity mask, attributes and
+/// effects: the one piece that `n`'s own geometry effects reshape. The art made of it takes `n`'s lock
+/// ([`dressed`]), so its copies are unlocked, and its attributes ([`with_attributes`]).
 fn one_piece(n: &Node) -> Node {
     let mut one = n.clone();
+    drop_attributes(&mut one);
     one.locked = false;
     one.opacity = 1.0;
     one.blend = Default::default();
@@ -4572,7 +4599,7 @@ pub fn item_image_group(n: &Node) -> Option<Node> {
     }
     let mut group = Node::group(n.id, pieces.finish()?);
     group.appearance.effects = around;
-    Some(dressed_keeping_effects(group, n))
+    Some(with_attributes(dressed_keeping_effects(group, n), n))
 }
 
 /// The members of an [`item_image_group`], made one fill or stroke at a time.
@@ -4620,9 +4647,10 @@ impl<'a> ItemPieces<'a> {
     }
 
     /// A path of `n`'s geometry painted by `items` alone, with the effects `effects` and without `n`'s
-    /// name, visibility, lock, transparency and opacity mask, which the group has.
+    /// name, visibility, lock, transparency, opacity mask and attributes, which the group has.
     fn piece(&self, items: Vec<AppearanceItem>, effects: Vec<Effect>) -> Node {
         let mut p = self.n.clone();
+        drop_attributes(&mut p);
         keep_source(&mut p, None, paints_a_fill(&self.n.appearance.items) && !paints_a_fill(&items));
         p.appearance.items = items;
         p.appearance.effects = effects;
@@ -4753,7 +4781,7 @@ fn own_image_group(n: &Node) -> Option<Node> {
         piece.extras_mut().image_marks = Some(Box::new(marks.clone()));
     }
     group.appearance.effects = around;
-    Some(dressed_keeping_effects(group, n))
+    Some(with_attributes(dressed_keeping_effects(group, n), n))
 }
 
 /// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
@@ -5114,7 +5142,8 @@ fn each_drawn_object(n: &mut Node, own: bool, f: &mut dyn FnMut(&mut vectorcraft
 /// The art of [`own_effects_art`] for `n`, which [`has_own_effects_art`].
 fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(t) = copied_raster_at(n) {
-        return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|(art, _)| dressed_keeping_effects(art, n));
+        let art = copied_raster_art(doc, n, t, (false, true), &|_| None, None);
+        return art.map(|(art, _)| with_attributes(dressed_keeping_effects(art, n), n));
     }
     if n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())) {
         // One element: its pieces never knock each other out.
@@ -5124,7 +5153,7 @@ fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let mut art = one_piece(n);
     let carry = reshape_leaves_apart(&mut art, &fx, &n.appearance.effects, Budget::EFFECTS, (false, has_copied_row_raster(n)), doc);
     transform_items(&mut art, doc);
-    let mut art = dressed(art, n);
+    let mut art = with_attributes(dressed(art, n), n);
     // The raster effects before a Transform effect the path did not take stay as the path does.
     if carry.skipped() {
         let mut ran = n.appearance.effects.clone();
@@ -7166,8 +7195,8 @@ fn copy_art_counting(
     made
 }
 
-/// Replace `object` ([`is_whole_object`]) by a group with its id and name of it and `copies` more
-/// below it, as [`copy_leaf`] does for a path: each copy is an object of its own with the mask moved
+/// Replace `object` ([`is_whole_object`]) by a group with its id, name and attributes of it and `copies`
+/// more below it, as [`copy_leaf`] does for a path: each copy is an object of its own with the mask moved
 /// with it. The copies stop where [`copy_art`]'s do, and `object` stays as it is when `room` holds no
 /// copy of it. Returns what they cost, the original included, and how many copies there are.
 fn copy_object(
@@ -7187,6 +7216,7 @@ fn copy_object(
     }
     let mut group = Node::group(object.id, vec![]);
     group.name = object.name.clone();
+    move_attributes(object, &mut group);
     let one = std::mem::replace(object, group);
     if let Some(children) = object.children_mut() {
         children.push(Arc::new(one));
@@ -7216,13 +7246,14 @@ fn room_for(nodes: usize) -> isize {
     isize::try_from(nodes).unwrap_or(isize::MAX)
 }
 
-/// Replace `leaf` (a path or compound path with geometry `path`) by a group of it and `copies`
-/// more below it, each mapped once more by `m` than the last (with `scaling`), as a Transform effect
-/// copies an object. Each copy is an object of its own, so its gradients fit it (a placed gradient
-/// moves with it) rather than spanning every copy, and its strokes and patterns can differ from the
-/// others'. The copies stop where [`crate::distort::transform_within`]'s would, before they pass
-/// `budget` with what each copy's own geometry effects make ([`effects_cost`]), before one's strokes
-/// would scale past [`MAX_STROKE_SCALE`], and where they have no room for their anchors
+/// Replace `leaf` (a path or compound path with geometry `path`) by a group, which has its id, name and
+/// attributes ([`with_attributes`]), of it and `copies` more below it, each mapped once more by `m` than
+/// the last (with `scaling`), as a Transform effect copies an object. Each copy is an object of its own,
+/// so its gradients fit it (a placed gradient moves with it) rather than spanning every copy, and its
+/// strokes and patterns can differ from the others'. The copies stop where
+/// [`crate::distort::transform_within`]'s would, before they pass `budget` with what each copy's own
+/// geometry effects make ([`effects_cost`]), before one's strokes would scale past
+/// [`MAX_STROKE_SCALE`], and where they have no room for their anchors
 /// ([`vectorcraft_doc::live::with_copy_room`]). The original and the copies are without the subpaths
 /// that have no anchors ([`without_empty_subpaths`]). When a copy has more nodes than its anchors
 /// account for (`leaf` or a member of it has an opacity mask), the copies also stop before they add
@@ -7243,6 +7274,7 @@ fn copy_leaf(
 ) -> Budget {
     let mut made = Budget::of(path);
     let (mut drawn, mut shape) = (leaf.clone(), path.clone());
+    drop_attributes(&mut drawn);
     let freed = without_empty_subpaths(&mut drawn);
     crate::distort::drop_empty_subpaths(&mut shape);
     let one = drawn.count_with_masks();
@@ -7302,15 +7334,16 @@ fn copy_leaf(
     placements.reverse();
     let mut g = Node::group(leaf.id, placements);
     g.name = leaf.name.clone();
+    move_attributes(leaf, &mut g);
     *leaf = g;
     made
 }
 
 /// Live-effect plug-in `plugin` (one that paints what it returns) with `params` run on `leaf`, a
 /// path or compound path, as one of its object's effects with reference box `bounds`: `leaf`
-/// becomes a group with its id and name of one object for each piece returned, in order, each with
-/// the piece's geometry and the leaf's appearance with the piece's fills and strokes in place of
-/// its own ([`vectorcraft_plugins::painted::appearance`]), and the piece's opacity, blending mode
+/// becomes a group with its id, name and attributes of one object for each piece returned, in order,
+/// each with the piece's geometry and the leaf's appearance with the piece's fills and strokes in place
+/// of its own ([`vectorcraft_plugins::painted::appearance`]), and the piece's opacity, blending mode
 /// and effects ([`dress_piece`]). The swatches and patterns the pieces
 /// name must be in `doc`, and without one the pieces may name none. Returns what the pieces cost
 /// ([`piece_cost`]); `None` (the leaf stays as it is) when the plug-in fails, the pieces are
@@ -7339,6 +7372,7 @@ fn paint_leaf(
     for p in pieces.iter() {
         let mut one = leaf.clone();
         one.name = None;
+        drop_attributes(&mut one);
         one.appearance = vectorcraft_plugins::painted::appearance(&leaf.appearance, p).into();
         set_geometry(&mut one, p.path.clone(), p.rule);
         // The pieces' own geometry effects keep to what the pieces before them leave of the budget.
@@ -7347,6 +7381,7 @@ fn paint_leaf(
     }
     let mut g = Node::group(leaf.id, children);
     g.name = leaf.name.clone();
+    move_attributes(leaf, &mut g);
     *leaf = g;
     Some(made)
 }
@@ -7608,11 +7643,12 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
         return;
     }
     let Some((path, rule)) = leaf_geometry(leaf) else { return };
-    let original = leaf.clone();
+    let mut original = leaf.clone();
+    drop_attributes(&mut original);
     let ctx = GeomContext::of(&original);
     let bounds = path.bounds().unwrap_or_default();
-    // A path of the leaf's geometry painted by `items` alone, without the leaf's transparency and
-    // object effects (the group keeps them).
+    // A path of the leaf's geometry painted by `items` alone, without the leaf's transparency,
+    // attributes and object effects (the group keeps them).
     let filled = paints_a_fill(&original.appearance.items);
     let piece = |items: Vec<AppearanceItem>| {
         let mut p = original.clone();
@@ -9046,7 +9082,13 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
             continue;
         }
         let mut src = (**c).clone();
-        let freed = if copies > 0 { without_empty_subpaths(&mut src) } else { 0 };
+        let freed = if copies > 0 {
+            // The group that holds the copies has the attributes.
+            drop_attributes(&mut src);
+            without_empty_subpaths(&mut src)
+        } else {
+            0
+        };
         let one = src.count_with_masks();
         // The first copy comes with the group that holds the copies.
         if copies > 0 && room_for(one) >= room.get() + room_for(freed) {
@@ -9124,7 +9166,7 @@ fn copy_placed(n: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc:
         placements.reverse();
         let mut g = Node::group(src.id, placements);
         g.name = src.name.clone();
-        *c = Arc::new(g);
+        *c = Arc::new(with_attributes(g, c));
     }
 }
 

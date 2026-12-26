@@ -56,6 +56,58 @@ fn image_maps_list_the_objects_with_a_url() {
     assert!(s.execute("document.exportForScreens", &json!({"formats": [{"format": "jpg", "imageMap": "client"}]})).is_err());
 }
 
+/// The group that Expand Appearance makes of an ellipse and its copies has the URL, and with the Polygon
+/// shape one area for each outline in it that the image shows: the fill and the stroke of a copy share
+/// one, a clip group has that of its clipping path, and a path one for each subpath. With type in it,
+/// the area of the group is a rectangle.
+#[test]
+fn an_image_map_follows_the_outlines_of_expanded_pieces() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
+
+    let mut s = session();
+    s.execute("shape.ellipse", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+    s.execute("attributes.set", &json!({"url": "https://example.com/round", "imageMap": "polygon"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 30, "copies": 2}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let areas = |s: &mut Session| {
+        let r = s.execute("document.export", &json!({"format": "jpg", "imageMap": "server"})).unwrap();
+        String::from_utf8(b64(&r["linked"][0])).unwrap()
+    };
+    let map = areas(&mut s);
+    assert_eq!(map.matches("poly https://example.com/round ").count(), 2, "{map}");
+    assert!(!map.contains("rect "), "{map}");
+
+    let insert = |s: &mut Session, make: &dyn Fn(&mut Document) -> Node| {
+        s.edit("Insert", |d, _| {
+            let n = make(d);
+            let group = d.layers[0].children().unwrap()[0].id;
+            d.insert(Some(group), 0, n).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    };
+    insert(&mut s, &|d| {
+        // Two squares in one path clip the group.
+        let mut squares = shapes::rectangle(Rect::new(5.0, 20.0, 10.0, 25.0));
+        squares.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 25.0, 25.0)).subpaths);
+        let mut clip = Node::path(d.alloc_id(), squares, Default::default());
+        clip.set_clipping_path(true);
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(clip)]);
+        group.set_clips(true);
+        group
+    });
+    let map = areas(&mut s);
+    assert_eq!(map.matches("poly https://example.com/round ").count(), 4, "{map}");
+
+    insert(&mut s, &|d| {
+        let text = TextObject::point(craft_geom::Point::new(5.0, 35.0), "a", Default::default());
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    });
+    let map = areas(&mut s);
+    assert_eq!((map.matches("rect https://example.com/round ").count(), map.contains("poly ")), (1, false), "{map}");
+}
+
 /// The area of a symbol instance covers its symbol's art, the strokes in it included, as the area of
 /// the same art outside a symbol does. So does the area of a group that holds the instance.
 #[test]
