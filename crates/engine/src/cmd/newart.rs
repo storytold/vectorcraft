@@ -434,6 +434,15 @@ impl NewArt {
         }
     }
 
+    /// Lay the current stroke that is this look's only paint ([`NewArt::plain_stroke`]) on the box of
+    /// the top stroke `n` has now.
+    pub(crate) fn fit_stroke(&self, n: &mut Node) {
+        if self.stroke_shape.is_some() {
+            super::object::snap_if_aligned(n);
+            self.place_swatches(n);
+        }
+    }
+
     /// Give new object `n` (in `d`) this look: its placed gradients land relative to its bounds, and
     /// it links to the style, taking its isolate and knockout too (type keeps its own transparency
     /// unless the look is a graphic style's). A look that no longer matches the style's definition

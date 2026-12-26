@@ -3,6 +3,7 @@ use super::{
     anchor, appearance_owner, bad, brush, check_numbers, find_command, given, given_objects, ids_json, json, name_param, names_param, ok,
     owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
+use crate::cmd::newart::NewArt;
 
 // ---------- brushes ----------
 
@@ -61,17 +62,21 @@ pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "art": art.map(|n| serde_json::to_value(&n).unwrap_or_default()) }))
 }
 
-/// The stroke paint a brush gives paths without one: the current stroke colour, else black.
-pub(crate) fn stroke_paint(s: &Session) -> Paint {
-    if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() }
+/// The stroke a brush gives paths without one: the current stroke, with the shape its swatch gives
+/// it, else black.
+pub(crate) fn brush_stroke(s: &Session) -> NewArt {
+    let paint = if s.paint.stroke.is_none() { Paint::solid(Color::BLACK) } else { s.paint.stroke.clone() };
+    NewArt::plain_stroke(&s.paint, paint, 1.0)
 }
 
-/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes `stroke`).
-pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &Paint) {
+/// Paint paths `ids` of `d` with brush `name` (a path without a stroke takes the one of `stroke`,
+/// fitted to its own box).
+pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: &NewArt) {
     for id in ids {
         let Some(n) = d.node_mut(*id) else { continue };
-        if n.appearance.stroke().is_none_or(|st| st.paint.is_none()) {
-            n.appearance.set_stroke(stroke.clone());
+        let unpainted = n.appearance.stroke().is_none_or(|st| st.paint.is_none());
+        if unpainted {
+            n.appearance.set_stroke(stroke.appearance.stroke_paint());
         }
         if let Some(st) = n.appearance.stroke_mut() {
             if st.width <= 0.0 {
@@ -80,6 +85,9 @@ pub(crate) fn apply_brush(d: &mut Document, ids: &[NodeId], name: &str, stroke: 
             st.brush = Some(name.to_string());
             // The path's own brush settings (Options of Selected Object) go with the brush they set.
             st.clear_brush_options();
+        }
+        if unpainted {
+            stroke.fit_stroke(n);
         }
     }
 }
@@ -91,7 +99,7 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("no brush named `{name}`")));
     }
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    let stroke = stroke_paint(s);
+    let stroke = brush_stroke(s);
     crate::cmd::colorcmds::edit_if_changed(s, "Apply Brush", |before, d| {
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(name));
         apply_brush(d, &ids, &name, &stroke);

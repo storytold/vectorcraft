@@ -38,7 +38,8 @@ fn comparison_bounds_include_brushed_object_stroke() {
     let id = NodeId(point_type(&mut s, "Compare"));
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let paint = Paint::solid(vectorcraft_color::Color::BLACK);
-    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &paint);
+    let stroke = crate::cmd::newart::NewArt::plain(Appearance::basic(Paint::None, paint, 1.0));
+    crate::cmd::brushsym::apply_brush(doc, &[id], "Charcoal", &stroke);
 
     let font = FontChoice { font: "JetBrains Mono".into(), style: None };
     let shown = text_in_font(doc, id, &font, false).unwrap();

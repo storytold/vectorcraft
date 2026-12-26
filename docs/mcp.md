@@ -9907,6 +9907,8 @@ already walks Image Trace. Short agent entry points:
   `brush.objectOptions` and `object.expandBrush` change paths, compound paths and compound shapes. An object in a
   compound path or compound shape, at any depth, stands for the outermost compound it is in, whose stroke is the one
   drawn. For `brush.apply`, `brush.remove` and `brush.objectOptions`, the reply’s `ids` name that compound.
+  An object without a painted stroke takes the current stroke from `brush.apply`, a gradient swatch fitted to its own
+  box, or black when the current stroke is none.
   For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
   returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces

@@ -516,6 +516,39 @@ fn a_script_gives_a_path_the_shape_of_the_current_stroke_swatch() {
     assert_glows(&paint_of(&s, id, false), Point::new(150.0, 150.0), 50.0 + weight / 2.0, "stroked");
 }
 
+/// Applies a brush with `command` to a rectangle without a painted stroke and to one without a stroke
+/// item, with the swatch "Glow" as the current stroke, and checks the stroke that each one gets.
+fn assert_brush_gives_the_stroke_swatch(command: &str, params: Value) {
+    let mut s = glow();
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let ids = [rect(&mut s, 100.0, 100.0, 100.0), rect(&mut s, 400.0, 100.0, 100.0)];
+    s.edit("Remove stroke", |d, _| {
+        d.node_mut(ids[1]).unwrap().appearance.items.retain(|item| matches!(item, AppearanceItem::Fill(_)));
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "select.none", json!({}));
+    run(&mut s, "paint.setStroke", json!({"swatch": "Glow"}));
+    let mut p = params;
+    p["ids"] = json!([ids[0].0, ids[1].0]);
+    run(&mut s, command, p);
+    for (id, x) in [(ids[0], 150.0), (ids[1], 450.0)] {
+        let stroke = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+        assert!(stroke.brush.is_some() && stroke.width > 0.0, "{command}: {stroke:?}");
+        assert_glows(&stroke.paint, Point::new(x, 150.0), 50.0 + stroke.width / 2.0, command);
+    }
+}
+
+#[test]
+fn applying_a_brush_gives_a_path_without_a_stroke_the_shape_of_the_current_swatch() {
+    assert_brush_gives_the_stroke_swatch("brush.apply", json!({"name": "Charcoal"}));
+}
+
+#[test]
+fn applying_a_library_brush_gives_a_path_without_a_stroke_the_shape_of_the_current_swatch() {
+    assert_brush_gives_the_stroke_swatch("brush.addFromLibrary", json!({"library": "energy-beams", "name": "Laser Bolt", "apply": true}));
+}
+
 /// Two strokes of the Blob Brush with the same swatch merge, and the gradient fits the whole shape.
 #[test]
 fn blob_brush_strokes_of_the_current_swatch_merge() {

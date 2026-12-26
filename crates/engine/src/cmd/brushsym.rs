@@ -45,7 +45,7 @@ mod variants;
 
 pub(crate) use variants::{derive_variants, drop_unused_variants, refresh_symbol_variants};
 
-pub(crate) use brushes::{apply_brush, frame_marker, referenced_brush_names, stroke_paint};
+pub(crate) use brushes::{apply_brush, brush_stroke, frame_marker, referenced_brush_names};
 use brushes::{
     brush_apply, brush_delete, brush_duplicate, brush_freehand, brush_get, brush_list, brush_move, brush_new, brush_object_options, brush_options,
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
@@ -111,7 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Brush",
             [],
             None,
-            "{name, ids?|id?} apply a brush to the strokes of the selected paths, compound paths and compound shapes (adds a stroke if missing) and make it current; an object in a compound path or compound shape stands for the outermost compound it is in, which draws the stroke; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
+            "{name, ids?|id?} apply a brush to the strokes of the selected paths, compound paths and compound shapes (one without a painted stroke takes the current stroke, a gradient swatch fitted to its own box, or black when the current stroke is none) and make it current; an object in a compound path or compound shape stands for the outermost compound it is in, which draws the stroke; the brush settings of each path's top stroke (brush.objectOptions) are cleared, and clearing them is one undo step; when the brush is already current and applying it leaves every path as it was (its top stroke already has the brush, paint, a width above 0 and no settings of its own), nothing changes and no undo step is recorded → {ids}",
             has_doc,
             brush_apply
         ),
