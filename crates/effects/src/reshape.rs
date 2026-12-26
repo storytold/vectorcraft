@@ -7906,12 +7906,15 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let it = one.items.pop().unwrap_or(it);
             let stage = vectorcraft_plugins::deferred::Stage { object: ctx.seed, effect: at, item: Some(i) };
             let paints = vectorcraft_plugins::effect::Paints { appearance: Some(&original.appearance), item: Some(i), at: Some(stage) };
-            // The effects after the plug-in measure what it makes of the whole path. The plug-in is left
-            // out for the piece when it would be for the whole path.
+            // The plug-in is left out for the piece when it would be for the whole path. The effects after
+            // it measure what it makes of the whole path.
             let later = rest.iter().any(|e| e.visible && is_geometry(&e.id));
-            let whole = whole.filter(|_| later).map(|(path, _)| {
+            let measured = |path: &PathData| {
                 let ctx = GeomContext { doc, stage: Some(stage), ..ctx.item(item) };
-                let made = measure_whole(&fx[at], &params, std::slice::from_ref(&path), (tb, room), &ctx, false);
+                measure_whole(&fx[at], &params, std::slice::from_ref(path), (tb, room), &ctx, false)
+            };
+            let whole = whole.map(|(path, _)| {
+                let made = measured(&path);
                 (path, made)
             });
             let left_out = matches!(whole, Some((_, None)));
@@ -7955,8 +7958,12 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             let (group, made) = if let Some(built) = built {
                 built
             } else {
-                // Pieces refused only for want of a document are left to the evaluation that has one.
-                if doc.is_some() || !vectorcraft_plugins::effect::needs_document(plugin, &params, &g, tb, rule, paints) {
+                // Pieces refused only for want of a document, for the piece's path or the whole one, are left to the
+                // evaluation that has one.
+                let needs_document = |path: &PathData| vectorcraft_plugins::effect::needs_document(plugin, &params, path, tb, rule, paints);
+                let given = || whole.iter().map(|(path, _)| path).chain([&g]);
+                let waits = doc.is_none() && given().any(needs_document) && given().all(|path| needs_document(path) || measured(path).is_some());
+                if !waits {
                     crate::note_incomplete_effect();
                 }
                 if !charged && !vectorcraft_doc::live::reserve_placement_work(|| compound_members(&g)) {
@@ -7969,8 +7976,11 @@ fn transform_item_leaf(leaf: &mut Node, max: Budget, used: &mut Budget, doc: Opt
             };
             *used = used.plus(made);
             let mut p = Node::group(leaf.id, group);
-            let whole =
-                whole.map(|(path, made)| WholePath { paths: made.filter(|_| took).unwrap_or_else(|| vec![path]), places: None, effects: rest });
+            let whole = whole.filter(|_| later).map(|(path, made)| WholePath {
+                paths: made.filter(|_| took).unwrap_or_else(|| vec![path]),
+                places: None,
+                effects: rest,
+            });
             transform_piece(&mut p, (ctx.seed, i, &kept), (crate::raster::held_back(before), whole), true, limit, used, doc);
             pieces.push(Arc::new(p));
             continue;

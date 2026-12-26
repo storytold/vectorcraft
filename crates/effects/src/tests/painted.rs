@@ -62,14 +62,21 @@ fn the_fill_of_closed_subpaths_goes_by_those_of_a_painted_piece() {
     assert_eq!(fills, [square.subpaths]);
 }
 
-/// The fill of the closed square 0..20 of a path that reaches from 0 to 60, turned half round after a
-/// painted effect `id`, which returns what `returned` makes of the whole path and of the square.
+/// [`after_painted`] with a Transform effect that turns the fill half round.
 fn turned_after_painted(id: &str, returned: impl Fn(&PathData, bool) -> String) -> Rect {
+    after_painted(id, returned, &[Effect { id: "distort.transform".into(), params: json!({"rotate": 180}), visible: true }])
+}
+
+/// The fill of the closed square 0..20 of a path that reaches from 0 to 60, with the effects `later` after a
+/// painted effect `id`, which returns what `returned` makes of the whole path and of the square.
+fn after_painted(id: &str, returned: impl Fn(&PathData, bool) -> String, later: &[Effect]) -> Rect {
     let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
     let mut open = shapes::rectangle(Rect::new(40.25, 0.0, 60.0, 20.0));
     open.subpaths[0].closed = false;
     let path = PathData::new(open.subpaths.iter().chain(&square.subpaths).cloned().collect());
-    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Test {id}","version":"1","kind":"effect","api":3,"paintOutput":true,"appearanceOutput":true,"params":{{}}}}"#
+    );
     // What the effect is given holds this number only when it is the whole path.
     let module = tpl::when_given_else(&manifest, tpl::Given::Input, "40.25", &returned(&path, true), &returned(&square, false));
     vectorcraft_plugins::registry::install_bytes(&wat::parse_str(module).unwrap()).unwrap();
@@ -78,7 +85,7 @@ fn turned_after_painted(id: &str, returned: impl Fn(&PathData, bool) -> String) 
     let row = n.appearance.items[0].effects_mut();
     row.push(fx(vectorcraft_doc::open_fills::CLOSED_PARTS, json!(null)));
     row.push(fx(&format!("plugin.{id}"), json!({})));
-    row.push(fx("distort.transform", json!({"rotate": 180})));
+    row.extend(later.iter().cloned());
     let art = reshape(None, &n, None);
     vectorcraft_plugins::registry::remove(id);
     art.expect("the art of the path").geometric_bounds().unwrap()
@@ -107,6 +114,34 @@ fn the_effects_after_a_painted_one_measure_the_whole_path() {
     let far = |path: &PathData, whole: bool, fails: bool| if whole == fails { refused() } else { object(path, moved.clone()) };
     near(turned_after_painted("test.effects.parts.square", |path, whole| far(path, whole, false)), turned, "it fails on the closed subpath");
     near(turned_after_painted("test.effects.parts.whole", |path, whole| far(path, whole, true)), turned, "it fails on the whole path");
+    // So is one with no effect after it.
+    let last = |id: &str, fails: Option<bool>| {
+        after_painted(id, |path, whole| if fails == Some(whole) { refused() } else { object(path, moved.clone()) }, &[])
+    };
+    near(last("test.effects.parts.last", None), Rect::new(100.0, 0.0, 120.0, 20.0), "the last effect");
+    let square = Rect::new(0.0, 0.0, 20.0, 20.0);
+    near(last("test.effects.parts.lastsquare", Some(false)), square, "the last effect fails on the closed subpath");
+    near(last("test.effects.parts.lastwhole", Some(true)), square, "the last effect fails on the whole path");
+}
+
+/// Without a document, a painted effect that names a swatch for the whole path alone is left to the
+/// evaluation that has one, and one that fails on the whole path or on the closed subpath is incomplete.
+#[test]
+fn a_painted_effect_that_names_a_swatch_for_the_whole_path_waits_for_the_document() {
+    let mut named = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    named["swatch"] = json!("Ink");
+    let plain = json!({"objects": [{"path": square_at(0.0)}]});
+    let swatch = json!({"objects": [{"path": square_at(100.0), "fills": [named]}]});
+    let refused = json!({"objects": "none"});
+    let square = Ok(Rect::new(0.0, 0.0, 20.0, 20.0));
+    for (id, on_whole, on_square, want) in [
+        ("test.effects.parts.swatch", &swatch, &plain, square),
+        ("test.effects.parts.refused", &refused, &plain, Err(crate::IncompleteEffect)),
+        ("test.effects.parts.swatchrefused", &swatch, &refused, Err(crate::IncompleteEffect)),
+    ] {
+        let returned = |_: &PathData, whole: bool| if whole { on_whole } else { on_square }.to_string();
+        assert_eq!(crate::try_whole_effects(|| after_painted(id, returned, &[])), want, "{id}");
+    }
 }
 
 /// The painting plug-in of a compound shape in a group with an effect gives a Pathfinder operation the

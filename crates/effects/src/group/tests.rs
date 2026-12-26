@@ -8474,15 +8474,13 @@ fn a_hidden_member_does_not_move_the_fill_of_a_layer() {
         let mut d = Document::new(800.0, 200.0);
         d.setup.dont_fill_open_paths = on;
         let drawn = evaluate_container(Some(&d), &d.with_open_fills_hidden_in(&layer)).unwrap();
-        let mut left = f64::MAX;
+        let mut lefts = vec![];
         drawn.walk(&mut |n| {
-            if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red)
-                && let Some(b) = n.geometric_bounds()
-            {
-                left = left.min(b.x0);
+            if n.appearance.items.iter().any(|i| i.is_fill() && *i.paint() == red) {
+                lefts.extend(n.geometric_bounds().map(|b| b.x0));
             }
         });
-        left
+        lefts.into_iter().reduce(f64::min).unwrap_or_else(|| panic!("setting {on}: nothing has the fill"))
     };
     let (whole, closed) = (square_fill(false), square_fill(true));
     assert!((whole - closed).abs() < 1e-6, "the fill starts at {closed}, and at {whole} with the setting off");

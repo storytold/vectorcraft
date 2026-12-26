@@ -81,9 +81,12 @@ fn symbol_thumbnail_keys_follow_dont_fill_open_paths() {
     let art = Node::group(off.alloc_id(), vec![]);
     off.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art: Arc::new(art), dynamic: false });
     let mut on = off.clone();
-    assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
-    on.setup.dont_fill_open_paths = true;
-    assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    // The keys hold the active color settings, which another test can change.
+    vectorcraft_color::cms::with_active(vectorcraft_color::cms::active(), || {
+        assert_eq!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+        on.setup.dont_fill_open_paths = true;
+        assert_ne!(Thumbs::of(&off).key("Plain"), Thumbs::of(&on).key("Plain"));
+    });
 }
 
 /// A symbol with a nested symbol replaced for one instance is not listed, and has a picture key for
