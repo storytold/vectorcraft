@@ -19,10 +19,11 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Solid fills and strokes, dash patterns | solid paints and dash arrays. Caps stay butt and joins stay miter: the file stores a miter-like number and a 4-byte tail, and neither is a confirmed cap or join |
 | Arrowheads (`ArrowPath` kinds 1 and 5) at either end of a stroke | custom arrowheads in the color of the stroke. The line keeps its full length, and the head's own origin sits on the end of the line. One unit of the art is drawn 4 line widths long, which is an estimate, so a warning says that the size can differ a little |
 | Linear gradients (`TaperedFillX` with a stop list) and radial gradients (`RadialFillX`) | linear and radial gradients, when a shown object uses them |
+| Tile fills (`TileFill`) | pattern fills, with a pattern swatch for each tile. The tile is the box of the art's outlines without the width of its strokes. Its lower left corner goes to the origin, then the fill's scale, turn, offset and transform apply. Where the art leaves the tile empty, the shape is clear |
 | Text blocks (`TextColumn`, `TextInPath`) | text, best effort: string, font name, size, box, orientation, scale and colour |
 | Text on a path (`TFOnPath`) | type on a path, from the start of the path its property `0x13D1` names, with the same text attributes. The path is taken through the text's own transform |
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
-| Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images and gradients stay gradients. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
+| Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
 | Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
@@ -37,7 +38,14 @@ A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) a
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
 Placed images are left out when the drawing only links to them, when they have no size, or when
 they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
-its own fill. Placed Flash movies (`SwfImport`) are left out. Tile fills are left unfilled. Pattern
+its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
+warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
+it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
+than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
+shape with a transform of its own or in a group or symbol with one, opens with a warning (see Provenance). So does one with text in
+it, whose size comes from the text's frame. Text on a path that has no usable path and no stored
+place is left out of a tile, with a warning. Art left out of a tile does not change a blend or a
+perspective envelope around a shape filled with it. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial, with the
@@ -66,11 +74,10 @@ glows and other filters are not applied. Guides are not drawn.
 In a perspective envelope, strokes keep one width, and the steps of a blend are spaced evenly
 between its projected objects. A blend opens without its steps when a part of an object was left
 out or has nothing to draw, or when its two objects hold envelopes that cut curves in pieces. A clip group is
-measured by its clipping path. A path that reaches too far outside the envelope to be projected is
+measured by its clipping path, also when nothing is left in it and there is other art in the
+envelope. A path that reaches too far outside the envelope to be projected is
 left out whole, also when a clipping path would hide that part. A radial gradient is drawn in circles,
-also when the envelope stretches or slants it. Text whose path cannot be read, and
-that has no stored position, is placed at the top left of the first page. A clip group that holds it still
-clips it there. A content fill does not: text of a drawn fill shows there whole. A fill or stroke of the envelope
+also when the envelope stretches or slants it. A fill or stroke of the envelope
 itself is not drawn. When some of the art was left out, has nothing to draw, or is text on a path or
 without a stored size, the art can be too large. An envelope with bent sides, or with more than four
 nodes, is drawn from its four corners. Art stays as it was drawn when its box has no area, or when
@@ -83,7 +90,10 @@ the left of its direction. Several lines of text on one path are joined into one
 warning. The path itself is not drawn. When the record names no path, names a shape that is not a
 plain path, or names a path with no length, the text is placed at the frame the record stores,
 and a missing left or top counts as 0. A record with neither a left nor a top is placed at the
-top left of the first page. Both cases give a warning.
+top left of the first page. Both cases give a warning. A clip group in a perspective envelope or a
+content fill still clips the text it holds there. Text that goes to the top left of the page is
+not part of a content fill that holds it: a shape filled with nothing else keeps its own fill, and
+the text is left out. When the fill is drawn, the shape does not clip that text.
 `PathTextLineInfo`, stored for text on a path, is skipped by its row count, 6 bytes and 8 for each
 row, in every version. The files that were checked all store five rows, 46 bytes.
 A file whose layers cannot be found opens with empty pages and a warning.
@@ -199,6 +209,14 @@ checked by inspecting existing files locally. All fixtures checked into this rep
   repeat the paths of the first and the last object, with the same boxes and paint. Version 8 drawings
   with `NewBlend` records open. No version 8 file with a `MultiBlend` and no MX file with a blend was
   available to check.
+* **Tile fills.** The size of the record, its fields and the place of the tile come from inspecting real
+  drawings of versions 3 to 11 that are not in this repository. The two numbers after the art were 0 in all
+  of them; another value gives a warning. The counterclockwise turn rests on one drawing, whose
+  preview picture supports it but is too coarse to prove it. The offset rests on one other drawing.
+  No drawing had both on a shown object, so applying the turn before the offset is this reader's
+  choice. In the version 8 to 11 drawings no shown object with a tile fill had a transform of its
+  own or was in a transformed group. This reader applies the transforms of the groups to the tile and
+  leaves out the shape's own. Both cases give a warning.
 * **Arrowheads.** The reference gives the size of `ArrowPath` and does not say how its art is
   placed. That comes from real drawings: the art points along +x and its 0, 0 is the end of the
   line. The line ends that could be measured put one unit of art at 3.5 to 4 line widths. Kinds 1

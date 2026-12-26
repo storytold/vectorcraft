@@ -1,7 +1,7 @@
 //! Art in a perspective envelope. The drawing stores the art as it was before, and the four points
-//! that the corners of its box go to. Paths are drawn through that projection. A gradient, a text
-//! or an image has no perspective of its own here, so it takes the slant and size the projection
-//! has at one point.
+//! that the corners of its box go to. Paths are drawn through that projection. A gradient, a tile
+//! fill, a text or an image has no perspective of its own here, so it takes the slant and size the
+//! projection has at one point.
 
 use std::collections::BTreeSet;
 use std::slice::from_ref;
@@ -116,8 +116,10 @@ impl Projection {
     }
 }
 
-/// The box around the outlines of `items`, without their stroke widths. A clip group counts as its
-/// clipping path, and text without a box of its own does not count.
+/// The box around the outlines of `items`, painted or not, without their stroke widths. Text without
+/// a box of its own does not count. A clip group counts as its clipping path, also when nothing is
+/// left in it. The drawing may have had art there that is not imported, and without the path the
+/// rest would be drawn too large.
 pub(crate) fn art_box(items: &[Item]) -> Option<Rect> {
     let boxes = items.iter().filter_map(|item| match item {
         Item::Group(kids) => art_box(kids),
@@ -414,7 +416,10 @@ impl<'a> Bend<'a> {
             return fill;
         }
         if !self.map.is_flat() {
-            self.notes.insert(ROUGH_GRADIENT);
+            self.notes.insert(match fill {
+                Fill::Tile { .. } => "tile fills in perspective were slanted and scaled, without their perspective",
+                _ => ROUGH_GRADIENT,
+            });
         }
         let (Some(before), Some(after)) = (outline_bounds(from, Affine::IDENTITY), outline_bounds(to, Affine::IDENTITY)) else { return fill };
         let Some(near) = self.map.near(self.map.inside(before.center())) else { return fill };
@@ -441,6 +446,15 @@ impl<'a> Bend<'a> {
                     if share.is_finite() { share } else { 0.5 }
                 };
                 Fill::Radial { cx: share(center.x - after.x0, after.width()), cy: share(center.y - after.y0, after.height()), stops }
+            }
+            Fill::Tile { tile, xf } => {
+                let xf = (near * Affine::new(xf)).as_coeffs();
+                if tile.has_size(xf) {
+                    Fill::Tile { tile, xf }
+                } else {
+                    self.notes.insert("tile fills were left unfilled");
+                    Fill::None
+                }
             }
             Fill::None | Fill::Solid(_) => fill,
         }
@@ -476,7 +490,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::model::{Rgba, Stop, Stroke, TextRun};
+    use crate::model::{Rgba, Stop, Stroke, TextRun, Tile};
     use crate::records::IDENTITY;
 
     const BOX: Rect = Rect::new(10.0, 20.0, 50.0, 40.0);
@@ -800,6 +814,42 @@ mod tests {
         let [Item::Path(a), _] = items.as_slice() else { panic!("{items:?}") };
         let Fill::Linear { start, end, .. } = &a.fill else { panic!("{:?}", a.fill) };
         assert!(start[0] < end[0], "the first color stays on the left: {start:?} {end:?}");
+    }
+
+    #[test]
+    fn tile_fills_take_the_slant_at_the_center_of_their_shape() {
+        let tile = Arc::new(Tile { items: vec![Item::Path(square(0.0, 0.0, 10.0))], bounds: [0.0, 0.0, 10.0, 10.0] });
+        let with = |xf| Item::Path(Path { fill: Fill::Tile { tile: Arc::clone(&tile), xf }, ..square(20.0, 20.0, 20.0) });
+        let xf = [0.5, 0.0, 0.0, 0.5, 30.0, 30.0];
+        let made = |items: &[Item]| {
+            let [Item::Path(Path { fill: Fill::Tile { tile: shared, xf }, .. })] = items else { panic!("{items:?}") };
+            assert!(Arc::ptr_eq(shared, &tile), "the art of the tile stays as it is");
+            *xf
+        };
+        // A quarter turn to the left, twice as large.
+        let turned = Projection::new(BOX, [[40.0, 80.0], [40.0, 0.0], [0.0, 0.0], [0.0, 80.0]]).expect("a rectangle");
+        let (items, notes) = bend(&turned, vec![with(xf)]);
+        let found = made(&items);
+        let wanted = [0.0, -1.0, 1.0, 0.0, 20.0, 40.0];
+        assert_eq!(found.len(), wanted.len());
+        assert!(found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-6), "{found:?}");
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // The tile starts at the center of its shape, and goes where the projection takes that.
+        let (items, notes) = bend(&slanted(), vec![with(xf)]);
+        let [a, b, _, _, x, y] = made(&items);
+        let center = Point::new(30.0, 30.0);
+        assert!(close([x, y], shown(&slanted(), center)), "{x} {y}");
+        let step = shown(&slanted(), center + Vec2::new(1e-4, 0.0));
+        let right = [(step[0] - x) / 1e-4, (step[1] - y) / 1e-4].map(|v| v * 0.5);
+        assert!((a - right[0]).abs() < 1e-3 && (b - right[1]).abs() < 1e-3 && b.abs() > 0.01, "{a} {b} {right:?}");
+        assert_eq!(notes, ["tile fills in perspective were slanted and scaled, without their perspective"]);
+
+        // A ten-thousandth of the size leaves too little of the tile to draw.
+        let small = Projection::flat([1e-4, 0.0, 0.0, 0.0, 1e-4, 0.0]);
+        let (items, notes) = bend(&small, vec![with(xf)]);
+        assert!(matches!(items.as_slice(), [Item::Path(Path { fill: Fill::None, .. })]), "{items:?}");
+        assert_eq!(notes, ["tile fills were left unfilled"]);
     }
 
     /// A radial gradient is drawn in circles that fill the longer side of the shape's box. A stretch or a
