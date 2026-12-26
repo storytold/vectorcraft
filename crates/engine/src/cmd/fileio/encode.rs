@@ -715,10 +715,12 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
         })
         .collect();
     // The changes that instances make to the art of each of these copies.
-    let changed: Vec<Option<&[&SymbolOverride]>> = placed
-        .iter()
-        .map(|(from, _)| entries.iter().find(|(i, _)| src.symbols.get(*i).is_some_and(|s| s.name == *from)).and_then(|(_, c)| *c))
-        .collect();
+    let changes_of: HashMap<&str, Option<&[&SymbolOverride]>> = if placed.is_empty() {
+        HashMap::new()
+    } else {
+        entries.iter().rev().filter_map(|(i, c)| src.symbols.get(*i).map(|s| (s.name.as_str(), *c))).collect()
+    };
+    let changed: Vec<Option<&[&SymbolOverride]>> = placed.iter().map(|(from, _)| changes_of.get(from.as_str()).copied().flatten()).collect();
     let mut entries = entries;
     let mut d = remapped_doc.map_or(Cow::Borrowed(doc), Cow::Owned);
     if let Some(layers) = layers {
