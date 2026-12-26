@@ -305,6 +305,12 @@ fn a_swatch_takes_a_pattern_color() {
     let before = resources(&s);
     for (script, part) in [
         ("var d = app.activeDocument; d.swatches.getByName('Tile').color = new PatternColor();", "PatternColor.pattern must be a Pattern"),
+        // The determinant is 0.1, and the inverse is past the largest number.
+        (
+            "var d = app.activeDocument, c = new PatternColor(); c.pattern = d.patterns.getByName('A'); c.matrix.mValueA = 1e-309; c.matrix.mValueD = 1e308;\
+             d.swatches.getByName('Tile').color = c;",
+            "PatternColor.matrix cannot be undone",
+        ),
         ("var d = app.activeDocument; d.swatches[0].color = d.swatches.getByName('Tile').color;", "is built in"),
         ("var d = app.activeDocument; d.spots.add().color = d.swatches.getByName('Tile').color;", "assigning a PatternColor is not available yet"),
         (

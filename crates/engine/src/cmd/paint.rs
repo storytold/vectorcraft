@@ -1402,14 +1402,15 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             for &(id, a, b) in &ranges {
                 let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
                 let (xf, lb) = (t.xf, t.local_bounds());
-                vectorcraft_text::edit::style_range(&mut t.runs, a, b, |st| {
+                vectorcraft_text::edit::restyle_range(&mut t.runs, a, b, |st| {
                     if fill {
-                        st.fill = place_run_paint(&paint, p, xf, lb);
+                        st.fill = place_run_paint(&keep_pattern_xf(&paint, p, Some(&st.fill)), p, xf, lb);
                     } else {
                         if !paint.is_none() {
                             run_stroke_weight(st);
                         }
-                        st.stroke = place_run_paint(&paint, p, xf, vectorcraft_doc::appearance::stroke_paint_bounds(lb, st.stroke_width));
+                        let around = vectorcraft_doc::appearance::stroke_paint_bounds(lb, st.stroke_width);
+                        st.stroke = place_run_paint(&keep_pattern_xf(&paint, p, Some(&st.stroke)), p, xf, around);
                     }
                 });
                 super::typecmd::refresh_bounds(t);
@@ -1625,7 +1626,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                     run_stroke_weight(&mut r.style);
                 }
                 let (cur, b) = run_paint_mut(r, !fill, lb);
-                *cur = place_run_paint(paint, p, xf, b);
+                *cur = place_run_paint(&keep_pattern_xf(paint, p, Some(&*cur)), p, xf, b);
             }
             return Ok(());
         }
@@ -2273,12 +2274,12 @@ pub(super) fn set_run_stroke(style: &mut CharStyle, paint: Paint) {
 
 /// `paint` as it replaces `old`: a pattern swatch picked over a pattern keeps the placement that
 /// pattern already had, so only the pattern changes (#1970).
-pub(super) fn keep_pattern_xf(paint: &Paint, p: &Value, old: Option<&Paint>) -> Paint {
+pub(super) fn keep_pattern_xf<'a>(paint: &'a Paint, p: &Value, old: Option<&Paint>) -> Cow<'a, Paint> {
     match (paint, old) {
         (Paint::Pattern { pattern, xf }, Some(Paint::Pattern { xf: kept, .. })) if names_swatch(p) && *xf == Affine::IDENTITY => {
-            Paint::Pattern { pattern: pattern.clone(), xf: *kept }
+            Cow::Owned(Paint::Pattern { pattern: pattern.clone(), xf: *kept })
         }
-        _ => paint.clone(),
+        _ => Cow::Borrowed(paint),
     }
 }
 

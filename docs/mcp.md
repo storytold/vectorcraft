@@ -1772,7 +1772,10 @@ goes to the symbol's own coordinates, as in `symbol.instance.setAppearance`, and
 are VectorCraft's own rules. A `pattern` that the document does not have, one next to a `swatch`, a
 `patternMatrix` without a `pattern`, and a matrix that is not six finite numbers or that cannot be undone are errors,
 and nothing changes. `swatch.new` and `swatch.edit` refuse `patternMatrix`, since a swatch holds a pattern without a
-placement. A pattern `swatch` keeps the placement of a pattern paint it replaces.
+placement. A pattern `swatch` keeps the placement of a pattern paint it replaces, also on type (a graph's labels keep it
+until the graph draws them again, as with `patternMatrix`). A swatch that an opened file gave a placement of its own
+uses that one. An object selected in a symbol instance is the exception, as VectorCraft's own rule: a swatch without a
+placement resets the scale and offset of the pattern there, to the symbol's own coordinates, or to the text's for type.
 A color read this way (a fill or stroke color, a swatch's, an artboard's or new type's color, and the other colors
 commands read in these forms) that is given as a hex color with an alpha part (`#rrggbbaa` or `#rgba`, with or without
 the `#`) is an error and changes nothing, as VectorCraft's own rule. So is a color with a component too large to store

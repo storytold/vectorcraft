@@ -423,7 +423,7 @@ fn an_empty_range_and_locked_text_keep_their_paint() {
 
 /// The colors no member takes, each with a part of the error it throws. `d` is the document in
 /// front and `other` another open one.
-const BAD: [(&str, &str); 14] = [
+const BAD: &[(&str, &str)] = &[
     ("c = new SpotColor();", "SpotColor.spot must be a Spot"),
     ("c = new SpotColor(); c.spot = d.swatches.getByName('Ink');", "SpotColor.spot must be a Spot"),
     ("c = new SpotColor(); c.spot = d.spots.getByName('Ink'); c.tint = 101;", "SpotColor.tint must be from 0 to 100"),
@@ -448,7 +448,7 @@ fn bad_colors_on_text_and_defaults_throw_and_change_nothing() {
     let id = NodeId(s.execute("text.create", &json!({"x": 20, "y": 100, "text": "abc", "size": 12})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
     let (before, new_art) = (runs(&s, id), s.new_art());
-    for (color, want) in BAD {
+    for &(color, want) in BAD {
         for target in ["d.textFrames[0].textRange.fillColor", "d.textFrames[0].textRange.strokeColor", "d.defaultFillColor", "d.defaultStrokeColor"] {
             let e = failure(&mut s, &format!("var d = app.activeDocument, other = app.documents[1], c; {color} {target} = c;"));
             assert!(e.contains(want), "{target}: {color} {e}");
@@ -612,6 +612,31 @@ fn keep_same_applies_a_pattern_move_on_sheared_type() {
     let after = &runs(&s, id)[0].style.fill;
     assert_ne!(after, &before);
     assert!(dots_at(after, Affine::new(SHEARED_TYPE), matrix), "{after:?}");
+}
+
+/// A pattern swatch picked for type that has a pattern changes the pattern and not its placement, as on
+/// a path. With `keepSame`, the swatch of the pattern the type has already changes nothing.
+#[test]
+fn a_pattern_swatch_keeps_the_placement_of_the_pattern_on_type() {
+    let (mut s, id) = doc_with("abc");
+    let tile = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap()["id"].clone();
+    s.execute("object.pattern.make", &json!({"ids": [tile], "name": "Bars", "edit": false})).unwrap();
+    for (key, cmd, fill) in [("fill", "paint.setFill", true), ("stroke", "paint.setStroke", false)] {
+        s.execute(cmd, &json!({"ids": [id.0], "pattern": "Dots", "patternMatrix": PLACED})).unwrap();
+        let t = type_of(&s, id);
+        let Paint::Pattern { xf: placed, .. } = side(&t.runs[0], fill).clone() else { panic!("{cmd}: no pattern") };
+        assert_ne!(placed, Affine::IDENTITY);
+
+        s.execute(cmd, &json!({"ids": [id.0], "swatch": "Bars"})).unwrap();
+        assert_eq!(*side(&runs(&s, id)[0], fill), Paint::Pattern { pattern: "Bars".into(), xf: placed }, "{cmd}");
+        s.execute("text.setRangeStyle", &json!({"id": id.0, key: {"swatch": "Dots"}})).unwrap();
+        assert!(dots_at(side(&runs(&s, id)[0], fill), t.xf, PLACED), "text.setRangeStyle {key}");
+
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeWidth": 0})).unwrap();
+        let before = runs(&s, id);
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "keepSame": true, key: {"swatch": "Dots"}})).unwrap();
+        assert_eq!(runs(&s, id), before, "keepSame {key}");
+    }
 }
 
 #[test]

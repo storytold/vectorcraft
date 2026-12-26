@@ -1510,13 +1510,20 @@ impl RunPaint {
                     && placed.contour() == stored.contour()
             }
             (Paint::Pattern { pattern, xf: to }, Paint::Pattern { pattern: stored_pattern, xf: stored }) => {
-                super::gradient::place_run_paint(&self.paint, &self.given, xf, craft_geom::Rect::ZERO) == *now
+                self.placed_over(now, xf, craft_geom::Rect::ZERO) == *now
                     || (pattern == stored_pattern
                         && super::paint::names_pattern(&self.given)
                         && super::gradient::same_placement(xf, *stored, *to, xf * *stored))
             }
             _ => self.paint == *now,
         }
+    }
+
+    /// This paint as it replaces `now` on characters whose paint fits `bounds`, in the text space `xf`
+    /// maps from. A pattern swatch keeps the placement of a pattern it replaces.
+    fn placed_over(&self, now: &Paint, xf: Affine, bounds: craft_geom::Rect) -> Paint {
+        let paint = super::paint::keep_pattern_xf(&self.paint, &self.given, Some(now));
+        super::gradient::place_run_paint(&paint, &self.given, xf, bounds)
     }
 }
 
@@ -1576,7 +1583,7 @@ impl RunPaints {
             if let Some(f) = &self.fill
                 && !(self.keep_same && f.matches(&st.fill, xf, bounds))
             {
-                st.fill = super::gradient::place_run_paint(&f.paint, &f.given, xf, bounds);
+                st.fill = f.placed_over(&st.fill, xf, bounds);
             }
             if let Some(f) = &self.stroke {
                 let around = vectorcraft_doc::appearance::stroke_paint_bounds(bounds, st.stroke_width);
@@ -1584,7 +1591,7 @@ impl RunPaints {
                     let width = if !f.paint.is_none() && !weight_given && st.stroke_width == 0.0 { 1.0 } else { st.stroke_width };
                     let around = vectorcraft_doc::appearance::stroke_paint_bounds(bounds, width);
                     st.stroke_width = width;
-                    st.stroke = super::gradient::place_run_paint(&f.paint, &f.given, xf, around);
+                    st.stroke = f.placed_over(&st.stroke, xf, around);
                 }
             }
         });
