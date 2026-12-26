@@ -491,6 +491,29 @@ fn a_plain_group_leaves_the_image_of_a_member_in_the_exports() {
     assert_eq!(places, image_places(&flat(false)));
 }
 
+/// The copies that a member's Transform effect moves share one image when the group's effects give them
+/// the same shape.
+#[test]
+fn copies_of_a_members_image_with_one_shape_share_it_in_the_exports() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut member = turned_image(&mut d);
+    member.appearance.effects[1] = effect("distort.transform", json!({"moveV": 50, "copies": 2}));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    group.appearance.effects = vec![offset_path()];
+    add(&mut d, group);
+
+    let flat = assert_exports_match_canvas("a copied member", &d);
+    assert_eq!(image_places(&flat).len(), 3);
+    let mut keys = std::collections::HashSet::new();
+    flat.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            keys.insert(im.key.clone());
+        }
+    });
+    // The two moved copies share one. The original, which no Transform effect moves, has its own.
+    assert_eq!(keys.len(), 2);
+}
+
 /// A group in a symbol keeps its effects, fills and members in the art for PDF and SVG: each instance
 /// applies the effects at its own size, and its overrides name the members by their place.
 #[test]
@@ -682,27 +705,4 @@ fn pdf_keeps_the_glyph_clip_with_raster_effects_on_the_types_own_paint() {
         let imported = vectorcraft_pdf::import(&pdf).unwrap();
         assert!(mean_diff(&render(&d), &render(&imported)) < 0.02, "stroke {stroke}, layer {layer}");
     }
-}
-
-/// The copies that a member's Transform effect moves share one image when the group's effects give them
-/// the same shape.
-#[test]
-fn copies_of_a_members_image_with_one_shape_share_it_in_the_exports() {
-    let mut d = Document::new(200.0, 200.0);
-    let mut member = turned_image(&mut d);
-    member.appearance.effects[1] = effect("distort.transform", json!({"moveV": 50, "copies": 2}));
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
-    group.appearance.effects = vec![offset_path()];
-    add(&mut d, group);
-
-    let flat = assert_exports_match_canvas("a copied member", &d);
-    assert_eq!(image_places(&flat).len(), 3);
-    let mut keys = std::collections::HashSet::new();
-    flat.walk(|n| {
-        if let NodeKind::Image(im) = &n.kind {
-            keys.insert(im.key.clone());
-        }
-    });
-    // The two moved copies share one. The original, which no Transform effect moves, has its own.
-    assert_eq!(keys.len(), 2);
 }

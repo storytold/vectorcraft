@@ -2865,6 +2865,27 @@ fn groups_evaluated_before_raster_effects_have_limits_of_their_own() {
     restore_nested((0, 0));
 }
 
+/// A group whose second distorted Repeater does not fit is not evaluated before the raster effects of
+/// an export, which warns of it, and what the first one took stays charged for the groups after it.
+#[test]
+fn a_group_refused_before_raster_effects_keeps_its_repeater_work_charged() {
+    let group = |repeaters: &[u64]| {
+        let mut g = Node::group(NodeId(900), repeaters.iter().map(|id| Arc::new(distorted_repeater(*id))).collect());
+        g.appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+        g
+    };
+    let (one, two) = (group(&[901]), group(&[901, 911]));
+    let cost = repeater_cost(&doc_with(one.clone()), &one);
+    assert!(cost > 1);
+
+    let limit = cost + cost / 2;
+    let (d, lost) = (doc_with(two.clone()), group_effects_left_out());
+    let (art, left) = with_repeater_allowance(limit, || (drawn_container_before_raster(&d, &two), REPEATER_LEFT.get().unwrap()));
+    assert!(art.is_none(), "only one of the Repeaters fits");
+    assert!(left < limit, "{left} of {limit} left");
+    assert_eq!(group_effects_left_out() - lost, 1);
+}
+
 /// A group whose geometry effects draw its members is evaluated before the raster effects of an export,
 /// but not with a 3D effect or Vector Halftone.
 #[test]

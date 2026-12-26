@@ -356,14 +356,15 @@ pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without
 /// Warning when baking left out the geometry and Pathfinder effects of a group or layer around a
 /// distorted Repeater ([`group_effects_left_out`]) and no writer finds that Repeater live, as when
 /// flattening has drawn it.
-pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer with a fill or stroke of its own can be missing, and \
-     such a compound shape can be a group of its objects, because the distorted Repeaters in it generate too many objects";
+pub const GROUP_EFFECTS_LEFT_OUT: &str = "geometry and Pathfinder effects of a group or layer can be missing, and a compound shape can be a group \
+     of its objects, because the distorted Repeaters in it generate too many objects";
 
 /// How many groups and layers this thread has baked so far without geometry or Pathfinder effects of
 /// their own, or as a plain group in the case of a compound shape, because the distorted Repeaters in
 /// them did not fit in what one export may generate. An export compares the count before and after
 /// it bakes ([`GROUP_EFFECTS_LEFT_OUT`]). Hidden ones are not counted, and neither is one without a
-/// fill or stroke of its own, which keeps its effects.
+/// fill or stroke of its own, which keeps its effects. A group or layer that
+/// [`drawn_container_before_raster`] refuses is counted too: the images of its members miss its effects.
 pub fn group_effects_left_out() -> u64 {
     GROUP_EFFECTS_LOST.with(std::cell::Cell::get)
 }
@@ -1632,14 +1633,17 @@ pub fn drawn_container_before_raster(d: &Document, n: &Node) -> Option<Node> {
         return crop_marks_art(n);
     }
     let _place = AtPlace::enter(n);
-    let (left, nested, counting) = (REPEATER_LEFT.get(), nested_counts(), COUNTING.replace(true));
-    let evaluated = || evaluated_container(d, n, true).ok().flatten();
+    let counting = COUNTING.replace(true);
+    // The work done for a refused group stays charged, which bounds the work for all of them.
+    let evaluated = || match evaluated_container(d, n, true) {
+        Ok(art) => art,
+        Err(RepeaterRefused) => {
+            GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
+            None
+        }
+    };
     let art = baked_with_lobes(|| crate::drawing_three_d_members(false, evaluated));
     COUNTING.set(counting);
-    if art.is_none() {
-        REPEATER_LEFT.set(left);
-        restore_nested(nested);
-    }
     art
 }
 
