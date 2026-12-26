@@ -748,7 +748,8 @@ fn a_glyph_of_an_actual_text_span_filled_again_on_its_own_is_an_outline() {
         let again = format!("{between} 1 0 0 rg 0 1 0 RG {PLACE} 2 Tr (i) Tj");
         let content = format!("BT /Span << /ActualText (one) >> BDC {PLACE} 2 Tr (i) Tj {again} EMC 0 Tr ET");
         let d = with_states("/S << /BM /Screen >>", &content);
-        assert_eq!(type_looks(&d), [("one".to_string(), 1.0, (true, true), vec![])], "{content}");
+        let want: TypeLook = ("one".to_string(), 1.0, (true, true), vec![]);
+        assert_eq!(type_looks(&d), [want], "{content}");
         let (mut colors, mut blended) = (vec![], false);
         d.walk(|n| {
             blended |= n.blend == blend && !matches!(n.kind, NodeKind::Text(_));
@@ -796,7 +797,7 @@ fn a_stroke_unlike_the_one_on_the_text_of_its_actual_text_span_is_an_outline() {
 #[test]
 fn an_outlined_stroke_overlapped_by_a_later_glyph_keeps_the_line_in_paint_order() {
     let (yellow, black, red) = (Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
-    let kept = vec![("iii".to_string(), 1.0, (true, true), vec![])];
+    let kept: Vec<TypeLook> = vec![("iii".to_string(), 1.0, (true, true), vec![])];
     for (x, types, want) in [(46, vec![], vec![yellow, black, yellow, red, yellow, black]), (70, kept, vec![red])] {
         let strokes = format!("2 Tr 1 0 0 1 20 80 Tm (i) Tj 1 0 0 RG 1 0 0 1 40 80 Tm (i) Tj 0 0 0 RG 1 0 0 1 {x} 80 Tm (i) Tj");
         let content = format!("1 1 0 rg BT /F1 48 Tf /Span << /ActualText (iii) >> BDC {strokes} EMC 0 Tr ET");

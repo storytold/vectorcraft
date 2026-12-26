@@ -157,13 +157,16 @@ impl ActualText {
         }
     }
 
-    /// The glyph just placed fills at `place`, and is the `owner` of the last part of the replacement
-    /// if it took it. A glyph on a line after that part's is not drawn by its text.
+    /// Record a fill at `place` for the last part of the replacement. `owner` says whether this glyph
+    /// took the part. Later fills at the same place inherit ownership within the same part's group.
+    /// A glyph on a line after that part's line is drawn without its text.
     fn filled(&mut self, place: Place, owner: bool) {
         if self.fills < MAX_SPAN_FILLS && !self.last.is_empty() && !self.continued {
             self.fills += 1;
             self.filled_at.insert((place.0, place.2));
-            self.unstroked.entry(place).or_default().push_back(FilledGlyph { part: self.last.clone(), owner });
+            let fills = self.unstroked.entry(place).or_default();
+            let owner = owner || fills.back().is_some_and(|fill| fill.part == self.last && fill.owner);
+            fills.push_back(FilledGlyph { part: self.last.clone(), owner });
         }
     }
 
@@ -188,7 +191,8 @@ impl ActualText {
 
     /// What a stroke over the last glyph filled at `place`, whose line is open yet
     /// ([`Builder::hold_stroke`]), is drawn by. The type draws one stroke over all the text of a part:
-    /// the first one over the glyph that took it, also where another glyph was filled there after it.
+    /// the first one over the glyph that took it, including where another glyph was filled there
+    /// after it. That stroke consumes the group of fills for that part at `place`.
     /// A stroke over another glyph of the part in the same `style` is drawn by it too. So is one that
     /// repeats the last one at `place` and changes nothing there: it is `opaque`, or in the same text
     /// `object`, whose later glyphs replace the earlier ones. Every other stroke is an outline, and so
@@ -201,14 +205,15 @@ impl ActualText {
         let shown = |drawn: bool| if drawn || blank { StrokeOver::Fill } else { StrokeOver::Apart };
         // Each fill there is stroked already.
         let Some(fill) = fills.pop_back() else { return shown(repeats) };
-        let owner = fill.owner || fills.iter().any(|f| f.owner && f.part == fill.part);
-        if owner {
-            fills.retain(|f| f.part != fill.part);
+        if fill.owner {
+            while fills.back().is_some_and(|again| again.part == fill.part) {
+                fills.pop_back();
+            }
         }
         match self.stroked.get(&fill.part.start).copied() {
             Some(None) => shown(false),
-            Some(Some(on_type)) if !owner => shown(if last.is_some() { repeats } else { on_type == style }),
-            None if !owner => {
+            Some(Some(on_type)) if !fill.owner => shown(if last.is_some() { repeats } else { on_type == style }),
+            None if !fill.owner => {
                 if !blank {
                     self.stroked.insert(fill.part.start, None);
                 }
@@ -313,7 +318,7 @@ struct SpanStroke {
 struct FilledGlyph {
     /// The part of the replacement (a byte range) whose text draws it.
     part: Range<usize>,
-    /// It took that part: the glyphs after it have no text of their own.
+    /// It took this part, or was filled where the glyph that took it was, with neither stroked yet.
     owner: bool,
 }
 
