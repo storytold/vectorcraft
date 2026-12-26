@@ -10,6 +10,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
+use vectorcraft_engine::cmd::fileio::OLD_INK_COLORS;
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
@@ -4760,7 +4761,7 @@ fn a_placed_or_pasted_image_whose_inks_became_rgb_takes_the_cmyk_space_of_the_do
                     None => exec(&mut s, "edit.paste", json!({})),
                 };
                 assert!(only_image(&s).0.bytes == want, "{case}: the pixels of a place under the new settings");
-                assert!(!r.to_string().contains("keeps the colors it was read with"), "{case}: {r}");
+                assert!(!r.to_string().contains(OLD_INK_COLORS), "{case}: {r}");
                 exec(&mut s, "edit.undo", json!({}));
                 assert_eq!(image_nodes(&s).len(), 0, "{case}: undone in one step");
             }
@@ -4865,7 +4866,7 @@ fn an_embedded_image_whose_inks_became_rgb_takes_the_cmyk_space_in_force() {
         let want = if gone { &generic } else { &device };
         assert!(pixels(&s) == *want, "gone: {gone}");
         let notes = r["warnings"].as_array().map_or(&[][..], Vec::as_slice);
-        let kept = notes.iter().filter(|w| w.as_str().is_some_and(|w| w.contains("keeps the colors it was read with"))).count();
+        let kept = notes.iter().filter(|w| *w == OLD_INK_COLORS).count();
         assert_eq!(kept, usize::from(gone), "gone: {gone}: {r}");
         std::fs::write(&path, &tiff).unwrap();
     }
