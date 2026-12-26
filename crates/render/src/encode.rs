@@ -479,6 +479,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         /// Each copy carries the raster effects listed before the Transform effect of the source, the
         /// layer being measured. The copies of a layer in it are measured with their effects.
         carried: bool,
+        /// Shared by the layer being measured and the copies in it.
+        budget: fx::SideBudget,
     }
     type Members = std::collections::HashMap<*const Node, Rc<MemberLookup>>;
     // Clipping art needs no member lookup; other art shares one lookup across all placements of each source.
@@ -496,7 +498,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 let retained = source.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 let copies = crate::effects::geometry_makes_copies(&source.appearance.effects);
                 let carried = measured && crate::effects::outer_effects(source).len() < source.appearance.effects.len();
-                Rc::new(MemberLookup { members, retained, copies, carried })
+                Rc::new(MemberLookup { members, retained, copies, carried, budget: fx::SideBudget::default() })
             })
             .clone()
     }
@@ -579,8 +581,9 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 } else {
                     // Effects near each piece reach past that piece within its copy.
                     let reach = fx::reach_on_sides(symbols, c);
-                    let bounds = on_members(symbols, c, source, members, lookup, cache, &mut |boxes| keep_boxes(&reach.of(boxes)));
-                    reach.filled().fold(bounds, |acc, boxes| craft_geom::union_opt(acc, keep_boxes(&boxes)))
+                    let budget = &lookup.budget;
+                    let bounds = on_members(symbols, c, source, members, lookup, cache, &mut |boxes| keep_boxes(&reach.of(boxes, budget)));
+                    reach.filled(budget).fold(bounds, |acc, boxes| craft_geom::union_opt(acc, keep_boxes(&boxes)))
                 };
                 return craft_geom::union_opt(acc, bounds);
             }
@@ -681,13 +684,13 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         let reach = fx::reach_on_sides(symbols, &art);
                         // Each painted object keeps its own bounds, inside placement groups and non-clipping layers too.
                         let _ = on_members(symbols, &art, n, &members.members, &members, &mut cache, &mut |boxes| {
-                            let boxes = reach.of(boxes);
+                            let boxes = reach.of(boxes, &members.budget);
                             if !boxes.is_empty() {
-                                pieces.push(boxes);
+                                pieces.push(members.budget.keep(boxes));
                             }
                             None
                         });
-                        pieces.extend(reach.filled());
+                        pieces.extend(reach.filled(&members.budget).map(|boxes| members.budget.keep(boxes)));
                         let pieces: Arc<[Vec<Rect>]> = pieces.into();
                         let bounds = pieces.iter().filter_map(|boxes| keep_piece(boxes, keep)).reduce(|a, b| a.union(b));
                         if let Some(r) = renderer {

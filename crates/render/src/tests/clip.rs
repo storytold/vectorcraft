@@ -2405,7 +2405,7 @@ fn feather_reaches_past_a_layer_without_an_outline() {
     assert!(crate::effects::clip_outline(layer).is_none());
 
     let reach = crate::fx::reach_on_sides(&d.symbol_boxes(), &d.layers[0]);
-    assert_eq!(reach.of(&[piece]), vec![piece.inflate(15.0, 15.0)]);
+    assert_eq!(reach.of(&[piece], &crate::fx::SideBudget::default()), vec![piece.inflate(15.0, 15.0)]);
 }
 
 /// A white Rasterize image and Crop Marks make a layer's Pathfinder result count as one box,
