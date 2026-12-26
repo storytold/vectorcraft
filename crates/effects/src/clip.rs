@@ -21,6 +21,8 @@ pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
 
 /// The clipping region before live geometry effects are applied.
 pub fn geometric_clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     clip.clip_outline(Some(&outline_text), &unite, &intersect)
 }
 
@@ -218,6 +220,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     // `m` holds only what is painted outside the clip. Type without an outline strokes nothing.
     let mut empty = Node::path(first.id, PathData::default(), Appearance::default());
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
+    empty.take_text_wrap(first);
     let background = usize::from(first.clip_paint().background.is_some());
     let guides = Node::guide_run_start(rest);
     let pieces = m.children_mut()?;
@@ -304,7 +307,10 @@ fn members_cut(n: &Node) -> Option<Node> {
     if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
         m = framed;
     }
+    // With underlined type a shape can be past the budget that is within it by its glyphs.
+    let refused = crate::group::RefusedScope::with_own_hook();
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
+    drop(refused);
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
@@ -386,6 +392,8 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 /// visited in an inline graphic makes that graphic incomplete
 /// ([`crate::reshape::note_inline_art_left`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+    // Envelopes map type from its glyphs here too, without an engine session.
+    vectorcraft_text::register_envelope_ink();
     // A Pathfinder operation takes the members with their own effects, before the effects around them.
     // Each member, at every depth, is visited for it, and the shapes it leaves are then visited as members.
     // The operation also takes the visible art that a nested clip group clips.

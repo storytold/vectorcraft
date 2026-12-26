@@ -232,10 +232,11 @@ impl Writer<'_> {
     /// ` id="…"` for a named object, plus ` data-name="…"` with the name itself when the id had to
     /// differ from it (spaces, punctuation, duplicates, the unique prefix).
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
-    /// as `data-*` attributes. Sublayers also retain their import marker.
+    /// as `data-*` attributes. Sublayers also retain their import marker. An element written without
+    /// the object's identity still says that it blends with the art below ([`Self::mixes`]).
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
         if self.anonymous || self.suppress_identity {
-            return String::new();
+            return self.mixes(n).to_string();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));
         if self.opts.editor_markers {

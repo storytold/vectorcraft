@@ -303,6 +303,157 @@ fn an_unpainted_underline_of_clipping_type_counts_in_an_envelope() {
     }
 }
 
+/// The strokes of the type in a clipping group, and of that in a compound shape, are not painted, so
+/// they do not count in a repeat or an envelope either, nor in a blend of such clip groups. They count
+/// where they can be drawn: in a blend of compound shapes, whose steps are plain groups, around type in
+/// a compound shape that a Repeater can stretch, in a clip group whose region a compound shape joins to
+/// its area, and in a compound shape with too many members to make its area of, whose members draw as
+/// they are, also when an envelope makes the shapes of a path's stroke.
+#[test]
+fn type_strokes_that_a_clip_or_a_compound_shape_leaves_out_do_not_count_in_live_objects() {
+    let compound = |members: Vec<Arc<Node>>| {
+        let mut n = Node::group(NodeId(5), members);
+        n.extras_mut().compound_shape = true;
+        n.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        Arc::new(n)
+    };
+    let text = wedge(Point::new(40.0, 100.0), true);
+    let clipped = Arc::new(clip_group(vec![Arc::new(Node::group(NodeId(5), vec![text.clone()])), square()]));
+    let shape = compound(vec![text.clone(), square()]);
+    let frame = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let framed = compound(vec![text.clone(), Arc::new(frame)]);
+    // The area of a shape can take in the strokes of type in the clip group it holds.
+    let joined = compound(vec![clipped.clone(), square()]);
+    // Each pair of 200 members counts toward the limit.
+    let many = compound(std::iter::once(text).chain((0..199).map(|_| square())).collect());
+    let node = |kind| Node::new(NodeId(9), kind);
+    let blend = |c: &Arc<Node>| node(NodeKind::Blend { children: vec![c.clone(), c.clone()], spec: Box::default() });
+    let repeat = |c: &Arc<Node>| node(NodeKind::Repeat(RepeatSpec::grid(vec![c.clone()], 10.0, 10.0)));
+    let repeater = |c: &Arc<Node>| {
+        let boundary = Node::path(NodeId(6), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![c.clone()], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        node(NodeKind::Repeat(spec))
+    };
+    let envelope = |c: &Arc<Node>| {
+        node(NodeKind::Envelope {
+            content: vec![c.clone()],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        })
+    };
+    let d = Document::new(400.0, 400.0);
+    let symbols = d.symbol_boxes();
+    let unpainted = [
+        ("the clip group", (*clipped).clone()),
+        ("a blend of the clip group", blend(&clipped)),
+        ("a repeat of the clip group", repeat(&clipped)),
+        ("an envelope of the clip group", envelope(&clipped)),
+        ("the compound shape", (*shape).clone()),
+        ("a repeat of the compound shape", repeat(&shape)),
+        ("an envelope of the compound shape", envelope(&shape)),
+        ("a repeat of the compound shape with a stroked path", repeat(&framed)),
+    ];
+    for (what, n) in unpainted {
+        assert_eq!(type_reach_within(&symbols, &n), 0.0, "{what}");
+    }
+    let painted = [
+        ("a blend of the compound shape", blend(&shape)),
+        ("a Repeater of the compound shape", repeater(&shape)),
+        ("an envelope of the compound shape with a stroked path", envelope(&framed)),
+        ("a compound shape of the clip group", (*joined).clone()),
+        ("a repeat of a compound shape of the clip group", repeat(&joined)),
+        ("a blend of compound shapes of the clip group", blend(&joined)),
+        ("the compound shape of many members", (*many).clone()),
+        ("a repeat of the compound shape of many members", repeat(&many)),
+        ("an envelope of the compound shape of many members", envelope(&many)),
+    ];
+    for (what, n) in painted {
+        let reach = type_reach_within(&symbols, &n);
+        assert!(reach > 20.0, "{what}: {reach}");
+    }
+}
+
+/// A symbol instance beside type in a clipping group adds nothing to the region, but its box stays, as
+/// an envelope and a repeat place the type by the box of all they hold.
+#[test]
+fn an_instance_beside_clipping_type_keeps_its_box_and_shows_no_art() {
+    let xf = Affine::translate((300.0, 0.0));
+    let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf });
+    let clip = Node::group(NodeId(5), vec![wedge(Point::new(40.0, 100.0), true), Arc::new(instance)]);
+    let kept = clipping_type(&clip);
+    assert_eq!(kept.geometric_bounds(), clip.geometric_bounds());
+    assert!(kept.geometric_bounds().unwrap().x1 > 300.0, "the instance is right of the type");
+    let shown = kept.children().unwrap().iter().filter(|c| c.visible).count();
+    assert_eq!(shown, 1, "the type alone");
+
+    // The strokes of the type in the symbol's art, which the clip leaves out, do not count.
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(Point::new(0.0, 0.0), true) });
+    let instance = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf }));
+    let clipped = clip_group(vec![Arc::new(Node::group(NodeId(5), vec![instance(4)])), square()]);
+    let symbols = d.symbol_boxes();
+    assert!(type_reach_within(&symbols, &instance(6)) > 20.0, "the instance itself");
+    assert_eq!(type_reach_within(&symbols, &clipped), 0.0);
+    let repeat = NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(clipped)], 10.0, 10.0));
+    assert_eq!(type_reach_within(&symbols, &Node::new(NodeId(9), repeat)), 0.0);
+
+    // The steps between hidden keys of a blend are drawn.
+    let mut hidden = (*instance(7)).clone();
+    hidden.visible = false;
+    let key = Arc::new(hidden);
+    let blend = NodeKind::Blend { children: vec![key.clone(), key], spec: Box::default() };
+    let reach = type_reach_within(&symbols, &Node::new(NodeId(9), blend));
+    assert!(reach > 20.0, "a blend of hidden instances: {reach}");
+}
+
+/// A step between instances of two symbols shows the art of the nearer key at a size between the keys,
+/// so its spikes pass those of both keys. A blend that clips paints none of them.
+#[test]
+fn a_blend_of_symbol_instances_holds_the_spikes_of_the_steps_that_grow() {
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: wedge(Point::new(0.0, 0.0), true) });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: square() });
+    let instance = |symbol: &str, scale: f64| {
+        let xf = Affine::scale(scale);
+        Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: symbol.into(), xf }))
+    };
+    let blend = |a: &Arc<Node>, b: &Arc<Node>| {
+        let children = vec![a.clone(), b.clone()];
+        Arc::new(Node::new(NodeId(9), NodeKind::Blend { children, spec: Box::default() }))
+    };
+    let (small, large) = (instance("Wedge", 1.0), instance("Square", 3.0));
+    let symbols = d.symbol_boxes();
+    let own = type_reach_within(&symbols, &small);
+    let step = type_reach_within(&symbols, &vectorcraft_doc::blend::lerp_node(&small, &large, 0.4));
+    assert!(step > 1.7 * own && own > 20.0, "a step reaches {step}, the key {own}");
+    let grouped = |n: &Arc<Node>| Arc::new(Node::group(NodeId(5), vec![n.clone()]));
+    for (what, n) in [("instances", blend(&small, &large)), ("groups of instances", blend(&grouped(&small), &grouped(&large)))] {
+        let reach = type_reach_within(&symbols, &n);
+        assert!(reach >= step, "a blend of {what}: {reach}, a step {step}");
+        assert_eq!(type_reach_within(&symbols, &clip_group(vec![n, square()])), 0.0, "clipping by a blend of {what}");
+    }
+    // Measured first in a blend, the type strokes in a compound shape still count in an instance, which
+    // can stretch them.
+    let mut shape = Node::group(NodeId(5), vec![wedge(Point::new(0.0, 0.0), true), square()]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut united = Document::new(400.0, 400.0);
+    united.symbols.push(Symbol { dynamic: false, name: "Shape".into(), art: Arc::new(shape) });
+    let boxes = united.symbol_boxes();
+    let key = instance("Shape", 1.0);
+    assert!(type_reach_within(&boxes, &blend(&key, &key)) > 20.0, "a blend of instances of a compound shape");
+    assert!(type_reach_within(&boxes, &key) > 20.0, "an instance of the compound shape after the blend");
+
+    // Keys of one size have steps of that size, which need no more room than the keys.
+    let even = type_reach_within(&symbols, &blend(&small, &instance("Square", 1.0)));
+    assert!((even - own).abs() < 1e-6, "{even} for keys of one size, {own} for the key");
+}
+
 /// The perspective of a symbol instance enlarges what hangs past a type area in it, so the room for
 /// it grows too. One that makes the art smaller leaves the room, as strokes keep their weight.
 #[test]
