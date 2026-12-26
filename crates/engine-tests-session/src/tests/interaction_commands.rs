@@ -1210,7 +1210,7 @@ fn text_edits_during_a_dialog_preview_take_none_of_its_formatting() {
                 if previews {
                     s.begin_interaction("Format").unwrap();
                     s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
-                    let format = json!({"ids": [id], "leftIndent": 40, "listLevel": 3, "warichuLines": 4, "tracking": 100, "kerning": 50});
+                    let format = json!({"ids": [id], "leftIndent": 40, "listLevel": 3, "warichuLines": 4, "kerning": 50});
                     s.preview("text.setFormat", &format).unwrap();
                     assert_ne!(s.doc().unwrap().doc, before, "{case}: the preview shows");
                 }

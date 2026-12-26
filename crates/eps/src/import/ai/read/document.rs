@@ -4,7 +4,7 @@ use super::containers::drop_commented_copies;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, name_legacy_slots};
 use super::masks::copy_weight;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, GState, Kind, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
+use super::types::{FLIP, GState, Kind, LayerMark, MAX_DEPTH, STYLES_UNREAD, TypeLeftPlain, default_black, settle_black};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Tok, Unit, Unread, V, obj,
@@ -1295,6 +1295,29 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// VectorCraft's own entries in a group's dictionary `o`, which say what the group stands for
+    /// ([`LayerMark`]). One that isn't on a group, or that can't be read, says nothing. A group that the
+    /// file refers to, by its XML id or from an asset, isn't only a layer's art: it stays in the document
+    /// ([`Self::layer_mask`]). A group can have several dictionaries, and any of them can refer to it.
+    fn layer_mark(&mut self, o: &Obj) {
+        let referred = o.xml_uid().is_some() || self.asset_may_list(o);
+        let mark = if o.nums(crate::ai_editing::LAYER_MASK_KEY).first() == Some(&1.0) {
+            (!referred).then_some(LayerMark::Art)
+        } else {
+            o.text(crate::ai_editing::SUBLAYER_KEY).and_then(|text| serde_json::from_str(&text).ok()).map(LayerMark::Sublayer)
+        };
+        if !referred && mark.is_none() {
+            return;
+        }
+        let Some(id) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.id) else { return };
+        if referred {
+            self.referred_groups.insert(id);
+        }
+        if let Some(mark) = mark {
+            self.layer_marks.insert(id, mark);
+        }
+    }
+
     /// An object's dictionary: its name (`AIArtName`, or the XML id `AI10_ArtUID`), the opacity
     /// mask it may carry, and in a pattern's definition the mark of the tile's box
     /// (`AIPattern_Editor_Backing_Tile_Rect`), which leaves that box out of the art. An error when
@@ -1354,6 +1377,7 @@ impl<'a> Reader<'a> {
             n.extras_mut().colorize_opaque = true;
             n.extras_mut().colorize_clear_on_screen = kind == 2.0;
         }
+        self.layer_mark(o);
         self.constraint_art(o);
         if let Some(turn) = o.text("BBAccumRotation")
             && let Some(id) = self.last_object().map(|n| n.id)

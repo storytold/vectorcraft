@@ -403,7 +403,7 @@ fn two_gradient_fills_on_a_transparent_object_stay_rasterized() {
 /// A gradient placed inside its rectangle, with two stops at each end: past each end of its vector
 /// the rectangle keeps showing what it showed there.
 #[test]
-fn a_flattened_gradient_keeps_the_outer_stops_of_its_hard_ends() {
+fn a_flattened_gradient_keeps_the_padding_past_its_hard_ends() {
     let _settings = settings_lock();
     let mut s = session();
     let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
@@ -419,10 +419,12 @@ fn a_flattened_gradient_keeps_the_outer_stops_of_its_hard_ends() {
     let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
     assert_eq!(rasterized, 1, "hard endpoint padding stays in the image");
     let after = picture(&s);
-    for x in [20, 180] {
-        let (a, b) = (pixel(&before, Point::new(f64::from(x), 60.0)), pixel(&after, Point::new(f64::from(x), 60.0)));
-        let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).fold(0, u8::max);
-        assert!(off <= 2, "at x {x}: {a:?} before, {b:?} after");
+    for x in [20.0, 180.0] {
+        let at = Point::new(x, 60.0);
+        let (a, b) = (pixel(&before, at), pixel(&after, at));
+        assert_ne!(a, [255; 3], "the rectangle is painted at x {x}");
+        let off = [0, 1, 2].map(|c| a[c].abs_diff(b[c]));
+        assert!(off[0] <= 2 && off[1] <= 2 && off[2] <= 2, "at x {x}: {a:?} before, {b:?} after");
     }
     assert!(changed(&before, &after) < 0.005);
 }

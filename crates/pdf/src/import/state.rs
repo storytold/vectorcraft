@@ -937,7 +937,7 @@ pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, ctm: Affine) -> TypeStr
     // scales it.
     let st = stroke_layer(paint, 1.0, p, (scale, scale), true);
     let round_pen = p.line_width == 0.0 || keeps_circles(ctm);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen }
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash, round_pen, opacity: None }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
