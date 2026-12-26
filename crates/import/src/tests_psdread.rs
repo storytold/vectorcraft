@@ -185,6 +185,8 @@ fn gray_merged_images_carry_the_embedded_profile() {
         let [left, right] = [0, 1].map(|x| px.get_pixel(x, 0).0);
         assert!(near(left, [90, 90, 90, alpha], 1), "{what}: keeps the numbers: {left:?}");
         assert_eq!(right, [200, 200, 200, 255], "{what}: keeps the numbers");
+        // An opaque image has no alpha channel, so any color can colorize it.
+        assert_eq!(blob.gray_source().map(|gray| gray.alpha), Some(alpha < 255), "{what}");
     }
 }
 

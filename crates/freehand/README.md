@@ -12,7 +12,7 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Pages (`VMpObj` on the document `pages` list), or the trailer page size when no page is stored | artboards, keeping their relative positions |
 | Layers, back to front. Visibility 3 is shown | layers. Any other visibility is hidden, and still holds its objects. The file has no documented lock bit, so layers are not locked |
 | Groups, including a group whose child list is empty, and their transforms | groups. Transforms are baked into absolute coordinates |
-| Clip groups whose first child is a path or compound path | clip groups |
+| Clip groups whose first child is a path or compound path | clip groups. The shape keeps its own fill under the art inside it and its own stroke over that art. A shape with nothing left inside, or only empty groups, opens as a path or compound path with its paint |
 | Composite paths | compound paths (even-odd when a child says so). The paths of a composite path inside another join the outer compound path |
 | Paths (cubic nodes, closed, even-odd) | paths |
 | Rectangles, including a corner radius, ovals (full ellipses; version 11 arcs as polylines), polygons and stars | closed paths |
@@ -25,7 +25,8 @@ per inch, with every transform composed. It does not write FreeHand files.
 | Blends of two objects (`NewBlend`) or two groups (`MultiBlend`) with 1 to 1000 evenly spaced steps | live blends with that number of steps. The file does not store the art of the steps. VectorCraft draws them by its own rules, so a step can differ from the one FreeHand draws. As in a new VectorCraft blend, translucent steps do not show through each other |
 | Art in a perspective envelope (`PerspectiveEnvelope`) | plain paths, projected so that the corners of the art's box are at the four corners of the envelope. Text stays text, images stay images, and gradients and tile fills stay what they are. Each is slanted and scaled by the projection at the center of its box, with a warning when that is not exact |
 | Symbol instances | the symbol's artwork, with the instance matrix |
-| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. The picture keeps its own colors: a color given to a black-and-white or gray image is left off, with a warning. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
+| Placed images whose file the drawing only names (`ImageImport` with a `FileDescriptor`) | linked images in the same place. The file is looked for at its stored path, unless that path is on another computer, and by its name in the drawing's folder. A file that is not found shows a see-through placeholder, a frame with a cross, and is listed as a missing link, which can be relinked. A shape with such an image inside keeps its own fill under it. A color or see-through white given to the image is left off, with a warning. As for any linked image, a photo's orientation tag turns it |
+| Placed images whose file is stored in the drawing (`ImageImport`) | embedded images, with their size, scale, rotation, skew and reflection. A black-and-white or gray picture takes the color the drawing gives it, black included, and Fill can change it. Its white is see-through when the lowest bit of the 16-bit number after the picture's size (Transparent) is set, and solid otherwise. A see-through picture without a color is black. A color other than black or white is left off, with a warning, when the picture has an alpha channel. An animated picture with a palette of grays keeps its file and its own look, with a warning when the drawing gives it a color other than black or a see-through white. Other pictures keep their own colors. A photo's orientation tag does not turn it in its box, which is VectorCraft's own rule |
 
 Y-up page space is flipped so each page's top-left is the artboard's origin.
 
@@ -36,9 +37,9 @@ These are skipped or approximated. Each kind is named once in the warnings, with
 Files with text effects (`TextEffs`) are refused, because the size of that record is not confirmed.
 A contour gradient is read from a FreeHand 10 file as `ContourFill` (24 bytes) and from a version
 11 file as `NewContourFill` (36 bytes). A file with either record in another version is refused.
-Placed images are left out when the drawing only links to them, when they have no size, or when
-they are damaged or in a format VectorCraft does not read. A shape filled with such an image shows
-its own fill. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
+Placed images are left out when the drawing neither holds nor names their file, when they have no size, or when
+the file in the drawing is damaged or in a format VectorCraft does not read. A shape with such an image inside shows
+its own fill and stroke. Placed Flash movies (`SwfImport`) are left out. A tile fill is left unfilled, with a
 warning, when its art is missing, draws nothing or has no size, when its scale is not above 0, when
 it is inside its own art or nested past the depth limit, or when the drawing already has 10,000 patterns. Tile fills nested more
 than 4 deep show the innermost ones in one color, with a warning. A tile that is turned, or that fills a
@@ -50,10 +51,10 @@ fills and pattern strokes become their solid colour. Procedure (custom) paints a
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
 invert). Conic gradients become linear. Contour gradients become radial, with the
 color of the outline on the outside and the color of the middle at the center. Tapered gradients
-without a stop list become linear. A content fill (the `contents` paint, a drawing used as a
-fill) becomes a clip group: the shape clips that drawing, and a stroke on the shape is kept.
-When the referenced art is missing or empty, the shape stays and one warning is recorded. A
-zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
+without a stop list become linear. A content fill (the `contents` property, a drawing pasted
+inside a shape) becomes a clip group: the shape clips that drawing and keeps its own fill under it
+and its own stroke over it. When the referenced art is missing or empty, the shape stays and a
+warning is recorded. A zero id is no paint. A blend opens as the objects it blends, without its steps and with a warning,
 when it has more than two objects, when its objects are not made of the same paths, compound paths
 and groups in the same order, when a compound path has more subpaths in one object than in the
 other, when an object holds text, an image or a blend, when a part of an object was left out or has
@@ -202,6 +203,17 @@ checked by inspecting existing files locally. All fixtures checked into this rep
 * **Placed images.** The record layout, version 8 included, is in the same reference. It was
   checked against placed bitmaps in FreeHand 9, 10 and MX files. Version 8 drawings with placed
   images open, but the place of the pictures was not checked.
+* **Paint of clipping shapes.** The first child of a `ClipGroup` has a style of its own. In version 8,
+  9, 10 and MX drawings with a fill or a stroke there, the art inside leaves gaps that only that
+  fill covers. The preview picture stored in a version 8 drawing shows both the fill and the whole
+  stroke. No drawing with a `contents` property was available to check. That the fill stays there
+  too comes from a public tutorial for FreeHand MX
+  (<https://www.adobe.com/support/freehand/learning/fhmx_tutorial02/fhmx_tutorial0211.html>), where
+  the art pasted inside a shape is its Contents property, listed beside its fill. The order of
+  that list is not read: the fill always goes under the art and the stroke over it.
+* **Linked images.** The reference gives the sizes in the `FileDescriptor` record and does not say what its
+  text holds. Read from stored records, it is the name of a platform and the full path, each ended by a zero. The first id is the file name in Unicode. The path is used only when it is
+  plain ASCII and ends in that name, because its code page is not stored.
 * **Blends of groups.** The reference gives `MultiBlend` no parent id and does not say what its
   lists hold. Both come from a FreeHand 9 file with two such blends: the parent is the layer they
   are on, and the record after each blend lines up only with that id. In those blends and in the
@@ -294,7 +306,7 @@ allowance as large as the segment limit.
 Each step counts its objects, the subpaths, segments, gradient stops, dash lengths and arrowhead
 segments of the two objects it goes between, and the work of giving two paths the same number of segments and of
 choosing where two closed ones start. Layer names, gradient stops and dash arrays share an additional attribute byte budget of 256 MiB. The text budget covers expanded text,
-run metadata and storage needed to resolve UTF-16 offsets. A spent budget keeps the runs
+run metadata, storage needed to resolve UTF-16 offsets, and the name and path of the file of each linked image. A spent budget keeps the runs
 already read. The files of placed images share 256 MiB when they are joined from their pieces, or the
 size of all the pieces stored in the drawing when that is larger. A
 file that several images show is joined once. A picture stored more than once with the same bytes is
