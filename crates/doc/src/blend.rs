@@ -45,8 +45,9 @@
 //! - **Compound shapes** pair their members as groups do, and their steps are compound shapes, each
 //!   member in the shape mode of the nearer key's member ([`pair_modes`]). Members are not shared:
 //!   the ones a key has more of grow out of the other key's center. A path, compound path or live
-//!   shape is a compound shape of one member that has its appearance. A step between a compound shape
-//!   and any other group is a scaled copy of the nearer key in that key's appearance.
+//!   shape is a compound shape of one member that has its appearance, unless it strokes an open
+//!   contour. A step between a compound shape and such a path or any other group is a scaled copy of the
+//!   nearer key in that key's appearance.
 //! - **Text, symbols and images** interpolate their transforms (rotation, scale, shear and
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
@@ -69,7 +70,7 @@ use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
     stroke_paint_bounds,
 };
-use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec};
+use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, PreserveShape};
 use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
 use crate::text::TextObject;
 
@@ -4161,10 +4162,28 @@ fn collapsed(n: &Node, c: Point) -> Node {
 
 /// Whether `lone` blends to `group` as a group of one member: `lone` is a path, compound path or
 /// live shape and `group` is a group with members to pair ([`paired_members`]) that does not clip.
+/// A `lone` that strokes an open contour ([`strokes_open_contour`]) does not blend to a compound shape
+/// so, since the stroke of a compound shape follows its area, which closes the contour.
 fn stands_in_for_group(lone: &Node, group: &Node) -> bool {
     matches!(lone.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         && matches!(&group.kind, NodeKind::Group { clip: false, .. })
         && !paired_members(group).is_empty()
+        && !(group.is_compound_shape() && strokes_open_contour(lone))
+}
+
+/// Does a stroke of path or compound path `n` draw an open contour? It draws one that is a single point
+/// only with round or projecting caps. The strokes that a separation plate cleared count too, so a plate
+/// pairs the keys as the composite does. Not for a key that is a single point, whose steps take the
+/// other key's fills and strokes ([`paint_like`]). The contours are those of the path before its live
+/// effects, as in [`StrokeClosure::of`], so an effect that closes them does not change the answer.
+fn strokes_open_contour(n: &Node) -> bool {
+    let open: Vec<&SubPath> = contours(n).into_iter().filter(|sp| !sp.closed && !sp.anchors.is_empty()).collect();
+    let line = open.iter().any(|sp| point_of(sp).is_none());
+    let draws = |i: &AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => (line || s.cap != LineCap::Butt) && paints_in_composite(i),
+        _ => false,
+    };
+    !open.is_empty() && n.appearance.items.iter().any(draws) && !is_point_key(n)
 }
 
 /// The indexes of the members of key `n` that a [`member_pairing`] pairs, in stacking order. The
@@ -4213,15 +4232,38 @@ fn blends_as_compound_shape(a: &Node, b: &Node) -> bool {
 /// left out of it, as a hidden member and a guide are.
 type MemberMode = Option<ShapeMode>;
 
-/// Can shown member `n` of a compound shape give a shape to the area of a step? An image and a plain
-/// group of images give none. A compound shape gives its area, also an empty one, and the hidden objects
-/// and guides in a plain group count, since the steps draw them.
-fn member_gives_shape(n: &Node) -> bool {
+/// Can shown member `n` of a compound shape give a shape to the area of a step? An image and type
+/// without shapes to draw give none. A plain group, blend, repeat, or envelope can contribute shapes
+/// from its contents. An envelope can also give clipping paths for its images, and a Repeater that
+/// clips or distorts its copies can give its boundary or clipping paths. An Intertwine group counts
+/// when `in_live` is true because a blend, repeat, or envelope can give the clipping paths of its
+/// raised regions even when the group holds only images. A path without points and a compound shape
+/// with an empty area count. So do hidden objects and guides in a plain group or blend, since the
+/// steps draw them. A symbol instance and a placed document always count because their art is external
+/// to `n`.
+fn member_gives_shape(n: &Node, in_live: bool) -> bool {
+    let shown = |members: &[Arc<Node>]| members.iter().any(|m| m.visible && !m.is_guide() && member_gives_shape(m, true));
     match &n.kind {
-        NodeKind::Image(_) => false,
-        NodeKind::Group { children, .. } => n.is_compound_shape() || children.iter().any(|child| member_gives_shape(child)),
+        NodeKind::Image(_) | NodeKind::RulerGuide { .. } => false,
+        NodeKind::Intertwine { .. } => in_live,
+        NodeKind::Group { children, .. } => n.is_compound_shape() || children.iter().any(|m| member_gives_shape(m, in_live)),
+        NodeKind::Blend { children, .. } => children.iter().any(|m| member_gives_shape(m, true)),
+        NodeKind::Repeat(r) => matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped || g.distorted) || shown(r.repeated()),
+        NodeKind::Envelope { content, options, .. } => options.preserve_shape == PreserveShape::ClippingMask || shown(content),
+        NodeKind::Text(t) => text_gives_shape(t),
         _ => true,
     }
+}
+
+/// Can type `t` draw a shape from its characters, an underline or strikethrough, a ruby reading,
+/// a list marker, or the paint of its frame or path?
+fn text_gives_shape(t: &TextObject) -> bool {
+    // Only ordinary, nonbreaking, and ideographic spaces, line feeds, and carriage returns are blank.
+    // Tabs can draw leaders, and a font can draw other whitespace characters.
+    let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}');
+    let marked = !t.ruby.is_empty() || std::iter::once(&t.para).chain(&t.paras).any(|p| p.list.is_some());
+    let shows_spaces = |r: &crate::TextRun| marked || r.style.underline || r.style.strikethrough;
+    t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && shows_spaces(r))) || t.type_path_appearance().is_some()
 }
 
 /// The modes of the members of compound shape `n`. The first one that gives a shape starts the area,
@@ -4231,7 +4273,7 @@ fn member_modes(n: &Node) -> Vec<MemberMode> {
     let mode = |m: &Arc<Node>| {
         let shown = m.visible && !m.is_guide();
         let mode = if started { m.extras().shape_mode } else { ShapeMode::Add };
-        started |= shown && member_gives_shape(m);
+        started |= shown && member_gives_shape(m, false);
         shown.then_some(mode)
     };
     n.children().into_iter().flatten().map(mode).collect()
@@ -4345,8 +4387,8 @@ fn is_shareable(n: &Node) -> bool {
 /// Two groups that both clip or both don't pair, and clipping groups only with as many children,
 /// since each clips its content with its first. A group that does not clip also pairs with a
 /// path, compound path or live shape ([`stands_in_for_group`]). A compound shape does not pair with
-/// any other group. Returns whether the steps clip and the pairs of member indexes
-/// ([`member_pairs`]).
+/// any other group, or with a path that strokes an open contour. Returns whether the steps clip and
+/// the pairs of member indexes ([`member_pairs`]).
 ///
 /// A member that is a group or a live object such as a blend, an envelope or a repeat is not
 /// shared. Only members allowed by [`is_shareable`] can pair with several others, repeating their
@@ -5710,11 +5752,13 @@ impl Lerp {
     }
 
     /// The appearance of `copy`, a step that is a copy of the nearer key, when it keeps that key's own:
-    /// between a compound shape, whose fill paints its area, and another group, whose fill paints over
-    /// its members.
+    /// between a compound shape, whose fill and stroke paint its area, and another group, whose fill
+    /// paints over its members, or a path or compound path, whose stroke draws an open contour
+    /// ([`strokes_open_contour`]).
     fn copied_paint(&self, copy: &Node) -> Option<Appearance> {
-        let groups = [&self.a, &self.b].iter().all(|k| matches!(k.kind, NodeKind::Group { .. }));
-        (groups && self.a.is_compound_shape() != self.b.is_compound_shape()).then(|| (*copy.appearance).clone())
+        let kinds = |k: &&Node| matches!(k.kind, NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let paired = [&self.a, &self.b].iter().all(kinds);
+        (paired && self.a.is_compound_shape() != self.b.is_compound_shape()).then(|| (*copy.appearance).clone())
     }
 
     /// Make the group step `n` at `t` a compound shape when a key is one ([`blends_as_compound_shape`]),
@@ -17688,22 +17732,84 @@ mod tests {
         assert_eq!(step_modes(&lerp.at(0.75)), [Some(ShapeMode::Add); 2]);
     }
 
+    /// An image of 10 by 10 pixels.
+    fn small_image() -> Node {
+        let image = crate::ImageObject {
+            key: "image".into(),
+            width: 10,
+            height: 10,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        Node::new(NodeId(1), NodeKind::Image(Box::new(image)))
+    }
+
+    /// The first member that gives a shape starts the compound shape's area. Live objects can give
+    /// clipping paths for images, and type can give shapes for glyphs and text decorations.
+    #[test]
+    fn live_objects_of_images_and_blank_type_do_not_start_the_area_of_a_compound_shape() {
+        use ShapeMode::{Add, Intersect};
+        let square = || filled_square(0.0, 0.0, 10.0);
+        let live = |kind: NodeKind| Node::new(NodeId(4), kind);
+        let blend = |key: Node| live(NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec: Box::default() });
+        let mirror = |source: Node| {
+            let kind = crate::RepeatKind::Mirror { angle: 90.0, center: Point::new(20.0, 0.0) };
+            live(NodeKind::Repeat(crate::RepeatSpec { kind, source: vec![Arc::new(source)] }))
+        };
+        let envelope = |content: Node, preserve_shape: PreserveShape| {
+            live(NodeKind::Envelope {
+                content: vec![Arc::new(content)],
+                kind: Box::new(crate::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(Affine::IDENTITY),
+                options: crate::live::EnvelopeOptions { preserve_shape, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            })
+        };
+        let text = |s: &str, underline: bool| {
+            let style = crate::CharStyle { underline, ..Default::default() };
+            live(NodeKind::Text(Box::new(TextObject::point(Point::ZERO, s, style))))
+        };
+        let hidden = |mut n: Node| {
+            n.visible = false;
+            n
+        };
+        let intertwine = |n: Node| live(NodeKind::Intertwine { children: vec![Arc::new(n)] });
+        let mut ruby = text(" ", false);
+        if let NodeKind::Text(t) = &mut ruby.kind {
+            t.ruby.push(crate::RubySpan::new(0, 1, "Hi"));
+        }
+        for (name, member, mode) in [
+            ("a blend of images", blend(small_image()), Add),
+            ("a blend of paths", blend(square()), Intersect),
+            ("a repeat of an image", mirror(small_image()), Add),
+            ("a repeat of a hidden path", mirror(hidden(square())), Add),
+            ("a repeat of a path", mirror(square()), Intersect),
+            ("an envelope of a transparent image", envelope(small_image(), PreserveShape::Transparency), Add),
+            ("an envelope of a clipped image", envelope(small_image(), PreserveShape::ClippingMask), Intersect),
+            ("an envelope of a path", envelope(square(), PreserveShape::Transparency), Intersect),
+            ("an Intertwine group", intertwine(square()), Add),
+            ("a blend of Intertwine groups", blend(intertwine(square())), Intersect),
+            ("a blend of Intertwine groups containing only images", blend(intertwine(small_image())), Intersect),
+            ("empty type", text("", false), Add),
+            ("a space with a ruby reading", ruby, Intersect),
+            ("type with only spaces", text(" \n ", false), Add),
+            ("type with only an Ogham space mark", text("\u{1680}", false), Intersect),
+            ("type with underlined spaces", text("  ", true), Intersect),
+            ("type", text("Hi", false), Intersect),
+        ] {
+            let shape = compound_shape_of(vec![(member, Intersect), (filled_square(20.0, 20.0, 40.0), Intersect)], Color::BLACK);
+            assert_eq!(member_modes(&shape), [Some(Add), Some(mode)], "{name}");
+        }
+    }
+
     /// An image and a group containing only an image stay shown without starting the area.
     #[test]
     fn the_first_shown_member_that_gives_a_shape_is_added_in_the_steps() {
         use ShapeMode::{Add, Intersect};
-        let image = Node::new(
-            NodeId(1),
-            NodeKind::Image(Box::new(crate::ImageObject {
-                key: "image".into(),
-                width: 10,
-                height: 10,
-                xf: Affine::IDENTITY,
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            })),
-        );
+        let image = small_image();
         let image_group = group_of(vec![image.clone()]);
         let shape = compound_shape_of(vec![(image, Intersect), (image_group, Intersect), (filled_square(20.0, 20.0, 40.0), Intersect)], Color::BLACK);
         let one = compound_shape_of(vec![(filled_square(200.0, 0.0, 40.0), Add)], Color::BLACK);
@@ -17756,6 +17862,56 @@ mod tests {
         let step = Lerp::new(&outlined, &clicks(&[(200.0, 20.0)]), (None, None)).at(0.5);
         assert_eq!(step_modes(&step), [Some(Add), Some(Subtract)]);
         assert_eq!((step.appearance.has_drawn_fill(), step.appearance.has_drawn_stroke()), (false, true));
+    }
+
+    /// Against a compound shape, a line, an open triangle and a compound path with an open contour keep
+    /// their contours open and their own stroke in the steps nearer them, and the steps nearer the
+    /// compound shape are copies of it. A stroke that does not draw and one on closed contours give
+    /// steps that are compound shapes.
+    #[test]
+    fn steps_between_a_compound_shape_and_a_stroked_open_path_keep_the_contour_open() {
+        use ShapeMode::{Add, Subtract};
+        let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        let ring = compound_shape_of(vec![(filled_square(0.0, 0.0, 40.0), Add), (filled_square(10.0, 10.0, 20.0), Subtract)], blue);
+        let corners = [Point::new(200.0, 0.0), Point::new(240.0, 0.0), Point::new(240.0, 40.0)];
+        let stroked = |points: &[Point], closed: bool, width: f64| {
+            let stroke = Appearance::basic(Paint::None, Paint::solid(red), width);
+            Node::path(NodeId(2), PathData::single(SubPath::polyline(points, closed)), stroke)
+        };
+        let mut compound = stroked(&corners, true, 4.0);
+        let contours_of = [stroked(&corners, true, 4.0), stroked(&corners[..2], false, 4.0)];
+        compound.kind = NodeKind::Compound { children: contours_of.into_iter().map(Arc::new).collect(), rule: FillRule::NonZero };
+        for (name, path, contours_closed) in [
+            ("a line", stroked(&corners[..2], false, 4.0), vec![false]),
+            ("an open triangle", stroked(&corners, false, 4.0), vec![false]),
+            ("a compound path", compound, vec![true, false]),
+        ] {
+            for (a, b, near_ring) in [(&ring, &path, 0.25), (&path, &ring, 0.75)] {
+                let lerp = Lerp::new(a, b, (None, None));
+                let (near, far) = (lerp.at(near_ring), lerp.at(1.0 - near_ring));
+                assert_eq!(step_modes(&near), [Some(Add), Some(Subtract)], "{name}");
+                assert_eq!((near.appearance.fill_paint(), near.appearance.has_drawn_stroke()), (Paint::solid(blue), false), "{name}");
+                assert_eq!(contours(&far).iter().map(|sp| sp.closed).collect::<Vec<_>>(), contours_closed, "{name}");
+                assert_eq!((far.appearance.has_drawn_fill(), far.appearance.stroke_paint()), (false, Paint::solid(red)), "{name}");
+            }
+        }
+        for (name, path) in [("a closed triangle", stroked(&corners, true, 4.0)), ("a stroke without a width", stroked(&corners, false, 0.0))] {
+            let step = Lerp::new(&ring, &path, (None, None)).at(0.75);
+            assert_eq!(step_modes(&step), [Some(Add), Some(Subtract)], "{name}");
+        }
+        // An open point beside a closed contour is drawn only with a cap that is not butt.
+        for (cap, combined) in [(LineCap::Butt, true), (LineCap::Round, false)] {
+            let mut path = stroked(&corners, true, 4.0);
+            let NodeKind::Path { path: outline, .. } = &mut path.kind else { panic!("a path") };
+            outline.subpaths.push(SubPath::polyline(&corners[..1], false));
+            path.appearance.items.iter_mut().for_each(|i| {
+                if let AppearanceItem::Stroke(s) = i {
+                    s.cap = cap;
+                }
+            });
+            let step = Lerp::new(&ring, &path, (None, None)).at(0.75);
+            assert_eq!(step.is_compound_shape(), combined, "{cap:?}");
+        }
     }
 
     #[test]

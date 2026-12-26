@@ -27272,8 +27272,8 @@ front one from halfway on. A member hidden in the nearer key is hidden in the st
 The members only one key has grow out of the other key's center in their own shape mode, except that an Intersect member is
 hidden in the steps nearer the other key. A path, compound path or live shape counts as a compound shape of one member
 that has its fills, strokes, effects and opacity. Smooth Color compares the fills and strokes of the compound shapes, and not
-those of their members. A compound shape blended to any other group gives scaled copies of the nearer key with that key's
-own fills and strokes. These rules are VectorCraft's own.
+those of their members. A compound shape blended to any other group, or to a path or compound path with a stroke on an open
+contour, gives scaled copies of the nearer key with that key's own fills and strokes. These rules are VectorCraft's own.
 Each pair of keys, and each
 pair of groups inside them, has its own limit. When repeating shared members would make the step between the two hold more than about 10,000 anchors, gradient stops and other parts, and more than
 4 times those of the two together, the larger group's extra members grow out of the center, and a group and a shape give scaled copies of the
