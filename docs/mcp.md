@@ -26899,6 +26899,12 @@ grid already, the command records no undo step. Objects that a perspective move 
 the same way. A shape dragged out in perspective keeps the two corners it was dragged between. With Snap to Grid on, a
 corner within a quarter cell of a gridline moves onto it.
 
+An edit that would take part of an object past the plane's horizon fails with an error and leaves the document as it
+is. Images, placed documents, gradient meshes, envelopes, repeats and Intertwine groups move as a whole, so all four
+corners of their box have to stay in front of the horizon, both as the edit maps them and as they lie once the object
+has moved. For images and placed documents that is the box of their frame, turned or slanted with it. Such an edit can
+be refused although a path in the same place could make it. This is VectorCraft's own rule.
+
 ## Perspective Selection
 
 Objects in perspective keep their attachment themselves (`perspective` on the object: `plane` and `depth`, the
@@ -26913,7 +26919,9 @@ object's plane by the same plane offset, whatever its depth. Without `constrain`
 bounds nearer a gridline lands on it when that edge ends within a quarter cell of the gridline. With `constrain`, an
 edge also lands only when it ends within a quarter cell of a gridline: a horizontal or vertical move can land only an
 edge on its own axis, and a 45° move lands the edge on the axis whose nonzero correction is smaller. When no edge on
-those axes is that close, the move does not snap. A perpendicular move does not snap.
+those axes is that close, the move does not snap. A perpendicular move does not snap. The joint bounds and the
+bounding box measure type by its own box, and images and placed documents by their frame, turned or slanted with it.
+Type in a turned round frame or on a turned curved path is measured by the upright box around it.
 Once a `drag` event has followed the press, a drag with the `perspectiveSelection` or `perspectiveGrid` tool ends with
 the position, Shift and Alt of its `up` event: to copy, or to keep a constraint, give that event `mods` too, or set the
 call's top-level `mods`. An `up` event with the position, Shift and Alt of the last `drag` event keeps the edit on

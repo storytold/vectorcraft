@@ -1,9 +1,9 @@
 use crate::history::Holds;
 
 use super::{
-    Affine, Arc, Document, EngineError, Homography, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes, Value, bad,
-    bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param, named_id, named_ids,
-    number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
+    Affine, Arc, Document, EngineError, Homography, Node, NodeId, NodeKind, PerspectiveGrid, Plane, Point, Rect, Result, Session, SymbolBoxes, Value,
+    bad, bounds_in_perspective, check_numbers, check_switches, collect_points_with, duplicate_in, finite_numbers, json, matrix_param, named_id,
+    named_ids, number_or, ok, outermost, persp, point_param, project_node_with, selected_roots, str_param, switch_or,
 };
 
 // ---------- perspective grid ----------
@@ -91,10 +91,11 @@ pub(super) fn grid_set(s: &mut Session, p: &Value) -> Result<Value> {
         if reproject {
             old.adopt_stored_attachments(d);
             for (id, plane, depth) in persp::attached_roots(d) {
-                let h = old.homography_at(plane, depth).and_then(|h| h.inverse()).zip(g.homography_at(plane, depth));
+                let to = g.homography_at(plane, depth);
+                let h = old.homography_at(plane, depth).and_then(|h| h.inverse()).zip(to);
                 let m = h.and_then(|(hi, h)| h.checked_then_after(&hi));
                 let m = m.ok_or_else(|| EngineError::Other("an object in perspective would leave the edited grid".into()))?;
-                warp_checked(d, &symbols, id, &m)?;
+                warp_checked(d, &symbols, id, &m, to)?;
             }
         }
         store_grid(d, &g);
@@ -156,17 +157,24 @@ pub(super) fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     }
 }
 
-/// Map `n` with `h` (type and symbols in perspective keep their art and are drawn through it),
-/// failing if any point would leave the plane's visible side or a projection would not be finite.
-/// `symbols` measures the symbol instances.
-fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography) -> Result<()> {
+/// Map object `id` with `h` (type and symbols in perspective keep their art and are drawn through it)
+/// onto the plane whose homography is `plane`, failing if any point would leave the plane's visible
+/// side or a projection would not be finite. An object moved as a whole goes by the derivative of `h`
+/// at its center, which can take a corner of its box past the horizon although `h` does not, so the
+/// points of the mapped object are checked on the plane as well. `symbols` measures the symbol
+/// instances.
+fn warp_checked(d: &mut Document, symbols: &SymbolBoxes, id: NodeId, h: &Homography, plane: Option<Homography>) -> Result<()> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
-    let mut pts = vec![];
-    collect_points_with(n, symbols, &mut pts);
-    if pts.iter().any(|q| h.apply(*q).is_none()) || !project_node_with(n, h, Some(symbols)) {
-        return Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()));
+    let in_front = |n: &Node, h: &Homography| {
+        let mut pts = vec![];
+        collect_points_with(n, symbols, &mut pts);
+        pts.iter().all(|q| h.apply(*q).is_some())
+    };
+    let to_plane = plane.and_then(|h| h.inverse());
+    if in_front(n, h) && project_node_with(n, h, Some(symbols)) && to_plane.is_some_and(|hi| in_front(n, &hi)) {
+        return Ok(());
     }
-    Ok(())
+    Err(EngineError::Other("the object would cross the horizon of the perspective plane".into()))
 }
 
 /// The geometric bounds of `id`, with symbol instances measured by their art from `symbols`
@@ -197,7 +205,7 @@ fn attach_in(d: &mut Document, symbols: &SymbolBoxes, g: &mut PerspectiveGrid, i
         Some(m) => m,
         None => g.keep_shape_homography(plane, bounds_of(d, symbols, id)?).ok_or_else(object_beyond_horizon)?,
     };
-    warp_checked(d, symbols, id, &m)?;
+    warp_checked(d, symbols, id, &m, g.homography(plane))?;
     persp::set_attachment(d.node_mut(id).ok_or(EngineError::NoNode(id))?, plane, g.offset(plane));
     g.attached.insert(id.0.to_string(), plane);
     Ok(())
@@ -328,7 +336,7 @@ fn persp_edit(
             };
             first.get_or_insert((plane, depth));
             let (h, depth) = step(&g, plane, depth)?;
-            warp_checked(d, &symbols, *id, &h)?;
+            warp_checked(d, &symbols, *id, &h, g.homography_at(plane, depth))?;
             persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, depth);
         }
         store_grid(d, &g);
@@ -601,7 +609,7 @@ pub(super) fn plane_move(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let m = old.transform_map(plane, from, Affine::IDENTITY, to - from).ok_or_else(beyond_horizon)?;
             for id in &ids {
-                warp_checked(d, &symbols, *id, &m)?;
+                warp_checked(d, &symbols, *id, &m, old.homography_at(plane, to))?;
                 persp::set_attachment(d.node_mut(*id).ok_or(EngineError::NoNode(*id))?, plane, to);
             }
         }

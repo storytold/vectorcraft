@@ -276,8 +276,8 @@ pub fn collect_points(n: &Node, out: &mut Vec<Point>) {
 /// object is left out, because it places no steps. The objects it moves as a whole count by the four
 /// corners of a box around what they draw: type and symbol instances by those of their own box
 /// ([`Node::projected_corners`]), images and placed documents by those of their frame, others by those
-/// of [`bounds_in_perspective`]. What an envelope, a repeat or an Intertwine group is made from is left
-/// out.
+/// of [`bounds_in_perspective`]. Type that Edit Text shows flat counts by the projection it keeps. What
+/// an envelope, a repeat or an Intertwine group is made from is left out.
 pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>) {
     if let Some((spine, _)) = blend_spine(n) {
         collect_path(&spine, out);
@@ -291,6 +291,14 @@ pub fn collect_points_with(n: &Node, symbols: &SymbolBoxes, out: &mut Vec<Point>
             for c in children {
                 collect_points_with(c, symbols, out);
             }
+        }
+        // Edit Text shows type flat, and its projection still maps with the plane.
+        NodeKind::Text(_) if n.extras().perspective.as_deref().is_some_and(|p| p.editing) => {
+            let mut shown = n.clone();
+            if let Some(p) = shown.extras_mut().perspective.as_deref_mut() {
+                p.editing = false;
+            }
+            collect_points_with(&shown, symbols, out);
         }
         _ => out.extend(plane_corners(n, symbols).into_iter().flatten()),
     }
