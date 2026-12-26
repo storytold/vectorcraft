@@ -871,14 +871,20 @@ fn type_with_a_contour_gradient_of_larger_cells_is_drawn_again() {
     let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
     let paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
     let d = page(TypeAntiAlias::Crisp, Some(FillLayer::new(Paint::Gradient(Box::new(paint)))));
-    crate::contour::with_cell_limit(1000, || {
-        let mut r = Renderer::new();
-        for frame in ["first", "second"] {
-            r.render(&d, W, H, Affine::IDENTITY, &RenderOptions::default());
-            assert!(r.stats.view_sized > 0 && r.stats.contour_fallbacks == 0, "the {frame} frame has larger cells");
-            assert_eq!(r.stats.type_edges, 1, "the {frame} frame draws the type");
-        }
+    // Fonts that change between the two frames would draw the type again too.
+    let frames = crate::contour::with_cell_limit(1000, || {
+        crate::tests_fontchange::with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            ["first", "second"].map(|frame| {
+                r.render(&d, W, H, Affine::IDENTITY, &RenderOptions::default());
+                (frame, r.stats)
+            })
+        })
     });
+    for (frame, stats) in frames {
+        assert!(stats.view_sized > 0 && stats.contour_fallbacks == 0, "the {frame} frame has larger cells");
+        assert_eq!(stats.type_edges, 1, "the {frame} frame draws the type");
+    }
 }
 
 /// A frame draws Crisp type from the pixels an earlier frame kept when the view only moved by
