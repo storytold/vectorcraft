@@ -6,75 +6,7 @@ use craft_cdr::synth::{self, V, chunk, list};
 use serde_json::json;
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
-fn walk(nodes: &[std::sync::Arc<Node>], out: &mut Vec<Node>) {
-    for n in nodes {
-        match &n.kind {
-            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => walk(children, out),
-            NodeKind::RulerGuide { .. } => {}
-            _ => out.push((**n).clone()),
-        }
-    }
-}
-
-fn paths(doc: &vectorcraft_doc::Document) -> Vec<Node> {
-    let mut out = Vec::new();
-    walk(&doc.layers, &mut out);
-    out
-}
-
-#[test]
-fn every_version_opens_as_editable_art() {
-    // Versions 14 on are ZIP packages.
-    for version in [500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 2000, 2700] {
-        let mut s = Session::new();
-        let r = open_bytes(&mut s, "drawing.cdr", &synth::sample_file(version, version >= 700), None).unwrap();
-        assert_eq!(r["format"], "cdr", "{version}");
-        let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(w.iter().any(|w| w.contains("CDR blends, contours")), "{version}: {w:?}");
-        let doc = &s.doc().unwrap().doc;
-        assert_eq!(doc.artboards.len(), 1);
-        assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
-        // The page's layer "Art", above the master page's desktop layer.
-        let names: Vec<String> = doc.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect();
-        assert_eq!(names.last().map(String::as_str), Some("Art"), "{version}: {names:?}");
-        let p = paths(doc);
-        // Five shapes on the page and one on the desktop.
-        assert_eq!(p.len(), 6, "{version}");
-        let rect = p.iter().find(
-            |n| matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Rectangle { w, .. } if (w - 100.0).abs() < 0.1)),
-        );
-        let rect = rect.unwrap_or_else(|| panic!("{version}: no live rectangle"));
-        let NodeKind::Path { live: Some(live), .. } = &rect.kind else { unreachable_in_test() };
-        let LiveShape::Rectangle { radii, .. } = **live else { unreachable_in_test() };
-        assert!(radii.iter().all(|r| (r - 5.0).abs() < 0.1), "{version}: {radii:?}");
-        assert!(p.iter().any(|n| matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Ellipse { .. }))));
-        // The rectangle is filled red and stroked 2 pt with round caps.
-        let a = &rect.appearance;
-        assert_eq!(a.items.len(), 2, "{version}");
-        // The master page's vertical guideline at 36 pt right of the page centre, a ruler guide
-        // on the top layer.
-        if version >= 600 {
-            let guides = doc.ruler_guides();
-            let top = doc.layers.last().map(|l| l.id);
-            assert!(
-                guides.iter().any(|g| g.vertical && (g.pos - (306.0 + 36.0)).abs() < 0.05 && g.artboard == Some(1) && g.layer == top),
-                "{version}: {guides:?}"
-            );
-        }
-    }
-}
-
-fn unreachable_in_test() -> ! {
-    panic!("the match above already checked the shape")
-}
-
-/// The live rectangle of `doc` that is 100 pt wide, with its node.
-fn sample_rect(doc: &vectorcraft_doc::Document) -> Node {
-    paths(doc)
-        .into_iter()
-        .find(|n| matches!(&n.kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Rectangle { w, .. } if (w - 100.0).abs() < 0.1)))
-        .unwrap_or_else(|| panic!("no live rectangle"))
-}
+include!("../../tests/support/cmd/fileio/tests_cdr.rs");
 
 #[test]
 fn versions_3_and_4_open_and_place_as_editable_art() {
@@ -88,9 +20,9 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
             let r = open_bytes(&mut s, name, &bytes, None).unwrap();
             assert_eq!(r["format"], "cdr", "{version} {name}");
             let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.iter().any(|w| w.contains("CDR blends, contours")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
-            // The reader opens PowerClip frames from version 4 on.
-            assert_eq!(w.iter().any(|w| w.contains("PowerClip")), version >= 400, "{version}: {w:?}");
+            assert!(w.iter().any(|w| w.contains("CDR blends, drop shadows")) && !w.iter().any(|w| w.contains("damaged")), "{version}: {w:?}");
+            // The object left out lies in no PowerClip frame.
+            assert!(!w.iter().any(|w| w.contains("PowerClip")), "{version}: {w:?}");
         }
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0), "{version}");
@@ -114,51 +46,6 @@ fn versions_3_and_4_open_and_place_as_editable_art() {
         s.execute("file.place", &json!({"name":"art.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
         assert!(s.doc().unwrap().doc.layers.iter().any(|l| !l.children().unwrap().is_empty()), "{version}");
     }
-}
-
-#[test]
-fn versions_1_and_2_open_and_place_as_editable_art() {
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::appearance::AppearanceItem;
-    for marker in *b"elm" {
-        let bytes = synth::wl_sample(marker);
-        let mut s = Session::new();
-        for name in ["drawing.cdr", "renamed.bin"] {
-            let r = open_bytes(&mut s, name, &bytes, None).unwrap();
-            assert_eq!(r["format"], "cdr", "{name}");
-            let w: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-            assert!(w.len() == 1 && w[0].contains("CDR blends, contours"), "{w:?}");
-        }
-        assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
-        let doc = &s.doc().unwrap().doc;
-        assert_eq!(doc.artboards.len(), 1);
-        assert_eq!((doc.artboards[0].rect.width().round(), doc.artboards[0].rect.height().round()), (612.0, 792.0));
-        assert_eq!(doc.layers.len(), 1);
-        // Bottom first in the document: the curve, the ellipse, then the rectangle in front.
-        let p = paths(doc);
-        assert_eq!(p.len(), 3);
-        assert!(matches!(&p[1].kind, NodeKind::Path { live: Some(l), .. } if matches!(**l, LiveShape::Ellipse { .. })));
-        let rect = sample_rect(doc);
-        assert_eq!(rect.id, p[2].id);
-        let NodeKind::Path { path, .. } = &rect.kind else { unreachable_in_test() };
-        let b = path.bounds().unwrap();
-        assert!((b.x0 - 206.0).abs() < 0.2 && (b.y1 - 296.0).abs() < 0.2 && (b.height() - 50.0).abs() < 0.2, "{b:?}");
-        let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = rect.appearance.items.as_slice() else {
-            panic!("{:?}", rect.appearance.items)
-        };
-        assert_eq!(fill.paint, Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)));
-        assert_eq!(stroke.paint, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
-        assert!((stroke.width - 2.0).abs() < 0.05, "{}", stroke.width);
-        // The curve is drawn at twice its size by its matrix: 100 pt wide.
-        let NodeKind::Path { path, .. } = &p[0].kind else { panic!("{:?}", p[0].kind) };
-        assert!((path.bounds().unwrap().width() - 100.0).abs() < 0.2);
-        assert_eq!(doc.color_mode, vectorcraft_doc::ColorMode::Cmyk);
-        s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
-        s.execute("file.place", &json!({"name":"art.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
-        assert!(s.doc().unwrap().doc.layers.iter().any(|l| !l.children().unwrap().is_empty()));
-    }
-    // The two letters alone are not taken for a drawing.
-    assert_eq!(detect("notes.bin", b"WLAN settings, exported as plain text for the help desk").map(|f| f.id), None);
 }
 
 #[test]
@@ -210,43 +97,6 @@ fn spot_colors_become_spot_swatches_and_cmyk_drawings_open_in_cmyk() {
     });
     assert!(filled_with_spot);
     assert_eq!(doc.color_mode, vectorcraft_doc::ColorMode::Cmyk);
-}
-
-#[test]
-fn detection_by_content_place_and_template() {
-    let bytes = synth::sample(1100, true);
-    let mut s = Session::new();
-    // A renamed drawing is found by its content.
-    assert_eq!(open_bytes(&mut s, "renamed.bin", &bytes, None).unwrap()["format"], "cdr");
-    assert_eq!(detect("drawing.cdt", &bytes).map(|f| f.id), Some("cdt"));
-    assert_eq!(detect("drawing.png", &bytes).map(|f| f.id), Some("cdr"));
-    // So is a package of version 14 or later, and other ZIP archives are not taken for one.
-    for version in [1400, 2700] {
-        let package = synth::sample_file(version, true);
-        assert_eq!(open_bytes(&mut s, "renamed.zip", &package, None).unwrap()["format"], "cdr", "{version}");
-        assert_eq!(detect("drawing.cdt", &package).map(|f| f.id), Some("cdt"));
-    }
-    let other = synth::zip(&[synth::Member { name: "content/other.dat".into(), data: vec![1, 2, 3], deflate: false }], b"");
-    assert_eq!(detect("archive.zip", &other).map(|f| f.id), None);
-    let r = open_bytes(&mut s, "letter.cdt", &bytes, Some("/t/letter.cdt".into())).unwrap();
-    assert_eq!(r["format"], "cdt");
-    assert!(s.doc().unwrap().path.is_none(), "a template opens untitled");
-    s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
-    s.execute("file.place", &json!({"name":"art.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
-    assert!(s.doc().unwrap().doc.layers.iter().any(|l| !l.children().unwrap().is_empty()));
-    // Packages place too.
-    for version in [1400, 2700] {
-        s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
-        let package = synth::sample_file(version, true);
-        s.execute("file.place", &json!({"name":"art.cdr", "dataBase64":vectorcraft_format::base64_encode(&package)})).unwrap();
-        assert!(s.doc().unwrap().doc.layers.iter().any(|l| !l.children().unwrap().is_empty()), "{version}");
-    }
-    for ext in ["cdr", "cdt"] {
-        let f = format(ext).unwrap();
-        assert!(f.read && !f.write);
-        assert!(OPEN_EXTS.contains(&ext) && PLACE_EXTS.contains(&ext) && UNASSOCIATED_EXTS.contains(&ext), "{ext}");
-        assert!(!SAVE_FORMATS.contains(&ext));
-    }
 }
 
 #[test]
@@ -537,6 +387,40 @@ fn containers_open_as_clipping_groups() {
     assert!(children[1..].iter().all(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })));
 }
 
+/// The steps of a contour open as a group of editable shapes beside the contoured object, placed by
+/// the group's matrix. A blend, whose steps the file does not store, is named in the warnings.
+#[test]
+fn contours_open_as_groups_and_blends_are_named_in_the_warnings() {
+    let v = V(1200);
+    let rect = |w: f64| synth::object(v, 1, &[(30, v.rect(w, w, 0.0))], None);
+    let open = |linked: synth::Node| {
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![linked, rect(40.0)])]);
+        super::cdr::import(&synth::file_of(1200, vec![page])).unwrap()
+    };
+    let matrix = Some([2.0, 0.0, 0.0, 2.0, 100.0, -30.0]);
+    let (doc, warnings) = open(synth::linked_group(v, 15, matrix, None, vec![rect(10.0), rect(15.0)]));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let layer = doc.layers.last().and_then(|l| l.children()).unwrap();
+    assert_eq!(layer.len(), 2, "{layer:?}");
+    let steps = layer.iter().find_map(|n| match &n.kind {
+        NodeKind::Group { children, clip: false } => Some(children),
+        _ => None,
+    });
+    let mut widths: Vec<f64> = Vec::new();
+    for step in steps.expect("the steps open as a group") {
+        let NodeKind::Path { live: Some(_), path, .. } = &step.kind else { panic!("{:?}", step.kind) };
+        let b = path.bounds().unwrap();
+        // 100 pt right of and 30 pt below the page center, y pointing down in the document.
+        assert!((b.x0 - 406.0).abs() < 0.2 && (b.y1 - 426.0).abs() < 0.2, "{b:?}");
+        widths.push(b.width().round());
+    }
+    widths.sort_by(f64::total_cmp);
+    assert_eq!(widths, [20.0, 30.0]);
+    let (doc, warnings) = open(synth::linked_group(v, 7, None, None, vec![]));
+    assert_eq!(paths(&doc).len(), 1);
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
+}
+
 /// A container whose clipped group holds only objects the reader leaves out (text here), or
 /// whose group holds a container of that same group, opens as a plain shape, and the warnings
 /// say that such frames opened empty.
@@ -558,12 +442,75 @@ fn containers_whose_contents_were_left_out_are_named_in_the_warnings() {
     let p = paths(&doc);
     let [frame] = p.as_slice() else { panic!("{p:?}") };
     assert!(matches!(frame.kind, NodeKind::Path { clipping: false, .. }), "{:?}", frame.kind);
-    assert!(warnings.iter().any(|w| w.contains("CDR blends, contours")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("CDR blends, drop shadows")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
     // The inner container names the group already being read, so it is left out at the limit.
     let (_, warnings) = open(vec![rect(10.0, vec![synth::container(5)])]);
     assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains(frames)), "{warnings:?}");
+}
+
+/// A container that keeps what it clips is not said to have opened empty when the reader leaves
+/// out something else: an object it does not read, beside the container or in it, or groups nested
+/// past its limit.
+#[test]
+fn a_container_that_keeps_its_contents_is_not_named_empty_for_other_losses() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, None)
+    };
+    let unread = || synth::object(v, 4, &[(30, v.rect(10.0, 10.0, 0.0))], None);
+    let nested = (0..300).fold(rect(5.0, vec![]), |inner, _| list(b"grp ", vec![inner]));
+    let unread_line = "CDR blends, drop shadows";
+    let cases = [
+        ("unread beside", vec![], vec![unread()], unread_line),
+        ("unread inside", vec![unread()], vec![], unread_line),
+        ("nested beside", vec![], vec![nested], "past the import limits"),
+    ];
+    for (case, inside, beside, loss) in cases {
+        let mut clipped = vec![rect(10.0, vec![])];
+        clipped.extend(inside);
+        let mut objects = vec![rect(40.0, vec![synth::container(5)])];
+        objects.extend(beside);
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", objects)]);
+        let bytes = synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        let kids = doc.layers[0].children().unwrap();
+        let [frame] = kids.as_slice() else { panic!("{case}: {kids:?}") };
+        let NodeKind::Group { children, clip: true } = &frame.kind else { panic!("{case}: {:?}", frame.kind) };
+        assert_eq!(children.len(), 2, "{case}: the frame and the shape in it");
+        assert!(warnings.iter().any(|w| w.contains(loss)), "{case}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("PowerClip")), "{case}: {warnings:?}");
+    }
+}
+
+/// A container whose only shape lies past the document's range clips nothing, and the warnings say
+/// that it opened empty; one that keeps another shape is not named.
+#[test]
+fn a_container_whose_shapes_lie_past_the_range_is_named_in_the_warnings() {
+    let v = V(1100);
+    let rect = |w: f64, extra: Vec<(u32, Vec<u8>)>, matrix: Option<[f64; 6]>| {
+        let mut args = vec![(30, v.rect(w, w, 0.0))];
+        args.extend(extra);
+        synth::object(v, 1, &args, matrix)
+    };
+    for keeps in [false, true] {
+        let mut clipped = vec![rect(10.0, vec![], Some([1e9, 0.0, 0.0, 1e9, 0.0, 0.0]))];
+        if keeps {
+            clipped.push(rect(10.0, vec![], None));
+        }
+        let doc = list(b"doc ", vec![synth::clpt(vec![(5, clipped)])]);
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", vec![rect(40.0, vec![synth::container(5)], None)])]);
+        let bytes = synth::riff(1100, &[chunk(b"vrsn", 1100u16.to_le_bytes().to_vec()), doc, page]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert_eq!(paths(&doc).len(), if keeps { 2 } else { 1 }, "{keeps}");
+        assert!(warnings.iter().any(|w| w.contains("past the import limits")), "{keeps}: {warnings:?}");
+        let named = warnings.iter().any(|w| w.contains("PowerClip frames whose contents were left out opened empty"));
+        assert_eq!(named, !keeps, "{keeps}: {warnings:?}");
+    }
 }
 
 /// Artistic text of a version 8 or 13 drawing opens as point type and paragraph text as area type
@@ -788,6 +735,239 @@ fn lenses_and_transparency_are_named_in_the_warnings() {
     assert_eq!(warnings, ["CDR lenses and object transparency were not applied, and the objects they are on show opaque"]);
 }
 
+/// Tiles of 36 × 18 points showing picture 9, in the units of the file.
+const TILE: synth::Tile = synth::Tile { picture: 9, size: [127_000, 63_500], start: [0, 0], stagger: 0, flags: 0 };
+/// The start of the warning that names the fills left out.
+const FILLS_LEFT_OUT: &str = "CDR fountain, vector pattern and PostScript fills were left out";
+
+/// Magenta for the 0 bits of a two-color pattern and red for its 1 bits.
+fn magenta_and_red() -> Option<[[u8; 12]; 2]> {
+    Some([synth::color(2, [0, 100, 0, 0]), synth::color(5, [0, 0, 255, 0])])
+}
+
+/// Two-color picture 9, 8 pixels wide and 2 high, which no flip or turn leaves as it is.
+fn two_color_picture() -> synth::Node {
+    synth::bmpf(9, 8, &[vec![0b1010_0000], vec![0b0000_1111]])
+}
+
+/// A drawing of version 13 with the fill records `fills`, the `bmpt` list `pictures` and one layer
+/// of `objects`.
+fn tiled_drawing(fills: Vec<Vec<u8>>, pictures: Vec<synth::Node>, objects: Vec<synth::Node>) -> Vec<u8> {
+    let fills = fills.into_iter().map(|f| chunk(b"fild", f)).collect();
+    let v = V(1300);
+    let paints = list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), list(b"filt", fills)]);
+    let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", objects)]);
+    synth::riff(1300, &[chunk(b"vrsn", 1300u16.to_le_bytes().to_vec()), paints, list(b"bmpt", pictures), page])
+}
+
+/// A square of 40 points from the origin with fill `fill`, placed by `matrix`, with the further
+/// arguments `extra`.
+fn filled_square(fill: u32, matrix: Option<[f64; 6]>, extra: Vec<(u32, Vec<u8>)>) -> synth::Node {
+    let v = V(1300);
+    let mut args = vec![(20, fill.to_le_bytes().to_vec()), (30, v.rect(40.0, 40.0, 0.0))];
+    args.extend(extra);
+    synth::object(v, 1, &args, matrix)
+}
+
+/// The pattern each fill of `n` paints with, and where it places the first tile.
+fn pattern_fills(n: &Node) -> Vec<(String, craft_geom::Affine)> {
+    use vectorcraft_doc::appearance::AppearanceItem;
+    let paint = |i: &AppearanceItem| match i {
+        AppearanceItem::Fill(f) => match &f.paint {
+            vectorcraft_color::Paint::Pattern { pattern, xf } => Some((pattern.clone(), *xf)),
+            _ => None,
+        },
+        AppearanceItem::Stroke(_) => None,
+    };
+    n.appearance.items.iter().filter_map(paint).collect()
+}
+
+/// Whether `xf` only moves, to (`x`, `y`).
+fn moves_to(xf: craft_geom::Affine, x: f64, y: f64) -> bool {
+    xf.as_coeffs().iter().zip([1.0, 0.0, 0.0, 1.0, x, y]).all(|(a, b)| (a - b).abs() < 1e-3)
+}
+
+/// A shape filled with a two-color pattern opens filled with a pattern swatch: the first tile
+/// starts at the bottom left corner of the shape, its picture is upright, and the tiles repeat
+/// upward. The tile is drawn with paths in the file's two colors.
+#[test]
+fn a_two_color_pattern_opens_as_a_swatch_of_paths() {
+    let v = V(1300);
+    let bytes = tiled_drawing(vec![v.tiles(1, TILE, magenta_and_red())], vec![two_color_picture()], vec![filled_square(1, None, vec![])]);
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    let [(name, xf)] = pattern_fills(&square).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+    // The page's center, where the square's bottom left corner lies, is at (306, 396).
+    assert!(moves_to(xf, 306.0, 378.0), "{xf:?}");
+    let [def] = doc.patterns.as_slice() else { panic!("{:?}", doc.patterns) };
+    assert_eq!(def.name, name);
+    assert!((def.width() - 36.0).abs() < 1e-3 && (def.height() - 18.0).abs() < 1e-3, "{:?}", def.tile);
+    assert!(doc.swatches.iter().any(|s| s.name == name && matches!(&s.paint, vectorcraft_color::Paint::Pattern { pattern, .. } if *pattern == name)));
+    let colors: Vec<_> = def
+        .art
+        .iter()
+        .filter_map(|n| match n.appearance.items.first()?.paint() {
+            vectorcraft_color::Paint::Solid { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    use vectorcraft_color::Color;
+    assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0)], "the 1 bits below the 0 bits");
+    let img = vectorcraft_render::Renderer::new().render_region(&doc, craft_geom::Rect::new(306.0, 356.0, 346.0, 396.0), 1.0, true);
+    let px = img.to_straight();
+    // The middle of each picture pixel, 4.5 points wide and 9 high: magenta has blue in it, red none.
+    let bits = |y: usize| -> Vec<bool> { (0..8).map(|i| px[(y * img.width as usize + (i * 9 + 4) / 2) * 4 + 2] < 60).collect() };
+    let rows = [0b1010_0000u8, 0b0000_1111].map(|r| (0..8).map(|i| r >> (7 - i) & 1 == 1).collect::<Vec<bool>>());
+    for (y, row) in [(26, 0), (35, 1), (8, 0), (17, 1)] {
+        assert_eq!(bits(y), rows[row], "row {y}");
+    }
+}
+
+/// Texture fills open as tiles of the image their bitmap is stored as: RGB pixels as they are and
+/// CMYK pixels with their inks.
+#[test]
+fn texture_fills_open_as_swatches_of_their_bitmap() {
+    let v = V(1300);
+    let rgb = bitmap(1, 24, (1..=9).collect(), (10..=18).collect());
+    let cmyk = bitmap(3, 32, (1..=12).collect(), (13..=24).collect());
+    for (picture, inks) in [(rgb, false), (cmyk, true)] {
+        let bytes = tiled_drawing(vec![v.tiles(1, TILE, None)], vec![synth::bmp(v, 9, &picture, None)], vec![filled_square(1, None, vec![])]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+        let [(name, xf)] = pattern_fills(&square).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+        assert!(moves_to(xf, 306.0, 378.0), "{xf:?}");
+        let [art] = doc.pattern(&name).unwrap().art.as_slice() else { panic!("{:?}", doc.patterns) };
+        let NodeKind::Image(im) = &art.kind else { panic!("{:?}", art.kind) };
+        assert_eq!((im.width, im.height), (3, 2));
+        let end = im.xf * craft_geom::Point::new(3.0, 2.0);
+        assert!((end.x - 36.0).abs() < 1e-3 && (end.y - 18.0).abs() < 1e-3, "{end:?}");
+        if inks {
+            let kept = doc.images.get(&im.key).and_then(|b| b.cmyk()).expect("CMYK inks");
+            assert_eq!(kept.data, (1..=24).collect::<Vec<u8>>());
+        } else {
+            // The file stores blue first.
+            let px = rgba(&doc, im);
+            assert_eq!([px.get_pixel(0, 0).0, px.get_pixel(2, 1).0], [[3, 2, 1, 255], [18, 17, 16, 255]]);
+        }
+    }
+}
+
+/// Shapes filled with one picture share its swatch and its stored image, each placing the tiles at
+/// its own corner. A turned and scaled shape has upright tiles of the same size at the corner of
+/// its box. A fill with tiles of another size scales the swatch.
+#[test]
+fn shapes_filled_with_one_picture_share_its_swatch_and_image() {
+    let v = V(1300);
+    let gray = bitmap(5, 8, vec![0, 128, 255], vec![1, 2, 3]);
+    let larger = synth::Tile { size: [254_000, 127_000], ..TILE };
+    let bytes = tiled_drawing(
+        vec![v.tiles(1, TILE, None), v.tiles(2, larger, None)],
+        vec![synth::bmp(v, 9, &gray, None)],
+        vec![
+            filled_square(1, Some([1.0, 0.0, 0.0, 1.0, 100.0, 50.0]), vec![]),
+            // Turned a quarter and doubled: a box of 80 points from (-80, 0).
+            filled_square(1, Some([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]), vec![]),
+            filled_square(2, None, vec![]),
+        ],
+    );
+    let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let fills: Vec<_> = paths(&doc).iter().flat_map(pattern_fills).collect();
+    // Bottom to top.
+    let [large, turned, moved] = fills.as_slice() else { panic!("{fills:?}") };
+    assert_eq!([&turned.0, &large.0], [&moved.0; 2]);
+    // Each fill's first tile, twice as large on the last shape.
+    let tile = doc.pattern(&moved.0).unwrap().tile;
+    for (fill, at) in [(moved, [406.0, 328.0, 442.0, 346.0]), (turned, [226.0, 378.0, 262.0, 396.0]), (large, [306.0, 360.0, 378.0, 396.0])] {
+        let first = fill.1.transform_rect_bbox(tile);
+        let got = [first.x0, first.y0, first.x1, first.y1];
+        for (a, b) in got.iter().zip(at) {
+            assert!((a - b).abs() < 1e-2, "{got:?} is not {at:?}");
+        }
+    }
+    assert_eq!((doc.patterns.len(), doc.images.len()), (1, 1));
+    // Placed in another document, the art brings its swatches and the image along.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":100,"height":100})).unwrap();
+    s.execute("file.place", &json!({"name":"art.cdr", "dataBase64":vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    let placed = &s.doc().unwrap().doc;
+    let used: Vec<_> = paths(placed).iter().flat_map(pattern_fills).collect();
+    assert_eq!(used.len(), 3);
+    for (name, _) in &used {
+        assert!(placed.pattern(name).is_some(), "{name}");
+    }
+}
+
+/// A container filled with tiles keeps them on its clipping path; one whose outline is behind its
+/// fill has them there only, not on the shape that holds the outline.
+#[test]
+fn a_container_filled_with_tiles_keeps_them_on_its_clipping_path() {
+    let v = V(1300);
+    let black = synth::color(2, [0, 0, 0, 100]);
+    // Line type 0x12 puts the outline behind the fill.
+    let outlines = list(b"otlt", vec![chunk(b"outl", v.outline(2, synth::Pen { line_type: 0x12, width: 4.0, cap: 0, join: 0 }, &black, &[]))]);
+    for behind in [false, true] {
+        let mut extra = vec![synth::container(5)];
+        if behind {
+            extra.push((10, 2u32.to_le_bytes().to_vec()));
+        }
+        let pictures = vec![two_color_picture(), synth::clpt(vec![(5, vec![filled_square(0, None, vec![])])]), outlines.clone()];
+        let bytes = tiled_drawing(vec![v.tiles(1, TILE, magenta_and_red())], pictures, vec![filled_square(1, None, extra)]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        assert!(!warnings.iter().any(|w| w.starts_with(FILLS_LEFT_OUT)), "{warnings:?}");
+        let art = paths(&doc);
+        assert_eq!(art.len(), if behind { 3 } else { 2 }, "{art:?}");
+        for n in &art {
+            let clips = matches!(n.kind, NodeKind::Path { clipping: true, .. });
+            assert_eq!(pattern_fills(n).len(), usize::from(clips), "behind {behind}: {n:?}");
+        }
+    }
+}
+
+/// Tiles far too small for their shape are left out with the warning that names fills, and tiles
+/// the file moves along by rows open as plain tiles with it.
+#[test]
+fn tiles_past_a_limit_are_left_out_and_shifted_ones_open_plain() {
+    let v = V(1300);
+    let sized = |size| synth::Tile { size, ..TILE };
+    // Tiles under 0.01 points, then more than 10,000,000 tiles of 0.0116 points.
+    for (tile, fills) in [(sized([1, 1]), 0), (sized([41, 41]), 0), (synth::Tile { stagger: 50, ..TILE }, 1)] {
+        let bytes = tiled_drawing(vec![v.tiles(1, tile, magenta_and_red())], vec![two_color_picture()], vec![filled_square(1, None, vec![])]);
+        let (doc, warnings) = super::cdr::import(&bytes).unwrap();
+        let [square] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{p:?}"));
+        assert_eq!(pattern_fills(&square).len(), fills, "{tile:?}");
+        assert_eq!(doc.patterns.len(), fills, "{tile:?}");
+        let [w] = warnings.as_slice() else { panic!("{warnings:?}") };
+        assert!(w.starts_with(FILLS_LEFT_OUT), "{w}");
+    }
+}
+
+/// A line with an arrowhead at its start, at its end or at both opens as a stroked line without
+/// them, and the warnings say so. A line whose outline names none gives no warning.
+#[test]
+fn arrowheads_are_named_in_the_warnings() {
+    let triangle = [(0.0, 0.0, 0x0C), (-6.0, 3.0, 0x44), (-6.0, -3.0, 0x44), (0.0, 0.0, 0x48)];
+    for version in [600, 1300] {
+        let v = V(version);
+        for ids in [[7, 0], [0, 7], [7, 7], [0, 0]] {
+            let pen = synth::Pen { line_type: 2, width: 2.0, cap: 0, join: 0 };
+            let outline = v.arrowed(v.outline(1, pen, &synth::color(5, [0, 0, 255, 0]), &[]), 0, ids);
+            let head = chunk(b"arrw", synth::arrow(7, false, 5.0, &triangle, 1));
+            let styles = list(b"doc ", vec![list(b"arrt", vec![head]), list(b"otlt", vec![chunk(b"outl", outline)])]);
+            let points = v.points(&[(0.0, 0.0, 0x00), (72.0, 0.0, 0x40)]);
+            let line = synth::object(v, 3, &[(10, 1u32.to_le_bytes().to_vec()), (30, points)], None);
+            let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "Art", vec![line])]);
+            let (doc, warnings) = super::cdr::import(&synth::file_of(version, vec![styles, page])).unwrap();
+            let [line] = paths(&doc).try_into().unwrap_or_else(|p| panic!("{version} {ids:?}: {p:?}"));
+            assert_eq!(line.appearance.items.len(), 1, "{version} {ids:?}: {:?}", line.appearance);
+            let expected: &[&str] = if ids == [0, 0] { &[] } else { &["CDR outline arrowheads were left out"] };
+            assert_eq!(warnings, expected, "{version} {ids:?}");
+        }
+    }
+}
+
 /// A uniform transparency, a winding flag and hidden and locked flags of a drawing of version 16
 /// open as the object's opacity, blend mode and fill rule and as hidden and locked nodes, without
 /// a warning.
@@ -827,50 +1007,4 @@ fn transparency_of_drawings_before_version_13_opens_on_the_art() {
         let [n] = art.as_slice() else { panic!("{version}: {art:?}") };
         assert!((n.opacity - 0.6).abs() < 1e-6 && n.blend == vectorcraft_color::BlendMode::Overlay, "{version}: {} {:?}", n.opacity, n.blend);
     }
-}
-
-/// A drawing whose open left things out is not written over unasked: the file stays as it was
-/// until the write says `acknowledgeLoss`.
-#[test]
-fn a_drawing_the_open_left_things_out_of_is_not_written_over_unasked() {
-    let d = std::env::temp_dir().join(format!("vc-cdr-lossy-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let src = d.join("drawing.cdr");
-    let original = synth::sample_file(1300, true);
-    std::fs::write(&src, &original).unwrap();
-    let mut s = Session::new();
-    let opened = s.execute("document.open", &json!({ "path": src.to_string_lossy() })).unwrap();
-    assert!(opened["warnings"].to_string().contains("CDR blends, contours"), "{opened}");
-    let e = s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg" })).unwrap_err().to_string();
-    assert!(e.contains("acknowledgeLoss"), "{e}");
-    assert_eq!(std::fs::read(&src).unwrap(), original);
-    s.execute("document.export", &json!({ "path": src.to_string_lossy(), "format": "svg", "acknowledgeLoss": true })).unwrap();
-    assert_ne!(std::fs::read(&src).unwrap(), original);
-    std::fs::remove_dir_all(d).ok();
-}
-
-#[test]
-fn other_versions_and_damaged_drawings_say_why() {
-    let mut s = Session::new();
-    // A RIFF file that names version 2: files of versions 1 and 2 are not RIFF files.
-    let e = open_bytes(&mut s, "old.cdr", &synth::riff(200, &[]), None).unwrap_err().to_string();
-    assert!(e.contains("can't be read (RIFF files of versions before 3 are not read)"), "{e}");
-    let e = open_bytes(&mut s, "new.cdr", &synth::riff(2800, &[]), None).unwrap_err().to_string();
-    assert!(e.contains("CDR 28 drawings can't be opened: VectorCraft reads versions 1 to 27"), "{e}");
-    // A file that starts like one of version 1 or 2 but whose offsets don't fit it.
-    let e = open_bytes(&mut s, "odd.cdr", b"WLe\0 and no more", None).unwrap_err().to_string();
-    assert!(e.contains("can't be read (not a CDR drawing)"), "{e}");
-    // A package cut short, and one whose drawing is encrypted (flag bit 0 of its directory entry).
-    let package = synth::sample_file(1400, false);
-    let e = open_bytes(&mut s, "cut.cdr", &package[..package.len() / 2], None).unwrap_err().to_string();
-    assert!(e.contains("can't be read (damaged package directory)"), "{e}");
-    let mut encrypted = package.clone();
-    let dir = package.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
-    encrypted[dir + 8] |= 1;
-    let e = open_bytes(&mut s, "locked.cdr", &encrypted, None).unwrap_err().to_string();
-    assert!(e.contains("can't be read (encrypted packages are not read)"), "{e}");
-    let mut big = synth::riff(1100, &[]);
-    big[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
-    // A declared size past the end keeps what the file holds.
-    assert!(open_bytes(&mut s, "cut.cdr", &big, None).is_ok());
 }

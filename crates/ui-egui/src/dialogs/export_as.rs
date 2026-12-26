@@ -393,7 +393,7 @@ pub(super) fn exported(selection: bool, mut params: Value) -> Value {
 /// export stops before the save panel.
 pub fn export_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
-    fileio::selection_doc(st, "document.exportSelection", false).map_err(|e| e.to_string())?;
+    fileio::selection_doc(st, "document.exportSelection", "svg").map_err(|e| e.to_string())?;
     io::selection_path(app, |app, path| {
         let f = fileio::writable_format(None, Some(&path))?;
         let plugin = vectorcraft_plugins::export::by_format(f.id);

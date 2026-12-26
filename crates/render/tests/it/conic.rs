@@ -92,6 +92,7 @@ fn stop_colors_and_opacity_follow_the_ramp() {
     // Just past the start: opaque red. Just before the seam: nearly clear, the paper showing.
     let start = img.over_white(90, 52);
     assert!(start[0] > 235 && start[1] < 30 && start[2] < 30, "{start:?}");
+    // test-lint: allow all-unguarded a pixel over white is always three channels
     assert!(img.over_white(90, 47).iter().all(|&c| c > 200), "{:?}", img.over_white(90, 47));
 }
 

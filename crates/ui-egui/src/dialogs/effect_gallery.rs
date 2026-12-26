@@ -1653,11 +1653,11 @@ mod tests {
         let ctx = panel.ctx().clone();
         let dialogs = panel.app().dialogs().unwrap();
         let before = layer_colors(&panel);
-        assert_eq!(before, [Some("#4da6ff".to_owned()), Some("#4da6ff".to_owned())]);
+        assert_eq!(before, [Some("#0000ff".to_owned()), Some("#0000ff".to_owned())]);
 
         let picker = press_swatch(&mut panel);
         let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
-        assert_eq!(opened.fields.unwrap()["color"], "#4da6ff");
+        assert_eq!(opened.fields.unwrap()["color"], "#0000ff");
         dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
         assert!(dialogs.with(|host| host.cancel_by_id(&ctx, picker)));
         panel.frame();
