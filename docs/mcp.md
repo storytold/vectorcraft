@@ -8190,7 +8190,9 @@ That group adds a level: `warnings` of the command reports art that is then too 
 When editable art of any file nests too deep where `file.place` or a paste after `clipboard.import*` puts it (inside an
 isolated group, or in place of an object in groups), the deepest objects are merged into the group around them, and
 symbol instances and pattern paints drawn too deep are left out; `warnings` reports both. A place where the art's group
-fits but nothing in it does is still refused.
+fits but nothing in it does is still refused. When only a clipping path is left, it is kept if it is visible and paints,
+or if a group around it in the art paints its members, and for a paste also if the group pasted into or one around that
+does.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.

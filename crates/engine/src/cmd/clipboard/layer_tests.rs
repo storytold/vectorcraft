@@ -487,6 +487,67 @@ fn the_painted_clipping_path_of_a_layer_drawn_too_deep_stays() {
     }
 }
 
+/// Pasted into a group where all the art that a clipping path clips is drawn too deep, the clip group
+/// stays with that path alone if the path is visible and paints, or if the clip group or the group
+/// pasted into paints the clipping region. If none paints, the paste is refused.
+#[test]
+fn a_paste_keeps_a_painted_clipping_path_whose_art_is_drawn_too_deep() {
+    let yellow = || Paint::solid(Color::from_hex("#ffff00").unwrap());
+    for (what, clip_painted, clip_visible, group_painted, target_painted) in [
+        ("nothing paints", false, true, false, false),
+        ("the clipping path paints", true, true, false, false),
+        ("the clipping path is hidden", true, false, false, false),
+        ("the clip group paints", false, true, true, false),
+        ("the group pasted into paints", false, true, false, true),
+    ] {
+        let mut d = deep_symbols_document();
+        let mut clip = centered_square(&mut d, 0.0, "#ff0000");
+        clip.visible = clip_visible;
+        if !clip_painted {
+            clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        }
+        if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+            *clipping = true;
+        }
+        // In the first layer the instance is 30 deep and draws as deep as it can.
+        let mut art = instance(&mut d, 0);
+        for _ in 0..MAX_DEPTH - 5 {
+            art = Node::group(d.alloc_id(), vec![art.into()]);
+        }
+        let mut clipped = Node::group(d.alloc_id(), vec![clip.into(), art.into()]);
+        clipped.set_clips(true);
+        if group_painted {
+            clipped.appearance.set_fill(yellow());
+        }
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, clipped).unwrap();
+        assert!(!d.too_deep(None), "the file is within the caps");
+
+        let mut t = session();
+        t.load_clipboard(Clipboard::from_document(&d), &json!({})).unwrap();
+        let group = isolated_group(&mut t);
+        if target_painted {
+            doc_mut(&mut t).node_mut(group).unwrap().appearance.set_fill(yellow());
+        }
+        let pasted = t.execute("edit.pasteInPlace", &json!({}));
+        if !((clip_painted && clip_visible) || group_painted || target_painted) {
+            assert_eq!(pasted.unwrap_err().to_string(), crate::TOO_DEEP, "{what}");
+            assert_eq!(node(&t, group).children().unwrap().len(), 1, "{what}");
+            continue;
+        }
+        let pasted = pasted.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let note = json!(vectorcraft_doc::depth::symbols_note());
+        assert!(pasted["warnings"].as_array().unwrap().contains(&note), "{what}: {pasted}");
+        let into = node(&t, group);
+        let left = &into.children().unwrap()[1];
+        assert!(left.clips(), "{what}");
+        assert!(matches!(left.children().unwrap()[0].kind, NodeKind::Path { clipping: true, .. }), "{what}");
+        let mut instances = 0;
+        left.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(instances, 0, "{what}");
+    }
+}
+
 /// The paste is refused if it would supply a missing symbol and make an existing instance draw too
 /// deep. The instance stays in its group at either depth.
 #[test]

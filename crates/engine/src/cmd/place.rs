@@ -1101,19 +1101,25 @@ fn holds_objects(n: &Node, painted: bool) -> bool {
     }
     let painted = painted || n.appearance.paints_members();
     let Some(held) = n.children() else { return !n.is_guide() };
-    held.iter().enumerate().any(|(i, c)| {
-        if i == 0 && n.clips() {
-            let paint = c.clip_paint();
-            paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some() || painted
-        } else {
-            holds_objects(c, painted)
-        }
-    })
+    held.iter().enumerate().any(|(i, c)| if i == 0 && n.clips() { painted || clip_paints(c) } else { holds_objects(c, painted) })
 }
 
-/// Does `n` hold a visible object besides clipping paths, whether or not `n` itself shows?
-pub(super) fn holds_art(n: &Node) -> bool {
-    n.children().is_none_or(|held| held.iter().skip(usize::from(n.clips())).any(|c| c.visible && holds_art(c)))
+/// Does clipping path `clip` paint a fill, a stroke or the art along a type path, hidden or not?
+fn clip_paints(clip: &Node) -> bool {
+    let paint = clip.clip_paint();
+    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
+}
+
+/// Does `n` hold a visible object besides clipping paths that paint nothing, whether or not `n`
+/// itself shows? A clipping path counts as in [`holds_objects`], and `painted` is as there, but a
+/// hidden one paints nothing of its own.
+pub(super) fn holds_art(n: &Node, painted: bool) -> bool {
+    let Some(held) = n.children() else { return true };
+    let painted = painted || n.appearance.paints_members();
+    held.iter().enumerate().any(|(i, c)| {
+        let clip = i == 0 && n.clips();
+        (clip && painted) || (c.visible && if clip { clip_paints(c) } else { holds_art(c, painted) })
+    })
 }
 
 /// Brings the art of `group`, placed `depth` deep in `d`, within the caps, with a warning: inside a
@@ -1122,8 +1128,9 @@ pub(super) fn holds_art(n: &Node) -> bool {
 fn limit_placed(d: &Document, group: &mut Node, depth: usize, warnings: &mut Vec<String>) -> Result<bool> {
     let Some(children) = group.children_mut().filter(|_| depth < vectorcraft_doc::MAX_DEPTH) else { return Ok(false) };
     let changed = d.limit_art_noting(children, depth + 1, warnings);
-    // Placing only empty groups, or the frame that clips the art, is no use.
-    if changed && !holds_art(group) {
+    // Placing only empty groups, or the frame that clips the art, is no use, also where a group
+    // around them paints its members.
+    if changed && !holds_art(group, false) {
         return Err(EngineError::Other(crate::TOO_DEEP.into()));
     }
     Ok(changed)

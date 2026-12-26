@@ -2287,7 +2287,8 @@ fn move_pasted(node: &mut Node, xf: Affine, scaling: vectorcraft_doc::Scaling, f
 /// were read from another app's data. That art fits in a layer, 2 deep, as it was read. What nests
 /// too deep below that is merged or left out, as Place does, with a warning in `notes`, and `ids`
 /// becomes what is left of the objects. A path whose pattern paint is left out stays, as Place keeps
-/// it. An error when no object is left, or only hidden ones of art that showed.
+/// it. An error when no object is left, or only hidden ones of art that showed. A clipping path counts
+/// as an object when it paints, or when a group or layer around it paints its members.
 fn limit_pasted(
     d: &mut Document,
     clip: &Clipboard,
@@ -2299,16 +2300,17 @@ fn limit_pasted(
         return Ok(());
     }
     for parent in parents {
-        let depth = d.ancestry(parent).map_or(1, |up| up.len() + 1);
+        let up = d.ancestry(parent).unwrap_or_default();
+        let depth = up.len() + 1;
         if !(3..=vectorcraft_doc::MAX_DEPTH).contains(&depth) {
             continue;
         }
+        let painted = up.iter().filter_map(|id| d.node(*id)).any(|n| n.appearance.paints_members());
         let all: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
         // Nothing an object holds fits at the cap: the edit refuses a group there. A compound path
         // becomes one path.
-        let group = |c: &Arc<Node>| {
-            all.contains(&c.id) && !matches!(c.kind, NodeKind::Compound { .. }) && c.children().is_some_and(|held| !held.is_empty())
-        };
+        let group =
+            |c: &Arc<Node>| all.contains(&c.id) && !matches!(c.kind, NodeKind::Compound { .. }) && c.children().is_some_and(|held| !held.is_empty());
         if depth == vectorcraft_doc::MAX_DEPTH && d.node(parent).and_then(Node::children).is_some_and(|held| held.iter().any(group)) {
             continue;
         }
@@ -2325,7 +2327,7 @@ fn limit_pasted(
             children.extend(run);
         }
         if changed {
-            if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n)) {
+            if !left.iter().any(|n| (n.visible || !shown) && super::place::holds_art(n, painted)) {
                 return Err(EngineError::Other(crate::TOO_DEEP.into()));
             }
             let pasted: std::collections::HashSet<NodeId> = held.iter().map(|c| c.id).filter(|id| all.contains(id)).collect();
