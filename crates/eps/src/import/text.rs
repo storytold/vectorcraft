@@ -2887,8 +2887,8 @@ pub(super) const UNMAPPED_CMAP: &str = "characters in a CMap that VectorCraft do
 pub(super) const UNSHOWN_CMAP: &str =
     "type that isn't shown is in a CMap that VectorCraft doesn't have: what the file places by the size of that type may lie in other places";
 
-/// Take [`UNSHOWN_CMAP`] out of the warnings of a program that was run when another of them says that
-/// the document has characters that may differ from the file's.
+/// Take [`UNSHOWN_CMAP`] out of the warnings of a file, those of its page and of its editing copy,
+/// when another of them says that the document has characters that may differ from the file's.
 pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
     if warnings.iter().any(|w| w == NEAR_CMAP || w == UNMAPPED_CMAP) {
         warnings.retain(|w| w != UNSHOWN_CMAP);

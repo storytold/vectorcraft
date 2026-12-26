@@ -1984,6 +1984,14 @@ fn characters_in_a_cmap_vectorcraft_lacks_warn_when_the_document_has_them() {
             format!("<{hex}> false charpath strokepath fill"),
             format!("gsave <{hex}> false charpath clip newpath 0 0 90 90 rectfill grestore"),
             format!("gsave <{hex}> false charpath clip clippath initclip fill grestore"),
+            // A clip repeated with nothing drawn in it is a path that nothing paints.
+            format!("gsave <{hex}> false charpath clip clip grestore"),
+            // The second clip covers the page, so it isn't kept.
+            format!(
+                "gsave newpath -10 -10 moveto 200 200 lineto 10 20 moveto <{hex}> false charpath clip clippath initclip clip \
+                 newpath 0 0 90 90 rectfill grestore"
+            ),
+            format!("{{0 0 90 90 setbbox 10 20 moveto <{hex}> false charpath}} ufill"),
             format!("<{hex}> false charpath {{pop pop}} {{pop pop}} {{pop pop pop pop pop pop}} {{}} pathforall newpath"),
             format!("<{hex}> false charpath false upath pop newpath"),
             format!("gsave nulldevice 10 20 moveto <{hex}> false charpath false upath grestore ufill"),
@@ -1994,8 +2002,9 @@ fn characters_in_a_cmap_vectorcraft_lacks_warn_when_the_document_has_them() {
     }
 }
 
-/// The same characters only measured, by `stringwidth`, by `cshow`, by the bounds of their outlines
-/// or on the null device, give a warning that is not a loss. A CMap VectorCraft has gives none.
+/// The same characters only measured, by `stringwidth`, by `cshow`, by the bounds of their outlines,
+/// on the null device or in the colorant `None`, which paints nothing, give a warning that is not a
+/// loss. A CMap VectorCraft has gives none.
 #[test]
 fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
     let measured = |hex: &str| {
@@ -2008,6 +2017,9 @@ fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
             format!("gsave <{hex}> false charpath clip grestore"),
             format!("gsave nulldevice 10 20 moveto <{hex}> show grestore"),
             format!("gsave nulldevice 10 20 moveto <{hex}> false charpath clip fill grestore"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> show"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> false charpath fill"),
+            format!("[/Separation /None /DeviceGray {{}}] setcolorspace <{hex}> false charpath stroke"),
         ]
     };
     for (set, hex, _, _) in unsure_fonts() {
@@ -2020,6 +2032,47 @@ fn characters_in_a_cmap_vectorcraft_lacks_are_no_loss_when_only_measured() {
         let r = super::tests::read(&format!("/X /90ms-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill 10 20 moveto {used}"));
         assert_eq!(super::tests::program_warnings(&r.warnings), Vec::<&String>::new(), "{used}: {:?}", r.warnings);
     }
+}
+
+/// Two clips to the same outline are one clip in the document. It warns for the characters of both
+/// once art is drawn in it, or once it is a path that nothing paints.
+#[test]
+fn a_repeated_glyph_clip_warns_for_the_characters_of_both() {
+    use super::text::{NEAR_CMAP, UNMAPPED_CMAP, UNSHOWN_CMAP};
+    // The same character of one font, over a CMap VectorCraft has and over one read by a stand-in.
+    let clip = |cmap: &str, font: &str, hex: &str| {
+        format!("/X /{cmap} [/{font}] composefont 20 scalefont setfont newpath 10 20 moveto <{hex}> false charpath clip")
+    };
+    let (exact, near) = (clip("90ms-RKSJ-H", "Ryumin-Light", "93fa"), clip("78-RKSJ-H", "Ryumin-Light", "93fa"));
+    // The empty glyph of a font the file carries, over CMaps that give each of the two warnings.
+    let carried = String::from_utf8(cid_font(true)).unwrap();
+    let cmaps = format!("{carried}{}{}", extending_cmap("Near-H", "78-RKSJ-H", ""), extending_cmap("Unmapped-H", "GBT-H", ""));
+    let (first, second) = (clip("Near-H", "TestCID", "41"), clip("Unmapped-H", "TestCID", "2122"));
+    let drawn = "newpath 0 0 90 90 rectfill";
+    let cases: [(String, &[&str]); 5] = [
+        (format!("gsave {exact} {near} {drawn} grestore"), &[NEAR_CMAP]),
+        (format!("gsave {exact} {near} grestore"), &[NEAR_CMAP]),
+        (format!("gsave {near} {exact} grestore"), &[NEAR_CMAP]),
+        (format!("{cmaps} gsave {first} {second} {drawn} grestore"), &[NEAR_CMAP, UNMAPPED_CMAP]),
+        // Another clip follows, so the outline is no path of its own, and nothing is drawn in it.
+        (format!("gsave {exact} {near} 0 0 9 9 rectclip grestore"), &[UNSHOWN_CMAP]),
+    ];
+    for (body, warnings) in cases {
+        let r = super::tests::read(&format!("0 0 5 5 rectfill {body}"));
+        assert_eq!(super::tests::program_warnings(&r.warnings), warnings, "{body}: {:?}", r.warnings);
+    }
+}
+
+/// A glyph clip nested too deep to be kept warns of the character differences at once.
+#[test]
+fn a_glyph_clip_past_the_nesting_limit_warns() {
+    let set = "/X /78-RKSJ-H [/Ryumin-Light] composefont 20 scalefont setfont 0 0 5 5 rectfill";
+    let r = super::tests::read(&format!(
+        "{set} gsave {} {{0 0 50 50 rectclip}} repeat 10 20 moveto <93fa> false charpath clip newpath 0 0 90 90 rectfill grestore",
+        vectorcraft_doc::clipnest::MAX_NEST
+    ));
+    let deep = vectorcraft_doc::clipnest::deep_clips();
+    assert_eq!(super::tests::program_warnings(&r.warnings), [deep.as_str(), super::text::NEAR_CMAP], "{:?}", r.warnings);
 }
 
 /// Discarded glyph clips warn about character differences once the clip tracking limit is exceeded.

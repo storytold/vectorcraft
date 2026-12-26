@@ -607,16 +607,17 @@ impl Interp<'_> {
         if self.out.repeats_clip(&path, rule, self.saved.len(), &self.g.clips, unsure) {
             return;
         }
-        if let Some(c) = self.out.clip(path, rule) {
-            if self.g.clips.len() < MAX_NEST {
+        match self.out.clip(path, rule) {
+            Some(c) if self.g.clips.len() < MAX_NEST => {
                 self.out.unsure_clip(&c, unsure);
                 self.g.clips.push(c);
-            } else {
-                self.out.warn(&deep_clips());
             }
-        } else {
-            // The clip isn't kept, so the art in it can't warn.
-            self.out.warn_unsure(unsure);
+            // A clip that isn't kept warns here, as the art drawn in it can't.
+            Some(_) => {
+                self.out.warn(&deep_clips());
+                self.out.warn_unsure(unsure);
+            }
+            None => self.out.warn_unsure(unsure),
         }
         self.out.clipped(&self.g.clips);
     }
