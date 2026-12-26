@@ -1297,6 +1297,28 @@ fn bake_keeping_hidden(doc: &Document, rooms: &[Option<Rect>], rounds: u32) -> O
     Some(baked)
 }
 
+/// Bakes `n` as in [`bake_keeping_hidden`]. The document holds `n` as its sole layer while it is baked.
+/// `rounds` is the maximum number of additional rounds for baking hidden members left out by Pathfinder.
+fn bake_art_keeping_hidden(doc: &mut Document, n: &Arc<Node>, rounds: u32) -> Option<Arc<Node>> {
+    let layers = std::mem::replace(&mut doc.layers, vec![n.clone()]);
+    let baked = vectorcraft_effects::bake_art(doc, n);
+    doc.layers = layers;
+    let baked = baked?;
+    let mut lost = vec![];
+    let mut held = HashMap::new();
+    hidden_members(n, doc, None, &mut lost, &mut held);
+    if rounds > 0 && !lost.is_empty() {
+        let group = Arc::new(Node::group(NodeId(0), lost.clone()));
+        if let Some(baked) = bake_art_keeping_hidden(doc, &group, rounds - 1)
+            && let Some(children) = baked.children()
+            && children.len() == lost.len()
+        {
+            lost.clone_from(children);
+        }
+    }
+    Some(with_hidden_members(&baked, &mut held, &lost).unwrap_or_else(|| Arc::new(baked)))
+}
+
 /// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
 fn baked_art(doc: &Document) -> Option<Document> {
     let baked = bake_keeping_hidden(doc, &[], writer::MAX_NEST);

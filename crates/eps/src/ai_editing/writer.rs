@@ -11,7 +11,7 @@ use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
-use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, Symbol, TextWrap};
 use vectorcraft_effects::stroke;
 
 use crate::ai_ops::{self, unit};
@@ -618,6 +618,9 @@ pub(super) struct Writer<'a> {
     uncopied_type: HashSet<NodeId>,
     /// The document that [`Self::scratch_doc`] makes.
     scratch: Option<Document>,
+    /// The symbols of the live document and its placed files before baking, collected once per writer.
+    /// Swapped into the scratch document while baking placed art.
+    live_symbols: Option<Vec<Symbol>>,
     /// The groups whose pieces may be written with a style of the effects beside their Pathfinder effects
     /// ([`styles::applied_groups`]).
     pub(super) applied_groups: HashSet<NodeId>,
@@ -851,6 +854,7 @@ impl<'a> Writer<'a> {
             symbol_type: HashMap::new(),
             uncopied_type: HashSet::new(),
             scratch: None,
+            live_symbols: None,
             pattern_styled: BTreeMap::new(),
             applied_groups: HashSet::new(),
             styles: styles::Styles::new(doc),

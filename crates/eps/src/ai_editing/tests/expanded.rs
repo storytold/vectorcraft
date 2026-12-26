@@ -76,6 +76,64 @@ fn an_offset_path_that_reaches_over_nine_slice_guides_is_not_stretched_in_an_ins
     assert_eq!(boxes, [[20.0, 20.0, 220.0, 120.0].map(r3), [15.0, 15.0, 50.0, 50.0].map(r3)]);
 }
 
+/// A placed file that shows a symbol of its own at twice its size, in art that a Pathfinder effect joins
+/// where the instance puts it: the Offset Path of the symbol's square keeps its distance.
+#[test]
+fn an_instance_in_a_placed_file_keeps_its_live_offset_in_expanded_symbol_art() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+
+    let frame = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let mut linked = one_swatch_document(frame.width(), frame.height());
+    let square_box = Rect::new(6.0, 6.0, 13.0, 13.0);
+    let offset = 10.0;
+    let mut source = square(&mut linked, square_box, LEAF);
+    source.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": offset}))];
+    linked.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(source) });
+    let inner_xf = Affine::scale(2.0);
+    let shown = instance(&mut linked, "Square", inner_xf);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("square.vectorcraft"),
+        key: "ai-editing-expanded-placed-symbol-offset".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", b"expanded placed symbol offset".to_vec());
+    prime(&placed, blob.bytes.clone(), (linked, shown, frame));
+
+    let mut doc = one_swatch_document(450.0, 250.0);
+    doc.images.insert(placed.key.clone(), blob);
+    let file = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    // The far square sets the guide box so the file lies wholly in the top-left corner cell.
+    let far = square(&mut doc, Rect::new(190.0, 190.0, 200.0, 200.0), LEAF);
+    let mut art = group(&mut doc, vec![file, far], false);
+    art.appearance.effects = vec![fx("pathfinder.add", serde_json::json!({}))];
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let mut badge = instance(&mut doc, "Badge", Affine::scale_non_uniform(2.0, 1.0));
+    badge.isolate = true;
+    put(&mut doc, badge);
+
+    let (private, warnings) = private_data(&doc, &opts()).unwrap();
+    assert!(warnings.iter().any(|w| w == writer::SYMBOL_ART), "{warnings:?}");
+    let (back, _) = crate::ai_alone(&private.data).unwrap();
+    let mut all = vec![];
+    paths(&back.layers, &mut all);
+    let coords = |b: Rect| [b.x0, b.y0, b.x1, b.y1].map(r3);
+    let boxes: Vec<_> = all
+        .iter()
+        .filter_map(Node::path_data)
+        .flat_map(|p| &p.subpaths)
+        .map(|s| coords(PathData::new(vec![s.clone()]).to_bezpath().bounding_box()))
+        .collect();
+    // The corner cell keeps its size. The inner instance doubles the square before its offset is applied.
+    let outline = inner_xf.transform_rect_bbox(square_box).inflate(offset, offset);
+    assert!(boxes.contains(&coords(outline)), "{boxes:?}");
+}
+
 #[test]
 fn nine_slice_warns_when_it_cuts_art_that_needs_its_effects_applied_first() {
     for (offset, cut) in [(2.0, false), (10.0, true)] {
