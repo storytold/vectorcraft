@@ -999,12 +999,11 @@ impl Exporter<'_> {
         {
             let mut side = finest.coarser_side();
             while let Some(max_side) = side
-                && let Ok(Some(mut image)) = sampled(max_side)
+                && let Ok(Some(image)) = sampled(max_side)
                 && !image.has_stop_transparency
                 && image.keeps_parts_of(finest, PDF13_COVERAGE)
             {
                 if fits(&image) {
-                    image.is_reduced = true;
                     raster = Ok(Some(image));
                     break;
                 }

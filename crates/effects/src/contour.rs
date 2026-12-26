@@ -187,9 +187,11 @@ impl ContourField {
     fn image(&self, pixels_per_point: f64, max_side: f64, max_work: usize) -> Result<ContourRaster, ContourRasterError> {
         let bounds = self.bounds;
         let mut max_side = max_side.clamp(1.0, ContourRaster::MAX_SIDE);
-        let mut is_reduced = false;
+        let full = raster_size(bounds, pixels_per_point, self.contour, ContourRaster::MAX_SIDE);
+        let mut took_too_long = false;
         loop {
             let (width, height) = raster_size(bounds, pixels_per_point, self.contour, max_side);
+            let is_reduced = (width, height) != full;
             let (columns, rows) = (f64::from(width), f64::from(height));
             let to_cells =
                 Affine::scale_non_uniform(columns / bounds.width(), rows / bounds.height()) * Affine::translate(-bounds.origin().to_vec2());
@@ -200,7 +202,7 @@ impl ContourField {
             let count = cells.width() * cells.height();
             let mut rgba = vec![0; count * 4];
             let mut given = 0usize;
-            let mut has_stop_transparency = is_reduced && self.has_translucent_stops;
+            let mut has_stop_transparency = took_too_long && self.has_translucent_stops;
             let mut has_visible_samples = false;
             let work = self.colors(to_cells, cells, true, max_work, |x, y, cell| {
                 given += 1;
@@ -213,7 +215,7 @@ impl ContourField {
             if work.is_some() {
                 // Larger cells that step over all of the paint are no picture of it. The caller
                 // reports an error, and leaves out paint that is known to show nothing.
-                if is_reduced && !has_visible_samples {
+                if took_too_long && !has_visible_samples {
                     return Err(ContourRasterError);
                 }
                 return Ok(ContourRaster { bounds, width, height, rgba, has_stop_transparency, has_visible_samples, is_reduced });
@@ -223,7 +225,7 @@ impl ContourField {
             if max_side < 1.0 {
                 return Err(ContourRasterError);
             }
-            is_reduced = true;
+            took_too_long = true;
         }
     }
 
@@ -486,13 +488,14 @@ pub struct ContourRaster {
     /// Unpremultiplied RGBA, top to bottom, with the coverage of the shape in its alpha.
     pub rgba: Vec<u8>,
     /// Whether any covered cell sampled ramp opacity below one, before applying coverage.
-    /// A reduced image also flags any stop below full opacity because larger cells may miss it.
+    /// An image that was sampled again with larger cells, because the first ones took too long, also
+    /// flags any stop below full opacity, which they may have missed.
     pub has_stop_transparency: bool,
     /// Whether any covered cell sampled positive ramp opacity, before quantizing alpha.
     pub has_visible_samples: bool,
-    /// Whether the cells are larger than asked for, because a dense outline takes too long to sample
-    /// or because a writer has no room for the finer image and sets it. Parts of the paint that are
-    /// thinner than a cell may be missing.
+    /// Whether the cells are larger than its resolution and [`Self::MAX_SIDE`] ask for, because a
+    /// dense outline takes too long to sample or because of the limit of [`Self::within`]. Parts of the paint that
+    /// are thinner than a cell may be missing.
     pub is_reduced: bool,
 }
 

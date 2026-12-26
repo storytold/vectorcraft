@@ -4,12 +4,13 @@
 //! and stretched as the view is, in quarter-octave steps of its scale. Only the cells that the
 //! render target can show are sampled. A picture is kept: a move of the shape draws it again, a pan
 //! samples only the cells that come into view, and a zoom samples again once the scale passes a
-//! step. The edge of the paint is a path, so it is as sharp as that of any other fill.
+//! step. The edge of the paint is a path, so it is as sharp as that of any other fill, except for the
+//! outer edge of a long outline ([`MAX_EDGE_ELEMENTS`]), which fades over the cells that it crosses.
 //!
 //! A view of a dense outline can take too long to sample ([`MAX_WORK`]). Its picture then has at most
 //! a quarter of the cells, mixed bilinearly. For an outline with the most edges that are sampled, the
 //! first retry has 8,000 cells over the view, or 2,000 in a frame of an interaction, and for one with
-//! fewer edges more. The edge of the paint is still the one for a cell for each pixel.
+//! fewer edges more. An edge that is a path is still the one for a cell for each pixel.
 
 use std::cell::{Cell, RefCell};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -668,6 +669,19 @@ mod tests {
         let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
         doc.insert(Some(layer), 0, Node::path(id, shape, look)).unwrap();
         doc
+    }
+
+    /// A picture that only a later ink pass drew as a draft or with larger cells counts for the frame.
+    #[test]
+    fn a_draft_of_a_later_ink_pass_counts() {
+        let mut renderer = Renderer::new();
+        (renderer.stats.drafted, renderer.stats.moved, renderer.stats.view_sized) = (1, 1, 2);
+        renderer.keep_pass_stats(FrameStats::default());
+        let stats = renderer.stats;
+        assert_eq!((stats.drafted, stats.moved), (1, 1));
+        assert!(stats.view_sized > 0 && stats.view_sized_bounds().is_none(), "the whole frame is drawn again");
+        renderer.keep_pass_stats(stats);
+        assert_eq!((renderer.stats.drafted, renderer.stats.moved, renderer.stats.view_sized), (1, 1, stats.view_sized), "a pass that adds none");
     }
 
     /// Long bars that the view squeezes along their length, all about as near to every cell, take

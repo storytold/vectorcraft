@@ -2511,7 +2511,7 @@ impl<'a> Scene<'a> {
         let Some(mut raster) = sampled(if self.in_rip { &cmy } else { &Color::to_rgb })? else {
             return Ok(());
         };
-        if raster.is_reduced || finest.is_some() {
+        if raster.is_reduced {
             self.warn(ContourRaster::REDUCED_WARNING);
         }
         let coarser = raster.coarser_side();
