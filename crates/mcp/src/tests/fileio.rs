@@ -188,6 +188,8 @@ fn a_document_with_the_file_as_its_own_comes_before_a_converted_one() {
     let dir = TempFolder::new("fileio-reopen-own");
     let (mut h, path) = open_dxf(&dir);
     h.call("engine.execute", json!({"command": "file.new", "params": {"width": 10, "height": 10}})).unwrap();
+    assert_brings_forward(&mut h, &json!({"path": path}), 1);
+    h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 2}})).unwrap();
     h.session.doc_mut().unwrap().path = Some(path.clone());
     // The converted document is in front.
     h.call("engine.execute", json!({"command": "document.activate", "params": {"index": 1}})).unwrap();
