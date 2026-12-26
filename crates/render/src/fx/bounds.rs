@@ -2527,7 +2527,7 @@ impl SideReach {
     /// The painted boxes of each part that Inner Glow and the images of Rasterize on white fill,
     /// also where no object paints: each contour of the outline, or a whole image without an outline.
     pub(crate) fn filled(&self) -> impl Iterator<Item = Vec<Rect>> {
-        self.filled.iter().flat_map(|&(after, ref parts)| parts.iter().map(move |&b| self.painted(b, after))).filter(|boxes| !boxes.is_empty())
+        self.filled.iter().flat_map(move |&(after, ref parts)| parts.iter().map(move |&b| self.painted(b, after))).filter(|boxes| !boxes.is_empty())
     }
 
     /// What the stages from `first` on paint around `b`.
@@ -4253,6 +4253,42 @@ mod tests {
     /// A hard drop shadow `x` pt to the right.
     fn shadow(x: f64) -> Effect {
         Effect { id: "stylize.dropShadow".into(), params: json!({"x": x, "y": 0, "blur": 0}), visible: true }
+    }
+
+    /// Each shadow falls from the art and from the shadows before it, so `n` shadows make 2^n boxes
+    /// with the art's own. More than `MAX_SIDE_BOXES` are united into boxes that hold all of them.
+    #[test]
+    fn an_objects_shadow_boxes_stay_apart_up_to_the_limit() {
+        let piece = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let doc = Document::new(100.0, 100.0);
+        let painted = |shadows: u32| {
+            let mut art = Node::path(NodeId(1), shapes::rectangle(piece), Appearance::default_art());
+            art.appearance.effects.extend((0..shadows).map(|i| shadow(100.0 * f64::from(1_u32 << i))));
+            reach_on_sides(&doc.symbol_boxes(), &art).of(&[piece])
+        };
+        let most = MAX_SIDE_BOXES.ilog2();
+        for (shadows, apart) in [(most, true), (most + 1, false)] {
+            let boxes = painted(shadows);
+            assert!(boxes.len() <= MAX_SIDE_BOXES, "{shadows} shadows: too many boxes: {boxes:?}");
+            assert_eq!(boxes.len() == 1 << shadows, apart, "{shadows} shadows: whether each box stays apart: {boxes:?}");
+            let right = 100.0 * f64::from((1_u32 << shadows) - 1) + 10.0;
+            let whole = boxes.into_iter().reduce(|a, b| a.union(b));
+            assert_eq!(whole, Some(Rect::new(0.0, 0.0, right, 10.0)), "{shadows} shadows: the boxes hold all of them");
+        }
+    }
+
+    /// Up to `MAX_SIDE_BOXES` clipped boxes stay apart. More are united within each contour, not
+    /// across contours.
+    #[test]
+    fn clipped_boxes_past_the_limit_are_united_within_each_contour() {
+        let far = Rect::new(-20.0, 0.0, -10.0, 10.0);
+        let near = Rect::new(0.0, 0.0, 5.0 * MAX_SIDE_BOXES as f64, 10.0);
+        let contours = [(far, far.x1), (near, near.x1)];
+        let mut boxes = vec![far];
+        boxes.extend((1..MAX_SIDE_BOXES).map(|i| Rect::new(5.0 * i as f64, 0.0, 5.0 * i as f64 + 2.0, 10.0)));
+        assert_eq!(clip_side_boxes(&boxes, &contours).len(), MAX_SIDE_BOXES);
+        boxes.push(Rect::new(0.0, 0.0, 2.0, 10.0));
+        assert_eq!(clip_side_boxes(&boxes, &contours), vec![far, Rect::new(0.0, 0.0, near.x1 - 3.0, 10.0)]);
     }
 
     /// `text` at 40 pt with an 8 pt character stroke, for whose miter spikes culling leaves 40 pt.

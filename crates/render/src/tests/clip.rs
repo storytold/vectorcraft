@@ -2483,6 +2483,30 @@ fn artboard_bounds_hold_the_crystals_around_each_pathfinder_piece() {
     }
 }
 
+/// Each copy that a Transform makes of a layer carries the effects listed before it: an Outer Glow
+/// paints past each piece of the copy, and Feather cuts the blur before it to the piece.
+#[test]
+fn artboard_bounds_follow_the_glow_and_feather_that_each_copy_carries() {
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let glow = effect("stylize.outerGlow", serde_json::json!({"mode": "normal", "opacity": 100, "blur": 20}));
+    let blur = effect("blur.gaussian", serde_json::json!({"radius": 20}));
+    let feather = effect("stylize.feather", serde_json::json!({"radius": 5}));
+    for (case, carried, reaches) in [("Outer Glow", vec![glow], true), ("blur then Feather", vec![blur, feather], false)] {
+        let mut d = clipping_layer_with("pathfinder.divide");
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(false);
+        layer.appearance.effects.extend(carried);
+        layer.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveV": 200, "copies": 1})));
+        let mut renderer = Renderer::new();
+        let image = renderer.render(&d, 600, 300, Affine::IDENTITY, &RenderOptions::default());
+        for (x, paints) in [(75_u32, true), (104, reaches), (300, false)] {
+            assert_eq!(drawn_pixels(&image, x..x + 20, 200..300) > 0, paints, "{case}: whether the copy paints from x {x}");
+            let on = renderer.art_bounds_on(&d, Rect::new(f64::from(x), 200.0, f64::from(x + 20), 300.0));
+            assert_eq!(on.is_some(), paints, "{case}: art bounds from x {x}: {on:?}");
+        }
+    }
+}
+
 /// Radial Blur smears the pieces of a layer towards and away from the center of the whole art, so the
 /// layer counts as one box.
 #[test]
