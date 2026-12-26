@@ -1127,9 +1127,13 @@ fn pasted_type_does_not_take_the_look_of_the_documents_composite_font() {
 }
 
 /// Paste without Formatting sets type in the default font of the document it is pasted into, also
-/// when a composite font of the copied document has the default font's name.
+/// when a composite font of the copied document has the default font's name. It runs in a process of
+/// its own: the font database would set the type of the tests beside it in that composite font.
 #[test]
 fn unformatted_type_does_not_bring_a_composite_font_named_like_the_default_font() {
+    if !crate::tests::in_own_process("cmd::compositefonts::tests::unformatted_type_does_not_bring_a_composite_font_named_like_the_default_font") {
+        return;
+    }
     let default = vectorcraft_doc::CharStyle::default().font_family;
     let mut s = session();
     let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": default})).unwrap()["id"].as_u64().unwrap();
