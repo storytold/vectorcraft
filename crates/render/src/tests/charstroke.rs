@@ -50,27 +50,37 @@ fn stroked(join: LineJoin) -> CharStyle {
     CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 16.0, stroke_join: join, ..Default::default() }
 }
 
-#[test]
-fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
-    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+const OVERLAPPING_GLYPH_FAMILY: &str = "Stroke Contour Test";
+
+fn overlapping_glyph_font() -> Vec<u8> {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
 
     let mut outline = BezPath::new();
     // An original H with a crossbar whose ends sit inside the two stems.
     for rect in [Rect::new(80.0, 0.0, 210.0, 700.0), Rect::new(490.0, 0.0, 620.0, 700.0), Rect::new(170.0, 280.0, 530.0, 420.0)] {
         outline.extend(rect.to_path(0.1).iter());
     }
-    let family = "Stroke Contour Test";
     let info = FileFontInfo {
-        family: family.into(),
+        family: OVERLAPPING_GLYPH_FAMILY.into(),
         style: "Regular".into(),
         postscript: "StrokeContourTest-Regular".into(),
         ascent: 800.0,
         descent: -200.0,
         ..Default::default()
     };
-    let font = build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap();
+    build_file_font(&info, &[FileGlyph { ch: 'H', outline, advance: 700.0 }]).unwrap()
+}
+
+fn install_overlapping_glyph_font() {
+    static LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| assert!(vectorcraft_text::FontDb::global().add_font(overlapping_glyph_font()) > 0));
+}
+
+#[test]
+fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours() {
     let _adding = crate::tests_fontchange::adding_fonts();
-    assert!(FontDb::global().add_font(font) > 0);
+    install_overlapping_glyph_font();
+    let family = OVERLAPPING_GLYPH_FAMILY;
     let fill = CharStyle { font_family: family.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
     let (mut doc, id) = text_doc("H", fill.clone(), vec![]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
@@ -108,6 +118,130 @@ fn character_and_object_strokes_follow_the_outside_of_overlapping_glyph_contours
         assert!(contours(&stroked) < contours(&drawn), "run {run}: the glyph's outside alone");
     }
     assert!(geom.run(0).bounding_box().x0 < geom.run(1).bounding_box().x0, "each run has its own glyph");
+}
+
+#[test]
+fn expanding_type_keeps_the_stroke_boundary_after_removing_its_row_shadow() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let fill = Paint::solid(Color::rgb(0.92, 0.86, 0.76));
+    let black = Paint::solid(Color::BLACK);
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),
+        visible: true,
+    };
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    for row_stroke in [false, true] {
+        let mut style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: fill.clone(), ..Default::default() };
+        let row = if row_stroke {
+            style.fill = Paint::None;
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(black.clone(), 3.0);
+            stroke.effects.push(shadow.clone());
+            AppearanceItem::Stroke(stroke)
+        } else {
+            style.stroke = black.clone();
+            style.stroke_width = 3.0;
+            AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects: vec![shadow.clone()], ..vectorcraft_doc::FillLayer::new(fill.clone()) })
+        };
+        let (mut doc, id) = text_doc("H", style, vec![row]);
+        doc.node_mut(id).unwrap().appearance.set_contents_at(1);
+        let live = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        let n = doc.node_mut(id).unwrap();
+        let row_raster = effects::has_type_row_raster(n);
+        n.appearance.items[0].effects_mut().clear();
+        let expanded = effects::expand_outlined_with_type_row_raster(None, n, None, row_raster).unwrap();
+        *n = effects::expand_outlined(None, n, None).unwrap();
+        let ordinary = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        *doc.node_mut(id).unwrap() = expanded;
+        let drawn = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert!(dark(&ordinary, 60, 108), "ordinary expansion uses the glyph contours");
+        assert!(!dark(&live, 60, 108), "the interior is clear on the canvas");
+        assert_eq!(drawn.pixel(60, 108), live.pixel(60, 108), "row stroke {row_stroke}: the buried contour stays clear");
+        assert!(dark(&drawn, 50, 108), "row stroke {row_stroke}: the boundary still paints");
+        if row_stroke {
+            assert_eq!(live.pixel(140, 108), [255; 4], "the shadow leaves the buried contour clear too");
+            assert_eq!(live.pixel(130, 108), [0, 0, 255, 255], "the shadow follows the outer boundary");
+        }
+    }
+}
+
+#[test]
+fn type_row_raster_effects_stroke_the_boundary_of_overlapping_glyph_contours() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let style = CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::solid(Color::rgb(0.92, 0.86, 0.76)), ..Default::default() };
+    let shadow = vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}),
+        visible: true,
+    };
+    let plain = render_text("H", style.clone(), vec![]);
+    for appearance_stroke in [false, true] {
+        let black = Paint::solid(Color::BLACK);
+        let (style, row) = if appearance_stroke {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(black, 3.0);
+            stroke.effects.push(shadow.clone());
+            (style.clone(), AppearanceItem::Stroke(stroke))
+        } else {
+            let row = vectorcraft_doc::FillLayer { effects: vec![shadow.clone()], ..vectorcraft_doc::FillLayer::new(style.fill.clone()) };
+            let style = CharStyle { stroke: black, stroke_width: 3.0, ..style.clone() };
+            (style, AppearanceItem::Fill(row))
+        };
+        let (mut doc, id) = text_doc("H", style, vec![row]);
+        if !appearance_stroke {
+            doc.node_mut(id).unwrap().appearance.set_contents_at(1);
+        }
+        let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let image = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert_eq!(image.pixel(60, 108), plain.pixel(60, 108), "the stroke leaves the buried contour unpainted");
+        assert!(dark(&image, 50, 108), "the outer stroke still paints");
+        if appearance_stroke {
+            assert_eq!(image.pixel(140, 108), [255; 4], "the shadow leaves the buried contour unpainted");
+            let [r, _, b, _] = image.pixel(130, 108);
+            assert!(b > r.saturating_add(80), "the outer stroke casts a shadow");
+        }
+    }
+}
+
+/// An Outline Stroke without a width of its own takes that of the 6 pt stroke beside the fill it is on,
+/// also where the glyph's overlapping contours give the fill and the stroke paths of their own.
+#[test]
+fn an_outline_stroke_on_type_with_a_row_shadow_takes_the_width_of_the_stroke() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    install_overlapping_glyph_font();
+    let effect = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let outline = || effect("path.outlineStroke", serde_json::json!({}));
+    let shadow =
+        || effect("stylize.dropShadow", serde_json::json!({"x": 80, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}));
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let fill = |paint: Paint, effects| AppearanceItem::Fill(vectorcraft_doc::FillLayer { effects, ..vectorcraft_doc::FillLayer::new(paint) });
+    // A stroke at 0% opacity leaves the outlined fill in view.
+    let clear = || {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 6.0);
+        stroke.opacity = 0.0;
+        AppearanceItem::Stroke(stroke)
+    };
+    let family = || CharStyle { font_family: OVERLAPPING_GLYPH_FAMILY.into(), fill: Paint::None, ..Default::default() };
+    let characters = CharStyle { fill: red.clone(), stroke: Paint::solid(Color::BLACK), stroke_width: 6.0, ..family() };
+    let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    // The outer edge of the left stem is at x 49.6, and the crossbar's end in the stem at x 60.4: a
+    // 1 pt outline covers neither pixel.
+    for (what, style, items, own, x) in [
+        ("an effect on the fill", family(), vec![fill(red.clone(), vec![outline(), shadow()]), clear()], vec![], 47),
+        ("an effect on the type", family(), vec![fill(red, vec![shadow()]), clear()], vec![outline()], 47),
+        ("the characters' own stroke", characters, vec![fill(green, vec![shadow()])], vec![outline()], 58),
+    ] {
+        let (mut doc, id) = text_doc("H", style, items);
+        let look = &mut doc.node_mut(id).unwrap().appearance;
+        look.effects = own;
+        // The type's own fills and strokes are below its characters.
+        let rows = look.items.len();
+        look.set_contents_at(rows);
+        let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+        let image = Renderer::new().render(&doc, SIZE, SIZE, Affine::IDENTITY, &opts);
+        assert_eq!(image.pixel(x, 108), [255, 0, 0, 255], "{what}");
+    }
 }
 
 #[test]

@@ -291,16 +291,24 @@ fn effects_placed_by_the_layout_box_of_type_keep_their_paint() {
     }
 }
 
-/// Live type leaves out the raster effects on its own fills, so their reach adds nothing.
+/// The bounds hold the shadow on one of type's own fills, which is painted. A hidden shadow leaves
+/// them at the letters.
 #[test]
-fn a_shadow_on_a_fill_of_live_type_adds_nothing() {
+fn a_shadow_on_a_fill_of_type_is_painted_and_held() {
     let _fonts = fonts_steady();
-    let mut d = page();
-    let mut n = type_at(&mut d, 60.0, "HOME", letters(None));
-    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
-    fill.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 100, "y": 0, "blur": 0}), visible: true });
-    n.appearance.items.push(AppearanceItem::Fill(fill));
-    ends_with_the_paint(&holding(d, n), "type with a shadow on an added fill");
+    let made = |visible: bool| {
+        let mut d = page();
+        let mut n = type_at(&mut d, 60.0, "HOME", letters(None));
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"x": 50, "y": 0, "blur": 0}), visible });
+        n.appearance.items.push(AppearanceItem::Fill(fill));
+        holding(d, n)
+    };
+    let (plain, d) = (made(false), made(true));
+    ends_with_the_paint(&plain, "type with a hidden shadow on an added fill");
+    let (letters_only, b, ink) = with_fonts_unchanged(|| (painted(&plain), art_bounds(&d).unwrap(), painted(&d)));
+    assert!((ink.x1 - letters_only.x1 - 50.0).abs() <= 2.0 / SCALE, "the shadow is painted 50 pt to the right: {ink:?}, {letters_only:?}");
+    assert!(b.inflate(0.5, 0.5).contains_rect(ink), "{b:?} holds the paint {ink:?}");
 }
 
 /// The image of rasterized type keeps its layout box where a symbol instance or an inline graphic

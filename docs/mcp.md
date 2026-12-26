@@ -12225,6 +12225,13 @@ A geometry effect on one of type's own fills or strokes (`effect.apply` with `it
 the fill or stroke paints, and SVG, PDF, EPS and the other vector exports write such type as paths. On type that
 holds inline graphics, those effects are drawn and exported only when the type has a geometry effect or perspective
 of its own.
+A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
+fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
+Appearance keeps that place too. A stroke with a weight of 0 draws nothing itself. When it is visible and has a paint
+other than None, a Rasterize on it with a white background and without Create Clipping Mask still draws, and so does an
+SVG filter that can be read and that creates pixels without painted input, such as a flood or turbulence. A filter that
+only blurs what it is given shows nothing when no effect before it draws. This applies to a path, to type and to the
+frame of area type, also when that object is a clipping path.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
 effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
@@ -25233,9 +25240,10 @@ an export at its resolution):
 - `strong` draws a pixel the type covers by a share c at `2c`, at most 1, so the type looks heavier.
 
 The opacity of the type's paints stays as it is inside the characters. Type is drawn as Sharp draws it when it holds
-inline graphics or color glyphs (bitmap or COLR), when its own fills or strokes in the Appearance panel include a brush
-stroke or a blend mode other than Normal, when it overprints while Overprint Preview is on, and on the canvas while it
-shows a substitution highlight.
+inline graphics or color glyphs (bitmap or COLR), when a visible fill or stroke of its own in the Appearance panel has a
+brush or a blend mode other than Normal, when one that draws has a visible raster effect (a stroke of no weight draws
+only through an effect that needs no painted input, such as Rasterize with a white background and Create Clipping Mask
+off), when it overprints while Overprint Preview is on, and on the canvas while it shows a substitution highlight.
 With Preferences › General › Anti-aliased Artwork off, the canvas draws all its art with hard edges, type included, and
 so does an export whose own Anti-aliasing option is None. SVG, PDF and EPS export draw the type unchanged. The native
 document such a file carries (an EPS VectorCraft wrote, or an SVG or PDF saved with Preserve Editing) keeps each frame's

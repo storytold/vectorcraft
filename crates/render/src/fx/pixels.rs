@@ -2039,8 +2039,8 @@ impl Renderer {
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
             let rfx = item_raster(n, item);
-            // Shadows alone: those of the lowest fill or stroke that paints.
-            let last = f.opts.shadows_only && effects::paints(item);
+            // Shadows alone: those of the lowest fill or stroke that draws.
+            let last = f.opts.shadows_only && effects::draws(item);
             if rfx.is_empty() {
                 if last {
                     break;
@@ -2176,10 +2176,16 @@ impl Renderer {
     }
 }
 
+/// The box the image of the Rasterize effect `r` of `item`, a fill or stroke drawn along `path`, is made
+/// over: that of its `outline`, a stroke's arrowheads included. A stroke whose outline is empty, such as
+/// one of no weight, has the box of `path`.
 fn rasterize_item_bounds(item: &AppearanceItem, path: &BezPath, rule: FillRule, outline: &BezPath, f: &Frame, r: &effects::Rasterize) -> Rect {
     let outset = item.paint().contour_outset();
-    let bounds = outline.bounding_box();
+    let bounds = if outline.elements().is_empty() { path.bounding_box() } else { outline.bounding_box() };
     if let AppearanceItem::Stroke(st) = item {
+        if st.width <= 0.0 {
+            return bounds;
+        }
         let st = f.stroke(st);
         let px = r.cell(72.0 / doc_raster_ppi(f.doc));
         let min_width = crate::renderer::min_display_width(&st, px, Affine::IDENTITY);

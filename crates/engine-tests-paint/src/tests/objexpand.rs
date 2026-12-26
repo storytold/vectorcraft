@@ -596,6 +596,193 @@ fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// The drop shadow of a stroke of type's own falls on the characters when the stroke is above them
+/// and behind them, over a painted frame, when it is below. Expand Appearance keeps it there.
+#[test]
+fn the_shadow_of_types_own_stroke_expands_as_the_canvas_draws_it() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let shadow = json!({"x": 5, "y": 5, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let mut shown = vec![];
+    for (below, framed) in [(false, false), (true, false), (true, true)] {
+        let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 120}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 3.0);
+        stroke.effects.push(vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap());
+        s.edit("Stroke", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            n.appearance.items = vec![AppearanceItem::Stroke(stroke)];
+            n.appearance.set_contents_at(usize::from(below));
+            if let NodeKind::Text(t) = &mut n.kind
+                && framed
+            {
+                let frame = craft_geom::shapes::rectangle(Rect::new(-10.0, -110.0, 170.0, 70.0));
+                t.kind = vectorcraft_doc::TextKind::Area { frame };
+                let yellow = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+                t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(yellow, Paint::None, 0.0)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        shown.push(before.pixels.as_chunks::<4>().0.iter().filter(|p| p[2] > 200 && p[0] < 60 && p[1] < 60).count());
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let mut live = 0;
+        selected(&s).walk(&mut |n| live += n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
+        assert_eq!(live, 0, "below the characters {below}, framed {framed}: the shadow became an image");
+        let diff = differing(&before, &render(&s), 64);
+        assert!(diff < 50, "below the characters {below}, framed {framed}: {diff} pixels differ");
+        run(&mut s, "edit.clear", json!({}));
+    }
+    assert!(shown[2] > 150, "the shadow falls on the painted frame: {shown:?}");
+    assert!(shown[0] > shown[1] + 150, "the stroke above the characters casts its shadow on them: {shown:?}");
+}
+
+/// Expand Appearance keeps the whole shadow of a half-transparent fill of type's own below its
+/// characters, the part that shows through the fill included.
+#[test]
+fn the_shadow_under_types_own_translucent_fill_expands_as_the_canvas_draws_it() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 120}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    let shadow = json!({"x": 3, "y": 3, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.opacity = 0.5;
+    fill.effects.push(vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap());
+    s.edit("Fill", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    // The fill alone is half red on white: green and blue alike. Over its shadow, blue is well above green.
+    let through = before.pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 130 && p[2] > p[1].saturating_add(30)).count();
+    assert!(through > 300, "the shadow shows through the fill on {through} pixels");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let diff = differing(&before, &render(&s), 24);
+    assert!(diff < 100, "{diff} pixels differ");
+}
+
+#[test]
+fn reshaped_type_keeps_the_shadow_through_its_lowest_fill_when_expanded() {
+    let mut s = session();
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 120}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 10}}));
+    let shadow = json!({"x": 5, "y": 5, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"});
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    fill.opacity = 0.5;
+    fill.effects.push(vectorcraft_render::effects::new_effect("stylize.dropShadow", &shadow).unwrap());
+    s.edit("Fill", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        n.appearance.set_contents_at(1);
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    let through_fill = |p: &[u8; 4]| (115..=140).contains(&p[2]) && p[2] > p[1].saturating_add(30);
+    let through = before.pixels.as_chunks::<4>().0.iter().filter(|p| through_fill(p)).count();
+    assert!(through > 300, "the shadow shows through the fill on {through} pixels");
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut has_image = false;
+    selected(&s).walk(&mut |n| {
+        has_image |= matches!(n.kind, NodeKind::Image(_));
+        for item in &n.appearance.items {
+            assert!(item.effects().is_empty(), "the expanded fill or stroke has no live effects");
+        }
+    });
+    assert!(has_image, "the expanded selection contains an image");
+    let after = render(&s);
+    assert_eq!(before.pixels.len(), after.pixels.len());
+    let diff = before
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.pixels.as_chunks::<4>().0.iter())
+        .filter(|(p, q)| through_fill(p) && (0..3).any(|i| p[i].abs_diff(q[i]) > 20))
+        .count();
+    assert!(diff < 100, "{diff} pixels differ");
+}
+
+#[test]
+fn a_blurred_type_fill_expands_with_its_frame_when_it_multiplies() {
+    let style = vectorcraft_doc::text::CharStyle::default();
+    if vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).is_none() {
+        eprintln!("skipped: built without a font that draws the type");
+        return;
+    }
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        let mut s = session();
+        let id = NodeId(run(&mut s, "text.create", json!({"x": 20, "y": 120, "text": "HI", "size": 100}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"none": true}));
+        let blur = vectorcraft_render::effects::new_effect("blur.gaussian", &json!({"radius": 4})).unwrap();
+        let frame_effect = if blend == BlendMode::Normal {
+            vectorcraft_render::effects::new_effect("path.offsetPath", &json!({"offset": 5})).unwrap()
+        } else {
+            blur.clone()
+        };
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 1.0)));
+        fill.blend = blend;
+        fill.effects.push(blur);
+        let yellow = Paint::solid(Color::rgb(1.0, 1.0, 0.0));
+        let mut frame_paint = vectorcraft_doc::Appearance::basic(yellow.clone(), Paint::None, 0.0);
+        frame_paint.effects.push(frame_effect);
+        s.edit("Type appearance", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let NodeKind::Text(t) = &mut n.kind else { panic!("expected type") };
+            let frame = craft_geom::shapes::rectangle(Rect::new(-10.0, -110.0, 170.0, 70.0));
+            t.kind = vectorcraft_doc::TextKind::Area { frame };
+            t.type_path_paint = Some(Box::new(frame_paint));
+            n.appearance.items = vec![AppearanceItem::Fill(fill)];
+            n.appearance.set_contents_at(1);
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "effect.expandAppearance", json!({}));
+        let expanded = selected(&s);
+        if blend == BlendMode::Normal {
+            let mut has_frame = false;
+            let mut has_image = false;
+            expanded.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.fill_paint() == yellow {
+                    assert!(n.appearance.effects.is_empty(), "Offset Path is baked into the frame");
+                    has_frame = true;
+                }
+                has_image |= matches!(n.kind, NodeKind::Image(_));
+            });
+            assert!(has_frame, "the painted frame stays a vector path");
+            assert!(has_image, "the blurred fill expands into an image");
+        } else {
+            assert!(matches!(expanded.kind, NodeKind::Image(_)), "the fill and frame expand into one image");
+        }
+        let diff = differing(&before, &render(&s), 24);
+        assert!(diff < 100, "{blend:?}: {diff} pixels differ");
+    }
+}
+
 /// A group's Transform effect runs after its member's own Offset Path in Expand Appearance as on
 /// the canvas: the 100 pt square offset to 120 pt and scaled by half expands 60 pt wide.
 #[test]
