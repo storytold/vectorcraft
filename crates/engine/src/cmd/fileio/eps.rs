@@ -15,8 +15,8 @@ use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_transparent_tile_images, flatten_expanded_noting_in,
-    live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
+    flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
 };
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -431,8 +431,8 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     // The writer composites see-through pixels over white (Level 3 masks fully clear ones out), so
     // over other art they are flattened with it.
     set.flatten.over_white = Some(OverWhite::of(doc, set.eps.level == Level::Three)?);
-    let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
-    let source = expanded.as_ref().unwrap_or(doc);
+    let expanded = expand_tiles_noting(doc, &set.flatten)?;
+    let source = expanded.as_ref().map_or(doc, |expanded| &expanded.doc);
     // Template layers are not written, so transparency in them does not count.
     let written = source.without_template_layers();
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
@@ -455,7 +455,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         source,
         &shown,
         super::export::HiddenArtwork::Omitted,
-        || flatten_expanded_noting_in(source, &set.flatten, &regions),
+        || flatten_source_noting_in(doc, expanded.as_ref(), &set.flatten, &regions),
         |_| transparent.then_some((set.flatten.line_art_ppi.min(set.flatten.gradient_ppi), true)),
         |art| flatten_expanded_noting_in(art, &set.flatten, &regions).ok().and_then(|(flat, _)| flat),
     );
@@ -464,6 +464,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
+    // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }

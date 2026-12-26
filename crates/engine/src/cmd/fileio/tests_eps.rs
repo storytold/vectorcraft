@@ -508,6 +508,122 @@ fn an_expanded_pattern_in_a_complex_shape_shows_on_postscript_sheets() {
     }
 }
 
+/// Whether a PostScript job, an EPS and a PDF 1.3 of an artboard at `sheet` warn that transparency in
+/// `doc` is flattened.
+fn flattening_warnings(doc: &vectorcraft_doc::Document, sheet: craft_geom::Rect) -> [bool; 3] {
+    use crate::cmd::printadvanced::{JobFormat, PreparedNotes, prepare_noting};
+
+    let mut doc = doc.clone();
+    doc.artboards[0].rect = sheet;
+    let set = serde_json::from_value(json!({"advanced": {"flattenerPreset": "medium"}})).unwrap();
+    let mut notes = PreparedNotes::default();
+    prepare_noting("file.print", &doc, &set, &[], false, JobFormat::PostScript(vectorcraft_eps::Level::Three), &mut notes).unwrap();
+    let mut s = session(100.0, 100.0, 1);
+    s.doc_mut().unwrap().doc = std::sync::Arc::new(doc);
+    let (_, _, eps) = flat_eps(&mut s, "medium");
+    let options = json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+    let pdf = warnings(&s.execute("document.exportPdf", &options).unwrap());
+    [notes.transparency_flattened, image_notes(&eps).0, image_notes(&pdf).0]
+}
+
+/// The opaque background of see-through art keeps its look where nothing lies over it: a sheet that
+/// shows only that part gives no flattening warning.
+#[test]
+fn a_sheet_of_the_opaque_background_alone_gives_no_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+    let above = s.execute("shape.rectangle", &json!({"x": 250, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [above], "color": "#ff0000"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [above], "opacity": 50})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    assert_eq!(flattening_warnings(&doc, Rect::new(10.0, 10.0, 110.0, 110.0)), [false; 3], "background");
+    assert_eq!(flattening_warnings(&doc, Rect::new(240.0, 40.0, 340.0, 140.0)), [true; 3], "see-through art");
+}
+
+/// Flattening cuts the hole that a clear object makes in a knockout group: a sheet on the hole gives
+/// the warning, and one on the opaque art beside it does not.
+#[test]
+fn a_sheet_on_the_hole_of_a_knockout_group_gives_the_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let mut rect = |x: u32, width: u32| {
+        let id = s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#ffdd00"})).unwrap();
+        id
+    };
+    let (below, clear) = (rect(20, 360), rect(200, 100));
+    s.execute("transparency.set", &json!({"ids": [clear], "opacity": 0})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [below, clear]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "knockout": "on"})).unwrap();
+    let doc = (*s.doc().unwrap().doc).clone();
+    assert_eq!(flattening_warnings(&doc, Rect::new(210.0, 40.0, 290.0, 160.0)), [true; 3], "on the hole");
+    assert_eq!(flattening_warnings(&doc, Rect::new(30.0, 40.0, 130.0, 160.0)), [false; 3], "beside it");
+}
+
+/// A sheet between the copies of a Repeat whose pattern fill is expanded shows none of them.
+#[test]
+fn a_sheet_in_the_gap_of_a_repeat_gives_no_flattening_warning() {
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let doc = repeat_with_a_see_through_pattern_tile();
+    assert_eq!(flattening_warnings(&doc, Rect::new(200.0, 20.0, 320.0, 140.0)), [false; 3], "between the copies");
+    assert_eq!(flattening_warnings(&doc, Rect::new(340.0, 20.0, 460.0, 140.0)), [true; 3], "on the second copy");
+}
+
+/// A sheet that lies in the bounds of a clipping path and outside its outline shows none of the
+/// clipped art.
+#[test]
+fn a_sheet_beside_the_outline_of_a_clipping_path_gives_no_flattening_warning() {
+    use std::sync::Arc;
+
+    use craft_geom::{BezPath, PathData, Rect};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut doc = with_a_see_through_pattern_tile(r##"<rect x="32" y="32" width="320" height="128" fill="url(#p)"/>"##);
+    let triangle = PathData::from_bezpath(&BezPath::from_svg("M32 32H352L32 160Z").unwrap());
+    let clip = Node::path(doc.alloc_id(), triangle, Appearance::default());
+    let id = doc.alloc_id();
+    let children = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+    let mut members = vec![Arc::new(clip)];
+    members.append(children);
+    let mut group = Node::group(id, members);
+    group.set_clips(true);
+    children.push(Arc::new(group));
+    assert_eq!(flattening_warnings(&doc, Rect::new(280.0, 110.0, 340.0, 150.0)), [false; 3], "beside the outline");
+    assert_eq!(flattening_warnings(&doc, Rect::new(40.0, 40.0, 100.0, 80.0)), [true; 3], "inside the outline");
+}
+
+/// A sheet in the hole of a shape too complex to intersect gives no warning; one on its bands does.
+/// The shape is 2,000 nested diamonds around a hole, filled by the even-odd rule: the edges of each
+/// quarter have bounds that all overlap, more pairs of them than an arrangement is built from.
+#[test]
+fn a_sheet_in_the_hole_of_a_complex_shape_shows_no_flattened_art() {
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, flatten_document_noting_undecoded};
+    use craft_geom::Rect;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let diamond = |i: u32| {
+        let r = 60.0 + f64::from(i) * 0.05;
+        let (left, right, top, bottom) = (200.0 - r, 200.0 + r, 180.0 - r, 180.0 + r);
+        format!("M{left} 180L200 {top}L{right} 180L200 {bottom}Z")
+    };
+    let path: String = (0..2000).map(diamond).collect();
+    let doc = with_a_see_through_pattern_tile(&format!(r##"<path fill-rule="evenodd" d="{path}" fill="url(#p)"/>"##));
+    let options = FlattenOptions { over_white: Some(OverWhite::of(&doc, true).unwrap()), ..FlattenOptions::default() };
+    for (sheet, expected) in [(Rect::new(185.0, 165.0, 215.0, 195.0), false), (Rect::new(285.0, 175.0, 295.0, 185.0), true)] {
+        let (_, notes) = flatten_document_noting_undecoded(&doc, &options, Some(&[sheet]), None).unwrap();
+        assert!(notes.flattened, "{sheet:?}");
+        assert_eq!(notes.flattened_on_pages, expected, "{sheet:?}");
+    }
+}
+
 /// Clipped art under a fading image counts only where its clipping path shows it, in a clip group
 /// and in a clipping layer. A bar that meets the clipped art and the image keeps them in one group.
 /// Where a flattened image reaches past the shown part it keeps its fade, whose pixels are written

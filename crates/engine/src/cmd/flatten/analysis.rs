@@ -2578,6 +2578,22 @@ pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effect
     fx.iter().enumerate().map(|(i, one)| one.carries_on(effects_spread(&fx[..i], bounds), grid.before(&fx[i + 1..]))).collect()
 }
 
+/// How far the raster effects of the group or layer `n`, drawn on `grid`, and those of its fills and
+/// strokes carry what its members paint, and the pixels its members are drawn in. `None` when it
+/// paints nothing.
+pub(super) fn container_carry(symbols: &SymbolBoxes, n: &Node, grid: effects::PixelGrid) -> Option<(f64, effects::PixelGrid)> {
+    let bounds = n.visual_bounds()?;
+    let whole = effects_bounds(symbols, n, bounds);
+    let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
+    let own_carry = effects_carry(&own, whole, grid).iter().sum::<f64>();
+    let grid = effects_grid(&own, whole, grid);
+    let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
+    // Each effect runs on what the ones before it in its list paint. Those of a fill or stroke of
+    // `n` run on that paint alone, so they add nothing to how far the effects of `n` carry.
+    let carried = |fx: &[Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
+    Some((rows.map(|i| carried(i.effects())).fold(own_carry, f64::max), grid))
+}
+
 /// What the raster effects of `n` itself run on, `bounds` being its visual bounds: also what the
 /// effects of its members and those of its fills and strokes paint past them. Those of a fill or
 /// stroke run on `bounds`.

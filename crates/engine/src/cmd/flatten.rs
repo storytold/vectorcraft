@@ -55,6 +55,7 @@ mod files;
 mod options;
 mod presets;
 mod reach;
+mod replaced;
 mod report;
 mod underlap;
 
@@ -65,8 +66,8 @@ pub(crate) use analysis::{
 #[cfg(feature = "craft-objects")]
 pub(crate) use analysis::{instance_group, outlined_text, outlined_text_with_graphics};
 pub(crate) use apply::{
-    FlattenedArt, OutputNotes, brush_art_shows_transparency, expand_transparent_tile_images, flatten_document_noting_in,
-    flatten_document_noting_undecoded, flatten_expanded_noting_in, mask_drops_on, placed_art_shows_transparency, raster_scale,
+    OutputNotes, brush_art_shows_transparency, expand_tiles_noting, flatten_document_noting_in, flatten_document_noting_undecoded,
+    flatten_expanded_noting_in, flatten_source_noting_in, mask_drops_on, placed_art_shows_transparency, raster_scale,
     symbol_art_shows_transparency,
 };
 #[cfg(test)]
@@ -84,6 +85,7 @@ pub(crate) use compose::with_source_preparations;
 pub(crate) use files::live_instance_warning;
 pub use options::{FlattenOptions, OverWhite};
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};
+pub(crate) use replaced::FlattenedArt;
 pub use report::{FlattenReport, Highlight, Overprints, report};
 
 /// The export warning given when flattening writes a gradient or mesh as an image.

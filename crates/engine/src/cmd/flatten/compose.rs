@@ -5,7 +5,8 @@ use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
 use super::super::textwrap_results::{is_wrap_object, shows_wrap_object, wraps_clip_region};
-use super::analysis::{draws_image, effects_bounds, effects_carry, effects_grid, has_effects, has_outward_contour, masked, reach};
+use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
+use super::replaced::ReplacedArt;
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
@@ -121,12 +122,9 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
         return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
-    let bounds = n.visual_bounds().filter(|_| has_effects(n));
     // Symbol instances are placed as art already.
-    let whole = bounds.map(|bounds| effects_bounds(&super::Document::new(0.0, 0.0).symbol_boxes(), n, bounds));
-    let own = effects::raster_effects_of(&n.appearance.effects, n.id.0);
-    let own_carry = whole.map_or(0.0, |whole| effects_carry(&own, whole, grid).iter().sum::<f64>());
-    let grid = whole.map_or(grid, |whole| effects_grid(&own, whole, grid));
+    let effects = has_effects(n).then(|| container_carry(&super::Document::new(0.0, 0.0).symbol_boxes(), n, grid)).flatten();
+    let (from, grid) = effects.unwrap_or((0.0, grid));
     let mut paths: Vec<PathData> = children.iter().skip(usize::from(n.clips())).flat_map(|c| gradient_paths(c, grid)).collect();
     if n.clips() {
         let Some(first) = children.first() else { return vec![] };
@@ -145,15 +143,8 @@ fn gradient_paths(n: &Node, grid: effects::PixelGrid) -> Vec<PathData> {
             paths.extend(gradient_paths(&stroke, grid));
         }
     }
-    if let Some(bounds) = bounds {
-        let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-        // Each effect runs on what the ones before it in its list paint. Those of a fill or stroke of
-        // `n` run on that paint alone, so they add nothing to how far the effects of `n` carry.
-        let carried = |fx: &[super::Effect]| effects_carry(&effects::raster_effects_of(fx, n.id.0), bounds, grid).iter().sum::<f64>();
-        let from = rows.map(|i| carried(i.effects())).fold(own_carry, f64::max);
-        if from > 0.0 {
-            paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(from, from)))).collect();
-        }
+    if from > 0.0 {
+        paths = paths.into_iter().filter_map(|p| p.bounds().map(|b| shapes::rectangle(b.inflate(from, from)))).collect();
     }
     paths
 }
@@ -234,6 +225,8 @@ enum Body {
 pub(super) struct Builder<'a> {
     /// The keys of the document's images with see-through pixels, in a file without transparency.
     pub(super) see_through_images: Option<&'a BTreeSet<String>>,
+    /// The names of the swatches that print a spot ink.
+    pub(super) spots: Option<&'a HashSet<String>>,
     pub(super) shapes: Vec<po::Shape>,
     pub(super) kinds: Vec<Kind>,
     /// Per shape, whether its art can leave parts of it open: it stands for the bounds of the art, a
@@ -335,6 +328,33 @@ impl Builder<'_> {
             clip = self.clip_of[c];
         }
         if rule == FillRule::NonZero { path } else { po::boolean(&path, rule, &path, rule, po::BoolOp::Union) }
+    }
+
+    /// Where the painted shapes lie inside their clipping paths, sharing each clip outline.
+    pub(super) fn replaced(&self, paints: &[bool]) -> Vec<ReplacedArt> {
+        let mut clips = HashMap::new();
+        let clipped = |(i, _): (usize, &bool)| {
+            let shape = &self.shapes[i];
+            let mut art = ReplacedArt::filling(shape.path.clone(), shape.rule)?;
+            let mut clip = self.clip_of[i];
+            while let Some(c) = clip {
+                let outline = clips.entry(c).or_insert_with(|| Arc::new(self.shapes[c].path.clone()));
+                art = art.inside(outline, self.shapes[c].rule)?;
+                clip = self.clip_of[c];
+            }
+            Some(art)
+        };
+        paints.iter().enumerate().filter(|(_, paints)| **paints).filter_map(clipped).collect()
+    }
+
+    /// Whether `paint` prints a spot ink of the document.
+    pub(super) fn is_spot(&self, paint: &Paint) -> bool {
+        let spot = |link: &Option<String>| link.as_ref().zip(self.spots).is_some_and(|(name, spots)| spots.contains(name));
+        match paint {
+            Paint::Solid { swatch, .. } => spot(swatch),
+            Paint::Gradient(g) => g.gradient.stops.iter().any(|s| spot(&s.swatch)),
+            _ => false,
+        }
     }
 
     /// Warning extents clipped by every surrounding clipping path.
@@ -776,7 +796,7 @@ fn lies_in(shape: &po::Shape, over: &po::Shape, work: &mut usize) -> bool {
 }
 
 /// Whether `path` is an upright rectangle: one contour of four anchors that fills its bounds.
-fn is_box(path: &PathData) -> bool {
+pub(super) fn is_box(path: &PathData) -> bool {
     let [sp] = path.subpaths.as_slice() else { return false };
     let area = path.bounds().map_or(0.0, |b| b.area());
     sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area
@@ -1042,6 +1062,96 @@ pub(super) fn smooth_region(elems: &[Elem], sources: &[usize]) -> bool {
     stack(elems, sources).is_none_or(|(safe, _)| safe)
 }
 
+/// What fills show in a region ([`Builder::shown_fills`]).
+#[derive(Clone, Copy)]
+pub(super) struct ShownFills {
+    /// A see-through or blended fill, or one in a see-through or blended object, shows.
+    pub(super) blended: bool,
+    /// Art at 0% opacity in a knockout group erases fills.
+    pub(super) erased: bool,
+    /// How many of the fills that show print a spot ink.
+    pub(super) spots: usize,
+    /// Nothing under them shows.
+    covers: bool,
+}
+
+impl ShownFills {
+    fn over(self, under: Self) -> Self {
+        if self.covers {
+            return self;
+        }
+        let (blended, erased) = (self.blended || under.blended, self.erased || under.erased);
+        Self { blended, erased, spots: self.spots + under.spots, covers: under.covers }
+    }
+}
+
+/// The elements of a knockout group in paint order, through neutral groups.
+fn knockout_elements(children: &[Elem]) -> Vec<&Elem> {
+    fn push<'a>(children: &'a [Elem], out: &mut Vec<&'a Elem>) {
+        for c in children {
+            match &c.body {
+                Body::Group { children, .. } if c.pass_through => push(children, out),
+                _ => out.push(c),
+            }
+        }
+    }
+    let mut elements = vec![];
+    push(children, &mut elements);
+    elements
+}
+
+impl Builder<'_> {
+    /// What the fills in `elems` show in the region that `sources` cover (ascending). `None` without a
+    /// fill there.
+    pub(super) fn shown_fills(&self, elems: &[Elem], sources: &[usize]) -> Option<ShownFills> {
+        self.fills_shown(elems, sources, false)
+    }
+
+    /// [`Self::shown_fills`] of the members of a group, a knockout group or not.
+    fn fills_shown(&self, elems: &[Elem], sources: &[usize], knockout: bool) -> Option<ShownFills> {
+        if knockout {
+            self.stack_fills(knockout_elements(elems), sources, true)
+        } else {
+            self.stack_fills(elems, sources, false)
+        }
+    }
+
+    /// What shows as each element in paint order draws or erases fills.
+    fn stack_fills<'a>(&self, elems: impl IntoIterator<Item = &'a Elem>, sources: &[usize], knockout: bool) -> Option<ShownFills> {
+        let inside = |shape| sources.binary_search(&shape).is_ok();
+        let mut result: Option<ShownFills> = None;
+        for e in elems.into_iter().filter(|e| e.opacity > 0.0 || knockout) {
+            if e.opacity <= 0.0 {
+                if let Some(under) = &mut result
+                    && !e.knockout_shape
+                    && Composer::new(sources).knockout_coverage(e) > 0.0
+                {
+                    (under.erased, under.covers) = (true, false);
+                }
+                continue;
+            }
+            let drawn = match &e.body {
+                Body::Fills { shape, fills } if inside(*shape) => {
+                    let fills = fills.iter().filter(|f| f.opacity > 0.0).map(|f| {
+                        let opaque = f.covers();
+                        let spots = usize::from(self.is_spot(&f.paint));
+                        ShownFills { blended: !opaque, erased: false, spots, covers: opaque && !f.overprint }
+                    });
+                    fills.reduce(|under, over| over.over(under))
+                }
+                Body::Group { clip, children } if clip.is_none_or(inside) => self.fills_shown(children, sources, e.knockout.resolve(knockout)),
+                _ => None,
+            };
+            let Some(mut drawn) = drawn else { continue };
+            if e.opacity < 1.0 || e.blend != BlendMode::Normal {
+                (drawn.blended, drawn.covers) = (true, false);
+            }
+            result = Some(result.map_or(drawn, |under| drawn.over(under)));
+        }
+        result
+    }
+}
+
 fn premul(p: Px) -> Px {
     [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]
 }
@@ -1191,23 +1301,18 @@ impl<'a> Composer<'a> {
         }
     }
 
+    /// How much of the region a knockout element erases.
+    fn knockout_coverage(&mut self, e: &'a Elem) -> f32 {
+        self.draw(e, CLEAR, true, !e.knockout_shape, true)[3]
+    }
+
     /// The children of a knockout group over `b`: each first erases what the ones below it drew
     /// by its knockout shape, then adds itself composited against the group's backdrop.
     fn knockout(&mut self, children: &'a [Elem], b: Px, backdrop: Option<Px>) -> Px {
-        fn elements<'e>(children: &'e [Elem], out: &mut Vec<&'e Elem>) {
-            for c in children {
-                match &c.body {
-                    Body::Group { children, .. } if c.pass_through => elements(children, out),
-                    _ => out.push(c),
-                }
-            }
-        }
-        let mut els = vec![];
-        elements(children, &mut els);
         let mut acc = premul(b);
         self.repeats += 1;
-        for c in els {
-            let s = self.draw(c, CLEAR, true, !c.knockout_shape, true)[3];
+        for c in knockout_elements(children) {
+            let s = self.knockout_coverage(c);
             let own = match backdrop {
                 Some(b0) => {
                     let (over, back) = (premul(self.draw(c, b0, true, false, true)), premul(b0));
@@ -1293,6 +1398,7 @@ mod ramp_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::super::analysis::effects_grid;
     use super::*;
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientStop};
     use vectorcraft_doc::{Appearance, NodeId};
@@ -1340,6 +1446,125 @@ mod tests {
         // around it, and once over nothing.
         let drawn = nested(12, multiply).1;
         assert!(drawn <= 12 * 12, "{drawn} groups composited");
+    }
+
+    /// Whether see-through or blended art shows in a region that all of the art covers.
+    #[test]
+    fn see_through_art_shows_unless_opaque_art_covers_it() {
+        let square = |id: u64| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let with = |mut n: Node, tweak: fn(&mut Node)| {
+            tweak(&mut n);
+            n
+        };
+        let half: fn(&mut Node) = |n| n.opacity = 0.5;
+        let clear: fn(&mut Node) = |n| n.opacity = 0.0;
+        let overprint: fn(&mut Node) = |n| n.appearance.fill_mut().unwrap().overprint = true;
+        let knockout: fn(&mut Node) = |n| n.knockout = Knockout::On;
+        let group = |art: Vec<Node>| Node::group(NodeId(9), art.into_iter().map(Arc::new).collect());
+        let subgroup = Node::group(NodeId(10), vec![Arc::new(with(square(2), clear))]);
+        let cases = [
+            ("two opaque squares", vec![square(1), square(2)], false),
+            ("a see-through square on top", vec![square(1), with(square(2), half)], true),
+            ("a see-through square under an opaque one", vec![with(square(1), half), square(2)], false),
+            ("a see-through square under an overprinting one", vec![with(square(1), half), with(square(2), overprint)], true),
+            ("a multiplying square on top", vec![square(1), with(square(2), |n| n.blend = BlendMode::Multiply)], true),
+            ("a clear square on top", vec![square(1), with(square(2), clear)], false),
+            ("an opaque square in a see-through group", vec![with(group(vec![square(1)]), half)], true),
+            ("a clear square in a group", vec![group(vec![square(1), with(square(2), clear)])], false),
+            ("a clear square in a knockout group", vec![with(group(vec![square(1), with(square(2), clear)]), knockout)], true),
+            ("a clear square in a neutral subgroup over a knockout sibling", vec![with(group(vec![square(1), subgroup]), knockout)], true),
+            ("a clear square under one in a knockout group", vec![with(group(vec![with(square(1), clear), square(2)]), knockout)], false),
+        ];
+        for (what, art, changes) in cases {
+            let mut builder = Builder::default();
+            let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+            let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+            assert_eq!(builder.shown_fills(&elems, &sources).map(|shown| shown.blended || shown.erased), Some(changes), "{what}");
+        }
+        assert!(Builder::default().shown_fills(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn clear_elements_erase_only_where_their_knockout_coverage_shows() {
+        let square = |id| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        let clear = |mut n: Node, knockout_shape| {
+            n.opacity = 0.0;
+            n.knockout_shape = knockout_shape;
+            n
+        };
+        let subgroup = |knockout_shape| {
+            let children = [square(3), clear(square(4), knockout_shape)].into_iter().map(Arc::new).collect();
+            Node::group(NodeId(2), children)
+        };
+        let cases = [
+            (clear(square(2), false), true),
+            (clear(square(2), true), false),
+            (clear(subgroup(false), false), false),
+            (clear(subgroup(true), false), true),
+            (clear(subgroup(true), true), false),
+        ];
+        for (element, erased) in cases {
+            let mut group = Node::group(NodeId(5), vec![Arc::new(square(1)), Arc::new(element)]);
+            group.knockout = Knockout::On;
+            let mut builder = Builder::default();
+            let elems = [builder.elem(&group).unwrap()];
+            let sources: Vec<_> = (0..builder.shapes.len()).collect();
+            assert_eq!(Composer::new(&sources).eval(&elems, CLEAR)[3] < 1.0, erased);
+            assert_eq!(builder.shown_fills(&elems, &sources).unwrap().erased, erased);
+        }
+    }
+
+    /// A spot ink shows on top and through an overprinting fill, not under one that knocks it out.
+    #[test]
+    fn a_spot_ink_shows_through_an_overprinting_fill() {
+        let square = |id: u64, ink: Option<&str>, overprint: bool| {
+            let mut paint = Paint::solid(Color::BLACK);
+            if let Paint::Solid { swatch, .. } = &mut paint {
+                *swatch = ink.map(str::to_owned);
+            }
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
+            n.appearance.fill_mut().unwrap().overprint = overprint;
+            n
+        };
+        let spots = HashSet::from(["Ink".to_owned()]);
+        let ink = Some("Ink");
+        let cases = [
+            ("the ink on top", [square(1, None, false), square(2, ink, false)], 1),
+            ("the ink under a fill", [square(1, ink, false), square(2, None, false)], 0),
+            ("the ink under an overprinting fill", [square(1, ink, false), square(2, None, true)], 1),
+            ("two fills of the ink", [square(1, ink, false), square(2, ink, true)], 2),
+        ];
+        for (what, art, expected) in cases {
+            let mut builder = Builder { spots: Some(&spots), ..Default::default() };
+            let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+            let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+            let shown = builder.shown_fills(&elems, &sources).unwrap();
+            assert_eq!((shown.blended, shown.spots), (false, expected), "{what}");
+        }
+    }
+
+    /// A solid fill or a gradient stop that links to one of the spot swatches prints a spot ink.
+    #[test]
+    fn paints_that_link_to_a_spot_swatch_print_its_ink() {
+        let spots = HashSet::from(["Ink".to_owned()]);
+        let builder = Builder { spots: Some(&spots), ..Default::default() };
+        for (link, expected) in [(None, false), (Some("Process"), false), (Some("Ink"), true)] {
+            let swatch = link.map(str::to_owned);
+            let mut solid = Paint::solid(Color::BLACK);
+            if let Paint::Solid { swatch: to, .. } = &mut solid {
+                to.clone_from(&swatch);
+            }
+            let mut stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+            stops[1].swatch = swatch;
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            assert_eq!([solid, gradient].map(|paint| builder.is_spot(&paint)), [expected; 2], "{link:?}");
+        }
     }
 
     /// Which shapes of art lose their outlines: the ones that lie wholly under one fill that hides

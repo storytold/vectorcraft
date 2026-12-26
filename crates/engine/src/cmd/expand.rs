@@ -1128,6 +1128,19 @@ pub(crate) fn expand_transparent_image_patterns_within(
     colorize: &dyn Fn(&Document, &Node) -> bool,
     budget: usize,
 ) -> Result<usize> {
+    expand_transparent_image_patterns_noting(d, root, see_through, colorize, budget, &mut HashSet::new())
+}
+
+/// [`expand_transparent_image_patterns_within`], with the ids of the art that takes the place of the
+/// shapes whose pattern fills it expands added to `expanded`.
+pub(crate) fn expand_transparent_image_patterns_noting(
+    d: &mut Document,
+    root: NodeId,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+    budget: usize,
+    expanded: &mut HashSet<NodeId>,
+) -> Result<usize> {
     let mut changed = 0;
     let made = std::cell::Cell::new(0usize);
     // Each pass brings the patterns in the expanded tiles' art up one level.
@@ -1150,6 +1163,7 @@ pub(crate) fn expand_transparent_image_patterns_within(
                 return Ok(None);
             }
             made.set(made.get() + count);
+            expanded.insert(art.id);
             Ok(Some(art))
         })?;
         if live + n == 0 {
