@@ -134,14 +134,28 @@ fn remove_option_changes(value: &mut Value, changes: &Value) {
 /// The draft key of the agent settings of Preferences › AI Integrations (`prefs.agents`).
 pub(super) const AGENTS_KEY: &str = "integrations";
 
-/// Preferences › AI Integrations: the framework's Agents page over the agent settings in the draft. With the suite's
-/// `AI-MCP` flag the ArtCraft Launcher's switch decides and the page shows the link, the folders and the closed-app
-/// choice. Without it, Let AI agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent)
-/// comes first, under a line that says what it does, then the page's Allow Agent Control (a veto either way) and
-/// Control Port. A pass driven by the agent link or the control channel (a simulated click or key) changes none of
-/// them: an agent can't grant itself access. Returns whether the draft changed.
+/// Preferences › AI Integrations: the agent settings ([`agent_settings`]), then the setup command for an AI app
+/// ([`super::agent_setup`]), a section apart as the groups of the other pages are. Returns whether the draft changed.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
+    use craft::ui::contract::{Gap, ShowContainer as _};
+    use craft::ui::layout_components::Stack;
+    let mut changed = false;
+    Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
+        Stack::new().id_salt("prefs-agent-settings").fill_width().show(ui, |ui, _| changed = agent_settings(live, ui));
+        super::agent_setup::show(live.app, live.w, ui);
+    });
+    changed
+}
+
+/// The framework's Agents page over the agent settings in the draft. With the suite's `AI-MCP` flag the ArtCraft
+/// Launcher's switch decides and the page shows the link, the folders and the closed-app choice. Without it, Let AI
+/// agents use this window ([`crate::agents::CONNECT_AGENTS`], VectorCraft's own consent) comes first, under a line that
+/// says what it does, then the page's Allow Agent Control (a veto either way) and Control Port. A pass driven by the
+/// agent link or the control channel (a simulated click or key) changes none of them: an agent can't grant itself
+/// access. Returns whether the draft changed.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(live: &mut Live<'_>, ui: &mut egui::Ui) -> bool {
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     use craft::ui::display::{Shade, Text};
@@ -626,7 +640,11 @@ impl Live<'_> {
         use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
         let (group, opened) = match key {
             "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
-            "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
+            "openPathfinderOptions" => {
+                let (dialog, mut ok) = pathfinder_options::dialog(self.app, &ctx);
+                let ok: HeldOk<ParamResult> = Box::new(move |app, result| ok(app, result));
+                ("pathfinder", Some((dialog, ok)))
+            }
             "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
             "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
             "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
@@ -727,7 +745,7 @@ impl PreferencesModel for Live<'_> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.app.agents.is_some() {
             use crate::agents::PAGE_TITLE;
-            let keywords = "agents AI MCP ArtCraft Launcher control port folders";
+            let keywords = "agents AI MCP ArtCraft Launcher control port folders setup command JSON Claude Code vectorcraft-cli";
             pages.push(PageSpec::custom(PAGE_TITLE, tl!(PAGE_TITLE)).keywords(keywords).resettable(false));
         }
         pages
