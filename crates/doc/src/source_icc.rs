@@ -270,6 +270,11 @@ pub fn rgba16_in_srgb(rgba: &mut [[u16; 4]], p: &IccProfile, gray: bool, scratch
     scratch.convert(rgba.as_flattened_mut(), [n, 4, 3], p, 65_535.0, |v| v.round() as u16)
 }
 
+/// The mean of the sRGB channels, used to keep a converted gray sample neutral.
+pub fn neutral_srgb(rgb: &[f32; 3]) -> f32 {
+    rgb.iter().sum::<f32>() / 3.0
+}
+
 /// Convert the first `n` samples (1: gray, 3: RGB) of each pixel of `samples`, `stride` samples a
 /// pixel, from ICC profile `p` to sRGB with the relative colorimetric intent, a run of pixels at a
 /// time. The sRGB values go into the first `out` samples of each pixel: a gray pixel takes the mean
@@ -314,7 +319,7 @@ impl Scratch {
             let rgb = self.dst.get_mut(..self.src.len() / n * 3)?;
             p.to_srgb_pixels(&self.src, rgb, Intent::RelativeColorimetric)?;
             for (px, rgb) in run.chunks_exact_mut(stride).zip(rgb.as_chunks::<3>().0) {
-                let gray = rgb.iter().sum::<f32>() / 3.0;
+                let gray = neutral_srgb(rgb);
                 for (i, v) in px.iter_mut().take(out).enumerate() {
                     let c = if n == 1 { gray } else { rgb.get(i).copied().unwrap_or(gray) };
                     *v = back(c.clamp(0.0, 1.0) * max);

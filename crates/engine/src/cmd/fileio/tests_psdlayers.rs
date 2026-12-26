@@ -2413,6 +2413,163 @@ fn a_gray_fill_is_converted_into_the_embedded_profile() {
     assert!(near(got, [108, 108, 108, 255], 1), "{got:?}");
 }
 
+/// The images of the layers and merges of a Grayscale and a Duotone file, PSD and PSB, 8 and 16
+/// bits, keep the file's gray numbers and carry the gray profile it embeds, and the image of a layer
+/// mask carries none. A Grayscale fill is in the file's numbers, a gray one in another model is
+/// converted into the profile (sRGB gray 128 is 109 at a gamma of 1.8), and a color, which the
+/// profile has no place for, stays sRGB without a profile.
+#[test]
+fn gray_layers_carry_the_embedded_profile() {
+    use super::tests_psdread::{gray_profile, icc_resource, near, tagged_png};
+    let icc = gray_profile(&[461]);
+    let fill = |title, values: &[(&[u8], f64)]| L { blocks: vec![(*b"SoCo", descriptor(values))], ..layer(title, [0, 0, 0, 0], [0; 4]) };
+    let mut plain = layer("Plain", [0, 0, 2, 2], [90, 0, 0, 128]);
+    plain.mask = Some(([0, 0, 1, 1], 0, 0, vec![200]));
+    let layers = [
+        plain,
+        layer("Base", [0, 0, 2, 2], [10, 0, 0, 255]),
+        L { clipped: true, ..layer("Clipped", [0, 0, 2, 2], [90, 0, 0, 255]) },
+        fill("Gray", &[(b"Gry ", 40.0)]),
+        fill("Neutral", &[(b"Rd  ", 128.0), (b"Grn ", 128.0), (b"Bl  ", 128.0)]),
+        // 8 bits round the channels to 127 and 128.
+        fill("Nearly neutral", &[(b"Rd  ", 127.6), (b"Grn ", 127.4), (b"Bl  ", 127.6)]),
+        fill("One step apart", &[(b"Rd  ", 128.0), (b"Grn ", 127.0), (b"Bl  ", 128.0)]),
+        fill("Color", &[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]),
+    ];
+    let want = [
+        ("Plain", true, [90, 90, 90, 128]),
+        ("Base + Clipped", true, [90, 90, 90, 255]),
+        ("Gray", true, [153, 153, 153, 255]),
+        ("Neutral", true, [109, 109, 109, 255]),
+        ("Nearly neutral", true, [109, 109, 109, 255]),
+        ("One step apart", false, [128, 127, 128, 255]),
+        ("Color", false, [200, 40, 90, 255]),
+    ];
+    for (mode, depth, psb) in [(1, 8, false), (1, 16, false), (1, 8, true), (8, 8, false)] {
+        let what = format!("mode {mode}, {depth} bits, PSB {psb}");
+        let f = file_in(4, 4, &layers, depth, (false, psb), mode, &icc_resource(&icc));
+        let check = |d: &vectorcraft_doc::Document, images: &[std::sync::Arc<Node>]| {
+            assert_eq!(images.len(), want.len(), "{what}");
+            for (n, (title, tagged, color)) in images.iter().zip(want) {
+                assert_eq!(name(n), title, "{what}");
+                let (stored, px) = tagged_png(cmyk_blob(d, n));
+                assert!(stored.as_ref() == tagged.then_some(&icc), "{what}, {title}: the profile");
+                let got = px.get_pixel(0, 0).0;
+                assert!(near(got, color, 1), "{what}, {title}: {got:?}, not {color:?}");
+            }
+        };
+        let (s, _) = open(&f, json!({}));
+        let d = &s.doc().unwrap().doc;
+        check(d, &d.layers.iter().map(|l| l.children().unwrap()[0].clone()).collect::<Vec<_>>());
+        let mask = d.layers[0].extras().mask.as_deref().expect("a mask");
+        let (stored, px) = tagged_png(cmyk_blob(d, &mask.art));
+        assert_eq!((stored, px.get_pixel(0, 0).0), (None, [200, 200, 200, 255]), "{what}: the mask");
+        let (s, r) = place(&f, json!({"layers": true}));
+        check(&s.doc().unwrap().doc, placed(&s, &r.unwrap()).children().unwrap());
+    }
+}
+
+/// In a gray file with a profile, a merge with a fill in a color is made in sRGB, the grays it is
+/// merged with converted from the profile (128 is sRGB gray 146 at a gamma of 1.8), and carries no
+/// profile. The converted grays stay neutral even when the profile gives them unequal sRGB
+/// channels. A merge with a gray fill, or with a colored one that its opacity hides, keeps the
+/// file's numbers and the profile.
+#[test]
+fn merges_with_a_colored_fill_in_a_gray_file_are_srgb() {
+    use super::tests_psdread::{gray_profile, icc_resource, near, tagged_png, tinted_gray_profile};
+    use vectorcraft_color::cms::{IccProfile, Intent};
+    use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb};
+
+    let icc = gray_profile(&[461]);
+    let tinted = tinted_gray_profile();
+    let profile = IccProfile::from_bytes(None, &tinted).unwrap();
+    let [r, g, _] = profile.to_srgb(&[128.0 / 255.0], Intent::RelativeColorimetric).unwrap();
+    assert!((r - g).abs() > 0.05);
+    let mut shown = [[128, 128, 128, 255]];
+    rgba_in_srgb(&mut shown, &profile, true, &mut Scratch::default()).unwrap();
+    // Clipped to the pixels below it, a fill whose layer mask shows it on the left pixel only.
+    let fill = |values: &[(&[u8], f64)], opacity: u8| L {
+        blocks: vec![(*b"SoCo", descriptor(values))],
+        mask: Some(([0, 0, 1, 1], 0, 0, vec![255])),
+        clipped: true,
+        opacity,
+        ..layer("Fill", [0, 0, 0, 0], [0; 4])
+    };
+    let red: &[(&[u8], f64)] = &[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)];
+    let cases = [
+        ("a color", &icc, fill(red, 255), false, [[200, 40, 90, 255], [146, 146, 146, 255]]),
+        ("a gray", &icc, fill(&[(b"Gry ", 40.0)], 255), true, [[153, 153, 153, 255], [128, 128, 128, 255]]),
+        ("a hidden color", &icc, fill(red, 0), true, [[128, 128, 128, 255]; 2]),
+        ("a color with a tinted profile", &tinted, fill(red, 255), false, [[200, 40, 90, 255], shown[0]]),
+    ];
+    for (what, icc, fill, tagged, want) in cases {
+        let layers = [layer("Pixels", [0, 0, 1, 2], [128, 0, 0, 255]), fill];
+        let (s, r) = open(&file_in(2, 1, &layers, 8, (false, false), 1, &icc_resource(icc)), json!({}));
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.layers.len(), 1, "{what}: {r}");
+        let (stored, px) = tagged_png(cmyk_blob(d, &d.layers[0].children().unwrap()[0]));
+        assert!(stored.as_ref() == tagged.then_some(icc), "{what}: the profile");
+        let got = [0, 1].map(|x| px.get_pixel(x, 0).0);
+        assert!(near(got[0], want[0], 1) && near(got[1], want[1], 1), "{what}: {got:?}, not {want:?}");
+    }
+}
+
+/// The copies of the gray profile the layers carry take at most the memory allowed for one image:
+/// with room for one and a half, one of two layers carries it, and the other holds the sRGB grays the
+/// profile shows (128 as 146 at a gamma of 1.8).
+#[test]
+fn gray_layers_past_the_profile_allowance_are_srgb() {
+    use super::tests_psdread::{gray_profile, icc_resource, near, tagged_png};
+    let icc = gray_profile(&[461]);
+    let layers = ["One", "Two"].map(|title| layer(title, [0, 0, 1, 1], [128, 0, 0, 255]));
+    let f = file_in(1, 1, &layers, 8, (false, false), 1, &icc_resource(&icc));
+    let (doc, warnings) = psdlayers::import(&f, false, icc.len() as u64 * 3 / 2, |c| [c[0], c[1], c[2]]).unwrap().unwrap();
+    assert_eq!((doc.layers.len(), warnings), (2, vec![]));
+    for (l, (tagged, gray)) in doc.layers.iter().zip([(true, 128), (false, 146)]) {
+        let (stored, px) = tagged_png(cmyk_blob(&doc, &l.children().unwrap()[0]));
+        assert!(stored.as_ref() == tagged.then_some(&icc), "{}: the profile", name(l));
+        let got = px.get_pixel(0, 0).0;
+        assert!(near(got, [gray, gray, gray, 255], 1), "{}: {got:?}, not {gray}", name(l));
+    }
+}
+
+/// The layers of a 32-bit RGB file, whose linear colors get sRGB's curve, carry a profile of that
+/// curve and the primaries of the one the file embeds. Here those have red and green swapped, so
+/// each number shows as the color with the two swapped. A linear 128 / 255 is stored as 188. An RGB
+/// fill's color carries the profile too, and a Lab one's is converted into it.
+#[test]
+fn thirty_two_bit_layers_keep_the_primaries_of_the_profile() {
+    use super::tests_psdread::{icc_resource, near, swapped_rgb_profile, tagged_png};
+    use vectorcraft_color::cms::{IccProfile, Intent};
+    let fill = |title, values: &[(&[u8], f64)]| L { blocks: vec![(*b"SoCo", descriptor(values))], ..layer(title, [0, 0, 0, 0], [0; 4]) };
+    let layers = [
+        layer("Pixels", [0, 0, 1, 1], [255, 0, 0, 128]),
+        layer("Middle", [0, 0, 1, 1], [128, 0, 255, 255]),
+        fill("Rgb", &[(b"Rd  ", 200.0), (b"Grn ", 40.0), (b"Bl  ", 90.0)]),
+        // L 87.8, a −79.3, b 81.0 is sRGB's green.
+        fill("Lab", &[(b"Lmnc", 87.8), (b"A   ", -79.3), (b"B   ", 81.0)]),
+    ];
+    let f = file_in(1, 1, &layers, 32, (false, false), 3, &icc_resource(&swapped_rgb_profile()));
+    let (s, r) = open(&f, json!({}));
+    let d = &s.doc().unwrap().doc;
+    let want = [
+        ("Pixels", [255, 0, 0, 128], [0, 255, 0], 1),
+        ("Middle", [188, 0, 255, 255], [0, 188, 255], 1),
+        ("Rgb", [200, 40, 90, 255], [40, 200, 90], 1),
+        ("Lab", [255, 0, 0, 255], [0, 255, 0], 8),
+    ];
+    assert_eq!(d.layers.len(), want.len(), "{r}");
+    for (l, (title, numbers, [r, g, b], by)) in d.layers.iter().zip(want) {
+        let (stored, px) = tagged_png(cmyk_blob(d, &l.children().unwrap()[0]));
+        let got = px.get_pixel(0, 0).0;
+        assert!(near(got, numbers, by), "{title}: {got:?}, not {numbers:?}");
+        let profile = IccProfile::from_bytes(None, &stored.expect("a profile")).unwrap();
+        let shown = profile.to_srgb(&[got[0], got[1], got[2]].map(|v| f32::from(v) / 255.0), Intent::RelativeColorimetric).unwrap();
+        let [sr, sg, sb] = shown.map(|v| (v * 255.0).round() as u8);
+        assert!(near([sr, sg, sb, 255], [r, g, b, 255], by), "{title} shows as {shown:?}, not {:?}", [r, g, b]);
+    }
+}
+
 /// With a profile nothing converts into, a fill in a color other than RGB keeps its sRGB numbers
 /// and carries no profile, while an RGB fill and a layer's pixels carry it.
 #[test]
@@ -4075,6 +4232,27 @@ fn a_solid_color_shape_is_converted_from_the_embedded_profile() {
         assert!(near, "{}: {color:?}, not {want:?}", name(l));
     }
     assert_eq!(layers.len(), 2, "{r}");
+}
+
+/// In a file with a gray profile, a solid shape's Grayscale color is converted from it (50% black is
+/// 0.572 of sRGB's range at a gamma of 1.8), and its color in another model stays.
+#[test]
+fn a_solid_color_shape_is_converted_from_the_embedded_gray_profile() {
+    use super::tests_psdread::{gray_profile, icc_resource};
+    let outline = [square(1, 0.25, 0.25, 0.75, 0.5)];
+    let mut gray = layer("Gray", [0; 4], [0; 4]);
+    gray.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    gray.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    let icc = icc_resource(&gray_profile(&[461]));
+    let (s, r) = open(&file_in(16, 16, &[solid_shape("Red", 0, &outline), gray], 8, (false, false), 1, &icc), json!({}));
+    let layers = &s.doc().unwrap().doc.layers;
+    assert_eq!(layers.len(), 2, "{r}");
+    for (l, want) in layers.iter().zip([[1.0, 0.0, 0.0], [0.572; 3]]) {
+        let color = path_of(&l.children().unwrap()[0]).1;
+        let vectorcraft_color::Color::Rgb { r: red, g: green, b: blue } = color else { panic!("{}: {color:?}", name(l)) };
+        let near = [red, green, blue].iter().zip(want).all(|(got, want)| (got - want).abs() < 0.005);
+        assert!(near, "{}: {color:?}, not {want:?}", name(l));
+    }
 }
 
 /// The canvas of a 16 × 16 file, for reading a vector mask alone.
