@@ -3972,11 +3972,9 @@ pub(super) fn import_comp(
 ) -> Result<Option<(Document, Vec<String>)>, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
-    // Layer info that holds only the count (which says whether the merged image has transparency)
-    // has no layers either.
     // With a comp, the merged image isn't what the comp shows: no layers is an error.
     let no_layers = || if comp.is_some() { Err("the file has no layers for the layer comp".to_string()) } else { Ok(None) };
-    let Some(info) = layer_info(h.layers, h.psb).filter(|info| info.len() > 2) else { return no_layers() };
+    let Some(info) = layer_info(&h) else { return no_layers() };
     let mut records = records(info, h.psb)?;
     if records.is_empty() {
         return no_layers();
@@ -4205,7 +4203,7 @@ pub struct PsdInfo {
 pub fn info(bytes: &[u8]) -> Result<PsdInfo, String> {
     let mut r = Reader::new(bytes);
     let h = header(&mut r)?;
-    let records = layer_info(h.layers, h.psb).filter(|info| info.len() > 2).and_then(|info| records(info, h.psb).ok()).unwrap_or_default();
+    let records = layer_info(&h).and_then(|info| records(info, h.psb).ok()).unwrap_or_default();
     let layers = records.iter().filter(|r| r.divider == 0);
     Ok(PsdInfo {
         psb: h.psb,

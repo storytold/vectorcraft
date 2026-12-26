@@ -442,41 +442,60 @@ fn saved_path(data: &[u8], width: f64, height: f64) -> PathData {
 /// Does the merged image keep its transparency in the first extra channel? Yes when there is one
 /// and the file has one of these marks (the ones `craft_psd` takes in a file with layers):
 ///
-/// - a negative layer count, in the layer info or in a tagged block that holds the layers,
+/// - a negative layer count, in the layer info in use ([`layer_source`]),
 /// - a merged transparency tag after the layer info (`Mtrn`, `MTrn`, `Mt16` or `Mt32`),
 /// - layers in a tagged block, and alpha channel names that name every extra channel, the first
 ///   "Transparency".
-///
-/// The block that holds the layers, in place of the layer info, is the first `Lr16` of a 16-bit
-/// document or `Lr32` of a 32-bit one. Without that block, and in other documents, it is the first
-/// [`is_layer_block`] one, when the layer info has no layers. A block whose count is 0 holds none.
 fn merged_alpha(h: &Header<'_>) -> bool {
     let extra = h.channels.saturating_sub(h.mode.colors());
     if extra == 0 {
         return false;
     }
-    let count = |info: &[u8]| info.first_chunk().map_or(0, |&count| i16::from_be_bytes(count));
-    let section = Reader::new(h.layers).section(h.psb).map_or(0, count);
-    let blocks = || global_blocks(h.layers, h.psb);
-    let of_depth = blocks().find(|(key, _)| match h.depth {
-        16 => key == b"Lr16",
-        32 => key == b"Lr32",
-        _ => false,
-    });
-    let block = of_depth.or_else(|| blocks().find(|(key, _)| section == 0 && is_layer_block(key)));
-    let block = block.map(|(_, data)| count(data)).filter(|&count| count != 0);
-    if block.unwrap_or(section) < 0 || blocks().any(|(key, _)| craft_psd::TaggedBlock::new(key, vec![]).is_merged_transparency_marker()) {
+    let (count, in_block) = layer_source(h).map_or((0, false), |(info, in_block)| (layer_count(info), in_block));
+    let mut blocks = global_blocks(h.layers, h.psb);
+    if count < 0 || blocks.any(|(key, _)| craft_psd::TaggedBlock::new(key, vec![]).is_merged_transparency_marker()) {
         return true;
     }
-    block.is_some() && {
+    in_block && count != 0 && {
         let names = alpha_channel_names(h);
         names.len() == extra && names.first().is_some_and(|name| name == "Transparency")
     }
 }
 
-/// Does a tagged block with this key hold a document's layers?
-fn is_layer_block(key: &[u8; 4]) -> bool {
-    matches!(key, b"Lr16" | b"Lr32" | b"Layr")
+/// The layer count at the start of a layer info, as stored: negative when the merged image has
+/// transparency. 0 when the layer info is too short to hold one.
+fn layer_count(info: &[u8]) -> i16 {
+    info.first_chunk().map_or(0, |&count| i16::from_be_bytes(count))
+}
+
+/// Does this layer info hold layers? One of just a count says only whether the merged image has
+/// transparency.
+fn holds_layers(info: &[u8]) -> bool {
+    info.len() > 2 && layer_count(info) != 0
+}
+
+/// The layer info in use, and whether it is in a tagged block. It is the first of these that
+/// [`holds_layers`]:
+///
+/// 1. the first `Lr16` block of a 16-bit document or `Lr32` block of a 32-bit one,
+/// 2. the first part of the layer and mask information,
+/// 3. the first `Layr` block,
+/// 4. the first `Lr16` or `Lr32` block.
+///
+/// When none does, it is the first block of the document's depth, or without one the first of the
+/// others whose count isn't 0. A block with damaged records is still the one in use, as `craft_psd`
+/// reads it: the layer info beside it may hold stand-in layers of another depth.
+fn layer_source<'a>(h: &Header<'a>) -> Option<(&'a [u8], bool)> {
+    let section = Reader::new(h.layers).section(h.psb).ok()?;
+    let first = |wanted: fn(&[u8; 4]) -> bool| global_blocks(h.layers, h.psb).find_map(|(key, data)| wanted(&key).then_some((data, true)));
+    let of_depth = match h.depth {
+        16 => first(|key| key == b"Lr16"),
+        32 => first(|key| key == b"Lr32"),
+        _ => None,
+    };
+    let sources = [of_depth, Some((section, false)), first(|key| key == b"Layr"), first(|key| matches!(key, b"Lr16" | b"Lr32"))];
+    let first = |wanted: fn(&[u8]) -> bool| sources.into_iter().flatten().find(|(info, _)| wanted(info));
+    first(holds_layers).or(of_depth).or_else(|| first(|info| layer_count(info) != 0))
 }
 
 /// The names the image resources give the channels after the color ones, as `craft_psd` reads them.
@@ -530,15 +549,10 @@ fn global_blocks(layers: &[u8], psb: bool) -> impl Iterator<Item = ([u8; 4], &[u
     })
 }
 
-/// The layer info: the layer count, the layer records and their channels. It is the first part of
-/// the layer and mask information, or when that is empty, as in 16- and 32-bit documents, the first
-/// `Lr16`, `Lr32` or `Layr` block after it. `None` when the file has neither.
-pub(super) fn layer_info(layers: &[u8], psb: bool) -> Option<&[u8]> {
-    let info = Reader::new(layers).section(psb).ok()?;
-    if !info.is_empty() {
-        return Some(info);
-    }
-    global_blocks(layers, psb).find_map(|(key, data)| is_layer_block(&key).then_some(data))
+/// The layer info that holds the document's layers ([`layer_source`]): the layer count, the layer
+/// records and their channels. `None` when the file has no layers.
+pub(super) fn layer_info<'a>(h: &Header<'a>) -> Option<&'a [u8]> {
+    layer_source(h).map(|(info, _)| info).filter(|info| holds_layers(info))
 }
 
 /// The most bytes one channel row may take (a PSB at 32 bits).

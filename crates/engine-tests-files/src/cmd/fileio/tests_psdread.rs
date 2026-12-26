@@ -394,6 +394,9 @@ fn channel_names_mark_the_transparency_of_files_with_their_layers_in_a_block() {
     let named = channel_names(true, "Transparency", 53);
     // Only the first `Lr16` block's count matters: not those of the layer info and other blocks.
     let unused = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[0, 1]), (b"8BIM", b"Lr32", &[0xff, 0xff]), (b"8BIM", b"Lr16", &[0xff, 0xff])], true);
+    // An empty `Lr16` block and one with a count of 0 replace the layer info's count too.
+    let empty = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[])], true);
+    let zero = tagged_layers(-1, &[(b"8BIM", b"Lr16", &[0, 0])], true);
     let pascal = channel_names(false, "Transparency", 53);
     // The Pascal names take 13 + 53 * 6 bytes, followed by one pad byte.
     let [r, g, b, a] = pixels(&file(&pascal[..pascal.len() - 1], &in_block))[0];
@@ -406,6 +409,8 @@ fn channel_names_mark_the_transparency_of_files_with_their_layers_in_a_block() {
         ("Unicode names too long to be read", file(&too_long, &in_block)),
         ("no names", file(&[], &in_block)),
         ("no names, and unused negative counts", file(&[], &unused)),
+        ("a negative count and an empty block", file(&[], &empty)),
+        ("a negative count and a block with a count of 0", file(&[], &zero)),
         ("another first name", file(&channel_names(true, "Alpha 1", 53), &in_block)),
         ("a channel without a name", file(&channel_names(true, "Transparency", 52), &in_block)),
         ("layers outside a block", file(&named, &layer_count(1, true))),

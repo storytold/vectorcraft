@@ -160,6 +160,53 @@ fn a_psb_layers_blocks_after_a_long_one_are_read() {
     }
 }
 
+/// The layers come from the block of the document's depth, else from the layer info at the start of
+/// the section, else from another layer block: the first of them that holds layers. Its count says
+/// whether the merged image has transparency.
+#[test]
+fn layers_in_a_block_replace_a_layer_info_without_layers() {
+    let back = layer("Back", [0, 0, 4, 4], [0, 0, 255, 255]);
+    let front = layer("Front", [1, 1, 3, 4], [255, 0, 255, 255]);
+    let first = layer("First", [0, 0, 4, 4], [255, 0, 0, 255]);
+    let both = |depth: u16| layer_info(&[back.clone(), front.clone()], depth, false, false);
+    let one = |depth: u16| layer_info(std::slice::from_ref(&first), depth, false, false);
+    let zero = || vec![0, 0];
+    let (block_layers, first_layers): (&[&str], &[&str]) = (&["Back", "Front"], &["First"]);
+    let blocks = |key: &[u8; 4], data: &[u8]| block(key, data, false);
+    let empty_first = [blocks(b"Lr16", &[]), blocks(b"Layr", &both(16))].concat();
+    for (what, depth, info, blocks, expected) in [
+        ("a count of 0 before Layr", 8, zero(), blocks(b"Layr", &both(8)), block_layers),
+        ("a count of 0 before Lr16", 16, zero(), blocks(b"Lr16", &both(16)), block_layers),
+        ("a count of 0 before Lr32", 32, zero(), blocks(b"Lr32", &both(32)), block_layers),
+        ("a count of 0 before Layr, 16 bits", 16, zero(), blocks(b"Layr", &both(16)), block_layers),
+        ("a count of 0 before Lr32, 16 bits", 16, zero(), blocks(b"Lr32", &both(16)), block_layers),
+        ("a count of 0 before an empty Lr16 and Layr", 16, zero(), empty_first, block_layers),
+        ("other layers before Lr16", 16, one(16), blocks(b"Lr16", &both(16)), block_layers),
+        ("layers before Layr", 8, one(8), blocks(b"Layr", &both(8)), first_layers),
+        ("layers before an Lr16 with a count of 0", 16, one(16), blocks(b"Lr16", &[0, 0]), first_layers),
+        ("layers before an empty Lr16", 16, one(16), blocks(b"Lr16", &[]), first_layers),
+        ("layers before an Lr16 of just a count", 16, one(16), blocks(b"Lr16", &[0, 1]), first_layers),
+    ] {
+        // The header, no color mode data and no resources take 34 bytes. Then comes the section:
+        // its length, the layer info, an empty global layer mask info and the blocks.
+        let mut f = file(4, 4, std::slice::from_ref(&first), depth, false, false);
+        let old = u32::from_be_bytes(*f[34..].first_chunk().unwrap()) as usize;
+        let section = [&(info.len() as u32).to_be_bytes()[..], &info, &[0; 4], &blocks].concat();
+        f.splice(34..38 + old, [&(section.len() as u32).to_be_bytes()[..], &section].concat());
+        // The merged image is transparent, which the negative count of the layers used marks.
+        let alpha = f.len() - 16 * usize::from(depth / 8);
+        f[alpha..].fill(0);
+        let (s, r) = open(&f, json!({"layers": false}));
+        let merged = pixels_of(&s, &s.doc().unwrap().doc.layers[0].children().unwrap()[0]).1;
+        assert_eq!(merged.get_pixel(0, 0).0[3], 0, "{what}: {r}");
+        let (mut s, r) = open(&f, json!({}));
+        let names: Vec<&str> = s.doc().unwrap().doc.layers.iter().map(|l| name(l)).collect();
+        assert_eq!(names, expected, "{what}: {r}");
+        let info = s.execute("document.psdInfo", &json!({"dataBase64": vectorcraft_format::base64_encode(&f)})).unwrap();
+        assert_eq!(info["layers"], json!(expected.len()), "{what}: {info}");
+    }
+}
+
 #[test]
 fn layer_masks_become_opacity_masks() {
     let mut masked = layer("Masked", [0, 0, 8, 8], [255, 255, 255, 255]);
