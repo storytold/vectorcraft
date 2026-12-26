@@ -327,6 +327,10 @@ fn input_in_the_frame_the_print_question_could_open_in_goes_to_the_text() {
         (vec![], false, "one two", true, true),
         (vec![], true, "one two", true, true),
         (vec![egui::Event::Text("a".into())], false, "a two", false, false),
+        // The A key also chooses a tool, which would end the edit. A browser sends the text before its key.
+        (vec![key(egui::Key::A, true), egui::Event::Text("a".into()), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::A, true), key(egui::Key::A, false)], false, "a two", false, false),
+        (vec![egui::Event::Text("a".into()), key(egui::Key::Backspace, true), egui::Event::Text("b".into())], false, "b two", false, false),
         (vec![key(egui::Key::A, false)], false, "one two", false, true),
         (vec![key(egui::Key::Escape, true)], false, "one two", false, true),
     ] {

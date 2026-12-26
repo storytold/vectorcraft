@@ -20,6 +20,7 @@ pub mod menucmds;
 pub mod persp_select;
 pub mod plugins;
 pub mod symbol_nine_slice;
+pub mod tagged_ink;
 
 use serde_json::json;
 use vectorcraft_doc::NodeId;
