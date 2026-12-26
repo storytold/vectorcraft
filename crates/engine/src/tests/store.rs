@@ -405,7 +405,7 @@ fn overlapping_case_renames_go_back_to_the_first_name() {
             assert_eq!(file_names(&dir), [format!("{}.vcpdfpresets", file_stem("WEB"))]);
             saved_a.restore(&mut a);
         }
-        assert_eq!(file_names(&dir), [first.clone()]);
+        assert_eq!(file_names(&dir), [first.as_str()]);
         assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
     }
 }
@@ -429,7 +429,7 @@ fn a_delete_under_the_old_case_goes_back_to_the_first_preset() {
 
     saved_a.restore(&mut a);
     saved_b.restore(&mut b);
-    assert_eq!(file_names(&dir), [first.clone()]);
+    assert_eq!(file_names(&dir), [first.as_str()]);
     assert_eq!(std::fs::read(dir.join(first)).unwrap(), before);
 }
 
@@ -493,10 +493,10 @@ fn a_case_rename_taken_back_leaves_a_file_saved_under_the_old_name() {
     let theirs = std::fs::read(dir.join(&old)).unwrap();
 
     saved_a.restore(&mut a);
-    assert_eq!(file_names(&dir), [old.clone()]);
+    assert_eq!(file_names(&dir), [old.as_str()]);
     assert_eq!(std::fs::read(dir.join(&old)).unwrap(), theirs);
     saved_b.restore(&mut b);
-    assert_eq!(file_names(&dir), [old.clone()]);
+    assert_eq!(file_names(&dir), [old.as_str()]);
     assert_eq!(std::fs::read(dir.join(old)).unwrap(), before);
 }
 
