@@ -122,7 +122,7 @@ pub struct Image {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Group(Vec<Item>),
-    /// `clip` cuts `children`. Its own fill is what the shape shows when no child can be drawn.
+    /// The clip's own fill is drawn under the children and its own stroke over them.
     ClipGroup {
         clip: Path,
         children: Vec<Item>,
@@ -593,7 +593,11 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// A mask with nothing inside is a plain path or compound path.
     fn clip(&mut self, mut kids: Vec<Item>) -> Vec<Item> {
+        if matches!(kids.as_slice(), [Item::Path(_) | Item::Compound(_)]) {
+            return kids;
+        }
         if !matches!(kids.first(), Some(Item::Path(_) | Item::Compound(_))) {
             return vec![Item::Group(kids)];
         }
@@ -721,12 +725,15 @@ impl<'a> Builder<'a> {
         Ok(Some(self.with_content(path, false, contents, matrix)?))
     }
 
-    /// A non-zero `contents` id is artwork used as the fill. The shape clips that art. A stroke
-    /// on the shape is drawn on top, because the clip path itself is not painted. Art that does
-    /// not resolve keeps the shape and a warning.
+    /// A non-zero `contents` id is artwork pasted inside the shape. The shape clips that art and
+    /// keeps its own fill under it. A stroke on the shape becomes a path of its own over the art.
+    /// Art that does not resolve, or is inside a mask, is left out with a warning.
     fn with_content(&mut self, path: Path, compound: bool, content: u32, matrix: Matrix) -> Result<Item, Error> {
         let plain = |path: Path| if compound { Item::Compound(path) } else { Item::Path(path) };
         if self.mask_only || content == 0 {
+            if content != 0 {
+                self.note("content fills were left unfilled");
+            }
             return Ok(plain(path));
         }
         let art = self.one(content, matrix)?;
@@ -1818,18 +1825,33 @@ fn poly_line(pts: &[[f64; 2]], closed: bool) -> Subpath {
     Subpath { start, cubics, closed: closed && pts.len() >= 2 }
 }
 
-/// Whether `items` hold anything but groups, painted or not.
+/// Whether `items` contain a nongroup item or a visible clipping mask.
 fn has_art(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
-        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_art(kids),
+        Item::Group(kids) => has_art(kids),
+        Item::ClipGroup { clip, children } => shows(clip) || has_art(children),
         _ => true,
     })
 }
 
+/// Whether `path` has an outline and paint to draw it with. A clear color and a stroke without a
+/// width draw nothing.
+fn shows(path: &Path) -> bool {
+    let filled = match &path.fill {
+        Fill::None => false,
+        Fill::Solid(color) => color.a > 0.0,
+        Fill::Linear { .. } | Fill::Radial { .. } => true,
+    };
+    let stroked = path.stroke.as_ref().is_some_and(|stroke| stroke.width > 0.0 && stroke.color.a > 0.0);
+    path.subpaths.iter().any(|subpath| !subpath.cubics.is_empty()) && (filled || stroked)
+}
+
 fn has_drawable(items: &[Item]) -> bool {
     items.iter().any(|item| match item {
-        Item::Group(kids) | Item::ClipGroup { children: kids, .. } => has_drawable(kids),
+        Item::Group(kids) => has_drawable(kids),
+        Item::ClipGroup { clip, children } => shows(clip) || has_drawable(children),
         Item::Blend { ends, .. } => has_drawable(&ends[..]),
+        // Blend steps can draw even when the ends do not.
         Item::Path(path) | Item::Compound(path) => !path.subpaths.is_empty() && (!matches!(path.fill, Fill::None) || path.stroke.is_some()),
         Item::Text(text) => text.runs.iter().any(|run| !run.text.is_empty()),
         Item::Image(_) => true,
@@ -2007,9 +2029,11 @@ mod tests {
             let node = |a| crate::records::Node3 { a, cin: a, cout: a };
             Rec::Path { style: 0, closed: false, even_odd: false, nodes: vec![node([x, 0.0]), node([x, 9.0])] }
         };
+        let mut names = vec!["".into(); 15];
+        names[14] = "MName".into();
         let file = RawFile {
             version: 9,
-            names: vec![],
+            names,
             block_id: 0,
             props_id: 0,
             fallback: None,
@@ -2029,6 +2053,25 @@ mod tests {
                 Rec::Blend { lists: [10, 4, 3], steps: None },
                 Rec::Blend { lists: [11, 3, 3], steps: None },
                 Rec::Blend { lists: [10, 0, 0], steps: None },
+                Rec::Str("fill".into()),
+                Rec::Pairs { parent: 0, pairs: vec![(15, 17)] },
+                Rec::Fill(FillRec::Solid(18)),
+                Rec::Color(ColorRec::Rgb(0., 0., 0.)),
+                Rec::Shape(ShapeRec::Rect { style: 16, xform: 0, b: [0., 0., 10., 10.], rx: 0., ry: 0. }),
+                Rec::List { ids: vec![19] },
+                Rec::Group { style: 0, elements: 20, xform: 0, clip: true },
+                Rec::List { ids: vec![21, 2] },
+                Rec::Blend { lists: [22, 3, 4], steps: Some(5) },
+                Rec::List { ids: vec![8] },
+                Rec::Group { style: 0, elements: 24, xform: 0, clip: true },
+                Rec::List { ids: vec![25, 2] },
+                Rec::Blend { lists: [26, 3, 4], steps: Some(5) },
+                Rec::List { ids: vec![2, 21] },
+                Rec::Group { style: 0, elements: 28, xform: 0, clip: false },
+                Rec::List { ids: vec![2, 25] },
+                Rec::Group { style: 0, elements: 30, xform: 0, clip: false },
+                Rec::List { ids: vec![29, 31] },
+                Rec::Blend { lists: [32, 0, 0], steps: Some(5) },
             ],
         };
         // With no paths to stand in for it, the empty group stays.
@@ -2046,6 +2089,30 @@ mod tests {
                 .collect();
             assert_eq!(found, expected, "record {blend}");
         }
+
+        let mut builder = Builder::new(&file, &Limits::default());
+        let painted = builder.one(21, IDENTITY).expect("painted mask");
+        let [Item::Path(mask)] = painted.as_slice() else { panic!("{painted:?}") };
+        assert_eq!(mask.fill, Fill::Solid(rgba(0., 0., 0., 1.)));
+        let items = builder.one(23, IDENTITY).expect("blend");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(std::slice::from_ref(&ends[0]), painted.as_slice());
+        let last = builder.one(2, IDENTITY).expect("last path");
+        assert_eq!(std::slice::from_ref(&ends[1]), last.as_slice());
+
+        let unpainted = builder.one(25, IDENTITY).expect("unpainted mask");
+        assert!(matches!(unpainted.as_slice(), [Item::Path(mask)] if mask.fill == Fill::None && mask.stroke.is_none()));
+        let items = builder.one(27, IDENTITY).expect("blend");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(std::slice::from_ref(&ends[0]), unpainted.as_slice());
+        assert_eq!(std::slice::from_ref(&ends[1]), last.as_slice());
+
+        let items = builder.one(33, IDENTITY).expect("blend of groups with empty masks");
+        let [Item::Blend { ends, steps: 5 }] = items.as_slice() else { panic!("{items:?}") };
+        assert_eq!(
+            ends.as_ref(),
+            &[Item::Group([last.as_slice(), painted.as_slice()].concat()), Item::Group([last.as_slice(), unpainted.as_slice()].concat())]
+        );
     }
 
     /// A blend of two paths (record 11), one between two paths and one path (12), one of three
@@ -2242,8 +2309,8 @@ mod tests {
         let art = Item::Path(mask.clone());
         let group = builder.clip(vec![Item::Compound(mask.clone()), art.clone()]);
         assert!(matches!(group.as_slice(), [Item::ClipGroup { clip, children }] if clip == &mask && children == &[art]));
-        let empty = builder.clip(vec![Item::Path(mask)]);
-        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+        let empty = builder.clip(vec![Item::Path(mask.clone())]);
+        assert_eq!(empty, vec![Item::Path(mask)]);
     }
     #[test]
     fn style_keys_follow_referenced_names_even_when_text_matches() {
@@ -2484,13 +2551,44 @@ mod tests {
         let mut builder = Builder::new(&file, &Limits::default());
         let ordinary = builder.one(4, IDENTITY).unwrap();
         assert!(matches!(ordinary.as_slice(), [Item::ClipGroup { .. }]));
+        assert!(builder.notes.is_empty());
         let clipped = builder.clip_source(9, IDENTITY).unwrap();
+        assert!(builder.notes.contains_key("content fills were left unfilled"), "the art in the contents of the mask itself");
         assert!(matches!(clipped.as_slice(), [Item::ClipGroup { children, .. }] if children.len() == 1));
         let missing = builder.clip_source(10, IDENTITY).unwrap();
         assert!(matches!(missing.as_slice(), [Item::Group(children)] if matches!(children.as_slice(), [Item::Path(_)])));
         assert!(builder.notes.contains_key("a clipping mask could not be imported"));
-        let empty = builder.clip_source(11, IDENTITY).unwrap();
-        assert!(matches!(empty.as_slice(), [Item::ClipGroup { children, .. }] if children.is_empty()));
+        let painted = builder.clip_source(11, IDENTITY).unwrap();
+        assert!(matches!(painted.as_slice(), [Item::Path(path)] if path.fill == Fill::Solid(rgba(0., 0., 0., 1.))));
+    }
+
+    #[test]
+    fn a_painted_shape_around_nothing_is_drawable() {
+        let black = |a| Rgba { r: 0., g: 0., b: 0., a };
+        let line = |width, a| Some(Stroke { color: black(a), width, dash: vec![], start_arrow: None, end_arrow: None });
+        for (fill, stroke, drawable) in [
+            (Fill::None, None, false),
+            (Fill::Solid(black(1.)), None, true),
+            (Fill::Solid(black(0.)), None, false),
+            (Fill::None, line(1., 1.), true),
+            (Fill::None, line(0., 1.), false),
+            (Fill::None, line(1., 0.), false),
+        ] {
+            let clip = Path { subpaths: vec![rect_sub([0., 0., 10., 10.], 0., 0.).unwrap()], even_odd: false, fill, stroke };
+            let items = [Item::Group(vec![Item::ClipGroup { clip, children: vec![] }])];
+            assert_eq!(has_drawable(&items), drawable, "{items:?}");
+            assert_eq!(has_art(&items), drawable, "{items:?}");
+        }
+
+        let clip = Path {
+            subpaths: vec![Subpath { start: [0., 0.], cubics: vec![], closed: false }],
+            even_odd: false,
+            fill: Fill::Solid(black(1.)),
+            stroke: None,
+        };
+        let items = [Item::ClipGroup { clip, children: vec![] }];
+        assert!(!has_drawable(&items));
+        assert!(!has_art(&items));
     }
 
     #[test]
