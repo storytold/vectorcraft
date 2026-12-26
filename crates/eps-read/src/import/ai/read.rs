@@ -186,8 +186,8 @@ mod raster;
 mod trace;
 mod types;
 
-pub(crate) use art::join_and;
 use art::{included_document, preview_png};
+pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::with_parts;
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
@@ -218,7 +218,7 @@ use types::{
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub(crate) use types::{INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
-pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
+pub use types::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
 #[cfg(test)]
 pub(crate) use types::{blend_looks, unread_lookups};
 pub(super) use types::{blend_mode, blend_name};

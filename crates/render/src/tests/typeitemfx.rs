@@ -306,6 +306,26 @@ fn outline_view_draws_type_with_a_shadow_on_its_own_fill_as_live_type() {
     }
 }
 
+/// Outline view draws the facets of a Vector Bevel on type with a shadow on its own fill, not the
+/// live type, and the shadow pass cannot draw that shadow from the facets.
+#[test]
+fn a_vector_bevel_on_type_with_a_shadow_on_its_own_fill_draws_its_facets() {
+    let _fonts = fonts_steady();
+    let opts = RenderOptions { outline: true, background: Some([255, 255, 255, 255]), ..Default::default() };
+    let bevel = || fx(effects::VECTOR_BEVEL, json!({"direction": "outside", "join": "round", "size": 6}));
+    let outline = |object: Vec<Effect>| {
+        let mut d = Document::new(200.0, 200.0);
+        let mut n = type_with(&mut d, TextKind::Point, Some(red_fill(vec![shadow(25.0, 35.0)])), true);
+        n.appearance.effects = object;
+        let rows = (crate::fx::draws_type_rows(&n), casts_alone(&n, 1));
+        d.insert(d.default_layer(), 0, n).unwrap();
+        (rows, Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts))
+    };
+    let ((plain, live), (beveled, facets)) = with_fonts_unchanged(|| (outline(vec![]), outline(vec![bevel()])));
+    assert_eq!((plain, beveled), ((true, true), (false, false)));
+    assert_ne!(worst(&facets, &live), 0, "the facets lie outside the letters");
+}
+
 /// Type that holds an inline graphic leaves out the geometry effects on its own fills, beside a
 /// shadow too, as exports do.
 #[test]
