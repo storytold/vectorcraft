@@ -1,8 +1,8 @@
-use super::error::{EngineError, Result};
 use super::history::{History, HistoryEntry, Holds, TransformAgain};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
+use super::{EngineError, Result};
 
 /// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

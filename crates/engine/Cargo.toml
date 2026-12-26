@@ -64,6 +64,9 @@ vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-graph = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
@@ -190,6 +193,9 @@ proptest = { workspace = true }
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 # Holds the installed plug-ins steady while a test counts what a cache keeps.
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks

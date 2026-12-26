@@ -77,6 +77,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("engine-tests-paint", Class::Testkit),
     ("engine-tests-files", Class::Testkit),
     ("engine-tests-session", Class::Testkit),
+    ("engine-base", Class::Layer(2)),
+    ("engine-art", Class::Layer(3)),
+    ("graph", Class::Layer(4)),
 ];
 
 /// Explicit orderings *within* a layer (earlier may be used by later).

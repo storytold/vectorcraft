@@ -167,8 +167,10 @@ vectorcraft-affinity = { workspace = true, features = ["synth"] }
 vectorcraft-doc = { workspace = true, features = ["image-room", "locked-artboard-count", "spine-count", "swatch-scans", "symbol-read-count", "visual-box-count"] }
 # `default` is the feature Cargo turns on for a crate that is itself selected.
 vectorcraft-engine = { workspace = true, features = ["default"] }
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
 vectorcraft-eps = { workspace = true, features = ["work-count"] }
 vectorcraft-freehand = { workspace = true, features = ["synth"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }

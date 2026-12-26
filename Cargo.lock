@@ -8955,9 +8955,11 @@ dependencies = [
  "vectorcraft-affinity",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-overlay-gpu",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9220,9 +9222,12 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-cut",
  "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-js",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
@@ -9244,6 +9249,26 @@ dependencies = [
  "zbus-secret-service-keyring-store",
  "zune-core",
  "zune-jpegxl",
+]
+
+[[package]]
+name = "vectorcraft-engine-art"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-effects",
+ "vectorcraft-engine-art",
+ "vectorcraft-text",
+]
+
+[[package]]
+name = "vectorcraft-engine-base"
+version = "0.25.3"
+dependencies = [
+ "thiserror 2.0.21",
+ "vectorcraft-doc",
 ]
 
 [[package]]
@@ -9281,10 +9306,12 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9328,10 +9355,12 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-metafile",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9366,10 +9395,12 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9401,10 +9432,12 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-engine",
+ "vectorcraft-engine-art",
  "vectorcraft-engine-test-support",
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-graph",
  "vectorcraft-js",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
@@ -9477,6 +9510,22 @@ dependencies = [
  "kurbo 0.13.1",
  "proptest",
  "vectorcraft-freehand",
+]
+
+[[package]]
+name = "vectorcraft-graph"
+version = "0.25.3"
+dependencies = [
+ "craft-geom",
+ "craft-pathops",
+ "serde_json",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
+ "vectorcraft-graph",
+ "vectorcraft-render",
+ "vectorcraft-text",
 ]
 
 [[package]]

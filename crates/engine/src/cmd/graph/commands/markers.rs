@@ -1,48 +1,13 @@
-use super::designs::{bring_in_for, design_names, from_library, libraries_json};
-use super::edit::{regenerate, spec_of, target};
-use super::generate::has_swatch;
-use super::labels::copy_cost;
+//! Object › Graph › Marker….
+
+use serde_json::{Value, json};
+use vectorcraft_graph::{design_names, markers_fit, regenerate};
+
+use super::designs::{bring_in_for, from_library, libraries_json};
+use super::edit::{spec_of, target};
 use super::series::{picked_series, reselect_series};
-use super::{Affine, Arc, Document, GraphDesign, GraphSpec, Node, Rect, Result, Session, Value, bad, json};
-
-/// Most objects a graph's marker designs may add (each data point and legend swatch draws a copy of its design).
-pub(super) const MARKER_BUDGET: usize = 200_000;
-
-/// Each series' marker design art, when the document has the design.
-pub(super) fn marker_designs(d: &Document, g: &GraphSpec) -> Vec<Option<Arc<Node>>> {
-    let nser = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    (0..nser)
-        .map(|s| {
-            let name = g.series_markers.get(s)?.as_deref()?;
-            d.graph_designs.iter().find(|x| x.name == name).map(|x| x.art.clone())
-        })
-        .collect()
-}
-
-/// How many objects the marker designs `designs` of graph `g`'s series add to it: a copy per row and one for the swatch
-/// of a series the legend shows, each as many as [`copy_cost`] says.
-pub(super) fn marker_cost(g: &GraphSpec, designs: &[Option<Arc<Node>>]) -> usize {
-    let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES);
-    let copies = |s: usize| points + usize::from(has_swatch(g, designs.len(), s));
-    designs.iter().enumerate().filter_map(|(s, a)| Some(copy_cost(a.as_ref()?).saturating_mul(copies(s)))).fold(0, usize::saturating_add)
-}
-
-/// Graph design `art` scaled into `cell` (Object › Graph › Marker): its backmost object, the rectangle a design is
-/// drawn around, fills the cell (the whole art does when the design is a single object), strokes scaling with it.
-/// Fresh ids. `None` for art with no area.
-pub(super) fn fit_design(d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
-    let a = fit_affine(GraphDesign::frame(art)?, cell);
-    // Strokes, effects, pattern tiles and unlinked opacity masks scale with the art.
-    let art = crate::cmd::place::placed(art.clone(), a);
-    Some(Arc::new(d.reid(&art)))
-}
-
-/// The map that puts a design's frame `frame` on `cell` ([`fit_design`]).
-pub(super) fn fit_affine(frame: Rect, cell: Rect) -> Affine {
-    Affine::translate(cell.origin().to_vec2())
-        * Affine::scale_non_uniform(cell.width() / frame.width(), cell.height() / frame.height())
-        * Affine::translate(-frame.origin().to_vec2())
-}
+use crate::cmd::bad;
+use crate::{Result, Session};
 
 pub(super) fn set_marker(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graph.marker";
@@ -85,15 +50,15 @@ pub(super) fn set_marker(s: &mut Session, p: &Value) -> Result<Value> {
     while spec.series_markers.last().is_some_and(Option::is_none) {
         spec.series_markers.pop();
     }
-    let cost = match &library {
+    let fits = match &library {
         Some((lib, name)) => {
             let mut probe = (*s.doc()?.doc).clone();
             bring_in_for(&mut probe, lib, name, id, &mut spec)?;
-            marker_cost(&spec, &marker_designs(&probe, &spec))
+            markers_fit(&probe, &spec)
         }
-        None => marker_cost(&spec, &marker_designs(&s.doc()?.doc, &spec)),
+        None => markers_fit(&s.doc()?.doc, &spec),
     };
-    if cost > MARKER_BUDGET {
+    if !fits {
         return Err(bad(C, "the design is too big to draw at every data point of this graph"));
     }
     s.edit("Graph Marker", |d, sel| {

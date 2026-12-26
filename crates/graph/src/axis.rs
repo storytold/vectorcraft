@@ -1,9 +1,9 @@
-use super::{GraphSpec, Result, Value, bad};
+use super::GraphSpec;
 
 pub(super) const LABEL_SIZE: f64 = 9.0;
 
 /// Most tick marks per division (Graph Type › Tick Marks), and most category tick marks a graph draws.
-pub(super) const MAX_TICK_MARKS: usize = 20;
+pub const MAX_TICK_MARKS: usize = 20;
 
 pub(super) const MAX_CATEGORY_TICKS: usize = 10_000;
 
@@ -11,25 +11,8 @@ pub(super) const MAX_CATEGORY_TICKS: usize = 10_000;
 const MAX_AFFIX: usize = 64;
 
 /// An axis label prefix or suffix: one line (no control characters or line separators), at most [`MAX_AFFIX`] long.
-pub(super) fn one_line(s: &str) -> String {
+pub fn one_line(s: &str) -> String {
     s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')).take(MAX_AFFIX).collect()
-}
-
-/// A count parameter: a whole number, also as the float a dialog sends back (3.0), at most `max`.
-pub(super) fn count_param(p: &Value, key: &str, max: u64) -> Option<usize> {
-    let v = p.get(key)?;
-    let n = v.as_u64().or_else(|| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x.round().min(max as f64) as u64))?;
-    usize::try_from(n.min(max)).ok()
-}
-
-/// [`count_param`], or `None` when `p` leaves `key` out or gives null. A negative number is an error, and so is any
-/// other value, such as `"5"`.
-pub(super) fn count_given(p: &Value, key: &str, max: u64, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) if !v.is_number() => Err(bad(cmd, format!("`{key}` must be a number, not {v}"))),
-        Some(_) => count_param(p, key, max).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be 0 or more"))),
-    }
 }
 
 /// A "nice" axis: (min, max, step).
@@ -70,7 +53,7 @@ pub(super) fn value_axis(ticks: usize, axis_min: Option<f64>, axis_max: Option<f
 
 /// The tick values from `lo` to `hi` every `step`, both ends included: counted, not accumulated, so the last tick
 /// lands on `hi` and a step too small for the range (or not finite) can't loop forever. At most 1000 ticks.
-pub(super) fn tick_values(lo: f64, hi: f64, step: f64) -> Vec<f64> {
+pub fn tick_values(lo: f64, hi: f64, step: f64) -> Vec<f64> {
     let n = ((hi - lo) / step).round();
     if !(lo.is_finite() && step.is_finite() && step > 0.0 && n.is_finite() && n >= 0.0) {
         return vec![];

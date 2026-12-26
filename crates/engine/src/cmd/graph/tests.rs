@@ -7,23 +7,6 @@ use crate::{NodeId, Session};
 include!("../../tests/support/cmd/graph/tests.rs");
 
 #[test]
-fn fmt_value_does_not_saturate_beyond_i64() {
-    assert_eq!(super::fmt_value(1e19), "10000000000000000000");
-    assert_eq!(super::fmt_value(2e19), "20000000000000000000");
-    assert_eq!(super::fmt_value(-2e19), "-20000000000000000000");
-    assert_eq!(super::fmt_value(42.0), "42");
-    assert_eq!(super::fmt_value(-0.0), "0");
-    assert_eq!(super::fmt_value(2.5), "2.5");
-}
-
-#[test]
-fn fmt_value_tiny_negative_is_zero() {
-    assert_eq!(super::fmt_value(-0.004), "0");
-    assert_eq!(super::fmt_value(-0.0049), "0");
-    assert_eq!(super::fmt_value(-0.006), "-0.01");
-}
-
-#[test]
 fn tick_values_end_on_the_maximum_and_never_run_away() {
     // Counted, not accumulated: an offset range keeps its last tick.
     let t = super::tick_values(1e10, 1e10 + 1.0, 0.01);
@@ -83,36 +66,6 @@ fn paint_targets_leave_a_graph_designs_copy_out() {
     assert_eq!(super::paint_targets(d, &[copy, art, mark]), [mark]);
 }
 
-/// A series' kept opacity goes on its generated marks only: a column design made of one path keeps its own opacity.
-#[test]
-fn a_column_design_keeps_its_own_opacity_under_a_series_opacity() {
-    let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let mut look = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
-    look.fill_mut().unwrap().opacity = 0.5;
-    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-    let art = vectorcraft_doc::Node::path(d.alloc_id(), rect, look);
-    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Square".into(), art: std::sync::Arc::new(art) });
-    let options = ColumnDesign { design: "Square".into(), column_type: ColumnType::Vertical, ..ColumnDesign::default() };
-    let paints = vec![vectorcraft_doc::SeriesPaint { fill_opacity: Some(0.2), ..Default::default() }];
-    let g = GraphSpec {
-        rows: vec![vec![35.0]],
-        axis_min: Some(0.0),
-        axis_max: Some(50.0),
-        series_columns: vec![Some(options)],
-        series_paints: paints,
-        ..GraphSpec::default()
-    };
-    let out = super::generate(&mut d, &g);
-    let group = out.iter().find(|n| n.extras().series_index == Some(0)).unwrap();
-    let mut fills = vec![];
-    group.walk(&mut |n| {
-        if matches!(n.kind, NodeKind::Path { .. }) {
-            fills.push(n.appearance.fill().unwrap().opacity);
-        }
-    });
-    assert!(!fills.is_empty() && fills.iter().all(|o| *o == 0.5), "{fills:?}");
-}
-
 /// Writing the fill of a series mark with no height (a column for a value of 0) as it is, after the graph drew the mark's
 /// fill from a gradient the series keeps relative to the unit box, leaves the kept gradient and its unit-box flag as they
 /// are.
@@ -132,25 +85,6 @@ fn rewriting_a_drawn_gradient_fill_on_a_series_mark_with_no_height_keeps_the_kep
     let changed = s.edit("Write the fill as it is", |d, _| Ok(super::capture_series_top_paints(d, &[(flat, true)]))).unwrap();
     assert!(!changed);
     assert_eq!(spec(&s, id).series_paints[0], kept);
-}
-
-/// A kept opacity read from a file outside 0..1 is held to that range, and one that is not a number is left out.
-#[test]
-fn a_kept_series_opacity_from_a_file_is_held_to_its_range() {
-    let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let paints = vec![vectorcraft_doc::SeriesPaint { fill_opacity: Some(-1.0), stroke_opacity: Some(f32::NAN), ..Default::default() }];
-    let paints = [paints, vec![vectorcraft_doc::SeriesPaint { fill_opacity: Some(40.0), ..Default::default() }]].concat();
-    let g = GraphSpec { rows: vec![vec![35.0, 20.0]], axis_min: Some(0.0), axis_max: Some(50.0), series_paints: paints, ..GraphSpec::default() };
-    let out = super::generate(&mut d, &g);
-    for (index, want) in [(0, 0.0), (1, 1.0)] {
-        let group = out.iter().find(|n| n.extras().series_index == Some(index)).unwrap();
-        let marks: Vec<_> = group.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
-        assert!(!marks.is_empty());
-        for m in marks {
-            assert_eq!(m.appearance.fill().unwrap().opacity, want);
-            assert!(m.appearance.stroke().is_none_or(|st| st.opacity == 1.0));
-        }
-    }
 }
 
 #[test]
@@ -178,66 +112,6 @@ fn a_column_stroke_stays_a_stroke_and_a_marker_fill_does_not_recolour_its_line()
     let series = group(s.doc().unwrap().doc.node(id).unwrap(), "2024").children().unwrap();
     assert_eq!(series[0].appearance.stroke_paint().color(), Some(super::default_series_color(0, ColorMode::Rgb)));
     assert_eq!(series[1].appearance.fill_paint().color(), Some(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
-}
-
-#[test]
-fn csv_parsing() {
-    let (s, c, r) = super::parse_csv("\t2024\t2025\nQ1\t1\t2\nQ2\t3\t4\n");
-    assert_eq!(s, vec!["2024", "2025"]);
-    assert_eq!(c, vec!["Q1", "Q2"]);
-    assert_eq!(r, vec![vec![Some(1.0), Some(2.0)], vec![Some(3.0), Some(4.0)]]);
-    let (s, c, r) = super::parse_csv("1,2\n3,4");
-    assert!(s.is_empty() && c.is_empty());
-    assert_eq!(r.len(), 2);
-    assert_eq!(super::nice_axis(0.0, 7.0, 0), (0.0, 8.0, 2.0));
-}
-
-#[test]
-fn numeric_csv_cells_round_trip_without_rounding_or_saturation() {
-    let mut g = GraphSpec::default();
-    g.set_cells(vec![vec![Some(1.2345), Some(-1.2345)], vec![Some(1e-6), Some(-1e-6)], vec![Some(1e20), Some(-1e20)], vec![Some(0.0), None]]);
-    let csv = super::to_csv(&g);
-    let (_, _, cells) = super::parse_csv(&csv);
-    assert_eq!(cells, g.cells(), "{csv}");
-}
-
-#[test]
-fn empty_cells_are_blank_and_quoted_numbers_are_labels() {
-    // Quoted years label the rows; empty and non-numeric cells are blank values, not zeros.
-    let (s, c, r) = super::parse_csv(",a,b\n\"2023\",1,\n\"2024\",,x\n\"2025\",3,4");
-    assert_eq!(s, vec!["a", "b"]);
-    assert_eq!(c, vec!["2023", "2024", "2025"]);
-    assert_eq!(r, vec![vec![Some(1.0), None], vec![None, None], vec![Some(3.0), Some(4.0)]]);
-    // Back to CSV: blanks stay empty and numeric labels keep their quotes, so it reads back the same.
-    let mut g = GraphSpec { series: s, categories: c, ..GraphSpec::default() };
-    g.set_cells(r);
-    assert_eq!(g.blanks, vec![[0, 1], [1, 0], [1, 1]]);
-    let csv = super::to_csv(&g);
-    assert!(csv.contains("\"2024\",,"), "{csv}");
-    let (s2, c2, r2) = super::parse_csv(&csv);
-    assert_eq!((s2, c2, r2), (g.series.clone(), g.categories.clone(), g.cells()));
-}
-
-#[test]
-fn a_row_with_an_empty_label_keeps_its_values_in_place() {
-    // The label column is the first column of every row once any row has a label.
-    let (_, c, r) = super::parse_csv(",a,b\nQ1,1,2\n,3,4");
-    assert_eq!(c, vec!["Q1", ""]);
-    assert_eq!(r, vec![vec![Some(1.0), Some(2.0)], vec![Some(3.0), Some(4.0)]]);
-    // And a data window round trip keeps it (the empty label is written as "").
-    let mut g = GraphSpec { series: vec!["a".into(), "b".into()], categories: c, ..GraphSpec::default() };
-    g.set_cells(r);
-    assert_eq!(super::parse_csv(&super::to_csv(&g)).2, g.cells());
-    // Without series or labels, a first row starting with a blank is still data after a round trip.
-    let mut g = GraphSpec::default();
-    g.set_cells(vec![vec![None, Some(2.0)], vec![Some(3.0), Some(4.0)]]);
-    let (s, c, r) = super::parse_csv(&super::to_csv(&g));
-    assert!(s.is_empty() && c.is_empty());
-    assert_eq!(r, g.cells());
-    // A label with spaces around a number stays a label, spaces and all.
-    let mut g = GraphSpec { categories: vec!["2024 ".into()], ..GraphSpec::default() };
-    g.set_cells(vec![vec![Some(1.0)]]);
-    assert_eq!(super::parse_csv(&super::to_csv(&g)).1, vec!["2024 "]);
 }
 
 #[test]
@@ -300,25 +174,6 @@ fn tick_and_label_options_survive_save_and_open_and_are_left_out_when_unset() {
     }) {
         assert!(t.chars().count() < 80, "{} characters", t.chars().count());
     }
-}
-
-#[test]
-fn a_long_category_axis_is_ticked_all_the_way_within_the_cap() {
-    let rows: Vec<Vec<f64>> = (0..5000).map(|i| vec![i as f64]).collect();
-    let g = GraphSpec { rows, category_tick_length: vectorcraft_doc::TickLength::Short, category_tick_marks: 20, ..GraphSpec::default() };
-    let mut d = vectorcraft_doc::Document::new(800.0, 800.0);
-    let art = super::generate(&mut d, &g);
-    let axes = art.iter().find(|n| n.name.as_deref() == Some("Axes")).unwrap();
-    let ticks: Vec<f64> = axes
-        .children()
-        .unwrap()
-        .iter()
-        .filter_map(|c| c.geometric_bounds())
-        .filter(|b| b.width() < 1e-9 && (b.height() - 4.0).abs() < 1e-9)
-        .map(|b| b.x0)
-        .collect();
-    assert!(ticks.len() <= 10_000 && ticks.len() >= 5000, "{}", ticks.len());
-    assert!(ticks.iter().copied().fold(f64::MIN, f64::max) > 199.0, "the last category is ticked");
 }
 
 /// A symbol a loaded look or text style brings, through the pattern it paints with, draws its
@@ -796,79 +651,6 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     }
 }
 
-/// The art of the opacity masks in a design counts among the objects its copies add: a marker design, a column design's
-/// legend swatch and its totals are each past the budget by their mask's art alone, and the graph draws its default marks.
-/// The groups the copies are drawn in count as well.
-#[test]
-fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
-    use std::sync::Arc;
-    use vectorcraft_doc::{Appearance, Document, GraphDesign, Node, OpacityMask, TextObject};
-    // How many copies graph `g` draws of the design "Masked", a square with the total "%31" on it when `total`. The
-    // total, or else the square, has an opacity mask that holds `objects` objects.
-    let copies = |g: GraphSpec, objects: usize, total: bool| {
-        let mut d = Document::new(800.0, 800.0);
-        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-        let part = Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()));
-        let mask = Node::group(d.alloc_id(), vec![part; objects - 1]);
-        assert_eq!(mask.count(), objects);
-        let mut art = Node::path(d.alloc_id(), square, Appearance::default());
-        if total {
-            let text = TextObject::point(craft_geom::Point::new(0.0, 5.0), "%31", CharStyle::default());
-            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
-            text.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
-            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(text)]);
-        } else {
-            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
-        }
-        d.graph_designs.push(GraphDesign { name: "Masked".into(), art: Arc::new(art) });
-        let mut drawn = 0;
-        for n in super::generate(&mut d, &g) {
-            n.walk(&mut |n| drawn += usize::from(n.extras().graph_design_art));
-        }
-        drawn
-    };
-    // One marker for each value: 150 copies of 1,502 objects, the group of the single path included, are past 200,000.
-    let line = |values: usize| GraphSpec {
-        kind: GraphKind::Line,
-        rows: vec![vec![1.0]; values],
-        series_markers: vec![Some("Masked".into())],
-        ..GraphSpec::default()
-    };
-    assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
-    assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
-    // 100 copies of 1,991 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
-    // and takes them past it.
-    let named = |label: &str, legend: bool| GraphSpec { series: vec![label.into()], legend, ..line(100) };
-    assert_eq!(copies(line(100), 1_989, false), 100, "no labels, so no legend");
-    assert_eq!(copies(named("A", false), 1_989, false), 100, "the legend is off");
-    assert_eq!(copies(named("", true), 1_989, false), 100, "a blank label has no swatch");
-    assert_eq!(copies(named("A", true), 1_989, false), 0, "a swatch past the budget");
-    assert_eq!(copies(named("A", true), 1_978, false), 101, "a swatch within it");
-    // The group each copy of a single path gets counts too: 101 copies of 1,981 objects are 200,081, and would be
-    // 199,980 without it.
-    assert_eq!(copies(line(101), 1_979, false), 0, "markers past the budget with their groups");
-    assert_eq!(copies(line(100), 1_998, false), 100, "markers of exactly 200,000 objects");
-    let column = |value: f64, series: Vec<String>| GraphSpec {
-        rows: vec![vec![value]],
-        axis_min: Some(0.0),
-        axis_max: Some(50.0),
-        series,
-        series_columns: vec![Some(ColumnDesign { design: "Masked".into(), ..ColumnDesign::default() })],
-        ..GraphSpec::default()
-    };
-    // A column of 0 draws no copy of its design, the legend swatch does.
-    let swatch = || column(0.0, vec!["A".into()]);
-    assert_eq!(copies(swatch(), 100, false), 1, "a legend swatch within the budget");
-    assert_eq!(copies(swatch(), 200_000, false), 0, "a legend swatch past it");
-    assert_eq!(copies(column(35.0, vec![]), 100, true), 1, "a total within the budget");
-    assert_eq!(copies(column(35.0, vec![]), 200_000, true), 0, "a total past it");
-    // A swatch of a single path and a column are each a group too: the square and its mask alone are 200,000 objects.
-    for (graph, what) in [(swatch(), "a legend swatch"), (column(35.0, vec![]), "a column")] {
-        assert_eq!(copies(graph.clone(), 199_998, false), 1, "{what} of exactly 200,000 objects with its group");
-        assert_eq!(copies(graph, 199_999, false), 0, "{what} past the budget with its group");
-    }
-}
-
 #[test]
 fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_beside_its_part() {
     let mut s = Session::new();
@@ -920,44 +702,6 @@ fn a_repeating_design_shows_its_totals_once_at_the_value_end_and_a_sliding_one_b
     assert_eq!(text, "35");
     let Paint::Pattern { xf, .. } = column.children().unwrap()[1].appearance.fill_paint() else { panic!("a pattern fill") };
     assert!((xf * origin - at).hypot() < 1e-6 && (at - origin).hypot() > 1.0, "{xf:?} {at:?}");
-}
-
-#[test]
-fn totals_take_their_places_from_the_two_digits_after_the_percent_sign() {
-    for (v, before, after, want) in [
-        (122.0, 3, 0, "122"),
-        (122.0, 0, 0, "122"),
-        (5.0, 3, 1, "005.0"),
-        (1234.0, 2, 0, "1234"),
-        (2.5, 0, 0, "3"),
-        (-2.5, 0, 0, "-3"),
-        (0.25, 0, 0, "0"),
-        (0.25, 0, 2, "0.25"),
-        (1.005, 0, 2, "1.01"),
-        (0.1 + 0.2, 0, 2, "0.30"),
-        (9.995, 0, 2, "10.00"),
-        (99.96, 0, 1, "100.0"),
-        (-0.004, 0, 2, "0.00"),
-        (-7.25, 2, 1, "-07.3"),
-        (7.0, 0, 9, "7.000000000"),
-        (1e21, 0, 0, "1000000000000000000000"),
-    ] {
-        assert_eq!(super::total_text(v, before, after), want, "{v} %{before}{after}");
-    }
-    // Each `%` and two digits, left to right; any other `%` stays.
-    let style = CharStyle::default;
-    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "%31 and %%12, %1x, 50%", style());
-    assert!(super::fill_totals(&mut t, 7.25));
-    assert_eq!(t.plain_text(), "007.3 and %7.25, %1x, 50%");
-    // A total split between two runs takes the style of its `%`.
-    let (small, big) = (CharStyle { size: 10.0, ..style() }, CharStyle { size: 20.0, ..style() });
-    t.runs = vec![vectorcraft_doc::TextRun::new("a %3", small), vectorcraft_doc::TextRun::new("1 b", big)];
-    assert!(super::fill_totals(&mut t, 7.25));
-    assert_eq!(t.runs.iter().map(|r| (r.text.as_str(), r.style.size)).collect::<Vec<_>>(), [("a 007.3", 10.0), (" b", 20.0)]);
-    // Type without a total is left as it is.
-    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Votes: 50%", style());
-    assert!(!super::fill_totals(&mut t, 7.25));
-    assert_eq!(t.plain_text(), "Votes: 50%");
 }
 
 /// Fresh design tiles follow the graph's axes on either redraw path, including after a box-only turn.
@@ -1023,9 +767,9 @@ fn graph_design_patterns_follow_redrawn_art() {
                 let mut d = (*s.doc().unwrap().doc).clone();
                 let mut n = before.clone();
                 if detached {
-                    super::edit::regenerate_detached(&mut d, &mut n);
+                    super::regenerate_detached(&mut d, &mut n);
                 } else {
-                    super::edit::regenerate(&mut d, id, spec(&s, id)).unwrap();
+                    vectorcraft_graph::regenerate(&mut d, id, spec(&s, id)).unwrap();
                     n = d.node(id).unwrap().clone();
                 }
                 let actual = placements(&n);
@@ -1058,7 +802,7 @@ fn unlinked_masks_of_graph_designs_follow_their_copies() {
         }
         let mut d = (*s.doc().unwrap().doc).clone();
         let mut detached = d.node(id).unwrap().clone();
-        super::edit::regenerate_detached(&mut d, &mut detached);
+        super::regenerate_detached(&mut d, &mut detached);
         check(&detached, &format!("{kind}, drawn again outside the layers"));
         s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
         check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, drawn again"));
@@ -1098,14 +842,14 @@ fn the_boxes_of_unlinked_masks_of_graph_designs_turn_with_their_copies() {
         assert_eq!(out["changed"], json!(all.len()), "{kind}: every object's box turned");
         let mut d = (*s.doc().unwrap().doc).clone();
         let mut detached = node(&s, id);
-        super::edit::regenerate_detached(&mut d, &mut detached);
+        super::regenerate_detached(&mut d, &mut detached);
         stand_at(&detached, 50.0, &format!("{kind}, box turned and drawn again"));
 
         let out = s.execute("object.resetBoundingBox", &json!({})).unwrap();
         stand_at(&node(&s, id), 0.0, &format!("{kind}, reset"));
         assert_eq!(out["changed"], json!(turned(&all)), "{kind}: every turned box is squared");
         let mut detached = node(&s, id);
-        super::edit::regenerate_detached(&mut d, &mut detached);
+        super::regenerate_detached(&mut d, &mut detached);
         stand_at(&detached, 0.0, &format!("{kind}, reset and drawn again"));
 
         // A masked path of a copy, selected on its own.
@@ -1153,9 +897,9 @@ fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: expected };
     s.edit("Pattern series", |d, _| {
         d.node_mut(mark).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
-        super::series::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
+        super::capture_series_top_paints(d, &[(mark, true), (mark, false)]);
         d.node_mut(label).unwrap().appearance = vectorcraft_doc::Appearance::basic(pattern.clone(), pattern.clone(), 2.0).into();
-        super::series::capture_label_rows(d, &[label]);
+        super::capture_label_rows(d, &[label]);
         Ok(())
     })
     .unwrap();
@@ -1586,20 +1330,6 @@ fn character_formats_are_kept_and_bigger_labels_space_out() {
             assert!(t.runs[0].style.size <= 1296.0 && t.runs[0].style.tracking.is_finite());
         }
     }
-}
-
-#[test]
-fn csv_leading_byte_order_mark_is_ignored() {
-    assert_eq!(super::parse_csv("\u{feff}1,2\n3,4"), super::parse_csv("1,2\n3,4"));
-}
-
-#[test]
-fn csv_round_trip_keeps_blank_row_in_single_column_graph() {
-    let mut g = GraphSpec::default();
-    g.set_cells(vec![vec![Some(1.0)], vec![None], vec![Some(3.0)]]);
-    let (_, c, r) = super::parse_csv(&g.to_csv());
-    assert!(c.is_empty());
-    assert_eq!(r, g.cells());
 }
 
 /// An Eyedropper pick of paragraph attributes alone puts a label in the picked paragraph style with the character

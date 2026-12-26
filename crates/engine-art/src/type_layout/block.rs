@@ -6,11 +6,11 @@ use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
 
 /// The font size range a line's first character is fitted within, in document points (the
 /// Character panel's).
-pub(crate) const SIZES: (f64, f64) = (0.1, 1296.0);
+pub const SIZES: (f64, f64) = (0.1, 1296.0);
 
 /// Most passes a refit runs to correct lines that still wrap after the first fit; each pass measures
 /// the lines and runs at most one more area layout.
-pub(crate) const BLOCK_PASSES: usize = 4;
+pub const BLOCK_PASSES: usize = 4;
 
 /// One line as typed: `start..content` is its text, `content..end` the `\n` or U+2028 that ends it
 /// (empty for the last line). `para` is the index of its paragraph, and `para_start` whether it
@@ -44,7 +44,7 @@ fn typed_lines(text: &str) -> Vec<TypedLine> {
 }
 
 /// The stored size of the character at `byte` (the run that holds it, not the one before it).
-pub(crate) fn size_at(runs: &[TextRun], byte: usize) -> f64 {
+pub fn size_at(runs: &[TextRun], byte: usize) -> f64 {
     let mut off = 0;
     for r in runs {
         let end = off + r.text.len();
@@ -107,7 +107,7 @@ fn line_widths(db: &vectorcraft_text::FontDb, t: &TextObject) -> std::collection
 /// measures them, and a margin of under half a size step so that the line is not made a step
 /// smaller; with the widest line's first byte and its paragraph's index. A line whose negative
 /// indents take more than its width needs its own width. None when no line has a width.
-pub(crate) fn needed_room(t: &TextObject) -> Option<(f64, usize, usize)> {
+pub fn needed_room(t: &TextObject) -> Option<(f64, usize, usize)> {
     let points = t.style_scale().map(|s| s.points).filter(|p| p.is_finite() && *p > 1e-12)?;
     let text = t.plain_text();
     let lines = typed_lines(&text);
@@ -218,7 +218,9 @@ fn tenths(points: f64) -> f64 {
     ((points * 10.0 + 1e-6).floor() / 10.0).clamp(SIZES.0, SIZES.1)
 }
 
-pub(crate) fn fit_metrics(t: &TextObject) -> Option<(f64, f64, f64)> {
+/// What Block fits area type by: the document points of a text-space point, the line gap, and the length of a line in
+/// text space. None without Dynamic Text, or when the frame leaves no room for a line.
+pub fn fit_metrics(t: &TextObject) -> Option<(f64, f64, f64)> {
     if !t.dynamic_text {
         return None;
     }

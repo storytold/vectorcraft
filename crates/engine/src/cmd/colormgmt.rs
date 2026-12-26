@@ -22,6 +22,7 @@ use vectorcraft_color::recolor::Neutral;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::dimension::DimensionInk;
+pub use vectorcraft_engine_art::{doc_cms, doc_profiles};
 use vectorcraft_render::proof;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -400,20 +401,6 @@ fn proof_targets(name: &str) -> bool {
 #[cfg(target_arch = "wasm32")]
 fn load_profile(_: &mut Session, _: &Value) -> Result<Value> {
     Err(bad("color.loadProfile", "loading profiles from disk isn't available in the browser"))
-}
-
-/// The document's assigned profiles (`None` = working space).
-pub fn doc_profiles(d: &vectorcraft_doc::Document) -> (Option<String>, Option<String>) {
-    let get = |n: &Option<String>| n.as_deref().map(|n| cms::canonical_name(n).to_string());
-    (get(&d.color_profiles.rgb), get(&d.color_profiles.cmyk))
-}
-
-/// The color-management context the document draws through: the working settings with its
-/// assigned profiles in place of the working spaces, whether or not it is in front
-/// ([`cms::for_document`]).
-pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
-    let (rgb, cmyk) = doc_profiles(d);
-    cms::for_document(rgb.as_deref(), cmyk.as_deref())
 }
 
 /// Handles on the carried profiles among `names`, so a document assigned a profile another
