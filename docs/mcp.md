@@ -13015,6 +13015,8 @@ With `repeaterExtent: true` on `object.transform`, `object.scale`, `object.setBo
 `resizeChangesCount` option (Repeater panel › Resize Changes Copy Count), which `object.repeater.make` and
 `object.repeater.options` set, `object.repeater.info` reports and the file keeps. Transform Again defaults to the
 `repeaterExtent` given to the transform it repeats, else to each Repeater's option.
+A saved step without `repeaterExtent` follows each Repeater's own option, while a filter plug-in's Transform Again
+uses the live default when the plug-in run is replayed.
 A new Repeater whose call and starting settings do not give the option starts with the preference
 `repeaterResizeChangesCount`. A Repeater from a file saved before the option existed has none: it follows that
 preference, and `info` reports the preference, until a change gives it an option of its own in the same undo step. An

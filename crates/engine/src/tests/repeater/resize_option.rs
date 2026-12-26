@@ -129,6 +129,25 @@ fn an_older_repeater_follows_the_preference_until_its_first_stretch_keeps_it() {
     }
 }
 
+/// Transform Each records the Repeater resize preference only when it scales.
+#[test]
+fn transform_each_notes_the_repeater_default_only_with_scale() {
+    for params in [json!({"moveH": 5}), json!({"rotate": 30}), json!({"reflectX": true}), json!({"relative": false, "moveH": 5})] {
+        let mut s = session();
+        let id = older(&mut s);
+        prefer(&mut s, true);
+        s.execute("object.transformEach", &params).unwrap();
+        assert!(last_params(&s).get("repeaterExtentDefault").is_none(), "{params}");
+        assert_eq!(own(&s, id), None, "{params}");
+    }
+
+    let mut s = session();
+    older(&mut s);
+    prefer(&mut s, true);
+    s.execute("object.transformEach", &json!({"scaleH": 200})).unwrap();
+    assert_eq!(last_params(&s)["repeaterExtentDefault"], json!(true));
+}
+
 /// A pixel-aligned compound path 10 points wide, whose linked opacity mask is a Repeater with no option of its own.
 /// Returns the compound path and its outer path, which is selected.
 fn compound_masked_by_an_older_repeater(s: &mut Session) -> (NodeId, NodeId) {
@@ -302,6 +321,16 @@ fn transform_again_follows_the_option_as_it_is_then() {
     s.execute("object.transformAgain", &json!({})).unwrap();
     let (wide, _, same) = cells_and_copies(&mut s);
     assert_eq!((wide, same), (2.0 * w, count));
+}
+
+#[test]
+fn transform_again_records_the_repeater_extent_override_after_a_move() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"resizeChangesCount": true})).unwrap();
+    s.execute("object.transformEach", &json!({"moveH": 5, "repeaterExtent": true})).unwrap();
+    s.execute("object.transformAgain", &json!({})).unwrap();
+    assert_eq!(last_params(&s)["repeaterExtent"], json!(true));
 }
 
 /// Transform Again of a stretch with `repeaterExtent: false` records it, so the step scales the whole Repeater when

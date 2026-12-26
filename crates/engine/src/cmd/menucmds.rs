@@ -686,13 +686,17 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         return Err(bad("object.transformEach", "scale must be non-zero"));
     }
     let mut rng = Rng(whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, "object.transformEach")?.max(1));
-    let mut sc = if !relative || sh != Some(100.0) || sv != Some(100.0) { super::object::scaling(s, p) } else { Default::default() };
+    let relative_scale = relative && (sh != Some(100.0) || sv != Some(100.0));
+    let mut sc = if !relative || relative_scale { super::object::scaling(s, p) } else { Default::default() };
     sc.patterns = super::object::transform_patterns(s, p, &roots)?;
-    let doc = &s.doc()?.doc;
-    let resize = super::object::ExtentUse::of(doc, &doc.index_paths(roots.iter().copied()), super::object::repeater_extent(s, p));
-    resize.note(s);
-    sc.repeater_extent = resize.extent;
-    sc.repeater_choice = resize.undecided;
+    // Note the resize mode for scaling or when an override is given.
+    if relative_scale || (!relative && (sh.is_some() || sv.is_some())) || super::object::repeater_extent_option(p).is_some() {
+        let doc = &s.doc()?.doc;
+        let resize = super::object::ExtentUse::of(doc, &doc.index_paths(roots.iter().copied()), super::object::repeater_extent(s, p));
+        resize.note(s);
+        sc.repeater_extent = resize.extent;
+        sc.repeater_choice = resize.undecided;
+    }
     // The objects that can change: with Transform Objects off, those with pattern tiles to move.
     let changing = match (objects, sc.patterns) {
         (true, _) => roots.clone(),
@@ -704,7 +708,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     // reflection, with or without Random, or Transform Objects off with no pattern tiles to move),
     // the document, its undo history and what Transform Again repeats stay as they are.
     let scales_change = if relative {
-        sh != Some(100.0) || sv != Some(100.0)
+        relative_scale
     } else {
         let doc = &s.doc()?.doc;
         let symbols = doc.symbol_boxes();
