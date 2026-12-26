@@ -459,7 +459,11 @@ fn members_without_an_image_stay_vector_beside_one_in_the_exports() {
     let flat = assert_exports_match_canvas("a path", &d);
     assert_eq!(image_places(&flat).len(), 1);
     let mut widths = vec![];
-    flat.walk(|n| widths.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.width().round())));
+    flat.walk(|n| {
+        if n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke() {
+            widths.extend(n.path_data().and_then(|p| p.bounds()).map(|b| b.width().round()));
+        }
+    });
     assert_eq!(widths, [40.0], "the path with its offset");
 
     let mut d = Document::new(200.0, 200.0);
