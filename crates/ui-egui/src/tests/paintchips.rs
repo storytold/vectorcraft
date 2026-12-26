@@ -13,11 +13,7 @@ use super::panel_harness::{Panel, ROOM};
 use crate::panels::color::PopupView;
 use crate::{VectorcraftApp, chrome, panels};
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    app
-}
+include!("../tests/support/tests/paintchips.rs");
 
 fn fill_hex(app: &VectorcraftApp) -> String {
     panels::current_paints(app).0.color().map(|c| c.to_hex()).unwrap_or_default()
@@ -152,13 +148,6 @@ fn mixer_beside_the_color_panel() -> Panel {
     panel
 }
 
-/// Shift-clicks the chip named `chip`, which opens its Color Mixer. The chips come before the Color panel's wells of
-/// the same names.
-fn open_mixer(panel: &mut Panel, chip: &str) {
-    panel.click_role_with(chip, Role::COLOR_WELL, Modifiers::SHIFT);
-    assert!(panel.shows("Panel menu") && panel.shows_role(chip, Role::DIALOG), "the {chip} chip's Color Mixer is open");
-}
-
 /// How many Color panels show their options, and how many show Recent Colors.
 fn options_and_recents(panel: &Panel) -> (usize, usize) {
     (panel.count_named("Red units"), panel.count_named("Recent Colors"))
@@ -229,38 +218,6 @@ fn the_color_mixer_keeps_its_width_when_its_options_hide() {
     assert!((hidden.width() - shown.width()).abs() < 0.5, "{} then {}", shown.width(), hidden.width());
     assert!(hidden.height() < shown.height(), "the options are hidden");
     assert!((panel.rect("Panel menu").min - menu.min).length() < 0.5, "the menu button did not move");
-}
-
-/// The Fill chip's Color view reserves room for a full Recent Colors list before the first spectrum pick, so picking
-/// colors keeps the pop-up's size and leaves every chip fully visible.
-#[test]
-fn the_color_mixer_keeps_its_size_while_recent_colors_fill() {
-    let mut panel = Panel::new(app(), panels::properties::show);
-    open_mixer(&mut panel, "Fill");
-    panel.frame();
-    assert!(panel.app().session.recent_colors.is_empty(), "the mixer starts without recent colors");
-    let opened = panel.rect_role("Fill", Role::DIALOG);
-    let full = Session::RECENT_MAX;
-    for pick in 0..full {
-        let spectrum = panel.rect("Color Ramp");
-        let fraction = 0.04 + 0.92 * pick as f32 / (full - 1) as f32;
-        panel.click_at(egui::pos2(spectrum.left() + spectrum.width() * fraction, spectrum.center().y));
-        panel.frame();
-        let colors = panel.app().session.recent_colors.clone();
-        assert_eq!(colors.len(), pick + 1, "the spectrum picks a new color");
-        let now = panel.rect_role("Fill", Role::DIALOG);
-        assert!((now.size() - opened.size()).length() < 0.5, "the mixer keeps its size after {} colors: {opened:?} -> {now:?}", pick + 1);
-        for color in colors {
-            let name = color.to_hex();
-            let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
-            let visible = panel.seen_rect_role(&name, Role::LIST_BOX_OPTION).expect("the chip has visible bounds");
-            assert!(
-                chip.is_positive() && now.contains_rect(chip) && visible.contains_rect(chip),
-                "the entire {name} chip shows after {} colors: {chip:?}, visible {visible:?} in {now:?}",
-                pick + 1
-            );
-        }
-    }
 }
 
 /// Hide Options changed while the Swatches view is open leaves the popover's edges alone; the Color Mixer takes the
