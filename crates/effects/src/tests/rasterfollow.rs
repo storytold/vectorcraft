@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, FillLayer, Node, NodeId,
-    NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, FillLayer, ImageMarks, Node,
+    NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -945,9 +945,9 @@ fn the_image_moves_with_a_random_transform_as_the_geometry_does() {
         let effects = [fx(crate::RASTERIZE, json!({})), transform(params.clone())];
         let mut first = vec![];
         for id in [3, 4] {
-            let at = crate::rasterize_stage(&effects, id).unwrap();
+            let at = super::stage_of(&effects, id).unwrap();
             assert_eq!(at, [1], "{params}");
-            let maps = crate::stage_maps(&effects, &at, &|_| made(&staged), id).unwrap();
+            let maps = super::places_of(&effects, &at, &|_| made(&staged), id).unwrap();
             let ctx = GeomContext { seed: id, ..GeomContext::default() };
             let made = crate::apply_geometry_with(&effects[1..], &staged, bounds, &ctx);
             // Every map places a corner of the art where the geometry pass puts one.
@@ -983,7 +983,7 @@ fn rasterize_before_a_transform_keeps_its_options() {
     let effects = [rasterize.clone(), transform(json!({"scaleH": 200, "scaleV": 200}))];
     assert_eq!(crate::raster::followed(&effects, Some(1))[0], rasterize);
     assert_eq!(crate::raster::without_geometry(&effects, 1), vec![rasterize]);
-    assert_eq!(crate::rasterize_stage(&effects, 1), Some(vec![1]));
+    assert_eq!(super::stage_of(&effects, 1), Some(vec![1]));
 }
 
 /// The Transform effects at the end of the list, with Random on or off, move or copy the image of a
@@ -1048,12 +1048,12 @@ fn rasterize_following_ignores_hidden_and_objects_off() {
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(crate::rasterize_stage(&effects, 1), want, "{ids:?}");
+        assert_eq!(super::stage_of(&effects, 1), want, "{ids:?}");
     }
     // What the image is made from hides those Transform effects; the rest stay as they are.
     let effects = [rasterize(), scale()];
-    let staged = crate::staged_effects(&effects, &[1], 1);
-    assert_eq!((staged[0].visible, staged[1].visible), (true, false));
+    let staged = crate::staged(&square(1, effects.to_vec()), &[1]);
+    assert_eq!(staged.appearance.effects.iter().map(|e| e.visible).collect::<Vec<_>>(), [true, false]);
 }
 
 /// Raster effects listed after the Transform effects that move a Rasterize effect's image paint
@@ -1102,7 +1102,236 @@ fn raster_effects_after_the_transform_split_the_list() {
     ];
     for (effects, want) in cases {
         let ids: Vec<&str> = effects.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(crate::raster::placed_image_end(&effects, 1), want, "{ids:?}");
+        assert_eq!(crate::raster::placed_image_end(&square(1, effects.clone())), want, "{ids:?}");
+    }
+}
+
+/// [`square`] with a fill for each list of effects in `fills`, the first lowest, and `own` as the
+/// object's effects.
+fn filled(fills: Vec<Vec<Effect>>, own: Vec<Effect>) -> Node {
+    let mut n = square(1, own);
+    let fill = |effects| AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) });
+    n.appearance.items = fills.into_iter().map(fill).collect();
+    n
+}
+
+/// The ids of the effects on an object, and of those on each of its fills.
+type Listed = (Vec<String>, Vec<Vec<String>>);
+
+/// The effects on each member of the group that draws `n` and on the fills in it; none when `n` is
+/// drawn without one.
+fn members(n: &Node) -> Vec<Listed> {
+    let ids = |effects: &[Effect]| effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+    let group = crate::placed_image_group(n);
+    let members = group.iter().filter_map(|g| g.children()).flatten();
+    members.map(|c| (ids(&c.appearance.effects), c.appearance.items.iter().map(|i| ids(i.effects())).collect())).collect()
+}
+
+/// A fill whose own Rasterize image a Transform effect moves is a path of its own with those effects,
+/// between paths of the fills under and over it. The object's raster effects and its opacity are the
+/// group's, and its Transform effect comes after the fill's own effects.
+#[test]
+fn a_fill_with_a_moved_image_is_a_path_of_its_own() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turn = || transform(json!({"rotate": 30}));
+    let [r, t] = [crate::RASTERIZE, "distort.transform"].map(String::from);
+    let mut n = filled(vec![vec![], vec![rasterize(), turn()], vec![shadow(1.0, 1.0, 0.0)]], vec![shadow(5.0, 5.0, 2.0)]);
+    n.opacity = 0.5;
+    let shadow_id = "stylize.dropShadow".to_string();
+    let want: Vec<Listed> = vec![(vec![], vec![vec![]]), (vec![r.clone(), t.clone()], vec![vec![]]), (vec![], vec![vec![shadow_id]])];
+    assert_eq!(members(&n), want);
+    let group = crate::placed_image_group(&n).unwrap();
+    assert_eq!((group.id, group.opacity), (n.id, 0.5));
+    assert_eq!(group.appearance.effects, vec![shadow(5.0, 5.0, 2.0)]);
+    let opaque = group.children().unwrap().iter().filter(|c| c.id == n.id && c.opacity == 1.0).count();
+    assert_eq!(opaque, 3);
+    // The object's own Transform effect, for every fill.
+    let n = filled(vec![vec![], vec![rasterize()]], vec![turn()]);
+    let want: Vec<Listed> = vec![(vec![t.clone()], vec![vec![]]), (vec![r, t], vec![vec![]])];
+    assert_eq!(members(&n), want);
+}
+
+/// A fill's Rasterize image that nothing moves stays with the object, and so does one of several fills
+/// that the object's own Transform effect copies together.
+#[test]
+fn a_fill_whose_image_stays_is_drawn_with_the_object() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turn = || transform(json!({"rotate": 30}));
+    let copies = || transform(json!({"moveH": 10, "copies": 2}));
+    let mut hidden = turn();
+    hidden.visible = false;
+    let cases = [
+        filled(vec![vec![rasterize()]], vec![]),
+        filled(vec![vec![turn(), rasterize()]], vec![]),
+        filled(vec![vec![rasterize(), hidden]], vec![]),
+        filled(vec![vec![rasterize(), transform(json!({"rotate": 30, "objects": false}))]], vec![]),
+        filled(vec![vec![rasterize(), turn(), fx("distort.roughen", json!({}))]], vec![]),
+        filled(vec![vec![turn()]], vec![rasterize()]),
+        filled(vec![vec![rasterize()]], vec![turn(), fx("distort.roughen", json!({}))]),
+    ];
+    for n in &cases {
+        assert_eq!(members(n).len(), 0, "{:?}", n.appearance.items);
+        // The effects are not applied to the path to find that out.
+        assert!(!crate::reshape::has_item_image(n), "{:?}", n.appearance.items);
+    }
+    let copied = filled(vec![vec![rasterize()], vec![]], vec![copies()]);
+    assert_eq!(members(&copied).len(), 0);
+}
+
+/// The fills and strokes of one object place their images within the one limit of 4004 draws, the
+/// draws of the raster effects around them counted: the images past it stay as they were. An object
+/// marked as drawn no times by the images around it counts as drawn once.
+#[test]
+fn the_images_of_an_objects_fills_share_the_limit_on_their_draws() {
+    let copied = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 1, "copies": 1000}))];
+    // 1001 places for each fill, drawn once more for a shadow.
+    for (own, images) in [(vec![], 4), (vec![shadow(5.0, 5.0, 2.0)], 2)] {
+        let mut n = filled(vec![copied(); 5], own);
+        let moved_in = |found: &[Listed]| found.iter().filter(|(effects, _)| effects.len() == 2).count();
+        n.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: 0, ..Default::default() }));
+        assert_eq!(moved_in(&members(&n)), images, "marked as drawn no times");
+        n.extras_mut().image_marks = None;
+        let found = members(&n);
+        assert_eq!((found.len(), moved_in(&found)), (images + 1, images));
+        assert_eq!(found[images].1.len(), 5 - images, "the other fills stay together");
+        let group = crate::placed_image_group(&n).unwrap();
+        assert_eq!(members(&group.children().unwrap()[images]).len(), 0, "they place no images of their own");
+    }
+}
+
+/// One object that a node with placed images is drawn as.
+#[derive(Debug, PartialEq)]
+struct Drawn {
+    /// The ids of its effects.
+    effects: Vec<String>,
+    /// Those of them that place its image.
+    at: Option<Vec<usize>>,
+    /// How the images around it are counted.
+    marks: Option<Box<ImageMarks>>,
+}
+
+/// The objects that `n` is drawn as: the members of its groups of placed images, each followed by what
+/// its image is made of.
+fn drawn_as(n: &Node) -> Vec<Drawn> {
+    let (mut out, mut next) = (vec![], vec![n.clone()]);
+    while let Some(n) = next.pop() {
+        if let Some(group) = crate::placed_image_group(&n) {
+            next.extend(group.children().unwrap().iter().rev().map(|c| Node::clone(c)));
+            continue;
+        }
+        let at = crate::rasterize_stage(&n);
+        next.extend(at.iter().map(|at| crate::staged(&n, at)));
+        let effects = n.appearance.effects.iter().map(|e| e.id.clone()).collect();
+        out.push(Drawn { effects, at, marks: n.extras().image_marks.clone() });
+    }
+    out
+}
+
+/// A Transform effect that moves an object 1 pt, hidden.
+fn hidden_transform() -> Effect {
+    Effect { visible: false, ..transform(json!({"moveH": 1})) }
+}
+
+/// Params of a Transform effect that no command sets, such as `imagesAround` and `movesArt` in a file,
+/// leave the images of an object, of its fills and of its strokes as they are: which effects place them,
+/// how they nest, and how many are placed before the limits on their draws and depth are reached.
+#[test]
+fn params_in_a_file_do_not_change_which_images_are_placed() {
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    let turn = || transform(json!({"rotate": 30}));
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let stroke = |effects| AppearanceItem::Stroke(StrokeLayer { effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) });
+    let mut strokes = filled(vec![], vec![hidden_transform()]);
+    strokes.appearance.items = vec![stroke(vec![rasterize(), copies(1000)]); 5];
+    // The number of images placed: 4 × 1001 draws are the most of one object, and 101 places of the
+    // object's own image, drawn again by its Rasterize effect, leave room for 3 × 5 in them.
+    let objects = [
+        ("fills", filled(vec![vec![rasterize(), copies(1000)]; 5], vec![hidden_transform()]), 4),
+        ("strokes", strokes, 4),
+        ("fills in an image", filled(vec![vec![rasterize(), copies(4)]; 5], vec![rasterize(), copies(100), hidden_transform()]), 4),
+        ("one fill", filled(vec![vec![rasterize(), turn(), hidden_transform()]], vec![turn(), hidden_transform()]), 1),
+        ("an object", square(1, vec![rasterize(), copies(2), shadow(5.0, 5.0, 2.0), copies(4), hidden_transform()]), 2),
+    ];
+    let params = [
+        ("imagesAround", json!([0, 0])),
+        ("imagesAround", json!([1, 0])),
+        ("imagesAround", json!([3, 9])),
+        ("imagesAround", json!([u64::MAX, u64::MAX])),
+        ("imagesAround", json!([1.0e300, -1])),
+        ("imagesAround", json!("0")),
+        ("imagesAround", json!({"0": 0})),
+        ("movesArt", json!(true)),
+        ("movesArt", json!([0])),
+    ];
+    for (object, n, images) in objects {
+        let want = drawn_as(&n);
+        assert_eq!(want.iter().filter(|d| d.at.is_some()).count(), images, "{object}: {want:?}");
+        for (key, value) in &params {
+            let mut marked = n.clone();
+            let look: &mut Appearance = &mut marked.appearance;
+            let lists = std::iter::once(&mut look.effects).chain(look.items.iter_mut().map(AppearanceItem::effects_mut));
+            for e in lists.flatten().filter(|e| e.id == "distort.transform") {
+                e.params[*key] = value.clone();
+            }
+            assert_eq!(drawn_as(&marked), want, "{object}, {key}: {value}");
+        }
+    }
+}
+
+/// The images around an object are counted together: 5 places of an image that holds 3 places of another
+/// one and draws them again for its shadow draw what is in both 30 times.
+#[test]
+fn the_draws_of_images_in_images_multiply() {
+    let copies = |n: u32| transform(json!({"moveH": 1, "copies": n}));
+    let drawn = drawn_as(&square(1, vec![fx(crate::RASTERIZE, json!({})), copies(2), shadow(5.0, 5.0, 2.0), copies(4)]));
+    let counts: Vec<_> = drawn.iter().map(|d| d.marks.as_ref().map(|marks| (marks.draws, marks.images))).collect();
+    assert_eq!(counts, [None, Some((10, 1)), Some((30, 2))]);
+}
+
+/// A fill's own shadow in its moved image follows the Transform effects of the object that apply before
+/// the fill's effects, as it does on a fill without an image: at 200% its offset and blur double.
+#[test]
+fn a_shadow_in_a_moved_image_follows_the_objects_earlier_transform() {
+    let double = || transform(json!({"scaleH": 200, "scaleV": 200}));
+    let own = vec![double(), fx("path.offsetPath", json!({"offset": 1}))];
+    let n = filled(vec![vec![fx(crate::RASTERIZE, json!({})), shadow(10.0, 0.0, 4.0), transform(json!({"rotate": 90}))]], own);
+    let group = crate::placed_image_group(&n).unwrap();
+    let list = &group.children().unwrap()[0].appearance.effects;
+    let drawn = raster_effects_of(list, n.id.0);
+    let shadows: Vec<_> = drawn
+        .iter()
+        .filter_map(|r| match r {
+            RasterFx::DropShadow { dx, dy, blur, .. } => Some((dx.hypot(*dy), *blur)),
+            _ => None,
+        })
+        .collect();
+    let [(offset, blur)] = shadows[..] else { panic!("one shadow: {shadows:?}") };
+    assert!((offset - 20.0).abs() < 1e-9 && (blur - 8.0).abs() < 1e-9, "{offset} {blur}");
+}
+
+/// A Transform effect that keeps its reference point for the image of a fill reflects about the same point
+/// as before, also when the room of a shadow puts that point more than 1,000,000,000 pt from the origin.
+#[test]
+fn a_kept_reference_point_past_the_reach_of_copies_stays_where_it_is() {
+    let b = Rect::new(999_999_900.0, 0.0, 999_999_950.0, 50.0);
+    let mut e = transform(json!({"reflectX": true}));
+    e.params[vectorcraft_doc::random_transform::RASTER_BEFORE] = json!([shadow(300.0, 0.0, 0.0)]);
+    let map = |e: &Effect| crate::distort::transform_map(b, &crate::merged_params(&e.id, &e.params), 1).0;
+    let listed = map(&e);
+    assert!(listed.as_coeffs()[4] > 2.0e9, "the point lies past the reach of copies: {listed:?}");
+    crate::distort::fix_reference(&mut e, 1, |a| Some(a.transform_rect_bbox(b))).unwrap();
+    assert_eq!(map(&e), listed);
+}
+
+/// A stroke of no weight whose Rasterize paints on white keeps its place over a fill with a moved image;
+/// one without effects draws nothing and takes none.
+#[test]
+fn a_stroke_of_no_weight_with_a_white_image_stays_over_a_moved_image() {
+    let stroke = |effects| AppearanceItem::Stroke(StrokeLayer { effects, ..StrokeLayer::new(Paint::solid(Color::BLACK), 0.0) });
+    for (effects, want) in [(vec![fx(crate::RASTERIZE, json!({"background": "white"}))], 2), (vec![], 1)] {
+        let mut n = filled(vec![vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]], vec![]);
+        n.appearance.items.push(stroke(effects));
+        assert_eq!(members(&n).len(), want);
     }
 }
 
@@ -1125,8 +1354,8 @@ fn placed_images_nest_within_the_limits_on_their_draws_and_depth() {
             if let Some(group) = crate::placed_image_group(&n) {
                 n = (*group.children().unwrap()[0]).clone();
             }
-            let Some(at) = crate::rasterize_stage(&n.appearance.effects, n.id.0) else { return levels };
-            n.appearance.effects = crate::staged_effects(&n.appearance.effects, &at, n.id.0);
+            let Some(at) = crate::rasterize_stage(&n) else { return levels };
+            n = crate::staged(&n, &at);
             levels += 1;
         }
     };
@@ -1184,7 +1413,7 @@ fn raster_effects_after_the_transform_paint_around_a_group_of_the_image() {
     assert_eq!(placed.appearance.effects, effects()[..3].to_vec());
     assert_eq!(placed.appearance.items, n.appearance.items);
     // The member's image moves by itself, and a group is not split again.
-    assert_eq!(crate::rasterize_stage(&placed.appearance.effects, placed.id.0), Some(vec![1]));
+    assert_eq!(crate::rasterize_stage(placed), Some(vec![1]));
     assert!(crate::placed_image_group(&group).is_none());
 
     n.appearance.effects.insert(0, fx(crate::CROP_MARKS, json!({})));
@@ -1219,8 +1448,8 @@ fn a_transform_of_the_art_after_a_shadow_keeps_its_reference_point_in_the_group(
             assert!(group.appearance.effects.iter().all(|e| e.id != "distort.transform"), "{before:?}");
             n = (*group.children().unwrap()[0]).clone();
             if level < levels {
-                let at = crate::rasterize_stage(&n.appearance.effects, 7).unwrap();
-                n.appearance.effects = crate::staged_effects(&n.appearance.effects, &at, 7);
+                let at = crate::rasterize_stage(&n).unwrap();
+                n = crate::staged(&n, &at);
             }
         }
         let list = &n.appearance.effects;
@@ -1264,8 +1493,8 @@ fn raster_effects_after_a_random_transform_paint_around_the_image_it_moves() {
         let [placed] = &group.children().unwrap()[..] else { panic!("one member") };
         let (fx, seed) = (&placed.appearance.effects, placed.id.0);
         assert_eq!((fx.clone(), seed), (effects()[..2].to_vec(), id));
-        let at = crate::rasterize_stage(fx, seed).unwrap();
-        let maps = crate::stage_maps(fx, &at, &|_| made(&staged), seed).unwrap();
+        let at = crate::rasterize_stage(placed).unwrap();
+        let maps = crate::stage_maps(placed, &at, &|_| made(&staged)).unwrap();
         // The image moves as the geometry pass moves the art of the same object.
         let ctx = GeomContext { seed: id, ..GeomContext::default() };
         let made = crate::apply_geometry_with(&effects()[1..2], &staged, staged.bounds().unwrap(), &ctx);
@@ -1283,17 +1512,17 @@ fn raster_effects_after_a_random_transform_paint_around_the_image_it_moves() {
 fn the_image_moves_by_each_transform_about_the_art_it_takes() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"scaleH": 200, "scaleV": 200})), transform(json!({"moveH": 5}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     assert_eq!(maps.len(), 1);
     // Twice the size about the center (20, 20), then 5 pt to the right.
     let want = Affine::translate((5.0, 0.0)) * Affine::translate((20.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-20.0, -20.0));
     assert!(same_map(maps[0], want), "{maps:?}");
     // The second Transform effect turns about the center of what the first one made.
     let effects = [fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 100})), transform(json!({"rotate": 90}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     let c = maps[0] * Point::new(20.0, 20.0);
     assert!((c.x - 120.0).abs() < 1e-9 && (c.y - 20.0).abs() < 1e-9, "{c:?}");
-    assert_eq!(crate::stage_maps(&effects, &[1, 2], &|_| made(&PathData::default()), 1), None);
+    assert_eq!(super::places_of(&effects, &[1, 2], &|_| made(&PathData::default()), 1), None);
 }
 
 /// Is `a` `b`, each coefficient within 1e-9?
@@ -1315,29 +1544,29 @@ fn each_copy_carries_the_image() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let rasterize = fx(crate::RASTERIZE, json!({}));
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2}))];
-    let maps = crate::stage_maps(&effects, &[1], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1], &|_| made(&staged), 1).unwrap();
     let want = [Affine::translate((200.0, 0.0)), Affine::translate((100.0, 0.0)), Affine::IDENTITY];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // Turned 90° about the center (20, 20) each time: copy 2 turns 180°.
     let effects = [rasterize.clone(), transform(json!({"rotate": 90, "copies": 2}))];
-    let maps = crate::stage_maps(&effects, &[1], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1], &|_| made(&staged), 1).unwrap();
     let turn = |deg: f64| Affine::translate((20.0, 20.0)) * Affine::rotate(-deg.to_radians()) * Affine::translate((-20.0, -20.0));
     let want = [turn(180.0), turn(90.0), Affine::IDENTITY];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // A scale after the copies doubles every placement about the center of all three, (120, 20).
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"scaleH": 200, "scaleV": 200}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     let scale = Affine::translate((120.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-120.0, -20.0));
     let want = [scale * Affine::translate((200.0, 0.0)), scale * Affine::translate((100.0, 0.0)), scale];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // A move before the copies moves the art they copy.
     let effects = [rasterize.clone(), transform(json!({"moveV": 5})), transform(json!({"moveH": 100, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     let want = [Affine::translate((100.0, 5.0)), Affine::translate((0.0, 5.0))];
     assert!(same_maps(&maps, &want), "{maps:?}");
     // Copies stop where the geometry pass stops them: none past its reach of 1e9 pt.
     let effects = [rasterize, transform(json!({"moveH": 1.0e7, "copies": 1000}))];
-    let maps = crate::stage_maps(&effects, &[1], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1], &|_| made(&staged), 1).unwrap();
     assert_eq!(maps.len(), 100, "{}", maps.len());
 }
 
@@ -1348,12 +1577,12 @@ fn copies_of_copies_carry_the_image() {
     let staged = shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0));
     let rasterize = fx(crate::RASTERIZE, json!({}));
     let effects = [rasterize.clone(), transform(json!({"moveH": 100, "copies": 2})), transform(json!({"moveV": 50, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     let want = [(200.0, 50.0), (100.0, 50.0), (0.0, 50.0), (200.0, 0.0), (100.0, 0.0), (0.0, 0.0)].map(Affine::translate);
     assert!(same_maps(&maps, &want), "{maps:?}");
     // The two copies span 10..130 pt, so the second effect turns both about (70, 20).
     let effects = [rasterize, transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
-    let maps = crate::stage_maps(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
+    let maps = super::places_of(&effects, &[1, 2], &|_| made(&staged), 1).unwrap();
     let turn = Affine::translate((70.0, 20.0)) * Affine::rotate(-90f64.to_radians()) * Affine::translate((-70.0, -20.0));
     let moved = Affine::translate((100.0, 0.0));
     assert!(same_maps(&maps, &[turn * moved, turn, moved, Affine::IDENTITY]), "{maps:?}");
@@ -1375,26 +1604,26 @@ fn images_of_art_with_many_anchors_are_placed_as_often_as_asked() {
     let grow = || transform(json!({"scaleH": 200, "scaleV": 200}));
     assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
 
-    let maps = crate::stage_maps(&[rasterize(), copies()], &[1], &geometry, 1).unwrap();
+    let maps = super::places_of(&[rasterize(), copies()], &[1], &geometry, 1).unwrap();
     assert_eq!(maps.len(), 1001);
     assert!(same_map(maps[0], Affine::translate((1000.0, 0.0))) && same_map(maps[1000], Affine::IDENTITY), "{:?}", maps[0]);
     // The places cover 10..1030 pt, so the art grows about (520, 20).
     let grown = Affine::translate((520.0, 20.0)) * Affine::scale(2.0) * Affine::translate((-520.0, -20.0));
-    let maps = crate::stage_maps(&[rasterize(), copies(), grow()], &[1, 2], &geometry, 1).unwrap();
+    let maps = super::places_of(&[rasterize(), copies(), grow()], &[1, 2], &geometry, 1).unwrap();
     assert_eq!(maps.len(), 1001);
     assert!(same_map(maps[1000], grown), "{:?}", maps[1000]);
     let nested = [rasterize(), copies(), rasterize(), grow()];
-    assert_eq!(crate::rasterize_stage(&nested, 1), Some(vec![3]));
-    let maps = crate::stage_maps(&nested, &[3], &geometry, 1).unwrap();
+    assert_eq!(super::stage_of(&nested, 1), Some(vec![3]));
+    let maps = super::places_of(&nested, &[3], &geometry, 1).unwrap();
     assert!(same_maps(&maps, &[grown]), "{maps:?}");
 
     let far = transform(json!({"moveH": 1.0e7, "copies": 1000}));
     let evaluated = crate::try_whole_effects(|| {
-        let maps = crate::stage_maps(&[rasterize(), far], &[1], &geometry, 1).unwrap();
+        let maps = super::places_of(&[rasterize(), far], &[1], &geometry, 1).unwrap();
         assert_eq!(maps.len(), 100);
     });
     assert_eq!(evaluated, Err(crate::IncompleteEffect));
-    assert!(crate::try_whole_effects(|| crate::stage_maps(&nested, &[3], &geometry, 1)).is_ok());
+    assert!(crate::try_whole_effects(|| super::places_of(&nested, &[3], &geometry, 1)).is_ok());
 }
 
 /// In art that a placement turned, a Transform effect after many places of an image keeps the
@@ -1413,7 +1642,7 @@ fn a_reference_point_stays_for_the_many_places_of_a_turned_image() {
     let grow = transform(json!({"scaleH": 200, "scaleV": 200, "reference": 0, "referenceMap": map}));
     assert!(staged.anchor_count() * 1001 > crate::distort::MAX_COPY_ANCHORS);
 
-    let maps = crate::stage_maps(&[fx(crate::RASTERIZE, json!({})), copies, grow], &[1, 2], &geometry, 1).unwrap();
+    let maps = super::places_of(&[fx(crate::RASTERIZE, json!({})), copies, grow], &[1, 2], &geometry, 1).unwrap();
     assert_eq!(maps.len(), 1001);
     let corner = (turn * Point::new(10.0, 10.0)).to_vec2();
     let grown = Affine::translate(corner) * Affine::scale(2.0) * Affine::translate(-corner);
@@ -2992,8 +3221,8 @@ fn a_skipped_transform_leaves_the_reference_point_of_a_placed_image() {
     let one = [before(), vec![reflect()]].concat();
     let nested = [before(), vec![transform(json!({"moveH": 5})), rasterize(), reflect()]].concat();
     for (what, effects, at, moved) in [("one image", one, 3, 10.0), ("an image in an image", nested, 5, 15.0)] {
-        assert_eq!(crate::rasterize_stage(&effects, 1), Some(vec![at]), "{what}");
-        let maps = crate::stage_maps(&effects, &[at], &geometry, 1).unwrap();
+        assert_eq!(super::stage_of(&effects, 1), Some(vec![at]), "{what}");
+        let maps = super::places_of(&effects, &[at], &geometry, 1).unwrap();
         // The later image holds the one 5 pt to the right.
         let art = if at == 5 { b + Vec2::new(5.0, 0.0) } else { b };
         let placed: Vec<Rect> = maps.iter().map(|m| m.transform_rect_bbox(art)).collect();
