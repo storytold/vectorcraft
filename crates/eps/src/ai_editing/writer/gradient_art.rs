@@ -6,6 +6,8 @@
 //! own part of it falls on the piece. A piece that reaches well past its part's ends, on the
 //! outside of a bend, has that part as a gradient of its own.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Point, Rect, Shape};
@@ -29,7 +31,7 @@ pub(in crate::ai_editing) const GRADIENT_ART: &str = "freeform gradients are wri
 const FREEFORM_PATCHES: f64 = 16.0;
 const LEAST_PATCH: f64 = 2.0;
 /// The most patches of all the freeform gradients in a file. Past it they are their average color.
-pub(super) const MAX_FREEFORM_PATCHES: usize = 262_144;
+const MAX_FREEFORM_PATCHES: usize = 262_144;
 /// Flattening tolerance of the path a stroke's pieces follow, how far they reach past the stroke's
 /// edge, and how far opaque ones reach into their neighbors, in document units.
 const PIECE_TOL: f64 = 0.05;
@@ -46,6 +48,23 @@ const MAX_CUT_PIECES: usize = 256;
 /// the strokes' pieces in a file do.
 const MAX_PIECE_STOPS: usize = 65_536;
 pub(super) const MAX_FILE_STOPS: usize = 1_048_576;
+
+#[cfg(test)]
+thread_local! {
+    /// The most patches of all the freeform gradients in a file on this thread.
+    pub(in crate::ai_editing) static FREEFORM_LIMIT: Cell<usize> = const { Cell::new(MAX_FREEFORM_PATCHES) };
+}
+
+/// The most patches of all the freeform gradients in a file.
+#[cfg(not(test))]
+pub(super) const fn max_freeform_patches() -> usize {
+    MAX_FREEFORM_PATCHES
+}
+
+#[cfg(test)]
+pub(super) fn max_freeform_patches() -> usize {
+    FREEFORM_LIMIT.with(Cell::get)
+}
 
 impl Writer<'_> {
     /// `p` with its freeform gradient's points placed on box `bounds`, when art here can be written
@@ -70,10 +89,19 @@ impl Writer<'_> {
     /// gradient mesh, of transparency `xy`. False, writing nothing, when the mesh would not read
     /// back as it is or there is no room for it ([`Self::fitted_art`]).
     pub(super) fn freeform_art(&mut self, path: &PathData, rule: FillRule, g: &GradientPaint, xy: Xy) -> bool {
-        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|m| self.nest < MAX_NEST && self.mesh_writable(m)) else {
+        let Some(mesh) = self.freeform_mesh(path.to_bezpath().bounding_box(), g).filter(|_| self.nest < MAX_NEST) else { return false };
+        match self.mesh_fits(&mesh) {
+            Some(true) => {}
+            Some(false) => {
+                self.flat_at_limit();
+                return false;
+            }
+            None => return false,
+        }
+        let Some(left) = self.freeform_patches.checked_sub(patch_objects(&mesh)) else {
+            self.gradients_flat += 1;
             return false;
         };
-        let Some(left) = self.freeform_patches.checked_sub(patch_objects(&mesh)) else { return false };
         let Some(art) = self.fitted_art(path, rule, vec![Node::new(NodeId(0), NodeKind::Mesh(mesh))]) else { return false };
         self.freeform_patches = left;
         (self.wrote_gradient_art, self.wrote_freeform) = (true, true);
@@ -144,7 +172,15 @@ impl Writer<'_> {
         }
         // A stroke whose gradient is a swatch's keeps its pieces linked to it.
         let whole = GradientPaint { swatch: g.swatch.clone(), ..GradientPaint::new(ramp.into_owned()) };
-        let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else { return false };
+        let Some((art, shown)) = piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS.min(self.piece_stops)) else {
+            // Only the stops left for the file are too few when the pieces fit what one stroke may
+            // have. The count is of use in an art style's object alone.
+            let in_style = self.in_look || self.hidden > 0;
+            if in_style && self.piece_stops < MAX_PIECE_STOPS && piece_nodes(&pieces, &whole, grow, s.overprint, MAX_PIECE_STOPS).is_some() {
+                self.gradients_flat += 1;
+            }
+            return false;
+        };
         let Some(art) = self.fitted_art(outline, FillRule::NonZero, art) else { return false };
         self.piece_stops -= shown;
         self.wrote_gradient_art = true;
@@ -195,10 +231,21 @@ impl Writer<'_> {
         });
         let anchors = members.iter().filter_map(|m| m.path_data()).fold(0_usize, |n, p| n.saturating_add(anchor_count(&p.subpaths)));
         if !self.has_art_room(count, anchors) {
-            self.warn(super::OBJECT_LIMIT);
+            self.flat_at_limit();
             return None;
         }
         Some(members)
+    }
+
+    /// Count a gradient written as its average color because its art passes the object limit, with the
+    /// limit's warning. In the drawn look of a group written with an art style, the group is written
+    /// without the style ([`Writer::member_lost`]): written once, it takes fewer objects, which may
+    /// leave room for the gradient's art.
+    fn flat_at_limit(&mut self) {
+        self.warn(super::OBJECT_LIMIT);
+        self.gradients_flat += 1;
+        self.gradients_limited += 1;
+        self.member_lost |= self.in_look && self.group_level.is_some();
     }
 
     /// `members` ([`Self::fitted_art`]) as a clipping group of transparency `xy`

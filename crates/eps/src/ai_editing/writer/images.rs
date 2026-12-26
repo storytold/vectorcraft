@@ -13,7 +13,7 @@ use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::source_icc::{SampleProfile, Scratch, rgba_in_srgb};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
+use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 use vectorcraft_eps_read::ai_editing::OPAQUE_INK_KEY;
 
 use super::copies::link_text;
@@ -450,7 +450,7 @@ impl Writer<'_> {
 
     /// Whether a linked image is written as a placed file where the art is being written ([`Self::image`]).
     pub(super) fn places_links(&self) -> bool {
-        self.version.number().is_none() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol
+        self.version.number().is_none() && (self.hidden == 0 || self.at_styled_copy()) && !self.in_symbol
     }
 
     /// Whether image `im` is linked and written as a placed file where the art is being written.
@@ -478,8 +478,8 @@ impl Writer<'_> {
 
     /// Image object `im` of node `n`, of transparency `xy`: embedded, a raster ([`Self::raster`]); linked, a
     /// placed file with a preview ([`Self::placed_file`]), except in an older version's data, in a part of the
-    /// data written on `%_` lines (other than a styled object's copy on the layers,
-    /// [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
+    /// data written on `%_` lines (other than a styled object's copy on the layers or an image in
+    /// one, [`Self::styled_object`]) and in a symbol's art. One whose pixels can't be read is its outline filled mid gray. Where the art is
     /// cut to a clipping path, the image is in a clipping group of that path; a raster of pixels
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
@@ -816,6 +816,14 @@ impl Writer<'_> {
         let read = Samples::of(blob).map(Arc::new);
         self.read_samples.keep(blob, read.clone());
         read
+    }
+
+    /// Is `n` an image whose data is written already ([`Self::image_written`])?
+    pub(super) fn object_image_written(&self, n: &Node) -> bool {
+        let NodeKind::Image(im) = &n.kind else { return false };
+        let im = self.doc.shown_image(n, im);
+        let placed = self.image_placed(&im);
+        self.image_written(self.doc.image_blob(&im).map(|b| &b.bytes), placed)
     }
 
     /// Whether the image whose data is `data` is written already: whole ([`Writer::whole_images`]),

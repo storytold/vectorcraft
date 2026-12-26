@@ -355,6 +355,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::envelope_ended`] when it opened.
+    pub(super) envelope_ended: Option<(NodeId, usize)>,
     /// [`Reader::group_ended`] when it opened.
     pub(super) group_ended: bool,
     /// [`Reader::look_ended`] when it opened.
@@ -588,6 +590,8 @@ pub(super) struct PendingEnvelope {
     /// Its contents hold type: it is settled once the type is laid out
     /// ([`super::super::envelope::TypedEnvelope`]).
     pub(super) typed: bool,
+    /// How many of its text slots, hidden, are the children right before its drawn art.
+    pub(super) slots: usize,
 }
 
 /// What a reader of a pattern's definition has of its head, `(name) llx lly urx ury`: the operands

@@ -56,6 +56,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            envelope_ended: self.envelope_ended.take(),
             group_ended: self.group_ended,
             look_ended: self.look_ended,
             plugin_group: self.plugin_group,
@@ -2059,6 +2060,7 @@ impl<'a> Reader<'a> {
         self.pending_unread_fill = f.pending_unread_fill;
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
+        self.envelope_ended = f.envelope_ended;
         self.mesh_ended = f.mesh_ended;
         // The last group that ended is the block's own.
         self.group_ended = false;
@@ -2096,6 +2098,7 @@ impl<'a> Reader<'a> {
             pending_unread_fill,
             pending_unread_stroke,
             after,
+            envelope_ended,
             group_ended,
             look_ended,
             plugin_group,
@@ -2118,6 +2121,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.envelope_ended = envelope_ended;
         // Operators in a dictionary that is an object of its own end it, whatever comes of their art.
         let about_it = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) || (self.look_ended == look_ended && children.is_empty());
         self.look_ended = look_ended.filter(|_| about_it);
@@ -2140,7 +2144,7 @@ impl<'a> Reader<'a> {
         if matches!(o.ty.as_str(), "SymbolInstance" | "ForeignObject")
             || (!matches!(o.ty.as_str(), "ArtDictionary" | "Document") && children.iter().any(holds_art))
         {
-            (self.group_ended, self.look_ended) = (false, None);
+            (self.group_ended, self.look_ended, self.envelope_ended) = (false, None, None);
             let last = self.frames.last().and_then(|f| f.children.last());
             self.after_object &= !last.is_some_and(|n| self.plugin_group == Some(n.id));
         }
@@ -2160,12 +2164,15 @@ impl<'a> Reader<'a> {
                 self.art_dictionary(&o)?;
                 let before = self.envelope_art.take();
                 if envelope {
+                    // [`Self::drop_envelope_art`] put the slots of the group before the dictionary
+                    // here already.
                     let mut slots = vec![];
-                    for child in &children {
-                        envelope_text_slots(child, &mut slots);
-                    }
-                    let typed = !slots.is_empty() || before.as_ref().is_some_and(has_text_slot);
-                    for mut slot in slots {
+                    before.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let put = slots.len();
+                    children.iter().for_each(|n| envelope_text_slots(n, &mut slots));
+                    let typed = !slots.is_empty();
+                    let here = self.frames.last().map_or(0, |f| f.children.len()).saturating_sub(put);
+                    for mut slot in slots.into_iter().skip(put) {
                         // The editing data keeps the source text inside the envelope's options;
                         // its visible result is the outlined art the PDF page carries.
                         slot.visible = false;
@@ -2182,7 +2189,8 @@ impl<'a> Reader<'a> {
                     } else {
                         let siblings = self.frames.last().map_or(0, |f| f.children.len());
                         let depth = self.frames.len();
-                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed });
+                        let slots = siblings.saturating_sub(here);
+                        self.envelopes.push(PendingEnvelope { obj: *o, before, inner: children, depth, siblings, typed, slots });
                     }
                 }
             }
@@ -2587,9 +2595,12 @@ impl<'a> Reader<'a> {
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
                 // Its note, URL and data (object tags) too.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
-                // The keys are the blend's own now, not a copy on `%_` lines, unless the steps are on
-                // them too: the look of an object around the blend keeps them.
-                if !self.hidden_ids.contains(&steps.id) {
+                // On `%_` lines as its steps are, it is an object after its drawn look
+                // ([`Self::style_marker`]). On plain lines, its keys are its own, not copies on `%_`
+                // lines that the `strip` of a look around it would remove.
+                if self.hidden_ids.contains(&steps.id) {
+                    self.hidden_ids.insert(blend.id);
+                } else {
                     keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
                 }
                 show_look_members(&mut blend, &self.own_states, &self.joined_hidden);
@@ -2765,6 +2776,9 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
+        // Its text slots come right before its drawn art unless type left out does too.
+        let slots = if at == p.siblings { p.slots } else { 0 };
+        self.envelope_ended = (!p.typed || slots > 0).then_some((drawn.id, slots));
         // No page shows a hidden one.
         let pages: &[super::Rect] = if drawn.visible { &pages } else { &[] };
         if p.typed {
@@ -2794,9 +2808,11 @@ impl<'a> Reader<'a> {
         }
         self.envelope_checks -= 1;
         // The drawn art's own properties (name, visibility, lock, transparency, appearance, mask,
-        // attributes) become the envelope's.
+        // attributes) become the envelope's. So does its id, which the XML ids and the assets name
+        // it by: the art kept beside it gets a new one, until it takes the envelope's place again.
+        let on_hidden_lines = self.hidden_ids.contains(&drawn.id);
         let mut envelope = drawn.clone();
-        (envelope.id, envelope.kind) = (self.doc.alloc_id(), kind);
+        envelope.kind = kind;
         super::perspective::take_plane(&mut envelope, drawn);
         let layer = self.doc.alloc_id();
         let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
@@ -2832,20 +2848,22 @@ impl<'a> Reader<'a> {
             }
         }
         forget(&envelope, &mut self.hidden_ids);
+        // The envelope itself still is one, after its drawn look ([`Self::style_marker`]).
+        if on_hidden_lines {
+            self.hidden_ids.insert(envelope.id);
+        }
         for c in envelope.children().into_iter().flatten() {
             self.drop_masked_looks(c);
         }
         if let Some(f) = self.frames.last_mut()
             && let Some(slot) = f.children.get_mut(at)
         {
+            // Drawn art with a state of its own gives it to the envelope, which has its id.
             let id = envelope.id;
             let mut drawn = std::mem::replace(slot, envelope);
-            // Drawn art with a state of its own gives it to the envelope.
-            if let Some(own) = self.own_states.get(&drawn.id).copied() {
-                self.own_states.insert(id, own);
-            }
             // Should the drawn art take its place again, its blends of type are as drawn.
             drop_waiting_blends(&mut drawn, &mut self.typed_blends, &mut self.blend_art);
+            drawn.id = self.doc.alloc_id();
             self.envelopes_drawn.push((id, drawn));
         }
     }

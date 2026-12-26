@@ -1970,6 +1970,19 @@ fn counted() -> Vec<(&'static str, Document)> {
         ("symbols", symbols_document()),
         ("styles", styles_document()),
         ("type with appearances", type_with_appearances()),
+        ("effects on an instance and a clipping group", placed_and_cut(&[drop_shadow()])),
+        ("effects on a mesh, a blend and an envelope", live_art(&[drop_shadow()])),
+        ("effects on a group of live art", {
+            let (mut doc, held) = live_group(&[drop_shadow()], false);
+            put(&mut doc, held);
+            doc
+        }),
+        ("effects on a group of type, images and members with effects", {
+            let (mut doc, members) = effect_group_members();
+            let held = group(&mut doc, members.into_iter().map(|(_, n)| n).collect(), false);
+            put(&mut doc, with_effects(held, &[drop_shadow()]));
+            doc
+        }),
         ("painted clips", painted_clips()),
         ("blend", blend_doc()),
         ("blends", blends_document()),
@@ -6830,6 +6843,218 @@ fn a_gradient_along_a_stroke_cut_to_type_keeps_its_objects_name() {
 fn freeform_square(doc: &mut Document, r: Rect) -> Node {
     let g = ramp(GradientKind::Freeform, &[(0.0, Color::rgb(1.0, 0.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
     painted(doc, shapes::rectangle(r), vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(g, None, None)))])
+}
+
+/// How many gradient meshes and how many paths filled with a linear gradient `n` holds.
+fn meshes_and_ramps(n: &Node) -> (usize, usize) {
+    let (mut meshes, mut ramps) = (0, 0);
+    n.walk(&mut |m| match &m.kind {
+        NodeKind::Mesh(_) => meshes += 1,
+        NodeKind::Path { .. } if matches!(m.appearance.fill_paint(), Paint::Gradient(_)) => ramps += 1,
+        _ => {}
+    });
+    (meshes, ramps)
+}
+
+/// A group with a drop shadow keeps it around a freeform gradient and a gradient along a stroke, whose
+/// art is in the group as it is in its drawn look.
+#[test]
+fn a_group_holding_freeform_and_stroke_gradients_keeps_its_live_effects() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mut st = StrokeLayer::new(gradient_paint(sunset(), None, None), 4.0);
+    st.gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let line = painted(&mut doc, shapes::line((70.0, 30.0).into(), (150.0, 30.0).into()), vec![AppearanceItem::Stroke(st)]);
+    let held = named(group(&mut doc, vec![free, line], false), "Held");
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::GRADIENTS || NOT_KEPT_LIVE.contains(&w.as_str())), "{warnings:?}");
+    assert_eq!(own_styles(&program), 1);
+    let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers) };
+    assert_eq!((held.name.as_deref(), held.children().unwrap().len()), (Some("Held"), 2), "{held:#?}");
+    assert!(writer::same_appearance(&held.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{:?}", held.appearance);
+    let (meshes, ramps) = meshes_and_ramps(held);
+    assert!(meshes == 1 && ramps > 0, "{meshes} meshes and {ramps} pieces: {held:#?}");
+}
+
+/// A group with a drop shadow whose freeform gradient fits the object limit once, not in both its drawn
+/// look and the group, is written once without the shadow, with the gradient's mesh.
+#[test]
+fn a_group_with_room_for_its_freeform_gradient_once_keeps_the_gradient() {
+    let mut doc = Document::new(200.0, 100.0);
+    let plain = square(&mut doc, Rect::new(60.0, 10.0, 80.0, 30.0), Color::BLACK);
+    let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let held = group(&mut doc, vec![plain, free], false);
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    let mut patches = 0;
+    read_back(&doc).layers[0].walk(&mut |n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            patches += m.rows as usize * m.cols as usize;
+        }
+    });
+    assert!(patches > 1);
+    // The square, and the mesh with its clipping group and path. With the shadow, the drawn look's
+    // group and the group itself hold them both.
+    let members = patches + 3;
+    let both = 2 + 2 * members;
+    for (max, kept) in [both, both - 1, members + patches, members + 4, members + 2, members + 1].map(|max| (max, max == both)) {
+        let what = format!("room for {max} of {both}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(own_styles(&shown(&out.program)), usize::from(kept), "{what}");
+        for w in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+            assert_eq!(out.warnings.iter().any(|x| x == w), !kept, "{what}: {:?}", out.warnings);
+        }
+        assert!(!out.warnings.iter().any(|w| w == writer::GRADIENTS), "{what}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+        assert_eq!((held.appearance.effects.len(), held.children().unwrap().len()), (usize::from(kept), 2), "{what}: {held:#?}");
+        assert_eq!(meshes_and_ramps(held), (1, 0), "{what}: {held:#?}");
+    }
+}
+
+/// The least object limit at which `doc` is written without the limit's warning.
+fn least_room(doc: &Document) -> usize {
+    let (mut short, mut enough) = (0, 1_000);
+    while enough - short > 1 {
+        let max = usize::midpoint(short, enough);
+        if export_within(doc, &opts(), max).unwrap().warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
+            short = max;
+        } else {
+            enough = max;
+        }
+    }
+    enough
+}
+
+/// A freeform gradient after type in a group with a drop shadow, in a clipping group with one, and in a
+/// group with one in another keeps its mesh at every object limit from the least with room for it once,
+/// and the outer group keeps its shadow only where all of it fits. The drawn look of type is its
+/// outlines, more objects than the type, and that of a clipping group is two objects more than the group.
+#[test]
+fn a_groups_freeform_gradient_keeps_its_mesh_at_every_object_limit_with_room_for_it_once() {
+    let build = |case: &str, effects: &[vectorcraft_doc::Effect]| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        // A small square, whose mesh has few patches.
+        let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 18.0, 18.0));
+        let first = match case {
+            "type" => label(&mut doc, 40.0, 60.0, "Deep"),
+            "a clipping group" => clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0))),
+            _ => square(&mut doc, Rect::new(30.0, 10.0, 40.0, 20.0), LEAF),
+        };
+        let mut held = with_effects(group(&mut doc, vec![first, free], case == "a clipping group"), effects);
+        if case == "nested groups" {
+            held = with_effects(group(&mut doc, vec![held], false), effects);
+        }
+        put(&mut doc, held);
+        doc
+    };
+    for case in ["type", "a clipping group", "nested groups"] {
+        let doc = build(case, &[drop_shadow()]);
+        let (least, most) = (least_room(&build(case, &[])), least_room(&doc));
+        assert!(least < most, "{case}: {least} and {most} objects");
+        for max in least..=most {
+            let what = format!("{case}, room for {max} of {most}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program);
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+            assert_eq!(held.appearance.effects.len(), usize::from(max == most), "{what}: {held:#?}");
+            assert_eq!(meshes_and_ramps(held), (1, 0), "{what}: {held:#?}");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), max != most, "{what}: {:?}", out.warnings);
+            assert_eq!(program.matches("/AI11Text :").count(), usize::from(case == "type"), "{what}");
+            if case == "nested groups" && max + 1 == most {
+                // Without its own shadow, the outer group leaves room for the inner one's.
+                assert_eq!(held.children().unwrap()[0].appearance.effects.len(), 1, "{what}: {held:#?}");
+            }
+        }
+    }
+}
+
+/// A freeform gradient whose mesh doesn't fit the object limit even once is its average color, and the
+/// group with a drop shadow that holds it is written without the shadow.
+#[test]
+fn a_group_whose_freeform_gradient_never_fits_the_object_limit_loses_its_effect() {
+    let mut doc = Document::new(200.0, 100.0);
+    let plain = square(&mut doc, Rect::new(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+    let free = freeform_square(&mut doc, Rect::new(10.0, 10.0, 18.0, 18.0));
+    let held = group(&mut doc, vec![plain, free], false);
+    let mut once = doc.clone();
+    put(&mut once, held.clone());
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    // The group with its two squares, and beside it its drawn look with both.
+    let flat = 6;
+    let least = least_room(&once);
+    assert!(flat < least, "{least} objects");
+    for max in flat..least {
+        let what = format!("room for {max} of {least}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(own_styles(&shown(&out.program)), 0, "{what}");
+        for w in [writer::OBJECT_LIMIT, writer::EFFECTS, writer::GRADIENTS] {
+            assert!(out.warnings.iter().any(|x| x == w), "{what}: {w} in {:?}", out.warnings);
+        }
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+        assert_eq!((held.appearance.effects.len(), held.children().unwrap().len()), (0, 2), "{what}: {held:#?}");
+        assert_eq!(meshes_and_ramps(held), (0, 0), "{what}: {held:#?}");
+    }
+}
+
+/// A group with a drop shadow whose opacity mask holds a freeform gradient, without room for the
+/// gradient's mesh after the group's drawn look, is written without the shadow, and the mask keeps the
+/// gradient's mesh.
+#[test]
+fn a_group_without_room_for_its_masks_freeform_gradient_keeps_the_gradient() {
+    let mut doc = Document::new(200.0, 100.0);
+    let plain = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK);
+    let mask = freeform_square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0));
+    let mut held = group(&mut doc, vec![plain], false);
+    held.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+    held.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    put(&mut doc, held);
+    let written = |max: usize| {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        // With the least room there is no group, or no mask on it.
+        let mask = crate::ai_alone(&out.program).ok().and_then(|(back, _)| back.layers.first()?.children()?.first()?.extras().mask.clone());
+        (own_styles(&shown(&out.program)), mask.map(|m| meshes_and_ramps(&m.art).0))
+    };
+    // The least room with which the mask keeps its mesh beside the shadow. The drawn look takes two
+    // objects of it, its group and the square, so with one or two fewer the group fits without it.
+    let least = (1..2_000).find(|&max| written(max) == (1, Some(1))).expect("room for the shadow and the mask's mesh");
+    for max in [least - 1, least - 2] {
+        assert_eq!(written(max), (0, Some(1)), "room for {max}, {least} for all of it");
+    }
+}
+
+/// A group with a drop shadow, one freeform gradient in it and one in its opacity mask, where the file's
+/// limit on the patches of such gradients has room for the meshes of both copies and the mask, of the
+/// group written once and its mask, of the group alone, and of none. The group keeps its shadow in the
+/// first case and in the last, where the gradients are their average color however it is written.
+#[test]
+fn a_shadowed_groups_gradients_past_the_patch_limit_cost_its_effect_only_for_a_mesh() {
+    let mut doc = Document::new(200.0, 100.0);
+    let at = Rect::new(10.0, 10.0, 18.0, 18.0);
+    let (free, mask) = (freeform_square(&mut doc, at), freeform_square(&mut doc, at));
+    let mut held = with_effects(group(&mut doc, vec![free], false), &[drop_shadow()]);
+    held.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    put(&mut doc, held);
+    let mut patches = 0;
+    read_back(&doc).layers[0].walk(&mut |n| {
+        if let NodeKind::Mesh(m) = &n.kind {
+            patches += m.rows as usize * m.cols as usize;
+        }
+    });
+    assert!(patches > 1);
+    for (limit, kept, meshes) in [(3 * patches, 1, (1, 1)), (2 * patches, 0, (1, 1)), (patches, 0, (1, 0)), (0, 1, (0, 0))] {
+        let what = format!("{limit} patches, {patches} in a mesh");
+        let was = writer::FREEFORM_LIMIT.with(|l| l.replace(limit));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        writer::FREEFORM_LIMIT.with(|l| l.set(was));
+        assert_eq!(own_styles(&program), kept, "{what}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), kept == 0, "{what}: {warnings:?}");
+        let [held] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers) };
+        let mask = held.extras().mask.as_ref().unwrap_or_else(|| panic!("{what}: {held:#?}"));
+        assert_eq!((meshes_and_ramps(held).0, meshes_and_ramps(&mask.art).0), meshes, "{what}: {held:#?}");
+    }
 }
 
 /// A freeform gradient that overprints is its average color, which overprints: a mesh holds no
@@ -15772,6 +15997,1717 @@ fn objects_with_live_effects_and_graphic_styles_are_read_back() {
     same_lines(&members(&back, "Merged"), &members(&doc, "Merged"));
 }
 
+/// A group of three squares, or with `clip` a clipping group whose first square clips the others.
+fn three_squares(doc: &mut Document, clip: bool) -> Node {
+    let first = if clip {
+        clipping(doc, shapes::rectangle(Rect::new(110.0, 20.0, 170.0, 80.0)))
+    } else {
+        square(doc, Rect::new(110.0, 20.0, 170.0, 80.0), LEAF)
+    };
+    let a = square(doc, Rect::new(100.0, 10.0, 140.0, 50.0), LEAF);
+    let b = square(doc, Rect::new(140.0, 50.0, 180.0, 90.0), LEAF);
+    group(doc, vec![first, a, b], clip)
+}
+
+/// A 200 × 100 document of a turned and scaled symbol instance, `Placed`, and a locked clipping
+/// group, `Cut`, both at 60% in Multiply with `effects`.
+fn placed_and_cut(effects: &[vectorcraft_doc::Effect]) -> Document {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    two_leaves(&mut doc);
+    let placed = instance(&mut doc, "Leaf", Affine::new([1.5, 0.5, -0.5, 1.5, 50.0, 50.0]));
+    let mut cut = three_squares(&mut doc, true);
+    cut.locked = true;
+    for (n, name) in [(placed, "Placed"), (cut, "Cut")] {
+        let mut n = see_through(named(n, name), 0.6, BlendMode::Multiply);
+        n.appearance = Appearance { effects: effects.to_vec(), ..Appearance::default() }.into();
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// `doc` written in the form of `version`: the program with LF line ends, the document read back
+/// from the private data alone, and the warnings.
+fn saved_as(doc: &Document, version: AiVersion) -> (String, Document, Vec<String>) {
+    let (p, warnings) = private_data(doc, &AiEditingOptions { version, ..opts() }).unwrap();
+    let program = String::from_utf8_lossy(&crate::decode_ai_private(p.data.as_slice()).unwrap()).replace("\r\n", "\n");
+    (program, crate::ai_alone(&p.data).unwrap().0, warnings)
+}
+
+/// How many objects of `program` are written with an art style of an object's own.
+fn own_styles(program: &str) -> usize {
+    program.lines().filter(|l| l.starts_with("1 (Anon ") && l.ends_with(") XW")).count()
+}
+
+/// A symbol instance and a clipping group with a drop shadow, a feather or a geometry effect are
+/// written with an art style in both versions' forms: they come back an instance of the symbol, placed
+/// as it was, and a clipping group with its members, with the effect live and their transparency.
+#[test]
+fn symbol_instances_and_clipping_groups_keep_their_live_effects() {
+    let effects =
+        [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0})), fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))];
+    for effect in effects {
+        let doc = placed_and_cut(std::slice::from_ref(&effect));
+        for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
+            let what = format!("{} in the {form} form", effect.id);
+            let (program, back, warnings) = saved_as(&doc, version);
+            assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert_eq!(own_styles(&program), 2, "{what}");
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!(kids.len(), 2, "{what}: {kids:#?}");
+            for (got, want) in kids.iter().zip(doc.layers[0].children().unwrap()) {
+                assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}", got.appearance);
+                let state = |n: &Node| (n.name.clone(), r3(f64::from(n.opacity)), n.blend, n.locked, n.visible);
+                assert_eq!(state(got), state(want), "{what}");
+            }
+            let NodeKind::SymbolInstance { symbol, xf } = &kids[0].kind else { panic!("{what}: {:?}", kids[0].kind) };
+            assert_eq!(symbol, "Leaf", "{what}");
+            assert_eq!(xf.as_coeffs().map(r3), [1.5, 0.5, -0.5, 1.5, 50.0, 50.0].map(r3), "{what}");
+            let NodeKind::Group { children, clip: true } = &kids[1].kind else { panic!("{what}: {:?}", kids[1].kind) };
+            assert_eq!(children.len(), 3, "{what}");
+            assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{what}: {:?}", children[0].kind);
+            assert_eq!(back.symbols.len(), 1, "{what}");
+        }
+    }
+}
+
+/// A symbol whose art has a stroke aligned inside is written with the stroke as its outline, which
+/// Round Corners would round again on opening: its instance is written with the effect applied. A
+/// drop shadow on such an instance stays live, and so does Round Corners over a centered stroke.
+#[test]
+fn an_instance_keeps_a_geometry_effect_only_over_art_written_as_it_is() {
+    use vectorcraft_doc::StrokeAlign;
+    let rounded = || fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}));
+    let cases = [(StrokeAlign::Center, rounded(), 1), (StrokeAlign::Inside, rounded(), 0), (StrokeAlign::Inside, drop_shadow(), 1)];
+    for (align, effect, styles) in cases {
+        let what = format!("{} over a stroke aligned {align:?}", effect.id);
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 30.0, 30.0), LEAF);
+        art.appearance = Appearance::basic(solid(LEAF), black_fill(), 6.0).into();
+        art.appearance.stroke_mut().unwrap().align = align;
+        doc.symbols.push(Symbol { dynamic: false, name: "Edged".into(), art: Arc::new(art) });
+        let mut n = instance(&mut doc, "Edged", Affine::translate((20.0, 20.0)));
+        n.appearance = Appearance { effects: vec![effect], ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let (program, back, _) = saved_as(&doc, AiVersion::default());
+        assert_eq!(own_styles(&program), styles, "{what}");
+        let kids = back.layers[0].children().unwrap();
+        assert_eq!(matches!(kids[0].kind, NodeKind::SymbolInstance { .. }), styles == 1, "{what}: {kids:#?}");
+    }
+}
+
+/// A scaled instance of a symbol with 9-slice guides, whose definition holds the art at its natural
+/// size, keeps its live effects and its place, and the symbol its guides. One that stretches the part
+/// between the guides more than 100 times is written as its art with either effect.
+#[test]
+fn a_nine_slice_instance_keeps_its_live_effects_and_its_place() {
+    let rounded = || fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}));
+    for (effect, across, styles) in [(drop_shadow(), 2.0, 1), (rounded(), 2.0, 1), (drop_shadow(), 66.0, 0), (rounded(), 66.0, 0)] {
+        let what = format!("{}, {across} times as wide", effect.id);
+        let mut doc = one_swatch_document(400.0, 400.0);
+        let frame = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
+        let middle = square(&mut doc, Rect::new(8.0, 5.0, 12.0, 10.0), Color::BLACK);
+        let art = group(&mut doc, vec![frame, middle], false);
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        doc.unknown.insert("symbolSizes".into(), serde_json::json!({"S": [80.0, 40.0]}));
+        doc.set_symbol_nine_slice("S", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.1, 0.1, 0.25));
+        let xf = Affine::translate((30.0, 10.0)) * Affine::scale_non_uniform(across, 2.0);
+        let natural = doc.symbol_natural_xf("S");
+        let mut n = instance(&mut doc, "S", xf * natural);
+        n.appearance = Appearance { effects: vec![effect], ..Appearance::default() }.into();
+        put(&mut doc, n);
+        let (program, back, _) = saved_as(&doc, AiVersion::default());
+        assert_eq!(own_styles(&program), styles, "{what}");
+        let (got, want) = (&back.layers[0].children().unwrap()[0], &doc.layers[0].children().unwrap()[0]);
+        let NodeKind::SymbolInstance { xf: placed, .. } = &got.kind else {
+            assert_eq!(styles, 0, "{what}: {got:#?}");
+            continue;
+        };
+        assert_eq!(styles, 1, "{what}: {got:#?}");
+        assert_eq!(placed.as_coeffs().map(r3), xf.as_coeffs().map(r3), "{what}");
+        assert_eq!(slices(&back, "S"), Some([0.25, 0.1, 0.1, 0.25]), "{what}");
+        assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}", got.appearance);
+    }
+}
+
+/// An instance of a dynamic symbol keeps both its appearance changes and its live effects.
+#[test]
+fn a_dynamic_symbols_changed_instance_keeps_its_live_effects() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+    doc.symbols.push(Symbol { dynamic: true, name: "Leaf".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Leaf", Affine::translate((10.0, 10.0)));
+    let red = solid(Color::rgb(1.0, 0.0, 0.0));
+    n.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(red), ..Default::default() }];
+    n.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::SYMBOL_CHANGES) && !warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!(own_styles(&program), 1);
+    let (got, want) = (&back.layers[0].children().unwrap()[0], &doc.layers[0].children().unwrap()[0]);
+    assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }), "{:?}", got.kind);
+    assert_eq!(got.extras().symbol_overrides, want.extras().symbol_overrides);
+    assert!(writer::same_appearance(&got.appearance, &want.appearance), "{:?}", got.appearance);
+}
+
+/// A symbol instance and a clipping group linked to a graphic style of effects keep the link; a
+/// group linked to one with a Zig Zag, which the reader reads on paths only, is written as drawn, as
+/// are an instance and a clipping group linked to one with a Pucker & Bloat.
+#[test]
+fn links_to_graphic_styles_of_effects_are_kept_on_what_the_reader_reads() {
+    let style = |effects: Vec<vectorcraft_doc::Effect>| {
+        let mut g = vectorcraft_doc::GraphicStyle::new("Listed", Appearance { effects, ..Appearance::default() });
+        g.id = 40;
+        g
+    };
+    let mut doc = placed_and_cut(&[drop_shadow()]);
+    doc.graphic_styles.push(style(vec![drop_shadow()]));
+    let link = |n: &mut Node| {
+        (n.opacity, n.blend) = (1.0, BlendMode::Normal);
+        n.extras_mut().graphic_style = Some(40);
+    };
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+        link(doc.node_mut(id).unwrap());
+    }
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::STYLE_LINKS || w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!(program.matches("\n1 (Listed) XW\n").count(), 2);
+    let kids = back.layers[0].children().unwrap();
+    assert_eq!(kids.len(), 2, "{kids:#?}");
+    for n in kids {
+        let linked = n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id));
+        assert_eq!(linked.map(|g| g.name.as_str()), Some("Listed"), "{:?}", n.name);
+    }
+
+    let zig_zag = fx("distort.zigZag", serde_json::json!({"size": 2.0, "relative": false, "ridges": 3, "points": "corner"}));
+    let mut doc = one_swatch_document(200.0, 100.0);
+    doc.graphic_styles.push(style(vec![zig_zag.clone()]));
+    let mut n = three_squares(&mut doc, false);
+    n.appearance = Appearance { effects: vec![zig_zag], ..Appearance::default() }.into();
+    link(&mut n);
+    put(&mut doc, n);
+    let (program, _, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::STYLE_LINKS), "{warnings:?}");
+    assert!(!program.contains("\n1 (Listed) XW\n"));
+
+    // GUARDS: the links were written with no warning, and the reader left them off with the style.
+    let pucker = fx("distort.puckerBloat", serde_json::json!({"amount": 40.0}));
+    let mut doc = placed_and_cut(std::slice::from_ref(&pucker));
+    doc.graphic_styles.push(style(vec![pucker]));
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+        link(doc.node_mut(id).unwrap());
+    }
+    let (program, _, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::STYLE_LINKS), "{warnings:?}");
+    assert!(!program.contains("\n1 (Listed) XW\n"));
+}
+
+/// Objects whose live form the writer doesn't pair with an art style lose a drop shadow, with the
+/// warning, in both versions' forms: a blend with easing (written as its steps), an envelope of
+/// mirrored type (written as its art), a repeat, an isolated symbol instance (written as its art) and
+/// an instance in a symbol's art.
+#[test]
+fn objects_written_without_an_art_style_warn_about_their_effects() {
+    type Make = fn(&mut Document) -> Node;
+    let cases: [(&str, Make); 5] = [
+        ("blend with easing", |doc| {
+            let keys = [10.0, 30.0].map(|x| Arc::new(square(doc, Rect::new(x, 10.0, x + 2.0, 12.0), LEAF)));
+            let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+            blend_of(doc, keys.into(), BlendSpec { spacing: BlendSpacing::Distance(10.0), ease, ..BlendSpec::default() })
+        }),
+        ("envelope of mirrored type", |doc| {
+            let envelope = typed_envelope_node(doc, live_envelope_kinds()[0].1.clone(), false);
+            with_mirrored_type(doc, envelope)
+        }),
+        ("repeat", |doc| {
+            let a = Arc::new(square(doc, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF));
+            Node::new(doc.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![a], 8.0, 12.0)))
+        }),
+        ("isolated instance", |doc| {
+            let mut n = instance(doc, "Leaf", Affine::translate((50.0, 50.0)));
+            n.isolate = true;
+            n
+        }),
+        ("instance in a symbol", |doc| instance(doc, "Leaf", Affine::translate((50.0, 50.0)))),
+    ];
+    for (what, make) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        let mut n = make(&mut doc);
+        n.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+        if what == "instance in a symbol" {
+            let art = group(&mut doc, vec![n], false);
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+            n = instance(&mut doc, "Outer", Affine::IDENTITY);
+        }
+        put(&mut doc, n);
+        for version in [AiVersion::default(), AiVersion::V14] {
+            let (program, _, warnings) = saved_as(&doc, version);
+            assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert_eq!(own_styles(&program), 0, "{what}");
+        }
+    }
+}
+
+/// A group that fits within the object limit, but not a second time for its art style, is written
+/// without the style and with all its members, at every limit between the two.
+#[test]
+fn a_group_whose_art_style_passes_the_object_limit_keeps_its_members() {
+    for clip in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let n = named(three_squares(&mut doc, clip), "Three");
+        let id = n.id;
+        put(&mut doc, n);
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let plain = read(&doc);
+        doc.node_mut(id).unwrap().appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+        assert_eq!(own_styles(&shown(&export_ai_editing(&doc, &opts()).unwrap().program)), 1, "clip: {clip}");
+        let styled = read(&doc);
+        assert!(plain < styled, "clip: {clip}: {plain} and {styled} objects");
+        for max in plain..styled {
+            let what = format!("clip: {clip}, room for {max} of {styled}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+            }
+            assert_eq!(own_styles(&shown(&out.program)), 0, "{what}");
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!(kids.len(), 1, "{what}: {kids:#?}");
+            assert_eq!(kids[0].name.as_deref(), Some("Three"), "{what}");
+            let mut paths = 0;
+            vectorcraft_doc::swatches::walk_with_masks(&kids[0], &mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+            assert_eq!(paths, 3, "{what}: {kids:#?}");
+        }
+    }
+}
+
+/// Objects written with an art style, and the members of a group with one, keep the visibility
+/// variables they are bound to.
+#[test]
+fn objects_with_an_art_style_keep_their_visibility_variables() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    let mut doc = placed_and_cut(&[drop_shadow()]);
+    let mut rounded = named(three_squares(&mut doc, false), "Rounded");
+    rounded.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+    let mut lone = named(square(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF), "Lone");
+    lone.appearance.effects = vec![drop_shadow()];
+    // The effect leaves one path for the three members, which are written as they are.
+    let mut merged = named(three_squares(&mut doc, false), "Merged");
+    merged.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
+    put(&mut doc, rounded);
+    put(&mut doc, lone);
+    put(&mut doc, merged);
+    let kids = doc.layers[0].children().unwrap();
+    let mut ids: Vec<_> = kids.iter().map(|n| n.id).collect();
+    let merged = kids[4].children().unwrap();
+    let members = [kids[1].children().unwrap()[1].id, kids[2].children().unwrap()[1].id, merged[0].id, merged[1].id, merged[2].id];
+    for (id, name) in members.into_iter().zip(["In Cut", "In Rounded", "Low", "Middle", "Top"]) {
+        doc.node_mut(id).unwrap().name = Some(name.into());
+        ids.push(id);
+    }
+    // A mask's art with an art style is written inside its group's: the group stays bound after it.
+    let mut art = square(&mut doc, Rect::new(100.0, 10.0, 140.0, 50.0), Color::gray(1.0));
+    art.appearance.effects = vec![drop_shadow()];
+    doc.node_mut(members[0]).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+    for id in &ids {
+        doc.variables.bind(*id, "show");
+    }
+    for version in [AiVersion::default(), AiVersion::V14] {
+        let (program, back, warnings) = saved_as(&doc, version);
+        assert!(!warnings.iter().any(|w| w == writer::BINDINGS || w == writer::EFFECTS), "{warnings:?}");
+        assert_eq!(own_styles(&program), 5);
+        assert!(program.lines().any(|l| l.starts_with("%_") && l.contains("1 (Anon ") && l.ends_with(") XW")), "the mask's art has a style");
+        let sorted = |doc: &Document| {
+            let mut all = bound_objects(doc);
+            all.sort();
+            all
+        };
+        assert_eq!(sorted(&back).len(), 10);
+        assert_eq!(sorted(&back), sorted(&doc));
+    }
+}
+
+/// A clipping group with a drop shadow over a path with two fills, or with a fill at half opacity,
+/// keeps the shadow, and the path its fills: the path has an art style of its own in the group.
+#[test]
+fn a_clipping_groups_members_keep_their_own_art_styles() {
+    let full = |c: Color| clear_fill(solid(c), 1.0, BlendMode::Normal);
+    for items in [vec![full(LEAF), full(Color::rgb(1.0, 0.0, 0.0))], vec![clear_fill(solid(LEAF), 0.5, BlendMode::Multiply)]] {
+        let what = format!("{} fills", items.len());
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut cut = three_squares(&mut doc, true);
+        cut.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+        let member = cut.children().unwrap()[1].id;
+        put(&mut doc, cut);
+        doc.node_mut(member).unwrap().appearance = Appearance { items, ..Appearance::default() }.into();
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        // The group's, and the path's on the group's `%_` lines.
+        assert_eq!((own_styles(&program), own_styles(&program.replace("%_", ""))), (1, 2), "{what}");
+        let cut = &back.layers[0].children().unwrap()[0];
+        assert_eq!(cut.appearance.effects.len(), 1, "{what}: {cut:#?}");
+        let NodeKind::Group { children, clip: true } = &cut.kind else { panic!("{what}: {:#?}", back.layers) };
+        assert!(writer::same_appearance(&children[1].appearance, &doc.node(member).unwrap().appearance), "{what}: {:?}", children[1].appearance);
+    }
+}
+
+/// An opacity mask's symbol instance that fits the object limit only without its art style is
+/// written without it, and the mask stays: with a drop shadow, whose look holds the instance, and
+/// with rounded corners, whose look holds the symbol's art.
+#[test]
+fn a_mask_stays_when_its_instances_art_style_does_not_fit() {
+    let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 1.0}));
+    // An instance takes one object without its style and three with it. Its symbol's art, which the
+    // rounded corners leave in its place, takes one object more with the style: the instance itself.
+    // With less room than that, the art goes before the definition, which nothing uses then.
+    for (effect, spare) in [(drop_shadow(), 2), (rounded, 3)] {
+        let what = effect.id.clone();
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        let mut art = instance(&mut doc, "Leaf", Affine::translate((50.0, 50.0)));
+        art.appearance = Appearance { effects: vec![effect], ..Appearance::default() }.into();
+        let mut n = square(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0), LEAF);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(own_styles(&shown(&all.program).replace("%_", "")), 1, "{what}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        for less in 1..=spare {
+            let out = export_within(&doc, &opts(), read - less).unwrap();
+            assert_eq!(own_styles(&shown(&out.program).replace("%_", "")), 0, "{what}, {less} less");
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            assert!(back.layers[0].children().unwrap()[0].extras().mask.is_some(), "{what}, {less} less");
+        }
+    }
+}
+
+/// A symbol instance with Round Corners that fits the object limit only without its art style keeps all
+/// its rounded art, at every limit between the two: its symbol's definition takes no room from it.
+/// Alone, with an opacity mask of its own, and as another object's opacity mask.
+#[test]
+fn a_rounded_instance_whose_art_style_does_not_fit_keeps_its_art() {
+    let count = |n: &Node| {
+        let mut paths = 0;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+        paths
+    };
+    for (what, paths) in [("alone", 3), ("masked", 4), ("in a mask", 4)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let art = three_squares(&mut doc, false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Three".into(), art: Arc::new(art) });
+        let mut n = instance(&mut doc, "Three", Affine::translate((5.0, 0.0)));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+        let mut other = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+        match what {
+            "masked" => n.extras_mut().mask = Some(Box::new(OpacityMask::new(other, true))),
+            "in a mask" => {
+                other.extras_mut().mask = Some(Box::new(OpacityMask::new(n, true)));
+                n = other;
+            }
+            _ => {}
+        }
+        put(&mut doc, n);
+        let styled = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        // The definition takes four objects, the group and its squares, and the art style one, the
+        // instance itself.
+        for max in styled - 5..=styled {
+            let what = format!("{what}, room for {max} of {styled}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program).replace("%_", "");
+            assert_eq!(own_styles(&program), usize::from(max == styled), "{what}");
+            assert_eq!(program.contains("(Anon "), max == styled, "{what}: a style nothing uses");
+            assert_eq!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), max < styled, "{what}: {:?}", out.warnings);
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!(kids.len(), 1, "{what}: {kids:#?}");
+            if max < styled {
+                assert_eq!(count(&kids[0]), paths, "{what}: {kids:#?}");
+            }
+        }
+    }
+}
+
+/// An art style that a symbol's opacity mask uses stays when an instance of the symbol with the same
+/// effect doesn't fit the object limit with it.
+#[test]
+fn an_art_style_a_definition_uses_stays_without_the_instances() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let shadow = || Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let mut mask = three_squares(&mut doc, false);
+    mask.appearance = shadow().into();
+    let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Masked", Affine::translate((5.0, 0.0)));
+    n.appearance = shadow().into();
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(square(&mut doc, Rect::new(0.0, 0.0, 100.0, 90.0), LEAF), true)));
+    put(&mut doc, n);
+    // The styles that objects name, and those written.
+    let styles = |program: &[u8]| {
+        let program = shown(program).replace("%_", "");
+        let of = |before: &str, after: &str| {
+            let names = program.lines().filter_map(|l| l.strip_prefix(before)?.strip_suffix(after));
+            names.filter(|n| n.starts_with("(Anon ")).map(str::to_string).collect::<Vec<_>>()
+        };
+        (of("1 ", " XW"), of("", " /Name ,"))
+    };
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let (named, written) = styles(&all.program);
+    assert_eq!((named.len(), written.len()), (2, 1), "{named:?} {written:?}");
+    let read = crate::import::objects_read(&all.program).unwrap();
+    // Without room for the instance's own mask beside its art style, the definition alone has one.
+    let (named, written) = styles(&export_within(&doc, &opts(), read - 1).unwrap().program);
+    assert_eq!(named.len(), 1);
+    assert_eq!(named, written);
+}
+
+/// The type in the opacity mask of an instance with Round Corners has one story in the text document
+/// when the instance doesn't fit the object limit with its art style, also when a symbol in its
+/// symbol's art was defined for the style: that definition stays, with the story of its own type, if
+/// it has any.
+#[test]
+fn a_rounded_instance_written_without_its_art_style_adds_its_masks_story_once() {
+    for typed in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let placed = boxed_instance(&mut doc, typed);
+        let mut art = square(&mut doc, Rect::new(10.0, 10.0, 190.0, 90.0), LEAF);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        let mut n = instance(&mut doc, "Outer", Affine::translate((5.0, 0.0)));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(black_type(&mut doc, (12.0, 40.0), "Masked words"), true)));
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(own_styles(&shown(&all.program)), 1, "typed {typed}");
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let mut again = 0;
+        for max in 1..read {
+            let what = format!("typed {typed}, room for {max} of {read}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+            // Each story is named by one text object.
+            let stories = named_stories(&text, &["Masked words", "Badge"], &what);
+            let masked = stories.iter().filter(|(words, _)| *words == "Masked words").count();
+            assert!(masked <= 1, "{what}: {stories:?}");
+            again += usize::from(masked == 1 && own_styles(&text) == 0);
+        }
+        assert!(again > 0, "typed {typed}: the rounded art alone with the type in its mask");
+    }
+}
+
+/// A symbol instance with Round Corners is written as its rounded art when it and an instance in an
+/// opacity mask of its symbol's art scale that art by more than 100 together, which no definition
+/// takes. No definition is written for it first, so it takes no room from the objects above it.
+#[test]
+fn a_rounded_instance_scaled_past_the_limit_leaves_the_room_to_what_is_above_it() {
+    let mut doc = one_swatch_document(400.0, 400.0);
+    let dot = square(&mut doc, Rect::new(0.0, 0.0, 0.5, 0.5), Color::BLACK);
+    doc.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let mut art = square(&mut doc, Rect::new(0.0, 0.0, 2.0, 2.0), LEAF);
+    art.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(&mut doc, "Dot", Affine::scale(2.0)), true)));
+    doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    let mut n = instance(&mut doc, "Outer", Affine::scale(60.0));
+    n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+    put(&mut doc, n);
+    for i in 0..6 {
+        let x = f64::from(i) * 20.0;
+        let above = square(&mut doc, Rect::new(x, 300.0, x + 10.0, 310.0), LEAF);
+        put(&mut doc, named(above, "Above"));
+    }
+    let above = |program: &[u8]| {
+        let back = crate::ai_alone(program).unwrap().0;
+        back.layers[0].children().unwrap().iter().filter(|n| n.name.as_deref() == Some("Above")).count()
+    };
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!((own_styles(&shown(&all.program)), above(&all.program)), (0, 6));
+    // The Symbols panel's own definitions, written after the layers, lack the room.
+    let read = crate::import::objects_read(&all.program).unwrap();
+    assert_eq!(above(&export_within(&doc, &opts(), read - 1).unwrap().program), 6);
+}
+
+/// A symbol instance that no art style would hold, with a Gaussian Blur, or isolated or a scaled
+/// rounded rectangle and written as its art, gives the effects' warning alone when its file has room
+/// for just its objects: the limit leaves nothing out.
+#[test]
+fn an_instance_without_an_art_style_gives_no_limit_warning() {
+    let blur = fx("blur.gaussian", serde_json::json!({"radius": 2.0}));
+    for (what, effect) in [("blurred", blur), ("isolated", drop_shadow()), ("scaled", drop_shadow())] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+        if what == "scaled" {
+            let live = vectorcraft_doc::LiveShape::Rectangle {
+                w: 10.0,
+                h: 10.0,
+                radii: [2.0; 4],
+                kinds: Default::default(),
+                radii_relative: false,
+                xf: Affine::IDENTITY,
+            };
+            art.kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(art) });
+        let scale = if what == "scaled" { 2.0 } else { 1.0 };
+        let mut n = instance(&mut doc, "Leaf", Affine::new([scale, 0.0, 0.0, scale, 50.0, 50.0]));
+        n.appearance = Appearance { effects: vec![effect], ..Appearance::default() }.into();
+        n.isolate = what == "isolated";
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        let read = crate::import::objects_read(&all.program).unwrap();
+        let out = export_within(&doc, &opts(), read).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
+        let program = shown(&out.program);
+        assert_eq!(own_styles(&program), 0, "{what}");
+        assert!(!program.contains("(Anon "), "{what}: a style nothing uses");
+        assert_eq!(crate::import::objects_read(&out.program).unwrap(), read, "{what}");
+    }
+}
+
+/// A symbol instance with Round Corners, written as its rounded art where the file has room for no more,
+/// gives the limit's warning when the limit costs it the art style that keeps the effect live. One that
+/// has no such style with any room (isolated, or of a rounded rectangle that it scales) gives none.
+#[test]
+fn a_rounded_instance_warns_about_the_limit_only_when_it_loses_its_art_style() {
+    for (what, warns) in [("plain", true), ("isolated", false), ("scaled", false)] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut art = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+        if what == "scaled" {
+            let live = vectorcraft_doc::LiveShape::Rectangle {
+                w: 10.0,
+                h: 10.0,
+                radii: [2.0; 4],
+                kinds: Default::default(),
+                radii_relative: false,
+                xf: Affine::IDENTITY,
+            };
+            art.kind = NodeKind::Path { path: live.to_path(), rule: FillRule::NonZero, live: Some(Box::new(live)), clipping: false, guide: false };
+        }
+        doc.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(art) });
+        // Below it, an instance without effects, which takes the symbol's definition: the limit leaves
+        // that in the file whatever room there is for the rounded one.
+        let below = instance(&mut doc, "Leaf", Affine::translate((100.0, 50.0)));
+        put(&mut doc, below);
+        let room = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+        let scale = if what == "scaled" { 2.0 } else { 1.0 };
+        let mut n = instance(&mut doc, "Leaf", Affine::new([scale, 0.0, 0.0, scale, 50.0, 50.0]));
+        n.appearance = Appearance { effects: vec![fx("stylize.roundCorners", serde_json::json!({"radius": 3.0}))], ..Appearance::default() }.into();
+        n.isolate = what == "isolated";
+        put(&mut doc, n);
+        let all = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(own_styles(&shown(&all.program)), usize::from(warns), "{what}");
+        // Two objects hold the rounded art, a group of its path at most: one fewer than an art style needs.
+        let out = export_within(&doc, &opts(), room + 2).unwrap();
+        assert_eq!(own_styles(&shown(&out.program)), 0, "{what}");
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let mut paths = 0;
+        vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, 1, "{what}: {:#?}", back.layers);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), warns, "{what}: {:?}", out.warnings);
+    }
+}
+
+/// A graph with a symbol instance or a clipping group that has a live effect among its axes stays
+/// a graph: the effect is left out, with the warning.
+#[test]
+fn a_graph_with_a_shadowed_instance_or_clipping_group_stays_a_graph() {
+    use crate::ai_graph::sample;
+    for clip in [false, true] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        two_leaves(&mut doc);
+        let mut n = if clip { three_squares(&mut doc, true) } else { instance(&mut doc, "Leaf", Affine::translate((150.0, 150.0))) };
+        n.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "clip: {clip}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "clip: {clip}: {:?}", out.warnings);
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), 1, "clip: {clip}");
+    }
+}
+
+/// Gives `n` the live effects `effects` and no fills or strokes.
+fn with_effects(mut n: Node, effects: &[vectorcraft_doc::Effect]) -> Node {
+    n.appearance = Appearance { effects: effects.to_vec(), ..Appearance::default() }.into();
+    n
+}
+
+/// A 200 × 100 document of a gradient mesh, `Sheet`, a blend of three steps, `Fade`, and a locked
+/// warp envelope, `Bent`, each at 60% in Multiply with `effects`.
+fn live_art(effects: &[vectorcraft_doc::Effect]) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(10.0, 10.0, 50.0, 40.0), 1, 2, |r, c| Color::rgb(0.5 * r as f32, 0.25 * c as f32, 1.0));
+    let sheet = named(mesh_node(&mut doc, mesh), "Sheet");
+    let keys =
+        vec![key_square(&mut doc, 60.0, 10.0, 10.0, Color::rgb(1.0, 0.0, 0.0)), key_square(&mut doc, 120.0, 10.0, 10.0, Color::rgb(0.0, 0.0, 1.0))];
+    let fade = named(blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() }), "Fade");
+    let kind = live_envelope_kinds()[0].1.clone();
+    let mut bent = envelope_node(&mut doc, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+    bent.locked = true;
+    for n in [sheet, fade, bent] {
+        put(&mut doc, with_effects(see_through(n, 0.6, BlendMode::Multiply), effects));
+    }
+    doc
+}
+
+/// The warnings a save gives of a live object written as its art, or without its effects.
+const NOT_KEPT_LIVE: [&str; 5] = [writer::EFFECTS, writer::MESHES, writer::BLENDS, writer::ENVELOPES, writer::LIVE];
+
+/// A gradient mesh, a blend and an envelope with a drop shadow, a glow or a feather are written
+/// with an art style in both versions' forms: they come back a mesh, a blend and an envelope as
+/// they were, with the effect live and their transparency.
+#[test]
+fn gradient_meshes_blends_and_envelopes_keep_their_live_effects() {
+    let effects = [
+        drop_shadow(),
+        fx("stylize.feather", serde_json::json!({"radius": 4.0})),
+        fx("stylize.innerGlow", serde_json::json!({"source": "center", "blur": 3.0})),
+        fx("stylize.outerGlow", serde_json::json!({"blur": 9.0, "opacity": 50.0})),
+    ];
+    for effect in effects {
+        let doc = live_art(std::slice::from_ref(&effect));
+        for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
+            let what = format!("{} in the {form} form", effect.id);
+            let (program, back, warnings) = saved_as(&doc, version);
+            assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+            assert_eq!(own_styles(&program), 3, "{what}");
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!(kids.len(), 3, "{what}: {kids:#?}");
+            let ours = doc.layers[0].children().unwrap();
+            for (got, want) in kids.iter().zip(ours) {
+                assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}", got.appearance);
+                let state = |n: &Node| (n.name.clone(), r3(f64::from(n.opacity)), n.blend, n.locked, n.visible);
+                assert_eq!(state(got), state(want), "{what}");
+            }
+            assert_mesh_exact(mesh_of(&kids[0]), mesh_of(&ours[0]), &what);
+            let NodeKind::Blend { children, spec } = &kids[1].kind else { panic!("{what}: {:?}", kids[1].kind) };
+            let NodeKind::Blend { children: keys, spec: want } = &ours[1].kind else { panic!("{what}") };
+            assert!(same_blend_spec(spec, want), "{what}: {spec:#?}");
+            let steps = vectorcraft_doc::blend::blend_expand;
+            assert_same_objects(&steps(children, spec), &steps(keys, want), &what);
+            let NodeKind::Envelope { content, kind, .. } = &kids[2].kind else { panic!("{what}: {:?}", kids[2].kind) };
+            assert!(same_envelope_kind(&live_envelope_kinds()[0].1, kind), "{what}: {kind:?}");
+            assert_eq!(content.len(), 2, "{what}");
+        }
+    }
+}
+
+/// Each kind of envelope written live keeps a drop shadow live, with Edit Contents off and on.
+#[test]
+fn every_kind_of_envelope_keeps_its_live_effects() {
+    use vectorcraft_doc::live::EnvelopeOptions;
+    for (name, kind) in live_envelope_kinds() {
+        for editing in [false, true] {
+            let what = format!("{name}, editing {editing}");
+            let mut doc = Document::new(200.0, 100.0);
+            let n = envelope_node(&mut doc, kind.clone(), 50.0, editing, EnvelopeOptions::NEW);
+            put(&mut doc, with_effects(n, &[drop_shadow()]));
+            let (back, warnings, notes) = envelope_back(&doc);
+            assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+            let NodeKind::Envelope { kind: got, editing: e, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+            assert!(*e == editing && same_envelope_kind(&kind, got), "{what}: {got:?}");
+            assert!(writer::same_appearance(&back.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{what}: {:?}", back.appearance);
+        }
+    }
+}
+
+/// A gradient mesh, a blend and an envelope linked to a graphic style of effects keep the link.
+#[test]
+fn live_art_keeps_its_links_to_graphic_styles_of_effects() {
+    let mut doc = live_art(&[drop_shadow()]);
+    let mut listed = vectorcraft_doc::GraphicStyle::new("Listed", Appearance { effects: vec![drop_shadow()], ..Appearance::default() });
+    listed.id = 40;
+    doc.graphic_styles.push(listed);
+    for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+        let n = doc.node_mut(id).unwrap();
+        (n.opacity, n.blend) = (1.0, BlendMode::Normal);
+        n.extras_mut().graphic_style = Some(40);
+    }
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| w == writer::STYLE_LINKS || NOT_KEPT_LIVE.contains(&w.as_str())), "{warnings:?}");
+    assert_eq!(program.matches("\n1 (Listed) XW\n").count(), 3);
+    let kids = back.layers[0].children().unwrap();
+    assert_eq!(kids.len(), 3, "{kids:#?}");
+    for (n, want) in kids.iter().zip(doc.layers[0].children().unwrap()) {
+        assert_eq!(std::mem::discriminant(&n.kind), std::mem::discriminant(&want.kind), "{:?}: {:?}", n.name, n.kind);
+        let linked = n.extras().graphic_style.and_then(|id| back.graphic_style_by_id(id));
+        assert_eq!(linked.map(|g| g.name.as_str()), Some("Listed"), "{:?}", n.name);
+    }
+}
+
+/// A gradient mesh, a blend or an envelope that fits within the object limit, but not a second time
+/// for its art style, is written live without the style, at every limit between the two.
+#[test]
+fn live_art_whose_art_style_passes_the_object_limit_is_written_without_it() {
+    let (plain_doc, styled_doc) = (live_art(&[]), live_art(&[drop_shadow()]));
+    for at in 0..3 {
+        let only = |doc: &Document| {
+            let mut one = Document::new(200.0, 100.0);
+            put(&mut one, (*doc.layers[0].children().unwrap()[at]).clone());
+            one
+        };
+        let (plain, doc) = (only(&plain_doc), only(&styled_doc));
+        let name = doc.layers[0].children().unwrap()[0].name.clone();
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let (least, most) = (read(&plain), read(&doc));
+        assert!(least < most, "{name:?}: {least} and {most} objects");
+        for max in least..=most {
+            let what = format!("{name:?}, room for {max} of {most}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            assert_eq!(own_styles(&shown(&out.program)), usize::from(max == most), "{what}");
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert_eq!(out.warnings.iter().any(|w| w == warning), max < most, "{what}: {:?}", out.warnings);
+            }
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+            let want = &doc.layers[0].children().unwrap()[0];
+            assert_eq!(std::mem::discriminant(&got.kind), std::mem::discriminant(&want.kind), "{what}: {:?}", got.kind);
+            assert_eq!(got.name, name, "{what}");
+        }
+    }
+}
+
+/// An envelope whose art style is taken out for the object limit gives back the check of the
+/// reader's that it took, and is written live without the style with the last one.
+#[test]
+fn an_envelope_written_without_its_art_style_takes_one_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 0..limit {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let mut n = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        if i + 1 == limit {
+            // Its opacity mask is written last, after the envelope has taken its check.
+            let art = square(&mut doc, Rect::new(20.0, 0.0, 180.0, 100.0), Color::gray(1.0));
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+            n = with_effects(n, &[drop_shadow()]);
+        }
+        put(&mut doc, n);
+    }
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(own_styles(&shown(&whole.program)), 1);
+    let max = crate::import::objects_read(&whole.program).unwrap() - 1;
+    let out = export_within(&doc, &opts(), max).unwrap();
+    assert_eq!(own_styles(&shown(&out.program)), 0);
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+    assert_eq!(shown(&out.program).matches(" /Int (AIDeformStyle) ,\n").count(), limit);
+}
+
+/// A blend whose art style is taken out for the object limit gives back its share of the objects the
+/// reader's blends may lay out: it is written live without the style, though that share again would
+/// pass them.
+#[test]
+fn a_blend_written_without_its_art_style_takes_its_share_once() {
+    let mut doc = Document::new(400.0, 400.0);
+    let mut add = |effects: &[vectorcraft_doc::Effect], y: f64| {
+        let keys = [(20.0, Color::rgb(1.0, 0.0, 0.0)), (120.0, Color::rgb(0.0, 0.0, 1.0)), (220.0, Color::rgb(0.0, 1.0, 0.0))]
+            .map(|(x, c)| key_square(&mut doc, x, y, 10.0, c));
+        let n = blend_of(&mut doc, keys.into(), BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() });
+        put(&mut doc, with_effects(n, effects));
+    };
+    // 2,003 objects each, counted twice: twelve take 48,072 of 50,000.
+    for i in 0..11 {
+        add(&[], f64::from(i) * 25.0);
+    }
+    add(&[drop_shadow()], 300.0);
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(own_styles(&shown(&whole.program)), 1);
+    let max = crate::import::objects_read(&whole.program).unwrap() - 1;
+    let out = export_within(&doc, &opts(), max).unwrap();
+    assert_eq!(own_styles(&shown(&out.program)), 0);
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+}
+
+/// A gradient mesh with a drop shadow in the opacity mask of another keeps its shadow, and so does
+/// the other.
+#[test]
+fn a_shadowed_mesh_in_a_shadowed_meshs_mask_keeps_its_effect() {
+    let mut doc = Document::new(200.0, 100.0);
+    let inner = mesh_node(&mut doc, grid_mesh(Rect::new(20.0, 20.0, 80.0, 80.0), 1, 1, |_, c| Color::gray(0.25 + 0.5 * c as f32)));
+    let mut outer = mesh_node(&mut doc, grid_mesh(Rect::new(10.0, 10.0, 90.0, 90.0), 1, 1, |r, _| Color::rgb(0.5 * r as f32, 0.0, 1.0)));
+    outer.extras_mut().mask = Some(Box::new(OpacityMask::new(with_effects(inner, &[drop_shadow()]), true)));
+    put(&mut doc, with_effects(outer, &[drop_shadow()]));
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{warnings:?}");
+    assert_eq!(own_styles(&program.replace("%_", "")), 2);
+    let want = with_effects(Node::group(vectorcraft_doc::NodeId(0), vec![]), &[drop_shadow()]).appearance;
+    let mut shadowed = 0;
+    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| {
+        shadowed += usize::from(matches!(n.kind, NodeKind::Mesh(_)) && writer::same_appearance(&n.appearance, &want));
+    });
+    assert_eq!(shadowed, 2, "{:#?}", back.layers[0]);
+}
+
+/// A gradient mesh, a blend and an envelope keep the visibility variables they are bound to, with
+/// an art style and without one.
+#[test]
+fn live_art_keeps_its_visibility_variables() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for effects in [vec![], vec![drop_shadow()]] {
+        let mut doc = live_art(&effects);
+        doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+        for id in doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>() {
+            doc.variables.bind(id, "show");
+        }
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        let what = format!("{} effects", effects.len());
+        assert!(!warnings.iter().any(|w| w == writer::BINDINGS), "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program), 3 * effects.len(), "{what}");
+        assert_eq!(bound_objects(&back).len(), 3, "{what}: {:?}", bound_objects(&back));
+        assert_eq!(bound_objects(&back), bound_objects(&doc), "{what}");
+        assert!(back.layers[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Envelope { .. })), "{what}");
+    }
+}
+
+/// An envelope without type that is an asset is still the asset's when it opens live, with an art
+/// style and without one.
+#[test]
+fn an_envelope_stays_its_assets_when_it_opens_live() {
+    for effects in [vec![], vec![drop_shadow()]] {
+        let what = format!("{} effects", effects.len());
+        let mut doc = live_art(&effects);
+        let bent = doc.layers[0].children().unwrap()[2].id;
+        let id = doc.alloc_id().0;
+        doc.assets.push(vectorcraft_doc::ExportAsset { id, name: "Whole".into(), nodes: vec![bent], format_3d: None });
+        let (_, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(!warnings.iter().any(|w| w == writer::ASSETS), "{what}: {warnings:?}");
+        let envelope = &back.layers[0].children().unwrap()[2];
+        assert!(matches!(envelope.kind, NodeKind::Envelope { .. }), "{what}: {:?}", envelope.kind);
+        let [asset] = back.assets.as_slice() else { panic!("{what}: {:?}", back.assets) };
+        assert_eq!(asset.nodes, [envelope.id], "{what}");
+    }
+}
+
+/// A graph with a gradient mesh, a blend or an envelope that has a drop shadow among its axes
+/// stays a graph: the shadow is left out, with the warning.
+#[test]
+fn a_graph_with_shadowed_live_art_stays_a_graph() {
+    // GUARDS: a graph holding an object that is written with an art style is written as plain art.
+    use crate::ai_graph::sample;
+    for at in 0..3 {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let mut n = (*live_art(&[drop_shadow()]).layers[0].children().unwrap()[at]).clone();
+        let what = n.name.clone();
+        n.id = doc.alloc_id();
+        for c in n.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).id = doc.alloc_id();
+        }
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what:?}: {:?}", out.warnings);
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), 1, "{what:?}");
+    }
+}
+
+/// The group `Held`, at 60% in Multiply with `effects`, of [`live_art`]'s gradient mesh, blend and
+/// envelope and an instance of the symbol `Leaf`, `Placed`, cut to a rectangle when `clip`, in a
+/// 200 × 100 document without it.
+fn live_group(effects: &[vectorcraft_doc::Effect], clip: bool) -> (Document, Node) {
+    let mut doc = live_art(&[]);
+    let art = std::mem::take(Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap());
+    two_leaves(&mut doc);
+    let cut = clip.then(|| clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 180.0, 95.0))));
+    let placed = named(instance(&mut doc, "Leaf", Affine::new([1.5, 0.5, -0.5, 1.5, 150.0, 50.0])), "Placed");
+    let members = cut.into_iter().chain(art.iter().map(|n| (**n).clone())).chain([placed]).collect();
+    let held = named(group(&mut doc, members, clip), "Held");
+    (doc, with_effects(see_through(held, 0.6, BlendMode::Multiply), effects))
+}
+
+/// `got`, read back, is `want`, a [`live_group`]: a group with its name, transparency and effects,
+/// whose members are the same kinds with the same settings.
+#[track_caller]
+fn assert_live_group(got: &Node, want: &Node, what: &str) {
+    let state = |n: &Node| (n.name.clone(), r3(f64::from(n.opacity)), n.blend, n.locked, n.visible);
+    assert_eq!(state(got), state(want), "{what}");
+    assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}", got.appearance);
+    let NodeKind::Group { children, clip } = &got.kind else { panic!("{what}: {:?}", got.kind) };
+    let NodeKind::Group { children: ours, clip: cut } = &want.kind else { panic!("{what}: {:?}", want.kind) };
+    assert_eq!((children.len(), clip), (ours.len(), cut), "{what}: {children:#?}");
+    let (members, ours) = (&children[usize::from(*clip)..], &ours[usize::from(*cut)..]);
+    let [sheet, fade, bent, placed] = members else { panic!("{what}: {members:#?}") };
+    for (got, want) in members.iter().zip(ours) {
+        assert_eq!(state(got), state(want), "{what}");
+        assert!(got.appearance.effects.is_empty(), "{what}: {:?}", got.appearance);
+    }
+    assert_mesh_exact(mesh_of(sheet), mesh_of(&ours[0]), what);
+    let NodeKind::Blend { children, spec } = &fade.kind else { panic!("{what}: {:?}", fade.kind) };
+    let NodeKind::Blend { children: keys, spec: want } = &ours[1].kind else { panic!("{what}") };
+    assert!(same_blend_spec(spec, want), "{what}: {spec:#?}");
+    let steps = vectorcraft_doc::blend::blend_expand;
+    assert_same_objects(&steps(children, spec), &steps(keys, want), what);
+    let NodeKind::Envelope { content, kind, .. } = &bent.kind else { panic!("{what}: {:?}", bent.kind) };
+    assert!(same_envelope_kind(&live_envelope_kinds()[0].1, kind), "{what}: {kind:?}");
+    assert_eq!(content.len(), 2, "{what}");
+    let NodeKind::SymbolInstance { symbol, xf } = &placed.kind else { panic!("{what}: {:?}", placed.kind) };
+    assert_eq!(symbol, "Leaf", "{what}");
+    assert_eq!(xf.as_coeffs().map(r3), [1.5, 0.5, -0.5, 1.5, 150.0, 50.0].map(r3), "{what}");
+}
+
+/// A group and a clipping group of a gradient mesh, a blend, an envelope and a symbol instance keep a
+/// drop shadow or a feather live in both versions' forms, and their members come back as they were.
+#[test]
+fn a_group_of_live_art_keeps_its_live_effects() {
+    for clip in [false, true] {
+        for effect in [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0}))] {
+            let (mut doc, held) = live_group(std::slice::from_ref(&effect), clip);
+            put(&mut doc, held.clone());
+            for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
+                let what = format!("{} in the {form} form, clip: {clip}", effect.id);
+                let (program, back, warnings) = saved_as(&doc, version);
+                assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+                assert_eq!(own_styles(&program), 1, "{what}");
+                let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+                assert_live_group(got, &held, &what);
+                assert_eq!(back.symbols.len(), 1, "{what}");
+            }
+        }
+    }
+}
+
+/// A group of groups with live art at the bottom keeps its drop shadow, the art at every level and the
+/// groups between, and is written with a style once.
+#[test]
+fn nested_groups_of_live_art_keep_the_outer_groups_effect() {
+    let (mut doc, held) = live_group(&[], false);
+    let inner = named(group(&mut doc, vec![held.clone()], false), "Inner");
+    let edge = mesh_node(&mut doc, grid_mesh(Rect::new(5.0, 60.0, 25.0, 90.0), 1, 1, |r, _| Color::rgb(0.0, 0.5 * r as f32, 1.0)));
+    let outer = named(group(&mut doc, vec![inner, named(edge, "Edge")], false), "Outer");
+    put(&mut doc, with_effects(outer, &[drop_shadow()]));
+    writer::GROUP_STYLES_TRIED.set(0);
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert_eq!(writer::GROUP_STYLES_TRIED.get(), 1);
+    assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{warnings:?}");
+    assert_eq!(own_styles(&program), 1);
+    let [outer] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers[0]) };
+    assert_eq!(outer.name.as_deref(), Some("Outer"));
+    assert!(writer::same_appearance(&outer.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{:?}", outer.appearance);
+    let [inner, edge] = outer.children().unwrap().as_slice() else { panic!("{outer:#?}") };
+    assert!(matches!(edge.kind, NodeKind::Mesh(_)), "{edge:?}");
+    let [got] = inner.children().unwrap().as_slice() else { panic!("{inner:#?}") };
+    assert_eq!((inner.name.as_deref(), edge.name.as_deref()), (Some("Inner"), Some("Edge")));
+    assert_live_group(got, &held, "in two groups");
+}
+
+/// Of groups in groups around a member written without its live form, the outermost is tried with an
+/// art style where only it has a drop shadow, and the two innermost where each of them does: a group
+/// with a style holds one level of groups with styles of their own, so the art isn't written again at
+/// each level.
+#[test]
+fn nested_groups_of_live_art_try_one_art_style() {
+    for each in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        // An isolated instance is written as its art.
+        let mut n = instance(&mut doc, "Leaf", Affine::translate((50.0, 50.0)));
+        n.isolate = true;
+        for _ in 0..6 {
+            n = group(&mut doc, vec![n], false);
+            if each {
+                n = with_effects(n, &[drop_shadow()]);
+            }
+        }
+        put(&mut doc, with_effects(n, &[drop_shadow()]));
+        writer::GROUP_STYLES_TRIED.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(writer::GROUP_STYLES_TRIED.get(), 1 + usize::from(each), "each: {each}");
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "each: {each}: {:?}", out.warnings);
+        assert_eq!(own_styles(&shown(&out.program)), 0, "each: {each}");
+    }
+}
+
+/// A group with a drop shadow over a symbol instance and a path with two fills, or linked to a graphic
+/// style, keeps the shadow, and the path its fills or its link: the path has an art style of its own in
+/// the group.
+#[test]
+fn members_beside_live_art_keep_their_own_art_styles() {
+    for linked in [false, true] {
+        let what = format!("linked: {linked}");
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        let mut listed = vectorcraft_doc::GraphicStyle::new("Listed", Appearance::basic(solid(LEAF), Paint::None, 0.0));
+        listed.id = 40;
+        doc.graphic_styles.push(listed);
+        let mut edge = square(&mut doc, Rect::new(150.0, 10.0, 160.0, 20.0), LEAF);
+        if linked {
+            edge.extras_mut().graphic_style = Some(40);
+        } else {
+            let full = |c: Color| clear_fill(solid(c), 1.0, BlendMode::Normal);
+            edge.appearance = Appearance { items: vec![full(LEAF), full(Color::rgb(1.0, 0.0, 0.0))], ..Appearance::default() }.into();
+        }
+        let appearance = edge.appearance.clone();
+        let placed = instance(&mut doc, "Leaf", Affine::translate((50.0, 50.0)));
+        let held = group(&mut doc, vec![edge, placed], false);
+        put(&mut doc, with_effects(held, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(!warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        // The group's, and the path's on the group's `%_` lines, which is the listed one where it is linked.
+        assert_eq!((own_styles(&program), own_styles(&program.replace("%_", ""))), (1, 1 + usize::from(!linked)), "{what}");
+        assert_eq!(program.matches("\n%_1 (Listed) XW\n").count(), usize::from(linked), "{what}");
+        let held = &back.layers[0].children().unwrap()[0];
+        assert_eq!(held.appearance.effects.len(), 1, "{what}: {held:#?}");
+        let Some([edge, placed]) = held.children().map(Vec::as_slice) else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert!(writer::same_appearance(&edge.appearance, &appearance), "{what}: {:?}", edge.appearance);
+        assert!(matches!(placed.kind, NodeKind::SymbolInstance { .. }), "{what}: {placed:?}");
+    }
+}
+
+fn feather() -> vectorcraft_doc::Effect {
+    fx("stylize.feather", serde_json::json!({"radius": 4.0}))
+}
+
+/// Type `text` of `kind` in document coordinates.
+fn type_of(doc: &mut Document, text: &str, kind: vectorcraft_doc::TextKind) -> Node {
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style(10.0, Color::BLACK));
+    t.kind = kind;
+    t.xf = Affine::IDENTITY;
+    text_node(doc, t)
+}
+
+/// A 200 × 100 document with the symbol `Leaf`, and members for a group in it: type of each kind, an
+/// embedded image, an image with a Warp, one with a Transform and one with a Warp, each beside a drop
+/// shadow, and an image, a path, a symbol instance, a gradient mesh, type and a group of type, each with
+/// a live effect of its own, and a group of type and an image.
+fn effect_group_members() -> (Document, Vec<(&'static str, Node)>) {
+    use vectorcraft_doc::TextKind;
+    let mut doc = one_swatch_document(200.0, 100.0);
+    two_leaves(&mut doc);
+    let d = &mut doc;
+    let photo = |d: &mut Document, y: f64| image_node(d, ImageBlob::png(rgb_png()), (3, 2), Affine::new([10.0, 0.0, 0.0, 10.0, 20.0, y]), None);
+    let members = vec![
+        ("point type", label(d, 20.0, 40.0, "Point")),
+        ("area type", type_of(d, "Area", TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 10.0, 90.0, 40.0)) })),
+        (
+            "type on a path",
+            type_of(
+                d,
+                "Path",
+                TextKind::OnPath {
+                    path: shapes::line(craft_geom::Point::new(20.0, 60.0), craft_geom::Point::new(120.0, 60.0)),
+                    start: 0.0,
+                    end: None,
+                },
+            ),
+        ),
+        ("an embedded image", photo(d, 10.0)),
+        ("a warped image", warped_photo(d, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))])),
+        ("an image with a shadow", with_effects(photo(d, 60.0), &[drop_shadow()])),
+        ("an image with a shadow and a Transform with copies", {
+            warped_photo(d, vec![drop_shadow(), fx("distort.transform", serde_json::json!({"moveH": 25.0, "copies": 2, "scaleH": 80.0}))])
+        }),
+        ("an image with a Warp and a shadow", warped_photo(d, vec![fx("warp.arc", serde_json::json!({"bend": 40.0})), drop_shadow()])),
+        ("a path with a feather", styled_rect(d, "Soft", Rect::new(100.0, 10.0, 130.0, 40.0), solid(LEAF), Paint::None, vec![feather()])),
+        ("an instance with a shadow", with_effects(instance(d, "Leaf", Affine::translate((150.0, 50.0))), &[drop_shadow()])),
+        ("a mesh with a shadow", {
+            let sheet = mesh_node(d, grid_mesh(Rect::new(140.0, 10.0, 180.0, 40.0), 1, 2, |r, c| Color::rgb(0.5 * r as f32, 0.25 * c as f32, 1.0)));
+            with_effects(sheet, &[drop_shadow()])
+        }),
+        ("type with a shadow", with_effects(label(d, 20.0, 90.0, "Shaded"), &[drop_shadow()])),
+        ("a group of type and an image", {
+            let inner = vec![label(d, 100.0, 90.0, "Inner"), photo(d, 70.0)];
+            group(d, inner, false)
+        }),
+        ("a group of type with a feather", {
+            let inner = vec![label(d, 140.0, 90.0, "Nested"), square(d, Rect::new(150.0, 60.0, 160.0, 70.0), LEAF)];
+            with_effects(group(d, inner, false), &[feather()])
+        }),
+    ];
+    (doc, members)
+}
+
+/// `got`, read back, has the kind, live effects, number of members and type of `want`, and so has each
+/// of its members.
+#[track_caller]
+fn assert_same_art(got: &Node, want: &Node, what: &str) {
+    assert_eq!(std::mem::discriminant(&got.kind), std::mem::discriminant(&want.kind), "{what}: {got:#?}");
+    assert!(writer::same_appearance(&got.appearance, &want.appearance), "{what}: {:?}", got.appearance);
+    assert_eq!((r3(f64::from(got.opacity)), got.blend), (r3(f64::from(want.opacity)), want.blend), "{what}");
+    if let (NodeKind::Text(got), NodeKind::Text(want)) = (&got.kind, &want.kind) {
+        assert_eq!(std::mem::discriminant(&got.kind), std::mem::discriminant(&want.kind), "{what}");
+        assert_eq!(got.plain_text(), want.plain_text(), "{what}");
+    }
+    if let (NodeKind::Group { children: got, clip }, NodeKind::Group { children: want, clip: cut }) = (&got.kind, &want.kind) {
+        assert_eq!((got.len(), clip), (want.len(), cut), "{what}: {got:#?}");
+        // The first object of a clipping group clips, and has no paint of its own.
+        for (got, want) in got.iter().zip(want).skip(usize::from(*cut)) {
+            assert_same_art(got, want, what);
+        }
+    }
+}
+
+/// A group with one or two live effects keeps them, in both versions' forms, whichever member of
+/// [`effect_group_members`] it holds, and the member comes back as the object it is with its own
+/// effects.
+#[test]
+fn a_group_with_effects_keeps_them_around_type_images_and_members_with_effects() {
+    let (doc, members) = effect_group_members();
+    for (member, art) in &members {
+        for effects in [vec![drop_shadow()], vec![feather(), drop_shadow()]] {
+            for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
+                let what = format!("{member} in a group with {} effects in the {form} form", effects.len());
+                let mut doc = doc.clone();
+                let held = with_effects(group(&mut doc, vec![art.clone()], false), &effects);
+                put(&mut doc, held.clone());
+                let (program, back, warnings) = saved_as(&doc, version);
+                for warning in [writer::EFFECTS, writer::TYPE, writer::LIVE] {
+                    assert!(!warnings.iter().any(|w| w == warning), "{what}: {warnings:?}");
+                }
+                assert_eq!(own_styles(&program), 1, "{what}");
+                let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+                assert_same_art(got, &held, &what);
+            }
+        }
+    }
+}
+
+/// A group and a clipping group with a drop shadow over every member of [`effect_group_members`] at
+/// once, in a plain group too, keep the shadow and every member.
+#[test]
+fn a_group_with_an_effect_keeps_it_around_mixed_members() {
+    for (clip, nested) in [(false, false), (true, false), (false, true)] {
+        let what = format!("clip: {clip}, in a group: {nested}");
+        let (mut doc, members) = effect_group_members();
+        let cut = clip.then(|| clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 190.0, 95.0))));
+        let art = cut.into_iter().chain(members.into_iter().map(|(_, n)| n)).collect();
+        let mut held = with_effects(see_through(group(&mut doc, art, clip), 0.6, BlendMode::Multiply), &[drop_shadow()]);
+        if nested {
+            held = group(&mut doc, vec![held], false);
+        }
+        put(&mut doc, held.clone());
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        for warning in [writer::EFFECTS, writer::TYPE, writer::LIVE] {
+            assert!(!warnings.iter().any(|w| w == warning), "{what}: {warnings:?}");
+        }
+        assert_eq!(own_styles(&program), 1, "{what}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert_same_art(got, &held, &what);
+    }
+}
+
+/// A linked image in a group with an effect, in a group with an effect of its own, stays linked.
+#[test]
+fn a_linked_image_two_groups_with_effects_deep_stays_linked() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/ramp.png"));
+    let photo = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), link);
+    let inner = with_effects(group(&mut doc, vec![photo], false), &[feather()]);
+    let held = with_effects(group(&mut doc, vec![inner], false), &[drop_shadow()]);
+    put(&mut doc, held.clone());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    for warning in [writer::EFFECTS, writer::LINKS_EMBEDDED] {
+        assert!(!out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    let back = read_back(&doc);
+    let got = &back.layers[0].children().unwrap()[0];
+    assert_same_art(got, &held, "two groups");
+    let NodeKind::Image(im) = &got.children().unwrap()[0].children().unwrap()[0].kind else { panic!("{got:#?}") };
+    assert!(im.link.is_some());
+}
+
+/// Two frames of area type, threaded.
+fn threaded_frames(doc: &mut Document) -> [Node; 2] {
+    let frame = |x: f64| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(x, 10.0, x + 80.0, 40.0)) };
+    let first = type_of(doc, "A story in two frames", frame(10.0));
+    let mut second = type_of(doc, "A story in two frames", frame(110.0));
+    let NodeKind::Text(t) = &mut second.kind else { panic!("type") };
+    t.runs[0].text.clear();
+    doc.text_threads.push(vec![first.id, second.id]);
+    [first, second]
+}
+
+/// A group with an effect over both frames of a thread keeps the effect and the thread. Over one of
+/// them it loses the effect, with the warning, and both frames stay threaded type.
+#[test]
+fn a_group_with_an_effect_holds_whole_threads() {
+    for whole in [true, false] {
+        let what = format!("whole: {whole}");
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let [first, second] = threaded_frames(&mut doc);
+        let members = if whole {
+            vec![first, second]
+        } else {
+            put(&mut doc, first);
+            vec![second]
+        };
+        let held = group(&mut doc, members, false);
+        put(&mut doc, with_effects(held, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !whole, "{what}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program), usize::from(whole), "{what}");
+        let top = back.layers[0].children().unwrap();
+        assert_eq!(type_in(top).len(), 2, "{what}: {top:#?}");
+        assert_eq!(back.text_threads.iter().map(Vec::len).collect::<Vec<_>>(), [2], "{what}");
+        assert_eq!(top.iter().any(|n| n.appearance.effects.len() == 1), whole, "{what}: {top:#?}");
+    }
+}
+
+/// A group with an effect over both frames of a thread, one of them with an effect or a hidden fill of
+/// its own, loses its effect with the warning. The thread stays type, and that frame keeps its own
+/// appearance.
+#[test]
+fn a_group_over_a_thread_with_a_frame_of_its_own_appearance_keeps_that_appearance() {
+    let shadow = Appearance { effects: vec![drop_shadow()], ..Appearance::default() };
+    let fill = FillLayer { visible: false, ..FillLayer::new(solid(SKY)) };
+    let hidden = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+    for (what, own) in [("a shadow", shadow), ("a hidden fill", hidden)] {
+        for styled in [0, 1] {
+            let what = format!("{what} on frame {styled}");
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut frames = threaded_frames(&mut doc).to_vec();
+            frames[styled].appearance = own.clone().into();
+            let held = group(&mut doc, frames, false);
+            put(&mut doc, with_effects(held, &[drop_shadow()]));
+            let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+            assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert!(!warnings.iter().any(|w| w == writer::TYPE), "{what}: {warnings:?}");
+            assert_eq!(program.matches("/AI11Text :").count(), 2, "{what}: {program}");
+            let [thread] = back.text_threads.as_slice() else { panic!("{what}: {:?}", back.text_threads) };
+            for (i, id) in thread.iter().enumerate() {
+                let got = &back.node(*id).unwrap().appearance;
+                let want = if i == styled { own.clone() } else { Appearance::default() };
+                assert!(writer::same_appearance(got, &want), "{what}, frame {i}: {got:?}");
+            }
+        }
+    }
+}
+
+/// A group with an effect over a member that can't be written with it, and in an opacity mask over
+/// type, is written without the effect, with the warning, and with its other art as it is: a repeat,
+/// an image with a random Transform, one with a blur and a drop shadow, a path whose fill has an effect,
+/// and type the text document can't hold.
+#[test]
+fn a_group_with_an_effect_over_other_members_loses_it_with_the_warning() {
+    type Make = fn(&mut Document) -> Node;
+    let cases: [(&str, Make); 5] = [
+        ("a repeat", |d| {
+            let a = Arc::new(square(d, Rect::new(10.0, 10.0, 20.0, 20.0), LEAF));
+            Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![a], 8.0, 12.0)))
+        }),
+        // GUARDS: the group kept its effect and the image was written moved, its Transform gone.
+        ("an image with a random Transform", |d| warped_photo(d, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0, "random": true}))])),
+        ("an image with a blur and a shadow", |d| {
+            let photo = image_node(d, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), None);
+            with_effects(photo, &[fx("blur.gaussian", serde_json::json!({"radius": 2.0})), drop_shadow()])
+        }),
+        ("a path whose fill has an effect", |d| {
+            let mut n = square(d, Rect::new(10.0, 10.0, 40.0, 40.0), LEAF);
+            let fill = FillLayer { effects: vec![feather()], ..FillLayer::new(solid(LEAF)) };
+            n.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() }.into();
+            n
+        }),
+        ("mirrored type", |d| {
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
+            t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
+            text_node(d, t)
+        }),
+    ];
+    for (what, make) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let members = vec![label(&mut doc, 100.0, 80.0, "Beside"), make(&mut doc)];
+        let held = group(&mut doc, members, false);
+        put(&mut doc, with_effects(held, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program), 0, "{what}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        let kids = got.children().unwrap();
+        assert!(got.appearance.effects.is_empty() && kids.len() >= 2, "{what}: {got:#?}");
+        // The type beside it is type, its story written once.
+        assert!(type_in(kids).contains(&("Beside".to_string(), true)), "{what}: {got:#?}");
+        assert_eq!(program.matches("/AI11Text :").count(), 1, "{what}");
+    }
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let word = label(&mut doc, 20.0, 40.0, "Mask");
+    let art = group(&mut doc, vec![word], false);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 100.0), LEAF);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(with_effects(art, &[drop_shadow()]), false)));
+    put(&mut doc, masked);
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+    assert_eq!(own_styles(&program.replace("%_", "")), 0);
+    // The mask's type is type without the group's effect.
+    let masks = type_in_masks(&back.layers[0]);
+    assert_eq!(masks.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>(), ["Mask"]);
+}
+
+/// Of three groups in one another, each with a drop shadow, the two inner ones keep theirs and the
+/// outermost is written without it, with the warning.
+#[test]
+fn groups_with_effects_nest_one_deep() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let mut n = label(&mut doc, 20.0, 40.0, "Deep");
+    for _ in 0..3 {
+        n = with_effects(group(&mut doc, vec![n], false), &[drop_shadow()]);
+    }
+    put(&mut doc, n.clone());
+    let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+    assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{warnings:?}");
+    assert_eq!((own_styles(&program), own_styles(&program.replace("%_", ""))), (1, 2));
+    let got = &back.layers[0].children().unwrap()[0];
+    assert!(got.appearance.effects.is_empty(), "{got:#?}");
+    assert_same_art(&got.children().unwrap()[0], &n.children().unwrap()[0], "the two inner groups");
+}
+
+/// A group with a drop shadow over type, an image and a feathered path that fits within the object
+/// limit, but not with its art style, is written without the style and with its members as they are, at
+/// every limit between the two, with the type's story written once.
+#[test]
+fn a_group_of_type_whose_art_style_passes_the_object_limit_keeps_its_members() {
+    let build = |effects: &[vectorcraft_doc::Effect]| {
+        let (mut doc, members) = effect_group_members();
+        // The definition of a symbol that no object uses takes room after the group.
+        doc.symbols.clear();
+        let art = members.into_iter().filter(|(k, _)| matches!(*k, "point type" | "an embedded image" | "a path with a feather")).map(|(_, n)| n);
+        let art = art.collect();
+        let held = with_effects(group(&mut doc, art, false), effects);
+        put(&mut doc, held.clone());
+        (doc, held)
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let ((plain, held), (doc, shadowed)) = (build(&[]), build(&[drop_shadow()]));
+    let (least, most) = (read(&plain), read(&doc));
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let what = format!("room for {max} of {most}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let whole = max == most;
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !whole, "{what}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("/AI11Text :").count(), 1, "{what}");
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert_same_art(got, if whole { &shadowed } else { &held }, &what);
+    }
+}
+
+/// A group linked to a graphic style of opacity alone, in a group with a drop shadow or one linked to
+/// the style as well: at every object limit with room for the inner group's style, the outer one keeps
+/// its shadow or one of them its link, also where the inner one was first tried in the outer one.
+#[test]
+fn a_linked_group_in_a_group_without_room_for_its_effect_keeps_its_link() {
+    let build = |effects: &[vectorcraft_doc::Effect]| {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut faded = vectorcraft_doc::GraphicStyle::new("Faded", Appearance::default());
+        (faded.id, faded.opacity) = (40, 0.5);
+        doc.graphic_styles.push(faded);
+        let squares = (0..3).map(|i| square(&mut doc, Rect::new(20.0 * f64::from(i), 10.0, 20.0 * f64::from(i) + 10.0, 20.0), LEAF)).collect();
+        let mut inner = see_through(group(&mut doc, squares, false), 0.5, BlendMode::Normal);
+        inner.extras_mut().graphic_style = Some(40);
+        let held = with_effects(group(&mut doc, vec![inner], false), effects);
+        put(&mut doc, held);
+        doc
+    };
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let links = |program: &str| program.matches("1 (Faded) XW\n").count();
+    let (plain, doc) = (build(&[]), build(&[drop_shadow()]));
+    let (least, most) = (read(&plain), read(&doc));
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let program = shown(&export_within(&doc, &opts(), max).unwrap().program);
+        let (shadow, link) = (own_styles(&program), links(&program));
+        assert!(shadow == 1 || link == 1, "room for {max} of {most}: {program}");
+        if max == most {
+            assert_eq!((shadow, link), (1, 1));
+        }
+    }
+    // Around it, a group linked to the style, without effects.
+    let mut linked = plain.clone();
+    let outer = linked.layers[0].children().unwrap()[0].id;
+    let outer = linked.node_mut(outer).unwrap();
+    outer.opacity = 0.5;
+    outer.extras_mut().graphic_style = Some(40);
+    let most = read(&linked);
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let program = shown(&export_within(&linked, &opts(), max).unwrap().program);
+        let link = links(&program);
+        assert!(link >= 1, "room for {max} of {most}: {program}");
+        if max == most {
+            assert_eq!(link, 2);
+        }
+    }
+}
+
+/// A graph with type among its axes and a drop shadow stays a graph, and so does one in a group with a
+/// drop shadow: the shadow is left out, with the warning.
+#[test]
+fn a_shadowed_graph_and_a_graph_in_a_shadowed_group_stay_graphs() {
+    use crate::ai_graph::sample;
+    for grouped in [false, true] {
+        let what = format!("in a group: {grouped}");
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let graph = &doc.layers[0].children().unwrap()[0];
+        let (id, axes) = (graph.id, graph.children().unwrap()[0].id);
+        let tick = label(&mut doc, 150.0, 200.0, "Q");
+        doc.insert(Some(axes), usize::MAX, tick).unwrap();
+        if grouped {
+            let graph = doc.remove(id).unwrap();
+            let title = label(&mut doc, 150.0, 280.0, "Title");
+            let held = group(&mut doc, vec![Arc::unwrap_or_clone(graph), title], false);
+            put(&mut doc, with_effects(held, &[drop_shadow()]));
+        } else {
+            doc.node_mut(id).unwrap().appearance.effects = vec![drop_shadow()];
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {:?}", out.warnings);
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), 1, "{what}");
+    }
+}
+
+/// A group of live art that fits within the object limit, but not a second time for its art style, is
+/// written without the style and with its members live, at every limit between the two.
+#[test]
+fn a_group_of_live_art_whose_art_style_passes_the_object_limit_keeps_its_members_live() {
+    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+    let (mut plain, held) = live_group(&[], false);
+    put(&mut plain, held.clone());
+    let (mut doc, shadowed) = live_group(&[drop_shadow()], false);
+    put(&mut doc, shadowed.clone());
+    let (least, most) = (read(&plain), read(&doc));
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let what = format!("room for {max} of {most}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert_eq!(own_styles(&shown(&out.program)), usize::from(max == most), "{what}");
+        for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+            assert_eq!(out.warnings.iter().any(|w| w == warning), max < most, "{what}: {:?}", out.warnings);
+        }
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert_live_group(got, if max == most { &shadowed } else { &held }, &what);
+    }
+}
+
+/// A group whose art style is taken out for the object limit gives back the check of the reader's that
+/// its envelope took and the share its blend took of the objects blends may lay out: both are written
+/// live without the style, though neither would have room a second time.
+#[test]
+fn a_group_written_without_its_art_style_takes_its_members_shares_once() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let limit = crate::import::ENVELOPE_CHECKS;
+    let mut doc = Document::new(400.0, 400.0);
+    let bent = |doc: &mut Document| {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        envelope_node(doc, EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }, 50.0, false, EnvelopeOptions::NEW)
+    };
+    let fade = |doc: &mut Document, y: f64| {
+        let keys = [(20.0, Color::rgb(1.0, 0.0, 0.0)), (120.0, Color::rgb(0.0, 0.0, 1.0)), (220.0, Color::rgb(0.0, 1.0, 0.0))]
+            .map(|(x, c)| key_square(doc, x, y, 10.0, c));
+        blend_of(doc, keys.into(), BlendSpec { spacing: BlendSpacing::Steps(1000), ..BlendSpec::default() })
+    };
+    for _ in 1..limit {
+        let n = bent(&mut doc);
+        put(&mut doc, n);
+    }
+    // 2,003 objects each, counted twice: twelve take 48,072 of 50,000.
+    for i in 0..11 {
+        let n = fade(&mut doc, f64::from(i) * 25.0);
+        put(&mut doc, n);
+    }
+    // The square is written last, after both have taken their shares.
+    let members = vec![bent(&mut doc), fade(&mut doc, 300.0), square(&mut doc, Rect::new(10.0, 350.0, 30.0, 370.0), LEAF)];
+    let held = group(&mut doc, members, false);
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(own_styles(&shown(&whole.program)), 1, "{:?}", whole.warnings);
+    let max = crate::import::objects_read(&whole.program).unwrap() - 1;
+    let out = export_within(&doc, &opts(), max).unwrap();
+    let p = shown(&out.program);
+    assert_eq!(own_styles(&p), 0);
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::BLENDS), "{:?}", out.warnings);
+    assert_eq!(p.matches(" /Int (AIDeformStyle) ,\n").count(), limit);
+}
+
+/// In an opacity mask's art, a group of a gradient mesh and a symbol instance keeps its drop shadow. One
+/// that holds a blend or an envelope, which are written as their art there, is a group without it, with
+/// the warning.
+#[test]
+fn a_group_of_live_art_in_an_opacity_mask_keeps_its_effect_when_its_members_are_live_there() {
+    // The members of a [`live_group`] kept: the mesh, the blend, the envelope and the instance.
+    for (kept, live) in [(vec![0, 3], true), (vec![0, 1], false), (vec![2, 3], false)] {
+        let what = format!("members {kept:?}");
+        let (mut doc, mut held) = live_group(&[drop_shadow()], false);
+        let all = std::mem::take(held.children_mut().unwrap());
+        *held.children_mut().unwrap() = kept.iter().map(|i| all[*i].clone()).collect();
+        (held.opacity, held.blend) = (1.0, BlendMode::Normal);
+        let appearance = held.appearance.clone();
+        let mut n = square(&mut doc, Rect::new(0.0, 0.0, 190.0, 95.0), LEAF);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(held, true)));
+        put(&mut doc, n);
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert_eq!(warnings.iter().any(|w| w == writer::EFFECTS), !live, "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program.replace("%_", "")), usize::from(live), "{what}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        let Some(mask) = &got.extras().mask else { panic!("{what}: {got:#?}") };
+        let NodeKind::Group { children, clip: false } = &mask.art.kind else { panic!("{what}: {:#?}", mask.art) };
+        assert_eq!((mask.art.name.as_deref(), children.len()), (Some("Held"), 2), "{what}: {children:#?}");
+        assert_eq!(writer::same_appearance(&mask.art.appearance, &appearance), live, "{what}: {:?}", mask.art.appearance);
+        if live {
+            assert!(matches!(children[0].kind, NodeKind::Mesh(_)), "{what}: {children:#?}");
+            assert!(matches!(children[1].kind, NodeKind::SymbolInstance { .. }), "{what}: {children:#?}");
+        }
+    }
+}
+
+/// A graph with a group of live art that has a drop shadow among its axes stays a graph: the shadow is
+/// left out, with the warning.
+#[test]
+fn a_graph_with_a_shadowed_group_of_live_art_stays_a_graph() {
+    use crate::ai_graph::sample;
+    for at in 0..4 {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        two_leaves(&mut doc);
+        let mut member = (*live_group(&[], false).1.children().unwrap()[at]).clone();
+        let what = member.name.clone();
+        member.id = doc.alloc_id();
+        for c in member.children_mut().into_iter().flatten() {
+            Arc::make_mut(c).id = doc.alloc_id();
+        }
+        let held = group(&mut doc, vec![member], false);
+        let axes = doc.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+        doc.insert(Some(axes), usize::MAX, with_effects(held, &[drop_shadow()])).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{what:?}: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{what:?}: {:?}", out.warnings);
+        assert_eq!(sample::graphs(&read_back(&doc)).len(), 1, "{what:?}");
+    }
+}
+
+/// Round Corners changes the outlines of a group's members: the group keeps it live over an instance
+/// whose symbol's art is written as it is, and not over a gradient mesh, a blend, an envelope, an
+/// instance whose art has a stroke written as its outline or one whose art a group clips, which is
+/// written cut.
+#[test]
+fn a_group_of_instances_keeps_a_geometry_effect() {
+    use vectorcraft_doc::StrokeAlign;
+    let rounded = fx("stylize.roundCorners", serde_json::json!({"radius": 2.0}));
+    for at in 0..6 {
+        let (mut doc, mut held) = live_group(std::slice::from_ref(&rounded), false);
+        let all = std::mem::take(held.children_mut().unwrap());
+        let member = if at < 4 {
+            all[at].clone()
+        } else if at == 5 {
+            let [clip, shown] = [Rect::new(0.0, 0.0, 20.0, 20.0), Rect::new(10.0, 10.0, 30.0, 30.0)].map(|r| square(&mut doc, r, LEAF));
+            let clip = group(&mut doc, vec![clip], false);
+            let art = group(&mut doc, vec![clip, shown], true);
+            doc.symbols.push(Symbol { dynamic: false, name: "Cut".into(), art: Arc::new(art) });
+            Arc::new(named(instance(&mut doc, "Cut", Affine::translate((20.0, 20.0))), "Cut"))
+        } else {
+            let mut art = square(&mut doc, Rect::new(0.0, 0.0, 30.0, 30.0), LEAF);
+            art.appearance = Appearance::basic(solid(LEAF), black_fill(), 6.0).into();
+            art.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+            doc.symbols.push(Symbol { dynamic: false, name: "Edged".into(), art: Arc::new(art) });
+            Arc::new(named(instance(&mut doc, "Edged", Affine::translate((20.0, 20.0))), "Edged"))
+        };
+        let what = member.name.clone();
+        *held.children_mut().unwrap() = vec![member];
+        let appearance = held.appearance.clone();
+        put(&mut doc, held);
+        let (program, back, _) = saved_as(&doc, AiVersion::default());
+        assert_eq!(own_styles(&program), usize::from(at == 3), "{what:?}");
+        if at == 3 {
+            let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{:#?}", back.layers[0]) };
+            assert!(writer::same_appearance(&got.appearance, &appearance), "{:?}", got.appearance);
+            let Some([leaf]) = got.children().map(Vec::as_slice) else { panic!("{got:#?}") };
+            assert!(matches!(&leaf.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Leaf"), "{leaf:?}");
+        }
+    }
+}
+
+/// A group with a drop shadow over a member that an art style's group can't hold is written without the
+/// shadow, with the warning, and with its members: an isolated instance, a blend with easing, a blend
+/// with an opacity mask and an envelope of mirrored type, which are written as their art, and an
+/// instance in a symbol's art.
+#[test]
+fn a_group_holding_art_not_written_live_loses_its_effect() {
+    type Make = fn(&mut Document) -> Node;
+    let cases: [(&str, Make); 5] = [
+        ("isolated instance", |doc| {
+            let mut n = instance(doc, "Leaf", Affine::translate((50.0, 50.0)));
+            n.isolate = true;
+            n
+        }),
+        ("blend with easing", |doc| {
+            let keys = [10.0, 30.0].map(|x| key_square(doc, x, 10.0, 2.0, LEAF));
+            let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+            blend_of(doc, keys.into(), BlendSpec { spacing: BlendSpacing::Distance(10.0), ease, ..BlendSpec::default() })
+        }),
+        ("masked blend", |doc| {
+            let keys = [10.0, 30.0].map(|x| key_square(doc, x, 10.0, 2.0, LEAF));
+            let mut n = blend_of(doc, keys.into(), BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+            let art = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::gray(1.0));
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            n
+        }),
+        ("envelope of mirrored type", |doc| {
+            let envelope = typed_envelope_node(doc, live_envelope_kinds()[0].1.clone(), false);
+            with_mirrored_type(doc, envelope)
+        }),
+        ("instance in a symbol", |doc| instance(doc, "Leaf", Affine::translate((50.0, 50.0)))),
+    ];
+    for (what, make) in cases {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        let edge = square(&mut doc, Rect::new(150.0, 10.0, 160.0, 20.0), LEAF);
+        let n = make(&mut doc);
+        let mut held = with_effects(named(group(&mut doc, vec![edge, n], false), "Held"), &[drop_shadow()]);
+        let nested = what == "instance in a symbol";
+        if nested {
+            doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(held) });
+            held = instance(&mut doc, "Outer", Affine::IDENTITY);
+        }
+        put(&mut doc, held);
+        for version in [AiVersion::default(), AiVersion::V14] {
+            let (program, back, warnings) = saved_as(&doc, version);
+            assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+            assert_eq!(own_styles(&program), 0, "{what}");
+            if !nested {
+                let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+                let kids = got.children().unwrap();
+                assert_eq!((got.name.as_deref(), kids.len()), (Some("Held"), 2), "{what}: {got:#?}");
+                assert!(!program.contains("AIDeformOptionsKey"), "{what}");
+                assert!(type_in(kids).is_empty(), "{what}: {got:#?}");
+            }
+        }
+    }
+}
+
+/// A blend whose key objects are type stays live, with its type, without a drop shadow of its own or of
+/// the group that holds it, which is left out with the warning.
+#[test]
+fn a_shadowed_blend_of_type_stays_live_without_its_effect() {
+    for grouped in [false, true] {
+        let what = format!("in a group: {grouped}");
+        let mut doc = one_swatch_document(400.0, 200.0);
+        let keys = [(20.0, 60.0, 24.0), (200.0, 120.0, 36.0)].map(|(x, y, size)| {
+            type_key(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(x, y), "Word", style(size, Color::BLACK)))
+        });
+        let mut n = blend_of(&mut doc, keys.into(), BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+        if grouped {
+            let beside = square(&mut doc, Rect::new(300.0, 10.0, 320.0, 30.0), LEAF);
+            n = group(&mut doc, vec![beside, n], false);
+        }
+        put(&mut doc, with_effects(n, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, AiVersion::default());
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::BLENDS || w == writer::TYPE), "{what}: {warnings:?}");
+        assert_eq!(own_styles(&program), 0, "{what}");
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{what}: {:#?}", back.layers[0]) };
+        assert!(got.appearance.effects.is_empty(), "{what}: {got:#?}");
+        let blend = if grouped { got.children().and_then(|c| c.last()) } else { Some(got) };
+        let Some(NodeKind::Blend { children, .. }) = blend.map(|n| &n.kind) else { panic!("{what}: {got:#?}") };
+        assert_eq!(type_in(children), [("Word".to_string(), true), ("Word".to_string(), true)], "{what}");
+    }
+}
+
 /// In a document with only a new document's graphic styles, an object linked to one of them keeps
 /// its link: the panel's styles are written.
 #[test]
@@ -17989,9 +19925,10 @@ fn a_compound_path_keeps_its_style() {
     assert!(back.layers[0].children().unwrap().iter().all(|n| matches!(n.kind, NodeKind::Compound { .. })));
 }
 
-/// A group holding an image is written as its drawn look: the image stays a placed file, once.
+/// A group with a drop shadow over a linked image keeps the shadow: its image, on `%_` lines, stays a
+/// placed file.
 #[test]
-fn a_group_holding_an_image_is_written_as_its_drawn_look() {
+fn a_group_holding_a_linked_image_keeps_its_effect() {
     let mut doc = Document::new(200.0, 100.0);
     let link = Some(vectorcraft_doc::LinkInfo::new("/tmp/ramp.png"));
     let im = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::scale(10.0), link);
@@ -17999,14 +19936,40 @@ fn a_group_holding_an_image_is_written_as_its_drawn_look() {
     g.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
     put(&mut doc, g);
     let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
-    assert!(!out.warnings.iter().any(|w| w == writer::LINKS_EMBEDDED), "{:?}", out.warnings);
-    assert!(!shown(&out.program).contains("(Anon 1)"));
+    for warning in [writer::EFFECTS, writer::LINKS_EMBEDDED] {
+        assert!(!out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    assert_eq!(own_styles(&shown(&out.program)), 1);
     let back = read_back(&doc);
     let g = &back.layers[0].children().unwrap()[0];
-    let member = g.children().map_or(g, |c| &c[0]);
+    assert_eq!(g.appearance.effects.len(), 1, "{g:#?}");
+    let [member] = g.children().unwrap().as_slice() else { panic!("{g:#?}") };
     let NodeKind::Image(im) = &member.kind else { panic!("{member:?}") };
     assert!(im.link.is_some());
+}
+
+/// A group with a drop shadow holds its image twice, in its drawn look and as itself. Where the limit
+/// on image data has room for one copy only, the group is written without the shadow, with the warning
+/// about effects and not the one about copies left out, and with its image once.
+#[test]
+fn a_shadowed_group_whose_image_fits_once_loses_its_effect_and_not_the_image() {
+    let mut doc = Document::new(200.0, 100.0);
+    // 48 bytes of samples after a line end.
+    let im = image_node(&mut doc, ImageBlob::png(seeded_png(1, (4, 4))), (4, 4), Affine::scale(10.0), None);
+    let g = with_effects(group(&mut doc, vec![im], false), &[drop_shadow()]);
+    put(&mut doc, g);
+    for (limit, copies) in [(2 * 50, 2), (2 * 50 - 1, 1)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let (out, back) = (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc));
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginRaster").count(), copies, "{limit}");
+        assert!(!out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{limit}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), copies == 1, "{limit}: {:?}", out.warnings);
+        let g = &back.layers[0].children().unwrap()[0];
+        assert_eq!(g.appearance.effects.len(), copies - 1, "{limit}: {g:?}");
+        let [member] = g.children().unwrap().as_slice() else { panic!("{limit}: {g:#?}") };
+        assert!(matches!(member.kind, NodeKind::Image(_)), "{limit}: {member:?}");
+    }
 }
 
 /// A link to a graphic style that isn't written warns; one that is written doesn't.
@@ -18051,7 +20014,7 @@ fn a_link_left_out_warns() {
         assert_eq!(linked.map(|style| style.name.as_str()), kept.then_some("Layered"), "{rule:?}");
         assert!(back.graphic_style("Layered").is_some());
     }
-    // An image, a symbol instance and a knockout shape are never written with a style.
+    // A symbol instance isn't written with a style that has a fill, nor a knockout shape with any.
     let (warned, _) = warns(&|doc, _| {
         let art = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
         doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
@@ -18071,17 +20034,18 @@ fn a_link_left_out_warns() {
     });
     assert!(warned);
     // A group with an effect and a member linked to a style: the group keeps its effect, and the
-    // member's link is left out.
+    // member its link.
     let (warned, back) = warns(&|doc, _| {
-        let member = linked(plain_rect(doc, "Member", vec![]), 8);
+        let member = linked(square(doc, Rect::new(10.0, 10.0, 50.0, 40.0), Color::BLACK), 8);
         let mut g = group(doc, vec![member], false);
         g.appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
         g
     });
-    assert!(warned);
+    assert!(!warned);
     let g = &back.layers[0].children().unwrap()[0];
     assert_eq!(g.appearance.effects.len(), 1, "{g:?}");
-    assert_eq!(g.children().unwrap()[0].extras().graphic_style, None);
+    let link = g.children().unwrap()[0].extras().graphic_style.and_then(|id| back.graphic_style_by_id(id));
+    assert_eq!(link.map(|style| style.name.as_str()), Some("Plain"));
     // A group whose link isn't written: its member keeps its own.
     let (warned, back) = warns(&|doc, id| {
         let plain = doc.graphic_style_by_id(id + 1).unwrap().appearance.clone();
@@ -18884,6 +20848,34 @@ fn the_pieces_of_a_warped_image_are_written_as_the_parts_they_show() {
         8.0,
     );
     assert!((st.bad_pixels as f64) < 0.005 * st.pixels as f64, "{} of {} pixels differ", st.bad_pixels, st.pixels);
+}
+
+/// The pieces of a warped image in a group with a drop shadow are written as the parts they show in the
+/// group's drawn look and in the image's own, which is on the group's copy's lines: the file holds the
+/// image whole twice, in the group's look and as the image itself. It reads back as the group with its
+/// shadow and the image with its Warp.
+#[test]
+fn the_pieces_of_a_warped_image_in_a_shadowed_group_are_written_as_the_parts_they_show() {
+    let doc = photo_doc(|d| {
+        let mut photo = speckled_photo(d);
+        photo.appearance = Appearance { effects: vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))], ..Appearance::default() }.into();
+        with_effects(group(d, vec![photo], false), &[drop_shadow()])
+    });
+    let program = export_ai_editing(&doc, &opts()).unwrap().program;
+    let text = String::from_utf8_lossy(&program);
+    let sizes = |start: &str| -> Vec<usize> { text.lines().filter_map(|l| l.strip_prefix(start)).map(|n| n.trim().parse().unwrap()).collect() };
+    let (look, copy) = (sizes("%%BeginData: "), sizes("%_%%BeginData: "));
+    assert!(look.len() > 1, "{look:?}");
+    assert_eq!(copy.len(), look.len() + 1, "the pieces again and the image itself: {copy:?}");
+    assert!(copy.contains(&SPECKLED_WHOLE), "the image itself is whole: {copy:?}");
+    let total: usize = look.iter().chain(&copy).sum();
+    assert!(total < 20 * SPECKLED_WHOLE, "{total} bytes of samples for an image of {SPECKLED_WHOLE}");
+    let back = read_back(&doc);
+    let held = &back.layers[0].children().unwrap()[0];
+    assert_eq!(held.appearance.effects.len(), 1, "{held:?}");
+    let photo = &held.children().unwrap()[0];
+    assert!(matches!(photo.kind, NodeKind::Image(_)), "{photo:?}");
+    assert_eq!(photo.appearance.effects.first().map(|e| e.id.as_str()), Some("warp.arc"), "{photo:?}");
 }
 
 /// The pieces of a warped image that Preserve Shape Using Transparency cuts with opacity masks that
@@ -20997,6 +22989,26 @@ fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() 
     }
 }
 
+/// Objects whose Transform makes copies keep their link in two groups with effects that are both
+/// written without them, as the inner one holds type that the text document can't hold: each object
+/// is looked at for the outer group, for the inner one and alone.
+#[test]
+fn objects_with_copies_in_two_groups_written_without_their_effects_keep_their_link() {
+    let count = 180;
+    let mut doc = repeated_squares(0);
+    let linked = repeated_squares(1).layers[0].children().unwrap()[0].clone();
+    let mut members: Vec<Node> = (0..count).map(|_| Node { id: doc.alloc_id(), ..(*linked).clone() }).collect();
+    let mut mirrored = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
+    mirrored.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
+    members.push(text_node(&mut doc, mirrored));
+    let inner = group(&mut doc, members, false);
+    let outer = group(&mut doc, vec![with_effects(inner, &[drop_shadow()])], false);
+    put(&mut doc, with_effects(outer, &[drop_shadow()]));
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
+    assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), count);
+}
+
 /// An object whose last copy lies under the rest of it opens as its drawn look, so it is written as
 /// that look, with the warning about links left out, and takes none of the reader's checks.
 #[test]
@@ -21263,28 +23275,35 @@ fn a_styled_group_keeps_its_style_without_room_for_a_pattern() {
     }
 }
 
-/// An object in the opacity mask of a styled group's member keeps its own style when the group is
-/// written without its style and there is room for the object's.
+/// An object in the opacity mask of a styled group's member, a path or a symbol instance, keeps its
+/// own style when the group is written without its style and there is room for the object's.
 #[test]
 fn mask_art_keeps_its_style_when_the_group_around_it_is_cut() {
-    let make = |effects: Vec<vectorcraft_doc::Effect>| {
-        let mut doc = one_swatch_document(200.0, 100.0);
-        let mut art = square(&mut doc, Rect::new(20.0, 20.0, 40.0, 40.0), Color::WHITE);
-        art.appearance.effects = vec![drop_shadow()];
-        let member = masked_square(&mut doc, art);
-        let mut g = group(&mut doc, vec![member], false);
-        g.appearance.effects = effects;
-        put(&mut doc, g);
-        doc
-    };
-    let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
-    let doc = make(vec![drop_shadow()]);
-    let (bare, all) = (read(&make(vec![])), read(&doc));
-    assert!(bare < all, "{bare} {all}");
-    for max in bare..all {
-        let out = export_within(&doc, &opts(), max).unwrap();
-        let (text, styled) = with_a_style(&out.program);
-        assert!(styled, "room for {max} of {all}: {text}");
+    for placed in [false, true] {
+        let make = |effects: Vec<vectorcraft_doc::Effect>| {
+            let mut doc = one_swatch_document(200.0, 100.0);
+            let mut art = if placed {
+                two_leaves(&mut doc);
+                instance(&mut doc, "Leaf", Affine::translate((30.0, 30.0)))
+            } else {
+                square(&mut doc, Rect::new(20.0, 20.0, 40.0, 40.0), Color::WHITE)
+            };
+            art.appearance.effects = vec![drop_shadow()];
+            let member = masked_square(&mut doc, art);
+            let mut g = group(&mut doc, vec![member], false);
+            g.appearance.effects = effects;
+            put(&mut doc, g);
+            doc
+        };
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let doc = make(vec![drop_shadow()]);
+        let (bare, all) = (read(&make(vec![])), read(&doc));
+        assert!(bare < all, "{bare} {all}");
+        for max in bare..all {
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let (text, styled) = with_a_style(&out.program);
+            assert!(styled, "instance: {placed}, room for {max} of {all}: {text}");
+        }
     }
 }
 
@@ -25989,6 +28008,16 @@ fn typed_envelope_node(doc: &mut Document, kind: vectorcraft_doc::live::Envelope
     envelope
 }
 
+/// `envelope` with mirrored point type "Back" in its contents too, which is written as its outlines.
+fn with_mirrored_type(doc: &mut Document, mut envelope: Node) -> Node {
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
+    t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
+    let mirrored = text_node(doc, t);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.push(Arc::new(mirrored));
+    envelope
+}
+
 /// A 200 × 100 document of `envelope` alone.
 fn alone(envelope: Node) -> Document {
     let mut doc = Document::new(200.0, 100.0);
@@ -26002,16 +28031,25 @@ fn alone(envelope: Node) -> Document {
 /// reader's notes.
 fn read_with_page(doc: &Document) -> (Vec<Arc<Node>>, Vec<String>, Vec<String>) {
     let (p, warnings) = private_data(doc, &opts()).unwrap();
+    let (top, notes) = read_beside_page(doc, &p.data);
+    (top, warnings, notes)
+}
+
+/// The editing data `data` read beside a page that draws as `doc` does, its live objects as their
+/// art with their effects: the objects on its first layer and the reader's notes.
+fn read_beside_page(doc: &Document, data: &[u8]) -> (Vec<Arc<Node>>, Vec<String>) {
     let mut page = doc.clone();
     let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
     for id in ids {
         if let Some(n) = page.node_mut(id) {
+            let look = n.appearance.clone();
             *n = vectorcraft_effects::expand_live_deep(Some(doc), n);
+            n.appearance = look;
         }
     }
-    let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0).unwrap();
+    let (read, notes, layers) = crate::layered_ai(data, page, vec![], false, false, 1.0).unwrap();
     assert!(layers, "{notes:?}");
-    (read.layers[0].children().cloned().unwrap_or_default(), warnings, notes)
+    (read.layers[0].children().cloned().unwrap_or_default(), notes)
 }
 
 /// The type in `nodes` and their groups, with whether it shows.
@@ -26060,6 +28098,254 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
                 envelope = (**back).clone();
             }
         }
+    }
+}
+
+/// The reader's notes of an envelope that isn't live.
+const OPENED_AS_DRAWN: [&str; 2] = [crate::import::ENVELOPE_TYPE_DRAWN, crate::import::ENVELOPE_DRAWN];
+
+/// An envelope of type with a drop shadow or a feather keeps the effect live: a warp, a mesh and a
+/// top object envelope, with Edit Contents off and on, open as the same live envelope with the effect,
+/// its transparency and the type in its contents, no copy of the type and no drawn look left on the
+/// layer.
+#[test]
+fn an_envelope_of_type_keeps_its_live_effects() {
+    for (name, kind) in live_envelope_kinds() {
+        for editing in [false, true] {
+            for effect in [drop_shadow(), fx("stylize.feather", serde_json::json!({"radius": 4.0}))] {
+                let what = format!("{name}, editing {editing}, {}", effect.id);
+                let mut doc = Document::new(200.0, 100.0);
+                let envelope = see_through(typed_envelope_node(&mut doc, kind.clone(), editing), 0.6, BlendMode::Multiply);
+                let doc = alone(with_effects(envelope, &[effect]));
+                assert_eq!(own_styles(&shown(&export_ai_editing(&doc, &opts()).unwrap().program)), 1, "{what}");
+                let (top, warnings, notes) = read_with_page(&doc);
+                assert!(!warnings.iter().any(|w| w == writer::TYPE || NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+                assert!(!notes.iter().any(|n| OPENED_AS_DRAWN.contains(&n.as_str())), "{what}: {notes:?}");
+                let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+                let NodeKind::Envelope { content, kind: got, editing: e, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+                assert!(*e == editing && same_envelope_kind(&kind, got), "{what}: {got:?}");
+                assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+                let want = &doc.layers[0].children().unwrap()[0];
+                assert!(writer::same_appearance(&back.appearance, &want.appearance), "{what}: {:?}", back.appearance);
+                let state = |n: &Node| (n.name.clone(), r3(f64::from(n.opacity)), n.blend);
+                assert_eq!(state(back), state(want), "{what}");
+            }
+        }
+    }
+}
+
+/// A hidden and a locked envelope of type with a drop shadow open as they were, over the art below
+/// them, with the shadow live and the type in their contents shown.
+#[test]
+fn a_hidden_or_locked_envelope_of_type_keeps_its_live_effects() {
+    let kind = live_envelope_kinds()[0].1.clone();
+    for (visible, locked) in [(false, false), (true, true), (false, true)] {
+        let what = format!("visible {visible}, locked {locked}");
+        let mut doc = Document::new(200.0, 100.0);
+        let below = square(&mut doc, Rect::new(5.0, 5.0, 25.0, 25.0), Color::rgb(1.0, 0.0, 0.0));
+        let mut envelope = with_effects(typed_envelope_node(&mut doc, kind.clone(), false), &[drop_shadow()]);
+        (envelope.visible, envelope.locked) = (visible, locked);
+        put(&mut doc, below);
+        put(&mut doc, envelope);
+        let (top, warnings, notes) = read_with_page(&doc);
+        assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+        let [_, back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+        let NodeKind::Envelope { content, .. } = &back.kind else { panic!("{what}: {back:#?} {notes:?}") };
+        assert_eq!((back.visible, back.locked), (visible, locked), "{what}");
+        assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
+        assert_eq!(back.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{what}");
+    }
+}
+
+/// An envelope of type with a drop shadow, read without a page in both versions' forms, is its type,
+/// hidden, and its drawn art with the shadow live on it once. Without effects it is written without an
+/// art style.
+#[test]
+fn an_envelope_of_type_read_without_a_page_keeps_its_effects_on_its_drawn_art() {
+    let kind = live_envelope_kinds()[0].1.clone();
+    for (version, form) in [(AiVersion::default(), "current"), (AiVersion::V14, "version 14")] {
+        let mut doc = Document::new(200.0, 100.0);
+        let plain = typed_envelope_node(&mut doc, kind.clone(), false);
+        let (program, back, _) = saved_as(&alone(plain.clone()), version);
+        assert_eq!(own_styles(&program), 0, "{form}");
+        let drawn_paths = |n: &Node| {
+            let mut paths = 0;
+            n.walk(&mut |m| paths += usize::from(matches!(m.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })));
+            paths
+        };
+        let [_, art] = back.layers[0].children().unwrap().as_slice() else { panic!("{form}: {:#?}", back.layers[0]) };
+        let paths = drawn_paths(art);
+
+        let doc = alone(with_effects(plain, &[drop_shadow()]));
+        let (program, back, warnings) = saved_as(&doc, version);
+        assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{form}: {warnings:?}");
+        assert_eq!(own_styles(&program), 1, "{form}");
+        let kids = back.layers[0].children().unwrap();
+        let [_, art] = kids.as_slice() else { panic!("{form}: {kids:#?}") };
+        assert_eq!(type_in(kids), [("Type".to_string(), false)], "{form}");
+        assert!(matches!(art.kind, NodeKind::Group { clip: false, .. }), "{form}: {art:#?}");
+        assert_eq!((art.name.as_deref(), drawn_paths(art)), (Some("Bent"), paths), "{form}");
+        assert!(writer::same_appearance(&art.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{form}: {:?}", art.appearance);
+    }
+}
+
+/// An envelope of type with a drop shadow whose contents draw apart from its drawn art keeps that art,
+/// with the shadow live on it, and its type, hidden, with the note.
+#[test]
+fn an_envelope_of_type_that_draws_apart_keeps_its_effects_on_its_drawn_art() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    let kind = EnvelopeKind::Mesh { rows: 2, cols: 3, points: envelope_points(2, 3), handles: vec![] };
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = typed_envelope_node(&mut doc, kind, false);
+    let doc = alone(with_effects(envelope, &[drop_shadow()]));
+    let program = String::from_utf8(export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    // The red square in the contents, between the dictionary's `X=` and `X+`, becomes green.
+    let (head, rest) = program.split_once("(AIDeformEditModeKey)").unwrap();
+    let (contents, tail) = rest.split_once("%_X+").unwrap();
+    let green = contents.replace(" 1 0 0 Xa", " 0 1 0 Xa");
+    assert_ne!(contents, green);
+    let (top, notes) = read_beside_page(&doc, format!("{head}(AIDeformEditModeKey){green}%_X+{tail}").as_bytes());
+    assert!(notes.iter().any(|n| n == crate::import::ENVELOPE_TYPE_DRAWN), "{notes:?}");
+    let [_, art] = top.as_slice() else { panic!("{top:#?} {notes:?}") };
+    assert_eq!(type_in(&top), [("Type".to_string(), false)], "{notes:?}");
+    assert!(matches!(art.kind, NodeKind::Group { .. }), "{art:#?}");
+    assert_eq!(art.name.as_deref(), Some("Bent"));
+    assert!(writer::same_appearance(&art.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{:?}", art.appearance);
+}
+
+/// An envelope of type that fits within the object limit, but not a second time for its art style, is
+/// written live without the style, with its type once, at every limit between the two.
+#[test]
+fn an_envelope_of_type_whose_art_style_passes_the_object_limit_is_written_without_it() {
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let plain = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let styled = with_effects(plain.clone(), &[drop_shadow()]);
+        let (plain, doc) = (alone(plain), alone(styled));
+        let read = |doc: &Document| crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap();
+        let (least, most) = (read(&plain), read(&doc));
+        assert!(least < most, "{least} and {most} objects");
+        for max in least..=most {
+            let what = format!("editing {editing}, room for {max} of {most}");
+            let out = export_within(&doc, &opts(), max).unwrap();
+            let program = shown(&out.program);
+            assert_eq!(own_styles(&program), usize::from(max == most), "{what}");
+            assert!(program.contains("AIDeformOptionsKey"), "{what}");
+            for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+                assert_eq!(out.warnings.iter().any(|w| w == warning), max < most, "{what}: {:?}", out.warnings);
+            }
+            let back = crate::ai_alone(&out.program).unwrap().0;
+            let kids = back.layers[0].children().unwrap();
+            assert_eq!((kids.len(), type_in(kids)), (2, vec![("Type".to_string(), false)]), "{what}: {kids:#?}");
+            assert_eq!(kids[1].appearance.effects.len(), usize::from(max == most), "{what}");
+        }
+    }
+}
+
+/// An envelope of type taken out of the file with its art style and written again without it, beside
+/// or around the first instance of a symbol, leaves one copy of its type in the text document: in a
+/// group whose blend with easing is written as its steps, and within the object limit.
+#[test]
+fn an_envelope_of_type_written_again_without_its_art_style_leaves_one_story() {
+    let kind = live_envelope_kinds()[0].1.clone();
+    let story = |program: &[u8]| {
+        let text = shown(program);
+        let (_, rest) = text.split_once("%AI11_BeginTextDocument").unwrap();
+        rest.split_once("%AI11_EndTextDocument").unwrap().0.to_string()
+    };
+    for grouped in [true, false] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        two_leaves(&mut doc);
+        let mut envelope = typed_envelope_node(&mut doc, kind.clone(), false);
+        let leaf = instance(&mut doc, "Leaf", Affine::translate((90.0, 50.0)));
+        let n = if grouped {
+            let keys = [10.0, 30.0].map(|x| key_square(&mut doc, x, 10.0, 2.0, LEAF));
+            let ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 };
+            let blend = blend_of(&mut doc, keys.into(), BlendSpec { spacing: BlendSpacing::Distance(10.0), ease, ..BlendSpec::default() });
+            group(&mut doc, vec![envelope, leaf, blend], false)
+        } else {
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+            content.push(Arc::new(leaf));
+            envelope
+        };
+        let id = n.id;
+        put(&mut doc, n);
+        let plain = export_ai_editing(&doc, &opts()).unwrap().program;
+        doc.node_mut(id).unwrap().appearance = Appearance { effects: vec![drop_shadow()], ..Appearance::default() }.into();
+        let room = if grouped { crate::import::MAX_EDITING_OBJECTS } else { crate::import::objects_read(&plain).unwrap() };
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "grouped {grouped}: {:?}", out.warnings);
+        assert!(shown(&out.program).contains("AIDeformOptionsKey"), "grouped {grouped}");
+        assert_eq!(story(&out.program), story(&plain), "grouped {grouped}");
+    }
+}
+
+/// A group with a drop shadow over an envelope of type and an instance of a symbol that doesn't fit
+/// within the object limit is written without the shadow, with its envelope live.
+#[test]
+fn a_group_with_an_envelope_of_type_beside_a_symbol_past_the_object_limit_keeps_its_members() {
+    let mut doc = one_swatch_document(200.0, 100.0);
+    let leaves = (0..60).map(|i| square(&mut doc, Rect::new(f64::from(i), 0.0, f64::from(i) + 0.5, 5.0), LEAF)).collect();
+    let art = group(&mut doc, leaves, false);
+    let envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let mut held = named(group(&mut doc, vec![envelope], false), "Held");
+    let alone_in = alone(held.clone());
+    let room = crate::import::objects_read(&export_ai_editing(&alone_in, &opts()).unwrap().program).unwrap() + 10;
+    doc.symbols.push(Symbol { dynamic: false, name: "Big".into(), art: Arc::new(art) });
+    let big = instance(&mut doc, "Big", Affine::translate((90.0, 50.0)));
+    held.children_mut().unwrap().push(Arc::new(big));
+    put(&mut doc, with_effects(held, &[drop_shadow()]));
+    let out = export_within(&doc, &opts(), room).unwrap();
+    for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+        assert!(out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
+    let program = shown(&out.program);
+    assert_eq!(own_styles(&program), 0);
+    assert!(program.contains("AIDeformOptionsKey"), "{program}");
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let kids = back.layers[0].children().unwrap();
+    assert_eq!(kids.iter().map(|n| n.name.as_deref()).collect::<Vec<_>>(), [Some("Held")]);
+    assert_eq!(type_in(kids), [("Type".to_string(), false)]);
+}
+
+/// An envelope of type linked to a graphic style of effects keeps the link when it opens live.
+#[test]
+fn an_envelope_of_type_keeps_its_link_to_a_graphic_style_of_effects() {
+    let mut doc = Document::new(200.0, 100.0);
+    let envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), false);
+    let mut doc = alone(with_effects(envelope, &[drop_shadow()]));
+    let mut listed = vectorcraft_doc::GraphicStyle::new("Listed", Appearance { effects: vec![drop_shadow()], ..Appearance::default() });
+    listed.id = 40;
+    doc.graphic_styles.push(listed);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().extras_mut().graphic_style = Some(40);
+    assert_eq!(program(&doc).matches("\n1 (Listed) XW\n").count(), 1);
+    let (top, warnings, notes) = read_with_page(&doc);
+    assert!(!warnings.iter().any(|w| w == writer::STYLE_LINKS || NOT_KEPT_LIVE.contains(&w.as_str())), "{warnings:?}");
+    let [back] = top.as_slice() else { panic!("{top:#?} {notes:?}") };
+    assert!(matches!(back.kind, NodeKind::Envelope { .. }), "{back:#?} {notes:?}");
+    assert!(back.extras().graphic_style.is_some(), "{back:#?}");
+}
+
+/// A group with a drop shadow over an envelope of type keeps the shadow live: it opens as the group,
+/// with the envelope live in it and the type in the envelope's contents.
+#[test]
+fn a_group_with_an_envelope_of_type_keeps_its_live_effects() {
+    for editing in [false, true] {
+        let what = format!("editing {editing}");
+        let mut doc = Document::new(200.0, 100.0);
+        let edge = square(&mut doc, Rect::new(5.0, 5.0, 25.0, 25.0), Color::rgb(1.0, 0.0, 0.0));
+        let envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let held = named(group(&mut doc, vec![edge, envelope], false), "Held");
+        put(&mut doc, with_effects(held, &[drop_shadow()]));
+        let (top, warnings, notes) = read_with_page(&doc);
+        assert!(!warnings.iter().any(|w| NOT_KEPT_LIVE.contains(&w.as_str())), "{what}: {warnings:?}");
+        let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+        assert_eq!(back.name.as_deref(), Some("Held"), "{what}");
+        assert!(writer::same_appearance(&back.appearance, &doc.layers[0].children().unwrap()[0].appearance), "{what}: {:?}", back.appearance);
+        let [_, inner] = back.children().unwrap().as_slice() else { panic!("{what}: {back:#?} {notes:?}") };
+        let NodeKind::Envelope { content, .. } = &inner.kind else { panic!("{what}: {inner:#?} {notes:?}") };
+        assert_eq!(type_in(content), [("Type".to_string(), true)], "{what}");
     }
 }
 
@@ -26290,12 +28576,8 @@ fn an_envelope_of_type_written_as_its_art_leaves_no_story() {
     }
 
     let mut doc = Document::new(200.0, 100.0);
-    let mut envelope = typed_envelope_node(&mut doc, kind, false);
-    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(50.0, 40.0), "Back", style(12.0, Color::BLACK));
-    t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 50.0, 40.0]);
-    let mirrored = text_node(&mut doc, t);
-    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
-    content.push(Arc::new(mirrored));
+    let envelope = typed_envelope_node(&mut doc, kind, false);
+    let envelope = with_mirrored_type(&mut doc, envelope);
     let out = export_ai_editing(&alone(envelope), &opts()).unwrap();
     let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
     assert!(out.warnings.iter().any(|w| w == writer::ENVELOPES) && !out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
@@ -29298,9 +31580,10 @@ fn blends_write_the_same_bytes_again() {
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
 /// live by one thing: easing, a color shift, Fill to Stroke as Rings, Blend Stroke Edges, start points, a kept contour
-/// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
-/// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type stretched to twice its width, or
-/// type whose underline the text document leaves out; a key
+/// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask
+/// or a fill of its own (one with a blur or a drop shadow comes back live); more objects than the reader lays out for
+/// one blend (5,006); a key that is type stretched to twice its width, or type whose underline the text document
+/// leaves out; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
@@ -29469,7 +31752,8 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
                 (0..63).map(|i| key_square(doc, f64::from(i) * 6.0, 20.0, 2.0, Color::gray(f32::from(i as u8) / 63.0))).collect()
             })),
         ),
-        ("an effect of its own", Box::new(move |doc: &mut Document| with_own(live(doc), |n| n.appearance.effects.push(drop_shadow())))),
+        ("live", Box::new(move |doc: &mut Document| with_own(live(doc), |n| n.appearance.effects.push(fx("blur.gaussian", serde_json::json!({})))))),
+        ("live", Box::new(move |doc: &mut Document| with_own(live(doc), |n| n.appearance.effects.push(drop_shadow())))),
         (
             "a fill of its own",
             Box::new(move |doc: &mut Document| {
@@ -30830,6 +33114,24 @@ fn a_mesh_in_a_styled_group_and_its_look_counts_as_one_object_in_each() {
     let out = export_within(&doc, &opts(), 16 * 16).unwrap();
     assert_eq!(String::from_utf8_lossy(&out.program).matches("/Mesh X!").count(), 2);
     assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+}
+
+/// A mesh with a Drop Shadow in two groups with one each is written in the drawn looks of both groups,
+/// in its own and after them, and counts as one object in each: all fit where its 256 patches don't.
+#[test]
+fn a_shadowed_mesh_in_two_shadowed_groups_counts_as_one_object_in_each_look() {
+    let mut doc = Document::new(200.0, 100.0);
+    let mesh = grid_mesh(Rect::new(0.0, 0.0, 40.0, 30.0), 16, 16, |r, c| Color::rgb(c as f32 / 16.0, 0.2, r as f32 / 16.0));
+    let mut n = with_effects(mesh_node(&mut doc, mesh), &[drop_shadow()]);
+    for _ in 0..2 {
+        n = with_effects(group(&mut doc, vec![n], false), &[drop_shadow()]);
+    }
+    put(&mut doc, n);
+    let out = export_within(&doc, &opts(), 16 * 16).unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.program).matches("/Mesh X!").count(), 4);
+    for warning in [writer::OBJECT_LIMIT, writer::EFFECTS] {
+        assert!(!out.warnings.iter().any(|w| w == warning), "{:?}", out.warnings);
+    }
 }
 
 /// A symbol whose definition runs out of room in an opacity mask, after its mesh of 256 patches, is

@@ -114,6 +114,30 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A group with a Drop Shadow along the path that fits the object limit only without its art style is
+/// written without it and keeps its place on the path.
+#[test]
+fn an_object_on_a_path_keeps_its_place_without_room_for_its_art_style() {
+    let mut doc = Document::new(200.0, 200.0);
+    let (path, mut members) = (spine(&mut doc, ring()), tags(&mut doc));
+    let last = members.pop().unwrap();
+    let mut shadowed = group(&mut doc, vec![last], false);
+    shadowed.appearance.effects.push(drop_shadow());
+    members.push(shadowed);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let read = crate::import::objects_read(&export_ai_editing(&doc, &opts()).unwrap().program).unwrap();
+    for (room, effects) in [(read, 1), (read - 1, 0)] {
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH), "room for {room}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let is = first(&back);
+        assert_eq!(record(is).map(|r| r.members.len()), Some(3), "room for {room}");
+        assert_eq!(is.children().unwrap()[3].appearance.effects.len(), effects, "room for {room}");
+        assert_near(&along(is), &along(first(&doc)), "in their places");
+    }
+}
+
 /// The ids and the record are written in the reader's form, the objects' angles counterclockwise in
 /// art space.
 #[test]
@@ -226,6 +250,70 @@ fn objects_on_path_records_stay_within_the_readers_limit() {
     let doc = holding(doc, outer);
     assert!(warns(&doc));
     assert_eq!(program(&doc).matches("(Constraint Dict)").count(), crate::import::MAX_ON_PATH_RECORDS);
+}
+
+/// How many objects the reader counts in `doc` as it is written.
+fn objects(doc: &Document) -> usize {
+    crate::import::objects_read(&export_ai_editing(doc, &opts()).unwrap().program).unwrap()
+}
+
+/// A group with a drop shadow stays an object on its path at every object limit: with its shadow where
+/// both its drawn look and the group fit, else without it.
+#[test]
+fn a_shadowed_group_written_again_without_its_effect_stays_an_object_on_its_path() {
+    let build = |effects: &[Effect]| {
+        let mut doc = Document::new(200.0, 200.0);
+        let path = spine(&mut doc, bend());
+        let squares = [(0.0, LEAF), (8.0, Color::BLACK)].map(|(x, c)| square(&mut doc, Rect::new(x, 0.0, x + 6.0, 6.0), c));
+        let held = with_effects(group(&mut doc, squares.into(), false), effects);
+        let g = attached(&mut doc, path, vec![held], CENTER, 0.0);
+        holding(doc, g)
+    };
+    let doc = build(&[drop_shadow()]);
+    let (least, most) = (objects(&build(&[])), objects(&doc));
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let what = format!("room for {max} of {most}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let whole = max == most;
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !whole, "{what}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH), "{what}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let g = first(&back);
+        let rec = record(g).unwrap_or_else(|| panic!("{what}: a plain group"));
+        assert_eq!(rec.members.len(), 1, "{what}");
+        assert_eq!(child(g, rec.members[0].id).appearance.effects.len(), usize::from(whole), "{what}");
+        assert_near(&along(g), &along(first(&doc)), &what);
+    }
+}
+
+/// An Objects on Path group in a group with a drop shadow is written plain, with the warning, only
+/// where the shadow is kept: without room for that, it stays live and the warning is not given.
+#[test]
+fn an_objects_on_path_group_stays_live_where_the_group_around_it_loses_its_effect() {
+    let build = |effects: &[Effect]| {
+        let mut doc = Document::new(200.0, 200.0);
+        let (path, members) = (spine(&mut doc, bend()), tags(&mut doc));
+        let g = attached(&mut doc, path, members, CENTER, 0.0);
+        let held = with_effects(group(&mut doc, vec![g], false), effects);
+        holding(doc, held)
+    };
+    let doc = build(&[drop_shadow()]);
+    let (least, most) = (objects(&build(&[])), objects(&doc));
+    assert!(least < most, "{least} and {most} objects");
+    for max in least..=most {
+        let what = format!("room for {max} of {most}");
+        let out = export_within(&doc, &opts(), max).unwrap();
+        let whole = max == most;
+        assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), !whole, "{what}: {:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::ON_PATH), whole, "{what}: {:?}", out.warnings);
+        let back = crate::ai_alone(&out.program).unwrap().0;
+        let held = first(&back);
+        assert_eq!(held.appearance.effects.len(), usize::from(whole), "{what}");
+        let children = held.children().unwrap();
+        assert_eq!(children.len(), 1, "{what}");
+        assert_eq!(record(&children[0]).is_some(), !whole, "{what}");
+    }
 }
 
 /// An object of a group on a path that is written without its style, as there is no room for it, keeps

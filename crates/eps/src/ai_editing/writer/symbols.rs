@@ -425,18 +425,102 @@ impl Writer<'_> {
     /// ([`Self::keeps_scale`]), and in a copy of art only while the symbol's name and the changes fit
     /// in the room for copies ([`Self::instance_text`]).
     pub(super) fn live_instance(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
-        let doc = self.symbol_doc;
-        let sym = doc.symbols.iter().find(|s| s.name == symbol);
-        let overrides = &n.extras().symbol_overrides;
         let xf = xf * self.definition_xf(symbol).inverse();
-        (self.symbols_live || self.in_symbol)
-            && self.defining.is_empty()
-            && self.clip.is_none()
-            && self.needs_definition(n, symbol, xf)
+        self.placed_as_instance(n, symbol, xf)
             && self.define_symbol(symbol)
             && !self.symbol_paints_pattern(symbol)
             && self.keeps_scale(symbol, xf)
-            && sym.is_some_and(|s| self.instance_text(n.id, s, overrides))
+            && self.instance_changes(n, symbol)
+    }
+
+    /// [`Self::instance_text`] of instance `n` of `symbol`.
+    pub(super) fn instance_changes(&mut self, n: &Node, symbol: &str) -> bool {
+        let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
+        sym.is_some_and(|s| self.instance_text(n.id, s, &n.extras().symbol_overrides))
+    }
+
+    /// The part of [`Self::live_instance`] that needs the definition of `symbol`, for an instance placed
+    /// by `xf` whose record is written already ([`Self::instance_record`]).
+    pub(super) fn live_instance_defined(&mut self, symbol: &str, xf: Affine) -> bool {
+        let xf = xf * self.definition_xf(symbol).inverse();
+        let live = self.define_symbol(symbol) && !self.symbol_paints_pattern(symbol) && self.keeps_scale(symbol, xf);
+        if live {
+            self.instance_of(symbol);
+        }
+        live
+    }
+
+    /// An instance of `symbol`, which is defined, is written: it holds what the definition does.
+    fn instance_of(&mut self, symbol: &str) {
+        self.wrote_gradient_art |= self.gradient_symbols.contains(symbol);
+        self.rebound_instance(symbol);
+    }
+
+    /// Whether instance `n` of `symbol`, placed by `xf`, would be written as an instance
+    /// ([`Self::live_instance`]) with room for all of it, without writing its symbol's definition.
+    /// The instances in the opacity masks of its art count as its definition would hold them
+    /// ([`Self::scale_held`]). Meant for a symbol whose art is plain paths, compound paths and groups:
+    /// other art's definition may take fewer matrices than this finds.
+    pub(super) fn instance_with_room(&mut self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return false };
+        let overrides = &n.extras().symbol_overrides;
+        let to_held = self.definition_xf(symbol);
+        let xf = xf * to_held.inverse();
+        if !self.placed_as_instance(n, symbol, xf) || self.symbol_paints_pattern(symbol) {
+            return false;
+        }
+        let (inner, fixed) = self.scale_held(symbol, 0, &mut HashMap::new());
+        self.scale_kept(symbol, xf, inner, fixed)
+            && (overrides.is_empty()
+                || (serialized(overrides, MAX_OVERRIDES_BYTES).is_some()
+                    && changes_kept(&sym.art, overrides, &mut self.symbol_omissions, to_held, self.version)))
+    }
+
+    /// The most that instances in the art of `symbol` scale the art of theirs, as
+    /// [`Self::symbol_scales`] holds it, and whether the definition of `symbol` takes only matrices
+    /// that move it ([`Self::moved_only`]): both as far as the art, as the definition holds it, and the
+    /// symbol's 9-slice guides tell while the symbol isn't defined. `known` keeps what was found of each
+    /// symbol, and `depth` is how many symbols this one is looked through in: an instance that
+    /// [`Self::define_symbol`] finds too deep, of a symbol the document doesn't have, or of a symbol in
+    /// its own art is written as its art.
+    fn scale_held(&self, symbol: &str, depth: u32, known: &mut HashMap<String, (f64, bool)>) -> (f64, bool) {
+        if self.defined_symbols.contains(symbol) {
+            return (self.symbol_scales.get(symbol).copied().unwrap_or(1.0), self.moved_only(symbol));
+        }
+        if let Some(held) = known.get(symbol) {
+            return *held;
+        }
+        let Some(sym) = self.symbol_doc.symbols.iter().find(|s| s.name == symbol) else { return (1.0, true) };
+        if depth >= MAX_NEST {
+            return (1.0, true);
+        }
+        known.insert(symbol.to_string(), (1.0, true));
+        // Guides that the definition is without cut scaled instances all the same.
+        let (mut scale, mut fixed) = (1.0, matches!(self.symbol_grids.get(symbol), Some(Err(true))));
+        let art = symbol_guides::definition_art(self.symbol_doc, sym);
+        vectorcraft_doc::swatches::walk_with_masks(&art, &mut |m| {
+            fixed |= redrawn(m);
+            if let NodeKind::SymbolInstance { symbol, xf } = &m.kind {
+                let xf = *xf * self.definition_xf(symbol).inverse();
+                let (inner, inner_fixed) = self.scale_held(symbol, depth + 1, known);
+                let within = self.placed_scale(symbol, xf, true) * inner;
+                // One written as its art doesn't scale with the art around it.
+                if inner_fixed || within > MAX_SCALE || !self.needs_definition(m, symbol, xf) {
+                    fixed = true;
+                } else {
+                    scale = f64::max(scale, within);
+                }
+            }
+        });
+        known.insert(symbol.to_string(), (scale, fixed));
+        (scale, fixed)
+    }
+
+    /// The part of [`Self::live_instance`] that needs no definition: where instance `n` of `symbol`,
+    /// which places the symbol's definition by `xf`, lies, and whether it asks for the definition
+    /// ([`Self::needs_definition`]).
+    fn placed_as_instance(&self, n: &Node, symbol: &str, xf: Affine) -> bool {
+        (self.symbols_live || self.in_symbol) && self.defining.is_empty() && self.clip.is_none() && self.needs_definition(n, symbol, xf)
     }
 
     /// Whether the texts that live instance `id` of symbol `sym` is written with are kept: the symbol's
@@ -488,9 +572,9 @@ impl Writer<'_> {
 
     /// How much an instance of symbol `name` that scales it by `scale` (along its width and height)
     /// stretches the most stretched part of its art on each axis: with 9-slice guides, the part
-    /// between them takes up what the parts outside them don't. In a symbol's art, the most it does
-    /// for each time an instance of that symbol scales it up.
-    fn stretch(&self, name: &str, scale: [f64; 2]) -> [f64; 2] {
+    /// between them takes up what the parts outside them don't. In a symbol's art (`nested`), the most
+    /// it does for each time an instance of that symbol scales it up.
+    fn stretch(&self, name: &str, scale: [f64; 2], nested: bool) -> [f64; 2] {
         let Some(g) = self.symbol_doc.symbol_nine_slice(name) else { return scale };
         let axis = |scale: f64, near: f64, far: f64| {
             let start = near.clamp(0.0, 1.0);
@@ -498,7 +582,7 @@ impl Writer<'_> {
             // With no art between the guides, all of it keeps its size at most.
             if middle <= 0.0 {
                 scale
-            } else if self.in_symbol {
+            } else if nested {
                 scale / middle
             } else {
                 scale.max((scale - 1.0 + middle) / middle)
@@ -554,22 +638,39 @@ impl Writer<'_> {
     /// gradient's mesh only an even one ([`even_scale`]). A live instance in a symbol's art passes
     /// all three to that symbol, whose instances can scale it up.
     fn keeps_scale(&mut self, symbol: &str, xf: Affine) -> bool {
-        let [a, b, c, d, ..] = xf.as_coeffs();
-        let freeform = self.freeform_symbols.contains(symbol);
-        let fixed = self.fixed_symbols.contains(symbol) || (freeform && self.symbol_doc.symbol_nine_slice(symbol).is_some());
-        let [across, down] = self.stretch(symbol, [a.hypot(b), c.hypot(d)]);
-        let scale = across.max(down) * self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
-        let keeps = if fixed {
-            (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9
-        } else {
-            scale <= MAX_SCALE && (!freeform || even_scale(xf))
-        };
+        let fixed = self.moved_only(symbol);
+        let inner = self.symbol_scales.get(symbol).copied().unwrap_or(1.0);
+        let keeps = self.scale_kept(symbol, xf, inner, fixed);
         if keeps && self.in_symbol {
             self.wrote_fixed |= fixed;
-            self.wrote_freeform |= freeform;
-            self.inner_scale = self.inner_scale.max(scale);
+            self.wrote_freeform |= self.freeform_symbols.contains(symbol);
+            self.inner_scale = self.inner_scale.max(self.placed_scale(symbol, xf, true) * inner);
         }
         keeps
+    }
+
+    /// Whether the definition of `symbol`, which is written, takes only matrices that move it
+    /// ([`Self::keeps_scale`]).
+    fn moved_only(&self, symbol: &str) -> bool {
+        self.fixed_symbols.contains(symbol) || (self.freeform_symbols.contains(symbol) && self.symbol_doc.symbol_nine_slice(symbol).is_some())
+    }
+
+    /// The most that an instance placing the definition of `symbol` by `xf` scales a part of its art
+    /// along an axis ([`Self::stretch`]). `nested`: the instance is in a symbol's art.
+    fn placed_scale(&self, symbol: &str, xf: Affine, nested: bool) -> f64 {
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let [across, down] = self.stretch(symbol, [a.hypot(b), c.hypot(d)], nested);
+        across.max(down)
+    }
+
+    /// [`Self::keeps_scale`] for a definition whose nested instances scale art by `inner` and that takes
+    /// only matrices that move it (`fixed`) or others too, noting nothing.
+    fn scale_kept(&self, symbol: &str, xf: Affine, inner: f64, fixed: bool) -> bool {
+        if fixed {
+            let [a, b, c, d, ..] = xf.as_coeffs();
+            return (a - 1.0).abs() < 1e-9 && b.abs() < 1e-9 && c.abs() < 1e-9 && (d - 1.0).abs() < 1e-9;
+        }
+        self.placed_scale(symbol, xf, self.in_symbol) * inner <= MAX_SCALE && (!self.freeform_symbols.contains(symbol) || even_scale(xf))
     }
 
     /// Whether the art of symbol `name`, an opacity mask in it or the art of a symbol it holds an
@@ -637,18 +738,7 @@ impl Writer<'_> {
     /// and `6 () XW` when it has transparency, else `9 () XW`. Its dictionary goes between the two.
     /// The art is as the definition holds it ([`Self::definition_xf`]).
     pub(super) fn symbol_instance(&mut self, n: &Node, symbol: &str, xf: Affine, xy: Xy) {
-        if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
-            self.warn(SYMBOL_CHANGES);
-        }
-        self.wrote_gradient_art |= self.gradient_symbols.contains(symbol);
-        self.rebound_instance(symbol);
-        let m = self.instance_space * xf * self.definition_xf(symbol).inverse();
-        let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
-        for v in m.as_coeffs() {
-            self.body.push_str(&super::images::precise(v));
-            self.body.push(' ');
-        }
-        self.body.push_str("/RTransformMatrix\n;\n");
+        self.instance_record(n, symbol, xf);
         // An instance with isolation, knockout or knockout shape of its own is written as its art
         // ([`Self::live_instance`]); these are the values of the others.
         let xy = Xy { isolate: false, knockout: Knockout::Neutral, shape: false, ..xy };
@@ -660,6 +750,22 @@ impl Writer<'_> {
             self.line("0 0 Xd\n6 () XW");
         }
         self.block_end = self.body.len();
+    }
+
+    /// The record of instance `n` of `symbol`, placed by `xf` ([`Self::symbol_instance`]), and the
+    /// warning about its appearance changes, which its dictionary holds.
+    pub(super) fn instance_record(&mut self, n: &Node, symbol: &str, xf: Affine) {
+        if self.instance_entries.as_ref().is_some_and(|(id, _)| *id == n.id) {
+            self.warn(SYMBOL_CHANGES);
+        }
+        self.instance_of(symbol);
+        let m = self.instance_space * xf * self.definition_xf(symbol).inverse();
+        let _ = write!(self.body, "/SymbolInstance :\n{} /SymbolRef ,\n", ps::bytes(symbol.as_bytes()));
+        for v in m.as_coeffs() {
+            self.body.push_str(&super::images::precise(v));
+            self.body.push(' ');
+        }
+        self.body.push_str("/RTransformMatrix\n;\n");
     }
 
     /// Write symbol `name`'s definition, once: `%AI14_BeginSymbol`, `(name)`, `0 A`, `0 Xw`, `0 Ae`,
@@ -760,6 +866,8 @@ impl Writer<'_> {
             (std::mem::take(&mut self.wrote_gradient_art), std::mem::take(&mut self.wrote_freeform)),
             // The art's masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
+            // Nor is any of it a member of a group being written around the instance.
+            (self.group_level.take(), std::mem::take(&mut self.styled_around), self.gradients_flat, self.gradients_limited),
             // The styles that hold its type's patterns place them in this art's space.
             std::mem::take(&mut self.texts.links),
         );
@@ -848,6 +956,7 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
+            (self.group_level, self.styled_around, self.gradients_flat, self.gradients_limited),
             self.texts.links,
         ) = saved;
         self.doc = page_doc;

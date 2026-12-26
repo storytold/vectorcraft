@@ -204,7 +204,9 @@ pub(crate) use on_path::on_path_measured;
 pub(crate) use ops::LOOKS_LIMIT;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
+pub use ops::{
+    ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, puckers_outline, read_parsed_style, read_style_list,
+};
 pub(crate) use ops::{show_look_members, take_attributes};
 pub(crate) use perspective::{scale_perspective, take_plane};
 #[cfg(test)]
@@ -265,12 +267,18 @@ pub struct Structure {
     /// clips the group ([`clip_by_type`]).
     pub type_clips: HashMap<NodeId, NodeId>,
     /// Where the drawn looks lay that objects read with their art style took the place of (the
-    /// document's coordinates): the page draws Illustrator's rendering of those styles there.
-    pub restyled: Vec<Rect>,
+    /// document's coordinates), by the object: the page draws Illustrator's rendering of those styles
+    /// there. Each is cut to the clipping objects round the object, and one in a hidden layer or group
+    /// isn't here.
+    pub restyled: Vec<(NodeId, Rect)>,
+    /// The visible symbol instances, and groups that show one, read with their art style, whose drawn
+    /// look shows an instance too: their boxes, measured once their symbols' type is made and cut in
+    /// the same way, are left out as [`Self::restyled`] is.
+    pub restyled_instances: Vec<NodeId>,
     /// Where linked images whose pixels the data doesn't keep (`XF`) show a placeholder (the
-    /// document's coordinates). A PostScript page doesn't draw them there; a PDF part draws the
-    /// image's pixels.
-    pub placeholders: Vec<Rect>,
+    /// document's coordinates), by the image. A PostScript page doesn't draw them there; a PDF part
+    /// draws the image's pixels.
+    pub placeholders: Vec<(NodeId, Rect)>,
     /// Placed files whose pixels the file puts at another point too: their image's id and the
     /// move, in its pixels, that places them there (the corner of the box they are written with,
     /// in place of the canvas point of art space's origin).
@@ -915,6 +923,11 @@ struct Reader<'a> {
     placed_tails: Vec<PlacedTail>,
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
+    /// An envelope's plugin `XP` was just read: the envelope, or the drawn art it stays, is the last
+    /// child of the innermost frame, and its style marker ([`Reader::style_marker`]) may follow. Its
+    /// id, and how many of its text slots are the children right before it, after its drawn look when
+    /// it has one.
+    envelope_ended: Option<(NodeId, usize)>,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
     /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
@@ -1145,10 +1158,12 @@ struct Reader<'a> {
     style_links: Vec<(NodeId, String)>,
     /// The swatches (`%AI5_BeginPalette`).
     palette: super::palette::Palette,
-    /// See [`Structure::restyled`].
-    restyled: Vec<Rect>,
+    /// See [`Structure::restyled`]: the whole boxes, by the objects' ids.
+    restyled: Vec<(NodeId, Rect)>,
+    /// See [`Structure::restyled_instances`].
+    restyled_instances: Vec<NodeId>,
     /// See [`Structure::placeholders`].
-    placeholders: Vec<Rect>,
+    placeholders: Vec<(NodeId, Rect)>,
     /// See [`Structure::placed_elsewhere`].
     placed_elsewhere: Vec<(NodeId, Affine)>,
     /// See [`Structure::placed_pages`].
@@ -1461,6 +1476,7 @@ impl<'a> Reader<'a> {
             place: None,
             foreign_data: None,
             after_object: false,
+            envelope_ended: None,
             image_tail: false,
             mask_tail: false,
             alpha_masked: HashSet::new(),
@@ -1551,6 +1567,7 @@ impl<'a> Reader<'a> {
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
+            restyled_instances: vec![],
             placeholders: vec![],
             placed_elsewhere: vec![],
             placed_pages: vec![],

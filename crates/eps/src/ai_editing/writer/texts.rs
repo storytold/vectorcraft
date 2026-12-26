@@ -1559,8 +1559,10 @@ pub(in crate::ai_editing) struct TextMark {
     at: (usize, usize, usize, usize, usize, usize),
     values: usize,
     lost: bool,
-    /// How many frames of threads had a story ([`TextDoc::threaded`]).
-    threaded: usize,
+    /// How many threads had a story ([`TextDoc::plans`]).
+    planned: usize,
+    /// How many threads were looked at ([`TextDoc::looked`]).
+    looked: usize,
     options: (usize, usize),
     options_dropped: bool,
     kept_tabs: usize,
@@ -1575,10 +1577,14 @@ pub(in crate::ai_editing) struct TextDoc {
     stories: Vec<V>,
     /// The story and frame each text object of a thread is written as.
     threaded: HashMap<NodeId, (usize, usize)>,
+    /// The frames of those threads, in the order their stories were written.
+    plans: Vec<Vec<NodeId>>,
     /// Whether each thread looked at (by its first frame) is written as one story
     /// ([`super::Writer::plan_thread`]), one answer for all its frames: without one, every frame is
     /// written as its outlines.
     threads_held: HashMap<NodeId, bool>,
+    /// The first frames of those threads, in the order looked at.
+    looked: Vec<NodeId>,
     /// How many times the story of each thread (by its first frame) was taken out again, as the frame
     /// it was written for was left out ([`Self::thread_back`]).
     threads_cut: HashMap<NodeId, u32>,
@@ -1748,21 +1754,30 @@ impl TextDoc {
     /// Record whether `thread` is written as one story: all its frames are written as type or all as
     /// outlines.
     pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
-        if let Some(first) = thread.first() {
-            self.threads_held.insert(*first, held);
+        if let Some(first) = thread.first()
+            && self.threads_held.insert(*first, held).is_none()
+        {
+            self.looked.push(*first);
+        }
+    }
+
+    /// The art written since `m` is taken out again: the threads in it are looked at again when one of
+    /// their frames is next written, as there may be room for their patterns then
+    /// ([`Self::set_link`]).
+    pub(in crate::ai_editing) fn look_again(&mut self, m: TextMark) {
+        for first in self.looked.drain(m.looked.min(self.looked.len())..) {
+            self.threads_held.remove(&first);
         }
     }
 
     /// Take the story of `thread`, written since `m` for a frame that was left out, out again
-    /// ([`Self::take_back`]): `thread` is looked at again for its next frame.
+    /// ([`Self::take_back`]): `thread`, first looked at since `m`, is looked at again for its next
+    /// frame.
     pub(in crate::ai_editing) fn thread_back(&mut self, thread: &[NodeId], m: TextMark) {
-        for id in thread {
-            self.threaded.remove(id);
-        }
         if let Some(first) = thread.first() {
-            self.threads_held.remove(first);
             *self.threads_cut.entry(*first).or_default() += 1;
         }
+        self.look_again(m);
         self.take_back(m);
     }
 
@@ -2340,6 +2355,10 @@ impl TextDoc {
         writable: &dyn Fn(NodeId) -> bool,
         wraps_held: &HashSet<NodeId>,
     ) -> bool {
+        // Its story stayed when a group written with an art style, which held it, was taken out again.
+        if styled.is_empty() && thread.iter().all(|id| self.threaded.contains_key(id)) {
+            return true;
+        }
         let Some(members) = members else { return false };
         // The first frame holds the story; the others hold no text of their own.
         // The frames of a story share one orientation (the reader reads no other).
@@ -2394,6 +2413,7 @@ impl TextDoc {
         for (k, i) in thread.iter().enumerate() {
             self.threaded.insert(*i, (story, k));
         }
+        self.plans.push(thread.to_vec());
         true
     }
 
@@ -2403,7 +2423,8 @@ impl TextDoc {
             at: self.mark(),
             values: self.doc_values,
             lost: self.lost,
-            threaded: self.threaded.len(),
+            planned: self.plans.len(),
+            looked: self.looked.len(),
             options: self.options,
             options_dropped: self.options_dropped,
             kept_tabs: self.kept_tabs,
@@ -2427,11 +2448,12 @@ impl TextDoc {
         }
     }
 
-    /// Take the frames, stories and fonts added since `m` out again, with what they counted. Where
-    /// a thread was written since, its frames name its story, so nothing is taken out.
+    /// Take the frames, stories and fonts added since `m` out again, with what they counted. The
+    /// text objects written since are taken out too, so the frames of a thread written since have no
+    /// story until it is written again.
     pub(in crate::ai_editing) fn take_back(&mut self, m: TextMark) {
-        if self.threaded.len() != m.threaded {
-            return;
+        for id in self.plans.drain(m.planned.min(self.plans.len())..).flatten() {
+            self.threaded.remove(&id);
         }
         let (frames, stories, bytes, text, fonts, tab_stops) = m.at;
         self.tab_stops = tab_stops;
@@ -3211,8 +3233,8 @@ mod tests {
     }
 
     /// Type is taken back past a thread that can't be written as a story, so the story before it has
-    /// its options and tab stops again. Past a thread that is written, whose frames name its story,
-    /// nothing is taken back.
+    /// its options and tab stops again. A thread that is written is taken back with its story, which it
+    /// gets again when its frames are next written.
     #[test]
     fn type_is_taken_back_past_a_thread_that_is_not_written() {
         let tabs = vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }];
@@ -3247,7 +3269,29 @@ mod tests {
         let mark = w.written();
         write_thread(&mut w, &doc, &ids);
         w.take_back(mark);
+        assert_eq!((w.stories.len(), w.frames.len()), (0, 0));
+        write_thread(&mut w, &doc, &ids);
         assert_eq!((w.stories.len(), w.frames.len()), (1, 2));
+    }
+
+    /// Whether a thread's patterns are held is forgotten with the art it was found for, so they are
+    /// looked at again when the thread is next written; that of a thread looked at before stays.
+    #[test]
+    fn a_threads_patterns_are_looked_at_again_once_its_art_is_taken_out() {
+        // GUARDS: a thread whose patterns had no room beside its drawn look stayed outlines without it.
+        let mut w = TextDoc::default();
+        let [before, since] = [[NodeId(1), NodeId(2)], [NodeId(3), NodeId(4)]];
+        w.set_thread_held(&before, false);
+        let mark = w.written();
+        w.set_thread_held(&since, false);
+        w.set_thread_held(&before, false);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), Some(false)));
+        w.look_again(mark);
+        assert_eq!((w.thread_held(&before), w.thread_held(&since)), (Some(false), None));
+        w.set_thread_held(&since, true);
+        assert_eq!(w.thread_held(&since), Some(true));
+        w.look_again(mark);
+        assert_eq!(w.thread_held(&since), None);
     }
 
     /// A thread without characters has the size, paint and paragraph settings of its first frame, and

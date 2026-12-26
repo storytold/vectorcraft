@@ -42,6 +42,13 @@ pub(super) struct OnPath {
     records: Vec<String>,
 }
 
+/// What [`OnPath`] holds, and whether the [`ON_PATH`] warning is given, before an object is tried with
+/// an art style ([`Writer::on_path_mark`]).
+pub(super) struct OnPathMark {
+    rebound: bool,
+    warned: bool,
+}
+
 impl OnPath {
     /// What an object's dictionary takes ([`Writer::on_path_role`]), for [`Self::member_back`].
     pub(super) fn member(&self) -> (Option<(NodeId, String)>, bool) {
@@ -278,6 +285,22 @@ impl Writer<'_> {
     pub(super) fn rebound_instance(&mut self, name: &str) {
         if self.on_path.rebound_symbols.contains(name) {
             self.rebound();
+        }
+    }
+
+    /// Where the groups written so far are, for [`Self::on_path_back`].
+    pub(super) fn on_path_mark(&self) -> OnPathMark {
+        OnPathMark { rebound: self.on_path.rebound, warned: self.warnings.iter().any(|w| w == ON_PATH) }
+    }
+
+    /// An object tried with an art style since `mark` is written again without it: a group in it, or
+    /// itself one, may still be written live. The [`ON_PATH`] warning stays with `defined`, as a
+    /// definition written since may have given it. [`OnPath::member_back`] leaves the object's entries
+    /// for its dictionary again.
+    pub(super) fn on_path_back(&mut self, mark: OnPathMark, defined: bool) {
+        self.on_path.rebound = mark.rebound;
+        if !mark.warned && !defined {
+            self.warnings.retain(|w| w != ON_PATH);
         }
     }
 
