@@ -60,6 +60,9 @@ vectorcraft-tools = { workspace = true }
 vectorcraft-font = { workspace = true }
 vectorcraft-text = { workspace = true }
 vectorcraft-render = { workspace = true }
+vectorcraft-engine-art = { workspace = true }
+vectorcraft-engine-base = { workspace = true }
+vectorcraft-graph = { workspace = true }
 craft-pathops = { workspace = true }
 # The panels and hinges of a packaging blank (Packaging Tools' Check Fold Lines).
 vectorcraft-three-d = { workspace = true }
@@ -101,7 +104,7 @@ craft-cfb = { workspace = true }
 # The code pages of an RTF file's 8-bit text (place/rtf.rs).
 craft-rtf = { workspace = true }
 # The Text Import Options character sets other than Unicode and ANSI (place/text.rs). Already in
-# Cargo.lock (vectorcraft-eps), so this adds no new crate.
+# Cargo.lock (vectorcraft-eps-read), so this adds no new crate.
 encoding_rs = { workspace = true }
 kurbo = { workspace = true }
 # The ICC profile IDs craft-objects payloads name their colour profiles by. Already in Cargo.lock
@@ -194,6 +197,9 @@ vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 # Glyphs from a list, and the archive reader of the tests.
 vectorcraft-font = { workspace = true, features = ["test-access"] }
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
+# The layouts that a type refresh runs, and what the graph tests read of vectorcraft-graph.
+vectorcraft-engine-art = { workspace = true, features = ["test-counts"] }
+vectorcraft-graph = { workspace = true, features = ["test-access"] }
 # How many times an open reads a PDF, and the work its import takes.
 vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 # The work `.ai` blends take to be checked and made live, and how many included EPS open checks

@@ -640,7 +640,11 @@ impl Live<'_> {
         use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
         let (group, opened) = match key {
             "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
-            "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
+            "openPathfinderOptions" => {
+                let (dialog, mut ok) = pathfinder_options::dialog(self.app, &ctx);
+                let ok: HeldOk<ParamResult> = Box::new(move |app, result| ok(app, result));
+                ("pathfinder", Some((dialog, ok)))
+            }
             "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
             "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
             "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
