@@ -57,6 +57,17 @@ pub use wrap::{
     wrap_source_objects, wrap_sources, wrap_work,
 };
 
+/// Whether the first and the last paragraph of a frame of threaded text are in polytonic Greek
+/// ([`TextObject::polytonic_ends`]): such a paragraph hyphenates its Greek words by the polytonic
+/// patterns, in every frame it runs through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolytonicEnds {
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub first: bool,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub last: bool,
+}
+
 /// A text object. `runs` split into paragraphs at `\n`.
 ///
 /// Paragraph attributes: `para` is paragraph 0's (and, while `paras` is empty, every
@@ -93,6 +104,13 @@ pub struct TextObject {
     /// reads it only while `first_para_continues` is on. Not saved.
     #[serde(skip)]
     pub first_para_lead: Option<char>,
+    /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
+    /// counting the parts of them that other frames hold. The engine sets it for every frame of a
+    /// thread when the story flows through them and when a file opens. The engine clears it on
+    /// document frames outside a thread, including copies. A copy in a symbol's art keeps it, so
+    /// the file saves it when either paragraph is marked.
+    #[serde(default, rename = "polytonicEnds", skip_serializing_if = "crate::skip::is_default")]
+    pub polytonic_ends: PolytonicEnds,
     /// Area Type Options (area type only).
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub area: AreaOptions,

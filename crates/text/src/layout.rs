@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
-use crate::hyphen::points_for;
+use crate::hyphen::{Language, has_polytonic_letter, points_for};
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
@@ -271,6 +271,41 @@ impl Ctx<'_> {
             }
         }
         out
+    }
+
+    /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph
+    /// is in polytonic spelling: `elsewhere` (a part of it in another frame of a thread) or in its
+    /// Greek text here. A paragraph without Greek is only looked through for it.
+    fn mark_polytonic(&self, r: &Range<usize>, elsewhere: bool, v: &mut [SGlyph]) {
+        if v.iter().any(|g| g.hyphen_language.is_greek()) && (elsewhere || self.has_polytonic_greek(r)) {
+            for g in v.iter_mut().filter(|g| g.hyphen_language.is_greek()) {
+                g.hyphen_language = Language::PolytonicGreek;
+            }
+        }
+    }
+
+    /// Whether the Greek runs of paragraph `r` hold a letter that only polytonic spelling has.
+    /// Neighboring runs are read as one text: a letter and its marks can be in two of them.
+    fn has_polytonic_greek(&self, r: &Range<usize>) -> bool {
+        let polytonic = |stretch: &Range<usize>| self.text.get(stretch.clone()).is_some_and(has_polytonic_letter);
+        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
+        let mut stretch = r.start..r.start;
+        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+            #[cfg(test)]
+            count_paragraph_run();
+            if !Language::from_tag(st.language.as_deref()).is_greek() {
+                continue;
+            }
+            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+            if stretch.end != a {
+                if polytonic(&stretch) {
+                    return true;
+                }
+                stretch.start = a;
+            }
+            stretch.end = b;
+        }
+        polytonic(&stretch)
     }
 
     /// Shape paragraph `r` (its bidi resolution `bidi`, its attributes `para`). A Standard composer

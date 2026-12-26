@@ -451,7 +451,15 @@ fn a_mixed_size_paragraph_continued_from_a_shaped_frame_is_composed_in_both() {
         let whole = laid(
             db,
             &tall,
-            &Slice { ruby: vec![], runs: story.clone(), paras: paras.to_vec(), list_count: 0, list_level_counts: vec![], continues: false },
+            &Slice {
+                ruby: vec![],
+                runs: story.clone(),
+                paras: paras.to_vec(),
+                list_count: 0,
+                list_level_counts: vec![],
+                continues: false,
+                polytonic_ends: PolytonicEnds::default(),
+            },
         );
         let first = texts(&lays[0], &shown(&parts[0]));
         // The first frame takes the text of the lines it sets.
@@ -604,7 +612,15 @@ fn whole_rest_shares(
         let starts_continued = continues;
         continues = continues_after(head.iter().rev().find_map(|r| r.text.bytes().last()), continues);
         let (list_count, list_level_counts) = counts.parts();
-        out.push(Slice { ruby: vec![], runs: head, paras: head_paras, list_count, list_level_counts, continues: starts_continued });
+        out.push(Slice {
+            ruby: vec![],
+            runs: head,
+            paras: head_paras,
+            list_count,
+            list_level_counts,
+            continues: starts_continued,
+            polytonic_ends: PolytonicEnds::default(),
+        });
         counts = next_counts;
     }
     out
@@ -1104,24 +1120,24 @@ fn ruby_moves_with_its_whole_base_across_frames() {
     assert!(split > 1 && split + 1 < runs_len(&runs));
     let ruby = RubySpan::new(split - 1, split + 1, "reading");
     let fragment = TypeFragment { runs: runs.clone(), ruby: vec![ruby.clone()], ..Default::default() };
-    let parts = distribute_fragment(db, &[&a, &b], &fragment, false, ListCounts::default());
+    let parts = distribute_fragment(db, &[&a, &b], &fragment, StoryPlace::default(), ListCounts::default());
     let offset = runs_len(&parts[0].runs);
     assert!(offset <= ruby.start);
     assert!(parts[0].ruby.is_empty());
     assert_eq!(parts[1].ruby, [RubySpan { start: ruby.start - offset, end: ruby.end - offset, ..ruby }]);
     assert_eq!(parts.iter().flat_map(|p| p.runs.iter().map(|r| r.text.as_str())).collect::<String>(), fragment.text());
     let empty = TypeFragment { runs, ..Default::default() };
-    assert_eq!(distribute_fragment(db, &[&a, &b], &empty, false, ListCounts::default()), plain);
-    assert!(distribute_fragment(db, &[], &fragment, false, ListCounts::default()).is_empty());
+    assert_eq!(distribute_fragment(db, &[&a, &b], &empty, StoryPlace::default(), ListCounts::default()), plain);
+    assert!(distribute_fragment(db, &[], &fragment, StoryPlace::default(), ListCounts::default()).is_empty());
     let mut overlapping = fragment.clone();
     overlapping.ruby.push(RubySpan::new(0, split, "overlapping"));
-    let overlap = distribute_fragment(db, &[&a, &b], &overlapping, false, ListCounts::default());
+    let overlap = distribute_fragment(db, &[&a, &b], &overlapping, StoryPlace::default(), ListCounts::default());
     assert_eq!(runs_len(&overlap[0].runs), 0);
     assert_eq!(overlap[1].ruby, overlapping.ruby);
     let mut invalid = empty.clone();
     invalid.ruby = vec![RubySpan::new(0, 0, "empty"), RubySpan::new(3, 2, "reversed"), RubySpan::new(0, runs_len(&invalid.runs) + 1, "outside")];
-    assert_eq!(distribute_fragment(db, &[&a, &b], &invalid, false, ListCounts::default()), plain);
-    let last = distribute_fragment(db, &[&a], &fragment, false, ListCounts::default());
+    assert_eq!(distribute_fragment(db, &[&a, &b], &invalid, StoryPlace::default(), ListCounts::default()), plain);
+    let last = distribute_fragment(db, &[&a], &fragment, StoryPlace::default(), ListCounts::default());
     assert_eq!(last[0].ruby, fragment.ruby, "the final frame retains overflow annotations");
 }
 
@@ -1142,7 +1158,7 @@ fn ruby_inside_multibyte_characters_flows_past_an_empty_frame() {
         ruby: vec![RubySpan::new(0, split - 1, "ending inside a character"), RubySpan::new(split - 1, split + 3, "inside characters"), valid.clone()],
         ..Default::default()
     };
-    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, false, ListCounts::default());
+    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, StoryPlace::default(), ListCounts::default());
     assert_eq!(parts.iter().flat_map(|p| &p.runs).map(|r| r.text.as_str()).collect::<String>(), text);
     assert_eq!(runs_len(&parts[1].runs), 0);
     assert_eq!(parts.len(), 3);
@@ -1168,10 +1184,93 @@ fn ruby_base_longer_than_a_frame_stays_in_last_frame_overflow() {
     assert!(runs_len(&plain[0].runs) > 0 && runs_len(&plain[0].runs) < text.len());
     let ruby = RubySpan::new(0, text.len(), "reading");
     let fragment = TypeFragment { runs, ruby: vec![ruby.clone()], ..Default::default() };
-    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, false, ListCounts::default());
+    let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, StoryPlace::default(), ListCounts::default());
     assert!(parts[..2].iter().all(|p| runs_len(&p.runs) == 0 && p.ruby.is_empty()));
     assert_eq!(parts[2].runs.iter().map(|r| r.text.as_str()).collect::<String>(), text);
     assert_eq!(parts[2].ruby, [ruby]);
+}
+
+/// Hyphenated Greek `text` shared between a frame one line high and a tall one, both as wide as
+/// `λέγον-`, from a story with polytonic Greek around it as `ends` says.
+fn greek_shares(text: &str, ends: PolytonicEnds) -> Vec<Slice> {
+    let db = FontDb::global();
+    let line = layout(db, &TextObject::point(craft_geom::Point::ZERO, "λέγον-", CharStyle::default()));
+    let width = line.lines[0].x1 - line.lines[0].x0 + 1.0;
+    let style = CharStyle { language: Some("el".into()), ..Default::default() };
+    let para = ParaStyle { hyphenate: true, justify: Justify::JustifyLeft, ..Default::default() };
+    let paras = vec![para; text.split('\n').count()];
+    let fragment = TypeFragment { runs: vec![TextRun::new(text, style)], paras, ..Default::default() };
+    let (a, b) = (sized(0.0, width, 20.0), sized(200.0, width, 400.0));
+    let parts = distribute_fragment(db, &[&a, &b], &fragment, StoryPlace { polytonic_ends: ends, ..Default::default() }, ListCounts::default());
+    let joined: String = parts.iter().flat_map(|p| &p.runs).map(|r| r.text.as_str()).collect();
+    assert_eq!((parts.len(), joined.as_str()), (2, text));
+    parts
+}
+
+/// A paragraph that runs through two frames is measured, and marked in both, by its spelling as a
+/// whole, wherever its polytonic letter is.
+#[test]
+fn a_greek_paragraph_has_one_spelling_in_all_its_frames() {
+    let whole = PolytonicEnds::default();
+    let both = PolytonicEnds { first: true, last: true };
+    let first = |parts: &[Slice]| parts[0].runs.iter().map(|r| r.text.as_str()).collect::<String>();
+    // The letter is past the first frame's text.
+    let later = greek_shares("λέγοντες ἔχοντες", whole);
+    assert_eq!(first(&later), "λέγον");
+    assert_eq!([later[0].polytonic_ends, later[1].polytonic_ends], [both; 2]);
+    // It is in the first frame, and the word that breaks is in the second.
+    let earlier = greek_shares("ἔχων λέγοντες", whole);
+    assert_eq!(first(&earlier), "ἔχων ");
+    assert_eq!([earlier[0].polytonic_ends, earlier[1].polytonic_ends], [both; 2]);
+    // There is none.
+    let none = greek_shares("λέγοντες έχοντες", whole);
+    assert_eq!(first(&none), "λέγο");
+    assert_eq!([none[0].polytonic_ends, none[1].polytonic_ends], [whole; 2]);
+    // It is in the next paragraph.
+    let next = greek_shares("λέγοντες\nἔχοντες", whole);
+    assert_eq!(first(&next), "λέγο");
+    assert_eq!([next[0].polytonic_ends, next[1].polytonic_ends], [whole, PolytonicEnds { first: false, last: true }]);
+    // It is in the text after the fragment, or before it.
+    let after = greek_shares("λέγοντες έχοντες", PolytonicEnds { first: false, last: true });
+    assert_eq!((first(&after).as_str(), after[0].polytonic_ends), ("λέγον", both));
+    let before = greek_shares("λέγοντες\nέχοντες", PolytonicEnds { first: true, last: false });
+    assert_eq!((first(&before).as_str(), before[0].polytonic_ends), ("λέγον", both));
+    assert_eq!(before[1].polytonic_ends, PolytonicEnds { first: true, last: false });
+}
+
+/// The marks read from the frames' own text are those that sharing the story out gives them, with a
+/// letter and its breathing in two frames too.
+#[test]
+fn the_spelling_of_greek_frames_is_read_from_their_text() {
+    let greek = |text: &str| {
+        let mut t = frame(0.0);
+        t.runs = vec![TextRun::new(text, CharStyle { language: Some("el".into()), ..Default::default() })];
+        t
+    };
+    let ends = |texts: &[&str]| {
+        let frames: Vec<TextObject> = texts.iter().map(|text| greek(text)).collect();
+        polytonic_ends(&frames.iter().collect::<Vec<_>>()).into_iter().map(|e| (e.first, e.last)).collect::<Vec<_>>()
+    };
+    assert_eq!(ends(&["λέγον", "τες ἔχοντες"]), [(true, true); 2]);
+    assert_eq!(ends(&["λέγο", "ντες\nἔχοντες\nκαι", "", " εγώ"]), [(false, false), (false, false), (false, false), (false, false)]);
+    assert_eq!(ends(&["ἔχων\nκαι", " εγώ\nτοῦ"]), [(true, false), (false, true)]);
+    assert_eq!(ends(&["λε", "\u{313}γω"]), [(true, true); 2]);
+    assert!(ends(&[]).is_empty());
+    // A quotation in another language is no Greek text.
+    let mut quoted = greek("ἔχοντες");
+    quoted.runs[0].style.language = Some("fr".into());
+    assert_eq!(polytonic_ends(&[&greek("λέγοντες "), &quoted]), [PolytonicEnds::default(); 2]);
+    // The start of a frame's text takes its last mark from the paragraph it ends in.
+    let cut = |text: &str, first: bool, last: bool, head: &str| {
+        let mut t = greek(text);
+        t.polytonic_ends = PolytonicEnds { first, last };
+        let ends = polytonic_ends_of_head(&t, &greek(head).runs);
+        (ends.first, ends.last)
+    };
+    assert_eq!(cut("λέγοντες\nἔχοντες", false, true, "λέγον"), (false, false), "the marked paragraph is cut off");
+    assert_eq!(cut("και\nλέγοντες ἔχοντες\nεγώ", false, false, "και\nλέγον"), (false, true), "the letter is cut off");
+    assert_eq!(cut("λέγοντες\nεγώ", true, false, "λέγον"), (true, true), "the letter is in the frame before");
+    assert_eq!(cut("και\nλέγοντες εγώ", false, true, "και\nλέγον"), (false, true), "the letter is in the frame after");
 }
 
 #[test]
@@ -1185,7 +1284,7 @@ fn joining_frame_ruby_uses_story_byte_offsets() {
     let ruby = story_ruby(&[&a, &b]);
     assert_eq!(ruby, [a.ruby[0].clone(), RubySpan { start: 4, end: 7, ..b.ruby[0].clone() }]);
     let fragment = TypeFragment { runs: story(&[&a, &b]), ruby: ruby.clone(), ..Default::default() };
-    let parts = distribute_fragment(FontDb::global(), &[&a], &fragment, false, ListCounts::default());
+    let parts = distribute_fragment(FontDb::global(), &[&a], &fragment, StoryPlace::default(), ListCounts::default());
     assert_eq!(parts[0].ruby, ruby);
     assert!(story_ruby(&[]).is_empty());
 }

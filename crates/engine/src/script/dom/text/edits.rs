@@ -32,7 +32,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ParaStyle, TypeFragment};
 use vectorcraft_js::{Data, HostError};
-use vectorcraft_text::thread::{distribute_fragment, joins_later};
+use vectorcraft_text::thread::{StoryPlace, distribute_fragment, joins_later};
 use vectorcraft_text::{FontDb, edit};
 
 use super::super::{
@@ -174,7 +174,7 @@ fn flows_back(h: &Host, doc: Doc, [id, next]: [NodeId; 2], f: &TypeFragment) -> 
         all.append(edit::copy_range(&after, 0, end));
         let fonts = FontDb::global();
         let _fonts = fonts.lend_document_composite_fonts(&st.doc.composite_fonts);
-        let parts = distribute_fragment(fonts, &[t, next], &all, t.first_para_continues, t.list_counts());
+        let parts = distribute_fragment(fonts, &[t, next], &all, StoryPlace::of(&[t, next]), t.list_counts());
         Ok(parts.first().is_some_and(|part| edit::runs_len(&part.runs) > len))
     })
 }

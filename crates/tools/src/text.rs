@@ -567,23 +567,23 @@ impl TypeTool {
             return None;
         }
         // Use Typographer's Quotes (Document Setup): a typed straight quote becomes the document's
-        // opening or closing quote, by the character before it. A `”` typed alone (the macOS Serbian
-        // Cyrillic layout's only double quote) becomes the opening quote where one opens, and stays
-        // `”` where one closes.
+        // opening or closing quote, or an apostrophe, by the characters around it. A `”` typed alone
+        // (the macOS Serbian Cyrillic layout's only double quote) becomes the opening quote where one
+        // opens, and stays `”` where one closes.
         let setup = &cx.doc.setup;
         if setup.typographers_quotes {
             let mut chars = s.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 if matches!(c, '"' | '\'') {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    return Some(setup.quotes.apply(&s, &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    return Some(setup.quotes.apply(&s, &mut before, next));
                 }
                 if cx.typed_from_keyboard
                     && let Some(q) = Quotes::typed_as_straight(c)
                 {
-                    let mut prev = self.char_before(cx, self.caret.min(self.anchor));
-                    if setup.quotes.opens_after(prev) {
-                        return Some(setup.quotes.apply(&q.to_string(), &mut prev));
+                    let (mut before, next) = self.chars_around(cx);
+                    if setup.quotes.opens_after(before) {
+                        return Some(setup.quotes.apply(&q.to_string(), &mut before, next));
                     }
                 }
             }
@@ -591,24 +591,44 @@ impl TypeTool {
         Some(s)
     }
 
-    /// The character just before byte `at` in the edited plain text, walked run by run (the quote
-    /// direction needs one character, not a copy of the whole text).
-    fn char_before(&self, cx: &ToolContext, at: usize) -> Option<char> {
-        let segments = self.plain_segments(cx)?;
-        let mut acc = 0usize;
-        let mut prev = None;
-        for segment in &segments {
-            let end = acc + segment.len();
-            if at <= acc {
-                break;
-            }
-            let local = at.min(end).saturating_sub(acc);
-            if let Some((_, c)) = segment.char_indices().take_while(|(i, _)| *i < local).last() {
-                prev = Some(c);
-            }
-            acc = end;
+    /// Where the closing single quote before the selection starts, when `s`, typed over the
+    /// selection, begins with a letter that makes it an apostrophe
+    /// ([`Quotes::closed_as_apostrophe`]) and takes the quote's look.
+    fn apostrophe_before(&self, cx: &ToolContext, s: &str) -> Option<usize> {
+        let setup = &cx.doc.setup;
+        if !cx.typed_from_keyboard || !setup.typographers_quotes {
+            return None;
         }
-        prev
+        let ([before, Some(quote)], _) = self.chars_around(cx) else { return None };
+        if !setup.quotes.closed_as_apostrophe(before, quote, s.chars().next()) {
+            return None;
+        }
+        let t = self.current(cx)?;
+        // An edit from elsewhere can leave the selection past the end of a text that is now shorter,
+        // or inside a character.
+        let (start, end) = self.sel();
+        let (start, end) = (edit::floor_run_char(&t.runs, start), edit::floor_run_char(&t.runs, end));
+        let at = start.checked_sub(quote.len_utf8())?;
+        let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
+        (look(at) == look(start)).then_some(at)
+    }
+
+    /// The two characters before the selection of the edited plain text and the one after it, read
+    /// run by run without copying the text. A selection end inside a character counts as one before
+    /// it, where the edit is made.
+    fn chars_around(&self, cx: &ToolContext) -> ([Option<char>; 2], Option<char>) {
+        let (start, end) = self.sel();
+        let mut before = [None, None];
+        let mut at = 0usize;
+        for c in self.plain_segments(cx).unwrap_or_default().into_iter().flat_map(str::chars) {
+            at += c.len_utf8();
+            if at <= start {
+                before = [before[1], Some(c)];
+            } else if at > end {
+                return (before, Some(c));
+            }
+        }
+        (before, None)
     }
 
     /// The edited object as it currently is (with the typing session's runs). A session the
@@ -680,6 +700,13 @@ impl TypeTool {
     /// Replace the selection with `insert` (or with the copied type `styled`) inside the typing
     /// session.
     fn replace(&mut self, cx: &ToolContext, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
+        self.replace_after(cx, None, insert, styled)
+    }
+
+    /// [`Self::replace`], where the quote from byte `quote` to the selection
+    /// ([`Self::apostrophe_before`]) first becomes `’`. That is an edit of its own, so ruby that
+    /// ends with the quote does not grow over the inserted text.
+    fn replace_after(&mut self, cx: &ToolContext, quote: Option<usize>, insert: &str, styled: Option<TypeFragment>) -> Vec<Action> {
         let Some(id) = self.editing else { return vec![] };
         let pending = cx.deferred_text_preview.then(|| self.current(cx)).flatten();
         let Some(t) = pending.as_ref().or_else(|| Self::text(cx, id)) else {
@@ -700,12 +727,19 @@ impl TypeTool {
         let fresh = self.typing.is_none();
         let mut ty = self.typing.take().unwrap_or_else(|| Typing::new(t, others));
         let len = edit::runs_len(&ty.cur);
-        let (a, b) = (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len));
-        ty.touch(a, b, len);
+        let (a, b) = self.sel();
+        let (mut a, mut b) = (edit::floor_run_char(&ty.cur, a), edit::floor_run_char(&ty.cur, b));
+        ty.touch(quote.map_or(a, |q| q.min(a)), b, len);
         // The document may still hold the text from before a deferred preview.
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let styles = TypeStyles::of(cx.doc);
+        if let Some(quote) = quote {
+            let selected = b - a;
+            a = edit::replace_plain(&mut after, quote, a, "’", &styles);
+            b = a + selected;
+        }
         let around = edit::ParagraphEdit::of(&after, a, b);
         let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
@@ -719,7 +753,6 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
-        let styles = TypeStyles::of(cx.doc);
         around.follow(&mut after, caret, plain, &styles);
         self.caret = caret;
         self.anchor = caret;

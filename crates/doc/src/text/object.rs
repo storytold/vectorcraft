@@ -5,7 +5,7 @@ use super::fragment::round_drawn_length;
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
-use super::{Affine, Paint, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
+use super::{Affine, Paint, PathData, Point, PolytonicEnds, Rect, TextObject, TextStyleScale, Vec2};
 use crate::appearance::stroke_paint_bounds;
 use vectorcraft_color::GradientKind;
 
@@ -195,6 +195,7 @@ impl TextObject {
             paras: Vec::new(),
             first_para_continues: false,
             first_para_lead: None,
+            polytonic_ends: PolytonicEnds::default(),
             area: AreaOptions::default(),
             path_effect: PathEffect::default(),
             path_align: PathAlign::default(),

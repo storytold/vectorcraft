@@ -23607,7 +23607,13 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
 
 - `fiLigatures` (default `false`): ff, fi and ffi become the ligature characters U+FB00, U+FB01 and U+FB03.
 - `flLigatures` (default `false`): ff, fl and ffl become U+FB00, U+FB02 and U+FB04. The longest match is taken first.
-- `quotes` (default `true`): straight quotes become the Document Setup quotes.
+- `quotes` (default `true`): straight quotes become the Document Setup quotes. A `'` between two
+  Latin, Greek, Cyrillic or Armenian letters, ligature characters included, is an apostrophe and becomes `’`; one after
+  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. With
+  straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
+  the same rule: the closing quote becomes `’` when such a letter is typed after it. Where the closing single quote also
+  closes double quotes, as in Bulgarian and Lithuanian, the typed one stays a quote: typing `a'b` gives `a“b`, and Smart
+  Punctuation makes `a'b` into `a’b`.
 - `spaces` (default `false`): two or more spaces after a period become one.
 - `dashes` (default `true`): `--` becomes an en dash and `---` an em dash.
 - `ellipsis` (default `true`): `...` becomes an ellipsis.
@@ -23643,6 +23649,9 @@ paragraphs a `start` / `end` range touches), which apply while `hyphenate` is on
   Composer does not use it.
 - `hyphenateCapitalized` (default `true`): `false` leaves words that start with a capital letter whole. Words in
   capitals only are never hyphenated.
+
+A letter and the combining marks that compose with it count as one letter. In English and the Indian languages each
+character counts.
 
 The letter and line counts are rounded, and every value is clamped to its range. Preferences › Hyphenation › Exceptions still decide the breaks of a
 listed word. The options are saved with the paragraph (`hyphenation` in `para`) only when they differ from the
@@ -23742,9 +23751,10 @@ Hunspell dictionary, hyphenation patterns and licence texts, published by storyt
 `language-packs-2`, whose `index.json` VectorCraft pins by its sha256). They are installed into the font store folder
 the Craft apps share, so a pack installed in another Craft app is used here too. A language's dictionary is looked up
 in an installed pack, then in the system's Hunspell dictionaries. Text also hyphenates from its language's installed
-pack, except in English, in French, Spanish, Dutch, Danish, Finnish and the eleven Indian languages with bundled
-patterns, which hyphenate without a pack and do not read a pack's patterns, and in the six languages listed under
-`proof.installPack`. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
+pack, except in English, in French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek,
+Ukrainian and the eleven Indian languages with bundled patterns, which hyphenate without a pack and do not read a
+pack's patterns, and in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari, where a pack
+adds no break points. The desktop app and `vectorcraft-cli` read the installed packs; the web app has none, and no
 `proof.*` commands.
 
 - `proof.packs {refresh?}` lists the packs of the index fetched last (`packs`, each with `locale`, `name`, `size` in
@@ -23767,16 +23777,17 @@ patterns, which hyphenate without a pack and do not read a pack's patterns, and 
   names (`de-Latn-AT` reads `de` after `de-latn-at`). When no installed pack has its letters, or none has patterns,
   VectorCraft's own rules apply to it in Bulgarian, Turkish and Russian, and its own patterns in German, Italian, Polish
   and Portuguese in builds that embed them; in the other languages that read a pack it stays whole. English,
-  French, Spanish, Dutch, Danish, Finnish, Hindi, Marathi, Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada,
-  Malayalam, Odia and Assamese keep the break points VectorCraft has for them, with or without a pack. A pack adds
-  no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri and Kashmiri, written in Devanagari. `locale` is
-  the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text in linked frames flows between them again, and the
-  Type tool's caret or selected characters are followed into the frame they moved to. When the characters cannot be
-  selected there, because they are split between two frames or moved into a locked or hidden one, nothing stays selected.
-  An install that ends before the command returns (`{installed: true}`) first keeps typing in progress as its own undo
-  step, and its reply has a `warning` when the selection was lost. An install in the background (`{started: true}`)
-  replies before the documents are laid out, so its reply never has the `warning`; it lays out a document once typing in
-  it has ended, and the app shows the warning in its status bar.
+  French, Spanish, Dutch, Danish, Finnish, Estonian, Lithuanian, Slovak, Slovenian, Greek, Ukrainian, Hindi, Marathi,
+  Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada, Malayalam, Odia and Assamese keep the break points VectorCraft
+  has for them, with or without a pack. A pack adds no break points in Sanskrit, Nepali, Konkani, Maithili, Bhojpuri
+  and Kashmiri, written in Devanagari. `locale` is the pack's tag, like `nl` or `pt-br` (`pt_BR` reads as `pt-br`). Text
+  in linked frames flows between them again, and the Type tool's caret or selected characters are followed into
+  the frame they moved to. When the characters cannot be selected there, because they are split between two frames or
+  moved into a locked or hidden one, nothing stays selected. An install that ends before the command
+  returns (`{installed: true}`) first keeps typing in progress as its own undo step, and its reply has a `warning`
+  when the selection was lost. An install in the background (`{started: true}`) replies before the documents
+  are laid out, so its reply never has the `warning`; it lays out a document once typing in it has ended, and the app
+  shows the warning in its status bar.
 - `proof.removePack {locale}` removes an installed pack, not while it installs. Typing in progress is kept as its own
   undo step first. Every open document is laid out and checked again without the pack, and the reply has a `warning`
   when the selection was lost, as above.

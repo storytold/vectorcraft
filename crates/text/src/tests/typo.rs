@@ -1304,6 +1304,12 @@ fn bundled_language_runs_hyphenate_with_both_composers() {
         ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
         ("da", "En speciallægepraksisplanlægning begynder."),
         ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
     ] {
         breaks_at_the_languages_points(language, text);
     }
@@ -1333,6 +1339,86 @@ fn breaks_at_the_languages_points(language: &str, text: &str) {
         t.para.hyphenate = false;
         assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
+}
+
+/// Justified, hyphenated Greek `text` in a frame as wide as `λέγον-`.
+fn narrow_greek(text: &str, composer: Composer) -> TextObject {
+    let st = CharStyle { language: Some("el".into()), ..style(14.0) };
+    let mut t = area(text, st, Rect::new(0.0, 0.0, natural_width("λέγον-", 14.0) + 1.0, 600.0), Justify::JustifyLeft);
+    t.para.composer = composer;
+    t.para.hyphenate = true;
+    t
+}
+
+/// How many characters of `t` come before its first hyphen.
+fn first_hyphen(t: &TextObject) -> Option<usize> {
+    let at = layout(db(), t).glyphs.iter().find(|g| g.len == 0)?.byte;
+    t.plain_text().get(..at).map(|before| before.chars().count())
+}
+
+/// `λέγοντες`, whose only mark is an acute, breaks as `λέγον-τες` in a paragraph with a polytonic
+/// letter anywhere in its Greek text and as `λέγο-ντες` in any other.
+#[test]
+fn a_greek_paragraph_breaks_its_words_by_one_spelling() {
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let polytonic = narrow_greek("λέγοντες ἔχοντες", composer);
+        assert_eq!(first_hyphen(&polytonic), Some(5), "{composer:?}: a breathing in the next word");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες έχοντες", composer)), Some(4), "{composer:?}: monotonic");
+        assert_eq!(first_hyphen(&narrow_greek("λέγοντες\nἔχοντες", composer)), Some(4), "{composer:?}: a breathing in the next paragraph");
+
+        let word = "λέγοντες ".len();
+        let all = polytonic.plain_text().len();
+        // Another size starts another run, which does not change the paragraph's spelling.
+        let mut two_runs = polytonic.clone();
+        edit::style_range(&mut two_runs.runs, word, all, |s| s.size = 13.0);
+        assert_eq!((two_runs.runs.len(), first_hyphen(&two_runs)), (2, Some(5)), "{composer:?}: two runs");
+        // A quotation in another language is no Greek text.
+        let mut quoted = polytonic.clone();
+        edit::style_range(&mut quoted.runs, word, all, |s| s.language = Some("fr".into()));
+        assert_eq!(first_hyphen(&quoted), Some(4), "{composer:?}: tagged French");
+        // A letter and its breathing in two runs.
+        let mut marked = narrow_greek("λέγοντες ε\u{313}χοντες", composer);
+        let mark = word + "ε".len();
+        edit::style_range(&mut marked.runs, mark, mark + "\u{313}".len(), |s| s.tracking = 1.0);
+        assert_eq!((marked.runs.len(), first_hyphen(&marked)), (3, Some(5)), "{composer:?}: the breathing in a run of its own");
+        // Latin between two Greek stretches.
+        let mut mixed = narrow_greek("λέγοντες (vide) ἔχοντες", composer);
+        edit::style_range(&mut mixed.runs, word, word + "(vide) ".len(), |s| s.language = Some("la".into()));
+        assert_eq!((mixed.runs.len(), first_hyphen(&mixed)), (3, Some(5)), "{composer:?}: Greek after another language");
+    }
+}
+
+/// An edit of one word that adds or takes out a paragraph's only polytonic letter changes the breaks
+/// of its other words.
+#[test]
+fn an_edit_changes_the_spelling_of_a_greek_paragraph() {
+    let mut t = narrow_greek("λέγοντες έχοντες", Composer::EveryLine);
+    assert_eq!(first_hyphen(&t), Some(4));
+    let at = "λέγοντες ".len();
+    edit::replace_range(&mut t.runs, at, at + "έ".len(), "ἔ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες ἔχοντες", Some(5)));
+    edit::replace_range(&mut t.runs, at, at + "ἔ".len(), "έ");
+    assert_eq!((t.plain_text().as_str(), first_hyphen(&t)), ("λέγοντες έχοντες", Some(4)));
+}
+
+/// A frame of threaded text breaks its first and last paragraphs by the spelling of their parts in
+/// other frames, and the paragraphs between by their own.
+#[test]
+fn a_threaded_frame_takes_the_spelling_of_its_end_paragraphs() {
+    let ends = |text: &str, first: bool, last: bool| {
+        let mut t = narrow_greek(text, Composer::EveryLine);
+        t.polytonic_ends = vectorcraft_doc::PolytonicEnds { first, last };
+        first_hyphen(&t)
+    };
+    assert_eq!(ends("λέγοντες", false, false), Some(4));
+    assert_eq!(ends("λέγοντες", true, false), Some(5));
+    assert_eq!(ends("λέγοντες", false, true), Some(5));
+    // Only the first or the last of two paragraphs has a word that breaks.
+    assert_eq!(ends("λέγοντες\nκαι", false, true), Some(4));
+    assert_eq!(ends("λέγοντες\nκαι", true, false), Some(5));
+    assert_eq!(ends("και\nλέγοντες", true, false), Some(4 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες", false, true), Some(5 + "και\n".chars().count()));
+    assert_eq!(ends("και\nλέγοντες\nκαι", true, true), Some(4 + "και\n".chars().count()));
 }
 
 #[test]
