@@ -442,6 +442,11 @@ impl FunctionBudget {
         }
     }
 
+    /// Whether repeating the evaluations this reading took fits within the import's budget.
+    pub(crate) fn can_read_again(&self) -> bool {
+        self.left.get() >= MAX_FUNCTION_EVALUATIONS.div_ceil(2) && self.tint_search_left.get() >= MAX_TINT_SEARCH_EVALUATIONS.div_ceil(2)
+    }
+
     fn reserve_tint_search(&self, evaluations: usize, reserve: usize) -> bool {
         let Some(left) = self.tint_search_left.get().checked_sub(evaluations) else { return false };
         if self.left.get() <= reserve + evaluations {

@@ -19,10 +19,10 @@ use super::{
     mesh_shading, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use crate::import_text::{LineFacts, in_reading_order, outlines_glyph};
+use crate::import_text::{LineFacts, outlines_glyph};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
-use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, shown_scale};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, shown_scale};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -140,6 +140,7 @@ impl<'p> Builder<'p> {
             installed_families: None,
             missing_fonts: vec![],
             file_glyphs: crate::import_fonts::FileFontGlyphs::default(),
+            carried: reshaped::CarriedType::default(),
             file_fonts: HashMap::new(),
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
@@ -190,6 +191,18 @@ impl<'p> Builder<'p> {
             sized: false,
             outlined_lines: HashMap::new(),
         }
+    }
+
+    /// Whether repeating the work this reading spent fits within the import's budgets.
+    pub(super) fn can_read_again(&self) -> bool {
+        self.function_budget.can_read_again()
+            && self.mapped_images.can_read_again()
+            && self.transfers_left >= crate::import_transfer::MAX_READS.div_ceil(2)
+            && self.clip_anchors_left >= MAX_CLIP_COPY_ANCHORS.div_ceil(2)
+            && self.mask_points_left.min(self.split_points_left) >= MAX_MASK_COPY_POINTS.div_ceil(2)
+            && self.cover_corners_left >= MAX_COVER_CORNERS.div_ceil(2)
+            && self.below_frames_left >= MAX_BELOW_FRAMES.div_ceil(2)
+            && self.outlined <= MAX_OUTLINED / 2
     }
 
     pub(super) fn id(&mut self) -> NodeId {
@@ -1734,9 +1747,8 @@ impl<'p> Builder<'p> {
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
-            } else if checked && reshaped::reshapes(&t.plain_text()) && !reshaped::draws_as(&t, &facts.ink) {
-                // The characters may be the text's in another order: the one the glyphs are read in.
-                match as_drawn.and_then(|s| in_reading_order(&t, *s)).filter(|read| reshaped::draws_as(read, &facts.ink)) {
+            } else if checked && reshaped::reshapes(&t.plain_text()) {
+                match self.reshaped_line(&t, as_drawn, &mut facts, !strokes.is_empty()) {
                     Some(read) => {
                         t = read;
                         None
@@ -3092,11 +3104,15 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
     }
 }
 
+/// How many gradient stops `p` holds.
+pub(super) fn paint_stops(p: &Paint) -> usize {
+    if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 }
+}
+
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
 /// objects in it, and how many of them a copy of `n` does not share with it ([`MaskCopy::unshared`]). The
 /// pixels of an image are shared by its copies.
 fn points_of(n: &Node) -> (usize, usize) {
-    let stops = |p: &Paint| if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 };
     let (own, unshared) = match &n.kind {
         // The copies of a path share its anchors, in chunks of 256, until one of them changes.
         NodeKind::Path { path, .. } => {
@@ -3105,13 +3121,13 @@ fn points_of(n: &Node) -> (usize, usize) {
         }
         NodeKind::Mesh(m) => (m.points.len(), m.points.len()),
         NodeKind::Text(t) => {
-            let held: usize = t.runs.iter().map(|r| r.text.len() + stops(&r.style.fill) + stops(&r.style.stroke)).sum();
+            let held: usize = t.runs.iter().map(|r| r.text.len() + paint_stops(&r.style.fill) + paint_stops(&r.style.stroke)).sum();
             (held, held)
         }
         _ => (0, 0),
     };
-    let painted = n.appearance.items.iter().map(|i| stops(i.paint())).sum::<usize>();
-    let colorized = n.extras().colorize.as_deref().map_or(0, stops);
+    let painted = n.appearance.items.iter().map(|i| paint_stops(i.paint())).sum::<usize>();
+    let colorized = n.extras().colorize.as_deref().map_or(0, paint_stops);
     (own.saturating_add(painted).saturating_add(colorized), unshared.saturating_add(colorized))
 }
 

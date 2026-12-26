@@ -308,10 +308,19 @@ fn ligature_glyphs(
     out
 }
 
+/// The scripts with a shaping model that sets signs before their consonant, in the order of their
+/// tags. But for Khmer, the shaper uses it only for a font without a `GSUB` table or with the script
+/// in it. For the scripts of India, the tags that end in 3 choose the model that applies `ccmp` before
+/// it moves the signs.
+const REORDERED_SCRIPTS: [&[u8; 4]; 12] =
+    [b"bng3", b"dev3", b"gjr3", b"gur3", b"khmr", b"knd3", b"mlm3", b"mym2", b"ory3", b"sinh", b"tel3", b"tml3"];
+
 /// A `GSUB` table that draws each of `ligatures` (as [`ligature_glyphs`] gives them, numbered after
-/// `made`, the font's other glyphs, and `.notdef`) for its characters. Standard ligatures (`liga`)
-/// apply by default. A separate discretionary lookup (`dlig`) lets imported text preserve the
-/// boundary between adjacent ligatures. Each lookup tries the longest ligatures first.
+/// `made`, the font's other glyphs, and `.notdef`) for its characters, in any script. In
+/// [`REORDERED_SCRIPTS`] the ligatures form with `ccmp` and `locl` too, while the characters are in
+/// the order they are read. Standard ligatures (`liga`) apply by default. A separate
+/// discretionary lookup (`dlig`) lets imported text preserve the boundary between adjacent
+/// ligatures. Each lookup tries the longest ligatures first.
 fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u16)]) -> Option<write_fonts::tables::gsub::Gsub> {
     use write_fonts::tables::gsub::{Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup, SubstitutionLookupList};
     use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, Script, ScriptList, ScriptRecord};
@@ -357,13 +366,12 @@ fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u
         })
         .collect();
     let lookup = SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables));
-    let script = Script::new(Some(LangSys::new(vec![0, 1])), vec![]);
+    let script = |tag: &[u8; 4], features| ScriptRecord::new(Tag::new(tag), Script::new(Some(LangSys::new(features)), vec![]));
+    let reordered = REORDERED_SCRIPTS.into_iter().map(|tag| script(tag, vec![0, 1, 2, 3]));
+    let feature = |tag: &[u8; 4], lookup| FeatureRecord::new(Tag::new(tag), Feature::new(None, vec![lookup]));
     Some(Gsub::new(
-        ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script)]),
-        FeatureList::new(vec![
-            FeatureRecord::new(Tag::new(b"dlig"), Feature::new(None, vec![1])),
-            FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])),
-        ]),
+        ScriptList::new(std::iter::once(script(b"DFLT", vec![1, 2])).chain(reordered).collect()),
+        FeatureList::new(vec![feature(b"ccmp", 0), feature(b"dlig", 1), feature(b"liga", 0), feature(b"locl", 1)]),
         SubstitutionLookupList::new(vec![lookup.clone(), lookup]),
     ))
 }
@@ -654,6 +662,25 @@ mod tests {
         // Letterspaced type sets ligatures apart, as with an installed font.
         let apart = laid_out(&letters, &[fi()], "fil", CharStyle { tracking: 200.0, ..CharStyle::default() });
         assert_eq!(apart.len(), 3, "{apart:?}");
+    }
+
+    /// A vowel sign written after its consonant is drawn before it in a font with ligatures too, and
+    /// the ligatures form before it moves: a conjunct with the sign after it, and a syllable drawn as
+    /// one glyph with its sign.
+    #[test]
+    fn a_vowel_sign_is_drawn_before_its_consonant_in_a_font_with_ligatures() {
+        // Ka, Ga and the vowel sign I, with glyphs for Ka, virama and Ssa and for Ga with the sign.
+        let letters = [boxed('\u{0915}', 400.0, 500.0), boxed('\u{0917}', 350.0, 500.0), boxed('\u{093F}', 200.0, 700.0)];
+        let ligature = |text: &str, width: f64| FileLigature {
+            text: text.into(),
+            outline: Rect::new(0.0, 0.0, width, 700.0).to_path(0.1),
+            advance: width + 50.0,
+        };
+        let ligatures = [ligature("\u{0915}\u{094D}\u{0937}", 600.0), ligature("\u{0917}\u{093F}", 500.0)];
+        let text = "\u{0915}\u{094D}\u{0937}\u{093F}\u{0915}\u{093F}\u{0917}\u{093F}";
+        let got = laid_out(&letters, &ligatures, text, CharStyle::default());
+        let advances: Vec<f64> = got.iter().map(|g| g.2).collect();
+        assert_eq!(advances, [250.0, 650.0, 250.0, 450.0, 550.0], "the sign and the conjunct, the sign and Ka, then Ga with its sign: {got:?}");
     }
 
     /// Longer ligatures win over the shorter ones they start with (ffi over ff), and a character the

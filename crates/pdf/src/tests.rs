@@ -48,6 +48,7 @@ mod reader_compat;
 mod reader_streaming;
 mod realtext;
 mod reshaped;
+mod reshaped_file_fonts;
 mod rgb_spot;
 mod settings;
 mod spread;

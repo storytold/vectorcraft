@@ -5,6 +5,7 @@ use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
+use super::reshaped::KeptFonts;
 use super::state::{Builder, OutlinedLines, touches};
 use super::{
     Affine, Arc, Artboard, AtomicBool, BlendMode, ColorMode, Colors, Context, CropTo, Document, FillRule, HashMap, HashSet, ImportOptions,
@@ -474,6 +475,33 @@ fn read_opened(
     reader: &craft::pdf::OpenOptions,
     original: &craft::pdf::syntax::Pdf,
 ) -> Result<ImportReport, PdfError> {
+    let mut reading = read_pages(bytes, opts, reader, original, None)?;
+    loop {
+        reading = match reading {
+            Reading::Done(report) => return Ok(*report),
+            // The first reading has reported every page.
+            Reading::Again(fonts) => cancel::quiet(|| read_pages(bytes, opts, reader, original, Some(fonts)))?,
+        };
+    }
+}
+
+/// What a reading of a PDF's pages gives ([`read_pages`]).
+enum Reading {
+    Done(Box<ImportReport>),
+    /// Type that came in as outlines draws as the file does in these fonts, which only every page
+    /// together gives: the pages are to be read again with them.
+    Again(KeptFonts),
+}
+
+/// One reading of the pages of [`read_opened`], with the `fonts` an earlier one kept. A reading with
+/// fonts is always [`Reading::Done`].
+fn read_pages(
+    bytes: &[u8],
+    opts: &ImportOptions,
+    reader: &craft::pdf::OpenOptions,
+    original: &craft::pdf::syntax::Pdf,
+    fonts: Option<KeptFonts>,
+) -> Result<Reading, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut imports) = IMPORTS.lock() {
         let n = imports.entry(bytes.as_ptr() as usize).or_default();
@@ -497,6 +525,7 @@ fn read_opened(
     doc.layers.clear();
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
     let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    b.carried.fonts = fonts;
     b.strokes_in_range = opts.strokes_in_range;
     // The art of a group that is off (drawn as `all_on` turned it on) or doesn't print mustn't
     // show or print on its page's layer.
@@ -697,7 +726,10 @@ fn read_opened(
     stack_groups(&mut slots, &order);
     // The fonts the file carries for families that aren't available, kept with the document: the
     // type set in them is drawn in them and spaced from the file's own widths.
-    let kept = std::mem::take(&mut b.file_glyphs).keep(&mut b.images);
+    let kept = match b.keep_fonts() {
+        Ok(kept) => kept,
+        Err(fonts) => return Ok(Reading::Again(fonts)),
+    };
     for (n, slot) in slots.into_iter().enumerate() {
         let mut layer = match slot {
             Slot::Page(l) => *l,
@@ -765,7 +797,7 @@ fn read_opened(
         picked_pages.all(|page| std::mem::discriminant(&page.rotation()) == rotation && f64::from(page.user_unit()) == user_unit)
     });
     let graphic_style_trim_transform = same_axes.then_some(first_trim_transform);
-    Ok(ImportReport {
+    Ok(Reading::Done(Box::new(ImportReport {
         document: doc,
         warnings,
         native: crate::editing::editing_in(pdf),
@@ -773,7 +805,7 @@ fn read_opened(
         bounding_source,
         graphic_style_trim_transform,
         user_unit,
-    })
+    })))
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque

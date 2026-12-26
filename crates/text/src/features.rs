@@ -348,6 +348,13 @@ impl OtFeatures {
             v.push(f(b"liga", false));
             v.push(f(b"clig", false));
         }
+        let file_ligatures = |t: &String| matches!(t.as_str(), FILE_LIGATURE | FILE_NO_LIGATURE | FILE_DISCRETIONARY_LIGATURE);
+        if st.file_font_id.is_some() && st.features.iter().take(MAX_STYLE_FEATURES).any(file_ligatures) {
+            // The ligatures of a font built from a file's glyphs ([`crate::file_font`]) form with
+            // these two in scripts whose signs are set before their consonant.
+            v.push(f(b"ccmp", liga));
+            v.push(f(b"locl", s.discretionary_ligatures));
+        }
         if !s.contextual {
             v.push(f(b"calt", false));
         }
@@ -473,6 +480,12 @@ mod tests {
         assert!(settings(&style).is_empty(), "an installed face uses standard ligature defaults");
         let mut retained = CharStyle { file_font_id: Some(1), ..style };
         assert_eq!(settings(&retained), [("liga".to_owned(), 0), ("dlig".to_owned(), 1)]);
+        let early = |style: &CharStyle| {
+            let resolved = features.resolve(style);
+            resolved.iter().filter(|f| [Tag::new(b"ccmp"), Tag::new(b"locl")].contains(&f.tag)).map(|f| f.value).collect::<Vec<_>>()
+        };
+        assert_eq!(early(&retained), [0, 1], "the features of the scripts that reorder signs follow the ligature settings");
+        assert_eq!(early(&CharStyle { features: vec![], ..retained.clone() }), [0; 0], "other type in a file's font keeps them on");
         retained.features.push("-dlig".into());
         assert_eq!(settings(&retained), [("liga".to_owned(), 0)], "an explicit edit overrides the imported discretionary ligature");
     }
