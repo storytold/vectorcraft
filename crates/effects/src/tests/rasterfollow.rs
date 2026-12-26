@@ -4145,6 +4145,25 @@ fn a_live_objects_copies_past_the_budget_each_keep_their_shadow() {
     assert_eq!(shadows_in(&art).len(), paths);
 }
 
+#[test]
+fn a_live_object_keeps_its_shadow_when_the_first_copy_reservation_fails() {
+    let mut n = Node::new(NodeId(420), repeated_once(square(421, vec![])));
+    let piece = crate::expanded_live_group(None, &n);
+    assert_eq!(piece.children().unwrap().len(), 1);
+    n.appearance.effects = vec![shadow(10.0, 0.0, 0.0), transform(json!({"moveV": 50, "copies": 1}))];
+
+    // The repeat is already evaluated, so the budget starts at the copying step.
+    let result = vectorcraft_doc::live::with_placement_work(&mut 0, || {
+        let art = crate::reshape(None, &n, Some(&piece)).unwrap();
+        assert_eq!(paths_in(&art), 1);
+        let [original] = art.children().unwrap().as_slice() else { panic!("expected the surviving original") };
+        let shadows = shadows_in(original);
+        assert!(near(&shadows, &[(10.0, 0.0)]), "{shadows:?}");
+        ((), 0)
+    });
+    assert!(result.is_none());
+}
+
 /// A live object without a raster effect before its copies draws them as the plain group does, with a
 /// shadow listed after the Transform effect once around them. One whose Transform effect makes no
 /// copies, or that has a linked opacity mask, visible Crop Marks or Vector Halftone, a visible

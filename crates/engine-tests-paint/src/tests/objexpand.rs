@@ -657,6 +657,38 @@ fn a_groups_effects_after_its_members_own_expand_as_the_canvas_draws_them() {
     assert!((w - 60.0).abs() < 1e-6, "{w}");
 }
 
+/// Expand Appearance of a blurred placed document that a Transform effect copies draws the image in
+/// the placed file, which the document itself does not hold, in every copy.
+#[test]
+fn expanding_blurred_copies_of_a_placed_document_keeps_its_embedded_image() {
+    let mut source = session();
+    let red = [255, 0, 0, 255].repeat(40 * 40);
+    let pixels =
+        craft_image_codecs::Image::from_raw(40, 40, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, red).unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    run(&mut source, "file.place", json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [65, 100], "link": false}));
+    let dir = vectorcraft_testkit::TempDir::new("expand-placed-image");
+    let path = dir.join("image.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&source.doc().unwrap().doc)).unwrap();
+
+    let mut s = session();
+    let placed = run(&mut s, "file.place", json!({"path": path, "at": [100, 100], "link": true}));
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    assert!(matches!(node(&s, id).kind, NodeKind::PlacedDocument(_)));
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}}));
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 70, "copies": 1}}));
+    let before = render(&s);
+    for x in [65, 135] {
+        let [r, g, b, _] = before.pixel(x, 100);
+        assert!(r > 200 && g < 60 && b < 60, "the image is visible at x = {x}");
+    }
+
+    run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+    assert!(matches!(node(&s, id).kind, NodeKind::Image(_)));
+    let diff = differing(&before, &render(&s), 64);
+    assert!(diff < 100, "{diff} pixels differ");
+}
+
 /// A group's Transform effect runs after the own Offset Path of an image in it in Expand Appearance
 /// as on the canvas: the 100 pt image cut to 80 pt and scaled by half shows 40 pt.
 #[test]

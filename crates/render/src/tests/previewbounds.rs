@@ -554,7 +554,9 @@ fn each_copy_of_a_live_object_is_measured_with_its_own_shadow() {
         let id = insert(&mut alone, n.clone());
         let exported = painted(&effects::bake_document(&alone).unwrap()).unwrap();
         let reach = crate::fx::painted_reach(&alone.symbol_boxes(), alone.node(id).unwrap()).unwrap();
-        assert!(near(reach, exported, 2.5), "{what}: a change draws {reach:?} again, and the export paints {exported:?}");
+        // The original adds 40 pt above, and the copy adds 80 pt to the left and below.
+        let expected = Rect::new(exported.x0 - 80.0, exported.y0 - 40.0, exported.x1, exported.y1 + 80.0);
+        assert!(near(reach, expected, 2.5), "{what}: a change draws {reach:?} again, expected {expected:?}");
         let plain = with(effects::expanded_live_group(None, &with(n.clone(), &[])), &fx);
         let of_group = assert_measured_as_painted(d.clone(), plain, 1.5, &format!("the group of the {what}"));
         let measured = assert_measured_as_painted(d, n, 1.5, what);
@@ -590,7 +592,8 @@ fn an_image_on_white_around_a_live_objects_copies_holds_its_members_shadows_once
             let (got, want) = (area(&live), area(&group));
             assert!(near(got, want, 1.5), "{what}: the image {got:?}, around the group {want:?}");
             if (held, kind) == ("a square", "envelope") {
-                assert!(near(got, Rect::new(150.0, 150.0, 210.0, 290.0), 1.5), "{what}: the image {got:?}");
+                // Both shadows add 100 pt on each side, and the copy adds 60 pt below.
+                assert!(near(got, Rect::new(50.0, 50.0, 270.0, 330.0), 1.5), "{what}: the image {got:?}");
             }
             let room = |n: &Node| crate::fx::cull_bounds(&symbols, &with(n.clone(), &copies)).unwrap();
             let (got, want) = (room(&live), room(&group));

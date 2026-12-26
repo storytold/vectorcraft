@@ -365,8 +365,8 @@ pub(crate) fn copied_container_art(
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let max = Budget::EFFECTS.at_least(art_cost(&art));
         let room = copy_room(&art);
-        copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max, &room);
-        if let Some(children) = art.children_mut() {
+        let (_, wrapped) = copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max, &room);
+        if wrapped && let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
             let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
@@ -4328,14 +4328,14 @@ fn copied_raster_art(
         }
         let max = budget.at_least(art_cost(&art));
         let room = copy_room(&art);
-        copy_art(&mut art, m, copies, scaling, max, &room);
+        let (_, wrapped) = copy_art(&mut art, m, copies, scaling, max, &room);
         if let Some((_, complete)) = check.as_mut()
             && art.children().map_or(0, Vec::len) <= copies
             && !vectorcraft_doc::live::copies_left_out()
         {
             **complete = false;
         }
-        if let Some(children) = art.children_mut() {
+        if wrapped && let Some(children) = art.children_mut() {
             copies_follow(children, m, n.id, live.as_ref().map(|(piece, earlier)| (piece, *earlier)), filters.as_ref());
         }
     }
@@ -6275,7 +6275,7 @@ impl Step<'_> {
             && copy_whole
         {
             if !own {
-                *used = copy_art(art, m, copies, copy_scaling(options), max, &self.room);
+                *used = copy_art(art, m, copies, copy_scaling(options), max, &self.room).0;
                 let short = self.strict && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
                 return Ran { kept: false, took: true, masks: false, short, whole: None };
             }
@@ -6286,7 +6286,7 @@ impl Step<'_> {
             let rest = used.minus(before).plus(art.extras().mask.as_deref().map_or(Budget { anchors: 0, lines: 0 }, |k| copy_cost(&k.art)));
             // Art that its own effects left empty has nothing to copy.
             let empty = art.geometric_bounds().is_none();
-            let made = copy_art(art, m, copies, copy_scaling(options), max.minus(rest), &self.room);
+            let (made, _) = copy_art(art, m, copies, copy_scaling(options), max.minus(rest), &self.room);
             *used = rest.plus(made);
             let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
@@ -7150,8 +7150,8 @@ fn without_empty_subpaths(n: &mut Node) -> usize {
 /// no room for their anchors ([`vectorcraft_doc::live::with_copy_room`]). For any other reason, fewer
 /// copies than asked of art that has bounds fail an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
-/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns what the art costs after.
-fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> Budget {
+/// Shaper group ([`crate::group::drop_shaper_sources`]). Returns the cost and whether it installed wrappers.
+fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::Scaling, budget: Budget, room: &Cell<isize>) -> (Budget, bool) {
     copy_art_counting(art, m, copies, scaling, budget, (room, 0))
 }
 
@@ -7164,9 +7164,9 @@ fn copy_art_counting(
     scaling: vectorcraft_doc::Scaling,
     budget: Budget,
     (room, around): (&Cell<isize>, usize),
-) -> Budget {
+) -> (Budget, bool) {
     crate::group::drop_shaper_sources(art);
-    let Some(mut members) = art.children().cloned() else { return art_cost(art) };
+    let Some(mut members) = art.children().cloned() else { return (art_cost(art), false) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut original = Node::group(art.id, members);
@@ -7178,7 +7178,7 @@ fn copy_art_counting(
     let mut copied = 0usize;
     if !vectorcraft_doc::live::reserve_placement_work(|| original.count_with_masks()) {
         crate::note_incomplete_effect();
-        return made;
+        return (made, false);
     }
     // The group around the original is a node more.
     room.set(room.get() + room_for(freed) - 1);
@@ -7225,7 +7225,7 @@ fn copy_art_counting(
     if let Some(extras) = art.extras_if_any() {
         extras.clip_paint_bounds = None;
     }
-    made
+    (made, true)
 }
 
 /// Replace `object` ([`is_whole_object`]) by a group with its id and name of it and `copies` more
@@ -7254,9 +7254,14 @@ fn copy_object(
         children.push(Arc::new(one));
     }
     // Each copy is a group of the object's one member, which is taken out of the group below.
-    let made = copy_art_counting(object, m, copies, scaling, budget, (room, 1));
+    let (made, wrapped) = copy_art_counting(object, m, copies, scaling, budget, (room, 1));
+    if !wrapped {
+        if let Some(original) = object.children_mut().and_then(Vec::pop) {
+            *object = Arc::unwrap_or_clone(original);
+        }
+        return (copy_cost(object), 0);
+    }
     let count = object.children().map_or(0, |c| c.len().saturating_sub(1));
-    // [`copy_art`] leaves the object itself when it makes no copy.
     for c in object.children_mut().into_iter().flatten().filter(|c| !c.extras().drawn_object) {
         if let Some([one]) = c.children().map(Vec::as_slice) {
             let one = one.clone();
