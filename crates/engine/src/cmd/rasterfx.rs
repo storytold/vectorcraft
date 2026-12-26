@@ -17,6 +17,7 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -34,6 +35,7 @@ use vectorcraft_render::{AntiAlias, RenderOptions};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
+mod masks;
 mod report;
 mod shadow_cache;
 mod spots;
@@ -352,9 +354,11 @@ thread_local! {
 /// positive, or when its PNG can't be encoded. Art that keeps the spot inks it is painted with
 /// makes a group of images ([`spots::group`]).
 pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale: f64, compression: PngCompression) -> Option<Node> {
-    effect_image_with_cache(out, whole, holds, scale, compression, None)
+    effect_image_with_cache(out, whole, holds, scale, compression, None, None)
 }
 
+/// [`effect_image`] with the kept images of shadows, for a job that prints the spot inks of
+/// `spot_plates` on plates of their own ([`spots::Spots::for_plates`]).
 fn effect_image_with_cache(
     out: &mut Document,
     whole: &Node,
@@ -362,6 +366,7 @@ fn effect_image_with_cache(
     scale: f64,
     compression: PngCompression,
     cache: Option<&mut ShadowCache>,
+    spot_plates: Option<&BTreeSet<String>>,
 ) -> Option<Node> {
     debug_assert!(cache.is_none() || matches!(holds, Holds::Shadows));
     let (region, scale) = effect_region(out, whole, scale)?;
@@ -375,7 +380,8 @@ fn effect_image_with_cache(
     // Anti-alias off: hard edges (the effects themselves stay smooth).
     let anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
     if matches!(holds, Holds::Everything)
-        && let Some(images) = effect_images_in_spots(out, whole, region, scale, anti_alias)
+        && let Some(found) = spots::Spots::for_plates(out, whole, spot_plates)
+        && let Some(images) = effect_images_in_spots(out, whole, &found, region, scale, anti_alias)
     {
         return Some(images);
     }
@@ -406,10 +412,9 @@ fn effect_image_with_cache(
     Some(effect_node(out, blob, size, region, scale))
 }
 
-/// The images [`effect_image`] makes of `whole` over `region`, keeping the spot inks it is painted
-/// with; `None` when it keeps none, or an image can't be made.
-fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
-    let found = spots::Spots::of(out, whole)?;
+/// The images [`effect_image`] makes of `whole` over `region`, keeping the spot inks `found` in it;
+/// `None` when an image can't be made.
+fn effect_images_in_spots(out: &mut Document, whole: &Node, found: &spots::Spots, region: Rect, scale: f64, anti_alias: AntiAlias) -> Option<Node> {
     // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
     // colors are, so each plate and the process image sample the same art.
     let fine = out.color_mode == ColorMode::Cmyk;
@@ -424,7 +429,7 @@ fn effect_images_in_spots(out: &mut Document, whole: &Node, region: Rect, scale:
     out.raster_effects.finish_pixels(&mut process.pixels);
     let size = (process.width, process.height);
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    spots::group(out, (&process.to_straight(), process.width), plates, &place)
+    spots::group(out, (&process.to_straight(), process.width), plates, found.needs_plates, &place)
 }
 
 /// The image node of `out` that shows `blob`, `width` × `height` pixels of raster effects over
@@ -614,7 +619,8 @@ fn make_raster_image(
     let whole = effect_art(n, below, members);
     let scale = image_scale(d, n);
     if !below {
-        let image = effect_image(d, &whole, Holds::Everything, scale, compression)?;
+        let spot_plates = report.as_deref().map(|r| &r.spot_plates);
+        let image = effect_image_with_cache(d, &whole, Holds::Everything, scale, compression, None, spot_plates)?;
         if let Some(report) = report {
             report.record_svg_previews(d, &whole, std::slice::from_ref(&image));
         }
@@ -622,7 +628,7 @@ fn make_raster_image(
     }
     if vectorcraft_render::casts_alone(&whole, split_at(&whole)) {
         let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
-        return effect_image_with_cache(d, &whole, Holds::Shadows, scale, compression, cache);
+        return effect_image_with_cache(d, &whole, Holds::Shadows, scale, compression, cache, None);
     }
     let mut bare = whole.clone();
     strip_raster(&mut bare, false);
@@ -742,7 +748,7 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
     });
     // The process-color fallback stays RGB, as the object keeps its own opacity mask and the
     // image's transparency would need one too; upgrade when CMYK images carry alpha.
-    let mut image = match rasterize_in_spots(d, &whole, &p) {
+    let mut image = match rasterize_in_spots(d, &whole, &p, report.as_deref().map(|r| &r.spot_plates)) {
         Some(image) => image,
         None => super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", false, false).ok()?.into_node(d),
     };
@@ -773,12 +779,13 @@ fn rasterize_effect_image(d: &mut Document, n: &Node, report: Option<&mut Flatte
 }
 
 /// The images Effect › Rasterize makes of `whole` with the params `p`, keeping the spot inks it is
-/// painted with ([`spots::group`]); `None` when it keeps none, or an image can't be made.
-fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node> {
+/// painted with ([`spots::group`]), for a job that prints those of `spot_plates` on plates of their
+/// own; `None` when it keeps none, or an image can't be made.
+fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, spot_plates: Option<&BTreeSet<String>>) -> Option<Node> {
     if p["colorModel"] != RasterColorModel::Document.id() {
         return None;
     }
-    let found = spots::Spots::of(d, whole)?;
+    let found = spots::Spots::for_plates(d, whole, spot_plates)?;
     // As in `effect_images_in_spots`: the plates sample the art as the process image does.
     let fine = d.color_mode == ColorMode::Cmyk;
     let raster = |(doc, art): (Document, Node), p: &Value| super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", false, fine).ok();
@@ -798,7 +805,7 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value) -> Option<Node>
         image.blob = blob;
         image.into_node(d)
     };
-    spots::group(d, (&pixels, width), plates, &place)
+    spots::group(d, (&pixels, width), plates, found.needs_plates, &place)
 }
 
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
@@ -1183,7 +1190,7 @@ pub(super) fn raster_export_reaches(doc: &Document, n: &Node, raster_symbols: bo
 fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = walk(out, &m.art, report)
+        && let Some(art) = report.in_mask(|report| walk(out, &m.art, report))
     {
         m.art = Arc::new(art);
     }
@@ -1410,7 +1417,7 @@ fn staged_image(out: &mut Document, n: &Node, v: Node, report: &mut FlattenRepor
 fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = staged(out, &m.art, report)
+        && let Some(art) = report.in_mask(|report| staged(out, &m.art, report))
     {
         m.art = Arc::new(art);
         return true;
@@ -1454,7 +1461,8 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         changed = true;
     }
     for i in 0..out.symbols.len() {
-        if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| staged(&mut out, &a, report))
+        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
+        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| staged(&mut out, &a, report)))
             && let Some(s) = out.symbols.get_mut(i)
         {
             s.art = Arc::new(art);
@@ -1462,7 +1470,8 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         }
     }
     for i in 0..out.patterns.len() {
-        if let Some(art) = out.patterns.get(i).map(|p| p.art.clone()).and_then(|a| staged_all(&mut out, &a, report))
+        let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
+        if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| staged_all(&mut out, &a, report)))
             && let Some(p) = out.patterns.get_mut(i)
         {
             p.art = art;
@@ -1493,17 +1502,35 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
-    flatten_raster_effects_noting(doc).0
+    flatten_raster_effects_noting(doc, None).0
 }
 
-/// [`flatten_raster_effects`], with the images that failed to decode in the effects of each object
-/// that lost any, and the images that staging makes for later effects. A piece the flattening
-/// makes is listed as the innermost object of `doc` around it.
-pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>, RasterImageNotes) {
+/// [`flatten_raster_effects`] for a print job with the settings `set`. Where the job separates, the
+/// images of art whose spot inks all print on plates of their own keep those inks whatever the
+/// blending modes in it ([`spots::Spots::for_plates`]).
+pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::PrintSettings) -> Option<Document> {
+    flatten_raster_effects_noting(doc, Some(set)).0
+}
+
+/// [`flatten_raster_effects`], or [`flatten_raster_effects_for_print`] with the settings `print`,
+/// with the images that failed to decode in the effects of each object that lost any, and the
+/// images that staging makes for later effects. A piece the flattening makes is listed as the
+/// innermost object of `doc` around it.
+pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, RasterImageNotes) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
     let mut report = FlattenReport::new(Which::All, doc);
-    let flat = flatten(doc, &mut report);
+    if let Some(set) = print.filter(|set| set.output.mode.separates()) {
+        report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+    }
+    let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
+    let flat = match masked {
+        Some((masked, names)) => {
+            report.mask_definitions = names;
+            flatten(&masked, &mut report)
+        }
+        None => flatten(doc, &mut report),
+    };
     (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
 }
 
@@ -1563,14 +1590,16 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         out.layers = layers;
     }
     for i in 0..out.symbols.len() {
-        if let Some(art) = out.symbols.get(i).map(|s| s.art.clone()).and_then(|a| walk(&mut out, &a, report))
+        let symbol = out.symbols.get(i).map(|s| (s.name.clone(), s.art.clone()));
+        if let Some(art) = symbol.and_then(|(name, a)| report.in_definition(&name, |report| walk(&mut out, &a, report)))
             && let Some(s) = out.symbols.get_mut(i)
         {
             s.art = Arc::new(art);
         }
     }
     for i in 0..out.patterns.len() {
-        if let Some(art) = out.patterns.get(i).map(|p| p.art.clone()).and_then(|a| walk_all(&mut out, &a, report))
+        let pattern = out.patterns.get(i).map(|p| (p.name.clone(), p.art.clone()));
+        if let Some(art) = pattern.and_then(|(name, a)| report.in_definition(&name, |report| walk_all(&mut out, &a, report)))
             && let Some(p) = out.patterns.get_mut(i)
         {
             p.art = art;

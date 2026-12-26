@@ -9,7 +9,7 @@ use craft_image_codecs::{ChannelLayout, SampleType};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
-use vectorcraft_doc::inks::{spot_color, visit_node_colors};
+use vectorcraft_doc::inks::{spot_color, tree_blends_on_spot_ink, visit_node_colors};
 use vectorcraft_doc::separated::MAX_PLATES;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind, OpacityMask, RasterColorModel};
@@ -22,6 +22,9 @@ pub(super) struct Spots {
     /// The symbols and patterns the art shows, by name.
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether the art has a mode that [`blends_inks`] refuses: its process image then differs from
+    /// what the art shows without its plates.
+    pub needs_plates: bool,
 }
 
 impl Spots {
@@ -30,14 +33,26 @@ impl Spots {
     /// every ink alike ([`keeps_inks`], [`blends_inks`]). `None` for other art and for art without
     /// spot inks.
     pub fn of(d: &Document, art: &Node) -> Option<Spots> {
+        Self::for_plates(d, art, None)
+    }
+
+    /// [`Self::of`] for a job that prints the spot inks named in `separate` on plates of their own.
+    /// Art whose spot inks are all among them keeps them whatever its blending modes: the plates of
+    /// spot inks are drawn with the modes that spot inks blend with ([`BlendMode::on_spot_ink`]), and
+    /// the process colors with the art's.
+    pub fn for_plates(d: &Document, art: &Node, separate: Option<&BTreeSet<String>>) -> Option<Spots> {
         let look = &d.raster_effects;
         if !look.preserve_spot_colors || look.color_model != RasterColorModel::Document {
             return None;
         }
-        let mut found = Found::default();
+        let mut found = Found { any_mode: separate.is_some_and(|s| !s.is_empty()), ..Default::default() };
         found.visit(d, art, true).then_some(())?;
-        let inks: Vec<String> = found.inks.into_iter().collect();
-        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols: found.symbols, patterns: found.patterns })
+        if found.needs_plates && !separate.is_some_and(|s| found.inks.is_subset(s)) {
+            return None;
+        }
+        let Found { inks, symbols, patterns, needs_plates, .. } = found;
+        let inks: Vec<String> = inks.into_iter().collect();
+        (1..=MAX_PLATES).contains(&inks.len()).then_some(Spots { inks, symbols, patterns, needs_plates })
     }
 
     /// How many images the art's raster effects make at most: each ink's, the process colors' and
@@ -85,9 +100,25 @@ struct Found {
     inks: BTreeSet<String>,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
+    /// Whether modes that [`blends_inks`] refuses are taken, noting in `needs_plates` that there is
+    /// one: they work only where every spot ink prints on a plate of its own.
+    any_mode: bool,
+    needs_plates: bool,
 }
 
 impl Found {
+    /// Can art that blends with `mode` be made ink by ink?
+    fn takes(&mut self, mode: BlendMode) -> bool {
+        let every_job = blends_inks(mode);
+        self.needs_plates |= !every_job;
+        every_job || self.any_mode
+    }
+
+    /// Can art with `effects` be made ink by ink ([`keeps_inks`])?
+    fn takes_effects(&mut self, effects: &[Effect]) -> bool {
+        effects.iter().all(|e| keeps_inks(e, &mut |mode| self.takes(mode)))
+    }
+
     /// Note the spot inks, symbols and patterns of `n` and what it shows. `false` when its raster
     /// effects can't be made ink by ink. The members of `n` follow it unless it is not the `top`.
     fn visit(&mut self, d: &Document, n: &Node, top: bool) -> bool {
@@ -103,10 +134,10 @@ impl Found {
             return true;
         }
         let e = n.extras();
-        let own = blends_inks(n.blend)
+        let own = self.takes(n.blend)
             && e.color_mask.is_none()
             && e.mask.as_ref().is_none_or(|m| plain(&m.art))
-            && n.appearance.effects.iter().all(keeps_inks)
+            && self.takes_effects(&n.appearance.effects)
             && n.appearance.items.iter().all(|i| self.item(d, i));
         let shown = own
             && match &n.kind {
@@ -118,7 +149,7 @@ impl Found {
                 NodeKind::SymbolInstance { symbol, .. } => {
                     e.symbol_overrides
                         .iter()
-                        .all(|o| o.blend.is_none_or(blends_inks) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
+                        .all(|o| o.blend.is_none_or(|mode| self.takes(mode)) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
                         && (!self.symbols.insert(symbol.clone())
                             || d.symbols.iter().find(|s| s.name == *symbol).is_none_or(|s| self.visit(d, &root_shown(&s.art), true)))
                 }
@@ -136,7 +167,7 @@ impl Found {
             AppearanceItem::Stroke(l) => (l.blend, l.brush.is_some()),
         };
         // A brush's art has colors of its own.
-        !brushed && blends_inks(blend) && item.effects().iter().all(keeps_inks) && self.paint(d, item.paint())
+        !brushed && self.takes(blend) && self.takes_effects(item.effects()) && self.paint(d, item.paint())
     }
 
     fn paint(&mut self, d: &Document, p: &Paint) -> bool {
@@ -160,7 +191,8 @@ fn plain(n: &Node) -> bool {
 
 /// Does blending mode `mode` work with the white that replaces colors absent from a plate?
 /// Normal knocks out the ink below; Multiply, Darken and Color Burn leave it there. Other modes
-/// either change that ink or combine channels, so their art falls back to process colors.
+/// either change that ink or combine channels, so their art falls back to process colors, except
+/// where its spot inks print on plates of their own ([`Spots::for_plates`]).
 fn blends_inks(mode: BlendMode) -> bool {
     matches!(mode, BlendMode::Normal | BlendMode::Multiply | BlendMode::Darken | BlendMode::ColorBurn)
 }
@@ -168,7 +200,8 @@ fn blends_inks(mode: BlendMode) -> bool {
 /// Does effect `e` treat every ink alike? Those that move geometry, shadows, glows, Feather,
 /// nonlinear Gaussian Blur, Radial Blur, and Rasterize in the document's color model do. Linear
 /// Gaussian Blur, the other raster effects, 3D and color adjustments work on the mixed colors.
-fn keeps_inks(e: &Effect) -> bool {
+/// `takes` says whether the mode of a shadow or glow is one the images can be made with.
+fn keeps_inks(e: &Effect, takes: &mut dyn FnMut(BlendMode) -> bool) -> bool {
     if !e.visible || effects::is_geometry(&e.id) {
         return !e.visible || vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
     }
@@ -178,7 +211,7 @@ fn keeps_inks(e: &Effect) -> bool {
             RasterFx::GaussianBlur { linear, .. } => !linear,
             RasterFx::Rasterize(r) => r.color_model == RasterColorModel::Document,
             RasterFx::Pixel(_) => false,
-            shadow_or_glow => shadow_or_glow.mode().is_none_or(blends_inks),
+            shadow_or_glow => shadow_or_glow.mode().is_none_or(&mut *takes),
         })
 }
 
@@ -204,6 +237,8 @@ fn recolor(d: &Document, n: &mut Node, ink: Option<&str>, white: &mut BTreeMap<S
     });
     if ink.is_some() {
         uncolor(d, n, white);
+        // Changes no mode that `blends_inks` takes.
+        tree_blends_on_spot_ink(n);
     }
 }
 
@@ -271,12 +306,14 @@ pub(super) fn coverage(plate: &[u8]) -> Vec<u8> {
 /// [`coverage`]) multiplied over them. Art in one solid ink only needs that ink's image. Where the
 /// art is see-through, the images are opaque and an opacity mask holds the art's alpha: multiplied
 /// over the process colors alone, an ink leaves what is below the art as it is. `place` makes the
-/// image node of the pixels it is given. `None` when no plate holds any ink or an image can't be
+/// image node of the pixels it is given. Where no plate holds any ink, the process colors alone when
+/// the art `needs_plates` ([`Spots::needs_plates`]), else `None`. `None` too when an image can't be
 /// made.
 pub(super) fn group(
     d: &mut Document,
     (pixels, width): (&[u8], u32),
     mut plates: Vec<(String, Vec<u8>)>,
+    needs_plates: bool,
     place: &dyn Fn(&mut Document, ImageBlob) -> Node,
 ) -> Option<Node> {
     plates.retain(|(_, cover)| cover.iter().any(|c| *c > 0));
@@ -287,7 +324,7 @@ pub(super) fn group(
         craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
     };
     let alone = match &plates[..] {
-        [] => return None,
+        [] if !needs_plates => return None,
         // Nothing but that ink, solid wherever the art is: no process ink, and no paper white to
         // knock out what is below.
         [(_, cover)] => px.iter().zip(cover).all(|(p, c)| {

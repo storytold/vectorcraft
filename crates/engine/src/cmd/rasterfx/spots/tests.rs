@@ -189,6 +189,27 @@ fn only_blends_compatible_with_white_plate_replacement_keep_inks() {
     }
 }
 
+/// A mode that mixes inks or changes the ink below needs every ink of the art on a plate of its own,
+/// also in a symbol the art shows.
+#[test]
+fn a_blend_that_changes_ink_needs_a_plate_for_every_ink() {
+    let mut d = document();
+    let gold = Paint::Solid { color: Color::rgb(0.7, 0.5, 0.2), swatch: Some("Gold".into()), tint: 1.0 };
+    d.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: gold.clone(), global: true, spot: true });
+    let mut above = square(gold);
+    above.blend = BlendMode::Exclusion;
+    d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(above), dynamic: false });
+    let mark = Node::new(NodeId(101), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let art = Node::group(NodeId(102), vec![Arc::new(square(ink())), Arc::new(mark)]);
+    let kept = |names: &[&str]| Spots::for_plates(&d, &art, Some(&names.iter().map(|n| (*n).to_string()).collect()));
+    assert!(kept(&[]).is_none());
+    assert!(kept(&["Ink"]).is_none(), "Gold prints as process");
+    let found = kept(&["Gold", "Ink"]).unwrap();
+    let modes = |(d, _): (Document, Node)| d.symbols.iter().find(|s| s.name == "Mark").unwrap().art.blend;
+    assert_eq!(modes(found.plate(&d, &art, "Ink")), BlendMode::Normal);
+    assert_eq!(modes(found.process(&d, &art)), BlendMode::Exclusion);
+}
+
 fn pixels(rgba: [u8; 4]) -> ImageBlob {
     let img = craft_image_codecs::Image::from_raw(1, 1, ChannelLayout::Rgba, SampleType::U8, rgba.to_vec()).unwrap();
     ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap())

@@ -305,6 +305,30 @@ pub(crate) fn effect_color(doc: &Document, opts: &RenderOptions, color: Color) -
     plate_color(doc, &cms::active(), proof, visible, &color, None, None)
 }
 
+/// Whether Separations Preview shows spot plates alone, where art blends with the modes of spot
+/// inks, as print makes a spot plate. With a process plate visible the inks show as one picture,
+/// which keeps the modes of the art.
+pub(crate) fn shows_spot_plates_alone(opts: &RenderOptions) -> bool {
+    opts.proof.as_ref().and_then(|p| p.separations.as_deref()).is_some_and(spot_plates_alone)
+}
+
+/// [`shows_spot_plates_alone`] of the `visible` plates.
+fn spot_plates_alone(visible: &[String]) -> bool {
+    !visible.is_empty() && visible.iter().all(|plate| !PROCESS_PLATES.contains(&plate.as_str()))
+}
+
+/// Give `n` and its members, art made after the document was prepared, the blending modes that spot
+/// inks blend with ([`node_blends_on_spot_ink`]). The members of an object that an effect draws in
+/// their own colors keep theirs, as in [`prepare_node`].
+pub(crate) fn blend_generated_on_spot_plates(n: &mut Node) {
+    node_blends_on_spot_ink(n, &crate::fx::effects_in_source_colors);
+    if !crate::fx::draws_from_whole_color(&n.appearance.effects) {
+        for child in n.children_mut().into_iter().flatten() {
+            blend_generated_on_spot_plates(Arc::make_mut(child));
+        }
+    }
+}
+
 /// Separate vector colors generated after the document was prepared, such as COLR glyph layers.
 pub(crate) fn generated_colors(doc: &Document, opts: &RenderOptions, art: &Arc<Node>) -> Arc<Node> {
     let Some((proof, visible)) = opts.proof.as_ref().and_then(|p| p.separations.as_deref().map(|s| (p, s))) else { return art.clone() };
@@ -785,13 +809,9 @@ struct How<'a> {
 
 impl How<'_> {
     /// With Separations Preview showing spot plates alone, give `n` the blending modes that spot
-    /// inks blend with, as print makes a spot plate ([`node_blends_on_spot_ink`]). With a process
-    /// plate visible the inks show as one picture, which keeps the modes of the art.
+    /// inks blend with ([`shows_spot_plates_alone`], [`node_blends_on_spot_ink`]).
     fn blend_on_spot_plates(&self, n: &mut Arc<Node>) {
-        if let Some((.., visible)) = self.plates
-            && !visible.is_empty()
-            && visible.iter().all(|plate| !PROCESS_PLATES.contains(&plate.as_str()))
-        {
+        if self.plates.is_some_and(|(.., visible)| spot_plates_alone(visible)) {
             node_blends_on_spot_ink(Arc::make_mut(n), &crate::fx::effects_in_source_colors);
         }
     }

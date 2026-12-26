@@ -145,6 +145,32 @@ pub(super) fn without_converted_spots(doc: &Document, set: &PrintSettings) -> Do
     d
 }
 
+/// `doc` with its opacity masks using copies of their own of the images, symbols, patterns, brushes
+/// and placed documents they show, so the rest of the art can change without them. `None` when it
+/// has no opacity masks. The engine calls this before rendering raster effects, so the copies keep
+/// their source IDs for random Transform effects and decode-loss attribution.
+pub fn with_own_mask_art(doc: &Document) -> Option<Document> {
+    let mask_brushes = MaskBrushes::new(doc);
+    let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    let masked = art.map(Arc::as_ref).chain(mask_brushes.art()).any(|root| {
+        let mut found = false;
+        root.walk(&mut |node| found |= node.extras().mask.is_some());
+        found
+    });
+    if !masked {
+        return None;
+    }
+    let mut d = doc.clone();
+    let mut masks = MaskArt::new(doc, &mask_brushes);
+    masks.keep_source_ids = true;
+    let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+    for n in d.layers.iter_mut().chain(symbols).chain(d.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
+        keep_mask_pixels(n, &mut masks);
+    }
+    masks.finish(&mut d, BTreeMap::new());
+    Some(d)
+}
+
 /// The composite page of [`OutputMode::InRip`]: `doc` in CMYK, every color separated as a plate of
 /// [`OutputMode::Separations`] separates it. The spot inks that print as spot inks and Registration
 /// keep their swatch links. An amount of cyan, magenta or yellow up to half a percent beside a 100%
@@ -1083,6 +1109,7 @@ struct MaskArt<'a> {
     symbol_defs: BTreeMap<&'a str, &'a Symbol>,
     pattern_defs: BTreeMap<&'a str, &'a PatternDef>,
     brush_resources: &'a MaskBrushes,
+    keep_source_ids: bool,
     copy_ids: Option<CopiedArtIds>,
     images: BTreeMap<String, ImageBlob>,
     image_keys: BTreeMap<String, String>,
@@ -1181,6 +1208,7 @@ impl<'a> MaskArt<'a> {
             symbol_defs,
             pattern_defs,
             brush_resources,
+            keep_source_ids: false,
             copy_ids: None,
             images: BTreeMap::new(),
             image_keys: BTreeMap::new(),
@@ -1378,6 +1406,9 @@ impl<'a> MaskArt<'a> {
     }
 
     fn number_copy(&mut self, art: &mut [Arc<Node>]) -> bool {
+        if self.keep_source_ids {
+            return true;
+        }
         let unmounted = || self.brush_resources.art();
         self.copy_ids.get_or_insert_with(|| CopiedArtIds::new(self.doc, unmounted())).number_with_gaps(art, self.doc, unmounted())
     }

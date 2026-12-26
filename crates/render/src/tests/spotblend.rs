@@ -89,6 +89,47 @@ fn art_in_difference_knocks_out_the_spot_ink_below_it() {
     }
 }
 
+/// The art a brush draws, in the brush's own colors, blends as the document's art does. One renderer
+/// shows the plates by turns, so brush art kept for one kind of plate is not drawn on the other.
+#[test]
+fn brush_art_in_difference_leaves_a_spot_plate_empty_and_keeps_its_mode_on_a_process_plate() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    // 100 × 100 around the brush's axis, in white, inside a group.
+    let bar = shapes::rectangle(Rect::new(0.0, -50.0, 100.0, 50.0));
+    let mut white = Node::path(NodeId(901), bar, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    white.blend = BlendMode::Difference;
+    let art = Node::group(NodeId(902), vec![Arc::new(white)]);
+    let mut line = Node::path(
+        NodeId(900),
+        shapes::line(Point::new(0.0, 50.0), Point::new(100.0, 50.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    );
+    line.appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+    let (mut d, _) = over_cyan(line);
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+    let mut renderer = Renderer::new();
+    let mut ink = |plate| proof::sample_plate(&mut renderer, &d, &proof::ProofSetup::default(), plate, Point::new(50.0, 50.0)).unwrap().round();
+    // The cyan has no magenta: white over white in Difference is solid ink there.
+    assert_eq!(["Red Ink", "Magenta", "Red Ink"].map(&mut ink), [0.0, 100.0, 0.0]);
+}
+
+/// Art inside a brush that a transparent Bitmap draws in its own colors keeps its modes; the image
+/// blends with the plate.
+#[test]
+fn a_transparent_bitmap_in_brush_art_keeps_the_modes_inside_its_image() {
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent"});
+    for (effects, inside) in [(vec![], BlendMode::Normal), (vec![Effect { id: "rasterize".into(), params, visible: true }], BlendMode::Difference)] {
+        let mut member = square(yellow());
+        member.blend = BlendMode::Difference;
+        let mut piece = Node::group(NodeId(901), vec![Arc::new(member)]);
+        piece.blend = BlendMode::Exclusion;
+        piece.appearance.effects = effects;
+        proof::blend_generated_on_spot_plates(&mut piece);
+        assert_eq!((piece.blend, piece.children().unwrap()[0].blend), (BlendMode::Normal, inside));
+    }
+}
+
 /// The art keeps its mode where a process plate shows, alone or with spot plates in one picture.
 #[test]
 fn a_visible_process_plate_keeps_the_mode() {
@@ -131,4 +172,28 @@ fn an_ordinary_rasterize_after_a_bitmap_draws_a_shadow_with_the_plate() {
     assert_eq!(kept(&[bitmap.clone(), shadow.clone(), plain.clone()]), Some(1));
     assert_eq!(kept(&[plain.clone(), shadow.clone(), bitmap]), Some(3));
     assert_eq!(kept(&[shadow, plain]), None);
+}
+
+/// An effect that redraws the art from its tones, before a long list of Rasterize effects: finding
+/// what is drawn in the art's own colors reads each effect at most once.
+#[test]
+fn finding_the_effects_in_source_colors_reads_each_effect_once() {
+    let rasterize =
+        |model: &str| Effect { id: "rasterize".into(), params: serde_json::json!({"colorModel": model, "background": "transparent"}), visible: true };
+    let charcoal = Effect { id: "sketch.charcoal".into(), params: serde_json::json!({}), visible: true };
+    let kept = crate::fx::effects_in_source_colors;
+    let mut effects = vec![rasterize("rgb"), charcoal];
+    effects.resize(202, rasterize("rgb"));
+    let before = crate::fx::WHOLE_COLOR_READS.get();
+    // Only the last 16 Rasterize effects draw, so the one before the filter makes no image.
+    assert_eq!(kept(&effects), Some(0), "the filter alone");
+    let read = crate::fx::WHOLE_COLOR_READS.get() - before;
+    assert!((1..=202).contains(&read), "{read} reads");
+
+    effects.truncate(17);
+    assert_eq!(kept(&effects), Some(1), "the Rasterize before the filter");
+    effects[1] = rasterize("bitmap");
+    assert_eq!(kept(&effects), Some(2), "a Bitmap among the last 16");
+    effects.push(rasterize("rgb"));
+    assert_eq!(kept(&effects), None, "a Bitmap before the last 16");
 }

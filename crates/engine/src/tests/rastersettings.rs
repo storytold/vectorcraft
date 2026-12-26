@@ -1400,6 +1400,207 @@ fn some_raster_effects_make_spot_inks_process_colors() {
     one_process_image(&flat, flat.node(r).unwrap(), "Film Grain");
 }
 
+/// The images of `n` in process colors and in Ink at `at`: the gray level or red of the process
+/// image and the cover of the ink's.
+fn process_and_ink(d: &Document, n: &vectorcraft_doc::Node, at: craft_geom::Point) -> [u8; 2] {
+    match &images_at(d, n, at)[..] {
+        [(None, _, process), (Some(name), _, ink)] if name == "Ink" => [process[0], ink[3]],
+        images => panic!("{images:?}"),
+    }
+}
+
+/// `d` with its raster effects as images for a print job with `output` settings.
+fn flat_for_print(d: &Document, output: &Value) -> Document {
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({ "output": output })).unwrap();
+    crate::flatten_raster_effects_for_print(d, &set).unwrap()
+}
+
+/// A glow blends with the ink on the ink's plate as Normal does, and with the process colors in
+/// its own mode, where the ink prints on a plate of its own.
+#[test]
+fn separations_keep_the_spot_ink_under_an_inner_glow_in_any_mode() {
+    for (mode, darkens) in [("difference", true), ("screen", false)] {
+        let (mut s, r) = inked("rgb", 100);
+        let glow = json!({"mode": mode, "color": "#ffffff", "opacity": 100, "blur": 20, "source": "edge"});
+        s.execute("effect.apply", &json!({"effect": "stylize.innerGlow", "params": glow, "ids": [r.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        for separated in ["separations", "inRipSeparations"] {
+            let flat = flat_for_print(d, &json!({"mode": separated}));
+            let at = |x: f64| process_and_ink(&flat, flat.node(r).unwrap(), craft_geom::Point::new(x, 100.0));
+            let ([center, center_ink], [edge, edge_ink]) = (at(100.0), at(51.0));
+            assert!(center > 250 && center_ink > 250, "{mode} {separated}: {center} {center_ink} without the glow");
+            assert!((1..220).contains(&edge_ink), "{mode} {separated}: the glow knocks out the ink: {edge_ink}");
+            assert_eq!(edge < 220, darkens, "{mode} {separated}: the process image keeps the mode: {edge}");
+        }
+        let one_process_image = |flat: &Document, what: &str| {
+            let images = images_at(flat, flat.node(r).unwrap(), CENTER);
+            assert!(images.len() == 1 && images[0].0.is_none(), "{mode} {what}: {images:?}");
+        };
+        one_process_image(&flat_for_print(d, &json!({"mode": "composite"})), "composite");
+        one_process_image(&flat_for_print(d, &json!({"mode": "separations", "spotsToProcess": true})), "all inks to process");
+        let converted = json!({"mode": "separations", "inks": [{"name": "Ink", "convertToProcess": true}]});
+        one_process_image(&flat_for_print(d, &converted), "the ink to process");
+        one_process_image(&crate::flatten_raster_effects(d).unwrap(), "PDF");
+    }
+}
+
+/// Art without the ink, over it in Difference in a group that Rasterize or Feather turns into
+/// images: it knocks out the ink, as Normal art does, and is inverted in the process colors.
+#[test]
+fn separations_keep_the_spot_ink_of_a_rasterized_group_with_art_in_difference() {
+    for (effect, params) in [("rasterize", json!({})), ("stylize.feather", json!({"radius": 2}))] {
+        // The flattened document and the group, with a white square from `x` to the right side of the ink.
+        let flat = |x: f64| {
+            let (mut s, r) = inked("rgb", 100);
+            let top = id(&s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 150.0 - x, "height": 100})).unwrap());
+            s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [top.0]})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [top.0]})).unwrap();
+            s.execute("transparency.set", &json!({"ids": [top.0], "blend": "Difference", "item": null})).unwrap();
+            s.execute("select.set", &json!({"ids": [r.0, top.0]})).unwrap();
+            let g = id(&s.execute("object.group", &json!({})).unwrap());
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [g.0]})).unwrap();
+            (flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"})), g)
+        };
+        let (half, g) = flat(100.0);
+        let at = |x: f64| process_and_ink(&half, half.node(g).unwrap(), craft_geom::Point::new(x, 100.0));
+        assert_eq!(at(75.0), [255, 255], "{effect}: the ink alone");
+        assert_eq!(at(125.0), [0, 0], "{effect}: under the white square");
+        // Over all of the ink the square leaves none, and the process colors still print.
+        let (covered, g) = flat(50.0);
+        let images = images_at(&covered, covered.node(g).unwrap(), CENTER);
+        assert!(matches!(images[..], [(None, _, [0, 0, 0, 255])]), "{effect}: {images:?}");
+    }
+}
+
+/// The tile of a pattern that visible art and an opacity mask fill with, whose own art is
+/// rasterized and then moved: the visible tile keeps its ink, and the mask's is in process colors.
+#[test]
+fn separations_keep_the_ink_of_a_rasterized_tile_outside_an_opacity_mask() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Node, OpacityMask, PatternDef};
+    let (mut s, r) = inked("rgb", 100);
+    let top = id(&s.execute("shape.rectangle", &json!({"x": 100, "y": 50, "width": 50, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [top.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [top.0]})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [top.0], "blend": "Difference", "item": null})).unwrap();
+    s.execute("select.set", &json!({"ids": [r.0, top.0]})).unwrap();
+    let g = id(&s.execute("object.group", &json!({})).unwrap());
+    for (effect, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 10}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [g.0]})).unwrap();
+    }
+    let shown = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let art = d.remove(g).unwrap();
+    d.patterns.push(PatternDef { tile: craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), ..PatternDef::new("Tile", vec![art]) });
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+    let mut filled = d.node(shown).unwrap().clone();
+    filled.id = d.alloc_id();
+    filled.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+    let n = d.node_mut(shown).unwrap();
+    n.appearance = filled.appearance.clone();
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(filled, true)));
+
+    let flat = flat_for_print(&d, &json!({"mode": "separations"}));
+    let tile = |n: &Node| {
+        let AppearanceItem::Fill(fill) = &n.appearance.items[0] else { panic!("a fill") };
+        let Paint::Pattern { pattern, .. } = &fill.paint else { panic!("a pattern") };
+        flat.patterns.iter().find(|p| p.name == *pattern).unwrap().art[0].clone()
+    };
+    let shown = flat.node(shown).unwrap();
+    let at = craft_geom::Point::new(80.0, 100.0);
+    assert_eq!(process_and_ink(&flat, &tile(shown), at), [255, 255], "the visible tile");
+    assert_eq!(process_and_ink(&flat, &tile(shown), craft_geom::Point::new(130.0, 100.0)), [0, 0], "under the white square");
+    let images = images_at(&flat, &tile(&shown.extras().mask.as_ref().unwrap().art), at);
+    assert!(images.len() == 1 && images[0].0.is_none(), "the tile in the mask: {images:?}");
+}
+
+/// Random in a Transform effect takes its seed from the object's id, so the copy of a symbol that an
+/// opacity mask shows moves as the symbol does.
+#[test]
+fn separations_keep_the_random_transform_of_a_rasterized_symbol_in_an_opacity_mask() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{Node, OpacityMask, Symbol};
+
+    let (mut s, r) = inked("rgb", 100);
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [r.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "item": null, "ids": [r.0]})).unwrap();
+    let transform = json!({"effect": "distort.transform", "params": {"moveH": 80, "random": true}, "item": null, "ids": [r.0]});
+    s.execute("effect.apply", &transform).unwrap();
+    let masked = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 250, "height": 200})).unwrap());
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let art = d.remove(r).unwrap();
+    d.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = |id, name: &str| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    // The outer mask uses a symbol whose own mask uses the rasterized symbol.
+    let mut outer = d.node(masked).unwrap().clone();
+    outer.id = d.alloc_id();
+    outer.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(d.alloc_id(), "Mark"), true)));
+    d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+    let mask = instance(d.alloc_id(), "Outer");
+    d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+
+    let images_in_mask = |flat: &Document| {
+        let definition = |name: &str| &flat.symbols.iter().find(|s| s.name == name).unwrap().art;
+        let mask = flat.node(masked).unwrap().extras().mask.as_ref().unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &mask.art.kind else { panic!("the outer mask shows a symbol") };
+        let mask = definition(symbol).extras().mask.as_ref().unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &mask.art.kind else { panic!("the mask shows a symbol") };
+        let mut places = vec![];
+        definition(symbol).walk(&mut |n| {
+            if let NodeKind::Image(image) = &n.kind {
+                places.push(image.xf);
+            }
+        });
+        (symbol.clone(), places)
+    };
+    let (original, composite) = images_in_mask(&flat_for_print(&d, &json!({"mode": "composite"})));
+    let (copy, separated) = images_in_mask(&flat_for_print(&d, &json!({"mode": "separations"})));
+    assert_ne!(copy, original);
+    assert!(!composite.is_empty(), "the symbol is rasterized");
+    assert_eq!(separated, composite, "the mask's image has the same placement in both jobs");
+}
+
+/// No plate separates an opacity mask, so the images in its art, and in the symbols and patterns it
+/// shows, show them as the canvas does.
+#[test]
+fn separations_leave_the_images_of_an_opacity_mask_in_process_colors() {
+    use vectorcraft_doc::{AppearanceItem, Node, OpacityMask, PatternDef, Symbol};
+    let (mut s, r) = inked("rgb", 100);
+    let glow = json!({"mode": "difference", "color": "#ffffff", "opacity": 100});
+    s.execute("effect.apply", &json!({"effect": "stylize.innerGlow", "params": glow, "ids": [r.0]})).unwrap();
+    let masked = id(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let art = Arc::new(d.node(r).unwrap().clone());
+    // The mask shows the art itself, and Mark in a pattern.
+    let tile = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+    let area = craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0);
+    d.patterns.push(PatternDef { tile: area, ..PatternDef::new("Tile", vec![Arc::new(tile)]) });
+    let mut filled = d.node(masked).unwrap().clone();
+    filled.id = d.alloc_id();
+    let paint = vectorcraft_color::Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY };
+    filled.appearance = vectorcraft_doc::Appearance::basic(paint, vectorcraft_color::Paint::None, 0.0).into();
+    let mask = Node::group(d.alloc_id(), vec![art.clone(), Arc::new(filled)]);
+    d.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+    d.symbols.push(Symbol { name: "Mark".into(), art, dynamic: false });
+    let flat = flat_for_print(&d, &json!({"mode": "separations"}));
+    let one_process_image = |n: &Node, what: &str| {
+        let images = images_at(&flat, n, CENTER);
+        assert!(images.len() == 1 && images[0].0.is_none(), "{what}: {images:?}");
+    };
+    one_process_image(&flat.node(masked).unwrap().extras().mask.as_ref().unwrap().art, "the mask");
+    let symbol = |name: &str| &*flat.symbols.iter().find(|s| s.name == name).unwrap().art;
+    // Visible art can use the same symbol, so the mask shows a copy of it.
+    let shown = &flat.node(masked).unwrap().extras().mask.as_ref().unwrap().art.children().unwrap()[1];
+    let AppearanceItem::Fill(fill) = &shown.appearance.items[0] else { panic!("a fill") };
+    let vectorcraft_color::Paint::Pattern { pattern, .. } = &fill.paint else { panic!("a pattern") };
+    let tile = &flat.patterns.iter().find(|p| p.name == *pattern).unwrap().art[0];
+    let NodeKind::SymbolInstance { symbol: copy, .. } = &tile.kind else { panic!("an instance") };
+    assert_ne!(copy, "Mark");
+    one_process_image(symbol(copy), "the symbol in the mask");
+    assert_eq!(process_and_ink(&flat, symbol("Mark"), CENTER), [255, 255], "the symbol outside it");
+    assert_eq!(process_and_ink(&flat, flat.node(r).unwrap(), CENTER), [255, 255], "the object itself");
+}
+
 /// Rasterize with the Grayscale or Bitmap colour model makes a grayscale image (#6969): the
 /// image says Grayscale, its file holds one gray channel (one bit a pixel for an opaque Bitmap,
 /// gray and alpha over a transparent background), in a CMYK document too, and a fill color

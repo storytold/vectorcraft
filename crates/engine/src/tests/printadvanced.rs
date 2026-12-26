@@ -170,6 +170,24 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
+/// An Inner Glow in Difference turns its object into images before the plates are made. The spot
+/// ink of the object still prints on its plate.
+#[test]
+fn a_spot_ink_under_an_inner_glow_in_difference_prints_on_its_plate() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 80, "height": 80})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [id]})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id]})).unwrap();
+    let glow = json!({"mode": "difference", "color": "#ffffff", "blur": 5});
+    s.execute("effect.apply", &json!({"effect": "stylize.innerGlow", "params": glow, "ids": [id]})).unwrap();
+    // The plate of Ink is the only sheet.
+    let inks = ["Cyan", "Magenta", "Yellow", "Black"].map(|name| json!({"name": name, "print": false}));
+    let gray = printed_pixel(&mut s, json!({"output": {"mode": "separations", "inks": inks}}), (60.0, 50.0));
+    assert!(near(gray, [0, 0, 0, 255]), "solid ink: {gray:?}");
+}
+
 /// Separations expand a Repeater with sampled colors before the flattener preset flattens the art,
 /// so the copy that prints no longer shows that the Repeater lost its distortion.
 #[test]

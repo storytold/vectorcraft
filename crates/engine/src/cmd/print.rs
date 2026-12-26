@@ -1098,7 +1098,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     // Raster effects print as images at the document's raster effects resolution.
     let undecoded = vectorcraft_render::decode_failures();
-    let (flat, notes) = super::rasterfx::flatten_raster_effects_noting(warning_art);
+    let (flat, notes) = super::rasterfx::flatten_raster_effects_noting(warning_art, Some(&set));
     let lost = LostImages { any: vectorcraft_render::decode_failures() > undecoded, by_object: notes.lost, staged_images: notes.staged_images };
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let doc = flat.as_ref().unwrap_or(warning_art);

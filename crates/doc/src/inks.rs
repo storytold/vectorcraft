@@ -311,8 +311,9 @@ pub fn map_node_inks(n: &mut Node, f: &mut dyn FnMut(&Color, Link, StopPlates) -
 ///
 /// `in_source_colors` gives, for a list of effects that draws from the art's own colors before the
 /// plate is made, how many effects at its start are drawn in those colors too. These keep their
-/// modes, and so do the fills, strokes and overrides of that art. `None`: the list draws from the
-/// art as the plate shows it.
+/// modes. For the object's own list, so do its fills, strokes and overrides; a fill or stroke with
+/// such a list of its own still blends as a spot ink does. `None`: the list draws from the art as
+/// the plate shows it.
 pub fn node_blends_on_spot_ink(n: &mut Node, in_source_colors: &dyn Fn(&[Effect]) -> Option<usize>) {
     n.blend = n.blend.on_spot_ink();
     appearance_on_spot_ink(&mut n.appearance, in_source_colors);

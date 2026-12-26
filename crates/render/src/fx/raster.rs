@@ -954,6 +954,8 @@ thread_local! {
     pub(crate) static RASTERIZED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many of those draws used the frame's resolution.
     pub(super) static RASTERIZED_FROM_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many effects [`last_from_whole_color`] has read on this thread.
+    pub(crate) static WHOLE_COLOR_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Document Raster Effects Settings › Resolution of `doc`, in ppi (1 to 2400; 72 when it isn't a
@@ -1024,22 +1026,49 @@ pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
 /// art's whole color ([`reads_whole_color`]), so that Separations Preview gives it the art in its
 /// own colors and shows the finished pixels on the visible plates.
 pub(crate) fn draws_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> bool {
-    draws_transparent_bitmap(effects)
-        || (effects.iter().any(|e| e.visible && crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()))
-            && crate::effects::raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Pixel(p) if redraws_tones(p))))
+    last_from_whole_color(effects).is_some()
+}
+
+/// The place in `effects` of the last visible effect that reads the art's whole color, of those
+/// [`Renderer::raster_fx`] draws (of the Rasterize effects, the last [`MAX_RASTERIZE`]). Reads each
+/// effect at most once.
+fn last_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> Option<usize> {
+    let mut rasterized = 0;
+    effects.iter().enumerate().rev().filter(|(_, e)| e.visible).find_map(|(at, e)| {
+        let rasterize = e.id == crate::effects::RASTERIZE;
+        let drawn = if rasterize { rasterized < MAX_RASTERIZE } else { crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()) };
+        if !drawn {
+            return None;
+        }
+        #[cfg(test)]
+        WHOLE_COLOR_READS.with(|n| n.set(n.get() + 1));
+        // The effects around this one can move and scale it, never change what it reads.
+        crate::effects::raster_effects(std::slice::from_ref(e))
+            .iter()
+            .any(|fx| match fx {
+                RasterFx::Rasterize(r) => {
+                    rasterized += 1;
+                    transparent_bitmap(r)
+                }
+                RasterFx::Pixel(p) => redraws_tones(p),
+                _ => false,
+            })
+            .then_some(at)
+    })
 }
 
 /// Where `effects` draw from the art's own colors ([`draws_from_whole_color`]), how many of them at
 /// the start of the list are drawn in those colors too, with the art: those up to the last visible
 /// Rasterize that reads whole colors or has an effect after it that does, as its image holds the
-/// shadows and glows before it. The other shadows and glows blend with the plates. `None` where the
-/// effects draw from the art as the plates show it.
+/// shadows and glows before it. A Rasterize before the last [`MAX_RASTERIZE`] makes no image. The
+/// other shadows and glows blend with the plates. `None` where the effects draw from the art as the
+/// plates show it.
 pub(crate) fn effects_in_source_colors(effects: &[vectorcraft_doc::Effect]) -> Option<usize> {
-    let rasterizes = |at: &usize| effects[*at].visible && effects[*at].id == crate::effects::RASTERIZE;
-    draws_from_whole_color(effects).then(|| {
-        let last = (0..effects.len()).rev().filter(rasterizes).find(|at| draws_from_whole_color(&effects[*at..]));
-        last.map_or(0, |at| at + 1)
-    })
+    let reads = last_from_whole_color(effects)?;
+    let rasterizes = |e: &&vectorcraft_doc::Effect| e.visible && e.id == crate::effects::RASTERIZE;
+    let last = effects[..=reads].iter().rposition(|e| rasterizes(&e));
+    let drawn = last.filter(|at| effects[at + 1..].iter().filter(rasterizes).count() < MAX_RASTERIZE);
+    Some(drawn.map_or(0, |at| at + 1))
 }
 
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
