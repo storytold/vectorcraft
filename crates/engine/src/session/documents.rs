@@ -32,6 +32,13 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
+        // Clicks and marquees find the letters that stand out of a type area or off a type path.
+        vectorcraft_doc::hit::set_letter_boxes(vectorcraft_render::effects::preview::letter_boxes);
+        // An image that a renderer found it can't decode covers nothing.
+        vectorcraft_doc::hit::set_image_decodes(
+            |blob| vectorcraft_render::image_known_decodable(blob) != Some(false),
+            vectorcraft_render::undecodable_images_noted,
+        );
         vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
@@ -39,7 +46,7 @@ impl Session {
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |art, xf| Ok(place_inline(art, xf)),
+                |art, placement| Ok(place_inline(art, placement)),
             )
             .ok()
             .flatten()
@@ -116,12 +123,15 @@ impl Session {
             hover_lent: None,
             borrowed_handle_hover: None,
             last_view: ViewInfo::default(),
+            press_shown: None,
+            shown_picks: None,
             preview_memo: Default::default(),
             depth: 0,
             suppress_step_subject: false,
             replaying: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
+            deleted_export_presets: Default::default(),
             saved_files: Vec::new(),
             tool_panic: None,
             tool_resets: 0,
@@ -137,6 +147,7 @@ impl Session {
             gradient_mid: None,
             gradient_midpoint_writes: 0,
             active_appearance_item: None,
+            appearance_item_writes: 0,
             eyedropper_sample: None,
             last_solid: Color::WHITE,
             last_gradient: GradientPaint::new(Default::default()),
@@ -162,7 +173,6 @@ impl Session {
             plugin_dir: None,
             plugin_loads: Default::default(),
             plugin_loads_in_background: false,
-            packs_seen: 0,
             scripts_dir: None,
             startup_scripts_dir: None,
             script_listing_clock: Default::default(),
@@ -175,6 +185,8 @@ impl Session {
             plugin_files: None,
             #[cfg(not(target_arch = "wasm32"))]
             own_dirs: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            own_fonts: None,
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
@@ -207,6 +219,8 @@ impl Session {
             place_queue_roots: None,
             place_queue_loads: 0,
             image_hand_off: None,
+            art_hand_off: None,
+            embed_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),
@@ -214,6 +228,8 @@ impl Session {
             place_cursor_requests: false,
             package_hand_off: None,
             screens_hand_off: None,
+            mesh_hand_off: None,
+            print_hand_off: None,
             web_hand_off: None,
             replace_check: None,
             recovery: Default::default(),
@@ -231,8 +247,10 @@ impl Session {
             liquify_stroke: None,
             plane_widget_press: false,
             pointer_held: false,
+            tool_pressed: false,
             holds_previews: false,
             sampled_preview: None,
+            feeds_samples: false,
             tool_drag: None,
             ended_gesture: false,
             press_drag: None,
@@ -260,6 +278,8 @@ impl Session {
             keyboard_text: false,
             toasts: Default::default(),
             script_key: None,
+            script_user_text: None,
+            script_text_left: None,
             script_engines: crate::script::EnginesKey::new(),
             script_stop: vectorcraft_js::Interrupt::new(),
             script_report: None,
@@ -279,6 +299,8 @@ impl Session {
             script_unfenced: None,
             script_printers: None,
             script_prints: Vec::new(),
+            script_workspaces: None,
+            script_workspace_changes: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -362,6 +384,7 @@ impl Session {
         if self.active.is_none() {
             return;
         }
+        self.leave_user_text();
         self.restart_tool();
         let inside = self.draw_inside.take().filter(|_| self.draw_mode == crate::DrawMode::Inside);
         if self.draw_mode == crate::DrawMode::Inside {
@@ -388,7 +411,7 @@ impl Session {
     }
 
     /// Finish the tool's pending work in the current document and give it fresh state.
-    fn restart_tool(&mut self) {
+    pub(crate) fn restart_tool(&mut self) {
         if self.active.is_none() {
             return;
         }
@@ -413,6 +436,7 @@ impl Session {
         }
         self.keep_tool_settings();
         self.tool = self.make_tool(self.tool.id());
+        self.tool_pressed = false;
         self.tool_resets = self.tool_resets.wrapping_add(1);
         self.tool_set_since_reset = false;
     }
@@ -421,6 +445,7 @@ impl Session {
     /// does, while the current document stays the same (a switch to another view of it). Draw
     /// Inside keeps drawing into the same object.
     pub fn reset_tool(&mut self) {
+        self.leave_user_text();
         self.restart_tool();
     }
 
@@ -518,17 +543,23 @@ impl Session {
     /// holds for the type in symbol definitions, pattern tiles, graph designs and opacity masks too,
     /// not only in the layers (#1738).
     pub(crate) fn refresh_text_bounds(doc: &mut Document) -> Vec<String> {
+        Self::refresh_text_bounds_after_font_load(doc, false)
+    }
+
+    /// Refresh text bounds before opening, including already measured type when fonts were loaded.
+    pub(crate) fn refresh_text_bounds_after_font_load(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
-        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc);
+        let mut warnings = Self::refresh_text_bounds_keeping_wrap(doc, fonts_loaded);
         if let Some(warning) = cmd::textwrap::refresh_after_measurement(doc) {
             warnings.push(warning.into());
         }
         warnings
     }
 
-    /// [`Session::refresh_text_bounds`] with area type left in the wrap shapes it is stored with.
-    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document) -> Vec<String> {
+    /// [`Session::refresh_text_bounds_after_font_load`] with area type left in the wrap shapes it is
+    /// stored with.
+    pub(crate) fn refresh_text_bounds_keeping_wrap(doc: &mut Document, fonts_loaded: bool) -> Vec<String> {
         // The document is not open yet: the limit set is another document's.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(doc.coord_limit());
         // The fonts files carried for their type draw it ([`vectorcraft_doc::FileFonts`]).
@@ -537,7 +568,11 @@ impl Session {
         doc.resolve_inline_art();
         let mut uncached = |t: &TextObject| t.cached_bounds.is_none();
         for tree in text_trees_mut(doc) {
-            each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            if fonts_loaded {
+                remeasure_tree(tree);
+            } else {
+                each_text_where(tree, &mut uncached, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+            }
         }
         // The symbols' type is measured now: the inline graphics showing those symbols take their
         // art's measured size, a symbol's type before the type that shows that symbol inline.
@@ -575,11 +610,12 @@ impl Session {
     }
 
     /// Lays out again the type of each open document, and of the clipboard, measured before the
-    /// fonts last changed (Refresh Font List, in this session or another of the process) → whether
-    /// some of it still waits, so the app looks again. As [`Session::poll_language_packs`], it is a
-    /// change that is not an edit: no undo step, and a saved document stays saved. Only what measuring
-    /// changes is replaced, and live Repeater backdrops that may draw text are sampled again.
-    /// Only threads with a frame that changed flow again and only area type on a layer that
+    /// fonts or the Language packs last changed (Refresh Font List, or a pack installed or removed,
+    /// in this session or another of the process) → whether some of it still waits, so the app looks
+    /// again. It is a change that is not an edit: no undo step, and a saved document stays saved.
+    /// Only what measuring changes is replaced, and live Repeater backdrops that may draw text are
+    /// sampled again. Only threads with a frame that changed flow again, and after a change of the
+    /// packs those with type in a language that hyphenates with one; only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
     /// command, a script, a plug-in call or a tool's gesture is under way. A state that comes back
@@ -712,15 +748,9 @@ impl Session {
             let lent = back_fonts.as_ref().map(|fonts| vectorcraft_text::FontDb::global().lend_document_composite_fonts(fonts));
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
-            // A panic (a bug) leaves the document as it was, counted as measured so that it is not
-            // tried again until the fonts next change.
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok(changed) => active_changed |= changed && self.active == Some(index),
-                Err(_) => {
-                    st.doc = kept;
-                    st.doc.type_measured.set(now);
-                    st.revision += 1;
-                }
+                Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
         }
@@ -855,6 +885,8 @@ impl Session {
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
         st.layers_open = old.layers_open.clone();
+        // The fonts from the files that came with the document stay in use.
+        st.document_fonts = old.document_fonts.clone();
         let old = std::mem::replace(&mut self.docs[index], st);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
@@ -938,6 +970,8 @@ impl Session {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
         }
+        // Fonts from the document's own files that another open document is drawn in stay with that one.
+        cmd::documentfonts::hand_over(&mut self.docs, index);
         let old = self.docs.remove(index);
         if let Some(stash) = &mut self.batch_stash {
             stash.docs.push(old);
@@ -989,9 +1023,41 @@ fn sets_in_any(t: &TextObject, names: &HashSet<String>) -> bool {
     !names.is_empty() && t.runs.iter().any(|r| names.contains(&r.style.font_family.to_lowercase()))
 }
 
-/// Measure the type of `st`'s document in the fonts now ([`Session::poll_fonts`]) → whether it
-/// changed. Only the type whose measuring differs is replaced, with the nodes on the way to it;
-/// when none differs, the document is left as it is, marked measured.
+impl DocState {
+    /// Go back to `kept`, the document before measuring it at count `now` panicked (a bug). It counts
+    /// as measured, so that it is not tried again until the fonts or the Language packs next change.
+    /// When the packs had changed, its threads flow again then.
+    pub(crate) fn measuring_failed(&mut self, kept: Arc<Document>, now: u64) {
+        self.threads_wait_for_packs |= measured_before_packs(&kept);
+        self.doc = kept;
+        self.doc.type_measured.set(now);
+        self.revision += 1;
+    }
+}
+
+/// Whether `doc` was last measured before the Language packs last changed.
+fn measured_before_packs(doc: &Document) -> bool {
+    doc.type_measured.get() < cmd::fonts::packs_generation()
+}
+
+/// The threads of `st`'s document that may break between their frames elsewhere since the Language
+/// packs changed, as a frame of each: those with type in a language that reads a pack's patterns,
+/// when the document was measured before that change or measuring it since then failed. A word that
+/// moves to another frame can leave every frame measuring as before.
+fn threads_pack_changes_reach(st: &DocState) -> Vec<NodeId> {
+    let doc = &st.doc;
+    if !st.threads_wait_for_packs && !measured_before_packs(doc) {
+        return vec![];
+    }
+    let reads_a_pack = |t: &TextObject| t.runs.iter().any(|r| vectorcraft_text::hyphen::language_reads_pack_patterns(r.style.language.as_deref()));
+    let frame = |thread: &Vec<NodeId>| thread.iter().copied().find(|id| cmd::threads::text_of(doc, *id).is_some_and(reads_a_pack));
+    doc.text_threads.iter().filter_map(frame).collect()
+}
+
+/// Measure the type of `st`'s document in the fonts and with the Language packs now
+/// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
+/// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
+/// document is left as it is, marked measured.
 fn measure_document(st: &mut DocState, now: u64) -> bool {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
@@ -1013,7 +1079,8 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let changed = !(trees.is_empty() && original.is_empty());
+    let flowing = threads_pack_changes_reach(st);
+    let changed = !(trees.is_empty() && original.is_empty() && flowing.is_empty());
     let before = st.doc.clone();
     st.change_unsaved(|doc| {
         if !changed {
@@ -1039,6 +1106,10 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         // flow again, and the symbol or opacity mask being edited takes what its editing layer
         // has now.
         cmd::textwrap::refresh(&before, d);
+        // A thread flows again when a frame of it is another node than in `before`.
+        for id in flowing {
+            let _ = d.node_mut(id);
+        }
         if !d.text_threads.is_empty() {
             cmd::fileio::reflow_threads_keeping_file_fonts(&before, d);
         }
@@ -1076,6 +1147,7 @@ fn measure_document(st: &mut DocState, now: u64) -> bool {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
+    st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
     changed || sampled_changed
 }
@@ -1090,7 +1162,7 @@ fn type_is_measured(clip: &Clipboard, now: u64) -> bool {
 /// [`measure_document`] measures a document's: inline graphics, text wrap and complete threads
 /// follow. `None` when none of its type has been measured yet: pasting measures that.
 fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
-    let before = clip.to_document();
+    let before = clip.measuring_document();
     if !text_trees(&before).any(|n| has_text_where(n, &mut |t| t.cached_bounds.is_some())) {
         return None;
     }
@@ -1122,18 +1194,12 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     let mut sampled = st.doc.clone();
     let mut selection = st.selection.clone();
     let mut inline = st.inline_resolved.clone();
-    super::edit::refresh_repeater_dependents(
-        &mut sampled,
-        &mut selection,
-        &mut inline,
-        &st.doc,
-        &HashSet::new(),
-        &mut cmd::textwrap::WrapRefreshBudget::new(),
-        Some(inputs),
-    )?;
+    let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
+    super::edit::refresh_repeater_dependents(&mut sampled, &mut selection, &mut inline, &st.doc, &HashSet::new(), &mut wrap, Some(inputs))?;
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);
     }
+    cmd::refresh_symbol_variants(&st.doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }
@@ -1200,7 +1266,7 @@ fn text_trees_mut(doc: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
 }
 
 /// Whether tree `n` (opacity mask art included) holds type that `pick` picks.
-fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
+pub(crate) fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if pick(t))
         || n.extras().mask.as_deref().is_some_and(|m| has_text_where(&m.art, pick))
         || n.children().is_some_and(|ch| ch.iter().any(|c| has_text_where(c, pick)))
@@ -1208,11 +1274,14 @@ fn has_text_where(n: &Node, pick: &mut dyn FnMut(&TextObject) -> bool) -> bool {
 
 /// Run `act` on the type in tree `n` (opacity mask art included) that `pick` picks. Only the nodes
 /// on the way to such type are copied.
-fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
-    if !has_text_where(n, pick) {
-        return;
+pub(crate) fn each_text_where(n: &mut Arc<Node>, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
+    if has_text_where(n, pick) {
+        each_text_in(Arc::make_mut(n), pick, act);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`each_text_where`] for a node that is already the caller's to change.
+pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)) {
     if let NodeKind::Text(t) = &mut n.kind
         && pick(t)
     {

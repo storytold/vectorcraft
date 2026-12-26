@@ -307,6 +307,7 @@ fn cancelling_an_unknown_or_finished_request_changes_nothing() {
     rig.notify("notifications/cancelled", json!("junk"));
     rig.run(2, "quick");
     assert!(rig.reply(2, WAIT).unwrap().get("result").is_some());
+    assert_eq!(*rig.log.lock().unwrap(), ["done quick", "done quick"]);
     rig.finish();
 }
 
@@ -315,7 +316,7 @@ fn initialize_cannot_be_cancelled() {
     let mut rig = Rig::new(Duration::from_secs(60));
     rig.request(1, "initialize", json!({}));
     rig.notify("notifications/cancelled", json!({"requestId": 1}));
-    assert!(rig.reply(1, WAIT).unwrap().get("result").is_some());
+    assert_eq!(rig.reply(1, WAIT).unwrap()["result"]["serverInfo"]["name"], "vectorcraft");
     rig.finish();
 }
 

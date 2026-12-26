@@ -18,6 +18,9 @@
 //! While no type is being edited, a press with Shift held makes the new type with the tool's
 //! horizontal or vertical counterpart, and a press with Alt (Option) held makes it with Type on a
 //! Path in place of Area Type or the reverse ([`TypeTool::acting`]); the pointer shows that tool.
+//! A click on an in port or out port of selected type ends the editing and loads the pointer with
+//! the type's text, which the next click or drag threads as with the Selection tool
+//! ([`LoadedText`]); a double-click on a threaded port breaks the thread there.
 //!
 //! While editing: caret movement by character / word (Cmd or Alt) / line (Up/Down) / line ends
 //! (Home/End; Cmd = whole text), Shift extends the selection, drag selects, double-click selects a
@@ -36,23 +39,28 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_geom::{BezPath, Homography, Point, Rect, Shape};
+use craft_geom::{BezPath, Homography, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
 use crate::guides::DrawSnap;
 use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, SurroundingUnit, Tool, ToolContext, ToolKey};
 
+mod loaded;
 mod missing;
+mod place;
 mod plain;
 mod ports;
 mod side;
 mod tool;
 
+pub(crate) use loaded::{LoadedText, double_click_port};
 pub use missing::MISSING_FONT_EDIT;
 use missing::PendingEdit;
+pub use place::{TypePlace, TypePlaces};
 #[cfg(test)]
 use plain::char_range_to_bytes;
 use plain::common_affixes;
@@ -131,20 +139,34 @@ impl Typing {
     /// One preview for the whole session: the `text.editRange` params that make the changed span of
     /// `base` the one of `cur`, with its runs, and the text before and after the session with the
     /// byte where the span ends in each. `after`: the edited object with the session's edits.
-    fn preview(&self, id: NodeId, after: &TextObject) -> (Value, (String, usize), (String, usize)) {
+    ///
+    /// The command changes `base` in one edit, so characters after the span go from the style of
+    /// their paragraph in `base` to the one they are in now, without the paragraph styles that the
+    /// session's edits put them in on the way. `cur` becomes the text it leaves in the document
+    /// (`styles`: the document's type styles).
+    fn preview(&mut self, id: NodeId, after: &TextObject, styles: &TypeStyles) -> (Value, (String, usize), (String, usize)) {
         let base: String = self.base.iter().map(|r| r.text.as_str()).collect();
         let cur: String = self.cur.iter().map(|r| r.text.as_str()).collect();
         let (p, s) = common_affixes(&base, &cur, self.lo);
         let s = s.min(self.tail);
         let (from, to) = (base.len() - s, cur.len() - s);
         let runs = edit::slice_runs(&self.cur, p, to);
-        let runs = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
-        let mut params = json!({"id": id.0, "start": p, "end": from, "runs": runs});
+        let paras: Vec<_> = after.paragraphs_in(p, to).map(|i| after.para_at(i).clone()).collect();
+        let sent = if runs.is_empty() { json!([]) } else { serde_json::to_value(&runs).unwrap_or(json!([])) };
+        let mut params = json!({"id": id.0, "start": p, "end": from, "runs": sent});
         if !self.clear.is_empty() {
             params["clear"] = json!(self.clear.iter().map(|f| f.0).collect::<Vec<_>>());
         }
-        params["paras"] = json!(after.paragraphs_in(p, to).map(|i| after.para_at(i)).collect::<Vec<_>>());
+        params["paras"] = json!(paras);
         params["ruby"] = json!(after.ruby);
+        if styles.holds_chars() {
+            let mut t = after.clone();
+            t.runs.clone_from(&self.base);
+            t.set_paragraph_styles(self.base_paras.clone());
+            t.ruby.clone_from(&self.base_ruby);
+            edit::replace_runs(&mut t, p, from, "", Some(&runs), Some(paras), styles);
+            self.cur = t.runs;
+        }
         (params, (base, from), (cur, to))
     }
 }
@@ -193,9 +215,23 @@ struct HistoryState {
     anchor: usize,
     goal_x: Option<f64>,
     known: Option<(NodeId, String)>,
+    look: Option<SeenLook>,
     edits: Vec<OwnEdit>,
     stepped: bool,
     preedit: Option<Preedit>,
+}
+
+/// A story's look ([`TypeTool::story_look`]) and the document revision it was taken at.
+type SeenLook = ((u64, u64), u64);
+
+/// Hashes what is written to it, so that a value's `Debug` text is hashed without being kept.
+struct HashWriter(std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        std::hash::Hasher::write(&mut self.0, s.as_bytes());
+        Ok(())
+    }
 }
 
 /// How many undo steps [`TypeTool::edits`] keeps.
@@ -289,19 +325,41 @@ pub struct TypeTool {
     snap: DrawSnap,
     /// The press landed in the edited text: dragging selects.
     selecting: bool,
-    /// This saves the edit target, caret, and anchor until the press ends.
+    /// The text a click on a port of selected type loaded, until a press threads it.
+    loaded: Option<LoadedText>,
+    /// Where the port press that loaded the text was, when it repeated a click there that had put the
+    /// caret in: a double-click or triple-click there selects a word or a paragraph, and a drag from
+    /// the press selects text.
+    loaded_over_caret: Option<Point>,
+    /// The next press edits the type under it, even on a port (the `editAtPress` option).
+    edit_at_press: bool,
+    /// This saves the edit target, caret, anchor, selected story and loaded text until the press ends.
     before_press: Option<BeforePress>,
     /// Click counting for double/triple click (position of the last click, count).
     clicks: (Option<Point>, u8),
     /// The copied type that a paste of its plain text brings with its formatting (the `copy`
     /// option).
     clipboard: TypeFragment,
+    /// The copied type is the clipboard's and uses resources the document may lack (`clipboard` in
+    /// the `copy` option): `text.paste` pastes it, which adds them.
+    from_clipboard: bool,
+    /// The `text.paste` the tool asked for, until it has run ([`Tool::notify`]).
+    pasting: Option<Pasting>,
+    /// Where the edit was before the `text.paste` that just ran, until the tool has been told where
+    /// the edit went ([`PASTE_FOLLOWED`]).
+    pasted_from: Option<EditPlace>,
+    /// The pastes whose caret followed the text into another frame of the story, oldest first: where
+    /// the edit was before each and where it went, so that Undo and Redo move it between the two.
+    followed: Vec<(EditPlace, EditPlace)>,
     /// The list typed characters last started (`text.startList`), so that after Undo puts them back
     /// the caret goes on after them, and after Redo it goes back.
     listed: Option<TypedList>,
     /// The edited object's plain text as the tool last left or saw it, so that after Undo or Redo
     /// the caret goes to the end of the span the step changed.
     known: Option<(NodeId, String)>,
+    /// How the edited story looked after the last Undo, Redo, command or paste into another frame, while
+    /// `followed` has a paste. `None` once the tool has edited the text after that.
+    look: Option<SeenLook>,
     /// The tool's own last undo steps, oldest first.
     edits: Vec<OwnEdit>,
     /// The command that ran was Undo or Redo ([`TypeTool::after_history_step`]).
@@ -317,12 +375,62 @@ pub struct TypeTool {
     frames: Mutex<FrameLayouts>,
 }
 
+/// The command that pastes the clipboard's characters with their resources, and what the tool is
+/// told once it has run.
+const PASTE: &str = "text.paste";
+
+/// What the tool is told after [`PASTE`], once the engine has moved the edit to the frame that the
+/// pasted text ends in.
+const PASTE_FOLLOWED: &str = "text.pasteFollowed";
+
+/// What the tool is told right before [`PASTE`] runs, with what was typed before it in the document.
+const PASTE_STARTS: &str = "text.pasteStarts";
+
+/// Copied type on its way into the edited object through `text.paste`.
+struct Pasting {
+    id: NodeId,
+    /// The object's plain text before the paste.
+    text: String,
+    /// The hash of the story's text and formatting before the paste ([`TypeTool::story_look`]).
+    look: u64,
+    /// Where the replaced text ends.
+    end: usize,
+    /// Where the pasted text ends.
+    caret: usize,
+}
+
+/// Where the tool edited: the object, the caret, and the object's text.
+#[derive(Clone, Copy)]
+struct EditPlace {
+    id: NodeId,
+    caret: usize,
+    /// The hash of the object's plain text then.
+    text: u64,
+    /// The hash of the whole story's text and formatting then ([`TypeTool::story_look`]).
+    look: u64,
+}
+
+/// How far (screen px) inside area type's frame, or on the characters' side of a path, a port still
+/// takes a press on a character.
+const PORT_INSIDE_PX: f64 = 1.5;
+
+/// How far apart (screen px) the clicks of a double-click can be.
+const DOUBLE_CLICK_PX: f64 = 6.0;
+
+/// Is `p` in the quad `q` of [`vectorcraft_text::selection_quads`]?
+fn quad_contains(q: &[Point; 4], p: Point) -> bool {
+    let (along, up, at) = (q[2] - q[3], q[0] - q[3], p - q[3]);
+    (0.0..=along.hypot2()).contains(&at.dot(along)) && (0.0..=up.hypot2()).contains(&at.dot(up))
+}
+
 struct BeforePress {
     editing: Option<NodeId>,
     fresh: Option<NodeId>,
     before_new: Option<DrawingSelection>,
     caret: usize,
     anchor: usize,
+    story: Vec<NodeId>,
+    loaded: Option<LoadedText>,
 }
 
 impl TypeTool {
@@ -598,17 +706,21 @@ impl TypeTool {
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let around = edit::ParagraphEdit::of(&after, a, b);
+        let plain = styled.as_ref().is_none_or(|f| f.runs.is_empty());
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
-                // The last paragraph goes on in the next frame of the story, unless the session
-                // removes that frame's text.
-                let next = if ty.clear.is_empty() { cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).nth(1) } else { None };
-                let continues = next.and_then(|f| Self::text(cx, f)).is_some_and(|n| n.first_para_continues);
+                // The last paragraph goes on in the later frames of the story whose text the
+                // session does not remove.
+                let later = cx.doc.story_of(id).into_iter().skip_while(|f| *f != id).skip(1).filter(|f| !ty.clear.contains(f));
+                let continues = vectorcraft_text::thread::joins_later(later.filter_map(|f| Self::text(cx, f)));
                 edit::paste_range(&mut after, a, b, &f, continues)
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
+        let styles = TypeStyles::of(cx.doc);
+        around.follow(&mut after, caret, plain, &styles);
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
@@ -622,11 +734,119 @@ impl TypeTool {
             out.push(Action::Begin("Typing".into()));
         }
         ty.keep(&after);
-        let (params, before, now) = ty.preview(id, &after);
+        let (params, before, now) = ty.preview(id, &after, &styles);
         self.typing = Some(ty);
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out
+    }
+
+    /// Replace the selection with the clipboard's characters and add the resources they use to the
+    /// document (`text.paste`), as an undo step of its own. The caret and the selection stay where
+    /// they are until the command has run ([`Self::pasted`]), so a paste that fails keeps them.
+    fn paste_with_resources(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return self.replace(cx, "", None) };
+        let text = t.plain_text();
+        let (start, end) = self.sel();
+        let (start, end) = (edit::floor_char(&text, start), edit::floor_char(&text, end));
+        let clear: Vec<u64> = self.story_others(cx).iter().map(|f| f.0).collect();
+        let mut out = self.commit();
+        // What was typed before goes into the document first, and [`PASTE_STARTS`] takes the look then.
+        self.pasting = Some(Pasting { id, caret: start + self.clipboard.text().len(), text, look: 0, end });
+        out.push(Action::Exec(PASTE.into(), json!({"id": id.0, "start": start, "end": end, "clear": clear})));
+        out.push(Action::Notify(PASTE.into()));
+        out
+    }
+
+    /// `text.paste` put copied type into the edited object: the caret goes after it.
+    fn pasted(&mut self, cx: &ToolContext) {
+        let Some(paste) = self.pasting.take().filter(|p| self.editing == Some(p.id)) else { return };
+        let id = paste.id;
+        let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
+        self.caret = edit::floor_char(&text, paste.caret);
+        self.anchor = self.caret;
+        self.story.clear();
+        self.goal_x = None;
+        self.pasted_from = Some(EditPlace { id, caret: paste.end, text: text_hash(&paste.text), look: paste.look });
+        if text == paste.text {
+            (self.known, self.look) = (Some((id, text)), None);
+        } else {
+            self.note_edit(true, id, (&paste.text, paste.end), (&text, self.caret));
+        }
+    }
+
+    /// `text.paste` is about to run: the story looks now as Undo of it leaves it.
+    fn paste_starts(&mut self, cx: &ToolContext) {
+        if let Some(paste) = &mut self.pasting {
+            paste.look = Self::story_look(cx, paste.id);
+        }
+    }
+
+    /// The edit is in the frame that the text pasted last ends in: when that is another frame than
+    /// the one pasted into, note it. A paste that left the story as it was made no step to note.
+    fn paste_followed(&mut self, cx: &ToolContext) {
+        let (Some(from), Some(id)) = (self.pasted_from.take(), self.editing) else { return };
+        if id == from.id {
+            return self.note_look(cx);
+        }
+        let Some(text) = Self::text(cx, id).map(|t| text_hash(&t.plain_text())) else { return };
+        let look = Self::story_look(cx, id);
+        if look != from.look {
+            if self.followed.len() >= OWN_EDITS_MAX {
+                self.followed.remove(0);
+            }
+            self.followed.push((from, EditPlace { id, caret: self.caret, text, look }));
+        }
+        self.remember(cx);
+    }
+
+    /// After Undo of a paste whose caret followed the text into another frame, the edit goes back to
+    /// the frame pasted into, and after Redo to the other frame → whether it did. The text and the
+    /// formatting of the story before and after the step tell which paste it was, so another step, such
+    /// as a style given to the pasted text, leaves the edit where it is.
+    fn follow_step(&mut self, cx: &ToolContext, undo: bool) -> bool {
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else { return false };
+        let Some((_, was)) = self.look else { return false };
+        let now = Self::story_look(cx, id);
+        let step = self.followed.iter().rfind(|(from, to)| {
+            let (left, entered) = if undo { (to, from) } else { (from, to) };
+            left.id == id && left.look == was && entered.look == now
+        });
+        let Some((from, to)) = step.copied() else { return false };
+        let entered = if undo { from } else { to };
+        if !Self::is_selected(cx, entered.id) {
+            return false;
+        }
+        if let Some(e) = self.edits.iter_mut().rfind(|e| e.done == undo && e.id == from.id && e.before == from.text) {
+            e.done = !undo;
+        }
+        self.start_editing(entered.id, entered.caret);
+        self.remember(cx);
+        true
+    }
+
+    /// The hash of the text and formatting of the story `id` belongs to: each frame's runs, ruby and
+    /// paragraph styles.
+    fn story_look(cx: &ToolContext, id: NodeId) -> u64 {
+        use std::fmt::Write as _;
+        use std::hash::Hasher as _;
+        let frames: Vec<_> = cx.doc.story_of(id).into_iter().map(|f| Self::text(cx, f).map(|t| (&t.runs, &t.ruby, &t.para, &t.paras))).collect();
+        let mut out = HashWriter(Default::default());
+        // A `HashWriter` takes every write.
+        let _ = write!(out, "{frames:?}");
+        out.0.finish()
+    }
+
+    /// Whether `id` or a group or layer that holds it is selected.
+    fn is_selected(cx: &ToolContext, id: NodeId) -> bool {
+        let mut at = Some(id).filter(|i| cx.doc.node(*i).is_some());
+        while let Some(i) = at {
+            if cx.selection.contains(i) {
+                return true;
+            }
+            at = cx.doc.parent_of(i);
+        }
+        false
     }
 
     /// The copied type as the edited object stores it: at the object's scale, linked only to
@@ -732,13 +952,14 @@ impl TypeTool {
         self.editing = Some(id);
         self.fresh = None;
         self.listed = None;
-        self.known = None;
+        (self.known, self.look) = (None, None);
         self.caret = caret;
         self.anchor = caret;
         self.story.clear();
         self.goal_x = None;
         self.typing = None;
         self.preedit = None;
+        self.loaded = None;
     }
 
     /// Typed list detection, after a space typed on its own at the caret: when the characters
@@ -771,6 +992,18 @@ impl TypeTool {
     /// Note the edited object's text as it is in the document now.
     fn remember(&mut self, cx: &ToolContext) {
         self.known = self.editing.and_then(|id| Some((id, Self::text(cx, id)?.plain_text())));
+        self.note_look(cx);
+    }
+
+    /// Note how the edited story looks in the document now, while a paste is there to follow.
+    fn note_look(&mut self, cx: &ToolContext) {
+        let Some(id) = self.editing.filter(|_| !self.followed.is_empty()) else {
+            self.look = None;
+            return;
+        };
+        if self.look.is_none_or(|(revision, _)| revision != cx.revision) {
+            self.look = Some((cx.revision, Self::story_look(cx, id)));
+        }
     }
 
     /// After a command from outside the tool: unless it was Undo or Redo, a command that changed
@@ -809,6 +1042,7 @@ impl TypeTool {
             _ => self.push_edit(e),
         }
         self.known = Some((id, after.0.to_string()));
+        self.look = None;
     }
 
     fn push_edit(&mut self, e: OwnEdit) {
@@ -820,12 +1054,16 @@ impl TypeTool {
 
     /// After Undo or Redo, the caret goes to the end of the span the step changed in the edited
     /// text, with nothing selected. A step that leaves the text as it was (a formatting change)
-    /// leaves the caret and the selection where they are, within the text.
+    /// leaves the caret and the selection where they are, within the text. A paste that moved the
+    /// edit to another frame moves it back ([`Self::follow_step`]).
     fn after_history_step(&mut self, cx: &ToolContext, undo: bool) {
         self.stepped = true;
         self.story.clear();
         // The marked text of an IME was in the text before the step.
         self.preedit = None;
+        if self.follow_step(cx, undo) {
+            return;
+        }
         let Some(id) = self.editing else { return };
         let Some(text) = Self::text(cx, id).map(TextObject::plain_text) else { return };
         match self.known.take() {
@@ -859,6 +1097,7 @@ impl TypeTool {
             }
         }
         self.known = Some((id, text));
+        self.note_look(cx);
     }
 
     /// The edited text was laid out again in the fonts now, which is no undo step (a threaded story
@@ -897,6 +1136,7 @@ impl TypeTool {
                 anchor: self.anchor,
                 goal_x: self.goal_x,
                 known: self.known.clone(),
+                look: self.look,
                 edits: self.edits.clone(),
                 stepped: self.stepped,
                 preedit: self.preedit.clone(),
@@ -915,7 +1155,7 @@ impl TypeTool {
                         self.start_editing(id, s.caret);
                     }
                     (self.caret, self.anchor, self.goal_x) = (s.caret, s.anchor, s.goal_x);
-                    (self.known, self.edits, self.stepped, self.preedit) = (s.known, s.edits, s.stepped, s.preedit);
+                    (self.known, self.look, self.edits, self.stepped, self.preedit) = (s.known, s.look, s.edits, s.stepped, s.preedit);
                 }
             }
             _ => {}
@@ -968,17 +1208,22 @@ impl TypeTool {
         }
     }
 
-    /// Byte under `p` in the edited text if `p` is inside it (frame, path band or layout bounds).
+    /// Byte under `p` in the edited text if `p` is inside it: area type's frame, or the layout bounds
+    /// of other type. In area type and type on a path also outside these, on the letters and their
+    /// strokes, where a click would edit this type ([`Self::type_under`]) and not type in front.
     fn hit_edited(&self, cx: &ToolContext, p: Point) -> Option<usize> {
         let t = self.current(cx)?;
-        let local = Self::layout_point(cx, self.editing?, &t, p)?;
+        let editing = self.editing?;
+        let local = Self::layout_point(cx, editing, &t, p)?;
         let lay = self.layout(&t);
         let tol = cx.tol(4.0);
+        let within = |b: Rect| b.inflate(tol, tol).contains(local);
         let inside = match &t.kind {
-            TextKind::Area { frame } => frame.bounds().is_some_and(|b| b.inflate(tol, tol).contains(local)),
-            _ => lay.bounds.inflate(tol, tol).contains(local),
+            TextKind::Area { frame } => frame.bounds().is_some_and(within),
+            _ => within(lay.bounds),
         };
-        inside.then(|| vectorcraft_text::hit_byte(&lay, local))
+        let inside = inside || !matches!(t.kind, TextKind::Point) && Self::type_under(cx, p).is_some_and(|(id, _)| id == editing);
+        inside.then(|| vectorcraft_text::hit_byte_of(&t, &lay, local))
     }
 
     fn select_word_or_para(&mut self, cx: &ToolContext, para: bool) {
@@ -1051,14 +1296,14 @@ impl TypeTool {
         if !same_story {
             let fonts = missing::unavailable_fonts(cx.doc, id);
             if !fonts.0.is_empty() {
-                let byte = vectorcraft_text::hit_byte(&vectorcraft_text::layout(FontDb::global(), t), local);
+                let byte = vectorcraft_text::hit_byte_of(t, &vectorcraft_text::layout(FontDb::global(), t), local);
                 let token = next_edit_session();
                 self.pending_edit = Some(PendingEdit { token, revision: cx.revision, id, byte, accepted: false });
                 self.clicks = (None, 0);
                 return Some(vec![Action::Dialog(MISSING_FONT_EDIT.into(), missing::question(token, id, &fonts))]);
             }
         }
-        let byte = vectorcraft_text::hit_byte(&self.layout(t), local);
+        let byte = vectorcraft_text::hit_byte_of(t, &self.layout(t), local);
         Some(self.begin_edit(cx, id, byte, p))
     }
 
@@ -1074,6 +1319,117 @@ impl TypeTool {
         self.clicks = (Some(p), 1);
         out.push(Action::Exec("select.set".into(), json!({"ids": [id.0]})));
         out
+    }
+
+    /// The text a press at `p` on a port of selected type loads. The characters come first: the ports
+    /// of area type reach into its frame, and those of type on a closed path lie on the path along the
+    /// characters. A press on a character there, more than [`PORT_INSIDE_PX`] on screen from the frame's side
+    /// or the path, edits the text (None), and so does one on a character of other type: the type being
+    /// edited, or the type a click there edits ([`Self::type_under`]).
+    fn port_text(&self, cx: &ToolContext, p: Point) -> Option<LoadedText> {
+        let text = LoadedText::at_port(cx, p)?;
+        let id = text.source();
+        let under = Self::type_under(cx, p).map(|(under, _)| under);
+        if [self.editing, under].into_iter().flatten().any(|other| other != id && self.on_character(cx, other, p)) {
+            return None;
+        }
+        let edited = self.current(cx).filter(|_| self.editing == Some(id));
+        let t = edited.as_ref().or_else(|| Self::text(cx, id))?;
+        let at = Self::layout_point(cx, id, t, p)?;
+        // The layout distance along unit `normal` that is PORT_INSIDE_PX on screen from a line across it.
+        let inside = |normal: Vec2| {
+            let [a, b, c, d, ..] = t.xf.as_coeffs();
+            let line = Vec2::new(c * normal.x - a * normal.y, d * normal.x - b * normal.y);
+            cx.tol(PORT_INSIDE_PX) * line.hypot() / t.xf.determinant().abs()
+        };
+        let quads = || vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs));
+        let over = if let TextKind::Area { frame } = &t.kind {
+            let inside = inside(Vec2::new(1.0, 0.0));
+            let within = Point::new(if text.before() { at.x - inside } else { at.x + inside }, at.y);
+            // A space at a line's end can lie outside the frame, where the port takes the press.
+            frame.bounds().is_some_and(|b| b.contains(within)) && quads().iter().any(|q| quad_contains(q, at))
+        } else {
+            let port = port_centre(t, if text.before() { Port::In } else { Port::Out }, cx.tol(1.0))?;
+            let port = Self::layout_point(cx, id, t, port)?;
+            // The characters' side of the path at the port.
+            quads().iter().any(|q| {
+                let up = (q[0] - q[3]).normalize();
+                let side = (q[0].midpoint(q[2]) - port).dot(up).signum();
+                quad_contains(q, at) && (at - port).dot(up) * side > inside(up)
+            })
+        };
+        (!over).then_some(text)
+    }
+
+    /// Is `p` on a character of the type `id`?
+    fn on_character(&self, cx: &ToolContext, id: NodeId, p: Point) -> bool {
+        let edited = self.current(cx).filter(|_| self.editing == Some(id));
+        let Some(t) = edited.as_ref().or_else(|| Self::text(cx, id)) else { return false };
+        let Some(at) = Self::layout_point(cx, id, t, p) else { return false };
+        vectorcraft_text::selection_quads(&self.layout(t), 0, edit::runs_len(&t.runs)).iter().any(|q| quad_contains(q, at))
+    }
+
+    /// A press on a port of selected type loads its text → the actions that end the edit in
+    /// progress; None where there is no port. The type stays selected, so its ports stay to click:
+    /// what was selected before the tool made it is not selected again.
+    fn load_at(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let text = self.port_text(cx, p)?;
+        let repeated = self.editing == Some(text.source()) && self.clicks.0.is_some_and(|q| (q - p).hypot() <= cx.tol(DOUBLE_CLICK_PX));
+        self.loaded_over_caret = repeated.then_some(p);
+        self.clicks = (None, 0);
+        self.pending_edit = None;
+        self.before_new = None;
+        self.snap.clear();
+        let out = self.finish(cx);
+        self.loaded = Some(text);
+        Some(out)
+    }
+
+    /// Escape during a press that would make type cancels it: the release makes none, and type being
+    /// edited stays in editing. With text loaded it drops the text. False when there was neither.
+    fn cancel_press(&mut self) -> bool {
+        if self.press.is_none() && self.loaded.is_none() {
+            return false;
+        }
+        (self.press, self.held, self.drag, self.loaded) = (None, None, None, None);
+        self.before_press = None;
+        self.snap.clear();
+        true
+    }
+
+    /// A drag or the release with text loaded ([`LoadedText::pointer`]). None with none loaded.
+    fn move_loaded(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
+        let (text, out) = self.loaded?.pointer(cx, ev);
+        self.loaded = text;
+        out
+    }
+
+    /// The double-click, or triple-click (`para`), at `p` whose last press loaded the text of the
+    /// type the clicks before it edited: the text is put down, and the word or the paragraph there
+    /// is selected. None after any other press.
+    fn select_over_port(&mut self, cx: &ToolContext, p: Point, para: bool) -> Option<Vec<Action>> {
+        let out = self.edit_over_port(cx, p, self.loaded_over_caret.is_some_and(|q| (q - p).hypot() <= cx.tol(DOUBLE_CLICK_PX)))?;
+        self.select_word_or_para(cx, para);
+        self.clicks = (Some(p), if para { 0 } else { 2 });
+        Some(out)
+    }
+
+    /// A drag to `p` from a press on a port that repeated a click in the text there
+    /// ([`Self::loaded_over_caret`]): the text is put down and the drag selects from the press. None
+    /// for any other drag, and until it leaves the reach of a double-click.
+    fn select_from_port(&mut self, cx: &ToolContext, p: Point) -> Option<Vec<Action>> {
+        let press = self.loaded_over_caret.filter(|q| self.before_press.is_some() && (*q - p).hypot() > cx.tol(DOUBLE_CLICK_PX))?;
+        let out = self.edit_over_port(cx, press, true)?;
+        self.selecting = true;
+        Some(out)
+    }
+
+    /// Put the loaded text down and edit the type it came from, with the caret at `p`, when `there`.
+    fn edit_over_port(&mut self, cx: &ToolContext, p: Point, there: bool) -> Option<Vec<Action>> {
+        let id = self.loaded.filter(|text| there && !text.pressed())?.source();
+        let t = Self::text(cx, id)?;
+        let byte = vectorcraft_text::hit_byte(&self.layout(t), Self::layout_point(cx, id, t, p)?);
+        Some(self.begin_edit(cx, id, byte, p))
     }
 
     /// The answer to the [`MISSING_FONT_EDIT`] question whose token is `token`: OK (`ok`) lets the
@@ -1242,14 +1598,15 @@ impl TypeTool {
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
         let mut len = len;
+        let styles = TypeStyles::of(cx.doc);
         for &(a, b) in sorted.iter().rev() {
             ty.touch(a, b, len);
             len -= b - a;
-            edit::replace_text(&mut after, a, b, "", None);
+            edit::replace_plain(&mut after, a, b, "", &styles);
         }
         ty.keep(&after);
         // One preview for the whole session, exactly as `replace` does.
-        let (params, before, now) = ty.preview(id, &after);
+        let (params, before, now) = ty.preview(id, &after, &styles);
         out.push(Action::Preview("text.editRange".into(), params));
         self.note_edit(fresh, id, (&before.0, before.1), (&now.0, now.1));
         out

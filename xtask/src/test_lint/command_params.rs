@@ -6,8 +6,9 @@
 //! and the ones whose text refers to one of those, are not checked for unlisted keys, so the test goes
 //! on without the setting it is about.
 //!
-//! The rule reads the id and the params text of each `cmd!` in the engine, and the text as the
-//! engine reads it: the keys of the params object, of the objects it can take instead (`{…} or {…}`)
+//! The rule takes the id and the params text of each command from the engine's source
+//! ([`super::command_specs`]), and reads the text with the engine's own reader: the keys of the params
+//! object, of the objects it can take instead (`{…} or {…}`)
 //! and of the commands that a `…` entry names. In test code, it checks the keys written in the
 //! `json!` of an `execute` or a `preview` whose failure fails the test (`unwrap()`, `expect(…)`, `?`,
 //! `unwrap_or_else` with a panic), also when a function or a closure of the file passes the id or the
@@ -16,15 +17,25 @@
 //! command of the same function takes, parameters that a local holds, or a command whose text leaves
 //! its keys open.
 //!
+//! A function gives an error to its caller with a `?`, with a `return`, or as its value, which can come
+//! from a branch of an `if` or a `match`.
+//!
 //! The rule reads one file at a time. It takes a run with a `?`, in a function that nothing in the file
-//! calls, to need to succeed. When a test of another file expects the function to give the error, the
-//! key takes a `test-lint: allow` with the reason.
+//! calls, or that only functions which call each other call, to need to succeed. When a test of another
+//! file expects the function to give the error, the key takes a `test-lint: allow` with the reason.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 
-use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, source, unborrowed};
-use super::{File, Hit, Rule, calls_at, contains, in_regions, is_ident, mask, matching, skip_turbofish, skip_ws, split_args, unescape};
+use super::command_specs::{self, Spec};
+use super::flow::{Callable, Source, Span, arguments, callables, calls_of, holder, receiver, source, unborrowed, unnamed};
+use super::{
+    File, Hit, Rule, calls_at, contains, enclosing_open, in_regions, is_ident, matching, norm, skip_turbofish, skip_ws, split_args, unescape, words,
+};
+
+/// The engine's own reader of a params text.
+#[path = "../../../crates/engine/src/cmd/params/text.rs"]
+mod text;
 
 /// The keys each command takes, by its id. A command that takes other keys too is left out.
 pub(super) type Params = HashMap<String, BTreeSet<String>>;
@@ -64,34 +75,28 @@ struct Run {
 /// The calls of each function, by its index: where each is, and its arguments.
 type Calls = HashMap<usize, Vec<(usize, Vec<Span>)>>;
 
-/// Whether the file can declare commands of the engine.
-pub(super) fn declares(path: &str) -> bool {
-    path == "crates/engine/src/cmd.rs" || path.starts_with("crates/engine/src/cmd/")
-}
-
 /// The keys of the commands that `files` declare.
 pub(super) fn listed(files: &[(String, String)]) -> Params {
+    keys_of(&command_specs::specs(files).1)
+}
+
+/// The keys of the commands of `specs`.
+pub(super) fn keys_of(specs: &[Spec]) -> Params {
     let mut texts = HashMap::new();
-    for (_, src) in files.iter().filter(|(path, src)| declares(path) && src.contains("cmd!(")) {
-        let m = mask(src);
-        for (at, _, _) in calls_at(&m, 0, m.len()).into_iter().filter(|(_, name, _)| name == "cmd!") {
-            let Some(open) = m[at..].iter().position(|&c| c == b'(').map(|i| at + i) else { continue };
-            let Some(close) = matching(&m, open) else { continue };
-            let args = split_args(&m, open + 1, close);
-            let [first, _, _, _, text, ..] = args[..] else { continue };
-            let from = skip_ws(&m, first.0);
-            let id = if m[from..].starts_with(b"query") { from + "query".len() } else { from };
-            if let (Some(id), Some(text)) = (literal(src.as_bytes(), &m, (id, first.1)), literal(src.as_bytes(), &m, text)) {
-                texts.entry(id).or_insert(text);
-            }
-        }
+    for spec in specs {
+        texts.entry(spec.id.as_str()).or_insert(spec.text.as_str());
     }
-    texts.iter().filter_map(|(id, text)| Some((id.clone(), accepted(&texts, text, 0)?))).collect()
+    texts.iter().filter_map(|(id, text)| Some(((*id).to_owned(), accepted(&texts, text, 0)?))).collect()
+}
+
+/// Whether `code` can run a command with parameters of its own.
+pub(super) fn runs_commands(code: &[u8]) -> bool {
+    RUNS.iter().any(|name| contains(code, name.as_bytes()))
 }
 
 pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
     let m = &file.m;
-    if params.is_empty() || !RUNS.iter().any(|name| contains(m, name.as_bytes())) {
+    if params.is_empty() || !runs_commands(m) {
         return vec![];
     }
     let functions = OnceCell::new();
@@ -121,7 +126,7 @@ pub(super) fn hits(file: &File, params: &Params) -> Vec<Hit> {
         let Some(callee) = of_keys.or(of_id).filter(|&own| of_id.is_none_or(|of_id| of_id == own)) else { continue };
         let fails = match holder(all(), at).filter(|&own| own == callee) {
             _ if unwraps(m, at) => Fails::Test,
-            Some(own) if gives_error(m, &all()[own], at) => Fails::Caller,
+            Some(own) if gives_error(m, all(), own, at) => Fails::Caller,
             _ => Fails::Neither,
         };
         passed.push(Run { at, callee, id, keys, fails });
@@ -211,12 +216,13 @@ fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> 
             fails.push(at);
             continue;
         }
-        let Some(own) = holder(all, at).filter(|&own| gives_error(m, &all[own], at)) else { continue };
+        let Some(own) = holder(all, at).filter(|&own| gives_error(m, all, own, at)) else { continue };
         let callers = calls.entry(own).or_insert_with(|| calls_of(file, all, own)).iter().map(|&(at, _)| at);
         // A call of the function in itself gives the error to the same callers.
         let callers: Vec<usize> = callers.filter(|&at| holder(all, at) != Some(own) || unwraps(m, at)).collect();
-        // A test, or a function that only other files call.
-        if callers.is_empty() && (asks(m, at) || file.tests.iter().any(|t| t.open == all[own].body.0)) {
+        // A test, or a function that only other files call, also through functions that call each other.
+        let test = || file.tests.iter().any(|t| t.open == all[own].body.0);
+        if callers.is_empty() && (asks(m, at) || test()) || !callers.is_empty() && asks(m, at) && starts_elsewhere(file, all, calls, own) {
             fails.push(at);
         }
         for caller in callers {
@@ -239,11 +245,88 @@ fn must_succeed(file: &File, all: &[Callable], calls: &mut Calls, at: usize) -> 
     fails.contains(&at).then_some(fails)
 }
 
-/// Whether `own` gives an error of the call at `at` in its body to its caller: with a `?`, or as its
-/// value.
-fn gives_error(m: &[u8], own: &Callable, at: usize) -> bool {
-    let close = own.body.1;
-    asks(m, at) || after(m, at).is_some_and(|next| next > close || (next == close && m[close] == b'}'))
+/// Whether `own` gives an error of the call at `at` in its body to its caller: with a `?`, or as a value
+/// of its own ([`is_value`]).
+fn gives_error(m: &[u8], all: &[Callable], own: usize, at: usize) -> bool {
+    asks(m, at) || after(m, at).is_some_and(|next| is_value(m, all, own, receiver(m, at).0, next))
+}
+
+/// Whether the expression from `from`, with the code after it from `next`, is a value of `own`: the last
+/// one of its body, one after a `return`, or one of an `if`, a `match` or a block that is such a value.
+fn is_value(m: &[u8], all: &[Callable], own: usize, mut from: usize, mut next: usize) -> bool {
+    let close = all[own].body.1;
+    loop {
+        if next > close || (next == close && m[close] == b'}') {
+            return true;
+        }
+        let head = m[..from].trim_ascii_end();
+        let ends = matches!(m[next], b';' | b',' | b'}');
+        if ends && head.strip_suffix(b"return").is_some_and(|head| !head.last().copied().is_some_and(is_ident)) {
+            // A `return` in a closure without a name gives the value to what calls the closure.
+            return unnamed(m, all, from).is_none();
+        }
+        // The value of a `match` arm, whose `,` can be left out after a block, or the last one of a block.
+        let arm = head.ends_with(b"=>") && (ends || m[from] == b'{');
+        if !arm && !(m[next] == b'}' && matches!(head.last(), Some(b'{' | b';' | b'}'))) {
+            return false;
+        }
+        let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'{') else { return false };
+        let (Some(end), Some(start)) = (matching(m, open), block_start(m, open)) else { return false };
+        (from, next) = (start, skip_ws(m, end + 1));
+        while words(m, b"else", next, m.len().min(next + "else".len())) == [next] {
+            let mut open = next;
+            while !matches!(m.get(open), None | Some(b'{')) {
+                open = if matches!(m[open], b'(' | b'[') { matching(m, open).map_or(m.len(), |close| close + 1) } else { open + 1 };
+            }
+            let Some(end) = matching(m, open) else { return false };
+            next = skip_ws(m, end + 1);
+        }
+    }
+}
+
+/// Where the `if`, the `match` or the plain block with the `{` at `open` starts, the first `if` for an
+/// `else`. `None` for a block that gives its last value to nothing around it, such as a loop.
+fn block_start(m: &[u8], mut open: usize) -> Option<usize> {
+    loop {
+        let mut from = open;
+        while from > 0 && !matches!(m[from - 1], b';' | b'{' | b'}' | b',' | b'(' | b'[') && !m[..from].ends_with(b"=>") {
+            from = if matches!(m[from - 1], b')' | b']') { enclosing_open(m, from - 1)? } else { from - 1 };
+        }
+        let head = skip_ws(m, from);
+        if m[head..].starts_with(b"else") && m[..from].ends_with(b"}") {
+            open = enclosing_open(m, from - 1)?;
+            continue;
+        }
+        let first = |word: &[u8]| words(m, word, from, open).first().copied();
+        return match first(b"if").into_iter().chain(first(b"match")).min() {
+            Some(at) => Some(at),
+            None if head == open || norm(&m[head..open]) == "unsafe" => Some(head),
+            None if norm(&m[head..open]) == "return" => Some(open),
+            None => None,
+        };
+    }
+}
+
+/// Whether only `own` and functions that it calls in turn call it in the file, each to give its error
+/// on: then only other files start them.
+fn starts_elsewhere(file: &File, all: &[Callable], calls: &mut Calls, own: usize) -> bool {
+    let mut above = |own: usize| {
+        let mut found = vec![own];
+        let mut own_calls = false;
+        let mut next = 0;
+        while let Some(&callee) = found.get(next) {
+            next += 1;
+            for &(at, _) in calls.entry(callee).or_insert_with(|| calls_of(file, all, callee)).iter() {
+                let caller = holder(all, at).filter(|&caller| gives_error(&file.m, all, caller, at))?;
+                own_calls |= caller == own;
+                if !found.contains(&caller) {
+                    found.push(caller);
+                }
+            }
+        }
+        Some((found, own_calls))
+    };
+    above(own).is_some_and(|(callers, _)| callers.len() == 1 || callers.iter().all(|&caller| above(caller).is_some_and(|(_, own)| own)))
 }
 
 /// Whether the call at `at` panics when it gives an error.
@@ -269,7 +352,7 @@ fn parameter(m: &[u8], all: &[Callable], arg: Span) -> Option<(usize, usize)> {
 }
 
 /// The keys written in the object of a `json!`, with where each is. `None` for another expression.
-fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
+pub(super) fn keys(file: &File, arg: Span) -> Option<Vec<(usize, String)>> {
     let m = &file.m;
     let (from, to) = unborrowed(m, arg);
     let from = if m[from..to].starts_with(b"serde_json::") { from + "serde_json::".len() } else { from };
@@ -297,12 +380,11 @@ fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
 
 /// Every key that a command with this params text takes, or `None` when it takes others too or the
 /// text does not read: `accepted` of `crates/engine/src/cmd/params.rs`.
-fn accepted(texts: &HashMap<String, String>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
-    let (mut keys, more) = text_keys(text)?;
-    for entry in more {
-        let words: Vec<&str> = entry.split_whitespace().collect();
-        let id = |word: &str| texts.get(word.trim_matches(|c: char| !c.is_ascii_alphanumeric()));
-        let named: Vec<&String> = words.windows(2).filter(|pair| matches!(pair[0], "as" | "of")).filter_map(|pair| id(pair[1])).collect();
+fn accepted(texts: &HashMap<&str, &str>, text: &str, depth: usize) -> Option<BTreeSet<String>> {
+    let read = text::doc_keys(text).ok()?;
+    let mut keys: BTreeSet<String> = read.keys.into_iter().map(str::to_owned).collect();
+    for entry in read.more {
+        let named: Vec<&str> = text::named_ids(entry).filter_map(|id| texts.get(id).copied()).collect();
         if named.is_empty() || depth > MAX_DEPTH {
             return None;
         }
@@ -313,87 +395,10 @@ fn accepted(texts: &HashMap<String, String>, text: &str, depth: usize) -> Option
     Some(keys)
 }
 
-/// The keys that a params text names, and its `…` entries: `doc_keys` of
-/// `crates/engine/src/cmd/params.rs`.
-fn text_keys(text: &str) -> Option<(BTreeSet<String>, Vec<&str>)> {
-    let (mut keys, mut more) = (BTreeSet::new(), vec![]);
-    let mut next = Some(text);
-    while let Some(text) = next {
-        let (body, rest) = object_body(text)?;
-        let rest = rest.trim_start();
-        next = rest.strip_prefix("or ").or_else(|| rest.strip_prefix("| ")).filter(|rest| rest.starts_with('{'));
-        for entry in split_top(body, ',').into_iter().map(str::trim).filter(|entry| !entry.is_empty()) {
-            if let Some(entry) = entry.strip_prefix('…') {
-                more.push(entry);
-                continue;
-            }
-            // `a?|b?: note` and `a?: note | b?: note` name two keys. In `a?: x|y` the `y` is a value.
-            let mut noted = false;
-            for part in split_top(entry, '|') {
-                let head = part.split([':', '=', '(']).next().unwrap_or_default();
-                let note = &part[head.len()..];
-                let name = head.trim().trim_end_matches('?').trim_end();
-                let is_key = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.bytes().all(is_ident);
-                if !noted {
-                    if !is_key {
-                        return None;
-                    }
-                    keys.insert(name.to_owned());
-                    noted = !note.is_empty();
-                } else if is_key && (head.trim_end().ends_with('?') || note.starts_with(':')) {
-                    keys.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    Some((keys, more))
-}
-
-/// The text between the braces of the object that `text` starts with, and the text after it.
-fn object_body(text: &str) -> Option<(&str, &str)> {
-    let close = top_level(text).find(|&(_, c, depth)| c == '}' && depth == 0)?.0;
-    text.starts_with('{').then(|| (&text[1..close], &text[close + 1..]))
-}
-
-/// `text` split at each `separator` outside brackets, quotes and backticks.
-fn split_top(text: &str, separator: char) -> Vec<&str> {
-    let mut start = 0;
-    let mut parts = vec![];
-    for (at, c, depth) in top_level(text) {
-        if c == separator && depth == 0 {
-            parts.push(&text[start..at]);
-            start = at + c.len_utf8();
-        }
-    }
-    parts.push(&text[start..]);
-    parts
-}
-
-/// The characters of `text` outside quotes and backticks, with the count of brackets open after each.
-fn top_level(text: &str) -> impl Iterator<Item = (usize, char, usize)> + '_ {
-    let (mut depth, mut quote) = (0usize, None);
-    text.char_indices().filter_map(move |(at, c)| {
-        match (quote, c) {
-            (Some(open), _) => {
-                quote = (c != open).then_some(open);
-                return None;
-            }
-            (None, '"' | '`') => {
-                quote = Some(c);
-                return None;
-            }
-            (None, '{' | '[' | '(') => depth += 1,
-            (None, '}' | ']' | ')') => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        Some((at, c, depth))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{Ctx, finish, lint_file, touches};
-    use super::{Params, listed, text_keys};
+    use super::{Params, listed, text};
 
     /// Commands as the engine declares them: one with two forms, one that refers to another, one that
     /// takes any key, and one with a quote in its text.
@@ -429,9 +434,9 @@ pub fn specs() -> Vec<CommandSpec> {
         assert_eq!(keys("text.setStyle"), Some(vec!["ids", "tracking", "weight"]));
         assert_eq!(keys("paint.setStroke"), Some(vec!["ids", "mode", "tracking", "weight"]));
         assert_eq!(keys("effect.apply"), None, "a `…` entry that names no command");
-        let (both, more) = text_keys("{a: x|y, b?: 1 | c?: 2} or {d} | {e?=3, …f as g.h} does it, {i}").unwrap();
-        assert_eq!((both.iter().map(String::as_str).collect::<Vec<_>>(), more), (vec!["a", "b", "c", "d", "e"], vec!["f as g.h"]));
-        assert!(text_keys("no object").is_none() && text_keys("{a").is_none() && text_keys("{1}").is_none());
+        let read = text::doc_keys("{a: x|y, b?: 1 | c?: 2} or {d} | {e?=3, …f as g.h} does it, {i}").unwrap();
+        assert_eq!((read.keys, read.more), (vec!["a", "b", "c", "d", "e"], vec!["f as g.h"]));
+        assert!(text::doc_keys("no object").is_err() && text::doc_keys("{a").is_err() && text::doc_keys("{1}").is_err());
         let elsewhere = listed(&[("crates/ui-egui/src/cmd.rs".to_owned(), COMMANDS.to_owned())]);
         assert!(elsewhere.is_empty(), "a command of the window has its own parameters: {elsewhere:?}");
     }
@@ -546,6 +551,72 @@ pub fn specs() -> Vec<CommandSpec> {
         let uncalled = "pub fn seed(s: &mut Session, again: bool) -> Result<()> {\n    if again {\n        seed(s, false)?;\n    }\n    \
                         s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;\n    Ok(())\n}\n";
         assert_eq!(hits(uncalled).len(), 1, "a function that only other files and itself call");
+    }
+
+    #[test]
+    fn an_error_is_followed_from_a_return_and_from_a_branch() {
+        let run = "s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))";
+        let found = |body: &str, test: &str| {
+            let body = body.replace("RUN", run);
+            hits(&format!("fn seed(s: &mut Session, n: u8) -> Result<Value> {{\n    {body}\n}}\n#[test]\nfn t() {{\n    {test}\n}}\n")).len()
+        };
+        for body in [
+            "return RUN;",
+            "if n > 0 {\n        return RUN;\n    }\n    other(s)",
+            "match n {\n        0 => return RUN,\n        _ => {}\n    }\n    other(s)",
+            "if n > 0 { RUN } else { other(s) }",
+            "if n < 2 { other(s) } else if let Some(n) = next(n) { step(n); RUN } else if n < 4 { other(s) } else { last(s) }",
+            "if n < 2 { other(s) } else { step(n); RUN }",
+            "match n {\n        0 => RUN,\n        _ => other(s),\n    }",
+            "match n {\n        0 => other(s),\n        _ => RUN\n    }",
+            "match n {\n        n if n < 3 => {\n            step(n);\n            RUN\n        }\n        _ => other(s),\n    }",
+            "match n {\n        0 => if ready(s) { RUN } else { other(s) },\n        _ => other(s),\n    }",
+            "return if n > 0 { RUN } else { other(s) };",
+            "return match n {\n        0 => RUN,\n        _ => other(s),\n    };",
+            "{\n        step(n);\n        RUN\n    }",
+        ] {
+            assert_eq!(found(body, "seed(&mut s, 1).unwrap();"), 1, "{body}");
+            assert_eq!(found(body, "assert!(seed(&mut s, 1).is_err());"), 0, "the test expects the error: {body}");
+        }
+        for body in [
+            // The error goes to a local, to a closure's caller or nowhere.
+            "let run = if n > 0 { RUN } else { other(s) };\n    check(run)",
+            "let run = match n {\n        0 => RUN,\n        _ => other(s),\n    };\n    check(run)",
+            "check(|s| {\n        return RUN;\n    })",
+            "check(|s| if n > 0 { RUN } else { other(s) })",
+            "if RUN.is_err() {\n        return other(s);\n    }\n    other(s)",
+            "return Ok(json!([RUN.is_ok()]));",
+            "let _ = RUN;\n    other(s)",
+            "keep(match n {\n        0 => RUN,\n        _ => other(s),\n    })",
+            "let kept = Kept { run: RUN };\n    check(kept)",
+        ] {
+            assert_eq!(found(body, "seed(&mut s, 1).unwrap();"), 0, "{body}");
+        }
+        // The parameters come from the test, and the run is in a branch.
+        let given = "fn put(s: &mut Session, id: &str, p: Value) -> Result<Value> {\n    match s.ready() {\n        false => other(s),\n        true => s.execute(id, &p),\n    }\n}\n\
+                     #[test]\nfn t() {\n    put(&mut s, \"text.setFormat\", json!({\"tracking\": 1})).unwrap();\n}\n";
+        assert_eq!(hits(given).len(), 1);
+        assert_eq!(hits(&given.replace(".unwrap()", ".unwrap_err()")).len(), 0);
+    }
+
+    #[test]
+    fn functions_that_only_other_files_start_need_the_run_to_succeed() {
+        let run = "s.execute(\"text.setFormat\", &json!({\"tracking\": 1}))?;";
+        let seed = format!(
+            "pub fn seed(s: &mut Session, n: u8) -> Result<()> {{\n    {run}\n    if n > 0 {{\n        again(s, n - 1)?;\n    }}\n    Ok(())\n}}\n"
+        );
+        let again = "fn again(s: &mut Session, n: u8) -> Result<()> {\n    seed(s, n)\n}\n";
+        assert_eq!(hits(&format!("{seed}{again}")).len(), 1, "two functions that call each other");
+        let third = format!("{seed}{}fn more(s: &mut Session, n: u8) -> Result<()> {{\n    seed(s, n)\n}}\n", again.replace("seed(", "more("));
+        assert_eq!(hits(&third).len(), 1, "three functions");
+        let inner = format!("fn inner(s: &mut Session) -> Result<()> {{\n    {run}\n    Ok(())\n}}\n{}{again}", seed.replace(run, "inner(s)?;"));
+        assert_eq!(hits(&inner).len(), 1, "a function that they call");
+        for (test, count) in [("assert!(again(&mut s, 1).is_err());", 0), ("again(&mut s, 1).unwrap();", 1)] {
+            let src = format!("{seed}{again}#[test]\nfn t() {{\n    {test}\n}}\n");
+            assert_eq!(hits(&src).len(), count, "a test of the file calls them: {test}");
+        }
+        let refused = again.replace("    seed(s, n)\n", "    assert!(seed(s, n).is_err());\n    Ok(())\n");
+        assert_eq!(hits(&format!("{seed}{refused}")).len(), 0, "one of them expects the error of the other");
     }
 
     #[test]

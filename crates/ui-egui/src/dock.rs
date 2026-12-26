@@ -192,6 +192,10 @@ fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
 /// applies its picks in the pass it receives them, and a memoized view runs in every pass the pointer or the focus engages it.
 fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
     let listed = MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "character" | "properties") {
+        crate::font_library::follow_menu(app, ui.ctx());
+    }
     #[cfg(test)]
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
@@ -345,6 +349,8 @@ struct BodyInputs {
     layers_options: Option<panels::layers::PanelOptions>,
     /// The Color panel's settings, also edited by the paint chip's Color Mixer popover.
     color_options: Option<craft::color_ui::ui::ColorPanelState>,
+    /// The color shown in a picked mode, which a pick changes without a command.
+    color_mode_view: Option<panels::color::ModeView>,
     /// Options shared with the Stroke popover, including the last disabled dash pattern.
     stroke_options: Option<StrokeOptions>,
     /// The browser state shared with a paint chip's Swatches popover. `None` for every panel but Swatches: no other
@@ -405,6 +411,7 @@ impl BodyInputs {
             fill_active: app.session.fill_active,
             layers_options: (id == "layers").then(|| app.ui.layers_panel.clone()),
             color_options: matches!(id, "color" | "gradient").then_some(app.ui.color_panel),
+            color_mode_view: app.ui.color_mode_view.clone().filter(|_| matches!(id, "color" | "gradient")),
             stroke_options: matches!(id, "stroke" | "properties").then(|| {
                 let stroke = &app.ui.stroke_panel;
                 StrokeOptions { hide_options: stroke.hide_options, scale_linked: stroke.scale_linked, dash_last: stroke.dash_last.clone() }
@@ -1135,6 +1142,27 @@ pub(crate) mod tests {
         assert!(runs_in(&mut panel, 2) > 0, "shared Color Mixer settings run the body again");
         assert_ne!(panel.values(), values, "the RGB fields show the new units");
         assert_eq!(runs_in(&mut panel, 10), 0, "the updated body replays again");
+    }
+
+    /// Picking the mode the settings already hold changes which values show without a command or a new setting.
+    #[test]
+    fn a_picked_color_mode_refreshes_the_body() {
+        let mut panel = panel("color");
+        {
+            let mut app = panel.app();
+            app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+            app.ui.color_panel.mode = craft::color_ui::ui::ColorPanelMode::CmykSliders;
+        }
+        runs_in(&mut panel, 10);
+        assert_eq!(runs_in(&mut panel, 10), 0, "the Color panel has settled");
+        let values = panel.values();
+        {
+            let mut app = panel.app();
+            let target = crate::panels::color::target_now(&app);
+            crate::panels::color::set_mode(&mut app, &target, craft::color_ui::ui::ColorPanelMode::CmykSliders);
+        }
+        assert!(runs_in(&mut panel, 2) > 0, "the pick runs the body again");
+        assert_ne!(panel.values(), values, "the fields show inks");
     }
 
     /// A Swatches popover's find field filters the docked browser too, without a command.

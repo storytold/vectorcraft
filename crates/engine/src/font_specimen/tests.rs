@@ -209,6 +209,7 @@ fn a_large_glyph_set_continues_on_new_pages() -> Result<(), String> {
         named_glyphs: Default::default(),
         plan: Default::default(),
         fitted_offsets: Default::default(),
+        stand_ins: None,
     };
     let (doc, ..) = specimen_document(&letters, "Proof", "", "", &Features::default(), Some(&DEFAULT_SIZES))?;
     assert!(doc.artboards.len() > 2, "{} glyphs fill more than two pages: {}", letters.len(), doc.artboards.len());

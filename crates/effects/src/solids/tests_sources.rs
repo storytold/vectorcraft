@@ -1,7 +1,12 @@
 use craft_geom::{Affine, shapes};
 use serde_json::json;
-use vectorcraft_doc::color::Color;
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, StrokeLayer, Symbol};
+use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::live::{EnvelopeKind, GradientMesh};
+use vectorcraft_doc::repeater::BoundaryDistortion;
+use vectorcraft_doc::{
+    AppearanceItem, BlendSpacing, BlendSpec, Document, FillLayer, ImageObject, NodeId, RepeatKind, RepeatSpec, StrokeGradientMode, StrokeLayer,
+    Symbol,
+};
 
 use super::*;
 
@@ -48,6 +53,774 @@ fn clipping_path(id: u64, clip: Rect) -> Node {
         *clipping = true;
     }
     path
+}
+
+fn red_to_blue() -> Paint {
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+}
+
+/// Where a gradient fitted to `bounds` is placed.
+fn fitted(bounds: Rect) -> Option<GradientGeom> {
+    let Paint::Gradient(mut g) = red_to_blue() else { return None };
+    g.pin(bounds);
+    g.geom
+}
+
+/// Are gradients placed at `a` and `b` in the same place, but for rounding?
+fn same_place(a: Option<GradientGeom>, b: Option<GradientGeom>) -> bool {
+    let values = |g: GradientGeom| {
+        let mut v = vec![g.start.x, g.start.y, g.end.x, g.end.y, g.aspect];
+        v.extend(g.focal.into_iter().flat_map(|p| [p.x, p.y]));
+        v
+    };
+    match (a.map(values), b.map(values)) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p - q).abs() <= 1e-9),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// Where the gradient of the first mesh of `n` is placed; `None` for a mesh in one color.
+fn mesh_gradient(n: &Node) -> Option<GradientGeom> {
+    match three_d_meshes(n).unwrap().into_iter().next().unwrap().paint?.paint {
+        Paint::Gradient(g) => g.geom,
+        _ => None,
+    }
+}
+
+/// `n` with the gradients of its strokes along them.
+fn along_the_stroke(mut n: Node) -> Node {
+    for item in &mut n.appearance.items {
+        if let AppearanceItem::Stroke(s) = item {
+            s.gradient_mode = StrokeGradientMode::Along;
+        }
+    }
+    n
+}
+
+/// The art whose outline the gradient of `m` follows.
+fn mesh_outline(m: &SolidMesh) -> Option<&Node> {
+    m.paint.as_ref()?.traced.as_deref()
+}
+
+#[test]
+fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
+    let square = |fill: Paint, stroke: Paint| {
+        let mut n = rect(12, 100.0, 100.0, 200.0, 200.0, 0.0);
+        n.appearance = Appearance::basic(fill, stroke, 4.0).into();
+        n
+    };
+    // Art in a clipping group shows the part of the gradient that the clipping path keeps.
+    let clip = Rect::new(100.0, 100.0, 150.0, 200.0);
+    let clipped = |art: Node| with(clip_group(10, clip, art), EXTRUDE, json!({}));
+    let whole = fitted(Rect::new(100.0, 100.0, 200.0, 200.0));
+    assert!(whole.is_some() && whole != fitted(clip));
+    assert_eq!(mesh_gradient(&clipped(square(red_to_blue(), Paint::None))), whole);
+    let stroked = square(Paint::None, red_to_blue());
+    assert_eq!(mesh_gradient(&clipped(stroked.clone())), fitted(Rect::new(98.0, 98.0, 202.0, 202.0)));
+    // A gradient along the stroke does not become the fill of what the clip keeps of the stroke: it
+    // follows the whole square.
+    let along = along_the_stroke(stroked);
+    let made = three_d_meshes(&clipped(along.clone())).unwrap();
+    assert_eq!((made.len(), made[0].color, made[0].averaged), (1, [0.5, 0.0, 0.5, 1.0], false));
+    let art = mesh_outline(&made[0]).unwrap();
+    assert_eq!((art.path_data(), art.appearance.items.len()), (along.path_data(), 1));
+    assert_eq!(art.appearance.stroke(), along.appearance.stroke());
+    // An effect that turns the art before the 3D effect turns the gradient with it: on the object, on
+    // a member of a group and on a member of a clipping group.
+    let turned = || with(square(red_to_blue(), Paint::None), "distort.transform", json!({"rotate": 90.0}));
+    let upright = GradientGeom { start: Point::new(150.0, 200.0), end: Point::new(150.0, 100.0), aspect: 1.0, focal: None };
+    let group = with(Node::group(NodeId(20), vec![Arc::new(turned())]), EXTRUDE, json!({}));
+    for (what, n) in [("object", with(turned(), EXTRUDE, json!({}))), ("group", group), ("clip", clipped(turned()))] {
+        let placed = mesh_gradient(&n);
+        assert!(same_place(placed, Some(upright)), "{what}: {placed:?}");
+    }
+    // An effect that leaves the art where it is leaves the gradient there too.
+    let idle =
+        [("distort.transform", json!({"rotate": 90.0, "objects": false})), ("distort.transform", json!({})), ("warp.arch", json!({"bend": 0.0}))];
+    for (id, params) in idle {
+        let n = with(square(red_to_blue(), Paint::None), id, params);
+        let placed = mesh_gradient(&with(n, EXTRUDE, json!({})));
+        assert!(same_place(placed, whole), "{id}: {placed:?}, not {whole:?}");
+    }
+    // Strokes ignore a gradient's dither, also once a clip leaves an area in place of the stroke.
+    let mut dithered = square(Paint::None, red_to_blue());
+    for item in &mut dithered.appearance.items {
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.gradient.dither = true;
+        }
+    }
+    for n in [with(dithered.clone(), EXTRUDE, json!({})), clipped(dithered)] {
+        let made = three_d_meshes(&n).unwrap();
+        let Some(Paint::Gradient(g)) = made[0].paint.as_ref().map(|p| &p.paint) else { panic!("no gradient") };
+        assert!(!g.gradient.dither);
+    }
+    // A pattern turns with the art under Transform Patterns, and only then.
+    for (patterns, right) in [(true, Point::new(150.0, 140.0)), (false, Point::new(160.0, 150.0))] {
+        let tiled = square(Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY }, Paint::None);
+        let n = with(tiled, "distort.transform", json!({"rotate": 90.0, "patterns": patterns}));
+        let xf = mesh_tiles(&three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap()[0]).unwrap();
+        // The tiles' center of the turn stays, and the point on its right goes to `right`.
+        assert!((xf * Point::new(150.0, 150.0)).distance(Point::new(150.0, 150.0)) < 1e-9, "{patterns}: {xf:?}");
+        assert!((xf * Point::new(160.0, 150.0)).distance(right) < 1e-9, "{patterns}: {xf:?}");
+    }
+    // The clear parts of a gradient left as one color do not thin the graphics on its faces: a
+    // freeform gradient takes one color once an effect moves it.
+    let mut clear = square(red_to_blue(), Paint::None);
+    for item in &mut clear.appearance.items {
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.gradient.kind = GradientKind::Freeform;
+            g.gradient.stops[1].opacity = 0.0;
+        }
+    }
+    let n = with(clear, "distort.transform", json!({"rotate": 90.0}));
+    let n = with(n, EXTRUDE, json!({"graphics": [{"face": "front", "symbol": "s"}]}));
+    let made = three_d_meshes(&n).unwrap();
+    let front = made.iter().find_map(|m| m.graphics.as_ref().map(|g| (g.opacity, m.color[3])));
+    assert_eq!(front, Some((1.0, 0.5)));
+}
+
+/// [`red_to_blue`] as a freeform gradient.
+fn freeform() -> Paint {
+    let mut paint = red_to_blue();
+    if let Paint::Gradient(g) = &mut paint {
+        g.gradient.kind = GradientKind::Freeform;
+    }
+    paint
+}
+
+/// [`red_to_blue`] as a contour gradient over `distance` points inward from the outline.
+fn contour(distance: f64) -> Paint {
+    let mut paint = red_to_blue();
+    if let Paint::Gradient(g) = &mut paint {
+        g.gradient.kind = GradientKind::Contour;
+        g.contour = Some(ContourGradient { distance, ..Default::default() });
+    }
+    paint
+}
+
+/// The bounds of the outline that the gradient of `m` follows ([`mesh_outline`]).
+fn outline_bounds(m: &SolidMesh) -> Option<Rect> {
+    mesh_outline(m)?.path_data()?.bounds()
+}
+
+/// A gradient that follows an outline, on art that a clipping path cuts, follows the outline of the
+/// whole art where an effect after the cut moves or turns it. An effect that flips or bends what the
+/// cut left leaves it one color.
+#[test]
+fn a_clipped_gradient_that_follows_an_outline_moves_with_the_whole_art() {
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    let made = |art: Node, id: &str, params: Value| {
+        let cut = clip_group(10, Rect::new(100.0, 100.0, 150.0, 200.0), art);
+        three_d_meshes(&with(with(cut, id, params), EXTRUDE, json!({}))).unwrap()
+    };
+    let moved = Rect::new(130.0, 100.0, 230.0, 200.0);
+    for (what, art) in [("contour", filled_square(contour(20.0))), ("along", along_the_stroke(stroked))] {
+        let there = made(art.clone(), "distort.transform", json!({"moveH": 30.0}));
+        assert_eq!((there.len(), there[0].averaged), (1, false), "{what}");
+        let bounds = outline_bounds(&there[0]);
+        assert!(bounds.is_some_and(|b| close(b, moved, 1e-6)), "{what}: {bounds:?}");
+        for (id, params) in [("distort.transform", json!({"reflectX": true})), ("warp.arc", json!({"bend": 40}))] {
+            let there = made(art.clone(), id, params);
+            assert_eq!((there.len(), there[0].averaged, there[0].paint.is_none()), (1, true, true), "{what} {id}");
+        }
+    }
+    // The cut piece turns about its own center, (125, 150).
+    let turned = made(filled_square(contour(20.0)), "distort.transform", json!({"rotate": 90.0}));
+    let bounds = outline_bounds(&turned[0]);
+    assert!(bounds.is_some_and(|b| close(b, Rect::new(75.0, 75.0, 175.0, 175.0), 1e-6)), "{bounds:?}");
+}
+
+/// Each copy a Transform effect makes of art with a contour gradient, or with one along its stroke,
+/// has a gradient that follows the copy.
+#[test]
+fn the_copies_of_a_transform_effect_have_gradients_that_follow_their_own_outlines() {
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    for (what, art) in [("contour", filled_square(contour(20.0))), ("along", along_the_stroke(stroked))] {
+        let copied = with(art, "distort.transform", json!({"moveH": 150.0, "copies": 2}));
+        let made = three_d_meshes(&with(copied, EXTRUDE, json!({}))).unwrap();
+        let mut lefts: Vec<f64> = made.iter().filter_map(|m| Some(outline_bounds(m)?.x0)).collect();
+        lefts.sort_by(f64::total_cmp);
+        assert_eq!((made.len(), lefts), (3, vec![100.0, 250.0, 400.0]), "{what}");
+    }
+}
+
+/// The distance of a contour gradient on the characters of type scales with the type, as on the
+/// canvas. On stretched type it has no one length: the gradient is one color.
+#[test]
+fn a_contour_gradient_on_characters_scales_with_the_type() {
+    let made = |scale: Affine| {
+        let style = vectorcraft_doc::CharStyle { size: 60.0, fill: contour(3.0), ..Default::default() };
+        let mut text = vectorcraft_doc::TextObject::point(Point::new(110.0, 145.0), "HH", style);
+        text.xf *= scale;
+        let word = Node::new(NodeId(60), NodeKind::Text(Box::new(text)));
+        three_d_meshes(&with(word, EXTRUDE, json!({}))).unwrap()
+    };
+    let distance = |m: &SolidMesh| match mesh_outline(m)?.appearance.items.first()?.paint() {
+        Paint::Gradient(g) => g.contour().map(|c| c.distance),
+        _ => None,
+    };
+    for scale in [1.0, 2.0] {
+        let made = made(Affine::scale(scale));
+        let reach = distance(&made[0]);
+        assert!(reach.is_some_and(|reach| (reach - 3.0 * scale).abs() < 1e-9), "{scale}: {reach:?}");
+    }
+    let stretched = made(Affine::scale_non_uniform(2.0, 1.0));
+    assert_eq!((stretched[0].averaged, stretched[0].paint.is_none()), (true, true));
+}
+
+/// The box that the gradient of the first mesh of `n` fits; `None` for a mesh in one color.
+fn mesh_fit(n: &Node) -> Option<Rect> {
+    three_d_meshes(n).unwrap().into_iter().next().unwrap().paint?.fit
+}
+
+/// The points of a freeform gradient on art that a clipping path cuts spread by the size of the box
+/// the gradient fits without the cut: in one clipping path and in two, on a stroke, on type, and on a
+/// group whose members an effect reshapes before the cut. An effect that moves the art, or that
+/// reshapes what the cut left, leaves the gradient one color, and the cut art keeps no box for a
+/// gradient that does not spread by it.
+#[test]
+fn a_freeform_gradient_on_clipped_art_spreads_by_the_size_of_the_whole_art() {
+    let whole = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let clip = Rect::new(100.0, 100.0, 150.0, 150.0);
+    let art = filled_square(freeform());
+    let mut stroked = art.clone();
+    stroked.appearance = Appearance::basic(Paint::None, freeform(), 4.0).into();
+    let twice = clip_group(40, Rect::new(100.0, 100.0, 180.0, 180.0), art.clone());
+    let rounded = with(Node::group(NodeId(50), vec![Arc::new(art.clone())]), "stylize.roundCorners", json!({"radius": 10.0}));
+    let style = vectorcraft_doc::CharStyle { size: 60.0, fill: Paint::None, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(Point::new(110.0, 145.0), "HHH", style);
+    let layout = text.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+    let mut word = Node::new(NodeId(60), NodeKind::Text(Box::new(text)));
+    word.appearance = Appearance::basic(freeform(), Paint::None, 0.0).into();
+    let cases = [
+        ("fill", art, whole),
+        ("two clips", twice, whole),
+        ("stroke", stroked, whole.inflate(2.0, 2.0)),
+        ("group", rounded, whole),
+        ("type", word, layout),
+    ];
+    for (what, art, want) in cases {
+        for id in [EXTRUDE, ROTATE, crate::REVOLVE] {
+            let fit = mesh_fit(&with(clip_group(10, clip, art.clone()), id, json!({})));
+            assert!(fit.is_some_and(|fit| close(fit, want, 1e-6)), "{what} {id}: {fit:?}, not {want:?}");
+        }
+    }
+    let moved = clip_group(10, clip, with(filled_square(freeform()), "distort.transform", json!({"moveH": 10.0})));
+    let grown = with(clip_group(10, clip, filled_square(freeform())), "path.offsetPath", json!({"offset": 5.0}));
+    for (what, art) in [("moved", moved), ("reshaped after the cut", grown)] {
+        let made = three_d_meshes(&with(art, EXTRUDE, json!({}))).unwrap();
+        assert_eq!((made.len(), made[0].averaged, made[0].paint.is_none()), (1, true, true), "{what}");
+    }
+    let linear = mesh_fit(&with(clip_group(10, clip, filled_square(red_to_blue())), EXTRUDE, json!({})));
+    assert!(linear.is_some_and(|fit| close(fit, clip, 1e-6)), "{linear:?}");
+}
+
+/// Where the pattern of `m` places its tiles; `None` for a mesh without a pattern.
+fn mesh_tiles(m: &SolidMesh) -> Option<Affine> {
+    match m.paint.as_ref()?.paint {
+        Paint::Pattern { xf, .. } => Some(xf),
+        _ => None,
+    }
+}
+
+/// The square from (100, 100) to (200, 200), filled with `fill`.
+fn filled_square(fill: Paint) -> Node {
+    let mut n = rect(12, 100.0, 100.0, 200.0, 200.0, 0.0);
+    n.appearance = Appearance::basic(fill, Paint::None, 0.0).into();
+    n
+}
+
+/// Where the gradient that fills path `n` is placed on flat art, after the geometry effects of `n`.
+fn flat_gradient(n: &Node) -> Option<GradientGeom> {
+    let (path, _) = profile(n)?;
+    let (path, carry) = crate::apply_geometry_carrying(&n.appearance.effects, &path, path.bounds()?, &GeomContext::of(n));
+    let mut ap = Appearance { items: n.appearance.items.clone(), ..Default::default() };
+    carry.apply(&mut ap);
+    ap.pin_gradients(path.bounds()?);
+    match ap.items.first()?.paint() {
+        Paint::Gradient(g) => g.geom,
+        _ => None,
+    }
+}
+
+/// Every kind of gradient that has a place lies on the solid where it lies on the flat art with the
+/// same effects.
+#[test]
+fn gradients_follow_the_effects_before_a_3d_effect_as_on_flat_art() {
+    let turn = ("distort.transform", json!({"rotate": 30.0, "scaleH": 50.0}));
+    let corners = ("distort.freeDistort", json!({"corners": [[0.1, 0.0], [0.9, 0.1], [1.5, 1.0], [0.0, 0.8]]}));
+    let arc = ("warp.arc", json!({"bend": 40}));
+    let lists = [vec![turn.clone()], vec![corners.clone()], vec![arc.clone()], vec![turn.clone(), arc], vec![corners, turn]];
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        for effects in &lists {
+            let mut fill = red_to_blue();
+            if let Paint::Gradient(g) = &mut fill {
+                g.gradient.kind = kind;
+            }
+            let plain = filled_square(fill);
+            let unmoved = flat_gradient(&plain);
+            let flat = effects.iter().fold(plain, |n, (id, params)| with(n, id, params.clone()));
+            let want = flat_gradient(&flat);
+            assert!(want.is_some() && !same_place(want, unmoved), "{kind:?} {effects:?}: the effects move the gradient");
+            for id in TYPES {
+                let made = three_d_meshes(&with(flat.clone(), id, json!({}))).unwrap();
+                assert!(!made.is_empty() && made.iter().all(|m| !m.averaged), "{kind:?} {effects:?} {id}");
+                let placed = made[0].paint.as_ref().and_then(|p| if let Paint::Gradient(g) = &p.paint { g.geom } else { None });
+                assert!(same_place(placed, want), "{kind:?} {effects:?} {id}: {placed:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// A gradient turned by a quarter on its object and by another on the group, or on the object and on
+/// its fill, is turned by half.
+#[test]
+fn a_gradient_follows_the_effects_of_its_object_and_of_its_group_or_fill() {
+    let quarter = json!({"rotate": 90.0});
+    let half = GradientGeom { start: Point::new(200.0, 150.0), end: Point::new(100.0, 150.0), aspect: 1.0, focal: None };
+    for id in TYPES {
+        let turned = with(filled_square(red_to_blue()), "distort.transform", quarter.clone());
+        let group = with(Node::group(NodeId(20), vec![Arc::new(turned.clone())]), "distort.transform", quarter.clone());
+        let mut on_fill = turned;
+        for item in &mut on_fill.appearance.items {
+            if let AppearanceItem::Fill(f) = item {
+                f.effects.extend([("distort.transform", quarter.clone()), (id, json!({}))].map(|(id, p)| crate::new_effect(id, &p).unwrap()));
+            }
+        }
+        for (what, n) in [("group", with(group, id, json!({}))), ("fill", on_fill)] {
+            let placed = mesh_gradient(&n);
+            assert!(same_place(placed, Some(half)), "{id} {what}: {placed:?}");
+        }
+    }
+}
+
+/// Each copy a Transform effect makes keeps its own place for its gradient, and for its pattern under
+/// Transform Patterns.
+#[test]
+fn the_copies_of_a_transform_effect_keep_their_own_gradients_and_patterns() {
+    let copies = |fill: Paint, params: Value, id: &str| {
+        let copied = with(filled_square(fill), "distort.transform", params);
+        three_d_meshes(&with(copied, id, json!({}))).unwrap()
+    };
+    let tiles = || Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY };
+    for id in [EXTRUDE, INFLATE, ROTATE, crate::REVOLVE] {
+        let made = copies(red_to_blue(), json!({"moveH": 150.0, "copies": 2}), id);
+        let mut starts: Vec<f64> = made
+            .iter()
+            .filter_map(|m| match &m.paint.as_ref()?.paint {
+                Paint::Gradient(g) => Some(g.geom?.start.x),
+                _ => None,
+            })
+            .collect();
+        starts.sort_by(f64::total_cmp);
+        assert_eq!((made.len(), starts), (3, vec![100.0, 250.0, 400.0]), "{id}");
+        let made = copies(tiles(), json!({"moveH": 150.0, "copies": 2, "patterns": true}), id);
+        let mut moves: Vec<f64> = made.iter().filter_map(|m| Some(mesh_tiles(m)?.translation().x)).collect();
+        moves.sort_by(f64::total_cmp);
+        assert_eq!((made.len(), moves), (3, vec![0.0, 150.0, 300.0]), "{id}");
+        // Tiles that stay where they are are the same for every copy: the copies are one solid.
+        let made = copies(tiles(), json!({"moveH": 150.0, "copies": 2, "patterns": false}), id);
+        assert_eq!((made.len(), mesh_tiles(&made[0]), made[0].averaged), (1, Some(Affine::IDENTITY), false), "{id}");
+    }
+}
+
+/// Without room for the anchors of its copies, a shape under a 3D effect is alone and keeps the place of
+/// its gradient. The square has 4 anchors and its two copies 8.
+#[test]
+fn copies_without_room_leave_a_3d_shape_its_own_gradient() {
+    use vectorcraft_doc::live::{CopiesMade, with_copy_room, without_copies};
+    let n = with(with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 2})), EXTRUDE, json!({}));
+    let starts = || {
+        let made = three_d_meshes(&n).unwrap();
+        let start = |m: &SolidMesh| match &m.paint.as_ref()?.paint {
+            Paint::Gradient(g) => Some(g.geom?.start.x),
+            _ => None,
+        };
+        let mut starts: Vec<Option<f64>> = made.iter().map(start).collect();
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        starts
+    };
+    let whole = vec![Some(100.0), Some(250.0), Some(400.0)];
+    assert_eq!(with_copy_room(8, starts), (whole, CopiesMade { copied: true, cut: false }));
+    assert_eq!(with_copy_room(7, starts), (vec![Some(100.0)], CopiesMade { copied: false, cut: true }));
+    assert_eq!(without_copies(starts), vec![Some(100.0)]);
+}
+
+/// A paint whose place an effect leaves unknown is one color, and the mesh tells that it is: a
+/// freeform gradient that an effect moves, the copies of a Transform effect past the limit or under
+/// Extrude & Bevel (Classic), and copies on the fill that carries the 3D effect.
+#[test]
+fn a_paint_that_an_effect_moves_out_of_reach_is_one_color() {
+    let mut freeform = red_to_blue();
+    if let Paint::Gradient(g) = &mut freeform {
+        g.gradient.kind = GradientKind::Freeform;
+    }
+    let copies = |n: usize| json!({"moveH": 150.0, "copies": n});
+    let on_object = |fill: Paint, params: Value, id: &str| with(with(filled_square(fill), "distort.transform", params), id, json!({}));
+    let mut on_fill = filled_square(red_to_blue());
+    for item in &mut on_fill.appearance.items {
+        if let AppearanceItem::Fill(f) = item {
+            f.effects.extend([("distort.transform", copies(1)), (ROTATE, json!({}))].map(|(id, p)| crate::new_effect(id, &p).unwrap()));
+        }
+    }
+    for (what, n) in [
+        ("freeform", on_object(freeform, json!({"rotate": 90.0}), EXTRUDE)),
+        ("past the limit", on_object(red_to_blue(), copies(carried::MAX_APART), ROTATE)),
+        ("Classic", on_object(red_to_blue(), copies(1), CLASSIC_EXTRUDE)),
+        ("fill", on_fill),
+    ] {
+        let made = three_d_meshes(&n).unwrap();
+        assert_eq!((made.len(), made[0].color, made[0].averaged), (1, [0.5, 0.0, 0.5, 1.0], true), "{what}");
+        assert!(made[0].paint.is_none(), "{what}");
+    }
+    // Classic Extrude & Bevel that is hidden or not on the object yet builds one shape too, so Map
+    // Art numbers the surfaces it has once it is shown.
+    let copied = with(filled_square(red_to_blue()), "distort.transform", copies(1));
+    let (path, rule) = profile(&copied).unwrap();
+    let shapes_for =
+        |id: &str| solid_shapes(&copied, (path.clone(), rule), solid_paints(&copied), &copied.appearance.effects, (id, &json!({}))).len();
+    assert_eq!((shapes_for(CLASSIC_EXTRUDE), shapes_for(EXTRUDE)), (1, 2));
+    // At the limit each shape still has its gradient, and a solid color is never told of.
+    let made = three_d_meshes(&on_object(red_to_blue(), copies(carried::MAX_APART - 1), ROTATE)).unwrap();
+    assert_eq!((made.len(), made.iter().filter(|m| m.averaged || m.paint.is_none()).count()), (carried::MAX_APART, 0));
+    let plain = three_d_meshes(&on_object(Paint::solid(Color::BLACK), copies(1), ROTATE)).unwrap();
+    assert_eq!((plain.len(), plain[0].averaged), (1, false));
+}
+
+/// Copies whose solids together pass an object's faces stay one outline, as copies in a
+/// solid color are, on an object, on a member of a group and in a clipping group: the art is not
+/// refused, and its gradient is one color. Within the limit each copy is a solid of its own.
+#[test]
+fn overlapping_copies_past_the_face_limit_stay_one_solid() {
+    let fx = (INFLATE, &json!({}));
+    let faces = |shapes: &[Profile]| {
+        let (parts, bounds) = solid_parts(shapes, union_bounds(shapes).unwrap());
+        let p = crate::merged_params(INFLATE, &json!({}));
+        let built: Result<Vec<_>, String> = built_solids(INFLATE, &p, &parts, bounds, MAX_OBJECT_FACES).collect();
+        built.unwrap().into_iter().flatten().map(|f| f.len()).sum::<usize>()
+    };
+    let copied = |fill: Paint| with(filled_square(fill), "distort.transform", json!({"moveH": 10.0, "copies": 5}));
+    let shapes_of = |n: &Node| {
+        let (path, rule) = profile(n).unwrap();
+        solid_shapes(n, (path, rule), solid_paints(n), &n.appearance.effects, fx)
+    };
+    let (apart, whole) = (shapes_of(&copied(red_to_blue())), shapes_of(&copied(Paint::solid(Color::BLACK))));
+    assert_eq!((apart.len(), whole.len()), (6, 1));
+    let (most, fewest) = (faces(&apart), faces(&whole));
+    assert!(fewest < most, "{fewest} faces as one outline, {most} apart");
+    let group = Node::group(NodeId(20), vec![Arc::new(copied(red_to_blue()))]);
+    let clip = clip_group(21, Rect::new(0.0, 0.0, 400.0, 400.0), copied(red_to_blue()));
+    for (what, art) in [("object", copied(red_to_blue())), ("group", group), ("clip", clip)] {
+        let n = with(art, INFLATE, json!({}));
+        let _limit = super::tests::FaceLimit::set(fewest.midpoint(most));
+        assert_eq!(validate_solid(&n, INFLATE, &json!({})), Ok(()), "{what}");
+        assert!(solid_art_in(None, &n).is_some(), "{what}");
+        let made = three_d_meshes(&n).unwrap();
+        assert_eq!((made.len(), made[0].color, made[0].averaged), (1, [0.5, 0.0, 0.5, 1.0], true), "{what}");
+    }
+    let _limit = super::tests::FaceLimit::set(most);
+    let made = three_d_meshes(&with(copied(red_to_blue()), INFLATE, json!({}))).unwrap();
+    assert_eq!(made.iter().filter(|m| m.paint.is_some()).count(), 6);
+}
+
+/// The copies of a Transform effect in a group are shapes of their own when they and the other
+/// objects are no more than the most shapes an effect takes, and one outline past it. The other
+/// objects are before or after the copied one, and the Transform is on the object or on its group.
+#[test]
+fn copies_in_a_group_count_with_the_objects_before_and_after_them() {
+    let copied = |n: Node| with(n, "distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let square = || filled_square(red_to_blue());
+    for (what, art) in [("object", copied(square())), ("group", copied(plain_group(20, vec![square()])))] {
+        for (others, want) in [(MAX_MEMBERS - 2, MAX_MEMBERS), (MAX_MEMBERS - 1, MAX_MEMBERS)] {
+            for first in [true, false] {
+                let mut art_and_others = vec![rect(1, 0.0, 0.0, 10.0, 10.0, 0.0); others];
+                art_and_others.insert(if first { 0 } else { others }, art.clone());
+                let shapes = members(&plain_group(90, art_and_others), "").unwrap();
+                assert_eq!(shapes.len(), want, "{what} with {others} others, first: {first}");
+                let apart = shapes.iter().any(|s| s.is_copy);
+                assert_eq!(apart, others == MAX_MEMBERS - 2, "{what} with {others} others, first: {first}");
+            }
+        }
+    }
+}
+
+/// The copies of a Transform effect inside a clipping path count beside the shape they copy, which
+/// counts once: they are shapes of their own up to the most objects an effect takes, and one outline
+/// past it. The Transform is on the object, on its group and on both.
+#[test]
+fn copies_in_a_clipping_path_count_beside_the_shape_they_copy() {
+    let copied = |n: Node, way: &str| with(n, "distort.transform", json!({way: 150.0, "copies": 1}));
+    let grouped = |n: Node| plain_group(20, vec![n]);
+    let square = || filled_square(red_to_blue());
+    let cases = [
+        ("object", copied(square(), "moveH"), 2),
+        ("group", copied(grouped(square()), "moveH"), 2),
+        ("both", copied(grouped(copied(square(), "moveH")), "moveV"), 4),
+    ];
+    // Without a fill or stroke it leaves no piece, and counts as an object.
+    let mut unpainted = square();
+    unpainted.appearance = Appearance::default().into();
+    for (what, art, shapes) in cases {
+        for (others, want) in [(MAX_MEMBERS - shapes, shapes), (MAX_MEMBERS - shapes + 1, 1)] {
+            let mut art = vec![art.clone()];
+            art.resize(others + 1, unpainted.clone());
+            let n = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), plain_group(90, art));
+            let resolved = resolve_for(None, &n, "", None).unwrap();
+            assert_eq!(members(&resolved, "").unwrap().len(), want, "{what} with {others} others");
+        }
+    }
+}
+
+/// A Transform effect with copies on a clipping group makes as many shapes for the canvas as for the
+/// meshes, also when the meshes show the gradient or pattern in one color: a gradient on merged
+/// copies inside the clipping path, and a pattern that moved with merged copies.
+#[test]
+fn copies_of_clipped_art_are_as_many_on_the_canvas_as_in_the_meshes() {
+    let tiles = || Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY };
+    // More copies than are shapes of their own, so they are one outline.
+    let merged = |n: Node, patterns: bool| with(n, "distort.transform", json!({"moveH": 1.0, "copies": carried::MAX_APART, "patterns": patterns}));
+    let grouped = |n: Node| plain_group(20, vec![n]);
+    let mut stroked = filled_square(Paint::None);
+    stroked.appearance = Appearance::basic(Paint::None, red_to_blue(), 4.0).into();
+    let along = along_the_stroke(stroked.clone());
+    for (what, art, want, one_color) in [
+        ("solid color", filled_square(Paint::solid(Color::BLACK)), 1, false),
+        ("gradient", filled_square(red_to_blue()), 2, false),
+        ("gradient of merged copies", merged(filled_square(red_to_blue()), false), 2, true),
+        ("gradient of a group's merged copies", merged(grouped(filled_square(red_to_blue())), false), 2, true),
+        ("gradient on a stroke", stroked, 2, false),
+        ("gradient along a stroke", along, 2, false),
+        ("contour gradient", filled_square(contour(20.0)), 2, false),
+        ("contour gradient without a distance", filled_square(contour(-20.0)), 2, true),
+        ("freeform gradient", filled_square(freeform()), 1, true),
+        ("pattern that stays under merged copies", merged(filled_square(tiles()), false), 2, false),
+        ("pattern of merged copies", merged(filled_square(tiles()), true), 2, true),
+        ("pattern of a group's merged copies", merged(grouped(filled_square(tiles())), true), 2, true),
+    ] {
+        let clipped = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), art);
+        let copied = with(clipped, "distort.transform", json!({"moveV": 150.0, "copies": 1, "patterns": true}));
+        let n = plain_group(30, vec![copied]);
+        let count = |resolved: std::borrow::Cow<Node>| members(&resolved, "").unwrap().len();
+        let canvas = count(resolve(None, &n, "").unwrap());
+        let meshes = count(source::resolve_placed(None, &n, "").unwrap());
+        assert_eq!((canvas, meshes), (want, want), "{what}");
+        let made = three_d_meshes(&with(n, ROTATE, json!({}))).unwrap();
+        assert_eq!((made.len(), made.iter().filter(|m| m.averaged).count()), (want, if one_color { want } else { 0 }), "{what}");
+    }
+}
+
+/// Copies that are one outline because one of them is too far off to draw take nothing from a
+/// placement limit, also one that has no room for them as shapes of their own.
+#[test]
+fn copies_too_far_off_take_nothing_from_a_placement_limit() {
+    let x = crate::distort::MAX_REACH - 300.0;
+    let mut n = rect(12, x, 100.0, x + 100.0, 200.0, 0.0);
+    n.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+    // The square ends 200 pt from the reach: the first copy ends 50 pt from it, the second past it.
+    let n = with(n, "distort.transform", json!({"moveH": 150.0, "copies": carried::MAX_APART - 1}));
+    let (path, rule) = profile(&n).unwrap();
+    let mut left = 10;
+    let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        let shapes = solid_shapes(&n, (path, rule), solid_paints(&n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        (shapes.len(), 0)
+    });
+    assert_eq!((made, left), (Some((1, 0)), 10));
+}
+
+/// Copies that are built as shapes of their own and then as one outline, past the faces or the
+/// shapes of one object, take nothing from a placement limit. Those that stay apart take their count
+/// from it once, although those of a clipping group are measured first.
+#[test]
+fn copies_built_again_as_one_outline_take_nothing_from_a_placement_limit() {
+    const LIMIT: usize = 100;
+    let fx = (INFLATE, &json!({}));
+    let copied = with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 10.0, "copies": 5}));
+    // The shapes `build` makes and what they leave of the limit.
+    let made = |build: &dyn Fn() -> usize| {
+        let mut left = LIMIT;
+        let shapes = vectorcraft_doc::live::with_placement_work(&mut left, || (build(), 0)).map(|(shapes, _)| shapes);
+        (shapes, left)
+    };
+    let (path, rule) = profile(&copied).unwrap();
+    let object = || solid_shapes(&copied, (path.clone(), rule), solid_paints(&copied), &copied.appearance.effects, fx).len();
+    let group = plain_group(20, vec![copied.clone()]);
+    let group = || solid_members(&group, "", &[], fx).unwrap().len();
+    let resolved = |n: &Node| members(&resolve_for(None, n, "", Some(fx)).unwrap(), "").unwrap().len();
+    let clip = clip_group(21, Rect::new(0.0, 0.0, 400.0, 400.0), copied.clone());
+    let copied_clip = with(with(clip.clone(), "distort.transform", json!({"moveV": 150.0, "copies": 1})), INFLATE, json!({}));
+    let (clip, copied_clip) = (|| resolved(&clip), || resolved(&copied_clip));
+    let ways: [(&str, &dyn Fn() -> usize); 4] = [("object", &object), ("group", &group), ("clip", &clip), ("copied clip", &copied_clip)];
+    for (what, build) in ways {
+        assert_eq!(made(build), (Some(6), LIMIT - 6), "{what}: apart");
+        let _limit = super::tests::FaceLimit::set(1);
+        assert_eq!(made(build), (Some(1), LIMIT), "{what}: past the faces");
+    }
+    // The copies are apart when they are met, and the objects after them pass the most shapes.
+    let mut many = vec![copied.clone()];
+    many.resize(MAX_MEMBERS, rect(1, 0.0, 0.0, 10.0, 10.0, 0.0));
+    let many = plain_group(90, many);
+    assert_eq!(made(&|| members(&many, "").unwrap().len()), (Some(MAX_MEMBERS), LIMIT), "past the shapes");
+}
+
+/// A gradient fill under another fill splits the copies only for Rotate, which draws every fill:
+/// the solids of the other effects take the top one, a solid color here.
+#[test]
+fn copies_stay_one_solid_when_the_gradient_is_not_drawn() {
+    let mut n = filled_square(red_to_blue());
+    let over = filled_square(Paint::solid(Color::BLACK)).appearance.items.clone();
+    n.appearance.items.extend(over);
+    let n = with(n, "distort.transform", json!({"moveH": 10.0, "copies": 5}));
+    // Rotate has a plane for each fill of the six squares.
+    for (id, count) in [(EXTRUDE, 1), (INFLATE, 1), (crate::REVOLVE, 1), (ROTATE, 12)] {
+        let made = three_d_meshes(&with(n.clone(), id, json!({}))).unwrap();
+        assert_eq!((made.len(), made.iter().filter(|m| m.averaged).count()), (count, 0), "{id}");
+    }
+}
+
+/// A subpath without anchors before the outline does not change what a Tweak after a Transform with
+/// copies, which numbers the subpaths, does to the copies.
+#[test]
+fn an_empty_subpath_leaves_the_tweaked_copies_as_they_are() {
+    let n = with(filled_square(red_to_blue()), "distort.transform", json!({"moveH": 150.0, "copies": 1}));
+    let shapes_of = |n: &Node, path: &PathData| -> Vec<PathData> {
+        let shapes = solid_shapes(n, (path.clone(), FillRule::NonZero), solid_paints(n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        shapes.into_iter().map(|s| s.path).collect()
+    };
+    let (path, _) = profile(&n).unwrap();
+    let mut with_empty = path.clone();
+    with_empty.subpaths.insert(0, craft_geom::SubPath::default());
+    let still = shapes_of(&n, &path);
+    let tweaked = with(n, "distort.tweak", json!({"h": 10.0, "v": 10.0}));
+    let want = shapes_of(&tweaked, &path);
+    assert!(want.len() == 2 && want != still, "the Tweak moves the anchors of both copies");
+    assert_eq!(shapes_of(&tweaked, &with_empty), want);
+}
+
+/// The canvas draws the gradient of a turned square where the export places it.
+#[test]
+fn the_canvas_places_a_carried_gradient_where_the_export_does() {
+    fn first(n: &Node) -> Option<GradientGeom> {
+        let own = n.appearance.items.iter().find_map(|i| match i.paint() {
+            Paint::Gradient(g) => g.geom,
+            _ => None,
+        });
+        own.or_else(|| n.children()?.iter().find_map(|c| first(c)))
+    }
+    let n = with(with(filled_square(red_to_blue()), "distort.transform", json!({"rotate": 90.0})), ROTATE, front());
+    let (drawn, exported) = (first(&solid_art_in(None, &n).unwrap()), mesh_gradient(&n));
+    assert!(exported.is_some() && same_place(drawn, exported), "{drawn:?} {exported:?}");
+}
+
+/// The gradient of a type object fits the layout, not the outlines of the characters. A freeform
+/// gradient spreads by the size of the layout before the type is turned on its characters, by the
+/// size of the type path it paints, and takes one color on the characters of sheared type.
+#[test]
+fn a_gradient_on_type_fits_the_layout() {
+    let style = vectorcraft_doc::CharStyle { size: 24.0, fill: Paint::None, ..Default::default() };
+    let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "x", style);
+    let bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds;
+    let layout = text.xf.transform_rect_bbox(bounds);
+    let mut n = Node::new(NodeId(30), NodeKind::Text(Box::new(text.clone())));
+    n.appearance = Appearance::basic(red_to_blue(), Paint::None, 0.0).into();
+    assert_eq!(mesh_gradient(&with(n.clone(), EXTRUDE, json!({}))), fitted(layout));
+    // Freeform, as the object's fill, as its stroke and as the characters' own fill.
+    let freeform = freeform();
+    let mut stroked = n.clone();
+    n.appearance = Appearance::basic(freeform.clone(), Paint::None, 0.0).into();
+    stroked.appearance = Appearance::basic(Paint::None, freeform.clone(), 0.5).into();
+    let mut characters = text;
+    for r in &mut characters.runs {
+        r.style.fill = freeform.clone();
+    }
+    // An Outline Stroke before the 3D effect takes no stroke from the characters, whatever their
+    // paint, so the meshes of type in a solid color and in a freeform gradient match.
+    let [solid, gradient] = [Paint::solid(Color::BLACK), freeform.clone()].map(|fill| {
+        let mut t = characters.clone();
+        for r in &mut t.runs {
+            (r.style.fill, r.style.stroke, r.style.stroke_width) = (fill.clone(), Paint::solid(Color::BLACK), 0.25);
+        }
+        let n = with(Node::new(NodeId(32), NodeKind::Text(Box::new(t))), "path.outlineStroke", json!({}));
+        three_d_meshes(&with(n, ROTATE, json!({}))).unwrap()
+    });
+    // An effect that reshapes the outlines leaves the freeform gradient one color.
+    assert!(gradient[0].paint.is_none() && gradient[0].averaged && !solid[0].averaged);
+    assert_eq!(gradient[0].mesh, solid[0].mesh);
+    // So does a Transform effect whose copies are solids of their own, on the type it copies too.
+    let mut copied = n.clone();
+    copied.appearance = Appearance::basic(freeform.clone(), red_to_blue(), 0.5).into();
+    let copied = with(copied, "distort.transform", json!({"moveH": 50.0, "copies": 1}));
+    let made = three_d_meshes(&with(copied, EXTRUDE, json!({}))).unwrap();
+    assert_eq!((made.len(), made.iter().filter(|m| m.averaged && m.paint.is_none()).count()), (4, 2));
+    let placed = |xf: Affine| {
+        let mut t = characters.clone();
+        t.xf = characters.xf * xf;
+        Node::new(NodeId(31), NodeKind::Text(Box::new(t)))
+    };
+    // Turned an eighth and doubled: the box of the turned layout is larger than the doubled layout.
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::scale(2.0);
+    let (upright, turned) = (placed(Affine::IDENTITY), placed(turn));
+    let doubled = Rect::from_center_size(characters.xf * turn * bounds.center(), (2.0 * bounds.width(), 2.0 * bounds.height()));
+    // Area type with a filled frame, which the solid takes its paint from.
+    let mut area = characters.clone();
+    area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 40.0)) };
+    let [area, linear] = [freeform, red_to_blue()].map(|fill| {
+        let mut t = area.clone();
+        t.type_path_paint = Some(Box::new(Appearance::basic(fill, Paint::None, 0.0)));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(t)))
+    });
+    let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
+    // Another gradient fits the frame as an effect leaves it.
+    let grown = mesh_fit(&with(with(linear, "path.offsetPath", json!({"offset": 10.0})), EXTRUDE, json!({})));
+    assert!(grown.is_some_and(|fit| close(fit, frame.inflate(10.0, 10.0), 1e-3)), "{grown:?}");
+    let cases = [
+        ("fill", n, layout),
+        ("stroke", stroked, layout.inflate(0.25, 0.25)),
+        ("characters", upright, layout),
+        ("turned characters", turned, doubled),
+        ("frame", area, frame),
+    ];
+    for (what, n, want) in cases {
+        for id in [EXTRUDE, ROTATE] {
+            let fit = mesh_fit(&with(n.clone(), id, json!({})));
+            assert!(fit.is_some_and(|fit| close(fit, want, 1e-6)), "{what} {id}: {fit:?}, not {want:?}");
+        }
+    }
+    let sheared = with(placed(Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0])), EXTRUDE, json!({}));
+    let made = three_d_meshes(&sheared).unwrap();
+    let [r, g, b, a] = made[0].color;
+    assert!((r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01 && a == 1.0, "{:?}", made[0].color);
+    assert!(made[0].paint.is_none() && made[0].averaged);
+}
+
+/// The original shapes of a Shaper group make no solid, hidden or not, when the group holds art that
+/// is resolved first or lies in a clipping group, and the face it draws makes one.
+#[test]
+fn a_resolved_shaper_group_builds_from_what_it_draws() {
+    let d = document();
+    let shaper = |shown: bool, members: Vec<Node>| {
+        let mut originals = Node::group(NodeId(81), vec![Arc::new(rect(82, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+        originals.visible = shown;
+        let mut g = Node::group(NodeId(80), std::iter::once(originals).chain(members).map(Arc::new).collect());
+        g.extras_mut().shaper = Some(Box::default());
+        g
+    };
+    let face = || rect(83, 100.0, 100.0, 150.0, 150.0, 0.0);
+    let clipped = || clip_group(84, Rect::new(200.0, 100.0, 250.0, 150.0), rect(86, 200.0, 100.0, 300.0, 150.0, 0.0));
+    for shown in [true, false] {
+        let resolving = || shaper(shown, vec![face(), clipped()]);
+        let in_clip = clip_group(90, Rect::new(0.0, 0.0, 120.0, 200.0), shaper(shown, vec![face()]));
+        for (case, n, want) in [
+            ("alone", resolving(), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a group", Node::group(NodeId(91), vec![Arc::new(resolving())]), Rect::new(100.0, 100.0, 250.0, 150.0)),
+            ("in a clipping group", in_clip, Rect::new(100.0, 100.0, 120.0, 150.0)),
+        ] {
+            let got = union_bounds(&members(&resolve(Some(&d), &n, "").unwrap(), "").unwrap()).unwrap();
+            assert!(close(got, want, 0.01), "{case}, originals shown: {shown}: {got:?}");
+        }
+    }
 }
 
 /// A clipping group: `art` inside a rectangular clipping path covering `clip`.
@@ -251,6 +1024,67 @@ fn a_symbol_instances_solid_is_its_symbols_art_where_the_instance_places_it() {
     assert!(solid_art_in(Some(&looped), &n).is_none());
 }
 
+/// The color a Repeater gave a symbol instance paints its solid, as it paints the flat art.
+#[test]
+fn a_symbol_instances_solid_keeps_the_color_a_repeater_gave_it() {
+    fn paints(n: &Node) -> Vec<Paint> {
+        let mut out = vec![];
+        n.walk(&mut |c| out.extend(c.appearance.fill().map(|f| f.paint.clone())));
+        out
+    }
+    let red = Paint::solid(Color::rgb(0.9, 0.1, 0.1));
+    let mut d = document();
+    d.symbols[0].art = Arc::new(rect(0, 0.0, 0.0, 100.0, 100.0, 0.0));
+    let plain = instance(30, "Box", Affine::IDENTITY);
+    let mut colored = plain.clone();
+    colored.extras_mut().repeater_color = Some(Box::new(red.clone()));
+    let mut art_in_red = rect(31, 0.0, 0.0, 100.0, 100.0, 0.0);
+    art_in_red.appearance.set_fill(red);
+    let same = Node::group(NodeId(30), vec![Arc::new(art_in_red)]);
+    for id in TYPES {
+        let drawn = |n: &Node| paints(&art(&d, &with(n.clone(), id, json!({})), id).unwrap());
+        assert!(!drawn(&colored).is_empty(), "{id}");
+        assert_eq!(drawn(&colored), drawn(&same), "{id}");
+        assert_ne!(drawn(&colored), drawn(&plain), "{id}");
+    }
+}
+
+/// A visible Pathfinder effect on an instance, before or after its 3D effect, leaves the instance's
+/// 3D art as it is without the Pathfinder effect: the art holds no Pathfinder effect that would
+/// combine its faces, the instance's other effects stay, and a rendered image is not refused for it.
+/// The art is the same as that of the group Break Link makes, and the 3D effect keeps its index.
+#[test]
+fn an_instances_pathfinder_effect_does_not_combine_the_faces_of_its_three_d_art() {
+    let d = document();
+    let xf = Affine::translate((300.0, 0.0));
+    let of = |effects: &[(&str, Value)]| effects.iter().fold(instance(30, "Box", xf), |n, (id, p)| with(n, id, p.clone()));
+    let add = || ("pathfinder.add", json!({}));
+    let shadow = || ("stylize.dropShadow", json!({}));
+    for id in TYPES {
+        let effect = || (id, json!({}));
+        let alone = of(&[effect(), shadow()]);
+        let plain = art(&d, &alone, id).unwrap();
+        assert_eq!(plain.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"], "{id}");
+        for (index, effects) in [(1, [add(), effect(), shadow()]), (0, [effect(), add(), shadow()])] {
+            let n = of(&effects);
+            let mine = art(&d, &n, id).unwrap();
+            assert!(!crate::has_pathfinder(&mine), "{id} at {index}");
+            assert!(mine == plain, "{id} at {index} draws as without the Pathfinder effect");
+            assert_eq!(graphic_frame_at(Some(&d), &n, None, index), graphic_frame_at(Some(&d), &alone, None, 0), "{id} at {index}");
+
+            let placed = d.place_symbol_art("Box", &d.symbols[0].art, xf).unwrap();
+            let mut unlinked = Node::group(NodeId(30), vec![Arc::new(placed)]);
+            unlinked.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(&n);
+            assert!(art(&d, &unlinked, id).unwrap() == mine, "{id} at {index} draws as its unlinked art");
+        }
+    }
+    for id in [EXTRUDE, crate::REVOLVE] {
+        let rendered = || (id, json!({"render": {"mode": "rendered", "quality": "low"}}));
+        let warning = |n: &Node| rendered::rendered_warning(&d, n);
+        assert_eq!(warning(&of(&[rendered(), add()])), warning(&of(&[rendered()])), "{id}");
+    }
+}
+
 #[test]
 fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let d = document();
@@ -268,6 +1102,365 @@ fn a_blends_solid_is_built_from_its_keys_and_steps() {
     let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
     let n = with(Node::new(NodeId(20), NodeKind::Blend { children: keys, spec: Box::new(spec) }), ROTATE, front());
     assert!(validate_three_d_in(Some(&d), &n, ROTATE, &json!({})).is_err_and(|e| e.contains("at most 4096 objects")));
+}
+
+fn repeat(spec: RepeatSpec) -> Node {
+    Node::new(NodeId(20), NodeKind::Repeat(spec))
+}
+
+/// A gradient mesh of `rows` by `cols` patches of 10 pt a side with its top left corner at (100, 100),
+/// `red` giving the red of the point at an x coordinate.
+fn mesh(id: u64, rows: u32, cols: u32, red: impl Fn(f64) -> f32) -> Node {
+    let square = shapes::rectangle(Rect::new(100.0, 100.0, 100.0 + 10.0 * f64::from(cols), 100.0 + 10.0 * f64::from(rows)));
+    let mesh = GradientMesh::for_path_with(&square, rows, cols, &|p| (Color::rgb(red(p.x), 0.5, 0.5), 1.0)).unwrap();
+    assert_eq!((mesh.rows, mesh.cols), (rows, cols));
+    Node::new(NodeId(id), NodeKind::Mesh(mesh))
+}
+
+/// An Intertwine of two rectangles, the back one raised over the front one where they overlap.
+fn intertwine(id: u64) -> Node {
+    let mut back = rect(id + 1, 100.0, 100.0, 140.0, 130.0, 0.0);
+    back.extras_mut().intertwine = Some(Box::new(shapes::rectangle(Rect::new(120.0, 110.0, 140.0, 130.0))));
+    Node::new(NodeId(id), NodeKind::Intertwine { children: vec![Arc::new(back), Arc::new(rect(id + 2, 120.0, 110.0, 160.0, 140.0, 0.0))] })
+}
+
+/// A placed document that shows a rectangle.
+fn placed_document(id: u64) -> Node {
+    let placed = vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/solid-source.vectorcraft"),
+        key: "solid-source".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 40.0,
+        height: 30.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let file = (Document::new(0.0, 0.0), Node::group(NodeId(0), vec![Arc::new(rect(0, 0.0, 0.0, 40.0, 30.0, 0.0))]), Rect::new(0.0, 0.0, 40.0, 30.0));
+    vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+    Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// Grid, radial and mirror Repeats, a Repeater (plain, clipped to its boundary and distorted by an
+/// effect of its boundary) and an envelope, each showing a rectangle, a gradient mesh of two patches,
+/// one of them graded, and an Intertwine with a raised part.
+fn live_sources() -> Vec<(&'static str, Node)> {
+    let piece = || Arc::new(rect(21, 100.0, 100.0, 140.0, 130.0, 0.0));
+    let repeater = |clipped: bool, effects: Vec<Effect>| {
+        let mut spec = RepeatSpec::repeater(vec![piece()], Arc::new(rect(22, 100.0, 100.0, 250.0, 210.0, 0.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        grid.distorted = !effects.is_empty();
+        grid.boundary_distortion = (!effects.is_empty()).then(|| Box::new(BoundaryDistortion { outline: None, effects }));
+        repeat(spec)
+    };
+    let turned = crate::new_effect("distort.transform", &json!({"rotate": 30})).unwrap();
+    let envelope = NodeKind::Envelope {
+        content: vec![piece()],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    vec![
+        ("grid", repeat(RepeatSpec::grid(vec![piece()], 10.0, 10.0))),
+        ("radial", repeat(RepeatSpec::radial(vec![piece()], 5, None))),
+        ("mirror", repeat(RepeatSpec::mirror(vec![piece()], 90.0, 10.0))),
+        ("Repeater", repeater(false, vec![])),
+        ("clipped Repeater", repeater(true, vec![])),
+        ("distorted Repeater", repeater(false, vec![turned])),
+        ("envelope", Node::new(NodeId(20), envelope)),
+        ("gradient mesh", mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 })),
+        ("Intertwine", intertwine(20)),
+    ]
+}
+
+/// The boxes of the shapes `n` draws, in their order.
+fn faces(n: &Node) -> Vec<Rect> {
+    let mut out = vec![];
+    n.walk(&mut |c| {
+        let drawn = c.appearance.has_drawn_fill() || c.appearance.has_drawn_stroke();
+        if let NodeKind::Path { path, .. } = &c.kind
+            && drawn
+        {
+            out.extend(path.bounds());
+        }
+    });
+    out
+}
+
+/// Every 3D effect draws an envelope, a Repeat, a gradient mesh or an Intertwine as it draws the group
+/// Expand makes of it (a clipping group for a clipped Repeater), the faces and their order included,
+/// alone and in a group.
+#[test]
+fn a_live_objects_solid_is_that_of_the_group_expand_makes() {
+    let d = document();
+    for (what, live) in live_sources() {
+        let expanded = crate::expanded_live_group(Some(&d), &live);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }), "{what}: {:?}", expanded.kind);
+        assert_eq!(expanded.clips(), what == "clipped Repeater", "{what}");
+        let in_group = |n: &Node| Node::group(NodeId(90), vec![Arc::new(n.clone()), Arc::new(rect(91, 600.0, 600.0, 650.0, 650.0, 0.0))]);
+        for id in TYPES {
+            for (place, n, same) in [("alone", live.clone(), expanded.clone()), ("in a group", in_group(&live), in_group(&expanded))] {
+                let (n, same) = (with(n, id, json!({})), with(same, id, json!({})));
+                assert_eq!(validate_three_d_in(Some(&d), &n, id, &json!({})), Ok(()), "{id} on the {what} {place}");
+                let (a, b) = (faces(&art(&d, &n, id).unwrap()), faces(&art(&d, &same, id).unwrap()));
+                assert!(!a.is_empty(), "{id} on the {what} {place}");
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place}");
+                for (a, b) in a.into_iter().zip(b) {
+                    assert!(close(a, b, 0.01), "{id} on the {what} {place}: {a:?} {b:?}");
+                }
+                let (a, b) = (three_d_meshes_in(Some(&d), &n).unwrap(), three_d_meshes_in(Some(&d), &same).unwrap());
+                assert_eq!(a.len(), b.len(), "{id} on the {what} {place} exports");
+            }
+        }
+        // Without a 3D effect there is nothing to build.
+        assert!(solid_art_in(Some(&d), &live).is_none(), "{what}");
+        assert!(crate::revolve_art_in(Some(&d), &live).is_none(), "{what}");
+    }
+}
+
+/// A Repeat of more copies than a 3D effect takes is refused before any copy is made, and one whose
+/// copies hold more objects than the work limit before it goes past that limit. Both then draw as
+/// without the effect.
+#[test]
+fn a_repeat_past_the_limits_is_refused_before_its_copies_are_made() {
+    let d = document();
+    let grid = |source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        spec
+    };
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let hidden = Node::group(
+        NodeId(30),
+        (0..300)
+            .map(|i| {
+                let mut c = square(31 + i);
+                c.visible = i == 0;
+                Arc::new(c)
+            })
+            .collect(),
+    );
+    let many = grid(square(21), 70, 70);
+    let full = grid(hidden, 25, 40);
+    assert_eq!(many.instances(Some(&d)), 4900);
+    assert_eq!(full.instances(Some(&d)), 1000);
+    for id in TYPES {
+        let n = with(repeat(many.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert_eq!(work, 1, "{id}: only the Repeat itself is visited");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+        // 1,000 copies of a group of 300 objects, all but one of them hidden.
+        let n = with(repeat(full.clone()), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+        assert!(err.contains("hold too many objects"), "{id}: {err}");
+        // Copies counted only once they are made end past the limit.
+        let work = source::WORK.with(std::cell::Cell::get);
+        assert!(work <= source::MAX_WORK, "{id}: {work}");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+    }
+}
+
+/// Each piece of a gradient mesh builds a solid of its own: a patch whose color hardly changes gives a
+/// few pieces and a uniform one a single piece, all with the paint of the mesh there.
+#[test]
+fn a_gradient_meshs_solids_are_those_of_its_pieces() {
+    let d = document();
+    let n = with(mesh(20, 1, 2, |x| if x < 105.0 { 0.5 + 1.5 / 255.0 } else { 0.5 }), ROTATE, front());
+    let faces = faces(&solid_art_in(Some(&d), &n).unwrap());
+    let is = |b: Rect| faces.iter().filter(|f| close(**f, b, 0.1)).count();
+    for (x, y) in [(100.0, 100.0), (105.0, 100.0), (100.0, 105.0), (105.0, 105.0)] {
+        assert!(is(Rect::new(x, y, x + 5.0, y + 5.0)) > 0, "a quarter of the graded patch at ({x}, {y}): {faces:?}");
+    }
+    assert!(is(Rect::new(110.0, 100.0, 120.0, 110.0)) > 0, "the uniform patch: {faces:?}");
+}
+
+/// A gradient mesh of more pieces than a 3D effect takes is refused before any piece is made, whether
+/// its patches alone or only the pieces they are cut into pass the limit, and so is the group it
+/// expands into. The meshes of a group share the limit.
+#[test]
+fn a_gradient_mesh_past_the_limit_is_refused_before_its_pieces_are_made() {
+    let d = document();
+    let patches = mesh(20, 65, 64, |_| 0.5);
+    let pieces = mesh(20, 9, 9, |x| ((x - 100.0) / 90.0) as f32);
+    let half = |id: u64| Arc::new(mesh(id, 40, 60, |_| 0.5));
+    let shared = Node::group(NodeId(30), vec![half(31), half(32)]);
+    for id in TYPES {
+        for (what, n, most) in [("patches", &patches, 1), ("pieces", &pieces, 1), ("two meshes", &shared, 2 * 2400 + 5)] {
+            let n = with(n.clone(), id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains("takes at most 4096 objects"), "{id}, {what}: {err}");
+            let work = source::WORK.with(std::cell::Cell::get);
+            assert!(work <= most, "{id}, {what}: {work}");
+            assert!(art(&d, &n, id).is_none(), "{id}, {what}");
+        }
+        let expanded = with(crate::expanded_live_group(Some(&d), &pieces), id, json!({}));
+        let err = validate_three_d_in(Some(&d), &expanded, id, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{id}: {err}");
+    }
+}
+
+/// An Intertwine whose members and raised copies hold more objects than the work limit is refused
+/// before any of them is copied.
+#[test]
+fn an_intertwine_past_the_work_limit_is_refused_before_its_members_are_copied() {
+    let d = document();
+    let mut member = Node::group(NodeId(21), (0..100).map(|i| Arc::new(rect(100 + i, 0.0, 0.0, 10.0, 10.0, 0.0))).collect());
+    member.extras_mut().intertwine_tiers = (0..2700).map(|_| shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0))).collect();
+    let n = with(Node::new(NodeId(20), NodeKind::Intertwine { children: vec![Arc::new(member)] }), EXTRUDE, json!({}));
+    let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+    assert!(err.contains("hold too many objects"), "{err}");
+    let work = source::WORK.with(std::cell::Cell::get);
+    assert_eq!(work, 1, "only the Intertwine itself is visited");
+    assert!(solid_art_in(Some(&d), &n).is_none());
+}
+
+/// A placed document draws flat with a 3D effect: the refusal names it, alone, in a group and in an
+/// Intertwine.
+#[test]
+fn a_placed_document_is_refused_by_name() {
+    let d = document();
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 10.0, 10.0, 0.0)), Arc::new(placed_document(42))]);
+    let woven = Node::new(NodeId(40), NodeKind::Intertwine { children: vec![Arc::new(placed_document(42))] });
+    for id in TYPES {
+        for (n, message) in [
+            (placed_document(42), "a placed document: expand it first"),
+            (group.clone(), "release or expand its placed documents first"),
+            (woven.clone(), "release or expand its placed documents first"),
+        ] {
+            let n = with(n, id, json!({}));
+            let err = validate_three_d_in(Some(&d), &n, id, &json!({})).unwrap_err();
+            assert!(err.contains(message), "{id}: {err}");
+            assert!(art(&d, &n, id).is_none(), "{id}");
+        }
+    }
+}
+
+/// An envelope around a Repeat of more copies, a blend of more steps, or a gradient mesh of more
+/// patches, than a 3D effect takes is refused before any is made, however deep in the envelope it
+/// is. A hidden one doesn't count, nor do the copies of a hidden source.
+#[test]
+fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
+    let d = document();
+    let grid = |id: u64, source: Node, rows: u32, cols: u32| {
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 1.0, 1.0);
+        let RepeatKind::Grid { rows: r, cols: c, .. } = &mut spec.kind else { panic!("a grid") };
+        (*r, *c) = (rows, cols);
+        Node::new(NodeId(id), NodeKind::Repeat(spec))
+    };
+    let envelope = |id: u64, content: Vec<Node>| {
+        let kind = NodeKind::Envelope {
+            content: content.into_iter().map(Arc::new).collect(),
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(id), kind)
+    };
+    let square = || rect(21, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let many = || grid(22, square(), 70, 70);
+    let keys = (0..6).map(|i| Arc::new(rect(31 + i, 100.0 * i as f64, 0.0, 100.0 * i as f64 + 40.0, 40.0, 0.0))).collect();
+    let spec = BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() };
+    let steps = Node::new(NodeId(30), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+    let cases = [
+        ("a Repeat", many()),
+        ("a Repeat in a group", Node::group(NodeId(23), vec![Arc::new(many())])),
+        ("a Repeat in an envelope", envelope(24, vec![many()])),
+        ("a Repeat in a Repeat", grid(25, grid(22, square(), 40, 40), 1, 3)),
+        ("a Repeat in an Intertwine", Node::new(NodeId(26), NodeKind::Intertwine { children: vec![Arc::new(many())] })),
+        ("a blend", steps),
+        ("a gradient mesh", mesh(27, 65, 64, |_| 0.5)),
+        ("a Repeat of a gradient mesh", grid(25, mesh(27, 40, 40, |_| 0.5), 1, 3)),
+    ];
+    for (what, content) in cases {
+        let n = with(envelope(20, vec![content]), EXTRUDE, json!({}));
+        let err = validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})).unwrap_err();
+        assert!(err.contains("takes at most 4096 objects"), "{what}: {err}");
+        assert_eq!(source::WORK.with(std::cell::Cell::get), 1, "{what}: only the envelope itself is visited");
+    }
+    let mut hidden = many();
+    hidden.visible = false;
+    let mut source = square();
+    source.visible = false;
+    for (what, content) in [("a hidden Repeat", hidden), ("a Repeat of a hidden object", grid(22, source, 70, 70))] {
+        let n = with(envelope(20, vec![square(), content]), EXTRUDE, json!({}));
+        assert_eq!(validate_three_d_in(Some(&d), &n, EXTRUDE, &json!({})), Ok(()), "{what}");
+    }
+}
+
+/// Counted before an envelope is evaluated, a Repeat's copies hold the steps of a blend in it that
+/// has a number of steps of its own. The steps of another blend depend on how a copy is turned and
+/// scaled, so only its keys count. A Repeater's copy counts once, and not at all when one of its
+/// sources is hidden. A gradient mesh counts its patches, an Intertwine its members and a Shaper
+/// group the shapes it draws.
+#[test]
+fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
+    let d = document();
+    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
+    let smooth = || {
+        let mut n = blend(30, 3);
+        let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+        spec.spacing = BlendSpacing::SmoothColor;
+        n
+    };
+    assert!(counted(smooth()) > 2, "steps of its own outside a Repeat");
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(smooth())], 8, None)), 8 * 2);
+    assert_eq!(fewest(&RepeatSpec::radial(vec![Arc::new(blend(30, 3))], 8, None)), 8 * 5);
+    let repeater = |sources: Vec<Node>| {
+        let boundary = Arc::new(rect(40, 0.0, 0.0, 900.0, 900.0, 0.0));
+        RepeatSpec::repeater(sources.into_iter().map(Arc::new).collect(), boundary)
+    };
+    // Two keys and three steps.
+    let grid = RepeatSpec::grid(vec![Arc::new(blend(30, 3))], 0.0, 0.0);
+    assert_eq!(fewest(&grid), 5 * grid.instances(Some(&d)));
+    let one = repeater(vec![blend(30, 3)]);
+    let copies = one.instances(Some(&d));
+    assert!(copies > 1, "{copies}");
+    assert_eq!(fewest(&one), copies);
+    let mut hidden = rect(35, 0.0, 0.0, 40.0, 40.0, 0.0);
+    hidden.visible = false;
+    assert_eq!(fewest(&repeater(vec![blend(30, 3), hidden])), 0);
+    // The original shapes of a Shaper group are not drawn.
+    let square = |id| rect(id, 0.0, 0.0, 40.0, 40.0, 0.0);
+    assert_eq!(counted(shaper_group(36, vec![square(37), square(38)], vec![square(39)])), 1);
+    assert_eq!(counted(mesh(50, 2, 3, |_| 0.5)), 6, "a piece for each patch");
+    assert_eq!(counted(intertwine(50)), 2, "the members, without the raised part");
+    let mut compound = Node::group(NodeId(60), vec![Arc::new(square(61)), Arc::new(square(62))]);
+    compound.extras_mut().compound_shape = true;
+    assert_eq!(counted(compound.clone()), 2, "a compound shape without paint: its members");
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    assert_eq!(counted(compound), 0, "a painted compound shape, whose members may leave no area");
+}
+
+/// The solids of a live object or a symbol instance that an envelope with Distort Appearance bends
+/// show through each other, whatever the Knockout Group of the object; those of a group keep the
+/// group's setting.
+#[test]
+fn baked_solids_of_live_objects_and_instances_never_knock_each_other_out() {
+    use vectorcraft_doc::Knockout;
+    let d = document();
+    let knocking = |n: &Node, id: &str| {
+        let mut n = with(n.clone(), id, json!({}));
+        n.knockout = Knockout::On;
+        crate::bake_appearance(Some(&d), &n).unwrap().knockout
+    };
+    let mut sources = live_sources();
+    sources.extend([("blend", blend(20, 3)), ("symbol instance", instance(30, "Box", Affine::IDENTITY))]);
+    let group = Node::group(NodeId(40), vec![Arc::new(rect(41, 0.0, 0.0, 50.0, 50.0, 0.0))]);
+    for id in TYPES {
+        for (what, n) in &sources {
+            assert_eq!(knocking(n, id), Knockout::Off, "{id} on the {what}");
+        }
+        assert_eq!(knocking(&group, id), Knockout::On, "{id} on a group");
+    }
 }
 
 #[test]
@@ -452,6 +1645,65 @@ fn a_symbol_holding_more_objects_than_the_work_limit_is_refused_before_its_art_i
     assert!(err.contains("hold too many objects"), "{err}");
     let work = source::WORK.with(std::cell::Cell::get);
     assert!(work <= 2, "refused before the symbol's art is placed and listed: {work}");
+}
+
+/// A compound shape of `members` with a black fill of its own.
+fn painted_compound_shape(members: Vec<Node>) -> Node {
+    let mut shape = Node::group(NodeId(0), members.into_iter().map(Arc::new).collect());
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    shape
+}
+
+/// The members that compound shapes combine count toward the work limit, and so does the art of a
+/// symbol among them, though each shape builds one solid.
+#[test]
+fn compound_shapes_combining_more_members_than_the_work_limit_are_refused() {
+    // Hidden members count without the time it takes to combine them.
+    let mut members = vec![rect(0, 0.0, 0.0, 10.0, 10.0, 0.0); 1024];
+    for m in members.iter_mut().skip(1) {
+        m.visible = false;
+    }
+    let mut d = document();
+    let art = Node::group(NodeId(0), members.iter().cloned().map(Arc::new).collect());
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(art) });
+    let bars = instance(0, "Bars", Affine::IDENTITY);
+    for (what, shape) in [("paths", painted_compound_shape(members)), ("a symbol instance", painted_compound_shape(vec![bars]))] {
+        let shape = Arc::new(shape);
+        let group = |shapes: usize| with(Node::group(NodeId(0), vec![shape.clone(); shapes]), ROTATE, front());
+        let refused = |n: &Node| validate_three_d_in(Some(&d), n, ROTATE, &json!({}));
+        assert_eq!(refused(&group(2)), Ok(()), "{what}");
+        let err = refused(&group(source::MAX_WORK / 1024)).unwrap_err();
+        assert!(err.contains("hold too many objects") || err.contains("too complex to combine"), "{what}: {err}");
+    }
+}
+
+/// A 3D effect on a compound shape whose members can't be combined is refused with the reason: the
+/// members would build solids the shape does not draw, and leaving the shape out would hide it.
+/// One whose members leave no area builds nothing beside other art.
+#[test]
+fn a_compound_shape_whose_members_cannot_be_combined_is_refused() {
+    let square = |x: f64| rect(0, x, 0.0, x + 100.0, 100.0, 0.0);
+    let overlapping: Vec<Node> = (0..200).map(|i| square(f64::from(i) * 0.25)).collect();
+    // Too far from the origin for the path operations to tell its sides apart.
+    let far = rect(0, 1e14, 1e14, 1e14 + 100.0, 1e14 + 100.0, 0.0);
+    let mut cutter = square(0.0);
+    cutter.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let validated = |members: Vec<Node>| {
+        let n = with(Node::group(NodeId(0), vec![Arc::new(square(500.0)), Arc::new(painted_compound_shape(members))]), EXTRUDE, json!({}));
+        validate_three_d_in(None, &n, EXTRUDE, &json!({}))
+    };
+    for (what, members) in [("too many overlaps", overlapping), ("refused by the path operations", vec![far])] {
+        let err = validated(members).unwrap_err();
+        assert!(err.contains("too complex to combine"), "{what}: {err}");
+    }
+    assert_eq!(validated(vec![square(0.0), cutter]), Ok(()));
+    // A visible instance of a symbol the document does not hold, also inside a group, can't take part.
+    let mut gone = instance(0, "Gone", Affine::IDENTITY);
+    let err = validated(vec![square(0.0), Node::group(NodeId(0), vec![Arc::new(gone.clone())])]).unwrap_err();
+    assert!(err.contains("instance of symbol \"Gone\""), "{err}");
+    gone.visible = false;
+    assert_eq!(validated(vec![square(0.0), gone]), Ok(()));
 }
 
 /// Every 3D effect builds from an instance of a symbol whose art's root is hidden, as from one
@@ -744,4 +1996,147 @@ fn resolved_objects_and_groups_in_a_three_d_group_keep_their_geometry_effects() 
     hidden.visible = false;
     let n = with(clip_group(60, clip, Node::group(NodeId(62), vec![Arc::new(hidden)])), ROTATE, front());
     assert!(validate_three_d_in(Some(&d), &n, ROTATE, &json!({})).is_err_and(|e| e.contains("at least two anchors")));
+}
+
+/// A Shaper group that keeps `originals`, which are not drawn, and draws `shown`.
+fn shaper_group(id: u64, originals: Vec<Node>, shown: Vec<Node>) -> Node {
+    let mut sources = Node::group(NodeId(800), originals.into_iter().map(Arc::new).collect());
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    sources.opacity = 0.0;
+    let mut group = Node::group(NodeId(id), std::iter::once(sources).chain(shown).map(Arc::new).collect());
+    group.extras_mut().shaper = Some(Box::default());
+    group
+}
+
+/// A plain group of `members`.
+fn plain_group(id: u64, members: Vec<Node>) -> Node {
+    Node::group(NodeId(id), members.into_iter().map(Arc::new).collect())
+}
+
+#[test]
+fn a_shaper_groups_original_shapes_take_no_part_in_a_three_d_effect() {
+    let d = document();
+    let shown = || vec![rect(1, 100.0, 100.0, 150.0, 200.0, 2.0), rect(2, 160.0, 120.0, 200.0, 180.0, 0.0)];
+    // The originals reach far past the shapes shown, so taking them in would move the axis.
+    let originals = || vec![rect(3, 0.0, 0.0, 900.0, 300.0, 4.0)];
+    let marked = || shaper_group(90, originals(), shown());
+    let plain = || plain_group(90, shown());
+    let other = || rect(91, 600.0, 600.0, 650.0, 650.0, 0.0);
+    let with_instance = |mut n: Node| {
+        if let Some(children) = n.children_mut() {
+            children.push(Arc::new(instance(30, "Box", Affine::translate((300.0, 0.0)))));
+        }
+        n
+    };
+    let clip = Rect::new(110.0, 110.0, 190.0, 190.0);
+    let moved = |n: Node| with(n, "distort.transform", json!({"moveH": 10.0, "scaleH": 50.0}));
+    let cases = [
+        ("alone", marked(), plain()),
+        ("drawing a symbol instance", with_instance(marked()), with_instance(plain())),
+        ("with a geometry effect before", moved(marked()), moved(plain())),
+        ("in a group", plain_group(92, vec![marked(), other()]), plain_group(92, vec![plain(), other()])),
+        ("in a group, with a geometry effect", plain_group(92, vec![moved(marked()), other()]), plain_group(92, vec![moved(plain()), other()])),
+        (
+            "in a group with a symbol instance",
+            plain_group(92, vec![with_instance(marked()), other()]),
+            plain_group(92, vec![with_instance(plain()), other()]),
+        ),
+        ("in a clipping group", clip_group(40, clip, marked()), clip_group(40, clip, plain())),
+        ("in a clipping group, with a geometry effect", clip_group(40, clip, moved(marked())), clip_group(40, clip, moved(plain()))),
+    ];
+    for (what, marked, plain) in cases {
+        for id in TYPES {
+            let (marked, plain) = (with(marked.clone(), id, json!({})), with(plain.clone(), id, json!({})));
+            assert_eq!(validate_three_d_in(Some(&d), &marked, id, &json!({})), Ok(()), "{id} on a Shaper group {what}");
+            let drawn = art(&d, &marked, id).expect("drawn");
+            assert!(drawn.extras().shaper.is_none(), "{id}: the art of a Shaper group {what} is drawn from its first piece");
+            assert!(drawn == art(&d, &plain, id).expect("drawn"), "{id}: the art of a Shaper group {what} is that of the shapes it shows");
+            let meshes = three_d_meshes_in(Some(&d), &marked).unwrap();
+            assert!(!meshes.is_empty() && meshes == three_d_meshes_in(Some(&d), &plain).unwrap(), "{id}: the meshes of a Shaper group {what}");
+        }
+    }
+    // The first member of a group that is no Shaper group builds its solids.
+    for id in TYPES {
+        let first = with(plain_group(90, shown()), id, json!({}));
+        let without = with(plain_group(90, shown().split_off(1)), id, json!({}));
+        let count = |n: &Node| three_d_meshes_in(Some(&d), n).unwrap().len();
+        assert!(count(&first) > count(&without), "{id}");
+    }
+}
+
+/// [`takes_three_d_art`] tells whether each effect draws solids or leaves the object flat.
+#[test]
+fn the_art_a_three_d_effect_takes_is_the_art_it_draws() {
+    let d = document();
+    let square = |id: u64| rect(id, 0.0, 0.0, 10.0, 10.0, 0.0);
+    let spaces = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 60.0), "  ", Default::default());
+    let cases = [
+        ("a rectangle", square(2), true),
+        ("a gradient mesh", mesh(2, 2, 2, |_| 0.5), true),
+        ("an image", image(2), false),
+        ("type without outlines", Node::new(NodeId(2), NodeKind::Text(Box::new(spaces))), false),
+        ("a missing symbol", instance(2, "Gone", Affine::IDENTITY), false),
+        ("too many objects", plain_group(2, vec![square(3); MAX_MEMBERS]), false),
+    ];
+    for (what, member, takes) in cases {
+        let group = plain_group(90, vec![square(1), member]);
+        assert!(!takes_three_d_art(Some(&d), &group), "{what}, no 3D effect");
+        for id in TYPES {
+            let n = with(group.clone(), id, json!({}));
+            assert_eq!(takes_three_d_art(Some(&d), &n), takes, "{id}: {what}");
+            assert_eq!(art(&d, &n, id).is_some(), takes, "{id}: {what}, drawn");
+        }
+    }
+    // Rotate turns every fill, each counted; Revolve takes the top fill, beside a Rotate too.
+    let mut many = square(12);
+    many.appearance =
+        Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))); MAX_MEMBERS + 1], ..Default::default() }.into();
+    let rotated = with(clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), many), ROTATE, front());
+    assert!(!takes_three_d_art(Some(&d), &rotated));
+    assert!(takes_three_d_art(Some(&d), &with(rotated.clone(), crate::REVOLVE, json!({}))));
+    // A Revolve on a fill of the clipping group draws nothing, with the Rotate or alone.
+    let few = clip_group(10, Rect::new(0.0, 0.0, 400.0, 400.0), square(12));
+    for mut n in [rotated, few] {
+        let effects = vec![crate::new_effect(crate::REVOLVE, &json!({})).unwrap()];
+        n.appearance.items.push(AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::solid(Color::BLACK)) }));
+        assert!(!takes_three_d_art(Some(&d), &n));
+        assert!(TYPES.iter().all(|id| art(&d, &n, id).is_none()));
+    }
+}
+
+#[test]
+fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
+    let d = document();
+    let shown = || rect(1, 100.0, 100.0, 150.0, 200.0, 2.0);
+    let mut deep = rect(3, 0.0, 0.0, 10.0, 10.0, 0.0);
+    for i in 0..200 {
+        deep = Node::group(NodeId(1000 + i), vec![Arc::new(deep)]);
+    }
+    let originals = [
+        ("an image", vec![image(53)]),
+        ("a clipping path", vec![clipping_path(54, Rect::new(0.0, 0.0, 10.0, 10.0))]),
+        ("an instance of a missing symbol", vec![instance(55, "Gone", Affine::IDENTITY)]),
+        ("more shapes than the effect takes", vec![rect(56, 0.0, 0.0, 10.0, 10.0, 0.0); MAX_MEMBERS + 1]),
+        ("a clipping group of groups nested past the limit", vec![clip_group(57, Rect::new(0.0, 0.0, 10.0, 10.0), deep)]),
+    ];
+    for (what, originals) in originals {
+        let marked = shaper_group(90, originals, vec![shown()]);
+        for id in TYPES {
+            for (n, plain) in [
+                (marked.clone(), plain_group(90, vec![shown()])),
+                (plain_group(92, vec![marked.clone()]), plain_group(92, vec![plain_group(90, vec![shown()])])),
+            ] {
+                let (n, plain) = (with(n, id, json!({})), with(plain, id, json!({})));
+                assert_eq!(validate_three_d_in(Some(&d), &n, id, &json!({})), Ok(()), "{id}: {what}");
+                assert!(art(&d, &n, id).expect("drawn") == art(&d, &plain, id).expect("drawn"), "{id}: {what}");
+            }
+        }
+    }
+    // A Shaper group that shows nothing is a group without shapes.
+    for id in TYPES {
+        let n = with(shaper_group(90, vec![shown()], vec![]), id, json!({}));
+        assert!(validate_three_d_in(Some(&d), &n, id, &json!({})).is_err_and(|e| e.contains("at least two anchors")), "{id}");
+        assert!(art(&d, &n, id).is_none(), "{id}");
+        assert!(three_d_meshes_in(Some(&d), &n).is_err(), "{id}");
+    }
 }

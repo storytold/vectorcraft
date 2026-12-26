@@ -48,6 +48,101 @@ fn document_open_imports_the_pages_named() {
     assert!(open(&mut s, &bytes, json!({"pages": true})).is_err());
 }
 
+/// The miter limit and weight of each stroke of `d`, on paths and on type, and the opacity of each
+/// object, fill and stroke.
+fn stroke_numbers(d: &vectorcraft_doc::Document) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, Vec<f32>) {
+    let (mut paths, mut text, mut opacities) = (vec![], vec![], vec![]);
+    d.walk(|n| {
+        opacities.push(n.opacity);
+        for item in &n.appearance.items {
+            opacities.push(item.opacity());
+            if let vectorcraft_doc::AppearanceItem::Stroke(s) = item {
+                paths.push([s.miter_limit, s.width]);
+            }
+        }
+        if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+            text.extend(t.runs.iter().map(|r| [r.style.stroke_miter_limit, r.style.stroke_width]));
+        }
+    });
+    (paths, text, opacities)
+}
+
+/// A PDF whose graphics state holds numbers too large to read as finite ones (a miter limit, a
+/// dash phase, and an opacity on a shading, a tiling pattern and a transparency group) opens as a
+/// document that saves and opens again as it was.
+#[test]
+fn a_pdf_with_huge_graphics_state_numbers_opens_as_a_document_that_reopens() {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let huge = format!("1{}", "0".repeat(40));
+    let first = first_extra(1);
+    let stream = |dict: &str, data: &str| format!("<< {dict} /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let tile = stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "1 0 0 rg 0 0 5 5 re f");
+    let group = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 200] /Group << /S /Transparency /CS /DeviceRGB >>",
+        "0 0 1 rg 200 100 40 40 re f 0 1 0 rg 220 120 40 40 re f",
+    );
+    let shading = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >>";
+    // The group's blend mode keeps it a group of its own, which holds the opacity it is drawn with.
+    let resources = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> \
+         /ExtGState << /G << /ca {huge} /CA {huge} >> /M << /BM /Multiply /ca {huge} /CA {huge} >> >> \
+         /Pattern << /S << /PatternType 2 /Shading {shading} >> /T {first} 0 R >> /XObject << /X {} 0 R >>",
+        first + 1
+    );
+    let content = format!(
+        "0 0 0 RG 2 w q {huge} M 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET Q \
+         q [4 2] {huge} d 20 120 m 280 120 l S Q \
+         q /G gs /Pattern cs /S scn 20 140 40 40 re f /T scn 80 140 40 40 re f Q q /M gs /X Do Q"
+    );
+    let bytes = pdf_with(&[PdfPage { resources, ..PdfPage::new(300.0, 200.0, content.as_str()) }], &[&tile, &group], None);
+    let mut s = Session::new();
+    open(&mut s, &bytes, json!({})).unwrap();
+    let opened = s.active().unwrap().doc.clone();
+    let (paths, text, opacities) = stroke_numbers(&opened);
+    assert_eq!(paths, [[500.0, 2.0], [10.0, 2.0]]);
+    assert_eq!(text, [[500.0, 2.0]]);
+    assert!(opacities.len() > 6, "{opacities:?}");
+    for opacity in &opacities {
+        assert_eq!(*opacity, 1.0, "{opacities:?}");
+    }
+    let mut groups = vec![];
+    opened.walk(|n| {
+        if n.blend == vectorcraft_color::BlendMode::Multiply {
+            groups.push((n.children().map(|c| c.len()), n.opacity));
+        }
+    });
+    assert_eq!(groups, [(Some(2), 1.0)]);
+    let again = vectorcraft_format::load(&vectorcraft_format::save_file(&opened)).unwrap();
+    assert_eq!(stroke_numbers(&again), (paths, text, opacities));
+}
+
+/// A file saved with an infinite miter limit, which JSON holds as null, opens with the largest one,
+/// on paths and on type.
+#[test]
+fn a_file_with_a_null_miter_limit_opens() {
+    let content = "0 0 0 RG 2 w 20 100 m 280 100 l S BT 1 Tr /F1 40 Tf 20 20 Td (WA) Tj ET";
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None);
+    let mut s = Session::new();
+    open(&mut s, &bytes, json!({})).unwrap();
+    let mut doc = (*s.active().unwrap().doc).clone();
+    let mut ids = vec![];
+    doc.walk(|n| ids.push(n.id));
+    for id in ids {
+        let Some(n) = doc.node_mut(id) else { continue };
+        if let Some(st) = n.appearance.stroke_mut() {
+            st.miter_limit = f64::INFINITY;
+        }
+        if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind {
+            t.runs.iter_mut().for_each(|r| r.style.stroke_miter_limit = f64::INFINITY);
+        }
+    }
+    let (paths, text, _) = stroke_numbers(&doc);
+    assert_eq!((paths, text), (vec![[f64::INFINITY, 2.0]], vec![[f64::INFINITY, 2.0]]));
+    let (paths, text, _) = stroke_numbers(&vectorcraft_format::load(&vectorcraft_format::save_file(&doc)).unwrap());
+    assert_eq!((paths, text), (vec![[500.0, 2.0]], vec![[500.0, 2.0]]));
+}
+
 #[test]
 fn document_open_crops_each_page_to_the_box_asked_for() {
     let bytes = three_pages();
@@ -647,6 +742,20 @@ fn a_cancelled_open_does_not_recover_from_editing_data() {
     token.cancel();
     let read = cancel::scope(&token, None, || super::load::without_pdf_part(&bytes, &opts, super::err(&pdf_error)));
     assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
+}
+
+/// A canceled read of the editing data of a `.ai` saved without PDF compatibility is a cancel, not
+/// editing data that can't be read.
+#[test]
+fn a_canceled_read_of_editing_data_alone_is_a_cancel() {
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let decoded = Ok(vectorcraft_testkit::ai::sample_data());
+    let read = || super::load::editing_copy_alone(&decoded, &LoadOptions::default(), Default::default(), None);
+    assert!(read().is_ok());
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = cancel::scope(&token, None, read);
+    assert!(matches!(canceled, Err(crate::EngineError::Cancelled)), "{canceled:?}");
 }
 
 #[test]

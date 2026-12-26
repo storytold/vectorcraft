@@ -9,7 +9,7 @@ use vectorcraft_doc::{Effect, Node};
 use vectorcraft_render::effects;
 
 use super::super::appearance::{edit_targets, index_param, item_target};
-use super::super::brushsym::{normalize, selection_art, store_symbol};
+use super::super::brushsym::{normalize, selection_art, store_symbol, unreferenced_symbol_name};
 use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_doc, has_selection, str_param};
 use super::{effect_targets, ids_json};
 
@@ -20,7 +20,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Add as Single Graphic",
             [],
             None,
-            "{name?: string (default Graphic; made unique), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
+            "{name?: string (made unique among the symbols; default Graphic, or the first Graphic N, N from 2, that no symbol has and no 3D effect (a type path's or a graphic style's included), instance or inline graphic in the document, symbols' art included, still names), ids?|id?} keep the selection's art (several objects in their stacking order, whatever the order ids list them in; an id that names no object is an error) as a new document symbol, listed among the 3D and Materials panel's Graphics; the selection stays as it is → {name}",
             has_selection,
             add_graphic
         ),
@@ -58,7 +58,11 @@ fn add_graphic(s: &mut Session, p: &Value) -> Result<Value> {
     let mut art = selection_art(s, p, C)?.ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, _) = normalize(art)?;
-    let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Graphic"));
+    let d = &s.doc()?.doc;
+    let name = match str_param(p, "name").map(str::trim) {
+        Some(name) => d.unique_symbol_name(name),
+        None => unreferenced_symbol_name(d, "Graphic"),
+    };
     s.edit("Add as Single Graphic", |d, _| {
         store_symbol(d, &art, &name, size);
         Ok(())

@@ -262,6 +262,8 @@ pub(crate) struct ImageStore {
     ///
     /// [`Undecoded::Unreadable`]: crate::paint::Undecoded::Unreadable
     undecodable: HashMap<Arc<str>, bool>,
+    /// How many notes have been added to `undecodable` ([`undecodable_images_noted`]).
+    noted: u64,
     /// Whether the decoded pixels of a single colorized image, by their key, are black and white
     /// once colorized ([`bilevel`]): found by the renderer that decoded them, read by every
     /// renderer, the canvas's quick fill too, which only draws kept pixels.
@@ -282,6 +284,7 @@ impl ImageStore {
             added: 0,
             ids: HashMap::new(),
             undecodable: HashMap::new(),
+            noted: 0,
             bilevel: HashMap::new(),
         }
     }
@@ -304,6 +307,7 @@ impl ImageStore {
         }
         if !self.undecodable.contains_key(&content) {
             self.added += 1;
+            self.noted += 1;
             self.undecodable.insert(content, false);
         }
     }
@@ -591,6 +595,12 @@ pub fn image_known_decodable(blob: &ImageBlob) -> Option<bool> {
         return Some(true);
     }
     store().is_undecodable(&id.content).then_some(false)
+}
+
+/// How many times the process has found that an image can't be decoded: it changes whenever
+/// [`image_known_decodable`] starts to answer false for an image.
+pub fn undecodable_images_noted() -> u64 {
+    store().noted
 }
 
 /// Returns false only when the store knows `blob` can't be decoded. A decode is attempted only when

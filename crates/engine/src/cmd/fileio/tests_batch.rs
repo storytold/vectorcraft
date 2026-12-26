@@ -223,6 +223,33 @@ fn export_presets_save_use_and_delete() {
     }
 }
 
+/// `take_deleted_export_presets` lists a deleted preset once, also one saved again by a later step of the same batch.
+/// A refused delete lists nothing, a script's included (scripts cannot delete a preset), and neither does one that is
+/// taken back.
+#[test]
+fn deleted_export_presets_are_listed_until_taken() {
+    let mut s = session(1);
+    let pack = json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}});
+    s.execute("document.exportPresets.save", &pack).unwrap();
+    assert!(s.execute("document.exportPresets.delete", &json!({"name": "Other"})).is_err());
+    assert!(s.take_deleted_export_presets().is_empty(), "a refused delete");
+    let steps =
+        json!([{"command": "document.exportPresets.delete", "params": {"name": "Pack"}}, {"command": "document.exportPresets.save", "params": pack}]);
+    s.execute("command.batch", &json!({ "commands": steps })).unwrap();
+    assert!(s.take_deleted_export_presets().iter().eq(["Pack"]), "a batch that saves the name again");
+    assert!(s.take_deleted_export_presets().is_empty(), "taking clears the list");
+    let source = "vc.run('document.exportPresets.delete', {name: 'Pack'});";
+    let refused = s.execute("script.run", &json!({ "source": source })).unwrap_err().to_string();
+    assert!(refused.contains("a script cannot run `document.exportPresets.delete`"), "{refused}");
+    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the script deleted nothing");
+    assert!(s.take_deleted_export_presets().is_empty(), "a script's refused delete");
+    // A preview replayed only for the files it wrote puts the preset back, so its delete is not listed.
+    let steps = json!([{"command": "document.exportPresets.delete", "params": {"name": "Pack"}}]);
+    s.replay("command.batch", &json!({"commands": steps, "discardedPreview": true, "previewOutputOnly": true})).unwrap();
+    assert_eq!(s.prefs.screen_export_presets.len(), 1, "the replay puts the preset back");
+    assert!(s.take_deleted_export_presets().is_empty(), "a delete that the replay takes back");
+}
+
 /// Export presets go to a file and come back from one: a name in use gets a number unless
 /// `replace`, a built-in name is never replaced, and a file in another format or with a setting an
 /// export refuses adds nothing.

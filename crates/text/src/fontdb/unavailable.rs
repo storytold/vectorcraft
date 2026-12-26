@@ -1,6 +1,7 @@
 //! The fonts an imported document's type names that aren't available or have no glyph for some of its
 //! characters, and the notes importers give on them.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -71,7 +72,8 @@ pub struct UnavailableFonts {
 }
 
 impl UnavailableFonts {
-    /// A note for each list that names a font.
+    /// A note for each list that names a font. A name that holds a comma and a space is in quotation
+    /// marks.
     pub fn notes(&self) -> Vec<String> {
         [
             (CARRIED_FONTS_NOTE, &self.carried),
@@ -84,7 +86,7 @@ impl UnavailableFonts {
         ]
         .into_iter()
         .filter(|(_, names)| !names.is_empty())
-        .map(|(note, names)| format!("{note}: {}", names.join(", ")))
+        .map(|(note, names)| format!("{note}: {}", names.iter().map(|name| listed(name)).collect::<Vec<_>>().join(", ")))
         .collect()
     }
 
@@ -122,18 +124,13 @@ impl FontDb {
         // Each family and style's match, and the displayed version's PostScript names.
         let mut matches = HashMap::new();
         for_each_text(d, |t| {
-            let bound: Vec<(&str, &str)> = t
-                .file_fonts_in_use()
-                .iter()
-                .filter(|font| t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some())
-                .map(|font| (font.family.as_str(), font.style.as_str()))
-                .collect();
-            for run in &t.runs {
+            let file_faces = self.file_faces(t);
+            for (i, run) in t.runs.iter().enumerate() {
                 let (family, style) = (run.style.font_family.as_str(), run.style.font_style.as_str());
                 if family.is_empty() || run.text.is_empty() || run.inline.is_some() {
                     continue;
                 }
-                let carried = bound.contains(&(family, style));
+                let carried = file_faces.get(i).is_some_and(Option::is_some);
                 let version = run.style.font_version.as_deref().filter(|_| run.style.font_postscript.is_some());
                 let resolved = matches.entry((family, style, version)).or_insert_with(|| {
                     self.resolve(family, style).map(|(face, found)| {
@@ -154,10 +151,9 @@ impl FontDb {
                     .zip(resolved.as_ref())
                     .filter(|(name, (_, _, aliases))| !aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name)));
                 let (list, name) = match (found, carried, other_face) {
-                    // An exact installed face wins over a bound file font in `file_faces`.
+                    (FontMatch::Exact | FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Exact, _, Some((name, (_, face, _)))) => (&mut out.other_faces, format!("{name} ({} {})", face.family, face.style)),
                     (FontMatch::Exact, _, _) => continue,
-                    (FontMatch::Missing, true, _) => (&mut out.carried, family.to_string()),
                     (FontMatch::Missing, false, _) => (&mut out.missing, family.to_string()),
                     (FontMatch::Style, true, _) => (&mut out.carried_styles, format!("{family} {style}")),
                     (FontMatch::Style, false, _) => (&mut out.missing_styles, format!("{family} {style}")),
@@ -205,6 +201,32 @@ impl FontDb {
         out
     }
 
+    /// Bring the notes on unavailable fonts ([`UnavailableFonts::notes`]) among `warnings`, given when
+    /// `d` was read, up to date after fonts were added. Recompute the lists from the document's
+    /// text, then append still-unavailable families from the original notes, including those
+    /// named by type imported as outlines, up to the same limit per list. The refreshed notes
+    /// replace the original notes at the position of the first one.
+    pub fn refresh_unavailable_notes(&self, warnings: &mut Vec<String>, d: &Document) {
+        let Some(at) = warnings.iter().position(|w| UnavailableFonts::is_note(w)) else { return };
+        let mut fonts = self.unavailable_fonts(d);
+        let append = |note: &str, list: &mut Vec<String>| {
+            for names in warnings.iter().filter_map(|w| w.strip_prefix(note)?.strip_prefix(": ")) {
+                for family in names_in(names) {
+                    if list.len() >= MAX_NAMED {
+                        return;
+                    }
+                    if !family.is_empty() && !list.iter().any(|name| *name == family) && !self.has_family(&family) {
+                        list.push(family.into_owned());
+                    }
+                }
+            }
+        };
+        append(CARRIED_FONTS_NOTE, &mut fonts.carried);
+        append(MISSING_FONTS_NOTE, &mut fonts.missing);
+        warnings.retain(|w| !UnavailableFonts::is_note(w));
+        warnings.splice(at..at, fonts.notes());
+    }
+
     /// Adds to `lacking` the available faces that have no glyph for a character `t` sets in them, by
     /// the family and style of each face. The text is taken as layout shapes it: runs in a font the
     /// file carries keep that font and are left out, a composite font's runs are set in the fonts of
@@ -237,6 +259,43 @@ impl FontDb {
             }
         }
     }
+}
+
+/// `name` as a note lists it: in quotation marks when it holds the list's separator or starts with a
+/// quotation mark, with each closing mark inside it doubled, so that [`names_in`] reads it whole.
+fn listed(name: &str) -> Cow<'_, str> {
+    if name.contains(", ") || name.starts_with('“') { format!("“{}”", name.replace('”', "””")).into() } else { name.into() }
+}
+
+/// The names of a note's `list` of names, as [`listed`] writes them.
+fn names_in(list: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let mut rest = Some(list);
+    std::iter::from_fn(move || {
+        let list = rest?;
+        let (name, after) = quoted(list).unwrap_or_else(|| match list.split_once(", ") {
+            Some((name, after)) => (name.into(), Some(after)),
+            None => (list.into(), None),
+        });
+        rest = after;
+        Some(name)
+    })
+}
+
+/// The name in quotation marks that `list` starts with, and the list after it.
+fn quoted(list: &str) -> Option<(Cow<'_, str>, Option<&str>)> {
+    let text = list.strip_prefix('“')?;
+    let mut marks = text.match_indices('”').map(|(at, mark)| (at, at + mark.len()));
+    // A doubled mark is part of the name.
+    let (end, next) = loop {
+        let (at, next) = marks.next()?;
+        if !text[next..].starts_with('”') {
+            break (at, next);
+        }
+        marks.next();
+    };
+    let after = &text[next..];
+    let after = if after.is_empty() { None } else { Some(after.strip_prefix(", ")?) };
+    Some((text[..end].replace("””", "”").into(), after))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -340,6 +399,61 @@ mod tests {
         assert_eq!(notes, [format!("{MISSING_FONTS_NOTE}: Unavtest Nowhere"), format!("{MISSING_STYLES_NOTE}: Unavtest Sans Condensed Black")]);
         assert!(notes.iter().all(|n| UnavailableFonts::is_note(n)));
         assert!(!UnavailableFonts::is_note("the file draws nothing"));
+    }
+
+    #[test]
+    fn notes_drop_the_fonts_that_became_available() {
+        let d = document(&[
+            ("Unavtest Sans", "Regular", "Body"),
+            ("Unavtest Never, Display", "Regular", "Else"),
+            ("Unavtest Never, Display, Tall", "Bold", "Note"),
+        ]);
+        let db = db();
+        // `Unavtest Outlined` is named by type that came in as outlines.
+        let read = |missing: &[&str]| UnavailableFonts { missing: missing.iter().map(|f| (*f).to_string()).collect(), ..Default::default() }.notes();
+        let mut warnings = vec!["one".to_string()];
+        warnings.extend(read(&["Unavtest Never, Display", "Unavtest Never, Display, Tall", "Unavtest Outlined"]));
+        warnings.push("two".into());
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Never, Display, Tall", "Regular", "1.0", "UnavtestLate-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        db.refresh_unavailable_notes(&mut warnings, &d);
+        let styles = format!("{MISSING_STYLES_NOTE}: “Unavtest Never, Display, Tall Bold”");
+        assert_eq!(
+            warnings,
+            ["one".to_string(), format!("{MISSING_FONTS_NOTE}: “Unavtest Never, Display”, Unavtest Outlined"), styles, "two".into()]
+        );
+
+        let mut none = vec!["one".to_string()];
+        db.refresh_unavailable_notes(&mut none, &d);
+        assert_eq!(none, ["one"], "a file read without notes on fonts gets none");
+    }
+
+    /// Type that came in as outlines names its family in the note alone.
+    #[test]
+    fn refreshed_notes_keep_the_outlined_families_whose_names_hold_a_comma() {
+        let names = ["Unavtest Gone, Unavtest Sans", "“Unavtest Quoted”", "Unavtest “Display”, Sans", "Unavtest Plain"];
+        let missing = names.map(String::from).to_vec();
+        let mut warnings = UnavailableFonts { missing, ..Default::default() }.notes();
+        let read = warnings.clone();
+        // `Unavtest Sans` alone is available.
+        db().refresh_unavailable_notes(&mut warnings, &document(&[("Unavtest Sans", "Regular", "Body")]));
+        assert_eq!(warnings, read);
+    }
+
+    #[test]
+    fn refreshed_notes_include_families_beyond_the_original_limit() {
+        let families: Vec<String> = (0..MAX_NAMED).map(|i| format!("Unavtest Missing {i}")).collect();
+        let mut type_in = vec![("Unavtest Late", "Regular", "x")];
+        type_in.extend(families.iter().map(|family| (family.as_str(), "Regular", "x")));
+        let d = document(&type_in);
+        let db = db();
+        let mut warnings = db.unavailable_fonts(&d).notes();
+        assert!(!warnings[0].contains(families.last().unwrap().as_str()));
+
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Late", "Regular", "1.0", "UnavtestLate-Regular")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        db.refresh_unavailable_notes(&mut warnings, &d);
+        assert_eq!(warnings, [format!("{MISSING_FONTS_NOTE}: {}", families.join(", "))]);
     }
 
     #[test]

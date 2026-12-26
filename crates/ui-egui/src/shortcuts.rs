@@ -22,8 +22,14 @@ use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
 /// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
-/// command runs as its menu item does.
+/// command runs as its menu item does. While the window is stopped after an error, only the commands their gate lets
+/// through run.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // A command waits for the next frame, and the window may have stopped since it was fired. A release still ends the
+    // hold of its key.
+    if app.window_stopped() && fired.phase != FirePhase::Release && !crate::menus::model::gate_lets(app, &fired.command) {
+        return;
+    }
     // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
     // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
     // document ([`crate::canvas::value_box::edit_command`]).
@@ -115,14 +121,24 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // While a tool's gesture runs, keys run no command; the active tool's own shortcut, between clicks, chooses it
     // again, which ends the gesture. The view's own zoom keys navigate without ending the gesture, as the canvas's
-    // commands did.
-    if fired.source == FireSource::Key
-        && fired.phase != FirePhase::Release
-        && crate::canvas::busy_tool(app)
-        && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
-    {
+    // commands did. A window stopped after an error draws no canvas to end the gesture on: its commands save and close.
+    // Behind an error in place of the canvas no Escape reaches the gesture, which a client started: the key ends it.
+    let waits = |app: &VectorcraftApp| {
+        fired.source == FireSource::Key
+            && fired.phase != FirePhase::Release
+            && !app.window_stopped()
+            && (crate::canvas::busy_tool(app) || crate::panels::retype::scan::dragging(app))
+            && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
+    };
+    if waits(app) && crate::doc_windows::current_stopped(app) {
+        app.end_canvas_work();
+        if crate::panels::retype::scan::dragging(app) {
+            crate::panels::retype::scan::escape(app);
+        }
+    }
+    if waits(app) {
         let active = app.session.tool_id().to_owned();
-        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
+        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !crate::canvas::press_held(app) {
             app.select_tool(&active);
         }
         return;
@@ -234,7 +250,12 @@ pub(crate) fn canvas_zoom_reachable(ctx: &egui::Context) -> bool {
 /// item's action, which says why it can't run or does nothing; nothing while a dialog or a text field has the keys or the
 /// gate holds the commands (a file dialog, a shortcut being recorded, Presentation Mode). A focused control that types
 /// no text (a document tab, a button) and an icon column's flyout leave the key to the window, as nothing focused does.
+/// The key of a framework component's own command, such as the raw develop dialog's rating keys 0 to 5, does nothing
+/// while that component is not shown or can't take it.
 pub(crate) fn run_dimmed(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    if app.menus.states.get(&fired.command).is_none() && engine_id(&fired.command.id).is_none() {
+        return;
+    }
     if !app.dialog_has_keys() && !text_has_keys(app, ctx) && crate::menus::model::gate_lets(app, &fired.command) {
         run_fired(app, ctx, fired);
     }
@@ -273,16 +294,18 @@ pub(crate) fn settings_on_a_mac(app: &mut VectorcraftApp, ctx: &egui::Context) {
         })
     });
     let chord = craft::keymap::Chord::new(Mods::CMD, craft::keymap::Key::Comma);
-    let bound = || {
-        craft::ui::runtime::commands::keymap(ctx)
-            .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
-    };
     if pressed
-        && !bound()
+        && !is_shortcut(ctx, chord)
         && let Err(e) = app.run("edit.preferences", json!({}))
     {
         app.status(e);
     }
+}
+
+/// Whether a command's shortcut has `chord` wherever the focus is, in the shortcut set in use.
+pub(crate) fn is_shortcut(ctx: &egui::Context, chord: craft::keymap::Chord) -> bool {
+    craft::ui::runtime::commands::keymap(ctx)
+        .is_some_and(|keymap| !matches!(keymap.lookup(&chord, false, &craft::keymap::Active::NONE), craft::keymap::Lookup::None))
 }
 
 /// An Escape the window took (nothing focused, no popup or session took it) leaves Presentation Mode, or else goes to
@@ -329,6 +352,13 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
     if crate::canvas::font_comparison::cancel(app) {
         return;
     }
+    if crate::canvas::context_widget::close(app) {
+        return;
+    }
+    // The Retype panel's scan mode runs in place of the tool, so it ends before the tool gets the key.
+    if crate::panels::retype::scan::escape(app) {
+        return;
+    }
     // An Escape the tool claims (the Type tool ends its edit and goes back to the tool used before) is only the tool's.
     let view = app.view_info();
     if app.session.tool_claims_key(ToolKey::Escape, view) {
@@ -342,9 +372,11 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
 /// In a floating panel's OS window, the keys none of its controls took, which production's palette windows passed
 /// on to the main window: Escape ends one thing as there ([`escape`]), Enter goes to the canvas tool unless
 /// Presentation Mode is on or Home covers the document, and a Copy or Cut that the window's labels leave unused
-/// can run on the art ([`leave_to_labels`]).
+/// can run on the art ([`leave_to_labels`]). The keys the Layers panel holds after a click in its rows, and an arrow
+/// pressed then, run first ([`crate::panels::layers::keys`]).
 pub(crate) fn palette_window_keys(app: &mut VectorcraftApp, ctx: &egui::Context) {
     leave_to_labels(app, ctx);
+    crate::panels::layers::keys(app, ctx);
     escape(app, ctx);
     if keys::with_window_intents(ctx, false, |window| window.take(Intent::Submit))
         && app.ui.screen_mode != 3
@@ -548,8 +580,12 @@ fn menu_target(c: &CommandRef) -> Option<(String, serde_json::Value)> {
 }
 
 /// What a click on the menu bar's or the canvas menu's row `c` runs ([`crate::menus::click_target`]): a "…" row with
-/// params opens its dialog on them (Clean Up…). `None` for a command that no menu fired.
+/// params opens its dialog on them (Clean Up…). A key given to such a row runs the same
+/// ([`crate::shortcut_editor::item_row_target`]). `None` for a command that neither fired.
 fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Option<(String, serde_json::Value)> {
+    if source == FireSource::Key {
+        return crate::shortcut_editor::item_row_target(&c.id, &c.params);
+    }
     if source != FireSource::Menu || c.params.as_object().is_none_or(serde_json::Map::is_empty) {
         return None;
     }

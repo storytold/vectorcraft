@@ -214,23 +214,51 @@ fn outlined_tiny_type_keeps_document_space_precision() {
     assert!((stroked.height() - fill.height()).abs() < 0.01, "{stroked:?} vs {fill:?}");
 }
 
+/// `glyph` set at `size` with a stroke of 0.15 times its size, dashed by `dash` (in sizes, fitted to
+/// corners), and shown `width` by `height` times larger: the exported outlines.
+fn enlarged_glyph(glyph: &str, size: f64, dash: Option<[f64; 2]>, (width, height): (f64, f64)) -> String {
+    let stroke_dash = dash.map(|d| Dash { pattern: d.map(|v| v * size).to_vec(), offset: 0.0, align_corners: true });
+    let style = CharStyle { size, fill: Paint::None, stroke_width: size * 0.15, stroke_cap: LineCap::Butt, stroke_dash, ..stroked() };
+    let mut text = TextObject::point(Point::new(60.0, 80.0), glyph, style);
+    text.xf *= Affine::scale_non_uniform(width / size, height / size);
+    export(&text_doc(text, vec![]), &ExportOptions { outline_text: true, ..Default::default() })
+}
+
+/// The pixels `svg` paints.
+fn painted(svg: &str) -> Vec<bool> {
+    use craft_svg::tree::draw::resvg;
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixels = resvg::tiny_skia::Pixmap::new(150, 110).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+    pixels.pixels().iter().map(|p| p.alpha() >= 128).collect()
+}
+
+/// Assert that `a` and `b` paint the same pixels, but for 2 in 100.
+fn assert_paints_alike(a: &str, b: &str) {
+    let (a, b) = (painted(a), painted(b));
+    let union = a.iter().zip(&b).filter(|(a, b)| **a || **b).count();
+    let difference = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+    assert!(union > 100 && difference * 100 < union * 2, "{difference} pixels differ out of {union}");
+}
+
 #[test]
 fn a_stretched_small_glyph_keeps_the_curves_of_its_stroke() {
-    use craft_svg::tree::draw::resvg;
-    let ink = |size| {
-        let style = CharStyle { size, fill: Paint::None, stroke_width: size * 0.15, stroke_dash: None, ..stroked() };
-        let mut text = TextObject::point(Point::new(60.0, 80.0), "O", style);
-        text.xf *= Affine::scale_non_uniform(42.0 / size, 14.0 / size);
-        let svg = export(&text_doc(text, vec![]), &ExportOptions { outline_text: true, ..Default::default() });
-        let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).unwrap();
-        let mut pixels = resvg::tiny_skia::Pixmap::new(150, 110).unwrap();
-        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
-        pixels.pixels().iter().map(|p| p.alpha() >= 128).collect::<Vec<_>>()
-    };
-    let (tiny, ordinary) = (ink(0.014), ink(14.0));
-    let union = tiny.iter().zip(&ordinary).filter(|(a, b)| **a || **b).count();
-    let difference = tiny.iter().zip(&ordinary).filter(|(a, b)| a != b).count();
-    assert!(union > 100 && difference * 100 < union * 2, "{difference} pixels differ out of {union}");
+    let shown = |size| enlarged_glyph("O", size, None, (42.0, 14.0));
+    assert_paints_alike(&shown(0.014), &shown(14.0));
+}
+
+#[test]
+fn an_evenly_enlarged_small_glyph_keeps_its_fitted_dashes() {
+    let shown = |size| enlarged_glyph("O", size, Some([0.3, 0.4]), (56.0, 56.0));
+    assert_paints_alike(&shown(0.014), &shown(14.0));
+}
+
+/// The canvas draws a dash pattern too fine for the type's own size as a solid line.
+#[test]
+fn a_stretched_small_glyph_with_too_fine_dashes_has_a_solid_stroke() {
+    // Dashes of 0.0000007 pt and gaps of 0.00000098 pt in text space, 0.042 and 0.059 pt as shown.
+    let dashed = enlarged_glyph("H", 0.0014, Some([5e-4, 7e-4]), (84.0, 56.0));
+    assert_paints_alike(&dashed, &enlarged_glyph("H", 0.0014, None, (84.0, 56.0)));
 }
 
 #[test]
@@ -249,6 +277,42 @@ fn a_run_without_the_first_runs_stroke_resets_it() {
         &ExportOptions { outline_text: true, ..Default::default() },
     );
     assert!(svg.contains("stroke-linejoin=\"round\"") && svg.contains("stroke-dasharray=\"3 1\""), "{svg}");
+}
+
+/// The miter limit and weight of a path's stroke and of a text's come in within the ranges the
+/// Stroke panel takes, measured at the scale they are drawn at.
+#[test]
+fn imported_stroke_numbers_are_kept_in_range() {
+    let svg = |limit: &str, width: &str, scale: &str| {
+        let stroke = format!(r#"stroke="black" stroke-width="{width}" stroke-miterlimit="{limit}" transform="scale({scale})""#);
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><path d="M10 10H90V90" fill="none" {stroke}/><text x="20" y="100" {stroke}>Type</text></svg>"#
+        )
+    };
+    let strokes = |limit: &str, width: &str, scale: &str| {
+        let (mut path, mut text) = (None, None);
+        import(&svg(limit, width, scale)).unwrap().walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text = Some((t.runs[0].style.stroke_miter_limit, t.runs[0].style.stroke_width));
+            } else if let Some(s) = n.appearance.stroke() {
+                path = Some((s.miter_limit, s.width));
+            }
+        });
+        (path.expect("a stroked path"), text.expect("stroked type"))
+    };
+    let max = vectorcraft_doc::MAX_COORD;
+    let (path, text) = strokes("7", "2", "1");
+    assert_eq!((path.0, text.0), (7.0, 7.0));
+    let near = 0.5..=5.0;
+    assert!(near.contains(&path.1) && near.contains(&text.1), "{path:?} {text:?}");
+    for (width, scale) in [("90000000", "1"), ("3900000", "4")] {
+        let (path, text) = strokes("100000", width, scale);
+        assert_eq!((path, text), ((500.0, max), (500.0, max)), "{width} at {scale}");
+    }
+    // Beyond the range before it is scaled down, and within it as drawn.
+    let (path, text) = strokes("100000", "8000000", "0.1");
+    let drawn = 5e5..=1e6;
+    assert!(drawn.contains(&path.1) && drawn.contains(&text.1), "{path:?} {text:?}");
 }
 
 /// Align Stroke on live type: the text stays live (filled, without the stroke) and the aligned

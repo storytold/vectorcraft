@@ -154,7 +154,9 @@ fn type_in_fonts_that_arent_available_is_named_in_a_warning() {
         ]
     );
     // A font found by name keeps no glyphs of the file's: it shows in the fallback font, as before.
-    assert!(texts(&r).iter().filter(|t| t.runs[0].style.font_family != "Test One").all(|t| t.file_fonts.is_none()));
+    let by_name: Vec<_> = texts(&r).into_iter().filter(|t| t.runs[0].style.font_family != "Test One").collect();
+    assert_eq!(by_name.len(), 2);
+    assert!(by_name.iter().all(|t| t.file_fonts.is_none()));
 }
 
 /// The glyphs of type laid out in the document's fonts: each one's outline (text space) and origin,
@@ -262,7 +264,9 @@ fn a_second_glyph_for_a_character_keeps_its_type_as_outlines() {
     let r = import(&file).unwrap();
     let t = texts(&r);
     assert_eq!(t.len(), 1, "{:?}", all(&r.document));
-    assert!(laid_out(&t[0]).iter().all(|g| g.2));
+    let glyphs = laid_out(&t[0]);
+    assert_eq!(glyphs.len(), 1);
+    assert!(glyphs.iter().all(|g| g.2));
     let paths: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).map(|n| bounds(n)).collect();
     assert!(paths.iter().any(|b| (b.width() - 10.0).abs() < 0.05 && (b.height() - 25.0).abs() < 0.05), "the narrow A as outlines: {paths:?}");
 }

@@ -283,6 +283,25 @@ fn a_selected_clipping_path_and_a_blend_object_export_on_their_own() {
     assert!(centre[0] > 200 && centre[3] > 200, "the object is drawn: {centre:?}");
 }
 
+/// A symbol instance beside an artboard is in the artboard's own file when the stroke in its art
+/// reaches onto the artboard.
+#[test]
+fn a_file_for_one_artboard_keeps_an_instance_whose_stroke_reaches_it() {
+    let mut s = session();
+    let kept = |s: &mut Session, x: f64| {
+        run(s, "shape.rectangle", json!({"x": x, "y": 100, "width": 60, "height": 40}));
+        run(s, "paint.setStroke", json!({"color": "#000000"}));
+        run(s, "stroke.set", json!({"weight": 10}));
+        run(s, "symbol.new", json!({"name": format!("Box {x}")}));
+        let doc = s.doc().unwrap().doc.clone();
+        let d = super::save::artboard_doc(&doc, 0, &super::save::DrawnBoxes::of(&doc));
+        run(s, "edit.clear", json!({}));
+        d.layers.iter().filter_map(|l| l.children()).map(|c| c.len()).sum::<usize>()
+    };
+    assert_eq!(kept(&mut s, 503.0), 1, "2 pt of the stroke are on the artboard");
+    assert_eq!(kept(&mut s, 507.0), 0, "the stroke ends 2 pt beside it");
+}
+
 #[test]
 fn a_css_picture_of_a_clipped_object_is_clipped() {
     let mut s = session();
@@ -291,6 +310,8 @@ fn a_css_picture_of_a_clipped_object_is_clipped() {
     let circle = id(&run(&mut s, "shape.ellipse", json!({"x": 200, "y": 200, "width": 100, "height": 100})));
     run(&mut s, "object.clippingMask.make", json!({"ids": [circle, star]}));
     let r = run(&mut s, "css.export", json!({"ids": [star], "rasterize": true, "unnamed": true}));
+    let css = r["data"].as_str().unwrap();
+    assert!(css.contains("width: 100px;") && css.contains("height: 100px;"), "{css}");
     let image = r["images"].as_array().and_then(|i| i.first()).unwrap_or_else(|| panic!("no picture: {r}"));
     let png = b64(image);
     let size = craft_image_codecs::decode(&png)

@@ -9,25 +9,29 @@
 //!
 //! VectorCraft's own rules, which the help pages do not state:
 //! - A layer's or group's `textFrames` list the type directly in it, topmost first. Their `add()`,
-//!   `pointText`, `areaText` and `pathText` put the new type on top of its contents, and a hidden
-//!   or locked layer or group throws.
+//!   `pointText`, `areaText` and `pathText` put the new type on top of its contents. A hidden or
+//!   locked layer or group throws, and so does a group that takes no new art
+//!   (`create::check_art_parent`), with nothing made.
 //! - Offsets and lengths count UTF-16 code units, as a JavaScript string does, so
 //!   `frame.contents.length` is `frame.textRange.length`. An offset inside a surrogate pair moves
 //!   out to the whole character. One item of `characters` is one code point.
 //! - `contents` gives each paragraph break as `\r` and each forced line break as `\u0003`; written
 //!   text may use `\r`, `\n` or `\r\n` for a paragraph break.
 //! - A word is a run of characters that are not white space. A paragraph ends after its break, and
-//!   a range's `words` and `paragraphs` are the whole words and paragraphs it touches.
+//!   a range's `words` and `paragraphs` are the whole words and paragraphs it touches. [`lists`]
+//!   has the rules of its lines, insertion points and text ranges, and [`mod@words`] those of
+//!   `words.removeAll()`.
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
-//!   it. When a member finds the frame's text different from the text the model last saw, because
-//!   `vc.run` or an undo changed it, every range made before is stale and throws
-//!   `Stale text range`; a change reversed before that read leaves the ranges as they were. After
-//!   File › Revert every range made before is stale, even when the file read back holds the same
-//!   text.
-//! - The model keeps the frame's last [`MAX_EDITS`] edits; a range made before an edit that is no
-//!   longer kept is stale.
+//!   it, except text that `duplicate`, `move` or `app.paste` puts there. When a member finds the
+//!   frame's text different from the text the model last saw, because `vc.run` or an undo changed
+//!   it, every range made before is stale and throws `Stale text range`; a change reversed before
+//!   that read leaves the ranges as they were. After File › Revert every range made before is
+//!   stale, even when the file read back holds the same text.
+//! - The model keeps the frame's last [`MAX_EDITS`] edits, and fewer when their `words.removeAll()`
+//!   deleted more than [`MAX_EDITS`] words in all; a range made before an edit that is no longer
+//!   kept is stale.
 //! - Setting a range's `length` moves its end and leaves the text as it is; each read of a member
 //!   that gives a range gives a new object.
 //! - `add` on `characters`, `words` or `paragraphs` inserts after the collection's last item, and
@@ -41,7 +45,7 @@
 //!   the paint away. `strokeWeight` is 0 to 1000 points.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -57,18 +61,25 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+pub(super) mod clip;
+mod edits;
+mod lists;
+pub(super) mod selection;
 pub(super) mod styles;
 pub(super) mod threads;
+mod words;
 
 /// The error of a text range, or of a collection of one, whose frame's text changed other than
 /// through the object model.
 pub const STALE_RANGE: &str = "Stale text range";
-/// The most edits a frame keeps for moving its ranges; a range made before the oldest kept edit
+/// The most edits a frame keeps for moving its ranges, and the most words that the edits it keeps
+/// deleted with `words.removeAll()`, the last edit's aside; a range made before the oldest kept edit
 /// is stale.
 const MAX_EDITS: usize = 100_000;
 /// The most bytes the offset tables of the frames' indexes hold in a run. Past it the tables of
 /// the other frames are given up; their text, generations and edits stay, and each frame's tables
-/// are made again when it is next read.
+/// are made again when it is next read. The lines kept ([`lists`]) have the same limit of their
+/// own.
 const INDEX_BUDGET: usize = 64 << 20;
 
 /// A frame's text with the offsets of its characters, words and paragraphs, in UTF-16 units.
@@ -175,12 +186,68 @@ fn touched(spans: &[(usize, usize)], s: usize, e: usize) -> std::ops::Range<usiz
     a..b.max(a)
 }
 
+/// How an edit the model made changes the ranges made before it.
 #[derive(Clone, Copy)]
+enum How<'a> {
+    /// New text takes the place of the removed text.
+    Replaced,
+    /// Only these stretches of the replaced text are taken out, and the rest of it stays.
+    Cut(&'a Rc<words::Gaps>),
+    /// `duplicate`, `move` or `app.paste` put the text there: a range that starts or ends at the
+    /// place does not take it in.
+    Placed,
+    /// Every character stays, and only these change their length: the place of each in the new
+    /// text, and its length before and after.
+    Resized(&'a [(usize, usize, usize)]),
+}
+
 struct Edit {
     stamp: u64,
     at: usize,
     removed: usize,
     inserted: usize,
+    /// [`How::Placed`].
+    placed: bool,
+    /// The words the edit took out of the replaced text, when the rest of it stays ([`How::Cut`]).
+    gaps: Option<Rc<words::Gaps>>,
+    /// The number of words this edit and the ones before it took out that way.
+    words: usize,
+}
+
+impl Edit {
+    /// Where the edit takes the range `s..e`.
+    fn carry(&self, s: usize, e: usize) -> (usize, usize) {
+        if let Some(gaps) = &self.gaps {
+            return (gaps.moved(s), gaps.moved(e));
+        }
+        if self.placed {
+            let shifted = |v: usize| v + self.inserted;
+            return if e <= self.at {
+                (s, e)
+            } else if s >= self.at {
+                (shifted(s), shifted(e))
+            } else {
+                (s, shifted(e))
+            };
+        }
+        let moved = |v: usize| v - self.removed + self.inserted;
+        let start = if s <= self.at {
+            s
+        } else if s >= self.at + self.removed {
+            moved(s)
+        } else {
+            self.at
+        };
+        // An end inside the removed text goes to the end of the new text.
+        let end = if e < self.at || (e == self.at && self.removed > 0) {
+            e
+        } else if e >= self.at + self.removed {
+            moved(e)
+        } else {
+            self.at + self.inserted
+        };
+        (start, end)
+    }
 }
 
 /// What the object model knows of one frame's text: the document it was read from and its revert
@@ -196,14 +263,28 @@ struct Log {
 }
 
 impl Log {
-    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units. Past
-    /// [`MAX_EDITS`] the oldest edit is dropped, and ranges made before it go stale.
-    fn push(&mut self, at: usize, removed: usize, inserted: usize) {
+    /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units, as `how`
+    /// says. Past [`MAX_EDITS`] edits, or as many words taken out with [`How::Cut`], the oldest edits
+    /// are dropped, and ranges made before them go stale.
+    fn push(&mut self, at: usize, removed: usize, inserted: usize, how: How<'_>) {
+        let (placed, gaps) = match how {
+            How::Resized(characters) => {
+                for &(place, before, after) in characters {
+                    self.push(at + place, before, after, How::Replaced);
+                }
+                return;
+            }
+            How::Placed => (true, None),
+            How::Replaced => (false, None),
+            How::Cut(gaps) => (false, Some(gaps.clone())),
+        };
         self.stamp += 1;
-        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted });
-        if self.edits.len() > MAX_EDITS
-            && let Some(dropped) = self.edits.pop_front()
-        {
+        let count = |e: &Edit| e.gaps.as_ref().map_or(0, |g| g.count());
+        let before = self.edits.back().map_or(0, |e| e.words);
+        let words = before + gaps.as_ref().map_or(0, |g| g.count());
+        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted, placed, gaps, words });
+        while self.edits.len() > MAX_EDITS || (self.edits.len() > 1 && self.edits.front().is_some_and(|e| words - e.words + count(e) > MAX_EDITS)) {
+            let Some(dropped) = self.edits.pop_front() else { break };
             self.floor = dropped.stamp;
         }
     }
@@ -231,8 +312,19 @@ pub(in crate::script) struct TextState {
     resized: RefCell<HashMap<u64, (usize, usize, u64)>>,
     /// The bytes the offset tables of the frames' indexes hold ([`INDEX_BUDGET`]).
     table_bytes: Cell<usize>,
+    /// The lines of the texts whose lines the script read.
+    lines: RefCell<lists::LineState>,
     /// The styles the run's style objects name.
     styles: styles::StyleState,
+    /// The text that is selected in the run.
+    selected: RefCell<Option<selection::Held>>,
+    /// The text the person has selected, until the first slice reads it ([`selection::start`]): the
+    /// uid of its document and the tool's `textSelection` option.
+    pub(in crate::script) users: RefCell<Option<(u64, Value)>>,
+    /// The uids of the documents the script chose the selected objects of ([`selection::end_in`]).
+    pub(in crate::script) objects_chosen: RefCell<HashSet<u64>>,
+    /// The selected text at the end of the script, as [`selection::for_tool`] gives it.
+    pub(in crate::script) tool_selection: RefCell<Option<selection::ToolText>>,
 }
 
 /// Puts `index` in the log of frame `key` and keeps the offset tables of all the frames within
@@ -356,22 +448,7 @@ fn resolve(h: &Host, r: Span) -> std::result::Result<(Rc<Index>, usize, usize, u
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
-            let moved = |v: usize| v - x.removed + x.inserted;
-            s = if s <= x.at {
-                s
-            } else if s >= x.at + x.removed {
-                moved(s)
-            } else {
-                x.at
-            };
-            // An end inside the removed text goes to the end of the new text.
-            e = if e < x.at || (e == x.at && x.removed > 0) {
-                e
-            } else if e >= x.at + x.removed {
-                moved(e)
-            } else {
-                x.at + x.inserted
-            };
+            (s, e) = x.carry(s, e);
         }
         let len = index.len();
         let e = e.min(len);
@@ -400,9 +477,10 @@ pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result
     Ok(())
 }
 
-/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`.
-/// When the text is not what that edit gives, every earlier range goes stale.
-fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
+/// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`,
+/// which with [`How::Cut`] is what stays of them. When the text is not what that edit gives, every
+/// earlier range goes stale.
+fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
     with_doc(h, item.doc, |_, st| {
         let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let now = t.plain_text();
@@ -414,7 +492,7 @@ fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inser
         let mut frames = h.dom.text.frames.borrow_mut();
         let l = frames.get_mut(&(st.uid, item.id.0)).ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
         if expected && l.reverts == st.reverts {
-            l.push(at, removed, inserted.encode_utf16().count());
+            l.push(at, removed, inserted.encode_utf16().count(), how);
         } else {
             l.stamp += 1;
             l.floor = l.stamp;
@@ -551,7 +629,7 @@ fn write_contents(h: &Host, r: Span, value: &Data) -> Answer {
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": a, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, s, e - s, &insert)?;
+    record(h, r.item, &index, s, e - s, &insert, How::Replaced)?;
     Ok(Data::Undefined)
 }
 
@@ -761,9 +839,19 @@ enum Part {
     Characters,
     Words,
     Paragraphs,
+    Lines,
+    InsertionPoints,
+    TextRanges,
 }
 
-const PARTS: [(&str, Part); 3] = [("Characters", Part::Characters), ("Words", Part::Words), ("Paragraphs", Part::Paragraphs)];
+const PARTS: [(&str, Part); 6] = [
+    ("Characters", Part::Characters),
+    ("Words", Part::Words),
+    ("Paragraphs", Part::Paragraphs),
+    ("Lines", Part::Lines),
+    ("InsertionPoints", Part::InsertionPoints),
+    ("TextRanges", Part::TextRanges),
+];
 
 fn part_of(d: &Data) -> Option<Part> {
     PARTS.iter().find(|(c, _)| handle_of(d, c).is_some()).map(|(_, p)| *p)
@@ -771,22 +859,14 @@ fn part_of(d: &Data) -> Option<Part> {
 
 fn this_part(h: &Host, a: &[Data]) -> std::result::Result<(Span, Part), HostError> {
     let part = part_of(arg(a, 0)).ok_or_else(|| HostError::Type("this is not a collection of text".into()))?;
-    Ok((span_of(h, arg(a, 0), &["Characters", "Words", "Paragraphs"])?, part))
-}
-
-/// The spans of a collection, as a range of item numbers and the spans to look them up in.
-fn part_spans(index: &Index, part: Part, s: usize, e: usize) -> (std::ops::Range<usize>, Option<&Spans>) {
-    match part {
-        Part::Characters => (index.chars_in(s, e), None),
-        Part::Words => (touched(&index.words, s, e), Some(&index.words)),
-        Part::Paragraphs => (touched(&index.paras, s, e), Some(&index.paras)),
-    }
+    Ok((span_of(h, arg(a, 0), &PARTS.map(|(c, _)| c))?, part))
 }
 
 fn part_length(h: &Host, a: &[Data]) -> Answer {
     let (r, part) = this_part(h, a)?;
     let (index, s, e, _) = resolve(h, r)?;
-    Ok(num(float(part_spans(&index, part, s, e).0.len() as u64)))
+    let (items, _) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+    Ok(num(float(items.len() as u64)))
 }
 
 fn part_parent(h: &Host, a: &[Data]) -> Answer {
@@ -800,13 +880,29 @@ fn part_at(h: &Host, a: &[Data]) -> Answer {
     let Data::Number(n) = arg(a, 1) else { return Ok(Data::Undefined) };
     let Some(i) = usize_of(*n) else { return Ok(Data::Undefined) };
     let (index, s, e, stamp) = resolve(h, r)?;
-    let (items, spans) = part_spans(&index, part, s, e);
+    let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
     let Some(k) = items.start.checked_add(i).filter(|k| *k < items.end) else { return Ok(Data::Undefined) };
-    let span = match spans {
-        None => index.char_span(k),
-        Some(list) => list.get(k).copied(),
-    };
-    Ok(span.map_or(Data::Undefined, |(x, y)| range_ref(h, r.item, x, y, stamp, "TextRange")))
+    let class = if part == Part::InsertionPoints { "InsertionPoint" } else { "TextRange" };
+    Ok(list.span(&index, k).map_or(Data::Undefined, |(x, y)| range_ref(h, r.item, x, y, stamp, class)))
+}
+
+/// `index(itemKey)`.
+fn part_index(h: &Host, a: &[Data]) -> Answer {
+    lists::by_key(h, a, part_at)
+}
+
+/// `removeAll()`: deletes the text of every item, as one edit.
+fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
+    let (r, part) = this_part(h, a)?;
+    if part == Part::Words {
+        return words::remove_all(h, r);
+    }
+    let (index, s, e, stamp) = resolve(h, r)?;
+    let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+    match lists::removed(&index, &items, &list) {
+        Some((start, end)) => write_contents(h, Span { item: r.item, start, end, stamp }, &text("")),
+        None => Ok(Data::Undefined),
+    }
 }
 
 /// Where `add` puts its text: before or after the relative object.
@@ -819,41 +915,59 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
+/// The text `add`'s `relativeObject` names: a text range, the whole text of a text frame, or the
+/// empty range at an insertion point.
+fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
+    if handle_of(rel, "TextFrame").is_some() {
+        Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "InsertionPoint").is_some() {
+        lists::this_point(h, std::slice::from_ref(rel))
+    } else if handle_of(rel, "TextRange").is_some() {
+        span_of(h, rel, &["TextRange"])
+    } else {
+        // A range of a removed frame keeps its own error.
+        span_of(h, rel, &["TextRange"]).map_err(|e| match e {
+            HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
+            _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
+        })
+    }
+}
+
+/// What goes before and after `contents`, added to a collection of `part` at byte `b` of `text`: a
+/// space on each side of a word that touches another character that is not white space, and a
+/// paragraph break on each side of a paragraph that touches another paragraph.
+fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str, &'static str) {
+    let (prev, next) = (text[..b].chars().next_back(), text[b..].chars().next());
+    match part {
+        Part::Characters | Part::Lines | Part::InsertionPoints | Part::TextRanges => ("", ""),
+        Part::Words => {
+            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
+            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
+            (lead, trail)
+        }
+        Part::Paragraphs => (
+            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
+            // At the end of a paragraph's text, the break after that text ends the added paragraph.
+            if next.is_some() && !contents.ends_with('\n') && !(next == Some('\n') && prev.is_some_and(|c| c != '\n')) { "\n" } else { "" },
+        ),
+    }
+}
+
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
-/// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`. A word gets a space on each side that touches another character that is not
-/// white space; a paragraph gets a paragraph break on each side that touches another paragraph.
-/// → the range of `contents`.
+/// before or after `relativeObject`, a text range, an insertion point or the text frame of the same
+/// frame, as one `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
     let (index, s, e, _) = resolve(h, r)?;
     // The place, and whether it is the end of a range, which rounds up to a character boundary.
     let (at, after) = if before || matches!(arg(a, 2), Data::Undefined) {
-        let (items, spans) = part_spans(&index, part, s, e);
-        let span = |k: usize| match spans {
-            None => index.char_span(k),
-            Some(list) => list.get(k).copied(),
-        };
-        if before {
-            (items.clone().next().and_then(span).map_or(s, |(x, _)| x), false)
-        } else {
-            (items.clone().next_back().and_then(span).map_or(e, |(_, y)| y), true)
-        }
+        let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
+        lists::edge(&index, &items, &list, (s, e), before)
     } else {
-        let rel = arg(a, 2);
-        let target = if handle_of(rel, "TextFrame").is_some() {
-            whole_span(h, item_of(h, rel)?)?.1
-        } else if handle_of(rel, "TextRange").is_some() {
-            span_of(h, rel, &["TextRange"])?
-        } else {
-            // A range of a removed frame keeps its own error.
-            span_of(h, rel, &["TextRange"]).map_err(|e| match e {
-                HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
-                _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
-            })?
-        };
+        let target = relative_span(h, arg(a, 2))?;
         if target.item.doc.uid != r.item.doc.uid || target.item.id != r.item.id {
             return Err(HostError::Error("relativeObject must be text of the same text frame".into()));
         }
@@ -867,23 +981,10 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
         return Ok(range_ref(h, r.item, at, at, stamp, "TextRange"));
     }
-    let (prev, next) = (index.text[..b].chars().next_back(), index.text[b..].chars().next());
-    let (lead, trail) = match part {
-        Part::Characters => ("", ""),
-        Part::Words => {
-            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
-            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
-            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
-            (lead, trail)
-        }
-        Part::Paragraphs => (
-            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
-            if next.is_some() && !contents.ends_with('\n') { "\n" } else { "" },
-        ),
-    };
+    let (lead, trail) = kept_apart(part, &index.text, b, &contents);
     let insert = format!("{lead}{contents}{trail}");
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, at, 0, &insert)?;
+    record(h, r.item, &index, at, 0, &insert, How::Replaced)?;
     let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
     let start = at + lead.encode_utf16().count();
     Ok(range_ref(h, r.item, start, start + contents.encode_utf16().count(), stamp, "TextRange"))
@@ -1452,6 +1553,11 @@ fn frames_index(h: &Host, a: &[Data]) -> Answer {
     }
 }
 
+/// `textFrames[key]`: a position, or a name as `getByName` reads it.
+fn frames_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| frames_at(h, a), |a| frames_by_name(h, a))
+}
+
 /// `TextOrientation` as `text.create`'s `vertical`, `undefined` horizontal.
 fn vertical_of(d: &Data) -> std::result::Result<bool, HostError> {
     match d {
@@ -1492,8 +1598,8 @@ fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
     point_text(h, scope, Some(anchor), vertical_of(arg(a, 2))?)
 }
 
-/// Turns the path `d` names into area type or type on a path with `text.createInPath`, and moves
-/// it on top of the contents of the collection's layer or group when there is one.
+/// Turns the path argument 1 names into area type or type on a path with `text.createInPath`, on top
+/// of the contents of the collection's layer or group when there is one.
 fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
@@ -1514,31 +1620,22 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
         threads::check_base_path(h, path)?;
     }
     let mode = if on_path { "onPath" } else { "area" };
-    let params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
-    // Makes the type, threaded after or before the base frame when there is one.
-    let make = |h: &Host| -> std::result::Result<Option<NodeId>, HostError> {
+    let mut params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
+    if let Some(c) = container {
+        check_open(h, doc, c)?;
+        params["parent"] = json!(c.0);
+    }
+    // The new type is threaded after or before the base frame when there is one, and type that
+    // cannot be threaded is not made.
+    let id = super::atomically(h, |h| {
         let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
         let id = result_id(&r);
         if let (Some((base, postfix)), Some(id)) = (base, id) {
             threads::thread_new(h, base, id, postfix)?;
         }
         Ok(id)
-    };
-    let Some(c) = container else {
-        return new_ref(h, doc, make(h)?);
-    };
-    check_open(h, doc, c)?;
-    // The path is moved as well as converted, so it must be one that `move` takes.
-    if !with_doc(h, doc, |_, st| editable(&st.doc, path.id)) {
-        return Err(HostError::Error(format!("Cannot move PathItem {}: it is hidden or locked", path.id.0)));
-    }
-    super::refuse_protected_edit(h, path)?;
-    let id = super::atomically(h, |h| {
-        let id = make(h)?.ok_or_else(|| HostError::Error("the command made no object".into()))?;
-        super::place(h, doc, id, &super::Destination { parent: c, beside: None, how: super::Placement::Top })?;
-        Ok(id)
     })?;
-    new_ref(h, doc, Some(id))
+    new_ref(h, doc, id)
 }
 
 /// Refuses a hidden or locked layer or group as the place for new type.
@@ -1647,9 +1744,15 @@ fn fonts_at(h: &Host, a: &[Data]) -> Answer {
 /// `textFonts.getByName(name)`: the PostScript name of a bundled or installed face, then the family
 /// and style with a space.
 fn fonts_by_name(h: &Host, a: &[Data]) -> Answer {
+    font_named(h, a, false)
+}
+
+/// The font [`fonts_by_name`] gives. For `name in app.textFonts` (`probe`), a face the font menu does
+/// not list gives `true` and is not added to the run's list.
+fn font_named(h: &Host, a: &[Data], probe: bool) -> Answer {
     let Data::String(name) = arg(a, 1) else { return Err(HostError::Type("give a name, as a string".into())) };
     if name.len() > super::MAX_TEXT_BYTES {
-        return Err(HostError::Range("the name is too long".into()));
+        return Err(HostError::Range(super::NAME_TOO_LONG.into()));
     }
     let named = vectorcraft_text::FontDb::global().find_postscript(name).map(|f| (f.family.clone(), f.style.clone()));
     let i = with_fonts(h, |l| {
@@ -1659,6 +1762,7 @@ fn fonts_by_name(h: &Host, a: &[Data]) -> Answer {
     })?;
     match (i, named) {
         (Some(i), _) => Ok(host_ref("TextFont", &[float(h.run), float(i as u64)])),
+        (None, Some(_)) if probe => Ok(Data::Bool(true)),
         (None, Some((family, style))) => Ok(font_ref(h, &family, &style)),
         (None, None) => Err(HostError::Error(NOT_FOUND.into())),
     }
@@ -1673,6 +1777,11 @@ fn fonts_index(h: &Host, a: &[Data]) -> Answer {
         },
         _ => Err(HostError::Type("give a name or an index".into())),
     }
+}
+
+/// `app.textFonts[key]`: a position, or a name as `getByName` reads it.
+fn fonts_key(h: &Host, a: &[Data]) -> Answer {
+    super::at_key(a, |a| fonts_at(h, a), |a| font_named(h, a, super::probing(a)))
 }
 
 fn font_family(h: &Host, a: &[Data]) -> Answer {
@@ -1826,6 +1935,7 @@ const ENUMS: &[(&str, &[&str])] = &[
         "Justification",
         &["CENTER", "FULLJUSTIFY", "FULLJUSTIFYLASTLINECENTER", "FULLJUSTIFYLASTLINELEFT", "FULLJUSTIFYLASTLINERIGHT", "LEFT", "RIGHT"],
     ),
+    ("CaseChangeType", &["LOWERCASE", "SENTENCECASE", "TITLECASE", "UPPERCASE"]),
 ];
 
 /// Adds the enumerations type uses to `realm`.
@@ -1854,11 +1964,10 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
+    frame.push(selection::member(l));
+    frame.extend(lists::members(l));
     frame.extend(
         [
-            "lines",
-            "insertionPoints",
-            "textRanges",
             "textPath",
             "anchor",
             "antialias",
@@ -1870,7 +1979,6 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "endTValue",
             "opticalAlignment",
             "matrix",
-            "textSelection",
         ]
         .into_iter()
         .map(|m| super::later(l, "TextFrame", m)),
@@ -1893,40 +2001,24 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("remove", method(l, range_remove), returns("undefined", &[])),
     ]);
     range.extend(attr_members(l));
+    range.extend(edits::members(l));
+    range.extend(selection::range_members(l));
     range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
-    range.extend(
-        [
-            "lines",
-            "insertionPoints",
-            "textRanges",
-            "kerning",
-            "textSelection",
-            "changeCaseTo",
-            "select",
-            "deSelect",
-            "duplicate",
-            "move",
-            "getLocalCharOverridesJSON",
-            "getLocalParaOverridesJSON",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextRange", m)),
-    );
+    range.extend(lists::members(l));
+    range.extend(["kerning", "getLocalCharOverridesJSON", "getLocalParaOverridesJSON"].into_iter().map(|m| super::later(l, "TextRange", m)));
     let part = |name: &'static str| {
-        class(
-            name,
-            None,
-            named(vec![
-                ("typename", get(l, part_typename), typed("string")),
-                ("length", get(l, part_length), typed("number")),
-                ("parent", get(l, part_parent), typed("TextRange")),
-                ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
-                ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
-            ]),
-            Some(function(l, part_at)),
-        )
+        let members = named(vec![
+            ("typename", get(l, part_typename), typed("string")),
+            ("length", get(l, part_length), typed("number")),
+            ("parent", get(l, part_parent), typed("TextRange")),
+            ("index", method(l, part_index), returns("TextRange", &[("itemKey", "*")])),
+            ("add", method(l, part_add_after), returns("TextRange", &[("contents", "string"), ("relativeObject", "TextRange")])),
+            ("addBefore", method(l, part_add_before), returns("TextRange", &[("contents", "string")])),
+            ("removeAll", method(l, part_remove_all), returns("undefined", &[])),
+        ]);
+        class(name, None, members, Some(function(l, part_at)))
     };
     let mut chars = named(vec![("typename", get(l, char_attrs_typename), typed("string"))]);
     chars.extend(attr_members(l));
@@ -1973,7 +2065,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ),
                 ("removeAll", method(l, frames_remove_all), returns("undefined", &[])),
             ]),
-            Some(function(l, frames_at)),
+            Some(function(l, frames_key)),
         ),
         class(
             "TextFonts",
@@ -1985,7 +2077,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
                 ("index", method(l, fonts_index), returns("number", &[("itemKey", "*")])),
                 ("getByName", method(l, fonts_by_name), returns("TextFont", &[("name", "string")])),
             ]),
-            Some(function(l, fonts_at)),
+            Some(function(l, fonts_key)),
         ),
         class(
             "TextFont",
@@ -2000,6 +2092,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             None,
         ),
     ];
+    out.extend(lists::classes(l));
     out.extend(styles::classes(l));
     out.extend(stories);
     out
@@ -2011,16 +2104,16 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Weak;
 
-    use super::{Index, Log, MAX_EDITS, touched};
+    use super::{How, Index, Log, MAX_EDITS, touched};
 
     #[test]
     fn the_edit_log_keeps_the_last_edits_and_drops_only_older_ones() {
         let mut l = Log { doc: Weak::new(), reverts: 0, index: Rc::new(Index::new(String::new())), stamp: 0, floor: 0, edits: VecDeque::new() };
         for _ in 0..MAX_EDITS {
-            l.push(0, 0, 1);
+            l.push(0, 0, 1, How::Replaced);
         }
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 0));
-        l.push(0, 0, 1);
+        l.push(0, 0, 1, How::Replaced);
         // Only the first edit is dropped: a range made after it still moves through every later edit.
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 1));
         assert_eq!(l.edits.front().map(|x| x.stamp), Some(2));

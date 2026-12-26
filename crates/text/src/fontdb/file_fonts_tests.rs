@@ -124,6 +124,45 @@ fn only_fonts_referenced_by_active_runs_consume_allowance() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn a_document_folder_face_does_not_override_an_embedded_face() {
+    let family = "Embedded Folder Precedence Fixture";
+    let db = FontDb::with_font_dirs(vec![]);
+    let dir = std::env::temp_dir().join(format!("vc-file-font-{}-document-precedence", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Folder.ttf");
+    std::fs::write(&path, family_blob(family, 800.0).bytes.as_slice()).unwrap();
+    assert!(db.use_document_fonts(1, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (folder, matched) = db.resolve(family, "Regular").unwrap();
+    assert_eq!(matched, FontMatch::Exact);
+    assert!(db.is_document_face(folder.id()));
+
+    let mut t = TextObject::point(Point::ZERO, "x", CharStyle { font_family: family.into(), ..Default::default() });
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "carried".into() }], "x")));
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert("carried".into(), family_blob(family, 200.0));
+    doc.layers.push(Arc::new(Node::new(NodeId(100), NodeKind::Text(Box::new(t)))));
+    assert!(db.bind_document_file_fonts(&mut doc).is_empty());
+
+    let drawn = layout(&db, first_text(&doc)).glyphs[0].font_id;
+    assert!(db.is_file_font(drawn));
+    assert_eq!(db.unavailable_fonts(&doc).carried, [family]);
+
+    let mut missing = doc.clone();
+    missing.images.clear();
+    let warnings = db.bind_document_file_fonts(&mut missing);
+    assert!(warnings.iter().any(|w| w.contains(family) && w.contains("substitute")));
+
+    assert_eq!(db.add_font(family_blob(family, 500.0).bytes.to_vec()), 1);
+    assert!(db.bind_document_file_fonts(&mut missing).is_empty());
+    let drawn = layout(&db, first_text(&doc)).glyphs[0].font_id;
+    assert_eq!(drawn, db.resolve(family, "Regular").unwrap().0.id());
+    assert_ne!(drawn, folder.id());
+    assert!(db.unavailable_fonts(&doc).carried.is_empty());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn removing_an_installed_exact_face_uses_the_owned_snapshot_fallback() {
     let dir = std::env::temp_dir().join(format!("vc-file-font-{}-installed-fallback", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -302,4 +341,20 @@ fn a_font_a_document_carries_runs_no_instructions() {
     let carried = db.keep_file_font(&ImageBlob::new(FILE_FONT_MIME, bytes)).unwrap();
     let width = |face: &FontFace| db.outline(face, 2).bounding_box().width();
     assert_eq!([width(&installed), width(&carried)], [400.0, 100.0]);
+}
+
+/// A font next to a document comes with it too, so its instructions do not run either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_font_next_to_a_document_runs_no_instructions() {
+    let dir = std::env::temp_dir().join(format!("vc-file-font-{}-document-instructions", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Instructed.ttf");
+    std::fs::write(&path, instructed_font()).unwrap();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.use_document_fonts(1, db.read_unloaded_file(&path, u64::MAX).faces));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (face, _) = db.resolve("DFKai-SB", "Regular").unwrap();
+    assert!(db.is_document_face(face.id()));
+    assert_eq!(db.outline(&face, 2).bounding_box().width(), 100.0);
 }
