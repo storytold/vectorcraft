@@ -1901,6 +1901,30 @@ impl Features {
             .unwrap_or_default()
     }
 
+    /// These features without the weight families that have a master outside `drawn`. Such a base glyph is measured alone.
+    pub(crate) fn without_undrawn_masters(&self, drawn: &str) -> Result<Self, String> {
+        let mut features = self.clone();
+        let families = self.parse_metric_masters(true)?;
+        let undrawn: BTreeSet<char> =
+            families.into_iter().filter(|(_, masters)| masters.iter().any(|ch| !drawn.contains(*ch))).map(|(base, _)| base).collect();
+        if undrawn.is_empty() {
+            return Ok(features);
+        }
+        let kept = |text: &str| -> Result<String, String> {
+            let rules = parse_rules(text, true)?.into_iter().filter(|(base, _)| one_char(base).is_none_or(|ch| !undrawn.contains(&ch)));
+            Ok(rules.map(|(base, master)| format!("{base}={master}")).collect::<Vec<_>>().join(", "))
+        };
+        features.weight_masters = kept(&self.weight_masters)?;
+        features.intermediate_masters.clear();
+        for (&weight, text) in &self.intermediate_masters {
+            let text = kept(text)?;
+            if !text.is_empty() {
+                features.intermediate_masters.insert(weight, text);
+            }
+        }
+        Ok(features)
+    }
+
     pub(crate) fn metric_contour_glyphs(&self, allow_incomplete: bool) -> Result<std::collections::BTreeSet<char>, String> {
         let mut preserved: std::collections::BTreeSet<_> = self.glyph_metrics.keys().copied().collect();
         for (base, masters) in self.parse_metric_masters(allow_incomplete)? {
