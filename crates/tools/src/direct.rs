@@ -323,8 +323,8 @@ fn snapped(d: Vec2, unsnapped: Vec2, shift: bool, guides: &[Overlay]) -> bool {
 struct HoverPoint {
     /// The object that owns the point.
     owner: NodeId,
-    /// Whether the owner was selected when the point was picked.
-    owner_selected: bool,
+    /// What the owner was selected with when the point was picked ([`selected_with`]).
+    selected_with: Option<NodeId>,
     /// The position of the marked point.
     point: Point,
     /// The pointer position in document coordinates.
@@ -813,11 +813,10 @@ impl<'a, 'd> Masks<'a, 'd> {
         if self.lifted {
             return None;
         }
-        let (doc, sel) = (self.cx.doc, self.cx.selection);
+        let doc = self.cx.doc;
         let chain = doc.ancestry(id)?;
-        let picked = |id: &NodeId| sel.contains(*id) || sel.anchors.contains_key(id) || sel.segments.contains_key(id);
         let inside = self.cx.isolation.and_then(|scope| chain.iter().position(|id| *id == scope)).map_or(0, |i| i + 1);
-        let first = chain.iter().rposition(picked).unwrap_or(0).max(inside);
+        let first = innermost_picked(self.cx, &chain).unwrap_or(0).max(inside);
         let counted = chain.get(first..)?;
         let key = counted.windows(2).rev().find_map(|pair| clipping_child(doc, pair))?;
         if let Some(masks) = self.prepared.borrow().get(&key) {
@@ -834,6 +833,28 @@ impl<'a, 'd> Masks<'a, 'd> {
         let masks = OnceCell::new();
         move |a| masks.get_or_init(|| self.around(id)).as_ref().is_none_or(|masks| masks.contains_inclusive(a))
     }
+}
+
+/// Where in `chain`, an object's ancestry down to itself, the innermost selected object is.
+fn innermost_picked(cx: &ToolContext, chain: &[NodeId]) -> Option<usize> {
+    let sel = cx.selection;
+    chain.iter().rposition(|id| sel.contains(*id) || sel.anchors.contains_key(id) || sel.segments.contains_key(id))
+}
+
+/// The selected object that object `id` is selected with: itself, else the innermost selected
+/// container around it.
+fn selected_with(cx: &ToolContext, id: NodeId) -> Option<NodeId> {
+    let chain = cx.doc.ancestry(id)?;
+    chain.get(innermost_picked(cx, &chain)?).copied()
+}
+
+/// Whether a clipping mask around object `id` counts ([`Masks`]) with the object selected with
+/// `now` that did not with `before` ([`selected_with`]). It reads no mask's shape.
+fn masks_return(cx: &ToolContext, id: NodeId, before: Option<NodeId>, now: Option<NodeId>) -> bool {
+    let chain = cx.doc.ancestry(id).unwrap_or_default();
+    let at = |picked: Option<NodeId>| chain.iter().position(|id| Some(*id) == picked).unwrap_or(0);
+    let lifted = chain.get(at(now)..=at(before)).unwrap_or_default();
+    !cx.outline && lifted.windows(2).filter_map(|pair| clipping_child(cx.doc, pair)).any(|(_, own)| !own)
 }
 
 /// Where a line's end anchor `grab`bed for a drag leaves from, when it is one: the only anchor
@@ -2300,7 +2321,7 @@ impl DirectSelectionTool {
         } else {
             self.hovered_point(cx, p, mods).map(|(owner, point)| HoverPoint {
                 owner,
-                owner_selected: cx.selection.contains(owner),
+                selected_with: selected_with(cx, owner),
                 point,
                 pointer: p,
                 screen: cx.screen,
@@ -2330,12 +2351,17 @@ impl DirectSelectionTool {
     }
 
     /// The mark to show now: none once the view or whether its owner is selected differs from when
-    /// the point was picked. A visible Plane Switching Widget takes priority at the cached pointer
+    /// the point was picked, or once another selected container makes more clipping masks count
+    /// ([`masks_return`]). A visible Plane Switching Widget takes priority at the cached pointer
     /// position, even if it appears after the pointer comes to rest.
     fn hover_mark(&self, cx: &ToolContext) -> Option<(NodeId, Point)> {
         let hover = self.hover.filter(|h| h.screen == cx.screen && cx.highlight_anchors && matches!(self.state, State::Idle))?;
-        if cx.selection.contains(hover.owner) != hover.owner_selected {
-            return None;
+        let picked = selected_with(cx, hover.owner);
+        if picked != hover.selected_with {
+            let itself = Some(hover.owner);
+            if picked == itself || hover.selected_with == itself || masks_return(cx, hover.owner, hover.selected_with, picked) {
+                return None;
+            }
         }
         if self.over_focused_spine_handle(cx, hover.pointer) {
             return None;

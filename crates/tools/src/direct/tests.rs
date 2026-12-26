@@ -339,7 +339,7 @@ fn hidden_anchors_are_picked_where_the_masked_art_is_edited_or_shown_whole() {
 #[test]
 fn a_selected_group_inside_a_mask_offers_its_hidden_anchors() {
     use vectorcraft_doc::{Appearance, Node};
-    let (mut d, g, _, inner) = doc_with_masked_square();
+    let (mut d, g, clip, inner) = doc_with_masked_square();
     let path = d.alloc_id();
     let square = craft_geom::shapes::rectangle(Rect::new(350.0, 350.0, 550.0, 550.0));
     *d.node_mut(inner).unwrap() = Node::group(inner, vec![std::sync::Arc::new(Node::path(path, square, Appearance::default_art()))]);
@@ -350,6 +350,22 @@ fn a_selected_group_inside_a_mask_offers_its_hidden_anchors() {
         s.add(id);
         let c = cx(&d, &s, &p);
         assert_eq!(hit_anchor(&c, corner, c.point_tol()), found);
+    }
+    // The mark on the hidden corner goes when the selection that showed it does, without a move.
+    let (mut group, mut around, mut both) = (Selection::default(), Selection::default(), Selection::default());
+    group.add(inner);
+    around.add(g);
+    both.set([g, inner]);
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&cx(&d, &group, &p), &PointerEvent::new(PointerKind::Move, corner.x, corner.y));
+    for (s, mark) in [(&group, Some((path, corner))), (&both, Some((path, corner))), (&around, None), (&Selection::default(), None)] {
+        assert_eq!(tool.hover_mark(&cx(&d, s, &p)), mark, "with {:?} selected", s.objects);
+    }
+    // The mark on the clipping path's own corner, which always shows, stays when the group is selected.
+    let (none, own) = (Selection::default(), Point::new(400.0, 400.0));
+    tool.pointer(&cx(&d, &none, &p), &PointerEvent::new(PointerKind::Move, own.x, own.y));
+    for s in [&none, &around] {
+        assert_eq!(tool.hover_mark(&cx(&d, s, &p)), Some((clip, own)), "with {:?} selected", s.objects);
     }
 }
 
