@@ -21,6 +21,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect};
@@ -1193,12 +1194,12 @@ impl CountedArt {
     }
 }
 
-/// The [`RefusedShape`]s of one evaluation with `doc`, by their id and how many objects they hold.
+/// The [`RefusedShape`]s of one evaluation with `doc`, by their [`refused_key`].
 pub(crate) struct RefusedShapes {
     doc: Option<*const Document>,
     /// Is art being drawn now ([`RefusedScope::enter_drawing`])?
     drawing: bool,
-    shapes: HashMap<(NodeId, usize), Vec<RefusedShape>>,
+    shapes: HashMap<RefusedKey, Vec<RefusedShape>>,
 }
 
 thread_local! {
@@ -1261,9 +1262,30 @@ impl Drop for RefusedScope {
     }
 }
 
-/// The key of `n` in [`RefusedShapes`].
-fn refused_key(n: &Node) -> (NodeId, usize) {
-    (n.id, n.children().into_iter().flatten().map(|c| c.count()).sum())
+/// The key of a shape in [`RefusedShapes`]: its id, how many objects it holds and a hash of where they lie.
+/// The hash tells apart the placements of a symbol, whose art keeps its ids.
+type RefusedKey = (NodeId, usize, u64);
+
+/// The key of `n` in [`RefusedShapes`]. Shapes with the same members have the same one.
+fn refused_key(n: &Node) -> RefusedKey {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    // Adding zero makes -0 the 0 that it equals.
+    let mut place = |at: &[f64]| at.iter().for_each(|v| hash.write_u64((v + 0.0).to_bits()));
+    let mut objects = 0;
+    n.walk(&mut |c| {
+        objects += 1;
+        match &c.kind {
+            NodeKind::SymbolInstance { xf, .. } => place(&xf.as_coeffs()),
+            NodeKind::Text(t) => place(&t.xf.as_coeffs()),
+            _ => {
+                let anchors = c.path_data().and_then(|path| path.subpaths.first()).map(|s| (s.anchors.first(), s.anchors.last()));
+                if let Some((Some(first), Some(last))) = anchors {
+                    place(&[first.p.x, first.p.y, last.p.x, last.p.y]);
+                }
+            }
+        }
+    });
+    (n.id, objects, hash.finish())
 }
 
 /// Did the evaluation that is running find `n`, with the same members, past the budget already: its area

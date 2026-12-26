@@ -7197,6 +7197,29 @@ fn a_shape_past_the_limits_is_gathered_again_when_its_members_have_other_3d_art(
     assert!(keeping_three_d_members(|| three_d::with_three_d_room(0, || refused(&kept))), "the room does not matter there");
 }
 
+/// The art of a symbol keeps its ids wherever it is placed, so the answers for its placements are kept
+/// apart by where they lie, and looking one up does not go through those of all the others.
+#[test]
+fn answers_for_the_placements_of_a_shape_past_the_limits_are_kept_apart() {
+    let nodes = SymbolNodes::default();
+    let _scope = RefusedScope::enter(None);
+    let paths = |i: i32| Node::group(NodeId(2), vec![sq(1, f64::from(i) * 20.0, Color::BLACK)]);
+    let instances = |i: i32| {
+        let xf = craft_geom::Affine::rotate(f64::from(i) * 0.1);
+        Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "s".into(), xf })
+    };
+    let mut placements: Vec<Node> = (0..50).flat_map(|i| [paths(i), instances(i)]).map(|n| compound_of(10, vec![Arc::new(n)])).collect();
+    for n in &placements {
+        assert!(!refused_before(n, None, true, &nodes));
+        note_refused(n, PastBudget::Area, true, &nodes, CountedArt::now(&nodes));
+    }
+    // The first square starts at 0, which is the same place as -0.
+    placements.push(compound_of(10, vec![Arc::new(Node::group(NodeId(2), vec![sq(1, -0.0, Color::BLACK)]))]));
+    assert!(placements.iter().all(|n| refused_before(n, None, true, &nodes)));
+    let most = REFUSED.with_borrow(|refused| refused.as_ref().and_then(|r| r.shapes.values().map(Vec::len).max()));
+    assert_eq!(most, Some(1));
+}
+
 /// A compound shape whose symbol art passes a caller's room is combined where another caller has more
 /// room, also in the evaluation that found it past the smaller one.
 #[test]
