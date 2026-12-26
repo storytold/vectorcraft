@@ -41,9 +41,9 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    CATEGORIES, Edges, LEGEND, Line, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, columns_per_series,
-    default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat, framed_by, masked,
-    members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
+    CATEGORIES, Edges, LEGEND, Line, NEAR_DEFAULT, PerKind, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, band_outline, cmyk_default,
+    columns_per_series, default_strokes, drawn_line_style, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, flat,
+    framed_by, masked, members, one_stroke, pie_layout, series_overprint, square, stroke_shows,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -985,13 +985,15 @@ struct Drawn {
 /// and marks have the strokes the graph draws by default ([`default_strokes`], [`drawn_line_style`]), and a
 /// series with a band and no stroke on its other paths, keep no stroke at all: the graph draws their lines
 /// in its own color and 1 pt wide, and their marks without a stroke, unless [`keep_empty_lines`] keeps the
-/// line of a series of marks alone empty. A series drawn with a graph design (`design`) has a group for
+/// line of a series of marks alone empty. In a CMYK document's file the marks of the former keep no fill
+/// either when it is the CMYK equivalent of the default color ([`cmyk_default`]).
+/// A series drawn with a graph design (`design`) has a group for
 /// each copy of it, which gives no paint, beside its lines and bands or its [`flat`] columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the strokes differ otherwise, a band has
 /// another outline or line style, such a series has another mark, the group, its own appearance or a member is
 /// drawn otherwise than [`as_drawn`], or a series a customization paints (`painted`) has a stroke that isn't as
-/// [`drawn_line_style`] says or copies of a design.
-fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn) -> Option<Vec<SeriesPaint>> {
+/// [`drawn_line_style`] says or copies of a design. `cmyk`: the file says it is a CMYK document's.
+fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) -> Drawn, cmyk: bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
         let Some(series) = tags.get(&group.id).and_then(|i| usize::try_from(*i).ok()) else { continue };
@@ -1013,7 +1015,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
             (as_drawn(p) && (!painted || drawn_line_style(p))).then_some(())?;
             let filled = shown(p, true).ok()?;
             let outline = shown(p, false).ok()?;
-            if bands && filled.is_some() && band_outline(outline.as_ref()) {
+            if bands && filled.is_some() && band_outline(outline.as_ref(), cmyk) {
                 // A band, or a mark outlined as one: the graph keeps no stroke for a series that draws bands, and
                 // draws their outline again with its own caps and joins and without dashes.
                 drawn_line_style(p).then_some(())?;
@@ -1034,7 +1036,12 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         (line || fills.len() == paths.len()).then_some(())?;
         slot.fill = fill;
         // Marks alone without a stroke have the graph's own strokes too.
-        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks) {
+        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks, cmyk.then_some(NEAR_DEFAULT)) {
+            // Marks in the CMYK equivalent of the default color stay the color of the lines when the graph
+            // draws both again.
+            if cmyk && slot.fill.as_ref().is_some_and(|fill| cmyk_default(series, fill, NEAR_DEFAULT)) {
+                slot.fill = None;
+            }
             continue;
         }
         (slot.stroke, slot.stroke_width, slot.stroke_style) = match one_stroke(&lines, &marks)? {
@@ -1239,7 +1246,7 @@ impl<'a> Reader<'a> {
                 let painted = live.as_ref().is_some_and(|r| r.painted.get(s).is_some());
                 Drawn { line, bands: line && spec.filled_lines, design: draws_design(&spec, s), painted }
             };
-            let Some(paints) = series_paints(art, &tags, &drawn) else { return false };
+            let Some(paints) = series_paints(art, &tags, &drawn, self.cmyk_header) else { return false };
             spec.series_paints = paints;
             keep_empty_lines(&mut spec, art, &tags);
             spec.placed = Some(placed);
@@ -1399,9 +1406,23 @@ mod tests {
         vectorcraft_doc::default_series_color(i, ColorMode::Rgb)
     }
 
-    /// The paints of the series of a graph without graph designs.
+    /// The paints of the series of a graph without graph designs, in a file that doesn't say it is a CMYK
+    /// document's.
     fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool) -> Option<Vec<SeriesPaint>> {
-        super::series_paints(art, tags, &|_| Drawn { line, bands, ..Drawn::default() })
+        super::series_paints(art, tags, &|_| Drawn { line, bands, ..Drawn::default() }, false)
+    }
+
+    /// Only in a CMYK document's file is a mark outlined in a thin rich black a band, whose outline is
+    /// not the series' stroke.
+    #[test]
+    fn a_thin_rich_black_outline_is_a_bands_in_cmyk_documents_alone() {
+        let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let rich = Paint::solid(Color::cmyk(0.75, 0.68, 0.67, 0.9));
+        let marks = art(Appearance::basic(red, rich.clone(), FILLED_LINE_OUTLINE_WIDTH), |_| {});
+        let tags = HashMap::from([(NodeId(2), 0)]);
+        let bands = |_: usize| Drawn { line: true, bands: true, ..Drawn::default() };
+        let stroke = |cmyk: bool| super::series_paints(&marks, &tags, &bands, cmyk).expect("one mark")[0].stroke.clone();
+        assert_eq!((stroke(true), stroke(false)), (None, Some(rich)));
     }
 
     /// A graph's art: one series group (id 2) holding one mark painted `ap`, the group changed by
