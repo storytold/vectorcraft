@@ -179,6 +179,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardsPanelSelectsTool",
         "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
     ),
+    ("actionStudioAutoRecord", "Starts Action Studio recording automatically when VectorCraft opens; off, recording starts paused."),
     // Type
     (
         "typeSizeIncrement",
