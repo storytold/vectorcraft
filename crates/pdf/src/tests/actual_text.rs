@@ -426,8 +426,13 @@ pub(super) fn custom_pdf(content: &str, font: &[u8], resources: &str, extra: &[V
 }
 
 pub(super) fn custom_pdf_pages(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>], pages: usize) -> Vec<u8> {
+    custom_pdf_catalog(content, font, resources, extra, pages, "")
+}
+
+/// [`custom_pdf_pages`] with `catalog` among the entries of its catalog.
+pub(super) fn custom_pdf_catalog(content: &str, font: &[u8], resources: &str, extra: &[Vec<u8>], pages: usize, catalog: &str) -> Vec<u8> {
     let mut objects = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
         font.to_vec(),
         format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Font << /F 3 0 R >> {resources} >> /Contents 5 0 R >>")

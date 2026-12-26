@@ -257,6 +257,25 @@ impl Ocgs {
         }
     }
 
+    /// Returns the IDs added from `start` onward in list order.
+    pub(crate) fn added_ids(&self, start: usize) -> Vec<ObjectIdentifier> {
+        if start >= self.list.len() {
+            return Vec::new();
+        }
+        let mut added: Vec<_> = self.index.iter().filter_map(|(&id, &index)| (index >= start).then_some((index, id))).collect();
+        added.sort_unstable_by_key(|&(index, _)| index);
+        added.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Notes groups from `pdf` in the given order.
+    pub(crate) fn note_ids(&mut self, pdf: &Pdf, ids: &[ObjectIdentifier]) {
+        let xref = pdf.xref();
+        for &id in ids {
+            let dict = xref.get::<Dict<'_>>(id).unwrap_or_default();
+            self.note(id, &dict);
+        }
+    }
+
     fn layer_visible(&self, mut group: Option<usize>) -> bool {
         for _ in 0..=MAX_NESTING {
             let Some(layer) = group.and_then(|index| self.list.get(index)) else { return true };

@@ -11,7 +11,8 @@ use vectorcraft_doc::{Document, NodeKind, TextObject};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{matra_font, source_sans_gid};
 
-use crate::tests::actual_text::{custom_pdf_pages, stream};
+use crate::import::VISIBILITY_READS;
+use crate::tests::actual_text::{custom_pdf_catalog, stream};
 use crate::tests::live_text::{renamed, texts};
 use crate::*;
 
@@ -48,6 +49,11 @@ fn page_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>
 }
 
 fn pages_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>, pages: usize) -> Vec<u8> {
+    pages_with_catalog(lines, art, resources, extra, pages, "")
+}
+
+/// [`pages_with_art`] with `catalog` among the entries of the file's catalog.
+pub(super) fn pages_with_catalog(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>, pages: usize, catalog: &str) -> Vec<u8> {
     let program = renamed(&matra_font().expect("the test font builds"), &[("Matratest", "Carrytest")]);
     let utf16 = |text: &str| text.encode_utf16().map(|unit| format!("{unit:04X}")).collect::<String>();
     let rows: Vec<String> = GLYPHS.iter().map(|&(letter, text)| format!("<{:04X}> <{}>", gid(letter), utf16(text))).collect();
@@ -70,7 +76,7 @@ fn pages_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>
     let program = stream(&format!("/Length1 {}", program.len()), &program);
     let mut objects = vec![descendant.into_bytes(), descriptor.into(), program, stream("", map.as_bytes())];
     objects.extend(extra);
-    custom_pdf_pages(&content, font, resources, &objects, pages)
+    custom_pdf_catalog(&content, font, resources, &objects, pages, catalog)
 }
 
 /// `bytes` opened with its text as type, and how many times its pages were read.
@@ -248,43 +254,86 @@ fn repeated_forms_leave_the_line_outlined_when_a_second_scan_exceeds_the_allowan
     assert_eq!(outlined(&report.document), 1);
 }
 
-/// Progress covers both readings and cancellation stops either one at its page boundary.
+/// A file with a hidden layer looks through its pages for art that a copy with every layer on would
+/// show wrongly. It does so once, though the pages are read twice, and the layer's art still opens on
+/// its own hidden layer.
 #[test]
-fn progress_covers_both_readings_of_the_pages() {
+fn the_pages_are_searched_for_hidden_layers_once_for_both_readings() {
+    let group = b"<< /Type /OCG /Name (Hidden) >>".to_vec();
+    let art = "/OC /G BDC 0 0 1 rg 100 100 50 50 re f EMC";
+    let catalog = "/OCProperties << /OCGs [10 0 R] /D << /Order [10 0 R] /OFF [10 0 R] >> >>";
+    let bytes = pages_with_catalog(&["aa"], art, "/Properties << /G 10 0 R >>", vec![group], 2, catalog);
+    let (imports, searched) = (imports_of(&bytes), VISIBILITY_READS.get());
+    // On this thread, whose count it is.
+    let report = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(imports_of(&bytes) - imports, 2);
+    assert_eq!(VISIBILITY_READS.get() - searched, 2, "one search of each of the two pages");
+    let lines = texts(&report.document);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_draws(&lines[0], "\u{0915}\u{0915}", "aa");
+    let hidden: Vec<_> = report.document.layers.iter().filter(|l| l.name.as_deref() == Some("Hidden")).collect();
+    assert_eq!(hidden.len(), 1, "{:?}", report.warnings);
+    assert!(!hidden[0].visible);
+    assert_eq!(hidden[0].children().map(|c| c.len()), Some(2), "a square of each page");
+}
+
+/// A page step: its count, its total, and whether it is of the second reading.
+type Step = (u64, u64, bool);
+
+/// The page steps of an import of `bytes` while the step at index `stop` cancels the import, and how
+/// many times the pages were read.
+fn page_steps(bytes: &[u8], stop: Option<usize>) -> (Result<ImportReport, PdfError>, Vec<Step>, usize) {
     use std::cell::RefCell;
     use std::rc::Rc;
     use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
 
+    let token = CancelToken::new();
+    let seen = Rc::new(RefCell::new(vec![]));
+    let sink: ProgressSink = {
+        let (seen, token) = (seen.clone(), token.clone());
+        Rc::new(move |done, total, what| {
+            assert!(what == PAGE_STEP || what == PAGE_AGAIN_STEP, "{what}");
+            seen.borrow_mut().push((done, total, what == PAGE_AGAIN_STEP));
+            if Some(seen.borrow().len() - 1) == stop {
+                token.cancel();
+            }
+        })
+    };
+    let before = imports_of(bytes);
+    let opts = ImportOptions { text_as: TextAs::Text, ..Default::default() };
+    let result = cancel::scope(&token, Some(sink), || import_with_report(bytes, &opts));
+    let seen = seen.borrow().clone();
+    (result, seen, imports_of(bytes) - before)
+}
+
+/// The steps of the second reading go on from the last page of the first one, in their count and in
+/// their share of the total, and count its pages. Cancel at any step of either reading stops there.
+#[test]
+fn progress_moves_through_both_readings_of_the_pages() {
     let bytes = pages_with_art(&["aa"], "", "", vec![], 3);
-    for stop in [None, Some(1), Some(4)] {
-        let token = CancelToken::new();
-        let seen = Rc::new(RefCell::new(vec![]));
-        let sink: ProgressSink = {
-            let (seen, token) = (seen.clone(), token.clone());
-            Rc::new(move |done, total, what| {
-                assert_eq!(what, PAGE_STEP);
-                seen.borrow_mut().push((done, total));
-                if Some(seen.borrow().len() - 1) == stop {
-                    token.cancel();
-                }
-            })
-        };
-        let before = imports_of(&bytes);
-        let opts = ImportOptions { text_as: TextAs::Text, ..Default::default() };
-        let result = cancel::scope(&token, Some(sink), || import_with_report(&bytes, &opts));
-        let seen = seen.borrow();
-        assert!(seen.iter().all(|&(_, total)| total == 3), "{seen:?}");
-        assert!(seen.windows(2).all(|w| w[0].0 * w[1].1 <= w[1].0 * w[0].1), "{seen:?}");
-        if let Some(stop) = stop {
-            assert_eq!(result.unwrap_err(), PdfError::Cancelled);
-            assert_eq!(seen.len(), stop + 1);
-            assert_eq!(seen.last(), Some(&(if stop < 3 { stop as u64 } else { 2 }, 3)));
-            assert_eq!(imports_of(&bytes) - before, if stop < 3 { 1 } else { 2 });
-        } else {
-            assert_eq!(result.unwrap().document.artboards.len(), 3);
-            assert_eq!(imports_of(&bytes) - before, 2);
-            assert_eq!(seen.last(), Some(&(3, 3)));
-            assert!(seen[..seen.len() - 1].iter().all(|&(done, total)| done < total));
-        }
+    let every = [(0, 3, false), (1, 3, false), (2, 3, false), (6, 9, true), (7, 9, true), (8, 9, true), (9, 9, true)];
+    let (result, seen, readings) = page_steps(&bytes, None);
+    assert_eq!(result.unwrap().document.artboards.len(), 3);
+    assert_eq!(seen, every);
+    assert_eq!(readings, 2);
+    let again: Vec<_> = seen.iter().filter(|s| s.2).map(|&(done, total, _)| pages_read_again(done, total)).collect();
+    assert_eq!(again, [(0, 3), (1, 3), (2, 3), (3, 3)]);
+    for stop in 0..every.len() {
+        let (result, seen, readings) = page_steps(&bytes, Some(stop));
+        assert_eq!(result.unwrap_err(), PdfError::Cancelled, "step {stop}");
+        assert_eq!(seen, every[..=stop], "step {stop}");
+        assert_eq!(readings, if stop < 3 { 1 } else { 2 }, "step {stop}");
     }
+}
+
+/// Pages that are read once count to the last page, and a file of one page reports no steps in
+/// either reading.
+#[test]
+fn pages_read_once_and_a_single_page_report_no_second_reading() {
+    let (result, seen, readings) = page_steps(&pages_with_art(&["aai"], "", "", vec![], 3), None);
+    assert_eq!(result.unwrap().document.artboards.len(), 3);
+    assert_eq!((seen, readings), (vec![(0, 3, false), (1, 3, false), (2, 3, false), (3, 3, false)], 1));
+    let (result, seen, readings) = page_steps(&page(&["aa"]), None);
+    assert_eq!(result.unwrap().document.artboards.len(), 1);
+    assert_eq!((seen, readings), (vec![], 2));
 }

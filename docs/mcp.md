@@ -1719,7 +1719,9 @@ while a long call runs (#2165, #2171, #2172):
   In headless mode, `document.open`, `file.open` and `open_file` imports of several PDF pages as
   art or linked pages start at 0, report the number of pages read between pages, and finish at
   the number selected. The progress notifications use `"pdf page"` as the message and the number
-  selected as `total`. A one-page import reports no page steps.
+  selected as `total`. A PDF whose pages are read twice, to open type in its own fonts, goes on after
+  the last page with `"pdf page, second reading"`: after `i` of `n` pages, `progress` is
+  `n × (n − 1) + i` and `total` is `n × n`. A one-page import reports no page steps.
 - **A busy engine.** `ping`, `tools/list`, `resources/list`, `resources/templates/list`,
   `prompts/list` and `prompts/get` need no engine and are answered at once, whatever is running.
   Anything else that arrives while a call has already run for two seconds is not queued behind it:

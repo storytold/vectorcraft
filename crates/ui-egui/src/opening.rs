@@ -8,15 +8,16 @@
 //! it was decoded is decoded again there when the working CMYK space changed, and linked files whose
 //! inks did are read again. A file that takes longer than
 //! [`crate::export_progress::DELAY`] shows a progress window ([`shown`]): its name, a bar (for a PDF
-//! of several pages, the pages read and "Page n of N"; else a bar that moves while it is read),
-//! Cancel (also Esc, `file.cancelOpen`: the file doesn't open, and a PDF's import stops before its
-//! next page) and Continue in Background (`file.openInBackground`: it goes on, shown in the status
-//! bar). On wasm (no threads) and in unit tests it opens at once ([`available`]).
+//! of several pages, the pages read and "Page n of N", or "Second reading: page n of N" while they are
+//! read again; else a bar that moves while it is read), Cancel (also Esc, `file.cancelOpen`: the file
+//! doesn't open, and a PDF's import stops before its next page) and Continue in Background
+//! (`file.openInBackground`: it goes on, shown in the status bar). On wasm (no threads) and in unit
+//! tests it opens at once ([`available`]).
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
@@ -52,21 +53,43 @@ pub struct Pending {
 }
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
-/// reports as [`vectorcraft_pdf::PAGE_STEP`] steps. The other steps a read reports are not counted.
-/// It also tells while the read waits for the installed fonts.
+/// reports as [`vectorcraft_pdf::PAGE_STEP`] and [`vectorcraft_pdf::PAGE_AGAIN_STEP`] steps. The other
+/// steps a read reports are not counted. It also tells while the read waits for the installed fonts.
 #[derive(Debug, Default)]
 pub(crate) struct PageCount {
-    done: AtomicU64,
-    total: AtomicU64,
+    /// The last page step; `None` until an import of more than one page reports.
+    last: Mutex<Option<PageStep>>,
     /// The read waits for the installed fonts' first scan.
     fonts: Arc<AtomicBool>,
 }
 
+/// A page step as it was reported.
+#[derive(Clone, Copy, Debug)]
+struct PageStep {
+    done: u64,
+    total: u64,
+    /// The pages are read a second time ([`vectorcraft_pdf::PAGE_AGAIN_STEP`]).
+    again: bool,
+}
+
+impl PageStep {
+    /// How much of the import is done, 0 to 1.
+    fn fraction(self) -> f32 {
+        (self.done as f64 / self.total as f64) as f32
+    }
+
+    /// The line that tells which page is being read.
+    fn label(self) -> String {
+        let (done, pages) = if self.again { vectorcraft_pdf::pages_read_again(self.done, self.total) } else { (self.done, self.total) };
+        let template = if self.again { tl!("Second reading: page {n} of {total}") } else { tl!("Page {n} of {total}") };
+        crate::i18n::fmt(template, &[("n", &(done + 1).min(pages).to_string()), ("total", &pages.to_string())])
+    }
+}
+
 impl PageCount {
-    /// `(pages read, pages in all)`; `None` until an import of more than one page reports.
-    pub(crate) fn counts(&self) -> Option<(u64, u64)> {
-        let total = self.total.load(Ordering::Relaxed);
-        (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    /// The last page step reported; `None` until an import of more than one page reports.
+    fn step(&self) -> Option<PageStep> {
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How the reading thread's lookups treat the installed fonts' first scan: as this thread's do,
@@ -79,9 +102,9 @@ impl PageCount {
     fn sink(count: &Arc<Self>) -> ProgressSink {
         let count = Arc::clone(count);
         Rc::new(move |done, total, what| {
-            if what == vectorcraft_pdf::PAGE_STEP {
-                count.total.store(total, Ordering::Relaxed);
-                count.done.store(done, Ordering::Relaxed);
+            let again = what == vectorcraft_pdf::PAGE_AGAIN_STEP;
+            if total > 0 && (again || what == vectorcraft_pdf::PAGE_STEP) {
+                *count.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(PageStep { done: done.min(total), total, again });
             }
         })
     }
@@ -641,24 +664,16 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
     let waiting: Vec<_> = pending.chain(converting).collect();
     let &(label, started, read) = waiting.first()?;
-    let pages = read.and_then(|p| p.counts());
+    // A PDF of several pages counts them; any other file shows a moving bar.
+    let pages = read.and_then(|p| p.step());
     let fonts = read.is_some_and(|p| p.fonts.load(Ordering::Acquire));
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
-    // A PDF of several pages counts them; any other file shows a moving bar.
-    let (fraction, counts) = match pages {
-        Some((done, total)) => {
-            let n = (done + 1).min(total).to_string();
-            let counts = crate::i18n::fmt(tl!("Page {n} of {total}"), &[("n", &n), ("total", &total.to_string())]);
-            (Some(done as f32 / total as f32), Some(counts.to_string()))
-        }
-        None => (None, None),
-    };
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
         step: reading_step(fonts),
-        fraction,
-        counts,
+        fraction: pages.map(PageStep::fraction),
+        counts: pages.map(PageStep::label),
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),
         started,
         cancel: "file.cancelOpen",
