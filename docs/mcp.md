@@ -3686,8 +3686,13 @@ burasagari and Kurikaeshi Moji Shori are kept for each paragraph of type written
 the repeat character (`Tg`); type written as outlines has no paragraph settings. Type written as text also keeps each
 paragraph's word and letter spacing, Roman Hanging Punctuation, hyphenation (on or off, After First, Before Last and
 Hyphen Limit) and tab stops, and the language of its characters when it is US or UK English, French, German, Spanish,
-Dutch, Italian, Swedish, Norwegian, Finnish, Danish or Hungarian. `warnings` names what is left out of these: tab
-leaders, a decimal tab's own character, glyph scaling, single word justification, the other hyphenation options, other
+Dutch, Italian, Swedish, Norwegian, Finnish, Danish or Hungarian. Area type with Dynamic Text's Block on is written
+with the word spacing it is drawn with, its word gap, in place of its paragraphs' own desired word spacing, and
+`warnings` says that Dynamic Text is lost. A paragraph's tab stops are written sorted by position, one at each position
+and at most 1,024, from 0 to 100,000 pt. `warnings` names what is left out or changed: tab
+leaders, a decimal tab's own character, a second tab stop at one position, tab stops stored out of order, outside
+that range or past the first 1,024, a distance between default tab stops other than a half inch in a paragraph with a
+tab, glyph scaling, single word justification, the other hyphenation options, other
 languages and values out of range. Type with
 rotated characters (Character Rotation) is always written as
 outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is

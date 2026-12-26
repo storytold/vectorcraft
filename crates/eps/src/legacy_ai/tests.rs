@@ -3879,6 +3879,23 @@ fn paragraph_settings_that_do_not_fit_are_left_out_with_a_warning() {
         assert_eq!(save("ab", &p), (false, none.clone()), "{p:?}");
     }
 
+    // The default tab stops of a paragraph without a tab change nothing in type with a tab in another
+    // paragraph, also where the text is in several runs. Those of the paragraph with the tab do.
+    let interval = changed(&|p| p.default_tab_interval = Some(20.0));
+    for (texts, styles, want) in [
+        (["plain", "\nx\ty"], [interval.clone(), ParaStyle::default()], false),
+        (["plain\n", "x\ty"], [ParaStyle::default(), interval.clone()], true),
+        (["x\ty\n", "plain"], [ParaStyle::default(), interval.clone()], false),
+        (["x\ty", "\nplain"], [interval, ParaStyle::default()], true),
+    ] {
+        let out = write(&typed_in("Missingmincho", texts[0], |t| {
+            let style = t.runs[0].style.clone();
+            t.runs.push(vectorcraft_doc::TextRun::new(texts[1], style));
+            t.set_paragraph_styles(styles.to_vec());
+        }));
+        assert_eq!(out.warnings.iter().any(|w| w == TYPE_ATTRIBUTES), want, "{texts:?} {styles:?}");
+    }
+
     // After a paragraph with a value, one whose value is out of range has the default.
     let wide = |v: f64| changed(&|p| p.justification.letter_spacing = [v; 3]);
     let out = write(&typed_in("Missingmincho", "One\nTwo", |t| t.set_paragraph_styles(vec![wide(10.0), wide(600.0)])));

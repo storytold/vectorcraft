@@ -208,19 +208,28 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
 }
 
 /// Has a paragraph of type `t` attributes a text object can't hold: space after it, a list, a leading
-/// model, a setting [`para_settings`] leaves out, or, in type with tab characters, a distance between
+/// model, a setting [`para_settings`] leaves out, or, where it has a tab character, a distance between
 /// its default tab stops other than a half inch?
 fn lost_paragraph_attributes(t: &TextObject) -> bool {
-    let tabbed = t.runs.iter().any(|r| r.text.contains('\t'));
     // Each stored style once: every paragraph has `para` where there are none of their own.
     let styles = if t.paras.is_empty() { std::slice::from_ref(&t.para) } else { t.paras.as_slice() };
-    styles.iter().any(|p| {
-        p.space_after != 0.0
-            || p.list.is_some()
-            || p.leading_model != LeadingModel::default()
-            || para_settings(p).1
-            || (tabbed && p.tab_interval() != DEFAULT_TAB_INTERVAL)
-    })
+    styles.iter().any(|p| p.space_after != 0.0 || p.list.is_some() || p.leading_model != LeadingModel::default() || para_settings(p).1)
+        || lost_tab_interval(t)
+}
+
+/// Has a paragraph of type `t` with a tab character a distance between its default tab stops other
+/// than a half inch? In a paragraph without one the distance changes nothing.
+fn lost_tab_interval(t: &TextObject) -> bool {
+    let mut para = 0;
+    for run in &t.runs {
+        for (i, piece) in run.text.split('\n').enumerate() {
+            para += usize::from(i > 0);
+            if piece.contains('\t') && t.para_at(para).tab_interval() != DEFAULT_TAB_INTERVAL {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The settings of a paragraph whose operators last into later paragraphs and text objects, with the
