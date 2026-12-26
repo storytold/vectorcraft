@@ -933,11 +933,12 @@ fn drawn_bounds_of_live_objects_end_with_their_brush_art() {
 fn drawn_bounds_of_live_objects_keep_the_room_of_brush_art_they_do_not_measure() {
     // A copy counts twice, as a group and its line. One grid of 40 × 40 copies is below the limit of
     // 4,096 objects, and two of them or one of 46 × 46 copies are past it. The brush art starts at x 40,
-    // and at 70 in the grid moved by 30 pt.
+    // and at 70 in the grid moved by 30 pt. Past the limit the room is on top of the 5 pt a 1 pt stroke
+    // may reach with a miter limit of 10: 29 pt from the line at x 50.
     for (what, side, grids, moved, left) in [
         ("below the limit", 40, 1, false, 39.5..40.5),
-        ("two grids past the limit", 40, 2, false, 24.5..26.5),
-        ("a grid past the limit", 46, 1, false, 24.5..26.5),
+        ("two grids past the limit", 40, 2, false, 20.5..21.5),
+        ("a grid past the limit", 46, 1, false, 20.5..21.5),
         ("a moved grid past the limit", 65, 1, true, 20.0..60.0),
     ] {
         let mut d = nib_doc();
@@ -966,7 +967,8 @@ fn drawn_bounds_of_live_objects_keep_the_room_of_brush_art_they_do_not_measure()
 
 /// Two grids of 40 × 40 copies, each below the limit of 4,096 objects and together past it, measure the
 /// same with a new renderer and with one that keeps the bounds of either grid: the first one measured
-/// ends with its brush art, at x 40, and the second one keeps the room, whichever comes first.
+/// ends with its brush art, at x 40, and the second one keeps the room, whichever comes first: 24 pt
+/// and the 5 pt of the stroke's miter limit from the line at x 50.
 #[test]
 fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
     let mut d = nib_doc();
@@ -988,7 +990,7 @@ fn drawn_bounds_of_live_objects_do_not_depend_on_the_kept_ones() {
             }
             let left = measure(&order, &mut r);
             assert!((left[0] - 40.0).abs() < 0.5, "the first of {order:?} with {kept:?} kept: {left:?}");
-            assert!((left[1] - 25.5).abs() < 1.0, "the second of {order:?} with {kept:?} kept: {left:?}");
+            assert!((left[1] - 21.0).abs() < 0.5, "the second of {order:?} with {kept:?} kept: {left:?}");
         }
     }
 }

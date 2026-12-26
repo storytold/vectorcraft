@@ -1223,9 +1223,13 @@ fn the_strokes_of_a_line_of_spans_keep_the_order_they_overlap_in() {
     // Near enough for the boxes round the letters to overlap, though the slanted letters are apart.
     let blank = [span("Q", 20, "A"), in_a_span(" ", &show("H", 47, "V")), span("Q", 74, "A")].concat();
     let first = span("H", 20, "A") + &wider("O", 53);
-    // The boxes round letters this far apart overlap, though each `i` is clear of the `A` before it.
-    let boxes_touch: &[usize] = &[20, 53, 86];
-    let all_wider = [wider("Q", 20), wider("H", 53), wider("Q", 86)].concat();
+    // The boxes round letters an `A` apart overlap, though each `i` is clear of the `A` before it. How
+    // wide the `A` is depends on the installed font that stands in for Helvetica.
+    let a = TextObject::point(Point::ORIGIN, "A", CharStyle { font_family: "Helvetica".into(), size: 48.0, ..Default::default() });
+    let width: f64 = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &a).glyphs.iter().map(|g| g.advance).sum();
+    let step = width.ceil() as usize;
+    let boxes_touch: &[usize] = &[20, 20 + step, 20 + 2 * step];
+    let all_wider = ["Q", "H", "Q"].iter().zip(boxes_touch).map(|(state, x)| wider(state, *x)).collect::<String>();
     let cases: [(String, &[usize], Layers); _] = [
         (one(&["Q", "H", "Q"], touching), touching, vec![(1.0, vec![]), (QUARTER, vec![0]), (HALF, vec![1]), (QUARTER, vec![2])]),
         (spans(["Q", "H", "Q"]), apart, vec![(1.0, vec![]), (QUARTER, vec![0, 2]), (HALF, vec![1])]),

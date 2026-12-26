@@ -1692,10 +1692,14 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
 
 /// Clipping path `c` of a clip group, one level below it, baked with the geometry effects in it
 /// applied first as the canvas clips by it ([`crate::clip::clip_for_bake`]); the pieces it is then
-/// made of get ids of their own. A clip that depends on a distorted Repeater is charged once for all
-/// of this, as the applied clip can still hold the Repeater. `None` when nothing changes it or the
-/// Repeater allowance refuses it.
+/// made of get ids of their own. A clip with such effects that depends on a distorted Repeater is
+/// charged once for all of this, as the applied clip can still hold the Repeater. Without them each
+/// Repeater in it is charged for itself, so one that is refused leaves the others baked. `None` when
+/// nothing changes it or the Repeater allowance refuses it.
 fn bake_clip(d: &mut Document, c: &Node) -> Option<Node> {
+    if !crate::clip::clip_bakes_geometry(c) {
+        return one_deeper(|| bake_node(d, c));
+    }
     let mut bake = || {
         let Some(a) = crate::clip::clip_for_bake(c) else { return one_deeper(|| bake_node(d, c)) };
         let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);

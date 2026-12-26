@@ -1060,9 +1060,10 @@ mod tests {
     }
 
     /// The effects of a repeat, of a group around it and of an instance of it do not make its nine
-    /// copies, which count 18, in a budget of 17. The evaluation counts a refusal, and little comes out of
-    /// the budget: the copies would take most of it. The 19 objects of the repeat come out of a budget
-    /// that has room for them.
+    /// copies, which count 18, in a budget of 17: little comes out of the budget, and the copies would
+    /// take most of it. The evaluation of the effects counts a refusal, but not for the instance: its art
+    /// keeps the repeat live, and the budget refuses the copies when that is measured. The 19 objects of
+    /// the repeat come out of a budget that has room for them.
     #[test]
     fn effects_do_not_make_the_copies_of_a_repeat_past_the_budget() {
         let mut doc = dots_doc();
@@ -1079,7 +1080,8 @@ mod tests {
 
             let (left, refusals) = (Cell::new(17), vectorcraft_doc::live::generation_refusals());
             assert_eq!(made_brush_art_bounds(&symbols, &n, &left), None, "{what} past the budget");
-            assert!(vectorcraft_doc::live::generation_refusals() > refusals, "{what}: the evaluation refuses its copies");
+            let refused = vectorcraft_doc::live::generation_refusals() > refusals;
+            assert_eq!(refused, what != "an instance", "{what}: the evaluation refuses the copies it would make");
             assert!((10..17).contains(&left.get()), "{what}: refused work takes a little of the budget: {}", left.get());
         }
     }

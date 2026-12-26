@@ -132,6 +132,12 @@ fn clips_by_live_source_with_effects(clip: &Node) -> bool {
     live_member_has(clip, &|n| n.live_clip_source_has(&found))
 }
 
+/// Can [`clip_for_bake`] change `clip`: does it take a geometry effect or a Pathfinder operation, or
+/// clip by a live object whose source has one or a distorted Repeater?
+pub(crate) fn clip_bakes_geometry(clip: &Node) -> bool {
+    clip_takes_geometry(clip, true) || clips_by_live_source_with_effects(clip)
+}
+
 /// Whether the clipping region depends on a distorted Repeater, directly or through a live source.
 pub(crate) fn clips_by_distorted_repeater(clip: &Node) -> bool {
     use crate::bake::is_distorted_repeater;

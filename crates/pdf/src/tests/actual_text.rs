@@ -547,21 +547,28 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         }
     });
     assert_eq!(columns, [("AB".to_string(), true, 1.0, false, vec![128.0 / 255.0])]);
-    // One over a glyph of the column alone is a column of that glyph's text, where the glyph is.
-    for (modes, character, down) in [([2, 0], "x", 0.0), ([0, 2], "y", 20.0)] {
+    // One over a glyph of the column alone is a column of that glyph's text, where the column draws the
+    // glyph: how far down that is depends on the advances of the font that stands in for the file's.
+    let drawn_at = |text: &TextObject, character: char| {
+        let byte = text.plain_text().find(character).unwrap();
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+        text.xf * laid.glyphs.iter().find(|g| g.byte == byte).unwrap().xf * kurbo::Point::ORIGIN
+    };
+    for (modes, character) in [([2, 0], 'x'), ([0, 2], 'y')] {
         let [first, second] = modes;
         let content = format!("/G gs 1 0 0 rg 0 0 1 RG /Span << /ActualText (xy) >> BDC {first} Tr <0001> Tj {second} Tr <0002> Tj EMC");
         let bytes = custom_pdf(&content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &extra);
-        let (mut columns, mut tops) = (vec![], vec![]);
+        let (mut columns, mut found) = (vec![], vec![]);
         import_with_report(&bytes, &ImportOptions::default()).unwrap().document.walk(|n| {
             if let NodeKind::Text(text) = &n.kind {
                 columns.push((text.plain_text(), text.vertical, n.opacity, text.first_style().has_stroke()));
-                tops.push(text.xf.translation());
+                found.push(text.clone());
             }
         });
         assert_eq!(columns, [("xy".to_string(), true, 1.0, false), (character.to_string(), true, 128.0 / 255.0, true)], "{content}");
-        let off = tops[1] - tops[0] - kurbo::Vec2::new(0.0, down);
-        assert!(off.hypot() < 0.05, "{content}: {tops:?}");
+        let (filled, stroked) = (drawn_at(&found[0], character), drawn_at(&found[1], character));
+        assert!((stroked - filled).hypot() < 0.05, "{content}: the stroke at {stroked:?}, the glyph at {filled:?}");
+        assert!(drawn_at(&found[0], 'y').y - drawn_at(&found[0], 'x').y > 5.0, "{content}: the glyphs are one below the other");
     }
     // Columns as long, of the same letters, are spaced alike: the space the first one ends with,
     // which no glyph draws, takes none of its length.
