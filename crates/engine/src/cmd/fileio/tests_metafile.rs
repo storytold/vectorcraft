@@ -143,6 +143,46 @@ fn a_disabled_group_transform_keeps_blend_loss_on_its_artboard() {
     assert!(writes_blend_loss(&d, &[second], HiddenArtwork::Omitted, &lost));
 }
 
+#[test]
+fn only_an_enabled_opacity_mask_counts_toward_blend_loss() {
+    use super::export::{HiddenArtwork, writes_blend_loss};
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
+
+    for symbol in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let blob = ImageBlob::new("image/png", b"pixels".to_vec());
+        let lost = std::collections::BTreeMap::from([("pic".to_string(), blob.bytes.clone())]);
+        d.images.insert("pic".into(), blob);
+        let image = ImageObject {
+            key: "pic".into(),
+            width: 40,
+            height: 30,
+            xf: Affine::translate((10.0, 10.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let image = Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        let mask_art = if symbol {
+            d.symbols.push(Symbol { name: "Picture".into(), art: Arc::new(image), dynamic: false });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Picture".into(), xf: Affine::IDENTITY })
+        } else {
+            image
+        };
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), Appearance::default_art());
+        path.extras_mut().mask = Some(Box::new(OpacityMask { disabled: true, ..OpacityMask::new(mask_art, true) }));
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, path).unwrap();
+        let regions = [d.artboards[0].rect];
+
+        assert!(!writes_blend_loss(&d, &regions, HiddenArtwork::Omitted, &lost), "disabled mask, symbol: {symbol}");
+        d.node_mut(id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = false;
+        assert!(writes_blend_loss(&d, &regions, HiddenArtwork::Omitted, &lost), "enabled mask, symbol: {symbol}");
+    }
+}
+
 /// Print jobs and the PDF and metafile exports warn once when an image they write loses the Multiply
 /// mode of a shadow, and not when that art is on another artboard. EPS art under such a shadow is
 /// flattened with it, so its export does not warn.

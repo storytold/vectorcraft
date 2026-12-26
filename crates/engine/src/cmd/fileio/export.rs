@@ -546,7 +546,7 @@ fn writes_band_fallback(prepared: &Document, regions: &[craft_geom::Rect], hidde
 
 /// `node` without transparent objects or members of plain groups and layers that miss the written
 /// area. `expand` places live copies before filtering them. Leading construction inputs stay,
-/// and opacity mask art keeps its own coordinate space.
+/// and enabled opacity mask art keeps its own coordinate space. Disabled masks are dropped.
 fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<Arc<Node>> {
     if node.opacity <= 0.0 {
         return None;
@@ -576,7 +576,7 @@ fn blend_reference_art(node: &Arc<Node>, reaches: &dyn Fn(&Node) -> bool, expand
         }
     }
     if let Some(mask) = &kept.extras().mask {
-        let art = blend_reference_art(&mask.art, &|_| true, &mut |_| None);
+        let art = if mask.disabled { None } else { blend_reference_art(&mask.art, &|_| true, &mut |_| None) };
         if art.as_ref().is_none_or(|art| !Arc::ptr_eq(art, &mask.art)) {
             let mask = art.map(|art| {
                 let mut mask = mask.clone();
