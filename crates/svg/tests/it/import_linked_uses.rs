@@ -287,6 +287,42 @@ fn rect(width: u32) -> String {
     format!(r#"<rect id="r" width="{width}" height="8"/>"#)
 }
 
+/// Only the branch of a `<switch>` that is drawn has its files read. A `<use>` still shows an element of another
+/// branch, before or after the drawn one.
+#[test]
+fn a_linked_switch_reads_only_the_chosen_branch_and_referenced_art() {
+    let drawn = r#"<rect width="8" height="8"/>"#;
+    let undrawn = r##"<use href="unused.svg#r"/><rect id="extra" width="16" height="8"/>"##;
+    for branches in [format!("{drawn}<g>{undrawn}</g>"), format!(r#"<g requiredExtensions="unsupported">{undrawn}</g>{drawn}"#)] {
+        let sheet = svg(&format!(r##"<g id="group"><switch>{branches}</switch><use href="#extra" x="20"/></g>"##));
+        let opened = open(&svg(r##"<use href="sheet.svg#group"/>"##), &[("sheet.svg", sheet), ("unused.svg", svg(&rect(24)))]);
+        assert_eq!(opened.asked, ["art/sheet.svg"]);
+        assert_eq!(widths(&opened.doc), [8, 16]);
+        assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+    }
+}
+
+#[test]
+fn an_undrawn_linked_switch_branch_can_warn_about_html_content() {
+    let sheet = svg(
+        r#"<switch id="art"><g requiredFeatures="unsupported"><foreignObject width="9" height="9">text</foreignObject></g><g/></switch>"#,
+    );
+    let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet)]);
+    assert_eq!(left_out(&opened.warnings), ["1 object with HTML content (foreignObject) was left out"]);
+}
+
+#[test]
+fn a_circle_through_an_undrawn_switch_branch_leaves_nothing_out() {
+    let main = svg(r##"<use href="two.svg#b"/><g id="a"><rect width="8" height="8"/><use href="two.svg#b" x="20"/></g>"##);
+    let two = svg(r##"<g id="b"><rect width="16" height="8"/><switch>
+        <rect width="24" height="8"/><use href="main.svg#a"/>
+        </switch></g>"##);
+    let opened = open(&main, &[("main.svg", main.clone()), ("two.svg", two)]);
+    assert_eq!(opened.asked, ["art/two.svg"]);
+    assert_eq!(widths(&opened.doc), [16, 24, 8, 16, 24]);
+    assert!(left_out(&opened.warnings).is_empty(), "{:?}", opened.warnings);
+}
+
 /// Each `<use>` of a group around it is left out and counted, and the art of another file still shows.
 #[test]
 fn each_use_of_a_group_around_it_is_left_out() {

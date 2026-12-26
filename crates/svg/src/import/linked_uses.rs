@@ -30,7 +30,7 @@ use std::sync::Arc;
 use vectorcraft_doc::CharStyle;
 
 use super::budget::{Cost, is_part, is_svg_name, link_attribute, link_of, svg_name};
-use super::circles::outside::is_outside;
+use super::circles::outside::{is_outside, switch_child};
 use super::colors::Unread;
 use super::css::{Styles, XNode, parse_decls};
 use super::files::{self, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT, identity, is_data, percent_decoded, target};
@@ -237,7 +237,7 @@ impl<'a, 'i: 'a> Own<'a, 'i> {
 /// The children an element shows, in document order.
 fn shown_children<'a, 'i: 'a>(n: XNode<'a, 'i>) -> impl DoubleEndedIterator<Item = XNode<'a, 'i>> {
     let name = n.tag_name().name();
-    let selected = (name == "switch").then(|| n.children().filter(is_part).find(|c| foreign_object::usvg_reads(*c))).flatten();
+    let selected = (svg_name(n) == Some("switch")).then(|| switch_child(n)).flatten();
     let container = matches!(
         name,
         "svg" | "g" | "a" | "symbol" | "pattern" | "clipPath" | "mask" | "marker" | "filter" | "text" | "tspan" | "textPath"
@@ -328,6 +328,23 @@ fn url_ids(value: &str) -> impl Iterator<Item = Range<usize>> {
 /// An element of a file: the file's number, and the element's in it.
 type Place = (usize, usize);
 
+/// Resolve `link` against the written file link, keeping its spelling and percent escapes.
+fn resolve_link<'a>(file: &str, link: &'a str) -> Cow<'a, str> {
+    let link = link.trim();
+    let has_scheme = link.split_once(':').is_some_and(|(scheme, _)| {
+        let mut bytes = scheme.bytes();
+        bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    });
+    if file.is_empty() || link.is_empty() || link.starts_with(['/', '\\']) || has_scheme {
+        return link.into();
+    }
+    if link.starts_with(['#', '?']) {
+        return format!("{file}{link}").into();
+    }
+    let folder = file.rfind(['/', '\\']).and_then(|end| file.get(..=end)).unwrap_or_default();
+    if folder.is_empty() { link.into() } else { format!("{folder}{link}").into() }
+}
+
 /// What an element holds.
 enum Part {
     Element(usize),
@@ -346,12 +363,14 @@ struct Element {
     attributes: Vec<(String, String)>,
     parts: Vec<Part>,
     parent: Option<usize>,
+    /// Is this an unchosen branch of a `<switch>` with no `<foreignObject>` descendants?
+    unshown_branch: bool,
 }
 
 impl Element {
     /// Element `n` with its attributes, without what it holds. Event attributes and those of other
     /// applications are left out.
-    fn of(n: XNode, parent: Option<usize>) -> Self {
+    fn of(n: XNode, parent: Option<usize>, unshown_branch: bool) -> Self {
         const SERIF: &str = "http://www.serif.com/";
         let id = n.attribute("id").filter(|id| !id.is_empty());
         let label = n.attribute("data-name").or_else(|| n.attribute((INKSCAPE, "label"))).or_else(|| n.attribute((SERIF, "id")));
@@ -377,6 +396,7 @@ impl Element {
             attributes,
             parts: vec![],
             parent,
+            unshown_branch,
         }
     }
 
@@ -441,6 +461,8 @@ struct File {
     /// The folder its relative links are found in, and its own name.
     folder: Option<String>,
     name: String,
+    /// The first link to this file, relative to the imported SVG if written as a relative path.
+    link: String,
     /// Its elements, each after the one it is in: the root is the first.
     elements: Vec<Element>,
     /// The first element with each id.
@@ -453,20 +475,35 @@ struct File {
 
 impl File {
     /// The file at `path` with XML `xml`, and about how many bytes this takes.
-    fn of(path: &str, xml: &roxmltree::Document) -> (Self, usize) {
+    fn of(path: &str, link: String, xml: &roxmltree::Document) -> (Self, usize) {
         let path = Path::new(path);
+        let mut bytes = link.len();
         let mut file = File {
             folder: path.parent().map(|p| p.to_string_lossy().into_owned()),
             name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            link,
             elements: vec![],
             ids: HashMap::new(),
             taken: HashSet::new(),
             around: HashSet::new(),
         };
-        let mut bytes = 0;
         let mut places: HashMap<roxmltree::NodeId, usize> = HashMap::new();
+        let mut switches = HashMap::new();
+        let mut with_html = HashSet::new();
+        for n in xml.descendants().filter(|n| svg_name(*n) == Some("foreignObject")) {
+            for ancestor in n.ancestors() {
+                if !with_html.insert(ancestor.id()) {
+                    break;
+                }
+            }
+        }
+        // Image paths write each `%` as `%25` before XML escaping.
+        let folder_bytes = file.folder.as_deref().map_or(0, |folder| xml_escape(folder).len() + 2 * folder.matches('%').count());
+        let prefix_bytes = xml_escape(&file.link).len().max(folder_bytes);
+        let mut prefixed_elements = 0;
         for n in xml.descendants() {
-            let at = n.parent().and_then(|p| places.get(&p.id())).copied();
+            let parent_id = n.parent().map(|p| p.id());
+            let at = parent_id.and_then(|id| places.get(&id)).copied();
             let parent = at.and_then(|at| file.elements.get_mut(at));
             if n.is_text() {
                 if let (Some(parent), Some(text)) = (parent, n.text()) {
@@ -484,14 +521,21 @@ impl File {
                 parent.parts.push(Part::Element(next));
             }
             places.insert(n.id(), next);
-            let element = Element::of(n, at);
+            // The HTML content warning compares the browser and import choices using all branches.
+            if svg_name(n) == Some("switch") && !with_html.contains(&n.id()) {
+                switches.insert(n.id(), switch_child(n));
+            }
+            let unshown_branch = parent_id.and_then(|id| switches.get(&id)).is_some_and(|selected| *selected != Some(n));
+            let element = Element::of(n, at, unshown_branch);
             bytes += element.bytes();
+            prefixed_elements += usize::from(matches!(element.name.as_str(), "a" | "image" | "feImage"));
             if let Some(id) = &element.id {
                 file.ids.entry(id.clone()).or_insert(next);
             }
             file.elements.push(element);
         }
-        (file, bytes)
+        // Each of these elements can write the file link or folder as part of its href.
+        (file, bytes.saturating_add(prefix_bytes.saturating_mul(prefixed_elements)))
     }
 
     /// The absolute path of the file that image `element` of this file links to by `link`, written as a
@@ -575,20 +619,29 @@ impl<'o> Art<'o> {
             || [left.elements, left.bytes, left.tests, left.rule_tests].contains(&0)
     }
 
-    /// The element that `link`, in an SVG in `folder`, leads to in another file.
-    fn find(&mut self, link: &str, folder: Option<&str>) -> Option<Place> {
+    /// The element that `link`, in the imported SVG or the file at `from`, leads to in another file.
+    fn find(&mut self, link: &str, from: Option<usize>) -> Option<Place> {
         let (path, id) = link.trim().split_once('#')?;
         if id.is_empty() || is_data(link) {
             return None;
         }
-        let at = self.file(&target(path, folder).1?)?;
+        let (folder, base) = match from {
+            Some(from) => {
+                let file = self.files.get(from)?;
+                (file.folder.as_deref(), file.link.as_str())
+            }
+            None => (self.opts.folder, ""),
+        };
+        let path_on_disk = target(path, folder).1?;
+        let link = resolve_link(base, path);
+        let at = self.file(&path_on_disk, link)?;
         let file = self.files.get(at)?;
         let element = *file.ids.get(id).or_else(|| file.ids.get(percent_decoded(id).as_str()))?;
         file.elements.get(element)?.can_be_used().then_some((at, element))
     }
 
     /// The number of the file at `path`, read the first time.
-    fn file(&mut self, path: &str) -> Option<usize> {
+    fn file(&mut self, path: &str, link: Cow<'_, str>) -> Option<usize> {
         let folder = Path::new(path).parent().map(Path::to_path_buf);
         let key = (Arc::<str>::from(path), folder.clone());
         if let Some(known) = self.known.get(&key) {
@@ -599,7 +652,7 @@ impl<'o> Art<'o> {
         let at = match known {
             Some(known) => known,
             None if self.is_full() => return None,
-            None => self.read(path).map(|file| {
+            None => self.read(path, link.into_owned()).map(|file| {
                 self.files.push(file);
                 self.files.len() - 1
             }),
@@ -609,7 +662,7 @@ impl<'o> Art<'o> {
         at
     }
 
-    fn read(&mut self, path: &str) -> Option<File> {
+    fn read(&mut self, path: &str, link: String) -> Option<File> {
         let read = self.opts.read?;
         self.before.read.files += 1;
         let (bytes, _) = read(path)?;
@@ -637,7 +690,7 @@ impl<'o> Art<'o> {
             Cow::Borrowed(_) => None,
             Cow::Owned(text) => Some(super::parse(text).ok()?),
         };
-        let (file, made) = File::of(path, edited.as_ref().unwrap_or(&xml));
+        let (file, made) = File::of(path, link, edited.as_ref().unwrap_or(&xml));
         let more = made.saturating_sub(bytes.len()) as u64;
         self.before.read.text = self.before.read.text.saturating_add(more);
         if self.before.read.text > MAX_NESTED_SVG_TEXT {
@@ -665,6 +718,9 @@ impl<'o> Art<'o> {
         let held = element.parts.iter().filter_map(|part| {
             let Part::Element(n) = part else { return None };
             let child = file.elements.get(*n)?;
+            if child.unshown_branch {
+                return None;
+            }
             (child.namespace.is_some() || reached_child(&child.name)).then_some(*n)
         });
         held.chain(file.linked(element).into_iter().map(|(n, _)| n)).map(|n| (place.0, n)).collect()
@@ -751,7 +807,7 @@ impl<'o> Art<'o> {
         let mut shown = VecDeque::from(own.reach(start));
         while let Some((from, link)) = shown.pop_front() {
             let known = linked.get(link.value()).copied();
-            let Some(to) = known.or_else(|| self.find(link.value(), self.opts.folder)) else { continue };
+            let Some(to) = known.or_else(|| self.find(link.value(), None)) else { continue };
             own.links.push(OwnLink { from, link, to });
             if known.is_some() {
                 continue;
@@ -776,10 +832,9 @@ impl<'o> Art<'o> {
 
     /// The element in a file that the copied `<use>` at `place` links to by the file's name.
     fn follow(&mut self, place: Place) -> Option<Place> {
-        let (file, element) = self.element(place)?;
+        let (_, element) = self.element(place)?;
         let link = element.link().filter(|link| element.is_use() && is_outside(link))?.to_string();
-        let folder = file.folder.clone();
-        self.find(&link, folder.as_deref())
+        self.find(&link, Some(place.0))
     }
 
     /// Is the element at `place` copied, or one of the imported SVG that is shown?
@@ -908,6 +963,10 @@ impl<'o> Art<'o> {
         if namespace != around {
             written.push(("xmlns", namespace.unwrap_or(SVG_NS).into()));
         }
+        if !taken && element.unshown_branch {
+            // The `<switch>` skips this `<defs>` when choosing a child to draw.
+            written.push(("requiredExtensions", "none".into()));
+        }
         if taken && element.id.as_ref().is_some_and(|id| file.ids.get(id) == Some(&place.1)) {
             written.push(("id", self.id(place).into()));
             written.extend(element.label.as_deref().map(|label| ("data-name", label.into())));
@@ -958,6 +1017,9 @@ impl<'o> Art<'o> {
 
     fn href<'v>(&self, place: Place, element: &Element, link: &'v str) -> Cow<'v, str> {
         let file = self.files.get(place.0);
+        if element.name == "a" {
+            return resolve_link(file.map_or("", |f| f.link.as_str()), link);
+        }
         if element.is_use() && self.circular.contains(&place) {
             // As a link to another file, which `circles::outside` counts.
             let file = file.filter(|_| !is_outside(link)).map_or("", |f| f.name.as_str());
@@ -967,11 +1029,7 @@ impl<'o> Art<'o> {
             return self.link_to(*to).into();
         }
         if let Some(id) = link.strip_prefix('#') {
-            // An `<a>` links to a place in its own file.
-            return match element.name.as_str() {
-                "a" => format!("{}{link}", file.map_or("", |f| f.name.as_str())).into(),
-                _ => format!("#{}", self.id_in(place.0, id)).into(),
-            };
+            return format!("#{}", self.id_in(place.0, id)).into();
         }
         file.and_then(|file| file.image(element, link)).map_or(link.into(), Cow::Owned)
     }
@@ -991,6 +1049,81 @@ impl<'o> Art<'o> {
 mod tests {
     use super::*;
     use vectorcraft_doc::LinkInfo;
+
+    #[test]
+    fn linked_switch_html_warning_depends_on_the_branch_a_browser_shows() {
+        let main = format!(r##"<svg xmlns="{SVG_NS}"><use href="sheet.svg#art"/></svg>"##);
+        let html = r#"<foreignObject width="9" height="9">text</foreignObject>"#;
+        for (branches, warning) in [
+            (format!(r#"<g requiredFeatures="unsupported">{html}</g><g/>"#), Some("1 object with HTML content (foreignObject) was left out")),
+            (format!(r#"<g requiredFeatures="unsupported"/>{html}<g/>"#), None),
+        ] {
+            let sheet = format!(r#"<svg xmlns="{SVG_NS}"><switch id="art">{branches}</switch></svg>"#);
+            let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
+            let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+            let (copied, _) = joined(&main, &opts).unwrap();
+            let xml = super::super::parse(&copied).unwrap();
+            assert_eq!(foreign_object::note(&xml).as_deref(), warning);
+        }
+    }
+
+    /// The `<a>`s copied from a file lead from the imported SVG to where they led from that file.
+    #[test]
+    fn web_links_are_copied_as_links_from_the_imported_svg() {
+        let link = |url: &str| format!(r#"<a href="{url}"><rect/></a>"#);
+        let links = ["#details", "help.html", "https://example.com/x", "/top.html"].map(link).concat();
+        let sheet = format!(r#"<svg xmlns="{SVG_NS}"><g id="art">{links}</g></svg>"#);
+        let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let text = format!(r##"<svg xmlns="{SVG_NS}"><use href="icons/sheet.svg#art"/></svg>"##);
+        let (copied, _) = joined(&text, &opts).unwrap();
+        let xml = super::super::parse(&copied).unwrap();
+        let found: Vec<&str> = xml.descendants().filter(|n| n.has_tag_name("a")).filter_map(link_of).collect();
+        assert_eq!(found, ["icons/sheet.svg#details", "icons/help.html", "https://example.com/x", "/top.html"]);
+    }
+
+    #[test]
+    fn repeated_link_prefixes_count_toward_the_text_limit() {
+        let links = r##"<a href="#details"><rect/></a>"##.repeat(100);
+        let sheet = format!(r#"<svg xmlns="{SVG_NS}">{links}</svg>"#);
+        let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
+        let copy = |link: &str| {
+            let mut art = Art::new("", &opts);
+            let mut file = art.read("/art/sheet.svg", link.into()).unwrap();
+            file.taken.extend(0..file.elements.len());
+            art.files.push(file);
+            let mut written = String::new();
+            art.write((0, 0), None, &mut written);
+            (art.before.read.text, written.len())
+        };
+        let short = "sheet.svg";
+        let long = "illustrations/icons/sheet.svg";
+        let (short_charge, short_written) = copy(short);
+        let (long_charge, long_written) = copy(long);
+        assert!(long_written > short_written);
+        assert_eq!(long_charge - short_charge, (long_written - short_written + long.len() - short.len()) as u64);
+    }
+
+    #[test]
+    fn links_resolve_against_the_written_file_link() {
+        for (file, link, expected) in [
+            ("", " a/one.svg ", "a/one.svg"),
+            ("a/one.svg", "../b/two.svg", "a/../b/two.svg"),
+            ("a/../b/two.svg", "#details", "a/../b/two.svg#details"),
+            ("a/one.svg", "?view=detail", "a/one.svg?view=detail"),
+            ("a/one.svg", "help%20page.html", "a/help%20page.html"),
+            ("a/one.svg", "https://example.com/x", "https://example.com/x"),
+            ("a/one.svg", "mailto:help@example.com", "mailto:help@example.com"),
+            ("a/one.svg", "/top.html", "/top.html"),
+            ("a/one.svg", r"\top.html", r"\top.html"),
+            (r"a\one.svg", "help.html", r"a\help.html"),
+            ("a/one.svg", "./part:detail.html", "a/./part:detail.html"),
+            ("one.svg", "help.html", "help.html"),
+        ] {
+            assert_eq!(resolve_link(file, link), expected, "{file:?}, {link:?}");
+        }
+    }
 
     /// An id ends at a space, a quote or a `)`, and a `url(#` in it starts no other id: the ids of any value
     /// are no longer than the value together.
@@ -1014,7 +1147,7 @@ mod tests {
         let read = |path: &str| Some((deep.clone().into_bytes(), LinkInfo::new(path.to_string())));
         let opts = ImportOptions { folder: Some("/art"), read: Some(&read) };
         let mut art = Art::new("", &opts);
-        assert!(art.read("/art/deep.svg").is_none());
+        assert!(art.read("/art/deep.svg", "deep.svg".into()).is_none());
         assert!(!art.stopped);
         let Cost { tests, rule_tests, .. } = art.spent;
         assert!(tests + rule_tests > 0);

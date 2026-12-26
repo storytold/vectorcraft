@@ -160,7 +160,7 @@ fn shows_nothing<'a, 'i>(reader: &Reader<'a, 'i, '_>, at: At<'a, 'i>) -> bool {
 }
 
 /// The first child of a `<switch>` that usvg keeps and whose conditions hold.
-fn switch_child<'a, 'i>(n: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
+pub(in crate::import) fn switch_child<'a, 'i>(n: XNode<'a, 'i>) -> Option<XNode<'a, 'i>> {
     n.children().filter(is_part).find(|c| usvg_reads(*c))
 }
 
