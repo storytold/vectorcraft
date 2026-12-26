@@ -1662,6 +1662,73 @@ fn merge_and_collect_keep_the_art_of_clipping_paths_in_them() {
     assert_eq!(s.doc().unwrap().doc.parent_of(new), Some(sub));
 }
 
+/// In a sublayer that is a clipping path, the objects of a plain group can be collected, merged into
+/// another layer of it and released to layers, which leaves the shape as it was. A group that is
+/// hidden, clips, has an effect or is a compound shape keeps its objects. An empty sublayer can go.
+#[test]
+fn plain_groups_in_a_clipping_sublayer_can_give_up_their_objects() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
+    let c = rect(&mut s, 0.0);
+    let inner = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+    let e = rect(&mut s, 50.0);
+    run(&mut s, "layer.setCurrent", json!({"id": sub.0}));
+    let (a, b) = (rect(&mut s, 100.0), rect(&mut s, 150.0));
+    let g = grouped(&mut s, &[a, b], false);
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    let art = rect(&mut s, 10.0);
+    let top = id(&run(&mut s, "layer.new", json!({"top": true})));
+    s.edit("t", |doc, _| {
+        doc.node_mut(layer).unwrap().set_clips(true);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((children(&s, layer), children(&s, sub), children(&s, g)), (vec![sub, art], vec![c, inner, g], vec![a, b]));
+    let shape = node(&s, sub).clip_shapes(None);
+    assert_eq!((node(&s, sub).is_clipping_path(), shape.len()), (true, 4), "c, e, a and b");
+
+    let new = id(&run(&mut s, "layer.collectInNew", json!({"ids": [b.0]})));
+    assert_eq!((children(&s, new), parent(&s, new)), (vec![b], Some(sub)));
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    run(&mut s, "layer.merge", json!({"ids": [a.0, b.0, inner.0]}));
+    assert_eq!(children(&s, inner), [e, a, b]);
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    assert!(crate::cmd::can_release_to_layers(&s.doc().unwrap().doc, g));
+    let new = ids(&run(&mut s, "layer.releaseToLayers", json!({"id": g.0})));
+    assert_eq!(children(&s, sub), [c, inner, new[0], new[1]]);
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+    run(&mut s, "edit.undo", json!({}));
+
+    let changes: [fn(&mut Node); 4] = [
+        |n| n.visible = false,
+        |n| n.set_clips(true),
+        |n| n.extras_mut().compound_shape = true,
+        |n| n.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true }),
+    ];
+    for change in changes {
+        s.edit("t", |doc, _| {
+            change(doc.node_mut(g).unwrap());
+            Ok(())
+        })
+        .unwrap();
+        refused_rows(&mut s, "layer.collectInNew", &[b]);
+        refused_rows(&mut s, "layer.merge", &[b, inner]);
+        refused_rows(&mut s, "layer.releaseToLayers", &[g]);
+        run(&mut s, "edit.undo", json!({}));
+    }
+
+    let empty = id(&run(&mut s, "layer.newSublayer", json!({"parent": sub.0})));
+    run(&mut s, "layer.merge", json!({"ids": [empty.0, top.0]}));
+    assert!(s.doc().unwrap().doc.node(empty).is_none());
+    assert!(node(&s, sub).is_clipping_path());
+    assert_eq!(node(&s, sub).clip_shapes(None), shape);
+}
+
 /// Art merged or flattened into a clipping layer from a layer below it keeps its place in the stacking
 /// order. The layer stops clipping, its clipping path is an ordinary object, and undo makes it clip again.
 #[test]

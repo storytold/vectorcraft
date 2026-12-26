@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Collect in New Layer",
             ["Window", "Layers"],
             None,
-            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for art that would leave a clipping path or go into one (rows can be collected across layers of one clipping path when those layers are shown, have no effects, and no layer up to and including the clipping path has a clipping mask of its own), for art of a clipping path that a Pathfinder effect other than Trap combines, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
+            "{ids?} move rows (default: the highlighted rows, else the selected objects) into a new layer where the topmost of them was (a sublayer when they are in a layer), deselecting every selected object left hidden or locked (the key object too). Rows that leave a Live Paint group's paths or an Intertwine group change that group as layer.move does. Refused for a clipping path, for art that would leave a clipping path or go into one (rows can be collected across layers and plain groups of one clipping path when those are shown and have no effects, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), for art of a clipping path that a Pathfinder effect other than Trap combines, for the sources group of a Live Paint group or a Shaper Group, and while an opacity mask is edited → {id}",
             super::maskedit::outside_mask_editing,
             collect
         ),
@@ -830,7 +830,7 @@ fn collect_plan(d: &Document, ids: &[NodeId], top: NodeId) -> Result<LivePaintMo
     // A ruler guide adds nothing to a clipping region.
     let guide = |id: &NodeId| d.node(*id).is_some_and(Node::is_ruler_guide);
     if !ids.iter().all(|id| guide(id) || into.keep_shape(&ClippingPathsAround::of(d, d.parent_of(*id)))) {
-        return Err(bad(C, "art stays in its clipping path, and other art stays out of it; release the clipping mask first"));
+        return Err(bad(C, "this can change the shape of a clipping path; release the clipping mask first"));
     }
     super::shaper::keep_source_groups(d, ids)?;
     LivePaintMove::plan(d, ids, d.layer_containing(top), false)
