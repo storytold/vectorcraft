@@ -76,9 +76,10 @@ fn white(color: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_zip as zip;
+
     use super::super::{MAX_FILES, W, parse};
     use super::*;
-    use crate::cmd::fileio::zip;
 
     /// The settings take their bytes of the room for the document's parts once, however often they are
     /// asked for, and none when the background would show nothing.

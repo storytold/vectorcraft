@@ -9477,6 +9477,7 @@ dependencies = [
  "vectorcraft-plugins",
  "vectorcraft-render",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-tools",
  "vectorcraft-ui-egui",
  "vectorcraft-zip",
@@ -9666,8 +9667,6 @@ dependencies = [
  "cfb",
  "chrono",
  "craft-cdr",
- "craft-cfb",
- "craft-codepage",
  "craft-docpath",
  "craft-dwg",
  "craft-font-catalog",
@@ -9686,13 +9685,11 @@ dependencies = [
  "craft-pbr",
  "craft-proof",
  "craft-psd",
- "craft-rtf",
  "craft-stream-codecs",
  "craft-texture",
  "craft-xml",
  "craft-zip",
  "crc32fast",
- "encoding_rs",
  "flate2",
  "getrandom 0.4.3",
  "harfrust 0.13.3",
@@ -9744,6 +9741,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-three-d",
  "vectorcraft-tools",
  "vectorcraft-trace",
@@ -9772,6 +9770,7 @@ name = "vectorcraft-engine-base"
 version = "0.25.3"
 dependencies = [
  "log",
+ "serde_json",
  "thiserror 2.0.21",
  "vectorcraft-doc",
 ]
@@ -9824,6 +9823,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-tools",
  "vectorcraft-trace",
  "vectorcraft-zip",
@@ -9876,6 +9876,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-tools",
  "vectorcraft-trace",
  "vectorcraft-zip",
@@ -9917,6 +9918,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-tools",
  "vectorcraft-trace",
  "vectorcraft-zip",
@@ -9958,6 +9960,7 @@ dependencies = [
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-text",
+ "vectorcraft-text-import",
  "vectorcraft-tools",
  "vectorcraft-trace",
  "vectorcraft-zip",
@@ -10421,6 +10424,32 @@ dependencies = [
  "vectorcraft-doc",
  "vello_cpu",
  "write-fonts 0.48.1",
+]
+
+[[package]]
+name = "vectorcraft-text-import"
+version = "0.25.3"
+dependencies = [
+ "cfb",
+ "craft-cfb",
+ "craft-codepage",
+ "craft-geom",
+ "craft-image-codecs",
+ "craft-rtf",
+ "craft-xml",
+ "encoding_rs",
+ "flate2",
+ "image",
+ "vectorcraft-color",
+ "vectorcraft-doc",
+ "vectorcraft-engine-art",
+ "vectorcraft-engine-base",
+ "vectorcraft-import",
+ "vectorcraft-metafile",
+ "vectorcraft-svg",
+ "vectorcraft-text",
+ "vectorcraft-text-import",
+ "vectorcraft-zip",
 ]
 
 [[package]]

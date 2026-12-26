@@ -186,8 +186,7 @@ fn anchors(plc: &[u8], places: &[(u32, Option<usize>)]) -> HashMap<usize, (u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests_links::png;
-    use crate::tests_textimport::doc_pictures::{PIB, drawing, png_blip, record, shape};
+    use crate::tests::{PIB, drawing, png, png_blip, record, shape};
 
     /// The shapes and the store of the OfficeArtContent `content`, for an anchor of the shape 1025 at
     /// the start of the main text.

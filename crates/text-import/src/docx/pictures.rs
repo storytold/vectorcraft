@@ -53,16 +53,15 @@ use std::io::Read as _;
 use craft_geom::Anchor;
 use flate2::bufread::GzDecoder;
 use vectorcraft_doc::{MAX_RASTER_ALLOC, cancel};
+use vectorcraft_import::load::{kept_unread, raster_image, readable};
 
-use super::super::pictures::{Picture, Pictures, Source};
-use super::super::symbols::copied_bytes;
-use super::super::{Affine, Art, Loaded, Rect, on_artboard, pt_per_px};
+use super::super::pictures::{Art, Loaded, Metafile, Picture, Pictures, Readers, Source};
+use super::super::{Affine, Format, Rect, file_name, pt_per_px};
 use super::shape_text::{has_text, table_has_text};
-use super::{Archive, El, Result, Room, attr, fileio, font_name, local, measure, parse, rels_part, resolve, sized_part};
-use crate::cmd::links;
+use super::{Archive, El, Result, Room, attr, font_name, local, measure, parse, rels_part, resolve, sized_part};
 
 /// The most bytes one picture's file may unpack to, and the most the gzip data in it may.
-pub(in crate::cmd::place) const MAX_PICTURE: usize = 64 << 20;
+pub(crate) const MAX_PICTURE: usize = 64 << 20;
 /// How many bytes of gzip data are unpacked to tell whether it is a metafile. The signature of an
 /// EMF file ends here, and that of a WMF file before it.
 const HEAD: u64 = 44;
@@ -75,12 +74,12 @@ const EMU: f64 = 12_700.0;
 
 /// The most a document's pictures may take.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::cmd::place) struct Limits {
+pub(crate) struct Limits {
     /// The most pictures placed, the most picture bullets besides them, and the most of the document's
     /// files read for them all.
-    pub(in crate::cmd::place) pictures: usize,
+    pub(crate) pictures: usize,
     /// The most bytes the files read and their decoded pixels take together.
-    pub(in crate::cmd::place) bytes: u64,
+    pub(crate) bytes: u64,
 }
 
 impl Default for Limits {
@@ -92,7 +91,7 @@ impl Default for Limits {
 
 /// Why a picture is left out.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(in crate::cmd::place) enum LeftOut {
+pub enum LeftOut {
     Linked,
     Format,
     /// It is repeated in the shape it fills.
@@ -316,7 +315,7 @@ impl<'a> ThemeFill<'a> {
 /// The pictures read from a document so far. Those of a Word 97-2003 document
 /// ([`super::super::doc`]) have no package: their files are read with [`Drawings::read_file`].
 #[derive(Default)]
-pub(in crate::cmd::place) struct Drawings<'a> {
+pub(crate) struct Drawings<'a> {
     package: Option<&'a Archive<'a>>,
     /// The picture bullets by their numbers, and the numbering part they are in.
     bullets: HashMap<u32, Bullet<'a>>,
@@ -335,11 +334,13 @@ pub(in crate::cmd::place) struct Drawings<'a> {
     targets: HashMap<String, Target>,
     /// The number of the art of each part read, or why it has none.
     parts: HashMap<String, std::result::Result<usize, LeftOut>>,
-    pub(in crate::cmd::place) limits: Limits,
+    pub(crate) limits: Limits,
+    /// None: no picture's file is read.
+    readers: Option<Readers>,
     /// The pictures found that are placed.
     count: usize,
     /// The bytes taken of [`Limits::bytes`].
-    pub(in crate::cmd::place) spent: u64,
+    pub(crate) spent: u64,
     /// The bytes given back for the pixels of damaged images, and for compressed data that is left
     /// out.
     given_back: u64,
@@ -357,18 +358,19 @@ pub(in crate::cmd::place) struct Drawings<'a> {
     filled: HashMap<String, bool>,
     left_out: LeftOutCounts,
     notes: Vec<String>,
-    pub(in crate::cmd::place) found: Pictures,
+    pub(crate) found: Pictures,
 }
 
 impl<'a> Drawings<'a> {
     /// No pictures yet, of a document that isn't a package, within `limits`.
-    pub(in crate::cmd::place) fn within(limits: Limits) -> Self {
-        Self { limits, ..Self::default() }
+    pub(crate) fn within(limits: Limits, readers: Readers) -> Self {
+        Self { limits, readers: Some(readers), ..Self::default() }
     }
 
     /// The pictures of the part `main` of the package `zip`, within `limits`.
-    pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, cmd: &str) -> Result<Self> {
-        Ok(Self { package: Some(zip), folder: rels_part(main).0.to_string(), targets: targets(zip, main, cmd)?, limits, ..Self::default() })
+    pub(super) fn new(zip: &'a Archive<'a>, main: &str, limits: Limits, readers: Readers, cmd: &str) -> Result<Self> {
+        let (folder, targets) = (rels_part(main).0.to_string(), targets(zip, main, cmd)?);
+        Ok(Self { package: Some(zip), folder, targets, limits, readers: Some(readers), ..Self::default() })
     }
 
     /// Reads the drawings of the part `source`, parsed as `doc`, from here on. When its relationships
@@ -503,12 +505,13 @@ impl<'a> Drawings<'a> {
     /// Those of the theme and the picture bullets aren't in it.
     pub(super) fn unread(&self, doc: &El) -> Self {
         let targets = self.targets.iter().map(|(id, target)| (id.clone(), Target { part: target.part.clone(), art: None })).collect();
-        Self { package: self.package, folder: self.folder.clone(), targets, filled: filled_types(doc), limits: self.limits, ..Self::default() }
+        let (folder, filled) = (self.folder.clone(), filled_types(doc));
+        Self { package: self.package, folder, targets, filled, limits: self.limits, readers: self.readers, ..Self::default() }
     }
 
     /// The number of the picture `found`, counted as placed, or None for one that is left out, which
     /// is counted for its reason.
-    pub(in crate::cmd::place) fn counted(&mut self, found: Option<std::result::Result<usize, LeftOut>>) -> Option<usize> {
+    pub(crate) fn counted(&mut self, found: Option<std::result::Result<usize, LeftOut>>) -> Option<usize> {
         match found? {
             Ok(i) => {
                 self.count += 1;
@@ -809,12 +812,12 @@ impl<'a> Drawings<'a> {
     }
 
     /// Are as many pictures placed as may be?
-    pub(in crate::cmd::place) fn is_full(&self) -> bool {
+    pub(crate) fn is_full(&self) -> bool {
         self.count >= self.limits.pictures
     }
 
     /// `picture` with the art whose number `art` gives. None: all of it is cropped away.
-    pub(in crate::cmd::place) fn show(
+    pub(crate) fn show(
         &mut self,
         picture: Picture,
         art: impl FnOnce(&mut Self) -> std::result::Result<usize, LeftOut>,
@@ -866,13 +869,13 @@ impl<'a> Drawings<'a> {
     }
 
     /// The number of the art `source`, which pictures can now show.
-    pub(in crate::cmd::place) fn add_art(&mut self, source: Source) -> usize {
+    pub(crate) fn add_art(&mut self, source: Source) -> usize {
         self.found.art.push(source);
         self.found.art.len() - 1
     }
 
     /// Takes `bytes` of the limit on all pictures.
-    pub(in crate::cmd::place) fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
+    pub(crate) fn spend(&mut self, bytes: u64) -> std::result::Result<(), LeftOut> {
         let spent = self.spent.saturating_add(bytes);
         if spent > self.limits.bytes {
             return Err(LeftOut::Limit);
@@ -884,7 +887,7 @@ impl<'a> Drawings<'a> {
     /// Gives back `bytes` taken for the pixels of an image that proved damaged, or for compressed
     /// data that is left out, so that it doesn't keep out the pictures after it. No more than the
     /// limit is given back in all, which bounds what is decoded and unpacked to twice the limit.
-    pub(in crate::cmd::place) fn give_back(&mut self, bytes: u64) {
+    pub(crate) fn give_back(&mut self, bytes: u64) {
         let given_back = self.given_back.saturating_add(bytes);
         if given_back <= self.limits.bytes {
             self.given_back = given_back;
@@ -909,31 +912,32 @@ impl<'a> Drawings<'a> {
 
     /// The picture in the file `name` that holds `bytes`, at most [`MAX_PICTURE`] of them, already
     /// taken of the limit on all pictures.
-    pub(in crate::cmd::place) fn read_file(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
+    pub(crate) fn read_file(&mut self, name: &str, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
         // The placed picture's name, kept as short as a font's.
-        let file = font_name(&fileio::file_name(name));
+        let file = font_name(&file_name(name));
+        let Some(readers) = self.readers else { return Err(LeftOut::Unreadable) };
         // `is_svgz` looks for the signature of gzip data, whatever it holds.
         if vectorcraft_svg::is_svgz(bytes) {
             let bytes = self.unpacked(bytes)?;
-            let format = fileio::detect("", &bytes).filter(|f| matches!(f.id, "emf" | "wmf")).ok_or(LeftOut::Format);
-            let read = format.and_then(|format| self.metafile(file, format, &bytes));
+            let format = (readers.detect)(&bytes).filter(|f| matches!(f.id, "emf" | "wmf")).ok_or(LeftOut::Format);
+            let read = format.and_then(|format| self.metafile(file, format, &bytes, readers));
             if read.is_err() {
                 self.give_back(bytes.len() as u64);
             }
             return read;
         }
         // The bytes alone tell the format: a file's name can say anything.
-        let format = fileio::detect("", bytes).ok_or(LeftOut::Format)?;
+        let format = (readers.detect)(bytes).ok_or(LeftOut::Format)?;
         if matches!(format.id, "emf" | "wmf" | "pict") {
-            return self.metafile(file, format, bytes);
+            return self.metafile(file, format, bytes, readers);
         }
         let kind = craft_image_codecs::detect(bytes).filter(|_| format.raster).ok_or(LeftOut::Format)?;
         let (w, h, px) = vectorcraft_doc::decode::decoded_layout(bytes, kind).ok_or(LeftOut::Unreadable)?;
         // The renderers draw every image as RGBA.
         let pixels = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(px.max(4));
         self.spend(pixels)?;
-        let read = fileio::raster_image(bytes).and_then(|mut img| {
-            img.blob = links::readable(img.blob, links::kept_unread(bytes), false)?;
+        let read = raster_image(bytes).and_then(|mut img| {
+            img.blob = readable(img.blob, kept_unread(bytes), false)?;
             Ok(img)
         });
         let Ok(img) = read else {
@@ -975,23 +979,12 @@ impl<'a> Drawings<'a> {
     }
 
     /// The EMF, WMF or PICT picture `bytes` as vector art, clipped to its frame.
-    fn metafile(&mut self, name: String, format: &'static fileio::Format, bytes: &[u8]) -> std::result::Result<Source, LeftOut> {
+    fn metafile(&mut self, name: String, format: &'static Format, bytes: &[u8], readers: Readers) -> std::result::Result<Source, LeftOut> {
         if self.no_metafiles {
             return Err(LeftOut::Limit);
         }
-        // Only this format's reader is used. Others, such as that of SVG, can read files outside the
-        // package.
-        let file = format!("picture.{}", format.id);
-        if fileio::detect(&file, bytes).is_none_or(|f| f.id != format.id) {
-            return Err(LeftOut::Format);
-        }
-        let read = fileio::load_with(&file, bytes, &fileio::LoadOptions::default()).map_err(|_| LeftOut::Unreadable)?;
-        let mut doc = read.doc;
-        let frame = doc.artboards.first().map(|a| a.rect).ok_or(LeftOut::Unreadable)?;
-        let layers = std::mem::take(&mut doc.layers);
-        let nodes = on_artboard(&doc.symbol_boxes(), &layers, frame);
-        let art = nodes.iter().map(copied_bytes).fold(0, u64::saturating_add);
-        let pixels = doc.images.values().fold(0_u64, |sum, blob| {
+        let Metafile { src, nodes, frame, copy: art, warnings } = (readers.metafile)(format, bytes)?;
+        let pixels = src.images.values().fold(0_u64, |sum, blob| {
             let (w, h) = vectorcraft_doc::header_size(&blob.bytes).unwrap_or_default();
             sum.saturating_add(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4))
         });
@@ -1000,17 +993,17 @@ impl<'a> Drawings<'a> {
             self.no_metafiles = true;
             return Err(why);
         }
-        for note in read.warnings {
+        for note in warnings {
             let note = format!("{name}: {note}");
             if self.notes.len() < MAX_NOTES && !self.notes.contains(&note) {
                 self.notes.push(note);
             }
         }
-        source(name, format, Art::Vector { src: Box::new(doc), nodes, clip: Some(frame) }, frame, Affine::IDENTITY, art)
+        source(name, format, Art::Vector { src, nodes, clip: frame }, frame, Affine::IDENTITY, art)
     }
 
     /// What was left out, and the notes on the pictures' own files.
-    pub(in crate::cmd::place) fn warnings(&self) -> impl Iterator<Item = String> {
+    pub(crate) fn warnings(&self) -> impl Iterator<Item = String> {
         let limits = self.limits;
         let bullets = self
             .bullet_unplaced
@@ -1126,11 +1119,11 @@ fn unpack(packed: &[u8], most: u64) -> (Vec<u8>, Option<LeftOut>) {
 }
 
 /// The art of the file `name`, whose natural box is `natural`.
-fn source(name: String, format: &'static fileio::Format, art: Art, natural: Rect, stored: Affine, copy: u64) -> std::result::Result<Source, LeftOut> {
+fn source(name: String, format: &'static Format, art: Art, natural: Rect, stored: Affine, copy: u64) -> std::result::Result<Source, LeftOut> {
     if ![natural.width(), natural.height()].iter().all(|v| v.is_finite() && *v > 0.0) {
         return Err(LeftOut::Unreadable);
     }
-    Ok(Source { loaded: Loaded { name, format, art, natural, warnings: vec![], link: None, board: None }, stored, copy })
+    Ok(Source { loaded: Loaded { name, format, art, natural }, stored, copy })
 }
 
 /// Is the drawing or shape `n` hidden: by its properties (`wp:docPr`, or the `cNvPr` of a DrawingML
@@ -1226,7 +1219,7 @@ fn fitted(picture: Picture) -> Option<Picture> {
 
 /// The picture `shown` that has no image to place, which is left out because of `why`. None: it is
 /// cropped away ([`kept_crop`]).
-pub(in crate::cmd::place) fn unless_cropped(shown: Shown, why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
+pub(crate) fn unless_cropped(shown: Shown, why: LeftOut) -> Option<std::result::Result<usize, LeftOut>> {
     if let Ok(picture) = shown {
         kept_crop(picture.crop)?;
     }
@@ -1443,9 +1436,10 @@ fn vml_fraction(v: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_zip as zip;
+
     use super::*;
-    use crate::cmd::fileio::zip;
-    use crate::tests_links::png;
+    use crate::tests::{READERS, png, rectangle_file};
 
     /// The files of a Word document's package that holds `media` and shows the pictures of the
     /// parts `shown`, one after the other.
@@ -1476,7 +1470,7 @@ mod tests {
     /// What is placed of the document `zip` within `limits`: the number of files its pictures
     /// show, the picture each character shows, and the warnings.
     fn placed(zip: &[u8], limits: Limits) -> (usize, Vec<usize>, Vec<String>) {
-        let (story, warnings) = super::super::import_within(zip, limits, "file.place").unwrap();
+        let (story, warnings) = super::super::import_within(zip, limits, READERS, "file.place").unwrap();
         (story.pictures.art.len(), story.pictures.shown, warnings)
     }
 
@@ -1494,7 +1488,7 @@ mod tests {
         let rels = format!("<Relationships>{}</Relationships>", (0..100).map(one).collect::<String>());
         let zip = zip::store(&[(format!("{folder}_rels/document.xml.rels"), rels)]).unwrap();
         let zip = Archive::open(&zip, 1).unwrap();
-        let mut drawings = Drawings::new(&zip, &format!("{folder}document.xml"), Limits::default(), "test").unwrap();
+        let mut drawings = Drawings::new(&zip, &format!("{folder}document.xml"), Limits::default(), READERS, "test").unwrap();
         let kept: usize = drawings.targets.values().map(|target| target.part.as_ref().map_or(0, String::len)).sum();
         assert_eq!((drawings.targets.len(), kept), (100, 100 * "a.png".len()));
         assert_eq!(drawings.target("99"), Some(format!("{folder}a.png")));
@@ -1584,7 +1578,7 @@ mod tests {
         // Two of the three markers, of two pictures each, are within the limit, and so are both pictures
         // in the text.
         let limits = Limits { pictures: 5, ..Limits::default() };
-        let (story, warnings) = super::super::import_within(&zip, limits, "file.place").unwrap();
+        let (story, warnings) = super::super::import_within(&zip, limits, READERS, "file.place").unwrap();
         let text: Vec<&str> = story.runs.iter().filter(|r| r.inline.is_none()).map(|r| r.text.trim_start()).collect();
         assert_eq!(text, ["Text\n", "Text\n==\tText\n"]);
         assert_eq!(story.pictures.shown, [0, 0, 0, 0, 1, 1]);
@@ -1593,7 +1587,7 @@ mod tests {
         let start = "picture bullets in the Word document were placed as characters: the first of them is past the limits";
         assert!(warnings[0].starts_with(start), "{}", warnings[0]);
         // With no room for the first marker, the bullet's picture makes no symbol.
-        let (story, warnings) = super::super::import_within(&zip, Limits { pictures: 1, ..Limits::default() }, "file.place").unwrap();
+        let (story, warnings) = super::super::import_within(&zip, Limits { pictures: 1, ..Limits::default() }, READERS, "file.place").unwrap();
         assert_eq!((story.pictures.shown, story.pictures.pictures.len(), story.pictures.art.len()), (vec![0], 1, 1));
         assert!(warnings[0].starts_with(start), "{warnings:?}");
         // The second picture of the bullet, which the text doesn't show here, isn't read.
@@ -1684,7 +1678,7 @@ mod tests {
         let media = [("a.wmf", wmf.as_slice()), ("b.png", image.as_slice())];
         let zip = zip::store(&files(&media, &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
-        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), "test").unwrap();
+        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), READERS, "test").unwrap();
         assert_eq!(d.art("a.wmf"), Ok(0));
         // The metafile and its art, and then the image's file and its pixel.
         let bytes = d.spent + image.len() as u64 + 4;
@@ -1710,7 +1704,7 @@ mod tests {
         let media = [("a.wmf", wmf.as_slice()), ("b.wmf", wmf.as_slice())];
         let zip = zip::store(&files(&media, &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
-        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), "test").unwrap();
+        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), READERS, "test").unwrap();
         assert_eq!((d.art("a.wmf"), d.art("b.wmf")), (Ok(0), Ok(1)));
         // Both files are read, and no copy of either is within the limits.
         let limits = Limits { bytes: d.spent, ..Limits::default() };
@@ -1733,7 +1727,7 @@ mod tests {
         let doc = parse(&sized_part(&archive, main, "test").unwrap().unwrap(), main, "test").unwrap();
         let drawings: Vec<&El> = doc.descendants().filter(|n| n.name == "w:drawing").collect();
         assert_eq!(drawings.len(), 3);
-        let mut d = Drawings::new(&archive, main, Limits::default(), "test").unwrap();
+        let mut d = Drawings::new(&archive, main, Limits::default(), READERS, "test").unwrap();
         BLIPS_SEEN.with(|seen| seen.set(0));
         let token = cancel::CancelToken::new();
         cancel::scope(&token, None, || {
@@ -1783,7 +1777,7 @@ mod tests {
         let zip = zip::store(&files(&[("a.wmf", &wmf)], &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
         let picture = |crop: f64| Picture { art: 0, size: None, crop: [crop, 0.0, 0.0, 0.0], turn: 0.0, flip: (false, false), opacity: 1.0 };
-        let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, "file.place").unwrap();
+        let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, READERS, "file.place").unwrap();
         let mut d = within(MAX_RASTER_ALLOC);
         assert_eq!(d.picture("a.wmf", picture(0.0)), Some(Ok(0)));
         let once = d.spent;
@@ -1811,11 +1805,7 @@ mod tests {
 
     /// A WMF file of a rectangle on a page of 100 by 100 points.
     fn wmf() -> Vec<u8> {
-        let mut s = crate::Session::new();
-        s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
-        s.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
-        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
-        vectorcraft_metafile::export(&s.doc().unwrap().doc, page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes
+        rectangle_file((100.0, 100.0), Rect::new(10.0, 10.0, 50.0, 40.0), vectorcraft_metafile::Kind::Wmf)
     }
 
     #[test]
@@ -1865,7 +1855,7 @@ mod tests {
         let media: [(&str, &[u8]); 5] = [("a.wmf", &file), ("a.wmz", &packed), ("bad.wmz", &damaged), ("text.wmz", &text), ("empty.wmz", &empty)];
         let zip = zip::store(&files(&media, &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
-        let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, "file.place").unwrap();
+        let within = |bytes: u64| Drawings::new(&archive, "word/document.xml", Limits { bytes, ..Limits::default() }, READERS, "file.place").unwrap();
         // What the art takes, however the file is stored.
         let mut d = within(MAX_RASTER_ALLOC);
         assert_eq!(d.art("a.wmf"), Ok(0));
@@ -1919,7 +1909,7 @@ mod tests {
         let packed = gzip(&large);
         let zip = zip::store(&files(&[("a.wmz", &packed), ("b.wmz", &gzip(&wmf()))], &[])).unwrap();
         let archive = Archive::open(&zip, 10).unwrap();
-        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), "file.place").unwrap();
+        let mut d = Drawings::new(&archive, "word/document.xml", Limits::default(), READERS, "file.place").unwrap();
         assert_eq!((d.art("a.wmz"), d.spent, d.given_back), (Err(LeftOut::Limit), packed.len() as u64, MAX_PICTURE as u64 + 1));
         assert_eq!(d.art("b.wmz"), Ok(0), "the next one is within the limits");
     }

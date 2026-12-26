@@ -109,9 +109,10 @@ use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::pictures::Limits;
+use super::pictures::Readers;
 use super::stories::{NOTE_NAMES, story_end};
 use super::text::{self, Story};
-use super::{EngineError, Paint, Result, bad, fileio};
+use super::{DOC_EXTS, EngineError, Format, Paint, Result, bad, extension};
 
 mod boxes;
 mod floating;
@@ -121,10 +122,10 @@ mod notes;
 mod pictures;
 
 /// Word 97-2003 documents as `file.place` reports them.
-pub(super) const FORMAT: fileio::Format = fileio::Format {
+pub const FORMAT: Format = Format {
     id: "doc",
     label: "Word 97-2003",
-    extensions: fileio::DOC_EXTS,
+    extensions: DOC_EXTS,
     mime: "application/msword",
     read: true,
     write: false,
@@ -174,16 +175,16 @@ const FC_LCB_97: u16 = 0x005D;
 
 /// Is the file `name` with `bytes` a Word 97-2003 document: a compound file named `.doc`, or one
 /// that holds a `WordDocument` stream?
-pub(super) fn is_doc(name: &str, bytes: &[u8]) -> bool {
+pub fn is_doc(name: &str, bytes: &[u8]) -> bool {
     craft_cfb::sniff(bytes)
-        && (fileio::DOC_EXTS.contains(&fileio::extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
+        && (DOC_EXTS.contains(&extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
 }
 
 /// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
 /// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
 /// their character and paragraph formatting and pictures, and a warning for each kind of content left
 /// out or changed.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
+pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
     let fib = Fib::read(&wd, cmd)?;
@@ -234,7 +235,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let headers = headers.unwrap_or_default();
     r.seen.unused_headers = headers.unused;
     r.headers = headers.starts;
-    r.pictures = pictures::Inline::new(&file, Limits::default());
+    r.pictures = pictures::Inline::new(&file, Limits::default(), readers);
     r.floating = floating;
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     // Pictures aren't read after Cancel.
@@ -680,10 +681,10 @@ fn operand_len(sprm: u16, rest: &[u8]) -> Option<usize> {
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-access"))]
 thread_local! {
     /// The Prls [`each_prl`] read on this thread.
-    pub(crate) static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static PRLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Calls `f` with each Prl of `grpprl`: its sprm and its operand. False when the list is cut short: its
@@ -691,7 +692,7 @@ thread_local! {
 fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-access"))]
         PRLS_READ.with(|n| n.set(n.get() + 1));
         let rest = grpprl.get(at + 2..).unwrap_or_default();
         let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };

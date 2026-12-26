@@ -114,6 +114,7 @@ vectorcraft-import = { path = "crates/import", default-features = false }
 vectorcraft-font = { path = "crates/font" }
 vectorcraft-zip = { path = "crates/zip" }
 vectorcraft-graph = { path = "crates/graph" }
+vectorcraft-text-import = { path = "crates/text-import" }
 vectorcraft-ui-egui = { path = "crates/ui-egui" }
 vectorcraft-ui-dialogs = { path = "crates/ui-dialogs" }
 vectorcraft-overlay-gpu = { path = "crates/overlay-gpu" }

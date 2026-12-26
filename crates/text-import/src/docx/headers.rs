@@ -293,9 +293,11 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+    use vectorcraft_zip as zip;
+
     use super::super::{MAX_PARAGRAPHS, MAX_PART, W, import, parse, pictures};
     use super::*;
-    use crate::cmd::fileio::zip;
+    use crate::tests::READERS;
 
     const MAIN: &str = "word/document.xml";
     const R: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -326,7 +328,7 @@ mod tests {
         let zip = zip::store(files).unwrap();
         let zip = Archive::open(&zip, MAX_FILES).unwrap();
         let doc = parse(files[0].1, MAIN, "test").unwrap();
-        let drawings = Drawings::new(&zip, MAIN, pictures::Limits::default(), "test").unwrap();
+        let drawings = Drawings::new(&zip, MAIN, pictures::Limits::default(), READERS, "test").unwrap();
         let mut room = Room::after(&zip, MAIN, most);
         let headers = read(&zip, (MAIN, &doc), &drawings, &mut room, "test");
         (headers, room.left)
@@ -429,7 +431,7 @@ mod tests {
             let mut part = part_of("hdr", text);
             part.push_str(&" ".repeat(MAX_PART - main.len() - part.len()));
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/settings.xml", &settings), ("word/h.xml", &part)];
-            let (story, warnings) = import(&zip::store(&files).unwrap(), "test").unwrap();
+            let (story, warnings) = import(&zip::store(&files).unwrap(), READERS, "test").unwrap();
             (story.paras.len(), warnings)
         };
         let past = |name: &str| format!("with the parts before it, `word/{name}.xml` unpacks to more than 16 MB");
@@ -450,7 +452,7 @@ mod tests {
             let rels = rels([("a".to_string(), "h.xml".to_string())]);
             let part = part_of("hdr", &["<w:p/>".repeat(paragraphs - 1), "<w:p><w:r><w:t>Header</w:t></w:r></w:p>".to_string()].concat());
             let files = [(MAIN, &main), ("word/_rels/document.xml.rels", &rels), ("word/h.xml", &part)];
-            import(&zip::store(&files).unwrap(), "test").map(|(story, _)| story.paras.len())
+            import(&zip::store(&files).unwrap(), READERS, "test").map(|(story, _)| story.paras.len())
         };
         // The main text's second paragraph is blank: it is dropped, and counts too.
         assert_eq!(places(MAX_PARAGRAPHS - 2).unwrap(), MAX_PARAGRAPHS - 1);

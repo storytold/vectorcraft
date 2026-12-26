@@ -11,7 +11,7 @@
 //! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
 //! that text when the picture can't be placed.
 //!
-//! The RTF reader (`place/rtf/lists.rs`) fills [`Lists`] from an RTF file's list tables and counts and
+//! The RTF reader (`rtf/lists.rs`) fills [`Lists`] from an RTF file's list tables and counts and
 //! writes its markers with it.
 
 use std::collections::HashMap;
@@ -26,11 +26,11 @@ use super::{MAX_STYLE_ID, NumProps, ParaProps, Reader, RunProps, attr, child, lo
 /// definition, number instance and level and their text; the ones after that are ignored.
 const MAX_LISTS: usize = 16 << 20;
 /// The most bytes of a list level's text read, and of the marker written from it.
-pub(in crate::cmd::place) const MAX_MARKER: usize = 256;
+pub(crate) const MAX_MARKER: usize = 256;
 
 /// How a list level writes its number (`w:numFmt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(in crate::cmd::place) enum Format {
+pub(crate) enum Format {
     /// The level's text is the marker.
     #[default]
     Bullet,
@@ -43,7 +43,7 @@ pub(in crate::cmd::place) enum Format {
 
 /// Which numbers in a level's marker are in Arabic digits instead of their own formats.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(in crate::cmd::place) enum Legal {
+pub(crate) enum Legal {
     #[default]
     No,
     /// Those of the levels before it (`\levellegal` in an RTF file).
@@ -54,27 +54,27 @@ pub(in crate::cmd::place) enum Legal {
 
 /// A level of a list definition (`w:lvl`).
 #[derive(Default)]
-pub(in crate::cmd::place) struct Level {
+pub(crate) struct Level {
     /// 0 to 8.
-    pub(in crate::cmd::place) index: usize,
-    pub(in crate::cmd::place) start: u32,
-    pub(in crate::cmd::place) format: Format,
+    pub(crate) index: usize,
+    pub(crate) start: u32,
+    pub(crate) format: Format,
     /// The marker, `%1` to `%9` standing for the numbers of levels 1 to 9. In the text of a number,
     /// U+0000 is a `%` that stands for itself (an RTF file's; a Word document's text has none).
-    pub(in crate::cmd::place) text: String,
+    pub(crate) text: String,
     /// The number of the picture bullet that replaces each character of the marker.
-    pub(in crate::cmd::place) picture: Option<u32>,
+    pub(crate) picture: Option<u32>,
     /// What is between the marker and the paragraph's text: a tab, a space or nothing.
-    pub(in crate::cmd::place) suffix: &'static str,
+    pub(crate) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
-    pub(in crate::cmd::place) right: bool,
-    pub(in crate::cmd::place) legal: Legal,
+    pub(crate) right: bool,
+    pub(crate) legal: Legal,
     /// The level starts again after a paragraph at one of this many first levels.
-    pub(in crate::cmd::place) restart: Option<usize>,
+    pub(crate) restart: Option<usize>,
     /// The paragraph style that puts its paragraphs at this level.
-    pub(in crate::cmd::place) style: Option<String>,
-    pub(in crate::cmd::place) para: ParaProps,
-    pub(in crate::cmd::place) run: RunProps,
+    pub(crate) style: Option<String>,
+    pub(crate) para: ParaProps,
+    pub(crate) run: RunProps,
 }
 
 /// A list definition (`w:abstractNum`).
@@ -106,7 +106,7 @@ struct Num {
 
 /// The numbering part.
 #[derive(Default)]
-pub(in crate::cmd::place) struct Lists {
+pub(crate) struct Lists {
     definitions: Vec<Definition>,
     nums: Vec<Num>,
     /// The place in [`Self::nums`] of each `w:numId`.
@@ -128,7 +128,7 @@ pub(in crate::cmd::place) struct Lists {
 
 /// What the text of a marker changed.
 #[derive(Clone, Copy, Debug, Default)]
-pub(in crate::cmd::place) struct Changed {
+pub(crate) struct Changed {
     /// A number is in Arabic digits instead of its own format ([`Format::Other`]).
     number: bool,
     /// A symbol font's bullet that no list bullet is like is a dot.
@@ -136,30 +136,30 @@ pub(in crate::cmd::place) struct Changed {
 }
 
 /// The marker of a paragraph of a list.
-pub(in crate::cmd::place) struct Marker {
+pub(crate) struct Marker {
     /// The list that draws this marker, when VectorCraft has one; a numbered one starts at the
     /// paragraph's number.
-    pub(in crate::cmd::place) list: Option<ParaList>,
-    pub(in crate::cmd::place) text: String,
+    pub(crate) list: Option<ParaList>,
+    pub(crate) text: String,
     /// The number of the picture bullet that replaces the marker's characters, and how many it
     /// replaces.
     pub(super) picture: Option<(u32, usize)>,
     /// What `text` changed, for the reader to give to [`Lists::tell`] when it places the text. A marker
     /// with a picture bullet has the text placed only when the picture isn't.
-    pub(in crate::cmd::place) changed: Changed,
+    pub(crate) changed: Changed,
     /// What is between the marker and the paragraph's text.
-    pub(in crate::cmd::place) suffix: &'static str,
+    pub(crate) suffix: &'static str,
     /// The marker ends at the first line's start instead of starting there.
-    pub(in crate::cmd::place) right: bool,
+    pub(crate) right: bool,
     /// The level's run properties, which apply over the paragraph mark's.
-    pub(in crate::cmd::place) run: RunProps,
+    pub(crate) run: RunProps,
     /// The paragraph mark's font is a symbol font, which doesn't have the text's characters.
-    pub(in crate::cmd::place) not_in_mark_font: bool,
+    pub(crate) not_in_mark_font: bool,
 }
 
 impl Lists {
     /// Counts `bytes` more kept; false when they are past [`MAX_LISTS`].
-    pub(in crate::cmd::place) fn keep(&mut self, bytes: usize) -> bool {
+    pub(crate) fn keep(&mut self, bytes: usize) -> bool {
         let kept = self.kept.saturating_add(bytes);
         if kept > MAX_LISTS {
             self.left_out = true;
@@ -176,25 +176,25 @@ impl Lists {
     }
 
     /// Every list goes on where story `story` left it.
-    pub(in crate::cmd::place) fn set_story(&mut self, story: u32) {
+    pub(crate) fn set_story(&mut self, story: u32) {
         self.story = story;
     }
 
     /// A marker is placed whose text `changed` something.
-    pub(in crate::cmd::place) fn tell(&mut self, changed: Changed) {
+    pub(crate) fn tell(&mut self, changed: Changed) {
         self.changed.number |= changed.number;
         self.changed.bullet |= changed.bullet;
     }
 
     /// Takes over what the markers of `other` changed, and that lists of it were left out.
-    pub(in crate::cmd::place) fn tell_of(&mut self, other: &Lists) {
+    pub(crate) fn tell_of(&mut self, other: &Lists) {
         self.tell(other.changed);
         self.left_out |= other.left_out;
     }
 
     /// What the markers written changed, and that lists were left out, in the words for `file` ("RTF
     /// file").
-    pub(in crate::cmd::place) fn warnings(&self, file: &str) -> Vec<String> {
+    pub(crate) fn warnings(&self, file: &str) -> Vec<String> {
         let most = MAX_LISTS >> 20;
         [
             (self.changed.number, format!("the {file}'s list numbers in a format VectorCraft doesn't have were written in Arabic digits")),
@@ -207,7 +207,7 @@ impl Lists {
     }
 
     /// Adds a list definition with `levels`, and returns its place. None: it is past [`MAX_LISTS`].
-    pub(in crate::cmd::place) fn define(&mut self, levels: Vec<Level>) -> Option<usize> {
+    pub(crate) fn define(&mut self, levels: Vec<Level>) -> Option<usize> {
         let bytes: usize = levels.iter().map(|l| size_of::<Level>() + l.text.len()).sum();
         if !self.keep(size_of::<Definition>() + bytes) {
             return None;
@@ -219,7 +219,7 @@ impl Lists {
     /// Adds an instance of the list at `definition`, whose levels start at `starts` where it gives a
     /// number and are replaced by those of `levels`, and returns its place. None: it is past
     /// [`MAX_LISTS`].
-    pub(in crate::cmd::place) fn instance(&mut self, definition: usize, starts: [Option<u32>; LIST_LEVELS], levels: Vec<Level>) -> Option<usize> {
+    pub(crate) fn instance(&mut self, definition: usize, starts: [Option<u32>; LIST_LEVELS], levels: Vec<Level>) -> Option<usize> {
         let bytes: usize = levels.iter().map(|l| size_of::<Level>() + l.text.len()).sum();
         if !self.keep(size_of::<Num>() + bytes) {
             return None;
@@ -230,7 +230,7 @@ impl Lists {
 
     /// Puts `level` in place of the level with its index in the definition of list instance `num`.
     /// `restart`: the level's next paragraph starts it again.
-    pub(in crate::cmd::place) fn set_level(&mut self, num: usize, level: Level, restart: bool) {
+    pub(crate) fn set_level(&mut self, num: usize, level: Level, restart: bool) {
         if restart {
             self.restart(num, level.index);
         }
@@ -242,7 +242,7 @@ impl Lists {
     }
 
     /// Makes the next paragraph at level `index` of list instance `num` start the level again.
-    pub(in crate::cmd::place) fn restart(&mut self, num: usize, index: usize) {
+    pub(crate) fn restart(&mut self, num: usize, index: usize) {
         let definition = self.nums.get(num).and_then(|n| self.definitions.get_mut(n.definition));
         if let Some(count) = definition.and_then(|d| d.counts.get_mut(index)) {
             *count = None;
@@ -252,7 +252,7 @@ impl Lists {
     /// Counts the paragraph last counted at level `index` of list instance `num` next again, to the
     /// number in `text`, its marker without the spaces around it. False: no number in the level's format
     /// is there, and the count stays.
-    pub(in crate::cmd::place) fn count_again(&mut self, num: usize, index: usize, text: &str) -> bool {
+    pub(crate) fn count_again(&mut self, num: usize, index: usize, text: &str) -> bool {
         let written = self.level(num, index).and_then(|level| {
             let Format::Number(style) = level.format else { return None };
             let (before, after) = level.text.split_once(&format!("%{}", index + 1))?;
@@ -276,12 +276,12 @@ impl Lists {
     }
 
     /// The paragraph properties of level `index` of list instance `num`.
-    pub(in crate::cmd::place) fn para(&self, num: usize, index: usize) -> Option<&ParaProps> {
+    pub(crate) fn para(&self, num: usize, index: usize) -> Option<&ParaProps> {
         self.level(num, index).map(|l| &l.para)
     }
 
     /// The bytes of the text of level `index` of list instance `num`.
-    pub(in crate::cmd::place) fn text_len(&self, num: usize, index: usize) -> usize {
+    pub(crate) fn text_len(&self, num: usize, index: usize) -> usize {
         self.level(num, index).map_or(0, |l| l.text.len())
     }
 
@@ -300,7 +300,7 @@ impl Lists {
     /// A level before this one that no paragraph has counted is at its start, and the next
     /// paragraph there counts on from it. The levels after this one start again, unless their
     /// `w:lvlRestart` says otherwise.
-    pub(in crate::cmd::place) fn count(&mut self, num: usize, index: usize) -> Option<u32> {
+    pub(crate) fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
         let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
         let restarts: [bool; LIST_LEVELS] =
@@ -332,7 +332,7 @@ impl Lists {
     /// is [`Reader::fonts`] and `mark` the number there of the paragraph mark's font, which a level
     /// without a font of its own has. Its text is empty when the level is blank or hidden. None:
     /// the list has no such level.
-    pub(in crate::cmd::place) fn marker(&mut self, num: usize, index: usize, mark: Option<usize>, fonts: &[String]) -> Option<Marker> {
+    pub(crate) fn marker(&mut self, num: usize, index: usize, mark: Option<usize>, fonts: &[String]) -> Option<Marker> {
         let number = self.count(num, index)?;
         let level = self.level(num, index)?;
         let mut run = level.run;
@@ -432,7 +432,7 @@ fn switch_story<T: Default>(state: &mut T, of: &mut u32, story: u32, others: &mu
 /// marker. `text` is the story's text, and `spans` holds its characters in runs of one formatting.
 /// Each of `paras` has its list, whether its marker is text that ends at its first tab, and whether
 /// the marker is right-aligned.
-pub(in crate::cmd::place) fn settle<'p, C: Copy + Default>(
+pub(crate) fn settle<'p, C: Copy + Default>(
     text: &str,
     spans: &[(String, C)],
     paras: impl Iterator<Item = (&'p mut Option<ParaList>, bool, bool)>,
@@ -471,7 +471,7 @@ pub(in crate::cmd::place) fn settle<'p, C: Copy + Default>(
 
 /// The tab stop that takes the text after a marker placed as text (`marker_tab`) to the start
 /// indent, at `left`, when the first line hangs (`first`) before it; both in twips.
-pub(in crate::cmd::place) fn marker_stop(marker_tab: bool, first: f64, left: f64) -> Option<TabStop> {
+pub(crate) fn marker_stop(marker_tab: bool, first: f64, left: f64) -> Option<TabStop> {
     // No tab stop is before the frame's edge, where a negative start indent is.
     (marker_tab && first < 0.0).then(|| TabStop {
         position: (left.max(0.0) / 20.0).min(1296.0),
@@ -526,7 +526,7 @@ fn number_of(text: &str, style: NumberStyle) -> Option<u32> {
 
 /// The symbol font that `font` names. Wingdings 2 and 3 are both "Wingdings 2": [`bullet`] knows no
 /// code of either.
-pub(in crate::cmd::place) fn symbol_font(font: &str) -> Option<&'static str> {
+pub(crate) fn symbol_font(font: &str) -> Option<&'static str> {
     Some(match font.to_ascii_lowercase().as_str() {
         "symbol" | "symbolmt" | "symbol mt" => "Symbol",
         "wingdings" | "wingdings-regular" => "Wingdings",
