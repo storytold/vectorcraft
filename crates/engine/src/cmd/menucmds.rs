@@ -1228,7 +1228,7 @@ fn rasterize_whole_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Va
     for n in &mut shown {
         // The image draws a hidden object too, so its effects count.
         n.visible = true;
-        super::flatten::drop_hidden_art(n, doc.page_knockout);
+        super::flatten::drop_hidden_art(n, super::flatten::ClearShape::on_page(doc));
     }
     effects::try_whole_effects(|| rasterize_art_showing(doc, nodes.clone(), Some(shown), p, cmd, true, false))
         .map_err(|_| EngineError::Other(RASTERIZE_INCOMPLETE.into()))??;

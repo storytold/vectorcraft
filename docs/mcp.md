@@ -13246,8 +13246,9 @@ in color separations with `colorizer: "backdropContent"`, or one whose repeated 
 instance that the separations recolor. It is expanded before the transparency is flattened, so it is written without the
 distortion, and `warnings` says so. Where the Repeater is drawn, a group, layer or compound shape around it with a fill
 or stroke of its own still loses its geometry and Pathfinder effects. When no warning about a Repeater covers that, the
-reply has a warning that such effects can be missing, in `warnings`, or in `warningDetails` for
-`object.flattenTransparency`. It is given once, however many groups lost their effects. An export or a print job also
+reply has a warning that such effects can be missing, in `warnings`. `object.flattenTransparency` fails instead when a
+Repeater that shows in the art it flattens does not fit. The warning is given once, however many groups lost their
+effects. An export or a print job also
 gives it for a shown group outside the pages it writes, but not for one on a layer that a print job leaves out. A native
 file or template keeps the effects, so exporting or saving one does not give this warning, also when
 the PDF copy in the file lacks them.
