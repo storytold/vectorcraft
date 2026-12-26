@@ -147,7 +147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Brush",
             [],
             None,
-            "{name, expandStrokes?: bool (default false), trimInnerStrokeLobes?: bool} | {names: [name…], expandStrokes?, trimInnerStrokeLobes?} delete brushes; strokes using them, including type path strokes, become plain strokes. With expandStrokes: true, the paths, compound paths and compound shapes in the layers and in opacity masks that a visible stroke paints with one of the brushes, hidden and locked ones included, first have their appearance expanded (as effect.expandAppearance does, so their other visible fills and strokes become objects too, and their hidden ones are removed and not counted), in the same undo step; strokes that can't be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes, the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group, Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs, patterns and the art of other brushes) become plain strokes, and trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry) applies to the outlines → {plainStrokes: how many strokes became plain, warning?}; when an object can't be expanded in full, an error, and nothing changes",
+            "{name, expandStrokes?: bool (default false), trimInnerStrokeLobes?: bool} | {names: [name…], expandStrokes?, trimInnerStrokeLobes?} delete brushes; strokes using them, including type path strokes, become plain strokes. With expandStrokes: true, the paths, compound paths and compound shapes in the layers and in opacity masks that a visible stroke paints with one of the brushes, hidden and locked ones included, first have their appearance expanded (as effect.expandAppearance does, so their other visible fills and strokes become objects too, and their hidden ones are removed and not counted), in the same undo step; strokes that can't be expanded (type, clipping paths, hidden strokes of objects that aren't expanded, a group's or layer's own strokes, the members of a group or layer with fills, strokes or geometry effects of its own, the members of a blend, repeat, envelope, Intertwine group, Shaper group, Live Paint group, graph, dimension or Objects on Path group, graphic styles, symbols, graph designs, patterns and the art of other brushes) become plain strokes, and trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry) applies to the outlines → {plainStrokes: how many strokes became plain, warning? (also when expanded art lost text wrap options because wrapping text around it would take too much work), warningDetails? (the same warnings as separate strings)}; when an object can't be expanded in full, an error, and nothing changes",
             has_doc,
             brush_delete
         ),
@@ -265,7 +265,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Break Link to Symbol",
             [],
             None,
-            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids}",
+            "{ids?|id?} expand selected instances into plain art (with their appearance changes to a dynamic symbol), placed through the symbol's 9-slice guides when it has them, with the instance's opacity mask and its own bounding box (square after Reset Bounding Box), and with the effects on the whole instance except a visible Pathfinder effect, which an instance does not draw (effects on the instance's own fill or stroke are left out); a hidden or locked instance's art stays hidden or locked and is not selected; an instance in an Intertwine group is refused, and nothing changes, when its art holds what object.intertwine.make refuses → {ids, warning?: art lost the text wrap options of its instance because wrapping text around it would take too much work, warningDetails?: [the warning]}",
             has_selection,
             symbol_break_link
         ),
@@ -301,7 +301,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Symbol",
             [],
             None,
-            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false)",
+            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false) → nothing, or {warning, warningDetails: [the warning]} when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
             has_doc,
             symbol_delete
         ),

@@ -6,6 +6,7 @@ use super::{
     brush, color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
     switch_or,
 };
+use crate::cmd::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::VariantBases;
 
@@ -689,18 +690,23 @@ fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
 }
 
 /// Give `art`, which [`expanded_instance`] made of `inst`, the text wrap options of `inst`
-/// ([`Node::take_text_wrap`]). Art too large for them keeps the options the symbol's art has. When the
-/// art is a group whose objects share text wrap options, these objects take the instance's instead,
-/// unless they are too large together ([`Node::replace_shared_text_wrap`]).
+/// ([`Node::take_text_wrap`]). When the art is a group whose objects share text wrap options, these
+/// objects take the instance's instead, unless they are too large together
+/// ([`Node::replace_shared_text_wrap`]). Art too large for the instance's options keeps those the
+/// symbol's art has, and the loss is noted ([`note_dropped`]) unless those are the same.
 fn take_instance_wrap(art: &mut Node, inst: &Node) {
     if art.replace_shared_text_wrap(inst) {
         return;
     }
     let own = art.extras().wrap;
-    art.take_text_wrap(inst);
+    let found = art.found_text_wrap();
+    // Objects that share options keep them only when they are too large for the instance's.
+    let members_too_large = own.is_none() && found.is_some();
+    let dropped = art.take_text_wrap(inst) || members_too_large;
     if own.is_some() && art.extras().wrap.is_none() {
         art.extras_mut().wrap = own;
     }
+    note_dropped(dropped && inst.extras().wrap.is_some() && found != inst.extras().wrap);
 }
 
 /// The placement estimate for instance `inst` in `d`: its
@@ -846,11 +852,12 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
         return expand_in_place(d, id).map(Some);
     }
     let faces = crate::cmd::flatten::shows_faces(d, &inst);
-    let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let Some((art, wrap_dropped)) = crate::cmd::flatten::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
     let art = Node { id, visible: inst.visible, locked: inst.locked, ..d.reid(&art) };
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = art;
+    note_dropped(wrap_dropped);
     Ok(Some(true))
 }
 
@@ -948,7 +955,7 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
     let iso = s.doc()?.isolation;
-    let out = s.edit("Break Link to Symbol", |d, sel| {
+    let break_all = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<Vec<NodeId>> {
         let fresh = d.new_art.get();
         let made = break_links(d, &ids, "symbol.breakLink")?;
         // Art that is hidden or locked, or in a hidden or locked group or layer, is left out of the
@@ -962,9 +969,12 @@ pub(super) fn symbol_break_link(s: &mut Session, p: &Value) -> Result<Value> {
             };
             keep.then_some(*art)
         }));
-        Ok(made.into_iter().map(|(_, art)| art).collect::<Vec<_>>())
-    })?;
-    Ok(json!({ "ids": ids_json(&out) }))
+        Ok(made.into_iter().map(|(_, art)| art).collect())
+    };
+    let (out, wrap_dropped) = with_dropped(|| s.edit("Break Link to Symbol", break_all))?;
+    let mut reply = json!({ "ids": ids_json(&out) });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1088,7 +1098,7 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.end_text_edit();
     }
     let label = if several { "Delete Symbols" } else { "Delete Symbol" };
-    crate::cmd::symboledit::edit_out(s, editing, label, |d, sel| {
+    let delete = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
@@ -1123,11 +1133,17 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         remove_symbols(d, &names.iter().cloned().collect());
         Ok(())
-    })?;
+    };
+    let ((), wrap_dropped) = with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete))?;
     if let Some(se) = &session {
         crate::cmd::symboledit::leave_editing(s, se)?;
     }
-    ok()
+    if !wrap_dropped {
+        return ok();
+    }
+    let mut reply = json!({});
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {

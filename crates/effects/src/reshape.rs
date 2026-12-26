@@ -3351,7 +3351,8 @@ pub fn clipping_type_art<E>(n: &Node, inline_bounds: &InlineBounds, reserve: imp
 /// Clipping path `clip` of a clip group as a clipping path of the region it clips to
 /// ([`crate::clip_outline`]), with its id, name, visibility and text wrap options. For type that
 /// paints, the geometry effects of its fills and strokes reshape what they paint and leave that
-/// region as it is. `None` when it has nothing to clip by.
+/// region as it is. A path past the outline limit has no text wrap options, which the caller sees by
+/// comparing it with `clip`. `None` when it has nothing to clip by.
 pub fn clip_region_path(clip: &Node) -> Option<Node> {
     clip_region_path_reserving(clip, None)
 }
@@ -3365,7 +3366,7 @@ pub(crate) fn clip_region_path_reserving(clip: &Node, reserve: Option<ReserveArt
     }
     p.name = clip.name.clone();
     p.visible = clip.visible;
-    p.take_text_wrap(clip);
+    let _ = p.take_text_wrap(clip);
     Some(p)
 }
 

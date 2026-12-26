@@ -375,12 +375,12 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
     let mut global_edit = s.doc_mut()?.global_edit.take();
     let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
     // Pixels are drawn when an object with raster effects expands.
-    let (plain, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+    let (expanded, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
         s.edit("Delete Brush", |d, _| {
-            crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
+            let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
             let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
             store_library(d, &mut lib, renames);
-            Ok(plain)
+            Ok((plain, wrap_dropped))
         })
     });
     let st = s.doc_mut()?;
@@ -388,13 +388,17 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
         ge.members.retain(|(id, _)| st.doc.node(*id).zip(before.node(*id)).is_some_and(|(now, was)| now.kind == was.kind));
     }
     st.global_edit = global_edit.filter(|ge| ge.members.len() > 1);
-    let plain = plain?;
+    let (plain, wrap_dropped) = expanded?;
     if plain > 0 {
         warnings.push(STROKES_MADE_PLAIN);
+    }
+    if wrap_dropped {
+        warnings.push(crate::cmd::textwrap_results::WRAPS_DROPPED);
     }
     let mut out = json!({ "plainStrokes": plain });
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }
