@@ -302,7 +302,7 @@ fn the_paste_queries_list_what_the_characters_bring() {
     let ink = serde_json::to_value(doc(&s).tint_paint("Ink", 1.0).unwrap()).unwrap();
     s.execute("charStyle.new", &json!({"name": "Inked", "attrs": {"fill": ink}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Inked", "id": from.0, "start": 3, "end": 6})).unwrap();
-    s.execute("text.setFormat", &json!({"id": from.0, "start": 3, "end": 6, "fill": "#123456"})).unwrap();
+    s.execute("text.setStyle", &json!({"id": from.0, "start": 3, "end": 6, "fill": "#123456"})).unwrap();
     let copy = |s: &mut Session, range| s.clipboard = Clipboard::of_type(s.doc().unwrap(), from, Some(range)).unwrap();
     let copies = [0..2, 0..6, 3..6].map(|range| {
         copy(&mut s, range);
