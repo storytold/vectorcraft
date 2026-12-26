@@ -97,7 +97,7 @@ impl Write for ClipboardWriter {
 }
 
 impl Clipboard {
-    /// The clipboard as the private flavour's bytes ([`PRIVATE`]).
+    /// The clipboard as the private flavour's bytes ([`PRIVATE`]); none when it holds more than a read takes.
     pub fn to_private(&self) -> Vec<u8> {
         self.private_from(super::process_tag())
     }
@@ -107,7 +107,8 @@ impl Clipboard {
         self.private_with_limit(process, usize::MAX).unwrap_or_default()
     }
 
-    /// Encodes the private clipboard flavour up to the system clipboard's byte limit.
+    /// Encodes the private clipboard flavour up to the system clipboard's byte limit. `None` past it, and
+    /// for a copy that holds more than [`Self::from_private`] takes.
     pub fn to_private_bounded(&self, max_bytes: usize) -> Option<Vec<u8>> {
         self.private_with_limit(super::process_tag(), max_bytes)
     }
@@ -120,12 +121,15 @@ impl Clipboard {
             profiles.clear();
         }
         let carries = !profiles.is_empty();
-        let bytes = self.private_with_profiles(process, max_bytes, profiles);
+        let limits = (max_bytes, MAX_DOCUMENT);
+        let bytes = self.private_with_profiles(process, limits, profiles);
         // Without room for the profiles, the copy goes without them.
-        if bytes.is_none() && carries { self.private_with_profiles(process, max_bytes, BTreeMap::new()) } else { bytes }
+        if bytes.is_none() && carries { self.private_with_profiles(process, limits, BTreeMap::new()) } else { bytes }
     }
 
-    fn private_with_profiles(&self, process: u64, max_bytes: usize, profiles: BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    /// The private flavour in at most `max_bytes` bytes, with `profiles`. `max_document`: the most the
+    /// document's JSON, and the images and profiles after it, may each unpack to.
+    fn private_with_profiles(&self, process: u64, (max_bytes, max_document): (usize, u64), profiles: BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
         let mut d = self.own_document();
         d.images = self.images.clone();
         for (name, options) in &self.symbol_options {
@@ -149,10 +153,13 @@ impl Clipboard {
             source_canvas: self.source_canvas,
             source_settings: self.source_settings.clone(),
         };
-        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes };
+        // A read takes a side record up to a limit of its own.
+        let max_side = usize::try_from(MAX_SIDE).map_or(usize::MAX, |side| side.saturating_add(HEADER));
+        let mut out = ClipboardWriter { bytes: Vec::new(), max_bytes: max_bytes.min(max_side) };
         out.write_all(&[0; HEADER]).ok()?;
         serde_json::to_writer(&mut out, &side).ok()?;
         let side_len = out.bytes.len() - HEADER;
+        out.max_bytes = max_bytes;
         let options = vectorcraft_format::SaveOptions {
             compress: true,
             include_linked: true,
@@ -160,7 +167,7 @@ impl Clipboard {
             profiles,
             ..Default::default()
         };
-        vectorcraft_format::save_to(&d, &options, &mut out).ok()?;
+        vectorcraft_format::save_to_capped(&d, &options, max_document, &mut out).ok()?;
         let doc_len = out.bytes.len() - HEADER - side_len;
         let header = &mut out.bytes[..HEADER];
         let mut header_writer = header;
@@ -336,6 +343,31 @@ mod tests {
         assert!(bounded.capacity() <= full.len(), "the buffer grew to {} bytes past the {}-byte limit", bounded.capacity(), full.len());
         assert!(Clipboard::from_private(&bounded).is_ok());
         assert!(clip.to_private_bounded(full.len() - 1).is_none());
+    }
+
+    /// A copy is encoded only when its document fits the limit a read has. Profiles add to that document,
+    /// so a copy with no room for them there is encoded without them.
+    #[test]
+    fn a_copy_counts_its_document_against_the_limit_of_a_read() {
+        let clip = copy();
+        let made = |limit: u64, profiles: BTreeMap<String, Vec<u8>>| clip.private_with_profiles(1, (usize::MAX, limit), profiles);
+        let (mut refused, mut taken) = (0, 1 << 20);
+        while taken - refused > 1 {
+            let limit = (refused + taken) / 2;
+            if made(limit, BTreeMap::new()).is_some() {
+                taken = limit;
+            } else {
+                refused = limit;
+            }
+        }
+        let bytes = made(taken, BTreeMap::new()).expect("the copy fits");
+        let side: [u8; 8] = bytes[MAGIC.len() + 4..][..8].try_into().unwrap();
+        let document = &bytes[HEADER + usize::try_from(u64::from_le_bytes(side)).unwrap()..];
+        assert!(vectorcraft_format::load_file_capped(document, taken).is_ok(), "{taken}");
+        assert!(vectorcraft_format::load_file_capped(document, refused).is_err(), "{refused}");
+        let profile = BTreeMap::from([("Carried".to_string(), vec![7; 8])]);
+        assert!(made(1 << 20, profile.clone()).is_some());
+        assert!(made(taken, profile).is_none());
     }
 
     #[test]

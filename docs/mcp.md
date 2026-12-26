@@ -20107,6 +20107,7 @@ and PNG are made with the color settings and the Document Raster Effects Setting
 They show colors through the profiles that document had at the copy, or through the working spaces of that moment. The PDF
 of a CMYK document's art is exported in CMYK, and the PNG is always RGB. A copy that another VectorCraft window reads
 brings the profiles that the document's own file carried, unless they would take it past the clipboard's size limit.
+A copy that is too large for a paste to read even without them has no `application/x-vectorcraft-clip-v1` data.
 When one of these formats fails to be made, Copy leaves it out and the list still names it. For a caller with read roots, the list leaves out `image/svg+xml`, and the SVG
 markup as `text/plain`, when `clipboard.exportSvg` would refuse the SVG. The source document determines the SVG's `width` and `height` units.
 Millimeters, centimeters, inches, picas and points use `mm`, `cm`, `in`, `pc` and `pt`, respectively. Feet,
