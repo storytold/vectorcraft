@@ -1,12 +1,14 @@
-//! The gate's shards (`cargo xtask ci shard`, with `GATE_SHARD` of `GATE_SHARDS` set by the shared
-//! gate workflow): which workspace crates each shard tests, and the checks that keep the split
-//! complete.
+//! Test shards (`cargo xtask ci shard`, with `GATE_SHARD` of `GATE_SHARDS` set by the shared gate
+//! workflow): which workspace crates each shard tests, and the checks that keep the split
+//! complete. [`GROUPS`] is the split of windows-tests.yml, which builds every test in one job.
+//! ci.yml builds the tests in several jobs, whose crates xtask/src/gate_groups.rs names with the
+//! same types.
 //!
-//! In CI the gate's `build` job builds every shard's tests with one cargo command and writes one
-//! nextest archive per shard (`cargo xtask ci archive`), and each shard runs its tests from its
-//! archive. Without an archive a shard builds and runs the tests of its own crates and what they
-//! depend on. The `cargo xtask ci` steps that are not tests run in the gate's `lint` leg
-//! (`cargo xtask ci checks`). [`GROUPS`] names the crates of the first shards; every other
+//! In windows-tests.yml the gate's `build` job builds every shard's tests with one cargo command
+//! and writes one nextest archive per shard (`cargo xtask ci archive`), and each shard runs its
+//! tests from its archive. Without an archive a shard builds and runs the tests of its own crates
+//! and what they depend on. The `cargo xtask ci` steps that are not tests run in ci.yml's `lint`
+//! leg (`cargo xtask ci checks`). [`GROUPS`] names the crates of the first shards; every other
 //! workspace member goes to the [`Group::Rest`] shard, so a new crate is tested without a change
 //! here. [`check`] fails when a named crate is not a workspace member or
 //! is named twice, when a group is empty, and when a crate's features in its shard differ from
@@ -21,9 +23,11 @@
 //! A [`Split`] runs the tests of its crates on several shards in a row ([`Group::Part`]). Each
 //! part builds the same tests and runs its share of them: the tests its `pinned` list names, and
 //! every other test of the crates by nextest's counted partition (`--partition count:<k>/<n>`
-//! with the pinned tests filtered out, so each of them runs once). The doctests and the i18n
-//! report run on part 1. A part runs its counted share and then its pinned tests, each with
-//! nextest's default thread count, and runs both even when the first fails.
+//! with the pinned tests filtered out, so each of them runs once). The i18n report runs on
+//! part 1, and so do the doctests when there is no archive; beside archives, `cargo xtask ci
+//! doctests` runs them in the job that built the tests, on Linux only. A part runs its counted
+//! share and then its pinned tests, each with nextest's default thread count, and runs both even
+//! when the first fails.
 //!
 //! A [`Group::Targets`] shard can run a crate's library and binary tests ([`Targets::Units`]) while
 //! another shard runs its integration tests ([`Targets::Integration`]), so a shard that already
@@ -118,9 +122,9 @@ pub static UI_EGUI: Split = Split {
     ],
 };
 
-/// The shards in order; `test-shards` in `.github/workflows/ci.yml` is its length, and its
-/// `shard-members` names each shard's crates. Each shard makes one run: `cargo xtask ci archive`
-/// writes a shard's archive with the run's [`filterset`].
+/// The shards in order; `test-shards` in `.github/workflows/windows-tests.yml` is its length. Each
+/// shard makes one run: `cargo xtask ci archive` writes a shard's archive with the run's
+/// [`filterset`].
 pub const GROUPS: &[Group] = &[
     Group::Part(&UI_EGUI, 1),
     Group::Part(&UI_EGUI, 2),
@@ -450,10 +454,10 @@ fn check_narrowed(workspace: &str, alone: &str) -> Result<(), String> {
     ))
 }
 
-/// One line for each crate of `shard` whose features in `alone` (the shard's tree) differ from
-/// `workspace` (the whole workspace's tree).
+/// One line for each of `crates` whose features in `alone` (the tree of the selection that `shard`
+/// names) differ from `workspace` (the whole workspace's tree).
 pub fn feature_differences(
-    shard: usize,
+    shard: &str,
     crates: &[Member],
     workspace: &BTreeMap<String, BTreeSet<String>>,
     alone: &BTreeMap<String, BTreeSet<String>>,
@@ -465,9 +469,7 @@ pub fn feature_differences(
     crates
         .iter()
         .filter(|m| workspace.get(&m.name) != alone.get(&m.name))
-        .map(|m| {
-            format!("{}: features {} in shard {shard}, {} with the whole workspace", m.name, show(alone.get(&m.name)), show(workspace.get(&m.name)))
-        })
+        .map(|m| format!("{}: features {} in {shard}, {} with the whole workspace", m.name, show(alone.get(&m.name)), show(workspace.get(&m.name))))
         .collect()
 }
 
@@ -522,28 +524,32 @@ pub fn assigned() -> Result<Vec<Shard>, String> {
     assign(GROUPS, &members(&crate::metadata()?)?)
 }
 
-/// The shards of this workspace, after the checks in [`assign`], [`feature_differences`] and
-/// [`check_narrowed`].
+/// The shards of this workspace, after the checks in [`assign`] and [`check_features`].
 pub fn check() -> Result<Vec<Shard>, String> {
-    // The shared gate runs only the shards that test a crate a pull request reaches, by these
-    // lines, so a mismatch fails every shard instead of one test that selection may skip.
-    workflow_members(include_str!("../../.github/workflows/ci.yml"))?;
     let members = members(&crate::metadata()?)?;
     let shards = assign(GROUPS, &members)?;
-    let workspace = tree_features(&tree(&["--workspace".to_owned()], "normal,dev,build")?, &members);
+    // Each run is its own cargo command, so cargo resolves features over that run's crates.
+    let runs =
+        shards.iter().enumerate().flat_map(|(i, s)| s.runs.iter().map(move |r| (format!("shard {}", i + 1), select(&r.crates), &r.crates[..])));
+    check_features(&members, &runs.collect::<Vec<_>>())?;
+    Ok(shards)
+}
+
+/// Checks the features of each cargo command in `selections` (its name for messages, its `-p`
+/// arguments and the crates it tests) with [`feature_differences`], and those of the desktop app
+/// alone with [`check_narrowed`]. `members` are the workspace's.
+pub fn check_features(members: &[Member], selections: &[(String, Vec<String>, &[Member])]) -> Result<(), String> {
+    let workspace = tree_features(&tree(&["--workspace".to_owned()], "normal,dev,build")?, members);
     let mut differences = Vec::new();
-    for (i, shard) in shards.iter().enumerate() {
-        // Each run is its own cargo command, so cargo resolves features over that run's crates.
-        for r in &shard.runs {
-            let alone = tree_features(&tree(&select(&r.crates), "normal,dev,build")?, &members);
-            differences.extend(feature_differences(i + 1, &r.crates, &workspace, &alone));
-        }
+    for (name, packages, crates) in selections {
+        let alone = tree_features(&tree(packages, "normal,dev,build")?, members);
+        differences.extend(feature_differences(name, crates, &workspace, &alone));
     }
     if !differences.is_empty() {
         return Err(format!(
-            "{} crate(s) build with other features in their shard than in `cargo test --workspace`, so some of their tests \
-             would build differently or not at all (turn the feature on in the crate's own dev-dependencies, or move the crate \
-             to the shard of the crate that turns it on):\n  {}",
+            "{} crate(s) build with other features in their shard or group than in `cargo test --workspace`, so some of their \
+             tests would build differently or not at all (turn the feature on in the crate's own dev-dependencies, or move the \
+             crate to the shard or group of the crate that turns it on):\n  {}",
             differences.len(),
             differences.join("\n  ")
         ));
@@ -553,43 +559,27 @@ pub fn check() -> Result<Vec<Shard>, String> {
         .find(|m| m.name == NARROWEST)
         .ok_or_else(|| format!("no workspace member is named `{NARROWEST}` (xtask/src/shards.rs › NARROWEST)"))?;
     let for_ci = |selection: Vec<String>| tree(&[selection, vec!["--target".to_owned(), CI_TARGET.to_owned()]].concat(), "no-build,no-proc-macro");
-    check_narrowed(&for_ci(vec!["--workspace".to_owned()])?, &for_ci(select(std::slice::from_ref(narrowest)))?)?;
-    Ok(shards)
+    check_narrowed(&for_ci(vec!["--workspace".to_owned()])?, &for_ci(select(std::slice::from_ref(narrowest)))?)
 }
 
 /// The lines of the `shard-members: |` block in `workflow`, trimmed.
-fn shard_members(workflow: &str) -> Vec<&str> {
+pub fn shard_members(workflow: &str) -> Vec<&str> {
     let mut lines = workflow.lines().skip_while(|l| l.trim() != "shard-members: |");
     let Some(key) = lines.next() else { return Vec::new() };
     let indent = |l: &str| l.len() - l.trim_start().len();
     lines.take_while(|l| !l.trim().is_empty() && indent(l) > indent(key)).map(str::trim).collect()
 }
 
-/// Checks that `workflow`'s `shard-members` block names each shard's crates as [`GROUPS`] does.
-fn workflow_members(workflow: &str) -> Result<(), String> {
-    let expected: Vec<String> = GROUPS
-        .iter()
-        .map(|g| match g {
-            Group::Part(split, _) => split.crates.join(" "),
-            // The selection names each crate on one line only, so a shard that runs a crate's
-            // integration tests leaves it off its line and relies on a crate there that
-            // depends on it (checked in the tests).
-            Group::Targets(lists) => {
-                lists.iter().filter(|(t, _)| *t != Targets::Integration).flat_map(|(_, c)| c.iter().copied()).collect::<Vec<_>>().join(" ")
-            }
-            Group::Rest => "(rest)".to_owned(),
-        })
-        .collect();
-    let found = shard_members(workflow);
-    if found != expected {
-        return Err(format!(
-            "shard-members in .github/workflows/ci.yml does not match xtask/src/shards.rs › GROUPS:\n  found:    {found:?}\n  expected: {expected:?}"
-        ));
+/// The line of a `shard-members` block for the crates of `group`.
+pub fn members_line(group: &Group) -> String {
+    match group {
+        Group::Part(split, _) => split.crates.join(" "),
+        Group::Targets(lists) => lists.iter().flat_map(|(_, c)| c.iter().copied()).collect::<Vec<_>>().join(" "),
+        Group::Rest => "(rest)".to_owned(),
     }
-    Ok(())
 }
 
-/// `cargo xtask shards`: prints each shard's crates after [`check`], and returns the shards.
+/// Prints each shard's crates after [`check`], and returns the shards.
 pub fn run() -> Result<Vec<Shard>, String> {
     let shards = check()?;
     for (i, shard) in shards.iter().enumerate() {
@@ -849,10 +839,11 @@ geom v0.1.0 (/w/geom)|
         assert_eq!(workspace["lib"], BTreeSet::from(["default,synth".to_owned()]));
         assert_eq!(workspace["geom"], BTreeSet::from([String::new()]));
         let alone = tree_features(alone, &ws);
-        assert_eq!(feature_differences(4, &ws, &workspace, &alone), ["lib: features [default] in shard 4, [default,synth] with the whole workspace"]);
-        assert!(feature_differences(4, &ws, &workspace, &workspace).is_empty());
+        let differences = feature_differences("shard 4", &ws, &workspace, &alone);
+        assert_eq!(differences, ["lib: features [default] in shard 4, [default,synth] with the whole workspace"]);
+        assert!(feature_differences("shard 4", &ws, &workspace, &workspace).is_empty());
         assert_eq!(
-            feature_differences(4, &[m("lib")], &workspace, &BTreeMap::new()),
+            feature_differences("shard 4", &[m("lib")], &workspace, &BTreeMap::new()),
             ["lib: features absent in shard 4, [default,synth] with the whole workspace"]
         );
     }
@@ -892,35 +883,10 @@ lib v0.1.0 (/w/lib)|count,default
     }
 
     #[test]
-    fn ci_names_the_crates_of_every_shard_for_test_selection() {
-        assert_eq!(workflow_members(include_str!("../../.github/workflows/ci.yml")), Ok(()));
-        assert!(workflow_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n").is_err());
-        let meta = crate::metadata().unwrap();
-        let deps: BTreeMap<&str, Vec<&str>> = meta["packages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| (p["name"].as_str().unwrap(), p["dependencies"].as_array().unwrap().iter().map(|d| d["name"].as_str().unwrap()).collect()))
-            .collect();
-        let reaches = |from: &str, to: &str| {
-            let (mut seen, mut stack) = (BTreeSet::new(), vec![from]);
-            while let Some(c) = stack.pop() {
-                if c == to {
-                    return true;
-                }
-                if seen.insert(c) {
-                    stack.extend(deps.get(c).into_iter().flatten().copied());
-                }
-            }
-            false
-        };
-        for g in GROUPS {
-            let Group::Targets(lists) = g else { continue };
-            let named: Vec<&str> = lists.iter().filter(|(t, _)| *t != Targets::Integration).flat_map(|(_, c)| c.iter().copied()).collect();
-            for crate_ in lists.iter().filter(|(t, _)| *t == Targets::Integration).flat_map(|(_, c)| c.iter().copied()) {
-                assert!(named.iter().any(|n| reaches(n, crate_)), "no crate on the shard of `{crate_}`'s integration tests depends on it");
-            }
-        }
+    fn a_shard_members_block_has_one_line_for_each_group() {
+        let lines: Vec<String> =
+            [Group::Part(&SPLIT, 1), Group::Targets(&[(Targets::All, &["b", "c"])]), Group::Rest].iter().map(members_line).collect();
+        assert_eq!(lines, ["a", "b c", "(rest)"]);
         assert_eq!(shard_members("    shard-members: |\n      a b\n      (rest)\n    next: 1\n"), ["a b", "(rest)"]);
         assert!(shard_members("test-shards: 6\n").is_empty());
     }

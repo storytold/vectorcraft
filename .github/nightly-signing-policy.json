@@ -19,7 +19,7 @@
   "max_age_seconds": 86400,
   "candidate_policy": {
     "schema": "craft-nightly-candidate-policy/v3",
-    "epoch": "vectorcraft-nightly-20261203-aggregate-gate-checks",
+    "epoch": "vectorcraft-nightly-20261226-gate-groups",
     "repository": "storytold/vectorcraft",
     "branch": "main",
     "required_workflows": [
@@ -28,27 +28,17 @@
         "workflow_path": ".github/workflows/ci.yml",
         "jobs": [
           {
-            "name": "gate / select legs",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / build (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
-            "name": "gate / lint (ubuntu-24.04)",
-            "app_id": 15368,
-            "applicability": "required"
-          },
-          {
             "name": "gate / gate (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           },
           {
             "name": "font-tests / gate (ubuntu-24.04)",
+            "app_id": 15368,
+            "applicability": "required"
+          },
+          {
+            "name": "font-tests / lint (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
           }

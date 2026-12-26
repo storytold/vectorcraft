@@ -208,7 +208,7 @@ CRAFT_FONTS_DIR="$PWD/../craft-fonts" cargo xtask ci   # also runs the Japanese-
 - `VECTORCRAFT_EMBED_FONTS=1` at build time compiles every face into a desktop build, which then
   has no font folder. The nightly builds use it, and so should `cargo install`, whose program
   otherwise reads the fonts from the checkout's build folder.
-- The test archives that CI's shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
+- The tests that CI's groups and shards run are built with `VECTORCRAFT_EMBED_FONTS=1`. The
   `font-folder-tests` step of `cargo xtask ci` runs without `VECTORCRAFT_EMBED_FONTS`, in CI's
   `font-tests` job. The text library tests read the build's font folder, and the CLI test checks
   that a missing folder is reported in JSON and on stderr.
@@ -287,7 +287,7 @@ context. It replaces the context's font definitions, so an embedder's own faces 
   `vectorcraft-ui-egui` (`--test install_fonts` included) can't check it, since its dev-dependency
   `vectorcraft-testkit` turns the fonts back on. In CI the `font-tests` job runs the test and the
   `font-folder-tests` step (`cargo xtask ci font-tests`) beside the gate. It skips both on a pull
-  request that selects no tests, or that selects only some and touches no fonts code. The gate's
+  request that selects no tests, or that selects only some and touches no fonts code. The job's
   `lint` leg runs the `no-bundled-fonts` step (`cargo xtask ci checks`).
 
 ### Arabic fonts and the web build
@@ -676,6 +676,15 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   [cargo-nextest](https://nexte.st) when it is installed (`cargo install cargo-nextest --locked`),
   otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
+- On a pull request and on main, CI builds the tests in one job for each group of crates in
+  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `engine`, `engine-draw` (with
+  `-paint`), `engine-files` (with `-session`) and `rest`, which has every crate that no other group
+  names. A pull request runs the groups its changes reach, and `gate / gate (ubuntu-24.04)` passes
+  when each of those passed. `cargo xtask ci group engine` runs one group as CI does (`interface`
+  runs through `cargo xtask ci archive interface` instead), and `cargo xtask shards` lists the
+  groups. A group that does not test the desktop app also selects the package `vectorcraft`, for its
+  features, and builds none of the app's targets. So no other crate's binary or integration test may
+  have the name of one of the app's (`vectorcraft`, `app_it`).
 - The test build leaves out the examples (`--lib --bins --tests`); clippy (`--all-targets`) still
   checks them.
 - PDF open consumers compose the embedded-font preference before Text As without cloning the
@@ -697,7 +706,8 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `cargo nextest run -p vectorcraft-engine-tests-draw` runs one of them.
 - Each crate has one integration-test binary: its test files are modules of `tests/it/main.rs`. Run
   one file's tests with `cargo nextest run -p vectorcraft-svg --test it roundtrip::` (or `cargo test`
-  with the same arguments). A new test file gets a `mod` line in `main.rs`.
+  with the same arguments; the desktop app's is `--test app_it`). A new test file gets a `mod` line in
+  `main.rs`.
 - A test file stays a binary of its own (`tests/<name>.rs`) when it changes process-wide state that
   other tests would see, because `cargo test` runs a binary's tests as threads of one process (nextest
   runs each test in its own process). In `crates/engine/tests`: the Color Settings

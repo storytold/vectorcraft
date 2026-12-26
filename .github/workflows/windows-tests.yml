@@ -24,10 +24,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The tests of the five shards in ci.yml, on windows-latest, through the suite's shared gate. The
-  # `build (windows-latest)` job builds the tests once and writes one archive per shard; the five
-  # test legs run them. `gate (windows-latest)` passes when the build and every test leg passed.
-  # Formatting, clippy, the doctests and the other checks run in ci.yml on Linux.
+  # The tests that ci.yml runs, on windows-latest, through the suite's shared gate, in the five
+  # shards of xtask/src/shards.rs. The `build (windows-latest)` job builds the tests once and writes
+  # one archive per shard; the five test legs run them. `gate (windows-latest)` passes when the build
+  # and every test leg passed. Formatting, clippy, the doctests and the other checks run in ci.yml
+  # on Linux.
   gate:
     # A fork that has Actions and its schedules turned on does not repeat the daily run.
     if: github.event_name != 'schedule' || github.repository == 'storytold/vectorcraft'
