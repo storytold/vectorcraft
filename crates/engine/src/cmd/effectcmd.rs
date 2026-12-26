@@ -1477,8 +1477,8 @@ fn bakes(e: &Effect) -> bool {
 
 /// Can effect `e` close an open path when Expand Appearance [bakes] it into the path?
 fn can_close(e: &Effect) -> bool {
-    // Offset Path by nothing leaves the path as it is.
-    let still = e.id == "path.offsetPath" && e.params.get("offset").and_then(Value::as_f64) == Some(0.0);
+    // Offset Path by less than this leaves the path as it is.
+    let still = e.id == "path.offsetPath" && e.params.get("offset").and_then(Value::as_f64).is_some_and(|by| by.abs() < 1e-9);
     // Crop Marks adds art around the path.
     bakes(e) && !still && !open_fills::keeps_ends(&e.id) && e.id != effects::CROP_MARKS
 }
