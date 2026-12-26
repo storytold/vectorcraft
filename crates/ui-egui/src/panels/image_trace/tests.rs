@@ -1647,6 +1647,7 @@ fn target_sorting_everything(app: &VectorcraftApp) -> Target {
         object: app.session.active().map(|st| (st.uid, n.id)),
         is_trace: is_trace(&n),
         is_image: matches!(n.kind, NodeKind::Image(_)),
+        size: source_image(&n).map(|image| (image.width, image.height)),
         stored: n.extras().trace.as_deref().cloned(),
         any_trace,
     }

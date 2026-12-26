@@ -31,10 +31,10 @@ impl ImportOpens {
         self.waiting.is_empty()
     }
 
-    /// Drops the files that wait for their dialog and returns how many there were. The file the open
-    /// dialog asks about is left to its answer.
-    pub(crate) fn cancel_waiting(&mut self) -> usize {
-        std::mem::take(&mut self.waiting).len()
+    /// Drops the files that wait for their dialog and returns the path of each, `None` for one without.
+    /// The file the open dialog asks about is left to its answer.
+    pub(crate) fn cancel_waiting(&mut self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.waiting).into_iter().map(|w| w.path).collect()
     }
 
     /// How many files wait for their dialog.

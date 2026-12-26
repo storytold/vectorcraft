@@ -15,13 +15,14 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken, ProgressSink};
 use vectorcraft_engine::cmd::fileio::{self, ReadFile};
 use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_text::FontWait;
 
 use crate::VectorcraftApp;
 use crate::export_progress::Shown;
@@ -52,10 +53,13 @@ pub struct Pending {
 
 /// How far the thread reading a file has got through a PDF's pages: the counts its import
 /// reports as [`vectorcraft_pdf::PAGE_STEP`] steps. The other steps a read reports are not counted.
+/// It also tells while the read waits for the installed fonts.
 #[derive(Debug, Default)]
 pub(crate) struct PageCount {
     done: AtomicU64,
     total: AtomicU64,
+    /// The read waits for the installed fonts' first scan.
+    fonts: Arc<AtomicBool>,
 }
 
 impl PageCount {
@@ -63,6 +67,12 @@ impl PageCount {
     pub(crate) fn counts(&self) -> Option<(u64, u64)> {
         let total = self.total.load(Ordering::Relaxed);
         (total > 0).then(|| (self.done.load(Ordering::Relaxed).min(total), total))
+    }
+
+    /// How the reading thread's lookups treat the installed fonts' first scan: as this thread's do,
+    /// noting while they wait for it.
+    fn font_wait(&self) -> FontWait {
+        FontWait::current().noting(Arc::clone(&self.fonts))
     }
 
     /// The sink that counts the page steps reported on the reading thread into `count`.
@@ -305,9 +315,11 @@ fn read_on_job(app: &VectorcraftApp, scope: ScopeHandle, read: impl FnOnce() -> 
     let raised = token.clone();
     let pages = Arc::new(PageCount::default());
     let counted = Arc::clone(&pages);
+    let fonts = pages.font_wait();
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
+            let _fonts = fonts.enter();
             let r = scope
                 .run(|| vectorcraft_engine::guard::catch_panic(|| cancel::scope(&raised, Some(PageCount::sink(&counted)), read)))
                 .map_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")), |r| r.map_err(|e| e.to_string()));
@@ -550,6 +562,8 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
         p.token.cancel();
     }
     clear_status(app, cancelled.iter().map(|p| &p.label).chain(placing.iter().map(|c| &c.label)));
+    let read: Vec<&str> = cancelled.iter().map(|p| p.path.as_str()).collect();
+    crate::closed_docs::reads_canceled(app, &read);
     json!({ "cancelled": cancelled.len() + placing.len() + unanswered })
 }
 
@@ -559,7 +573,10 @@ pub(crate) fn cancel_unanswered(app: &mut VectorcraftApp) -> usize {
     let (opening, placing): (Vec<_>, Vec<_>) = std::mem::take(&mut app.opening.converting).into_iter().partition(Converting::opens);
     app.opening.converting = placing;
     clear_status(app, opening.iter().map(|c| &c.label));
-    opening.len() + std::mem::take(&mut app.opening.queued).len() + app.import_opens.cancel_waiting()
+    let asking = app.import_opens.cancel_waiting();
+    let read: Vec<&str> = opening.iter().map(|c| c.path.as_deref()).chain(asking.iter().map(Option::as_deref)).flatten().collect();
+    crate::closed_docs::reads_canceled(app, &read);
+    opening.len() + std::mem::take(&mut app.opening.queued).len() + asking.len()
 }
 
 /// The status bar no longer says that a file with one of the `labels` is opening or converting.
@@ -606,6 +623,12 @@ pub fn any_shown(app: &VectorcraftApp) -> bool {
     app.opening.pending.iter().any(|p| !p.hidden) || app.opening.converting.iter().any(|c| !c.hidden)
 }
 
+/// What the progress window says the read of a file does: with `fonts`, it waits for the installed
+/// fonts' first scan.
+pub(crate) fn reading_step(fonts: bool) -> String {
+    if fonts { tl!("Loading fonts…") } else { tl!("Reading the file…") }.to_string()
+}
+
 /// The progress window's entry for the first file being read, or drawing being converted, it
 /// shows.
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
@@ -614,10 +637,12 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     if !app.queued_profile_opens.is_empty() || !app.import_opens.is_empty() || crate::dialogs::missing_fonts::waiting(app) {
         return None;
     }
-    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, p.pages.counts()));
+    let pending = app.opening.pending.iter().filter(|p| !p.hidden).map(|p| (&p.label, p.started, Some(&p.pages)));
     let converting = app.opening.converting.iter().filter(|c| !c.hidden).map(|c| (&c.label, c.started, None));
     let waiting: Vec<_> = pending.chain(converting).collect();
-    let &(label, started, pages) = waiting.first()?;
+    let &(label, started, read) = waiting.first()?;
+    let pages = read.and_then(|p| p.counts());
+    let fonts = read.is_some_and(|p| p.fonts.load(Ordering::Acquire));
     // The files picked with it that wait their turn are counted too.
     let more = waiting.len() - 1 + app.opening.queued.len();
     // A PDF of several pages counts them; any other file shows a moving bar.
@@ -631,7 +656,7 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
     };
     Some(Shown {
         title: format!("{}…", crate::i18n::msg(label)),
-        step: tl!("Reading the file…").to_string(),
+        step: reading_step(fonts),
         fraction,
         counts,
         queued: (more > 0).then(|| crate::i18n::tn(more as u64, "{n} more file waiting", "{n} more files waiting").to_string()),

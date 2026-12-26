@@ -1779,6 +1779,12 @@ fn stroke_pieces_at(
     }
     let mut blend = stroke.blend;
     if let Some(plate) = plate {
+        // Before the overprints: a paint whose mode becomes Normal overprints as any other.
+        if plate.is_spot_ink() {
+            for piece in &mut out {
+                vectorcraft_doc::inks::tree_blends_on_spot_ink(piece);
+            }
+        }
         if overprints && plate.is_postscript() {
             for piece in &mut out {
                 mark_brush_overprints(piece);

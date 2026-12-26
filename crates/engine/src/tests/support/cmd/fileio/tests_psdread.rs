@@ -236,6 +236,23 @@ fn square_resources() -> Vec<u8> {
     [resource(2000, b"Square", &square), clipping_name(b"Square")].concat()
 }
 
+/// A layer and mask section with a layer info of just the layer `count` (none for 0), an empty
+/// global layer mask info and tagged `blocks`: each one's signature, key and data. In a PSB,
+/// `Patt` and `MTrn` use 4-byte lengths. The other test blocks use 8-byte lengths.
+fn tagged_layers(count: i16, blocks: &[(&[u8; 4], &[u8; 4], &[u8])], psb: bool) -> Vec<u8> {
+    let length = |n: usize, long: bool| if long { (n as u64).to_be_bytes().to_vec() } else { (n as u32).to_be_bytes().to_vec() };
+    let mut s = if count == 0 { length(0, psb) } else { layer_count(count, psb) };
+    s.extend([0; 4]);
+    for (signature, key, data) in blocks {
+        s.extend(*signature);
+        s.extend(*key);
+        s.extend(length(data.len(), psb && !matches!(*key, b"Patt" | b"MTrn")));
+        s.extend(*data);
+        s.resize(s.len() + data.len().next_multiple_of(4) - data.len(), 0);
+    }
+    s
+}
+
 /// `bytes` written as `name` in `dir`, by its path.
 fn write_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
     let p = dir.join(name);
