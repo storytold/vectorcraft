@@ -1724,13 +1724,7 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep below `symbol`. Type at the inline depth limit
 /// keeps its glyph outlines. Artwork left out by any of these limits records a dropped graphic
 /// ([`INLINES_DROPPED`]).
-fn placed_inline(
-    symbols: &SymbolBoxes,
-    n: &Node,
-    symbol: &vectorcraft_doc::Symbol,
-    placement: InlinePlacement,
-    frame: &InlineFrame,
-) -> Option<Node> {
+fn placed_inline(symbols: &SymbolBoxes, n: &Node, symbol: &vectorcraft_doc::Symbol, placement: InlinePlacement, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
     let art = &*symbol.art;
     // A spent frame takes nothing more, so the art is not counted for it.

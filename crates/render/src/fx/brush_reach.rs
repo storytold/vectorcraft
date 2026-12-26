@@ -913,8 +913,7 @@ mod tests {
         let (mut doc, _) = inline_nib_file();
         let shown = |marks: Option<(usize, usize)>| {
             let mut n = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
-            n.extras_mut().image_marks =
-                marks.map(|(draws, images)| Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
+            n.extras_mut().image_marks = marks.map(|(draws, images)| Box::new(vectorcraft_doc::ImageMarks { draws, images, ..Default::default() }));
             n
         };
         let (none, few, many) = (shown(None), shown(Some((2, 1))), shown(Some((4004, 9))));

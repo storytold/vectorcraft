@@ -485,8 +485,7 @@ fn places_images(n: &Node) -> bool {
             NodeKind::SymbolInstance { .. } => true,
             // Type in perspective draws no frame.
             NodeKind::Text(t) => {
-                t.runs.iter().any(|r| r.inline.is_some())
-                    || (n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(rasterizes))
+                t.runs.iter().any(|r| r.inline.is_some()) || (n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(rasterizes))
             }
             _ => false,
         }
