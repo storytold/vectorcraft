@@ -2932,14 +2932,17 @@ fn art_with_own_effects(
     Some(art)
 }
 
-/// Do the 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
-fn builds_solid(n: &Node) -> bool {
+/// Do the visible 3D effects of live object `n` build a solid from its art ([`crate::solids::resolves_live`])?
+/// Such solids never knock each other out, whatever the Knockout Group of `n` and of the group
+/// around it. A group that takes the place of `n` with its 3D effects must therefore have
+/// [`vectorcraft_doc::Knockout::Off`] to draw the same.
+pub fn builds_solid(n: &Node) -> bool {
     crate::solids::resolves_live(n) && (crate::has_solid(n) || crate::has_revolve(n))
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
-/// Knockout On is Off when its steps show no knockout. That of the solids its 3D effects build is
-/// Off, as the canvas draws them on `n` itself.
+/// Knockout On is Off when its steps show no knockout. That of the solids its 3D effects build
+/// ([`builds_solid`]) is Off, as the canvas draws them on `n` itself.
 fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
     if builds_solid(n) {
         return vectorcraft_doc::Knockout::Off;
