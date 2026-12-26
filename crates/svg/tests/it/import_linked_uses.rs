@@ -304,9 +304,8 @@ fn a_linked_switch_reads_only_the_chosen_branch_and_referenced_art() {
 
 #[test]
 fn an_undrawn_linked_switch_branch_can_warn_about_html_content() {
-    let sheet = svg(
-        r#"<switch id="art"><g requiredFeatures="unsupported"><foreignObject width="9" height="9">text</foreignObject></g><g/></switch>"#,
-    );
+    let sheet =
+        svg(r#"<switch id="art"><g requiredFeatures="unsupported"><foreignObject width="9" height="9">text</foreignObject></g><g/></switch>"#);
     let opened = open(&svg(r##"<use href="sheet.svg#art"/>"##), &[("sheet.svg", sheet)]);
     assert_eq!(left_out(&opened.warnings), ["1 object with HTML content (foreignObject) was left out"]);
 }
@@ -620,9 +619,7 @@ fn linked_art_counts_toward_the_import_limits() {
 #[test]
 fn only_shown_uses_read_files() {
     let unused: String = (0..MAX_NESTED_SVG_READS).map(|i| format!(r##"<use href="{i}.svg#a"/>"##)).collect();
-    let text = svg(&format!(
-        r##"<defs>{unused}<g id="shown"><use href="sheet.svg#a"/></g></defs><use href="direct.svg#a"/><use href="#shown"/>"##
-    ));
+    let text = svg(&format!(r##"<defs>{unused}<g id="shown"><use href="sheet.svg#a"/></g></defs><use href="direct.svg#a"/><use href="#shown"/>"##));
     let rect = svg(r#"<rect id="a" width="9" height="9"/>"#);
     let sheet = svg(r##"<use id="a" href="nested.svg#a"/>"##);
     let opened = open(&text, &[("direct.svg", rect.clone()), ("sheet.svg", sheet), ("nested.svg", rect)]);

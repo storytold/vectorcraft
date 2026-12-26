@@ -238,10 +238,8 @@ impl<'a, 'i: 'a> Own<'a, 'i> {
 fn shown_children<'a, 'i: 'a>(n: XNode<'a, 'i>) -> impl DoubleEndedIterator<Item = XNode<'a, 'i>> {
     let name = n.tag_name().name();
     let selected = (svg_name(n) == Some("switch")).then(|| switch_child(n)).flatten();
-    let container = matches!(
-        name,
-        "svg" | "g" | "a" | "symbol" | "pattern" | "clipPath" | "mask" | "marker" | "filter" | "text" | "tspan" | "textPath"
-    );
+    let container =
+        matches!(name, "svg" | "g" | "a" | "symbol" | "pattern" | "clipPath" | "mask" | "marker" | "filter" | "text" | "tspan" | "textPath");
     n.children().filter(move |c| Some(*c) == selected || container && svg_name(*c).is_some_and(reached_child))
 }
 
@@ -431,7 +429,18 @@ impl Element {
         self.namespace.is_none()
             && matches!(
                 self.name.as_str(),
-                "a" | "circle" | "ellipse" | "g" | "image" | "line" | "path" | "polygon" | "polyline" | "rect" | "svg" | "switch" | "symbol"
+                "a" | "circle"
+                    | "ellipse"
+                    | "g"
+                    | "image"
+                    | "line"
+                    | "path"
+                    | "polygon"
+                    | "polyline"
+                    | "rect"
+                    | "svg"
+                    | "switch"
+                    | "symbol"
                     | "text"
                     | "use"
             )
