@@ -240,6 +240,30 @@ fn a_device_n_gradient_of_a_spot_ink_over_a_process_plate_keeps_both_inks() {
     }
 }
 
+/// GUARDS: a shading's background that never shows, as the gradient covers the shape: its inks aren't
+/// used in the document, so they add no swatch and no warning.
+#[test]
+fn a_shading_background_that_does_not_show_uses_no_inks() {
+    let space = format!("[/DeviceN [/Gold /Cyan] /DeviceCMYK {} 0 R]", first_extra(1));
+    let func = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 17 >>\nstream\n{ exch 0 exch 0 }\nendstream";
+    // The swatches, and whether a color that mixes inks was noted.
+    let opens = |entries: &str| {
+        let shading = format!(
+            "<< /ShadingType 2 /ColorSpace {space} /Coords [10 0 40 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0 0.1] /C1 [0 0.8] /N 1 >> {entries} >>"
+        );
+        let resources = format!("/Pattern << /P0 << /PatternType 2 /Shading {shading} >> >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "/Pattern cs /P0 scn 0 0 50 50 re f") };
+        let r = import_with_report(&pdf_with(&[page], &[func], None), &ImportOptions::default()).unwrap();
+        let names: Vec<String> = r.document.swatches.iter().map(|s| s.name.clone()).collect();
+        (names, r.warnings.iter().any(|w| w.contains("several inks")))
+    };
+    let plain = opens("/Extend [true true]");
+    assert!(!plain.1);
+    assert_eq!(opens("/Extend [true true] /Background [1 0.5]"), plain);
+    // Past the ends of this one it shows, and mixes its two inks.
+    assert!(opens("/Background [1 0.5]").1);
+}
+
 #[test]
 fn a_spot_ink_only_between_a_shadings_stops_keeps_its_swatch() {
     // Varnish and Cyan → CMYK (cyan, 0, 0, 0): Varnish draws nothing, so the shading's RGB is one

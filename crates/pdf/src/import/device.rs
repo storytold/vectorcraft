@@ -224,6 +224,18 @@ impl Builder<'_> {
         Some(if area.area() > 0.0 { area.to_path(0.1) } else { BezPath::new() })
     }
 
+    /// The paint of the background of `sp`, which `draw_mode` paints with at `drawn` in the page's walk.
+    /// Only for one that shows: its inks then count as used in the document.
+    fn shading_background(
+        &mut self,
+        sp: &craft::pdf::interpret::pattern::ShadingPattern,
+        draw_mode: &PathDrawMode,
+        drawn: Option<Walked>,
+    ) -> Option<super::Paint> {
+        let inks = drawn.and_then(|w| self.scan.ink(w, matches!(draw_mode, PathDrawMode::Stroke(_)), true));
+        background_paint(sp, &mut self.colors, inks)
+    }
+
     /// Add the `meshes` of a mesh shading that fill `region`, the area `draw_mode` paints, over its
     /// `background` and in its box `boxed` ([`Self::push_shaded`]).
     fn push_meshes(
@@ -330,10 +342,6 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             bp = area;
         }
-        let background = shading.and_then(|sp| {
-            let inks = walked.and_then(|w| self.scan.ink(w, matches!(draw_mode, PathDrawMode::Stroke(_)), true));
-            background_paint(sp, &mut self.colors, inks)
-        });
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
@@ -347,7 +355,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     Some(p) => stroke_outline(path, transform, p, true),
                 };
                 if let Some(region) = region {
-                    let background = background.map(|paint| {
+                    let background = self.shading_background(sp, draw_mode, walked).map(|paint| {
                         let mut fill = FillLayer::new(paint);
                         fill.overprint = overprint;
                         fill
@@ -399,14 +407,14 @@ impl<'a> Device<'a> for Builder<'_> {
             }
             (PathDrawMode::Fill(_), None) => bp.bounding_box(),
         };
-        let band = shading.and_then(|sp| extend_clip(sp, area, background.is_some()));
+        let band = shading.and_then(|sp| extend_clip(sp, area, true));
         // Preserve a visible strip even if the average-width editable stroke would miss it.
         let strip = visible_off_page.is_some();
         if band.is_none() && outline.is_none() {
             outline = visible_off_page;
         }
         // A gradient that covers all of the area hides its background.
-        let background = background.filter(|_| band.is_some());
+        let background = shading.filter(|_| band.is_some()).and_then(|sp| self.shading_background(sp, draw_mode, walked));
         let (opacity, both) = if background.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
         // The same shape painted with the background.
         let under = |b: &mut Self, n: &Node| {
