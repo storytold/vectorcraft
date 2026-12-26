@@ -14311,7 +14311,8 @@ paper white, 0 %) exports to PDF as a Separation shading, and one that mixes spo
 colors exports as a DeviceN shading of the spot and process inks. A spot swatch named exactly `Cyan`, `Magenta`,
 `Yellow` or `Black` (the case counts) prints in its gradients on the process plate of that name: its tint is layered
 over the amount a stop has there already, and a gradient of that swatch alone is a DeviceN shading of the process ink,
-so it shows in the plate's color. Other spot inks beside it keep their plates. A PDF/A export, opacity mask art and a
+so it shows in the plate's color. Other spot inks beside it keep their plates. When that swatch has no solid color, it is
+no ink: a gradient with it is written in the colors its stops store, without the other spot inks. A PDF/A export, opacity mask art and a
 composite print job write a gradient of that swatch alone as a Separation shading, in the swatch's own color, and so is
 each slice of one along or across a stroke that needs no points between the stops. A flat fill in it is a Separation too. The inks that a gradient draws with share one DeviceN
 space, which holds at most 8 in PDF 1.3 and 1.4 files and 32 in later versions, process inks included; a gradient that
@@ -14319,8 +14320,8 @@ draws with more is written in process colors, with a warning. Each slice of a gr
 space of its own. RGB and Lab stops of a DeviceN shading are written in
 their CMYK amounts, with a warning where the export writes other colors in RGB or Lab. In opacity mask art
 and in a composite print job, a gradient with a stop other than paper white that the file writes in RGB or Lab keeps
-the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a tint
-above 0 % of a spot swatch with one of those four names with other inks, also when no stop is RGB or Lab: one from
+the colors it shows and is written without the spot ink, with a warning. The same goes for a gradient that mixes a
+spot swatch with one of those four names, at a tint above 0 % or with process `plates` above 0, with other inks, also when no stop is RGB or Lab: one from
 `Gold` to `Black` has no Gold ink there. So is each slice with such a color or mix of a
 gradient along or across a stroke, where the points added between the gradient's stops are process colors. A PDF/A export writes no DeviceN shadings: there
 a gradient or gradient mesh that mixes a spot ink with colors other than paper white is written in process colors, with a warning. Dithered fills, diamond gradients
