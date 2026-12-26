@@ -185,10 +185,15 @@ fn groups(manifest: &str, ids: &[String]) -> Result<(BTreeMap<String, String>, V
     let mut group: Option<String> = None;
     let flush = |id: &mut Option<String>, group: &mut Option<String>, groups: &mut BTreeMap<String, String>, order: &mut Vec<String>| {
         if let Some(name) = id.take() {
-            groups.insert(name.clone(), group.take().unwrap_or_else(|| "Other".to_string()));
+            let group = group.take().unwrap_or_else(|| "Other".to_string());
             if name == "RotateToward" {
-                order.extend((0..8).map(|o| format!("RotateToward{o}")));
+                for o in 0..8 {
+                    let id = format!("RotateToward{o}");
+                    groups.insert(id.clone(), group.clone());
+                    order.push(id);
+                }
             } else {
+                groups.insert(name.clone(), group);
                 order.push(name);
             }
         }
@@ -658,6 +663,19 @@ impl Affine {
         (self.a * self.d - self.b * self.c).abs().sqrt()
     }
 
+    fn is_identity(self) -> bool {
+        (self.a - 1.0).abs() < 1e-5
+            && self.b.abs() < 1e-5
+            && self.c.abs() < 1e-5
+            && (self.d - 1.0).abs() < 1e-5
+            && self.e.abs() < 1e-5
+            && self.f.abs() < 1e-5
+    }
+
+    fn svg_matrix(self) -> String {
+        format!("matrix({} {} {} {} {} {})", num(self.a), num(self.c), num(self.b), num(self.d), num(self.e), num(self.f))
+    }
+
     fn to_kurbo(self) -> kurbo::Affine {
         kurbo::Affine::new([f64::from(self.a), f64::from(self.c), f64::from(self.b), f64::from(self.d), f64::from(self.e), f64::from(self.f)])
     }
@@ -718,7 +736,7 @@ fn parse_transform(src: &str) -> Affine {
                 }
                 None => Affine::IDENTITY,
             },
-            "matrix" if args.len() >= 6 => Affine { a: args[0], b: args[1], c: args[2], d: args[3], e: args[4], f: args[5] },
+            "matrix" if args.len() >= 6 => Affine { a: args[0], b: args[2], c: args[1], d: args[3], e: args[4], f: args[5] },
             _ => Affine::IDENTITY,
         };
         out = out.mul(m);
@@ -809,7 +827,9 @@ fn markup_bounds(markup: &str) -> Option<Bounds> {
             continue;
         }
         let Some(b) = shape_bounds(tag) else { continue };
-        let transformed = stack.last().copied().unwrap_or(Affine::IDENTITY).bounds(b);
+        let ancestor = stack.last().copied().unwrap_or(Affine::IDENTITY);
+        let own = attr(tag, "transform").map(|s| parse_transform(&s)).unwrap_or(Affine::IDENTITY);
+        let transformed = ancestor.mul(own).bounds(b);
         match &mut out {
             Some(all) => all.merge(transformed),
             None => out = Some(transformed),
@@ -1326,7 +1346,9 @@ fn underlay_markup(art: &str) -> String {
             continue;
         }
         let Some(local_path) = shape_bez_path(tag) else { continue };
-        let Some(&(affine, inherited)) = stack.last() else { continue };
+        let Some(&(ancestor, inherited)) = stack.last() else { continue };
+        let own = attr(tag, "transform").map(|s| parse_transform(&s)).unwrap_or(Affine::IDENTITY);
+        let affine = ancestor.mul(own);
         let mut style = inherited;
         apply_art_style(&mut style, tag);
         let scale = affine.scale_factor().max(f32::EPSILON);
@@ -1561,6 +1583,7 @@ fn canonical_cursor_mark(svg: &str) -> Result<String, String> {
     let root_fill = attr(root, "fill").unwrap_or_else(|| "none".to_string());
     let inner = svg_inner(svg).ok_or("no svg content")?;
     let mut out = String::new();
+    let mut transforms = vec![Affine::IDENTITY];
     let mut at = 0;
     while let Some(rel) = inner[at..].find('<') {
         let lt = at + rel;
@@ -1571,13 +1594,28 @@ fn canonical_cursor_mark(svg: &str) -> Result<String, String> {
         let Some(end) = tag_end(&inner, lt) else { break };
         let tag = &inner[lt..end];
         at = end;
-        if tag.starts_with("</") || tag.starts_with("<?") || tag.starts_with("<!") {
+        if tag.starts_with("</") {
+            if tag_name(tag) == "g" && transforms.len() > 1 {
+                transforms.pop();
+            }
+            continue;
+        }
+        if tag.starts_with("<?") || tag.starts_with("<!") {
             continue;
         }
         let name = tag_name(tag);
+        if name == "g" {
+            let parent = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+            let local = attr(tag, "transform").map(|s| parse_transform(&s)).unwrap_or(Affine::IDENTITY);
+            transforms.push(parent.mul(local));
+            continue;
+        }
         if !matches!(name, "path" | "circle" | "rect" | "line" | "polygon" | "polyline" | "ellipse") {
             continue;
         }
+        let ancestor = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+        let own = attr(tag, "transform").map(|s| parse_transform(&s)).unwrap_or(Affine::IDENTITY);
+        let total = ancestor.mul(own);
         let fill = attr(tag, "fill").unwrap_or_else(|| root_fill.clone());
         let stroke = attr(tag, "stroke");
         if stroke.as_deref() == Some("#fff") || stroke.as_deref() == Some("#ffffff") {
@@ -1595,7 +1633,7 @@ fn canonical_cursor_mark(svg: &str) -> Result<String, String> {
         } else {
             ("none".to_string(), "#000".to_string())
         };
-        let geom = rewrite_tag(name, tag, &out_fill, &out_stroke);
+        let geom = rewrite_tag(name, tag, &out_fill, &out_stroke, total);
         out.push_str(&geom);
     }
     if out.is_empty() {
@@ -1604,13 +1642,16 @@ fn canonical_cursor_mark(svg: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn rewrite_tag(name: &str, tag: &str, fill: &str, stroke: &str) -> String {
+fn rewrite_tag(name: &str, tag: &str, fill: &str, stroke: &str, transform: Affine) -> String {
     let mut tag_out = format!("<{name}");
     for (key, value) in attrs(tag) {
-        if matches!(key.as_str(), "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin") {
+        if matches!(key.as_str(), "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "transform") {
             continue;
         }
         let _ = write!(tag_out, " {key}=\"{}\"", esc_attr(&value));
+    }
+    if !transform.is_identity() {
+        let _ = write!(tag_out, " transform=\"{}\"", transform.svg_matrix());
     }
     let _ = write!(tag_out, " fill=\"{fill}\" stroke=\"{stroke}\"/>");
     tag_out
@@ -2348,6 +2389,35 @@ mod tests {
             let y = (center + dy) * 0.9157 + 0.5406;
             assert!((x - ((x - 0.5).round() + 0.5)).abs() < 0.001 && (y - ((y - 0.5).round() + 0.5)).abs() < 0.001, "{x} {y}");
         }
+    }
+
+    #[test]
+    fn groups_expand_rotate_toward_for_every_octant() {
+        let manifest = "[[cursor]]\nid = \"RotateToward\"\ngroup = \"Transform and resize\"\n";
+        let ids: Vec<String> = (0..8).map(|o| format!("RotateToward{o}")).collect();
+        let (groups, order) = groups(manifest, &ids).unwrap_or_default();
+        assert_eq!(order.len(), 8);
+        for id in ids {
+            assert_eq!(groups.get(&id).map(String::as_str), Some("Transform and resize"), "{id}");
+        }
+    }
+
+    #[test]
+    fn markup_bounds_and_underlay_apply_a_shape_transform() {
+        let art = r##"<rect x="4" y="4" width="4" height="2" fill="#000" stroke="none" transform="rotate(90 12 12)"/>"##;
+        let b = markup_bounds(art).unwrap_or(Bounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 });
+        assert!(b.min_x > 17.0 && b.max_x < 21.0 && b.min_y > 3.0 && b.max_y < 9.0, "{} {} {} {}", b.min_x, b.min_y, b.max_x, b.max_y);
+        let underlay = underlay_markup(art);
+        let u = markup_bounds(&underlay).unwrap_or(Bounds { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 });
+        assert!(u.min_x < b.min_x - 0.9 && u.max_x > b.max_x + 0.9 && u.min_y < b.min_y - 0.9 && u.max_y > b.max_y + 0.9, "{underlay}");
+    }
+
+    #[test]
+    fn canonical_mark_preserves_group_and_shape_transforms() {
+        let src = r##"<svg viewBox="0 0 24 24" fill="none"><g transform="translate(2 3)"><path d="M1 1L3 3" fill="none" stroke="#000" transform="scale(2)"/><g transform="rotate(90 12 12)"><circle cx="12" cy="4" r="1" fill="none" stroke="#000"/></g></g></svg>"##;
+        let out = canonical_cursor_mark(src).unwrap_or_default();
+        assert!(out.contains("transform=\"matrix(2 0 0 2 2 3)\""), "shape + parent transform: {out}");
+        assert!(out.contains("transform=\"matrix(0 1 -1 0 26 3)\""), "nested group transform: {out}");
     }
 
     #[test]

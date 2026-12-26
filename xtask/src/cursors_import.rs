@@ -36,23 +36,25 @@ pub fn run(root: &Path, dir: &Path) -> Result<(), String> {
     let ids = design_ids(&enum_src);
     let map_path = root.join(MAP);
     let map_src = std::fs::read_to_string(&map_path).map_err(|e| format!("{MAP}: {e}"))?;
-    let imported = collect(dir, &ids, &map_src)?;
+    let mut imported = collect(dir, &ids, &map_src)?;
     if imported.is_empty() {
         println!("cursors-import: nothing to import from {}", dir.display());
         return Ok(());
     }
+    resolve_shared_icons(&mut imported);
     let mut map = map_src;
     let mut attribution = std::fs::read_to_string(root.join(ATTRIBUTION)).map_err(|e| format!("{ATTRIBUTION}: {e}"))?;
     let mut wrote = 0;
     for art in &imported {
         let path = root.join(ASSETS).join(format!("{}.svg", art.icon));
-        let (root_attrs, inner) = match &art.attrs {
-            Some(attrs) if !attrs.is_empty() => (format!(" {attrs}"), art.inner.clone()),
-            _ => (" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\"".to_string(), art.inner.clone()),
-        };
-        let file = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"{root_attrs}>{inner}</svg>\n");
-        let unchanged =
-            std::fs::read_to_string(&path).is_ok_and(|old| old == file || svg_inner(&old).is_some_and(|existing| existing.trim() == inner.trim()));
+        let root_attrs = root_attrs_markup(art);
+        let file =
+            format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"{root_attrs}>{}</svg>\n", art.inner);
+        let unchanged = std::fs::read_to_string(&path).is_ok_and(|old| {
+            old == file
+                || (svg_root_attrs(&old).as_deref() == Some(root_attrs.trim_start())
+                    && svg_inner(&old).is_some_and(|existing| existing.trim() == art.inner.trim()))
+        });
         if unchanged {
             println!("  {}: unchanged", art.icon);
         } else {
@@ -157,7 +159,7 @@ fn frame(inner: &str, id: &str, ids: &[String], map_src: &str) -> Option<Importe
         let art = inner[group.inner_start..group.inner_end].trim();
         if !art.is_empty() {
             let tag = &inner[group.tag_start..group.tag_end];
-            return normalize(art, tag, marker, id, map_src, Some(CELL));
+            return normalize(art, tag, marker, id, map_src, Some(CELL), "");
         }
     }
     // Art drawn directly in the frame (or a frame redrawn without its data-icon group): the
@@ -186,7 +188,7 @@ fn standalone(src: &str, id: &str, ids: &[String], map_src: &str) -> Option<Impo
         let art = src[group.inner_start..group.inner_end].trim();
         if !art.is_empty() {
             let tag = &src[group.tag_start..group.tag_end];
-            return normalize(art, tag, marker, id, map_src, art_region);
+            return normalize(art, tag, marker, id, map_src, art_region, &root_attrs_of_svg(src));
         }
     }
     let inner = svg_inner(src)?;
@@ -205,20 +207,44 @@ fn standalone(src: &str, id: &str, ids: &[String], map_src: &str) -> Option<Impo
         (art, marker.map(|(mx, my)| [round(mx), round(my)]))
     };
     let hotspot = hotspot.or_else(|| hotspot_of(id, map_src)).unwrap_or([12.0, 12.0]);
-    Some(Imported { id: id.to_string(), icon: icon_of(id, map_src), inner, hotspot, attrs: None })
+    Some(Imported { id: id.to_string(), icon: icon_of(id, map_src), inner, hotspot, attrs: Some(root_attrs_of_svg(src)) })
 }
 
 /// Keeps `art` in the icon's 24-unit box, converting from the editor's geometry when needed.
 /// `region` is the side of the sheet's art square (`None` when the file has no viewBox); a
 /// group with no linear transform has had its transform applied to the geometry by the editor, so
 /// the geometry is in that square's units and must be scaled down; otherwise the group's transform
-/// maps the 24-unit art box onto the sheet and only the hotspot needs its inverse.
-fn normalize(art: &str, tag: &str, marker: Option<(f32, f32)>, id: &str, map_src: &str, region: Option<f32>) -> Option<Imported> {
+/// maps the 24-unit art box onto the sheet and only the hotspot needs its inverse. A current
+/// export also stores its placement in `data-place` on a nested `data-icon` group: the group's
+/// own transform is then designer artwork to preserve, and only the placement is undone from the
+/// marker.
+fn normalize(
+    art: &str,
+    tag: &str,
+    marker: Option<(f32, f32)>,
+    id: &str,
+    map_src: &str,
+    region: Option<f32>,
+    fallback_root_attrs: &str,
+) -> Option<Imported> {
     let xf = match attr(tag, "transform") {
         Some(t) => parse_transform(&t).unwrap_or(Affine::IDENTITY),
         None => Affine::IDENTITY,
     };
-    let (inner, hotspot) = if xf.linear_is_identity() {
+    let (inner, hotspot) = if let Some(place) = attr(tag, "data-place").and_then(|t| parse_transform(&t)) {
+        let inner = match attr(tag, "transform") {
+            Some(local) if parse_transform(&local).is_some_and(|t| !t.is_identity()) => {
+                format!("<g transform=\"{}\">{art}</g>", escape_attr(&local))
+            }
+            _ => art.to_string(),
+        };
+        let inverse = place.inverse()?;
+        let hotspot = marker.map(|(mx, my)| {
+            let (hx, hy) = inverse.apply(mx, my);
+            [round(hx), round(hy)]
+        });
+        (inner, hotspot)
+    } else if xf.linear_is_identity() {
         let region = region.filter(|r| *r > 0.0)?;
         let s = ICON / region;
         let inner = format!("<g transform=\"scale({s:.6})\">{art}</g>");
@@ -233,8 +259,8 @@ fn normalize(art: &str, tag: &str, marker: Option<(f32, f32)>, id: &str, map_src
         (art.to_string(), hotspot)
     };
     let hotspot = hotspot.or_else(|| hotspot_of(id, map_src)).unwrap_or([12.0, 12.0]);
-    let attrs = attr(tag, "data-root-attrs").filter(|attrs| !attrs.is_empty());
-    Some(Imported { id: id.to_string(), icon: icon_of(id, map_src), inner, hotspot, attrs })
+    let attrs = presentation_attrs(tag, fallback_root_attrs);
+    Some(Imported { id: id.to_string(), icon: icon_of(id, map_src), inner, hotspot, attrs: Some(attrs) })
 }
 
 /// The `<g data-icon>` element of `src`, if it has one: its open tag and inner content ranges.
@@ -485,6 +511,10 @@ impl Affine {
     /// group's transform to its geometry leaves no scale here.
     fn linear_is_identity(self) -> bool {
         (self.a - 1.0).abs() < 1e-4 && self.b.abs() < 1e-4 && self.c.abs() < 1e-4 && (self.d - 1.0).abs() < 1e-4
+    }
+
+    fn is_identity(self) -> bool {
+        self.linear_is_identity() && self.e.abs() < 1e-4 && self.f.abs() < 1e-4
     }
 }
 
@@ -837,6 +867,173 @@ fn attribute(src: String, icon: &str) -> String {
     out
 }
 
+/// The root presentation attributes to write on an imported asset's `<svg>`.
+fn root_attrs_markup(art: &Imported) -> String {
+    match &art.attrs {
+        Some(attrs) if !attrs.is_empty() => format!(" {attrs}"),
+        Some(_) => String::new(),
+        None => " fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\"".to_string(),
+    }
+}
+
+/// The artwork file the importer writes for `art`, used both for conflict grouping and output.
+fn written_art(art: &Imported) -> String {
+    let root_attrs = root_attrs_markup(art);
+    format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\"{root_attrs}>{}</svg>\n", art.inner)
+}
+
+/// Separate destination assets when independently imported variations disagree about shared art.
+/// Variations that resolve to the same icon keep sharing it only while their written artwork is
+/// identical.
+fn resolve_shared_icons(imported: &mut [Imported]) {
+    let mut groups: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for (i, art) in imported.iter().enumerate() {
+        groups.entry(art.icon.clone()).or_default().push(i);
+    }
+    for indices in groups.values().filter(|indices| indices.len() > 1) {
+        let first = written_art(&imported[indices[0]]);
+        if indices.iter().all(|&i| written_art(&imported[i]) == first) {
+            continue;
+        }
+        for &i in indices {
+            let own = format!("cursor-{}", kebab(&imported[i].id));
+            if imported[i].icon != own {
+                imported[i].icon = own;
+            }
+        }
+    }
+}
+
+/// All attributes of an opening tag, in order, with XML entities decoded.
+fn all_attrs(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b'<' {
+        i += 1;
+    }
+    i += 1;
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'/' {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let key = tag[key_start..i].to_string();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&quote) = bytes.get(i) else { break };
+        let value = if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let start = i;
+            let Some(rel) = tag[i..].find(quote as char) else { break };
+            i += rel;
+            let value = tag[start..i].to_string();
+            i += 1;
+            value
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            tag[start..i].to_string()
+        };
+        out.push((key, unescape(&value)));
+    }
+    out
+}
+
+fn escape_attr(value: &str) -> String {
+    value.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;")
+}
+
+/// Presentation attributes of an `<svg>` open tag, excluding namespace and viewport size.
+fn root_attrs(tag: &str) -> String {
+    all_attrs(tag)
+        .into_iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "xmlns" | "width" | "height" | "viewBox"))
+        .map(|(key, value)| format!("{key}=\"{}\"", escape_attr(&value)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn root_attrs_of_svg(src: &str) -> String {
+    let Some(open) = src.find("<svg") else { return String::new() };
+    let Some(end) = tag_end(src, open) else { return String::new() };
+    root_attrs(&src[open..end])
+}
+
+fn svg_root_attrs(src: &str) -> Option<String> {
+    let open = src.find("<svg")?;
+    let end = tag_end(src, open)?;
+    Some(root_attrs(&src[open..end]))
+}
+
+fn parse_attr_list(list: &str) -> Vec<(String, String)> {
+    if list.trim().is_empty() {
+        return Vec::new();
+    }
+    let synthetic = format!("<g {list}>");
+    all_attrs(&synthetic)
+}
+
+fn merge_attr_pairs(out: &mut Vec<(String, String)>, pairs: Vec<(String, String)>) {
+    for (key, value) in pairs {
+        if let Some(existing) = out.iter_mut().find(|(known, _)| *known == key) {
+            existing.1 = value;
+        } else {
+            out.push((key, value));
+        }
+    }
+}
+
+fn reserved_group_attr(key: &str) -> bool {
+    matches!(
+        key,
+        "data-icon"
+            | "data-hotspot"
+            | "data-root-attrs"
+            | "data-place"
+            | "transform"
+            | "id"
+            | "class"
+            | "xmlns"
+            | "width"
+            | "height"
+            | "viewBox"
+            | "version"
+    )
+}
+
+/// The root presentation attributes for an edited icon group: root defaults (`fallback`), then
+/// the export's stored attributes, then the group's current presentation attributes overriding
+/// either where the editor changed them.
+fn presentation_attrs(tag: &str, fallback: &str) -> String {
+    let mut out = parse_attr_list(fallback);
+    if let Some(stored) = attr(tag, "data-root-attrs") {
+        merge_attr_pairs(&mut out, parse_attr_list(&stored));
+    }
+    let current = all_attrs(tag).into_iter().filter(|(key, _)| !reserved_group_attr(key)).collect();
+    merge_attr_pairs(&mut out, current);
+    out.into_iter().map(|(key, value)| format!("{key}=\"{}\"", escape_attr(&value))).collect::<Vec<_>>().join(" ")
+}
+
 /// `id` in kebab case (`PenAdd` → `pen-add`, `RotateToward3` → `rotate-toward3`).
 fn kebab(id: &str) -> String {
     let mut out = String::new();
@@ -957,5 +1154,61 @@ mod tests {
         let out = attribute(src, "cursor-pen-add");
         assert!(out.contains("cursor-pen-add.svg"), "{out}");
         assert_eq!(out, attribute(out.clone(), "cursor-pen-add"));
+    }
+
+    #[test]
+    fn standalone_svg_keeps_root_paint_attributes() {
+        let ids = design_ids(ENUM);
+        let src = "<svg viewBox=\"0 0 24 24\" fill=\"#000\"><path d=\"M2 2h20v20H2Z\"/></svg>";
+        let art = standalone(src, "PenAdd", &ids, "").expect("art");
+        assert_eq!(art.attrs.as_deref(), Some("fill=\"#000\""));
+    }
+
+    #[test]
+    fn nested_data_icon_keeps_designer_transform_and_placement_maps_marker() {
+        let ids = design_ids(ENUM);
+        let inner = "<g transform=\"translate(40,40) scale(4.667)\"><g data-icon=\"\" data-root-attrs=\"fill=&quot;none&quot;\" data-place=\"translate(40,40) scale(4.667)\" transform=\"rotate(35 12 12)\"><path d=\"M2 2L8 8\"/></g></g><path class=\"hot\" d=\"M56,56 m-1,0 h2\"/>";
+        let art = frame(inner, "PenAdd", &ids, "").expect("art");
+        assert!(art.inner.contains("transform=\"rotate(35 12 12)\""), "{}", art.inner);
+        assert!((art.hotspot[0] - 3.4).abs() < 0.15 && (art.hotspot[1] - 3.4).abs() < 0.15, "{:?}", art.hotspot);
+        assert_eq!(art.attrs.as_deref(), Some("fill=\"none\""));
+    }
+
+    #[test]
+    fn presentation_uses_edited_group_attributes_over_stored_root() {
+        let ids = design_ids(ENUM);
+        let inner = "<g data-icon=\"\" data-root-attrs=\"fill=&quot;#000&quot;\" data-place=\"scale(1)\" fill=\"none\" stroke=\"#000\"><path d=\"M2 2L8 8\"/></g><path class=\"hot\" d=\"M2,2 m-1,0 h2\"/>";
+        let art = frame(inner, "PenAdd", &ids, "").expect("art");
+        assert_eq!(art.attrs.as_deref(), Some("fill=\"none\" stroke=\"#000\""));
+    }
+
+    #[test]
+    fn shared_icon_destinations_split_only_when_imported_art_differs() {
+        let base = |id: &str, inner: &str| Imported {
+            id: id.into(),
+            icon: "cursor-type-vertical".into(),
+            inner: inner.into(),
+            hotspot: [12.0, 12.0],
+            attrs: Some("fill=\"none\"".into()),
+        };
+        let mut same = vec![base("TypeVertical", "<path d=\"M1 1\"/>"), base("TypeAreaVertical", "<path d=\"M1 1\"/>")];
+        resolve_shared_icons(&mut same);
+        assert_eq!(same.len(), 2);
+        assert!(same.iter().all(|art| art.icon == "cursor-type-vertical"));
+        let mut differing = vec![base("TypeVertical", "<path d=\"M1 1\"/>"), base("TypeAreaVertical", "<path d=\"M2 2\"/>")];
+        resolve_shared_icons(&mut differing);
+        assert_eq!(differing[0].icon, "cursor-type-vertical");
+        assert_eq!(differing[1].icon, "cursor-type-area-vertical");
+    }
+
+    #[test]
+    fn unchanged_check_includes_root_attributes() {
+        let old =
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"#000\"><path d=\"M2 2L8 8\"/></svg>\n";
+        let attrs = "fill=\"none\" stroke=\"#000\"";
+        let unchanged = old
+            == "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#000\"><path d=\"M2 2L8 8\"/></svg>\n"
+            || (svg_root_attrs(old).as_deref() == Some(attrs) && svg_inner(old).is_some_and(|existing| existing.trim() == "<path d=\"M2 2L8 8\"/>"));
+        assert!(!unchanged);
     }
 }
