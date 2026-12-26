@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
-    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty,
-    lerp_color, one,
+    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
+    fifty, lerp_color, one,
 };
 
 mod extent;
@@ -2077,9 +2077,57 @@ fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> 
 // Envelopes
 // =====================================================================================
 
-/// Union of the geometric bounds of `nodes`.
+/// Union of the geometric bounds of `nodes`. A symbol instance is measured by a 20 × 20 square
+/// ([`Node::geometric_bounds`]); [`nodes_bounds_with`] measures it by its art.
 pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
+}
+
+/// [`nodes_bounds`] with each symbol instance measured by its artwork in `doc`, through turned
+/// instances nested in that artwork ([`crate::SymbolBoxes::with_exact_geometry`]). Art too complex to
+/// measure that way is measured by the boxes of its symbols' art ([`Node::geometric_bounds_with`]).
+/// An envelope is measured where it draws the symbol art it bends, which can reach past its surface,
+/// also in the art of a symbol and in the copies of a Repeat
+/// ([`crate::SymbolBoxes::with_drawn_envelopes`]).
+pub fn nodes_bounds_with(nodes: &[Arc<Node>], doc: &crate::Document) -> Option<Rect> {
+    let [bounds] = nodes_bounds_alike([nodes], doc);
+    bounds
+}
+
+/// [`nodes_bounds_with`] of each list, all measured the same way, so that their boxes compare: when
+/// one is too complex, every list is measured by the boxes of its symbols' art, and when that is too
+/// much work as well, with each envelope by its surface.
+pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate::Document) -> [Option<Rect>; N] {
+    // Each list has all of the work for placing copies of repeats, so equal art measures equal.
+    let measure = |symbols: &crate::SymbolBoxes| {
+        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols)));
+        lists.map(|nodes| symbols.with_all_copy_work(|| union(nodes)))
+    };
+    let (exact, quick) = (doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes());
+    let mut seen = HashSet::new();
+    let bends = lists.iter().any(|nodes| nodes.iter().any(|n| bends_symbols(n, &quick, &mut seen)));
+    let tries = if bends { [exact.with_drawn_envelopes(), quick.with_drawn_envelopes()] } else { [exact, quick] };
+    for symbols in tries {
+        let bounds = measure(&symbols);
+        if !symbols.geometric_work_limit_hit() {
+            return bounds;
+        }
+    }
+    measure(&doc.symbol_boxes())
+}
+
+/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
+/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// ([`crate::SymbolBoxes::depth`]) has no art to bend.
+fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
+    match &n.kind {
+        NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };
+            art.is_some_and(|art| bends_symbols(art, symbols, seen))
+        }
+        _ => n.children().into_iter().flatten().any(|c| bends_symbols(c, symbols, seen)),
+    }
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).
