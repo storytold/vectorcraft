@@ -67,7 +67,7 @@ pub const DRAWS_NEW_ART: [&str; 13] = [
 /// which a replay passes over; an action leaves them out ([`Session::journal_for_action`]).
 const REPLAY_ONLY: [(&str, &str); 52] = [
     ("action.batch", "resolvedBatchSteps"),
-    ("command.batch", crate::cmd::fileio::KEPT_PREVIEW),
+    ("command.batch", crate::cmd::fileio::REMEMBERS_EACH_PAINT),
     ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
