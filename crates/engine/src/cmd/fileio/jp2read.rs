@@ -70,7 +70,8 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, 
     };
     let carried = matches!(layout, ChannelLayout::Rgb | ChannelLayout::Rgba)
         && image.icc.as_deref().zip(profile.as_ref()).is_some_and(|(icc, profile)| vectorcraft_doc::source_icc::carries_rgb(icc, profile));
-    let cms = vectorcraft_color::cms::active();
+    // Used for inks without a profile only.
+    let cms = std::cell::LazyCell::new(|| vectorcraft_doc::source_icc::cmyk_source(None));
     let mut rgba = Vec::with_capacity(usize::try_from(rgba_size).map_err(|_| too_large())?);
     if let Some(profile) = profile.as_ref().filter(|_| !carried) {
         // Many pixels at a time, which is faster, in buffers that don't grow with the image.
