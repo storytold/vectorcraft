@@ -2768,6 +2768,70 @@ fn the_symbol_art_limit_counts_the_steps_of_a_blend() {
     }
 }
 
+/// A blend inside a symbol counts the plain paths its steps draw.
+#[test]
+fn the_symbol_art_limit_counts_plain_steps_inside_a_symbol() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 50.0)], BlendSpacing::Steps(9)));
+    let doc = clip.to_document();
+    let n = &clip.nodes[0];
+    // The instance, the blend, two stored paths and nine generated paths.
+    let want = 1 + 1 + 2 + 9;
+    assert_eq!(SymbolBudget::with_room(want).room_for(&doc, n), Ok(want));
+    assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, n), Err(NoRoom));
+}
+
+/// The paths between a plain and a detailed one all have the anchor points of the detailed one.
+#[test]
+fn the_symbol_art_limit_counts_the_heavier_path_in_every_step_inside_a_symbol() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::BlendSpacing;
+
+    let anchors = (0..320)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::TAU / 320.0;
+            Anchor::corner(Point::new(55.0 + 5.0 * angle.cos(), 5.0 + 5.0 * angle.sin()))
+        })
+        .collect();
+    let detailed = path(2, SubPath::to_geom(&[SubPath::new(anchors, true)]), vec![fill(Paint::solid(Color::BLACK))]);
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), detailed], BlendSpacing::Steps(9)));
+    let doc = clip.to_document();
+    let n = &clip.nodes[0];
+    // The instance, the blend, both keys and nine steps at 11 objects each.
+    let want = 1 + 1 + 1 + 11 + 9 * 11;
+    assert_eq!(SymbolBudget::with_room(want).room_for(&doc, n), Ok(want));
+    assert_eq!(SymbolBudget::with_room(want - 1).room_for(&doc, n), Err(NoRoom));
+}
+
+/// A PNG counts the steps of a blend inside a symbol at the instance's placed scale.
+#[test]
+fn a_picture_of_a_scaled_symbol_counts_the_placed_distance_steps() {
+    use super::budget::{NoRoom, SymbolBudget};
+    use vectorcraft_doc::{BlendSpacing, MAX_SYMBOL_NODES};
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(2.5)));
+    clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: Affine::scale(10.0) };
+    let doc = clip.to_document();
+    let n = &clip.nodes[0];
+    // Retained art counts the instance, the blend and two stored paths.
+    assert_eq!(SymbolBudget::with_room(1 + 1 + 2).room_for(&doc, n), Ok(1 + 1 + 2));
+    // The keys are 200 pt apart. The scale rounds to 2^(13/4), so 200 / 2.5 * 2^(13/4)
+    // rounds to 761 intervals. The PNG also counts the 760 paths between the keys.
+    let want = 1 + 1 + 2 + 760;
+    for (room, result) in [(want, Ok(())), (want - 1, Err(NoRoom))] {
+        let used = MAX_SYMBOL_NODES - room;
+        let mut budget = SymbolBudget::with_room(used);
+        budget.spend(used).unwrap();
+        budget.give_back(used);
+        assert_eq!(budget.fallback(&doc, n, true, false), result, "room for {room} objects");
+    }
+}
+
 /// The PNG of a blend counts the art that its steps draw against the room for the images of a copy.
 #[test]
 fn a_picture_of_a_blend_counts_its_steps() {

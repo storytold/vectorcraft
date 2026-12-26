@@ -1,11 +1,12 @@
 //! The limits on the symbol art in one copy. Instances of symbols that hold several instances of
 //! others multiply at each level, which the limit on nesting does not stop.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData};
+use craft_geom::{Affine, FillRule, PathData, Rect};
 use vectorcraft_doc::blend::{blend_steps_by_key, member_pairs_of};
+use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::intertwine::tier_areas;
 use vectorcraft_doc::{BlendSpacing, BlendSpec, Document, MAX_SYMBOL_NODES, Node, NodeKind};
 use vectorcraft_render::effects::SYMBOL_ART_MAX_NODES;
@@ -35,6 +36,8 @@ pub(super) struct SymbolBudget {
     fallbacks_left: u64,
     /// The objects that the art of each symbol counted so far shows, by name ([`Self::shown`]).
     arts: HashMap<(String, Counted), u64>,
+    /// Symbols whose art is being counted.
+    active_arts: HashSet<String>,
     /// The objects that each blend in the object being counted shows, by address: a blend that is a key
     /// of another is counted with the steps on both sides of it.
     blends: HashMap<(usize, Counted), u64>,
@@ -46,14 +49,28 @@ struct Counted {
     /// What a PNG of the object draws: placed documents count too ([`PLACED_FILE_OBJECTS`]), and
     /// disabled opacity masks do not.
     drawn: bool,
-    /// The object is shown at a size that can differ from its own.
-    resized: bool,
+    /// Stored objects count as symbol art.
+    inside: bool,
+    /// The scale in quarter powers of two, from -80 to 80. `None` keeps the object's own size. It is an
+    /// estimate, by the direction stretched most: the few scales it can take keep the memos small.
+    scale: Option<i8>,
 }
 
 impl Counted {
-    /// Resized too when `resized`.
-    fn resized_if(self, resized: bool) -> Self {
-        Self { resized: self.resized || resized, ..self }
+    /// The placed scale, or 1 at the object's own size.
+    fn scale(self) -> f64 {
+        (f64::from(self.scale.unwrap_or(0)) / 4.0).exp2()
+    }
+
+    /// The placed scale after another resize. Retained art only needs to know whether it is resized.
+    fn resized_by(self, stretch: f64) -> Self {
+        let quarters = if self.drawn { (f64::from(self.scale.unwrap_or(0)) + 4.0 * stretch.log2()).round().clamp(-80.0, 80.0) } else { 0.0 };
+        Self { scale: Some(quarters as i8), ..self }
+    }
+
+    /// The placed scale after an instance transform, including a translation at the same size.
+    fn placed(self, xf: Affine) -> Self {
+        if xf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] { self } else { self.resized_by(max_stretch(xf)) }
     }
 }
 
@@ -66,7 +83,7 @@ impl Default for SymbolBudget {
 impl SymbolBudget {
     /// A budget with room for `left` objects of symbol art.
     pub(super) fn with_room(left: u64) -> Self {
-        Self { left, fallbacks_left: MAX_SYMBOL_NODES, arts: HashMap::new(), blends: HashMap::new() }
+        Self { left, fallbacks_left: MAX_SYMBOL_NODES, arts: HashMap::new(), active_arts: HashSet::new(), blends: HashMap::new() }
     }
 
     /// Count the art of each symbol again, for a document whose symbols are not those counted so far.
@@ -152,7 +169,7 @@ impl SymbolBudget {
     fn count(&mut self, doc: &Document, n: &Node, drawn: bool) -> u64 {
         // An address stands for its object only while that is counted.
         self.blends.clear();
-        self.shown(doc, n, Counted { drawn, resized: false })
+        self.shown(doc, n, Counted { drawn, inside: false, scale: None })
     }
 
     /// The objects that the symbol instances and inline graphics in `n` show, each with the group that
@@ -187,7 +204,7 @@ impl SymbolBudget {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
-                let art = self.art(doc, symbol, how.resized_if(xf.as_coeffs()[..4] != [1.0, 0.0, 0.0, 1.0]));
+                let art = self.art(doc, symbol, how.placed(*xf));
                 // Placing art through 9-slice guides keeps an instance in it whole.
                 all = art.saturating_add(cut_pieces(doc, n, symbol, *xf)).saturating_add(1);
             }
@@ -195,7 +212,7 @@ impl SymbolBudget {
             NodeKind::Text(t) => {
                 for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                     // The type can be scaled.
-                    all = all.saturating_add(self.art(doc, &graphic.symbol, how.resized_if(true))).saturating_add(1);
+                    all = all.saturating_add(self.art(doc, &graphic.symbol, how.resized_by(1.0))).saturating_add(1);
                 }
             }
             NodeKind::Repeat(repeat) if all > 0 => all = all.saturating_mul(repeat.instances(Some(doc)) as u64),
@@ -205,20 +222,22 @@ impl SymbolBudget {
     }
 
     /// What a blend of `keys` shows: its keys, and the steps between them. The steps are counted
-    /// ([`blend_steps_by_key`]) and not made. The spacing of a resized blend can make more or fewer steps
-    /// than at its own size. For a PNG the steps at its own size count. For the objects of a fallback only
-    /// its keys do, so that art that fits is not refused: [`Self::spend`] counts what Object › Expand makes.
+    /// at their placed size for a PNG. In retained art, a resized blend with size-dependent spacing
+    /// counts its keys. [`Self::spend`] counts what Object › Expand makes.
     fn blend(&mut self, doc: &Document, keys: &[Arc<Node>], spec: &BlendSpec, how: Counted) -> u64 {
         let mut all = 0_u64;
         for key in keys {
             all = all.saturating_add(self.shown(doc, key, how));
         }
-        let depends_on_size = how.resized && !matches!(spec.spacing, BlendSpacing::Steps(_));
-        if all == 0 || depends_on_size && !how.drawn {
+        let depends_on_size = how.scale.is_some() && !matches!(spec.spacing, BlendSpacing::Steps(_));
+        if (all == 0 && !how.inside) || (depends_on_size && !how.drawn) {
             return all;
         }
-        for (pair, [like_a, like_b]) in keys.windows(2).zip(blend_steps_by_key(keys, spec)) {
+        for (pair, [like_a, like_b]) in keys.windows(2).zip(blend_steps_by_key(keys, spec, how.scale())) {
             let [a, b] = pair else { continue };
+            if like_a == 0 && like_b == 0 {
+                continue;
+            }
             let [near_a, near_b] = self.step(doc, a, b, how);
             all = all.saturating_add(near_a.saturating_mul(like_a as u64)).saturating_add(near_b.saturating_mul(like_b as u64));
         }
@@ -228,17 +247,22 @@ impl SymbolBudget {
     /// What one step between keys `a` and `b` of a blend shows when it is nearer to `a`, and when it is
     /// nearer to `b`. Steps go without the opacity masks of the keys and of the members that pair up.
     fn step(&mut self, doc: &Document, a: &Node, b: &Node, how: Counted) -> [u64; 2] {
+        if how.inside && matches!((&a.kind, &b.kind), (NodeKind::Path { .. }, NodeKind::Path { .. })) {
+            // Each interpolated path has at least as many anchors as the more detailed key.
+            return [weight_unmasked(doc, a, how.drawn).max(weight_unmasked(doc, b, how.drawn)); 2];
+        }
         let Some(pairs) = member_pairs_of(a, b) else {
             // A copy of one key takes a size between those of both.
-            let how = how.resized_if(!same_size(a, b));
-            return [self.shown_unmasked(doc, a, how), self.shown_unmasked(doc, b, how)];
+            let [a_how, b_how] = step_scales(a, b).map(|scale| scale.map_or(how, |s| how.resized_by(s)));
+            return [self.step_copy(doc, a, a_how), self.step_copy(doc, b, b_how)];
         };
-        let mut all = [0_u64; 2];
+        // The paired members sit in one new group.
+        let mut all = [u64::from(how.inside); 2];
         for pair in pairs {
             let of_pair = match pair {
                 (Some(a), Some(b)) => self.step(doc, a, b, how),
                 // It grows out of a point, or shrinks to one, in every step.
-                (Some(alone), None) | (None, Some(alone)) => self.step(doc, alone, alone, how.resized_if(true)),
+                (Some(alone), None) | (None, Some(alone)) => self.step(doc, alone, alone, how.resized_by(1.0)),
                 (None, None) => continue,
             };
             all = [all[0].saturating_add(of_pair[0]), all[1].saturating_add(of_pair[1])];
@@ -246,25 +270,43 @@ impl SymbolBudget {
         all
     }
 
+    /// The art a step copies from one key, without the key's mask.
+    fn step_copy(&mut self, doc: &Document, key: &Node, how: Counted) -> u64 {
+        let copied = if how.inside { weight_unmasked(doc, key, how.drawn) } else { 0 };
+        copied.saturating_add(self.shown_unmasked(doc, key, how))
+    }
+
     /// The objects in the art of the symbol of `doc` named `symbol`, with those that the instances in
     /// it show. An instance inside its own symbol shows nothing.
     fn art(&mut self, doc: &Document, symbol: &str, how: Counted) -> u64 {
+        let how = Counted { inside: true, ..how };
         let key = (symbol.to_string(), how);
         if let Some(art) = self.arts.get(&key) {
             return *art;
         }
-        self.arts.insert(key.clone(), 0);
-        let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return 0 };
+        let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else {
+            self.arts.insert(key, 0);
+            return 0;
+        };
+        if !self.active_arts.insert(key.0.clone()) {
+            return 0;
+        }
         let art = weight_for(doc, &found.art, how.drawn).saturating_add(self.shown(doc, &found.art, how));
+        self.active_arts.remove(symbol);
         self.arts.insert(key, art);
         art
     }
 }
 
-/// Whether `a` and `b` are as wide and as high as each other, or one of them has no size.
-fn same_size(a: &Node, b: &Node) -> bool {
-    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return true };
-    (a.width() - b.width()).abs() < 1e-6 && (a.height() - b.height()).abs() < 1e-6
+/// The largest stretch a copy of either key can take in a step between the keys.
+fn step_scales(a: &Node, b: &Node) -> [Option<f64>; 2] {
+    let (Some(a), Some(b)) = (a.geometric_bounds(), b.geometric_bounds()) else { return [None; 2] };
+    if (a.width() - b.width()).abs() < 1e-6 && (a.height() - b.height()).abs() < 1e-6 {
+        return [None; 2];
+    }
+    let ratio = |own: f64, other: f64| if own > 1e-9 { other / own } else { 1.0 };
+    let stretch = |own: Rect, other: Rect| ratio(own.width(), other.width()).max(ratio(own.height(), other.height())).max(1.0);
+    [Some(stretch(a, b)), Some(stretch(b, a))]
 }
 
 /// How many more objects than its art holds instance `n` of `symbol` shows when 9-slice guides cut
@@ -308,6 +350,15 @@ pub(super) fn weight(doc: &Document, n: &Node) -> u64 {
 
 /// [`weight`], without the disabled opacity masks when `drawn`.
 fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
+    let mut total = weight_unmasked(doc, n, drawn);
+    if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
+        total = total.saturating_add(weight_for(doc, &mask.art, drawn));
+    }
+    total
+}
+
+/// [`weight_for`] without the object's own opacity mask.
+fn weight_unmasked(doc: &Document, n: &Node, drawn: bool) -> u64 {
     let more = match &n.kind {
         NodeKind::Path { path, .. } => anchor_objects(path),
         NodeKind::Text(t) => t.runs.iter().map(|r| r.text.len()).sum(),
@@ -319,9 +370,6 @@ fn weight_for(doc: &Document, n: &Node, drawn: bool) -> u64 {
     let mut total = (more as u64).saturating_add(1);
     for child in n.children().into_iter().flatten() {
         total = total.saturating_add(weight_for(doc, child, drawn));
-    }
-    if let Some(mask) = n.extras().mask.as_deref().filter(|mask| !drawn || !mask.disabled) {
-        total = total.saturating_add(weight_for(doc, &mask.art, drawn));
     }
     total
 }
