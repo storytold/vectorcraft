@@ -300,7 +300,13 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         };
         let picks = h.artboard_picks.as_ref().filter(|(uid, _)| !chosen.as_ref().is_some_and(|(c, _)| c == uid));
         let start = Start { active, picks, batch: s.artboard };
-        let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
+        let mut params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
+        // Each step of a recorded Batch run remembers its paint, as when the panel plays the action.
+        if s.id == "action.batch"
+            && let Some(params) = params.as_object_mut()
+        {
+            params.insert(crate::cmd::fileio::REMEMBERS_EACH_PAINT.into(), Value::Bool(true));
+        }
         let outer = h.session.borrow_mut().set_replaying(true);
         // A save step that writes no file fails, as when the panel plays the action.
         let roots = s.no_files.then(crate::file_access::AutomationRoots::none);
