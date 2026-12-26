@@ -373,12 +373,17 @@ fn gold_gradient_pdf(stops: Vec<GradientStop>, perceptual: bool) -> String {
 /// A CMYK document whose rectangle is filled with gradient `stops` (Perceptual when `perceptual`),
 /// with spot swatch "Gold" (C0 M20 Y80 K10).
 fn gold_gradient_doc(stops: Vec<GradientStop>, perceptual: bool) -> Document {
-    let mut d = doc(ColorMode::Cmyk, &[]);
-    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let mut g = Gradient::new(GradientKind::Linear, stops);
     if perceptual {
         g.method = GradientMethod::Perceptual;
     }
+    gold_doc(g)
+}
+
+/// [`gold_gradient_doc`] with gradient `g`.
+fn gold_doc(g: Gradient) -> Document {
+    let mut d = doc(ColorMode::Cmyk, &[]);
+    d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
     let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
     let l = d.layers[0].id;
     let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), Appearance::basic(paint, Paint::None, 0.0));
@@ -404,6 +409,94 @@ fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
         assert!(one.contains("[/Separation/Gold/") && one.contains(bounds), "midpoint {midpoint}, one ink: {one}");
         let two = gold_gradient_pdf(vec![gold, GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0))], false);
         assert!(two.contains("[/DeviceN[/Cyan/Gold]") && two.contains(bounds), "midpoint {midpoint}, two inks: {two}");
+    }
+}
+
+/// The tints of one ink, and the inks of two, run on the curve of a Smooth midpoint: in more parts
+/// than the two of a Straight one.
+#[test]
+fn spot_inks_follow_a_smooth_midpoint() {
+    let gold = GradientStop { midpoint: 0.8, ..gold_stop(0.0, 0.8) };
+    let cyan = GradientStop::new(1.0, Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    for (space, last) in [("[/Separation/Gold/", gold_stop(1.0, 0.4)), ("[/DeviceN[/Cyan/Gold]", cyan)] {
+        let straight = Gradient::new(GradientKind::Linear, vec![gold.clone(), last]);
+        let smooth = Gradient { midpoints: vectorcraft_color::MidpointCurve::Smooth, ..straight.clone() };
+        let [two, many] = [straight, smooth].map(|g| {
+            let text = String::from_utf8_lossy(&export(&gold_doc(g), &PdfOptions::uncompressed()).unwrap()).into_owned();
+            assert!(text.contains(space), "{text}");
+            text.split("/Bounds[").nth(1).and_then(|b| b.split(']').next()).map_or(0, |b| b.split_whitespace().count() + 1)
+        });
+        assert!(two == 2 && many > 6, "{space}: {two} and {many} parts");
+    }
+}
+
+/// A gradient that repeats so often that its runs hold more Smooth midpoints between two inks than
+/// are drawn Smooth is exported with them Straight, and says so.
+#[test]
+fn straightened_midpoints_between_repeated_inks_are_reported() {
+    let ink = |i: u8| {
+        let offset = f32::from(i) / 3.0;
+        let stop = if i.is_multiple_of(2) { gold_stop(offset, 0.8) } else { GradientStop::new(offset, Color::cmyk(0.5, 0.0, 0.0, 0.0)) };
+        GradientStop { midpoint: 0.8, ..stop }
+    };
+    for (repeats, reported) in [(20, false), (100, true)] {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            spread: vectorcraft_color::GradientSpread::Repeat,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..4).map(ink).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what) in [(gold_doc(g), "fill"), (along, "stroke")] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            assert_eq!(r.warnings.iter().any(|w| w.contains("Smooth midpoints")), reported, "{what} {repeats}: {:?}", r.warnings);
+        }
+    }
+}
+
+/// A gradient that repeats so often that its runs have no room for every stop along the curves of
+/// its Smooth midpoints is exported with fewer of them, and says so.
+#[test]
+fn simplified_curves_of_repeated_midpoints_are_reported() {
+    let stop = |i: u8| {
+        let color = if i.is_multiple_of(2) { Color::BLACK } else { Color::WHITE };
+        GradientStop { midpoint: 0.8, ..GradientStop::new(f32::from(i) / 129.0, color) }
+    };
+    // One that mirrors a turn around the hue wheel is repeated from the stops along its curve.
+    let (even, mirrored) = (vectorcraft_color::GradientSpread::Repeat, vectorcraft_color::GradientSpread::Reflect);
+    // A fill with it is written as an image, which leaves out no stops. Along a stroke, it is written
+    // as slices of those stops.
+    let cases = [
+        (GradientMethod::Classic, even, 3, [false, false]),
+        (GradientMethod::Classic, even, 100, [true, true]),
+        (GradientMethod::HueClockwise, mirrored, 100, [false, true]),
+    ];
+    for (method, spread, repeats, [in_fill, along_stroke]) in cases {
+        let g = Gradient {
+            midpoints: vectorcraft_color::MidpointCurve::Smooth,
+            method,
+            spread,
+            repeats,
+            ..Gradient::new(GradientKind::Linear, (0..=129).map(stop).collect())
+        };
+        // Along a stroke, which is written as slices, as well as in a fill.
+        let mut along = gold_doc(Gradient::default());
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+        let mut look = Appearance::basic(Paint::None, paint, 4.0);
+        look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+        let n = Node::path(along.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 110.0, 30.0)), look);
+        along.insert(Some(along.layers[0].id), 0, n).unwrap();
+        for (d, what, reported) in [(gold_doc(g), "fill", in_fill), (along, "stroke", along_stroke)] {
+            let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+            let warned = r.warnings.iter().any(|w| w.contains("fewer stops along the curves of their Smooth midpoints"));
+            assert_eq!(warned, reported, "{what} {method:?} {repeats}: {:?}", r.warnings);
+        }
     }
 }
 

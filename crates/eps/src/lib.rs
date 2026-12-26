@@ -32,11 +32,13 @@
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
 //! - `gradient_key`: the key those two find gradient definitions by.
+//! - `gradient_midpoints`: the midpoints of the gradients those two write.
 //! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
 #![doc(test(attr(deny(unsafe_code))))]
 
 mod ai_editing;
 mod gradient_key;
+mod gradient_midpoints;
 mod legacy_ai;
 mod ppd;
 mod print;

@@ -315,7 +315,7 @@ pub(crate) fn import_finding(
         links: found.links,
         slots,
         patterns: HashMap::new(),
-        midpoints: midpoint_stops(&xml),
+        midpoints: midpoint_stops(&xml, &tree),
         linear_rgb: linear_rgb::linear_rgb_ids(&xml, &tree),
         labels: labels(&xml),
         hidden: found.hidden,
@@ -558,7 +558,7 @@ struct Importer {
     /// again either.
     patterns: HashMap<usize, Option<String>>,
     /// Midpoint stops by gradient id (see [`midpoint_stops`]).
-    midpoints: HashMap<String, Vec<Option<f32>>>,
+    midpoints: HashMap<String, Vec<convert::MarkedStop>>,
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
     linear_rgb: HashSet<String>,
     /// Object names by element id (see [`labels`]).

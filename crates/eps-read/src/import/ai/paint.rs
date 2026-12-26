@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::gradient::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, MidpointCurve, Paint};
 
 use super::lex::{Lexer, Tok};
 use super::obj::{NameEncoding, Names, V, numbered_name, numbered_stem};
@@ -253,6 +253,10 @@ impl GradientDef {
             self.gradient.stops.reverse();
         }
         self.gradient.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        // The format mixes along a smooth curve through a midpoint.
+        if self.gradient.moves_midpoints() {
+            self.gradient.midpoints = MidpointCurve::Smooth;
+        }
         Some((self.name, self.gradient))
     }
 }

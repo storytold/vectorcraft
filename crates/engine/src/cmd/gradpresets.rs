@@ -4,8 +4,8 @@
 //! The built-in presets are the gradient swatches of the built-in swatch libraries
 //! ([`vectorcraft_color::libraries`]: the app's own computed palettes), each listed under its
 //! library's name. Saved presets are kept with the preferences ([`crate::Prefs::gradient_presets`]),
-//! so every document has them. A preset is the color ramp (type, stops, method, dither, spread), not a
-//! placement: applying one edits the gradient in place, as `paint.editGradient` does.
+//! so every document has them. A preset is the color ramp (type, stops, method, midpoint curve,
+//! dither, spread), not a placement: applying one edits the gradient in place, as `paint.editGradient` does.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gradient Presets",
             [],
             None,
-            "{} → {presets: [{name, library: the built-in library (theme) it comes from, null for a saved one, builtIn, gradient: {kind, stops, method?, dither?, spread?, repeats?} (as paint.setFill's `gradient`)}]} the Gradient panel's presets: the built-in ones by library, then the saved ones; names are unique",
+            "{} → {presets: [{name, library: the built-in library (theme) it comes from, null for a saved one, builtIn, gradient: {kind, stops, method?, midpoints?, dither?, spread?, repeats?} (as paint.setFill's `gradient`)}]} the Gradient panel's presets: the built-in ones by library, then the saved ones; names are unique",
             always,
             list
         ),
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Gradient Preset",
             [],
             None,
-            "{name: a preset's name (gradient.presets.list), stroke?, item?, ids?|id?, defaultsOnly?, target? (as paint.editGradient)} give the gradient behind the active proxy (or the targeted fill or stroke) the preset's type, stops, method, spread and repeats (a freeform preset's: the first three), and a fill its dither, keeping its placement; a solid or no paint becomes the gradient. One undo step, as paint.editGradient (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes, by the active proxy) → {name, ids: the objects painted (none: only the default changed)}",
+            "{name: a preset's name (gradient.presets.list), stroke?, item?, ids?|id?, defaultsOnly?, target? (as paint.editGradient)} give the gradient behind the active proxy (or the targeted fill or stroke) the preset's type, stops, method, midpoints, spread and repeats (a freeform preset's: the first four), and a fill its dither, keeping its placement; a solid or no paint becomes the gradient. One undo step, as paint.editGradient (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes, by the active proxy) → {name, ids: the objects painted (none: only the default changed)}",
             has_doc,
             apply
         ),
@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Gradient Preset",
             [],
             None,
-            "{name?: (default: a new \"Gradient Preset N\"; unique, any case, and not a built-in preset's)} save the gradient behind the active proxy (paint.toggleActive picks Fill or Stroke) as a preset, kept with the preferences: its type, stops, method, dither, spread and repeats (stops linked to a swatch keep their colour, unlinked) → {name}",
+            "{name?: (default: a new \"Gradient Preset N\"; unique, any case, and not a built-in preset's)} save the gradient behind the active proxy (paint.toggleActive picks Fill or Stroke) as a preset, kept with the preferences: its type, stops, method, midpoints, dither, spread and repeats (stops linked to a swatch keep their colour, unlinked) → {name}",
             can_save,
             save
         ),
@@ -90,13 +90,13 @@ fn builtin_presets() -> impl Iterator<Item = GradientPresetEntry> {
     })
 }
 
-/// Do `a` and `b` have the same color ramp (type, method, dither, spread as it paints and stops),
-/// swatch links aside?
+/// Do `a` and `b` have the same color ramp (type, method, dither, spread and midpoint curve as they
+/// paint, and stops), swatch links aside?
 fn same_ramp(a: &Gradient, b: &Gradient) -> bool {
     let stop = |x: &vectorcraft_color::GradientStop, y: &vectorcraft_color::GradientStop| {
         (x.offset, x.color, x.opacity, x.midpoint) == (y.offset, y.color, y.opacity, y.midpoint)
     };
-    (a.kind, a.method, a.dither, a.painted_spread()) == (b.kind, b.method, b.dither, b.painted_spread())
+    (a.kind, a.method, a.dither, a.painted_spread(), a.painted_midpoints()) == (b.kind, b.method, b.dither, b.painted_spread(), b.painted_midpoints())
         && a.stops.len() == b.stops.len()
         && a.stops.iter().zip(&b.stops).all(|(x, y)| stop(x, y))
 }
@@ -220,6 +220,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     o.insert("kind".into(), json!(g.kind.label().to_lowercase()));
     o.insert("stops".into(), stops_json(&g.stops));
     o.insert("method".into(), json!(g.method.id()));
+    o.insert("midpoints".into(), json!(g.midpoints.id()));
     // A freeform preset takes no spread (paint.editGradient refuses one).
     if g.kind != vectorcraft_color::GradientKind::Freeform {
         o.insert("spread".into(), json!(g.spread.label().to_lowercase()));

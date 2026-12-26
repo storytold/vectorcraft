@@ -108,6 +108,233 @@ fn midpoints_come_back() {
     assert_eq!(stops, [(0.0, 0.5), (0.25, 0.5), (1.0, 0.5)], "{marked}");
 }
 
+/// Between stops close together, a Smooth curve's stops would round to the same written offsets,
+/// which viewers and our import drop, and the marks after them would count for the wrong stops.
+#[test]
+fn a_smooth_midpoint_between_close_stops_comes_back() {
+    let stop = |offset: f32, color: Color, midpoint: f32| GradientStop { midpoint, ..GradientStop::new(offset, color) };
+    // The second pair is one step of four decimals apart.
+    for (a, b) in [(0.3, 0.302), (0.3, 0.3001)] {
+        let mut g = black_to_white();
+        g.gradient.stops = vec![stop(a, Color::BLACK, 0.87), stop(b, Color::WHITE, 0.5), stop(b, Color::BLACK, 0.5), stop(1.0, Color::WHITE, 0.5)];
+        g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+        let d = doc_with(|d| {
+            vec![Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+            )]
+        });
+        let svg = export(&d, &ExportOptions::default());
+        let read = imported_gradients(&svg);
+        assert_eq!((read[0].midpoints, read[0].stops.len()), (vectorcraft_color::MidpointCurve::Smooth, 4), "{svg}");
+        assert!((read[0].stops[0].midpoint - 0.87).abs() < 1e-6, "{b}: {:?}", read[0].stops);
+    }
+}
+
+/// Between close stops with the midpoint near one of them, the offsets have as many decimals as the
+/// steep end of the curve needs, so viewers show the curve there.
+#[test]
+fn a_steep_smooth_curve_keeps_its_colors() {
+    let mut g = black_to_white();
+    let first = GradientStop { midpoint: 0.99, ..GradientStop::new(0.3, Color::BLACK) };
+    g.gradient.stops = vec![first, GradientStop::new(0.3001, Color::WHITE), GradientStop::new(1.0, Color::WHITE)];
+    g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+    let want = g.gradient.clone();
+    let d = doc_with(|d| {
+        vec![Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+        )]
+    });
+    let svg = export(&d, &ExportOptions::default());
+    let read = imported_gradients(&svg);
+    assert_eq!((read[0].midpoints, read[0].stops.len()), (want.midpoints, 3), "{svg}");
+    assert!((read[0].stops[0].midpoint - 0.99).abs() < 1e-6);
+    // With marks it does not read, the import shows what other viewers do.
+    let plain = imported_gradients(&svg.replace("0.99 smooth", "0.99 later"));
+    for t in [0.300_099, 0.300_099_5] {
+        let (shown, own) = (plain[0].sample(t).0.to_rgb()[0], want.sample(t).0.to_rgb()[0]);
+        assert!((shown - own).abs() < 0.015, "at {t}: {shown} is not {own}: {svg}");
+    }
+}
+
+/// Between stops so close that a steep curve changes by most of its range within a few steps of
+/// single precision, every step is written, and the midpoints and the stops come back.
+#[test]
+fn a_smooth_curve_steeper_than_offsets_can_hold_comes_back() {
+    let stop = |offset: f32, color: Color, midpoint: f32| GradientStop { midpoint, ..GradientStop::new(offset, color) };
+    let (black, white) = (Color::BLACK, Color::WHITE);
+    let steep = stop(0.3, black, 0.99);
+    let last = stop(1.0, white, 0.5);
+    let cases = [
+        ("plain", vec![steep.clone(), stop(0.300_01, white, 0.5), last.clone()]),
+        ("a sharp step at the steep end", vec![steep.clone(), stop(0.300_01, white, 0.5), stop(0.300_01, black, 0.5), last]),
+        ("closer", vec![stop(0.3, black, 0.99), stop(0.300_001, white, 0.5), stop(1.0, white, 0.5)]),
+        ("closest", vec![stop(0.3, black, 0.8), stop(0.300_000_6, white, 0.5), stop(1.0, white, 0.5)]),
+        ("steep on both sides of a stop", vec![steep, stop(0.300_01, white, 0.01), stop(0.300_02, black, 0.5)]),
+    ];
+    for (what, stops) in cases {
+        let mut g = black_to_white();
+        g.gradient.stops = stops;
+        g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+        let want = g.gradient.clone();
+        let d = doc_with(|d| {
+            vec![Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+                Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+            )]
+        });
+        let svg = export(&d, &ExportOptions::default());
+        if what == "plain" {
+            let grays: Vec<u8> = svg.split("stop-color=\"#").skip(1).map(|s| u8::from_str_radix(&s[..2], 16).expect("a hexadecimal color")).collect();
+            assert!(grays.len() > 4 && grays.windows(2).all(|w| w[1].abs_diff(w[0]) < 64), "a jump in {grays:?}: {svg}");
+        }
+        let read = imported_gradients(&svg);
+        assert_eq!((read[0].midpoints, read[0].stops.len()), (want.midpoints, want.stops.len()), "{what}: {svg}");
+        for (got, own) in read[0].stops.iter().zip(&want.stops) {
+            assert!((got.midpoint - own.midpoint).abs() < 1e-6, "{what}: {:?}", read[0].stops);
+            assert!((got.offset - own.offset).abs() < 1e-8, "{what}: {:?}", read[0].stops);
+            assert_eq!(got.color.to_rgb(), own.color.to_rgb(), "{what}: {:?}", read[0].stops);
+        }
+    }
+}
+
+/// Between two stops closer than a marked stop's place on a curve can be told, the marked stop stays
+/// an ordinary one: here it is white halfway between two white and black stops, on no curve.
+#[test]
+fn a_marked_stop_between_stops_too_close_to_check_keeps_its_color() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs><linearGradient id="g"><stop offset="0.3" stop-color="#000"/>
+    <stop offset="0.3000005" stop-color="#fff" data-vc-midpoint="0.8 smooth"/><stop offset="0.300001" stop-color="#fff"/></linearGradient></defs>
+  <rect width="100" height="100" fill="url(#g)"/></svg>"##;
+    let read = imported_gradients(svg);
+    assert_eq!((read[0].midpoints, read[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, 3), "{:?}", read[0].stops);
+    assert_eq!(read[0].stops[1].color.to_rgb(), Color::WHITE.to_rgb());
+}
+
+/// Objects that share a gradient in units of their boxes, which usvg copies for them, all get its
+/// Smooth midpoint back.
+#[test]
+fn every_user_of_a_shared_gradient_gets_its_smooth_midpoint() {
+    let (black, white) = (GradientStop { midpoint: 0.8, ..GradientStop::new(0.0, Color::BLACK) }, GradientStop::new(1.0, Color::WHITE));
+    let curve: String = vectorcraft_color::MidpointCurve::Smooth
+        .stops_between(&black, &white)
+        .into_iter()
+        .map(|(offset, v)| {
+            let gray = (255.0 * v).round() as u8;
+            format!("<stop offset=\"{offset:.6}\" stop-color=\"#{gray:02x}{gray:02x}{gray:02x}\" data-vc-midpoint=\"0.8 smooth\"/>")
+        })
+        .collect();
+    let defs = format!(r##"<linearGradient id="g"><stop stop-color="#000"/>{curve}<stop offset="1" stop-color="#fff"/></linearGradient>"##);
+    let users = [r##"<rect width="50" height="50" fill="url(#g)"/>"##, r##"<rect x="60" width="80" height="50" fill="url(#g)"/>"##];
+    for count in [1, 2] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><defs>{defs}</defs>{}</svg>"#, users[..count].concat());
+        let read: Vec<_> = imported_gradients(&svg).iter().map(|g| (g.midpoints, g.stops.len(), g.stops[0].midpoint)).collect();
+        assert_eq!(read, vec![(vectorcraft_color::MidpointCurve::Smooth, 2, 0.8); count]);
+    }
+}
+
+/// Runs with more Smooth midpoints between two swatches than one gradient draws Smooth keep their
+/// curves in the slices of a stroke, whose colors are those on screen.
+#[test]
+fn a_repeating_gradient_along_a_stroke_keeps_its_smooth_midpoints() {
+    let mut g = black_to_white();
+    g.gradient.stops = (0..4u8)
+        .map(|i| {
+            let (name, color) = if i.is_multiple_of(2) { ("Coal", Color::BLACK) } else { ("Snow", Color::WHITE) };
+            GradientStop { midpoint: 0.8, swatch: Some(name.into()), ..GradientStop::new(f32::from(i) / 3.0, color) }
+        })
+        .collect();
+    (g.gradient.midpoints, g.gradient.spread) = (vectorcraft_color::MidpointCurve::Smooth, vectorcraft_color::GradientSpread::Repeat);
+    g.gradient.repeats = 100;
+    let mut look = Appearance::basic(Paint::None, Paint::Gradient(Box::new(g)), 8.0);
+    look.stroke_mut().unwrap().gradient_mode = vectorcraft_doc::StrokeGradientMode::Along;
+    let d = doc_with(|d| vec![Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0)), look)]);
+    let svg = export(&d, &ExportOptions::default());
+    // Each of the 300 spans has one stop beside its two ends when it is Straight.
+    let stops = svg.matches("<stop ").count();
+    assert!(stops > 1500, "{stops}");
+}
+
+/// A Smooth midpoint is written as the stops along its curve, for other viewers, and reads back as
+/// one editable midpoint on the same curve. Another viewer's edit that leaves a mark this version
+/// does not have reads every stop as an ordinary one.
+#[test]
+fn smooth_midpoints_come_back() {
+    let mut g = black_to_white();
+    g.gradient.stops[0].midpoint = 0.8;
+    g.gradient.midpoints = vectorcraft_color::MidpointCurve::Smooth;
+    let want = g.gradient.clone();
+    let d = doc_with(|d| {
+        vec![Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0),
+        )]
+    });
+    let svg = export(&d, &ExportOptions::default());
+    let written = svg.matches("<stop ").count();
+    assert!(written > 6 && svg.matches("data-vc-midpoint=\"0.8 smooth\"").count() == written - 2, "{svg}");
+    let read = imported_gradients(&svg);
+    assert_eq!((read[0].midpoints, read[0].stops.len()), (want.midpoints, 2), "{svg}");
+    assert!((read[0].stops[0].midpoint - 0.8).abs() < 1e-6);
+    let plain = imported_gradients(&svg.replace("0.8 smooth", "0.8 later"));
+    assert_eq!((plain[0].midpoints, plain[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, written));
+    let (shown, own) = (plain[0].sample(0.5).0.to_rgb()[0], want.sample(0.5).0.to_rgb()[0]);
+    assert!((shown - own).abs() < 0.01 && (own - 0.1161).abs() < 0.002, "{shown} is not {own}");
+    // One stop with such a mark leaves the others without a whole curve: they stay ordinary too.
+    let one = imported_gradients(&svg.replacen("0.8 smooth", "0.8 later", 1));
+    assert_eq!((one[0].midpoints, one[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, written));
+    let (shown, own) = (one[0].sample(0.9).0.to_rgb()[0], want.sample(0.9).0.to_rgb()[0]);
+    assert!((shown - own).abs() < 0.01 && (own - 0.72).abs() < 0.01, "{shown} is not {own}");
+    // A stop an editor adds on the curve splits its marks in two groups. The one after it no longer
+    // follows the midpoint's curve between the stops around it, so it stays as stops.
+    let place = |line: &str| line.split("offset=\"").nth(1).and_then(|l| l.split('"').next()).and_then(|v| v.parse::<f32>().ok());
+    let mut lines: Vec<&str> = svg.lines().collect();
+    let after = lines.iter().position(|l| place(l).is_some_and(|o| o > 0.4512)).expect("a stop past 0.4512");
+    lines.insert(after, "<stop offset=\"0.4512\" stop-color=\"#161616\"/>");
+    let split = imported_gradients(&lines.join("\n"));
+    assert!(split[0].stops.len() > 4, "the stops after the added one: {:?}", split[0].stops);
+    for t in [0.3, 0.4, 0.6, 0.75, 0.9] {
+        let (shown, own) = (split[0].sample(t).0.to_rgb()[0], want.sample(t).0.to_rgb()[0]);
+        assert!((shown - own).abs() < 0.01, "at {t}: {shown} is not {own}");
+    }
+    // Without the stops on either side of the midpoint's own, the file shows two straight mixes.
+    let few: Vec<&str> = svg.lines().filter(|l| !l.contains("0.8 smooth") || l.contains("offset=\"0.8\"")).collect();
+    let few = imported_gradients(&few.join("\n"));
+    assert_eq!((few[0].midpoints, few[0].stops.len()), (vectorcraft_color::MidpointCurve::Straight, 3));
+    let shown = few[0].sample(0.5).0.to_rgb()[0];
+    assert!((shown - 0.3137).abs() < 0.01, "{shown}");
+}
+
+/// Beside a Smooth midpoint, the stop of a Straight one an edited file has stays a stop: folded, it
+/// would take the gradient's Smooth curve.
+#[test]
+fn a_straight_midpoint_beside_a_smooth_one_keeps_its_look() {
+    let (white, black) = (GradientStop { midpoint: 0.8, ..GradientStop::new(0.5, Color::WHITE) }, GradientStop::new(1.0, Color::BLACK));
+    let curve: String = vectorcraft_color::MidpointCurve::Smooth
+        .stops_between(&white, &black)
+        .into_iter()
+        .map(|(offset, v)| {
+            let gray = (255.0 * (1.0 - v)).round() as u8;
+            format!("<stop offset=\"{offset:.6}\" stop-color=\"#{gray:02x}{gray:02x}{gray:02x}\" data-vc-midpoint=\"0.8 smooth\"/>")
+        })
+        .collect();
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs><linearGradient id="g"><stop stop-color="#000"/><stop offset="0.4" stop-color="#808080" data-vc-midpoint="0.8"/>
+    <stop offset="0.5" stop-color="#fff"/>{curve}<stop offset="1" stop-color="#000"/></linearGradient></defs>
+  <rect width="100" height="100" fill="url(#g)"/></svg>"##
+    );
+    let read = imported_gradients(&svg);
+    assert_eq!(read.len(), 1);
+    let stops: Vec<(f32, f32)> = read[0].stops.iter().map(|s| (s.offset, s.midpoint)).collect();
+    assert_eq!(stops, [(0.0, 0.5), (0.4, 0.5), (0.5, 0.8), (1.0, 0.5)]);
+    assert_eq!(read[0].midpoints, vectorcraft_color::MidpointCurve::Smooth);
+}
 /// The gradient fills of every path `svg` imports to, in order.
 fn imported_gradients(svg: &str) -> Vec<Gradient> {
     fn walk(n: &Node, out: &mut Vec<Gradient>) {
@@ -146,6 +373,26 @@ fn linear_rgb_gradients_mix_in_linear_light() {
     let srgb = imported_gradients(&svg("sRGB"));
     assert_eq!(srgb[0].stops.len(), 2);
     assert!((mid(&srgb[0]) - 127.5).abs() < 1.0, "{}", mid(&srgb[0]));
+}
+
+/// A stop marked as a midpoint is one of the stops a linearRGB gradient mixes between: black to
+/// #808080 in linear light shows about 92/255 halfway.
+#[test]
+fn linear_rgb_gradients_mix_between_their_midpoint_stops() {
+    for mark in ["0.502", "0.502 smooth"] {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <defs><linearGradient id="g" color-interpolation="linearRGB"><stop stop-color="black"/>
+    <stop offset="0.502" stop-color="#808080" data-vc-midpoint="{mark}"/><stop offset="1" stop-color="white"/></linearGradient></defs>
+  <rect width="200" height="200" fill="url(#g)"/></svg>"##
+        );
+        let read = imported_gradients(&svg);
+        assert_eq!(read.len(), 1, "{mark}");
+        let shown = read[0].sample(0.251).0.to_rgb()[0];
+        assert!((shown - 0.362).abs() < 0.005, "{mark}: {shown}");
+        assert!(read[0].stops.iter().all(|s| s.midpoint == 0.5), "{mark}: every midpoint is a stop: {:?}", read[0].stops);
+        assert!(read[0].stops.len() > 3, "{mark}: {} stops", read[0].stops.len());
+    }
 }
 
 /// The property inherits and cascades; a gradient several objects share (which usvg copies) is
