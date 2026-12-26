@@ -177,3 +177,42 @@ fn ruler_guides_are_not_written_and_take_no_id() {
         assert_eq!(export(&guided, &opts), export(&plain, &opts), "{object_ids:?}");
     }
 }
+
+/// Some objects are written as several elements with the same object behind them: the pieces of a
+/// bent image, the parts an effect makes. An id must be unique in a document, so the first element
+/// has it. One of the others that has the name itself gets an id of its own, so it keeps the name.
+#[test]
+fn an_object_written_in_several_elements_has_its_id_once() {
+    use craft_geom::Affine;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let white =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![255]).unwrap();
+    let png = craft_image_codecs::encode(&white, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    for masked in [false, true] {
+        let mut d = doc("a", 0.0);
+        d.images.insert("pic".into(), ImageBlob::png(png.clone()));
+        let im =
+            ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(50.0), link: None, placement: Default::default(), pixels: None };
+        let mut photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+        photo.name = Some("Photo".into());
+        let bent = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 3, false, masked);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, bent).unwrap();
+        let s = export(&d, &ExportOptions::default());
+        let found = ids(&s);
+        assert_eq!(found.iter().filter(|id| *id == "Photo").count(), 1, "masked {masked}: {s}");
+        assert_eq!(found.len(), found.iter().collect::<HashSet<_>>().len(), "masked {masked}: {found:?}");
+        assert_eq!(names(&import(&s).unwrap()).iter().filter(|n| *n == "Photo").count(), 1, "masked {masked}: the image, not each piece");
+    }
+
+    // Parts that are copies of the object, name included.
+    let mut d = doc("a", 0.0);
+    let mark = d.layers[0].children().unwrap()[0].clone();
+    let layer = d.layers[0].id;
+    let pair = Node::group(d.alloc_id(), vec![mark.clone(), mark]);
+    d.insert(Some(layer), 0, pair).unwrap();
+    let s = export(&d, &ExportOptions::default());
+    let found = ids(&s);
+    assert_eq!(found.len(), found.iter().collect::<HashSet<_>>().len(), "{found:?}");
+    assert_eq!(names(&import(&s).unwrap()).iter().filter(|n| *n == "Logo mark (v2)").count(), 3, "{s}");
+}
