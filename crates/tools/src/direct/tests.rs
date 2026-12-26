@@ -366,6 +366,101 @@ fn a_press_past_a_hidden_open_end_takes_the_segment_only_where_its_cap_paints() 
     }
 }
 
+/// Presses Direct Selection at (499, 450) on path `sp`, stroked with a 50 pt line that `edit` changes,
+/// behind a mask that ends at x = 500. The stroke has to paint the spot. → the segment the press takes, or
+/// `None` for the whole path.
+fn hidden_segment_taken(sp: craft_geom::SubPath, edit: impl Fn(&mut StrokeLayer)) -> Option<usize> {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem};
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(499.0, 450.0);
+    let (mut d, _, clip, art) = doc_with_masked_square();
+    d.node_mut(clip).unwrap().locked = true;
+    let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 50.0);
+    for item in &mut stroked.items {
+        if let AppearanceItem::Stroke(stroke) = item {
+            edit(stroke);
+        }
+    }
+    let segments = sp.segment_count();
+    *d.node_mut(art).unwrap() = Node::path(art, PathData::single(sp), stroked);
+    let c = cx(&d, &s, &p);
+    let painted = hit_test(&d, at, HitOptions { tol: 0.0, ..c.selection_hit_options() });
+    assert_eq!(painted.map(|h| (h.leaf, h.kind)), Some((art, HitKind::Stroke)));
+    let down = DirectSelectionTool::new(false).pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    let taken = (0..segments).find(|seg| down == [Action::Exec("select.segments".into(), json!({"id": art.0, "segments": [[0, seg]]}))]);
+    if taken.is_none() {
+        assert_eq!(down, vec![Action::Exec("select.set".into(), json!({"ids": [art.0]}))]);
+    }
+    taken
+}
+
+/// Past the hidden open end of a dashed or profiled stroke, the visible part of the same line does not
+/// make the press take the end segment: only a projecting cap of the end does.
+#[test]
+fn a_press_past_a_hidden_end_of_a_dashed_or_profiled_line_needs_its_cap() {
+    let line = [(479.0, 400.0), (479.0, 490.0), (540.0, 490.0), (540.0, 450.0), (501.0, 450.0)].map(|(x, y)| Point::new(x, y));
+    let mut back = line;
+    back.reverse();
+    let dashed = |s: &mut StrokeLayer| s.dash = Some(Dash { pattern: vec![12.0, 6.0], offset: 0.0, align_corners: false });
+    let profiled = |s: &mut StrokeLayer| s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    let edits: [(&str, &dyn Fn(&mut StrokeLayer)); 2] = [("dashed", &dashed), ("profiled", &profiled)];
+    for (name, edit) in edits {
+        for (points, end) in [(line, 3), (back, 0)] {
+            for (cap, taken) in [(LineCap::Butt, None), (LineCap::Round, Some(end))] {
+                let sp = craft_geom::SubPath::polyline(&points, false);
+                let got = hidden_segment_taken(sp, |s| {
+                    edit(s);
+                    s.cap = cap;
+                });
+                assert_eq!(got, taken, "{name}, {cap:?} cap, hidden segment {end}");
+            }
+        }
+    }
+}
+
+/// Beside a hidden segment that its width profile draws too narrow to reach the press, the wide visible
+/// part of the same path does not make the press take that segment, on an open or a closed path.
+#[test]
+fn a_press_beside_a_hidden_segment_needs_its_own_width() {
+    let points = [(479.0, 410.0), (479.0, 490.0), (501.0, 490.0), (501.0, 410.0)].map(|(x, y)| Point::new(x, y));
+    let narrow = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.45, 1.0, 1.0), (0.5, 0.02, 0.02), (1.0, 0.02, 0.02)] };
+    let wide_end = WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.2, 0.9, 0.9), (1.0, 1.0, 1.0)] };
+    for closed in [false, true] {
+        for (profile, taken) in [(None, Some(2)), (Some(&narrow), None), (Some(&wide_end), Some(2))] {
+            let got = hidden_segment_taken(craft_geom::SubPath::polyline(&points, closed), |s| s.profile = profile.cloned());
+            assert_eq!(got, taken, "closed: {closed}, {profile:?}");
+        }
+    }
+}
+
+/// The part of a width profile taken for some segments of a subpath has the widths the whole profile has
+/// there, also with steps, a shifted start and a part that runs past the start of a closed subpath.
+#[test]
+fn the_width_profile_of_a_part_keeps_its_widths() {
+    let mut s = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 10.0);
+    let stepped = WidthProfile { points: vec![(0.1, 0.5, 0.2), (0.4, 1.0, 0.8), (0.4, 0.3, 0.3), (0.9, 0.6, 1.0)] };
+    let mut smooth = WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.3, 1.0, 0.5), (0.7, 0.2, 0.9), (1.0, 0.0, 0.0)] };
+    WidthProfile::snap_seam(&mut smooth.points);
+    assert!(smooth.smooth_seam());
+    let parts = [(false, 0.0, (0.15, 0.85)), (true, 0.0, (0.8, 1.3)), (true, 0.35, (0.05, 0.6)), (true, 0.35, (0.7, 1.4))];
+    // Two points so close count as one step, also where the part is short.
+    let near_step = WidthProfile { points: vec![(0.0, 0.2, 0.2), (0.4, 0.3, 0.3), (0.4 + 5e-8, 1.0, 1.0), (1.0, 0.5, 0.5)] };
+    for profile in [stepped, near_step, smooth] {
+        for (closed, start, (from, to)) in parts {
+            s.profile = Some(profile.clone());
+            s.profile_start = start;
+            let part = profile_of_part(&s, &profile, closed, (from, to));
+            for k in 1..40 {
+                let u = f64::from(k) / 40.0 + 0.001;
+                let at = from + (to - from) * u;
+                let (was, is) = (s.profile_width_at(&profile, at.rem_euclid(1.0), closed), part.at(u));
+                assert!((was.0 - is.0).abs() < 1e-6 && (was.1 - is.1).abs() < 1e-6, "at {at}, closed: {closed}, start {start}: {was:?}, {is:?}");
+            }
+        }
+    }
+}
+
 /// #3748: in isolation mode Direct Selection and Group Selection take the art that the
 /// isolated clip group hides outside its mask, and a drag from there moves it; outside
 /// isolation mode a press there does not take it.
