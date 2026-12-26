@@ -436,7 +436,8 @@ struct Modifier {
     chars: Direct,
     /// The whole list, when what it does to text depends on the text's formatting
     /// (`sprmCIstdPermute`, `sprmCMajority`) or on the style sheet (a character style replaces one
-    /// listed before it); else empty.
+    /// listed before it, or keeps a flag listed before it that takes or reverses the value of the
+    /// text's own style); else empty.
     listed: Vec<u8>,
 }
 
@@ -444,11 +445,12 @@ impl Modifier {
     /// The properties `grpprl` lists.
     fn of(grpprl: &[u8]) -> Self {
         let mut para = vec![];
-        let (mut listed, mut styled) = (false, false);
+        let (mut listed, mut chars, sheet) = (false, Direct::default(), Sheet::default());
         each_prl(grpprl, |sprm, op| {
             let style = matches!(sprm, 0x4A30 | 0x2A33);
-            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && styled);
-            styled |= style;
+            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && chars.asks_style());
+            // Until it is listed it replaces no style of its own, so no style is looked up.
+            chars.set(sprm, op, &sheet);
             // sgc 1: a paragraph property.
             if (sprm >> 10) & 7 == 1 && (sprm >> 13 != 6 || sprm == 0xC601) {
                 para.extend(sprm.to_le_bytes());
@@ -459,12 +461,7 @@ impl Modifier {
                 para.extend(op);
             }
         });
-        if listed {
-            Self { para, chars: Direct::default(), listed: grpprl.to_vec() }
-        } else {
-            // It replaces no style of its own, so no style is looked up.
-            Self { para, chars: Direct::of(grpprl, &Sheet::default()), listed: vec![] }
-        }
+        if listed { Self { para, chars: Direct::default(), listed: grpprl.to_vec() } } else { Self { para, chars, listed: vec![] } }
     }
 
     /// The one property the Prm0 `prm` gives (`fComplex` in bit 0, `isprm` in bits 1 to 7 and `val`
@@ -1006,6 +1003,11 @@ enum Toggle {
     Style,
     /// The reverse of the value the properties are applied over (toggle operand 0x81).
     Reverse,
+    /// The value the paragraph gives, whatever the character style says: what [`Toggle::Style`] gave
+    /// over a style that has been replaced ([`Toggle::kept`]).
+    Paragraph,
+    /// The reverse of that value: what [`Toggle::Reverse`] gave over a style that has been replaced.
+    ReverseParagraph,
     Set(bool),
 }
 
@@ -1013,19 +1015,30 @@ impl Toggle {
     /// The value this gives a property that was `value`.
     fn on(self, value: bool) -> bool {
         match self {
-            Toggle::Keep | Toggle::Style => value,
-            Toggle::Reverse => !value,
+            Toggle::Keep | Toggle::Style | Toggle::Paragraph => value,
+            Toggle::Reverse | Toggle::ReverseParagraph => !value,
             Toggle::Set(v) => v,
+        }
+    }
+
+    /// This, worked out over the character style the text has, as it stays when another style
+    /// replaces that one.
+    fn kept(self) -> Toggle {
+        match self {
+            Toggle::Style => Toggle::Paragraph,
+            Toggle::Reverse => Toggle::ReverseParagraph,
+            t => t,
         }
     }
 
     /// This of a style, then `later` of what is applied over the style.
     fn then(self, later: Toggle) -> Toggle {
         match (self, later) {
+            (Toggle::Keep, t) => t,
             (t, Toggle::Keep | Toggle::Style) => t,
-            (_, Toggle::Set(v)) => Toggle::Set(v),
-            (Toggle::Keep | Toggle::Style, Toggle::Reverse) => Toggle::Reverse,
-            (Toggle::Reverse, Toggle::Reverse) => Toggle::Keep,
+            (_, t @ (Toggle::Set(_) | Toggle::Paragraph | Toggle::ReverseParagraph)) => t,
+            (Toggle::Style | Toggle::Paragraph, Toggle::Reverse) => Toggle::Reverse,
+            (Toggle::Reverse | Toggle::ReverseParagraph, Toggle::Reverse) => Toggle::Style,
             (Toggle::Set(v), Toggle::Reverse) => Toggle::Set(!v),
         }
     }
@@ -1213,7 +1226,15 @@ impl Direct {
     /// the symbol or picture it stands for.
     fn restyle(&mut self, istd: Option<u16>, sheet: &Sheet) {
         let CharsChange { deleted, inserted, special, symbol, location, data, .. } = self.over_style(sheet);
+        let (deleted, inserted, special, data) = (deleted.kept(), inserted.kept(), special.kept(), data.kept());
         *self = Self { style: Some(istd), change: CharsChange { deleted, inserted, special, symbol, location, data, ..CharsChange::default() } };
+    }
+
+    /// Does what this leaves when a style replaces its own ([`Direct::restyle`]) depend on a style: its
+    /// own, or the one of the text it is applied to, whose flags it takes or reverses?
+    fn asks_style(&self) -> bool {
+        let CharsChange { deleted, inserted, special, data, .. } = self.change;
+        self.style.is_some() || [deleted, inserted, special, data].iter().any(|t| matches!(t, Toggle::Style | Toggle::Reverse))
     }
 
     /// What this does to the formatting its paragraph gives: its character style, then the rest.

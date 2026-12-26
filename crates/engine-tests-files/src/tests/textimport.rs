@@ -2026,14 +2026,35 @@ fn doc_symbols_are_read_wherever_character_properties_are() {
     let mut s = session();
     let symbol = || symbol_prls(1, 0xF0A7);
     let doc = || Word97 { pieces: vec![("(", true), ("\r", true)], fonts: vec!["Times New Roman", "Wingdings"], ..Word97::default() };
-    // Character style 10 is a symbol.
+    // Character style 10 is a symbol, style 11 says nothing, style 12 is a symbol by the reverse of
+    // the paragraph's flag, and style 13 only marks text as special.
     let mut styles = vec![Some((1, 0x0FFF, vec![], vec![]))];
     styles.resize_with(10, || None);
-    styles.push(Some((2, 0x0FFF, vec![], symbol())));
+    let reversed = [symbol(), prls(&[(0x0855, &[0x81])])].concat();
+    styles.extend([symbol(), vec![], reversed, prls(&[(0x0855, &[1])])].map(|chpx| Some((2, 0x0FFF, vec![], chpx))));
     // A piece's sprmCMajority, which gives bold text its paragraph's weight.
     let majority = prls(&[(0xCA47, &[3, 0x35, 0x08, 1])]);
     let (styled, plain) = (prls(&[(0x4A30, &[10, 0])]), prls(&[(0x2A33, &[0])]));
     let made_plain = [styled.clone(), plain.clone()].concat();
+    // Text of character style `own` in a piece whose sprmCFSpec takes or reverses what that style
+    // says, before a property that replaces the style.
+    let flagged = |own: u8, flag: u8, replaced: &[u8]| Word97 {
+        chpx: vec![(0, 1, prls(&[(0x4A30, &[own, 0])]))],
+        styles: styles.clone(),
+        prms: vec![prm1(0)],
+        prcs: vec![[prls(&[(0x0855, &[flag])]), replaced.to_vec()].concat()],
+        ..doc()
+    };
+    let (other, special) = (prls(&[(0x4A30, &[11, 0])]), prls(&[(0x4A30, &[13, 0])]));
+    let unmarked = json!(["the Word document's text that names a symbol but isn't marked as one was placed as it is"]);
+    for (case, replaced) in [("made plain", &plain), ("given another style", &other), ("given a style of special text", &special)] {
+        for own in [10, 12] {
+            let placed = place_doc(&mut s, &flagged(own, 0x80, replaced));
+            assert_eq!(placed, Ok(("\u{F0A7}".into(), json!([]))), "the flag of style {own}, {case}");
+            let placed = place_doc(&mut s, &flagged(own, 0x81, replaced));
+            assert_eq!(placed, Ok(("(".into(), unmarked.clone())), "the reverse of the flag of style {own}, {case}");
+        }
+    }
     for (case, doc) in [
         ("a run with a character style, made plain", Word97 { chpx: vec![(0, 1, made_plain.clone())], styles: styles.clone(), ..doc() }),
         (
