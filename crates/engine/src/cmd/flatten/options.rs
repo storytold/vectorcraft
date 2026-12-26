@@ -11,8 +11,8 @@ use super::super::textwrap_results::drop_costly_wraps;
 use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    LeftArt, Plan, apply, apply_with_repeat_placement, group_clip_layers, group_flattened_layers, needs_selected_repeat_placement,
-    place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
+    LeftArt, Plan, apply, apply_with_repeat_placement, flattened_clip_layers, group_clip_layers, group_flattened_layers,
+    needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources, see_through_clip_layers,
 };
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
@@ -495,7 +495,7 @@ fn can_hold_group_effects(d: &Document, n: &Node) -> bool {
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, mut o: FlattenOptions, left: &mut LeftArt) -> Result<Value> {
     o.in_layers = true;
     let mut src = s.doc()?.doc.clone();
-    let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
+    let clip_layers = flattened_clip_layers(&src, &clip_layers, &named, &o)?;
     let mut roots = named.clone();
     if !clip_layers.is_empty() {
         let groups;
