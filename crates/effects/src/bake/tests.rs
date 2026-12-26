@@ -2881,6 +2881,22 @@ fn groups_with_solids_or_a_halftone_are_not_evaluated_before_raster_effects() {
     }
 }
 
+/// A group with Crop Marks becomes a group of itself and the marks before the raster effects of an
+/// export, and keeps its other effects for its own evaluation.
+#[test]
+fn a_group_with_crop_marks_has_its_marks_beside_it_before_raster_effects() {
+    let member = Node::path(NodeId(901), shapes::rectangle(Rect::new(40.0, 40.0, 80.0, 60.0)), Appearance::default_art());
+    let mut g = Node::group(NodeId(900), vec![Arc::new(member)]);
+    g.appearance.effects = vec![fx("path.offsetPath", json!({"offset": 10.0})), fx("cropMarks", json!({}))];
+    let d = doc_with(g.clone());
+
+    let art = before_raster(|| drawn_container_before_raster(&d, &g)).unwrap();
+    let [object, marks] = art.children().unwrap().as_slice() else { panic!("the group and its marks") };
+    assert_eq!(object.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["path.offsetPath"]);
+    assert_eq!(object.children().unwrap().len(), 1);
+    assert!(marks.children().is_some_and(|lines| !lines.is_empty()));
+}
+
 /// A group, layer or compound shape whose distorted Repeater does not fit still has its own fill
 /// written, as art under its members, and the Repeater stays live.
 #[test]

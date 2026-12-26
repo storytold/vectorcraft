@@ -1860,6 +1860,37 @@ mod tests {
         }
     }
 
+    /// A group's geometry effects run before the image of its member is made, except in a group under
+    /// 0% opacity, which draws nothing and keeps them.
+    #[test]
+    fn groups_that_draw_nothing_keep_their_effects_while_images_are_made() {
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        for (opacity, left) in [(1.0, 0), (0.0, 1)] {
+            let mut d = Document::new(200.0, 200.0);
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 60.0, 100.0, 80.0));
+            let mut member = Node::path(NodeId(801), square, Appearance::default_art());
+            member.appearance.effects.push(fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})));
+            member.appearance.effects.push(fx("distort.transform", json!({"rotate": 90})));
+            let mut group = Node::group(NodeId(800), vec![std::sync::Arc::new(member)]);
+            group.opacity = opacity;
+            group.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10.0})));
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            d.fix_next_id();
+
+            let mut report = super::FlattenReport::new(super::Which::All, &d);
+            let staged = super::effects::before_raster(|| super::staged_document(&d, &mut report)).unwrap();
+            let (mut offsets, mut images) = (0, 0);
+            staged.walk(|n| {
+                offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count();
+                images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            });
+            assert_eq!(offsets, left, "opacity {opacity}");
+            assert!(images > 0, "opacity {opacity}: the member is an image");
+        }
+    }
+
     /// The groups that stand in for a symbol instance while its raster effects become images and
     /// while transparency is flattened take its effects without its Pathfinder effect.
     #[test]
