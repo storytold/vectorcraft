@@ -7215,6 +7215,7 @@ fn answers_for_the_placements_of_a_shape_past_the_limits_are_kept_apart() {
     }
     // The first square starts at 0, which is the same place as -0.
     placements.push(compound_of(10, vec![Arc::new(Node::group(NodeId(2), vec![sq(1, -0.0, Color::BLACK)]))]));
+    assert_eq!(placements.len(), 101);
     assert!(placements.iter().all(|n| refused_before(n, None, true, &nodes)));
     let most = REFUSED.with_borrow(|refused| refused.as_ref().and_then(|r| r.shapes.values().map(Vec::len).max()));
     assert_eq!(most, Some(1));
