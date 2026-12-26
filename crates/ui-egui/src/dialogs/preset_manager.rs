@@ -60,6 +60,7 @@ impl ManagerRow {
 pub(crate) type LazyDetails = Arc<dyn Fn(&Env) -> Vec<Detail> + Send + Sync>;
 
 /// One element of the detail column.
+#[derive(Clone)]
 pub(crate) enum Detail {
     /// The preset's name, strong.
     Title(String),
@@ -338,6 +339,8 @@ impl StackDialog for PresetManager {
         Some(Value::Object(fields))
     }
 
+    super::batch::sets_all_or_none!(selected, name, detail, events);
+
     fn set_json_field(&mut self, _: &egui::Context, field: &str, value: Value) -> Result<(), String> {
         if field == "selected" {
             let row = value.as_str().and_then(|name| find(&self.rows, name)).ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
@@ -528,4 +531,23 @@ fn pump_source(app: &mut VectorcraftApp, ctx: &egui::Context, source: &'static S
     let stale = refused || with_manager(app, id, |m| m.is_stale(&rows, &selected, &stored)).unwrap_or(false);
     let detail = stale.then(|| (source.detail)(app, &selected));
     with_manager(app, id, |manager| manager.update(rows, selected, stored, detail));
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A refused batch queues no Rename, so the saved preset keeps its name and nothing is saved.
+    #[test]
+    fn a_refused_batch_queues_nothing() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("flattener.presets.save", json!({"name": "Mine"})).unwrap();
+        flattener_presets::open(&mut app, Some("Mine"));
+        crate::dialogs::batch::refused_in::<PresetManager>(&app, &[("name", json!("Renamed")), ("noSuchField", json!(1))]);
+        let (name, events) = app.dialogs().unwrap().with(|h| h.get_mut::<PresetManager>().map(|m| (m.name.clone(), m.take_events()))).unwrap();
+        assert_eq!(name.as_deref(), Some("Mine"));
+        assert!(events.is_empty(), "{events:?}");
+    }
 }

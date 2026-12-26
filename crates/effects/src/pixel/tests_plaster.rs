@@ -460,6 +460,26 @@ fn scaling_widens_the_ranges_of_scaled_sizes_only() {
     assert_eq!(square(scaled("texture.patchwork", json!({"squareSize": 0}), 0.01)), -4.5);
 }
 
+/// The range offered for a size is the documented one until scaling takes the size past it, and then ends at the size
+/// reached or at the most the effect paints. Other distances keep their documented range.
+#[test]
+fn a_scaled_size_widens_the_range_it_is_offered_in() {
+    use crate::drawn_length_range;
+    let mosaic = json!({"tileSize": 12, "groutWidth": 3});
+    assert_eq!(drawn_length_range("texture.mosaicTiles", "tileSize", &mosaic), Some(2.0..=100.0));
+    // The tiles reach 240 points and the grout, at 12, stays in its range.
+    let enlarged = scaled("texture.mosaicTiles", json!({"tileSize": 60, "groutWidth": 3}), 4.0);
+    assert_eq!(drawn_length_range("texture.mosaicTiles", "tileSize", &enlarged), Some(2.0..=240.0));
+    assert_eq!(drawn_length_range("texture.mosaicTiles", "groutWidth", &enlarged), Some(1.0..=15.0));
+    let reduced = scaled("texture.mosaicTiles", mosaic, 0.125);
+    assert_eq!(drawn_length_range("texture.mosaicTiles", "tileSize", &reduced), Some(1.5..=100.0));
+    // Squares of 15 points, 9 times as large, pass the greatest size Patchwork paints.
+    let squares = scaled("texture.patchwork", json!({"squareSize": 10}), 9.0);
+    assert_eq!(drawn_length_range("texture.patchwork", "squareSize", &squares), Some(0.0..=40.0));
+    assert_eq!(drawn_length_range("pixelate.crystallize", "cellSize", &json!({"cellSize": 900})), Some(3.0..=300.0));
+    assert_eq!(drawn_length_range("path.offsetPath", "offset", &json!({})), None);
+}
+
 /// Far zoomed out, a pixel that spans several tiles holds as much grout as the tiles do up close.
 #[test]
 fn mosaic_grout_keeps_its_share_zoomed_out() {

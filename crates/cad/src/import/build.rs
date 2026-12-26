@@ -444,7 +444,7 @@ impl<'d, 'a> Build<'d, 'a> {
         let b = bounds.unwrap_or(Rect::ZERO);
         let k = if self.o.fit {
             let (w, h) = self.fit_box(b);
-            let ratio = |a: f64, b: f64| (b > 1e-12).then(|| a / b);
+            let ratio = |a: f64, b: f64| (b > 1e-12).then_some(a / b);
             [ratio(w, b.width()), ratio(h, b.height())].into_iter().flatten().reduce(f64::min).unwrap_or(natural)
         } else {
             ratio
@@ -1085,6 +1085,7 @@ impl<'d, 'a> Build<'d, 'a> {
                     None => self.warn(TOO_MANY_DASHES),
                 }
             }
+            ap.keep_strokes_in_range();
             ap
         };
         let rule = if fill { FillRule::EvenOdd } else { FillRule::NonZero };
