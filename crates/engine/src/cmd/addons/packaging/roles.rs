@@ -725,6 +725,7 @@ mod tests {
         for stored_rows in [false, true] {
             let (mut s, graph, lines) = graph_with_lines();
             let id = lines[0];
+            let default = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().width;
             s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#123456"})).unwrap();
             let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let rows = &mut d.node_mut(graph).unwrap().extras_mut().graph.as_deref_mut().unwrap().label_styles.axis_rows;
@@ -741,11 +742,13 @@ mod tests {
             s.execute(SET_ROLE, &json!({"role": "cut", "ids": [id.0]})).unwrap();
             let expected = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().width;
             assert_eq!(expected, 7.0);
+            assert_ne!(default, expected);
             s.execute("graph.setData", &json!({"id": graph.0, "csv": ",A\nOne,3\nTwo,5"})).unwrap();
             let d = &s.doc().unwrap().doc;
             let axes = d.node(graph).unwrap().children().unwrap().iter().find(|n| n.name.as_deref() == Some("Axes")).unwrap();
             for line in axes.children().unwrap().iter().filter(|n| graph_line(d, n.id).is_some()) {
-                assert_eq!(line.appearance.stroke().unwrap().width, if stored_rows { expected } else { 1.0 });
+                // Without stored rows, the lines keep the weight a new graph draws them with.
+                assert_eq!(line.appearance.stroke().unwrap().width, if stored_rows { expected } else { default });
             }
         }
     }

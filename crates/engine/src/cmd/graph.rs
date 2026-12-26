@@ -47,9 +47,9 @@ pub(crate) use designs::{drawn_designs, redraw_detached, redraw_symbols_with_des
 pub use edit::{GraphTypeSubject, graph_type_subject, has_graph_selection};
 pub(crate) use edit::{edit_graph_art, graphs_holding, keep_placed};
 pub use generate::calculated_axes;
-pub(crate) use generate::has_swatch;
 #[cfg(test)]
 use generate::generate;
+pub(crate) use generate::has_swatch;
 pub(crate) use labels::each_kept_paint;
 pub(crate) use labels::{kept_line_rows, line_slot};
 pub(crate) use series::{
