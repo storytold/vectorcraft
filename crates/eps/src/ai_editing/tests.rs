@@ -29448,10 +29448,12 @@ fn a_flat_mesh_with_linked_and_plain_rgb_points_stays_flat_when_kept_in_cmyk() {
     doc.color_mode = ColorMode::Cmyk;
 
     let device = ColorSettings { cmyk: DEVICE_CMYK.into(), ..ColorSettings::default() };
-    for settings in [device, ColorSettings::default()] {
+    for (on_device, settings) in [(true, device), (false, ColorSettings::default())] {
         with_active(Arc::new(Cms::new(&settings).unwrap()), || {
             let plain = crate::ai_ops::in_mode(red.tinted(0.5), doc.color_mode).to_rgb();
             let meshes = meshes_in(&read_back(&doc));
+            // The device formulas show the tint of the swatch's ink apart from the plain color's.
+            assert!(!on_device || meshes.is_empty(), "written as its drawn look");
             if meshes.is_empty() {
                 let out = export_ai_editing(&doc, &opts()).unwrap();
                 assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{:?}", out.warnings);
@@ -29464,6 +29466,127 @@ fn a_flat_mesh_with_linked_and_plain_rgb_points_stays_flat_when_kept_in_cmyk() {
                 assert!(shown.iter().zip(plain).all(|(a, b)| (a - b).abs() <= 3.0 / 255.0), "{shown:?}, {plain:?}");
             }
         });
+    }
+}
+
+/// A mesh in one color of `rows` × `cols` patches, its points linked to the swatches `names` by turns.
+fn mesh_by_turns(rows: u32, cols: u32, color: Color, names: [&str; 2]) -> GradientMesh {
+    let mut m = grid_mesh(Rect::new(20.0, 20.0, 380.0, 380.0), rows, cols, |_, _| color);
+    let width = cols as usize + 1;
+    for (i, p) in m.points.iter_mut().enumerate() {
+        p.set_paint(&linked(names[(i / width + i % width) % 2], color, 1.0));
+    }
+    m
+}
+
+/// Does the export of `doc` say that points of its meshes are written without their swatches?
+fn says_mesh_links_are_lost(doc: &Document) -> bool {
+    export_ai_editing(doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::MESH_LINKS)
+}
+
+/// A mesh's color spaces hold a long swatch name as the reader shortens it, at each change from one
+/// swatch to another, and its points come back linked to the shortened name.
+#[test]
+fn a_mesh_alternating_between_long_named_swatches_holds_their_shortened_names() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["Harbor ", "Meadow "].map(|start| format!("{start}{}", "x".repeat(100_000)));
+    let short = names.each_ref().map(|name| crate::import::short_swatch_name(name).unwrap());
+    // Two spot inks don't mix in a patch, so a spot mesh takes one of them.
+    for (spot, second, changes) in [(false, 1, 14), (true, 0, 1)] {
+        let m = mesh_by_turns(2, 2, color, [&names[0], &names[second]]);
+        let doc = mesh_with_swatches(&m, &[(&names[0], color, spot), (&names[1], color, spot)]);
+        let spaces = mesh_spaces(&doc);
+        assert_eq!(spaces.len(), changes, "spot {spot}");
+        for space in spaces {
+            assert!(space.len() < 1200, "spot {spot}: {} bytes", space.len());
+        }
+        let want = mesh_by_turns(2, 2, color, [&short[0], &short[second]]);
+        assert_mesh_links(mesh_of(&meshes_in(&read_back(&doc))[0]), &want, "long names");
+        assert!(!says_mesh_links_are_lost(&doc));
+    }
+}
+
+/// A mesh whose swatch names are more than the reader keeps is written in plain colors, or as its
+/// drawn look where a swatch is a spot color.
+#[test]
+fn a_mesh_with_more_swatch_names_than_are_read_is_written_without_them() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["a", "b"].map(|start| format!("{start}{}", "x".repeat(2000)));
+    let (rows, cols) = (64, 65);
+    // As the reader counts them: a shortened name at each corner of each patch.
+    assert!(rows as usize * cols as usize * 4 * 1024 > crate::import::MAX_MESH_LINK_BYTES);
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[1]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, false), (&names[1], color, false)]);
+    assert_mesh_kept(&doc, &m, "process swatches");
+    assert!(!program(&doc).contains(" /Process] /CS X#"), "no named color");
+    assert!(says_mesh_links_are_lost(&doc));
+
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[0]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, true)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::MESHES), "{:?}", out.warnings);
+    assert!(!holds_a_mesh(&read_back(&doc)), "a spot swatch");
+}
+
+/// The color spaces a mesh's record writes at each change of swatch are limited too: names within
+/// what the reader keeps take more bytes as they are written, two for each `(`.
+#[test]
+fn a_mesh_with_too_many_bytes_of_color_spaces_is_written_without_its_swatches() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let names = ["a", "b"].map(|start| format!("{start}{}", "(".repeat(1023)));
+    let (rows, cols) = (50, 56);
+    let patches = rows as usize * cols as usize;
+    assert!(patches * 4 * 1024 < crate::import::MAX_MESH_LINK_BYTES, "the names alone are kept");
+    // Three changes of swatch in each patch.
+    assert!(patches * 3 * 2047 > 16 * 1024 * 1024);
+    let m = mesh_by_turns(rows, cols, color, [&names[0], &names[1]]);
+    let doc = mesh_with_swatches(&m, &[(&names[0], color, false), (&names[1], color, false)]);
+    assert!(says_mesh_links_are_lost(&doc));
+    assert_mesh_kept(&doc, &m, "in plain colors");
+}
+
+/// Three meshes, including one in a symbol, share the reader's swatch name budget and come back
+/// linked. With four meshes, one exceeds that budget and comes back in plain colors.
+#[test]
+fn meshes_share_what_the_reader_keeps_of_swatch_names() {
+    let color = Color::rgb(0.8, 0.3, 0.2);
+    let name = "x".repeat(1024);
+    let m = mesh_by_turns(50, 50, color, [&name, &name]);
+    let kept = 51 * 51 * name.len();
+    let need = 50 * 50 * 4 * name.len();
+    let limit = crate::import::MAX_MESH_LINK_BYTES;
+    assert!(2 * kept + need <= limit, "room for three linked meshes");
+    assert!(3 * kept + need > limit, "no room for four linked meshes");
+    let mut doc = mesh_document(|doc| {
+        let art = mesh_node(doc, m.clone());
+        doc.symbols.push(Symbol { dynamic: false, name: "Patch".into(), art: Arc::new(art) });
+        instance(doc, "Patch", Affine::IDENTITY)
+    });
+    doc.swatches.push(Swatch { name: name.clone(), paint: solid(color), global: true, spot: false });
+    let layer = doc.layers[0].id;
+    let page = mesh_node(&mut doc, m.clone());
+    doc.insert(Some(layer), usize::MAX, page).unwrap();
+    for (page_count, loses_links) in [(2, false), (3, true)] {
+        let page = mesh_node(&mut doc, m.clone());
+        doc.insert(Some(layer), usize::MAX, page).unwrap();
+        let (data, warnings) = private_data(&doc, &opts()).unwrap();
+        assert_eq!(warnings.iter().any(|w| w == writer::MESH_LINKS), loses_links, "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w == writer::MESHES), "{warnings:?}");
+
+        let (back, _) = crate::ai_alone(&data.data).unwrap();
+        let symbol = back.symbols.iter().find(|s| s.name == "Patch").unwrap();
+        let page = meshes_in(&back);
+        assert_eq!(page.len(), page_count);
+        let mut linked: Vec<_> = std::iter::once(&symbol.art)
+            .chain(&page)
+            .map(|n| mesh_of(n).points.iter().filter(|p| p.swatch.is_some()).count())
+            .collect();
+        linked.sort_unstable();
+        let mut expected = vec![m.points.len(); 3];
+        if loses_links {
+            expected.insert(0, 0);
+        }
+        assert_eq!(linked, expected);
     }
 }
 

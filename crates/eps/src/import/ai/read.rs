@@ -1109,6 +1109,9 @@ struct Reader<'a> {
     turned: Option<(NodeId, f64)>,
     /// The gradient mesh being read (`/Mesh X!` … `/End X!`), and whether it started on a `%_` line.
     mesh: Option<(super::mesh::MeshReader, bool)>,
+    /// The bytes of swatch names that the points of the gradient meshes read so far hold, those in
+    /// definitions included ([`super::mesh::MAX_LINK_BYTES`]).
+    mesh_link_bytes: usize,
     /// [`Structure::mixed_inks`].
     mixed_inks: bool,
     /// A paint that waited for the black of the color mode ([`types::UNSET_BLACK`]) was left out of
@@ -1547,6 +1550,7 @@ impl<'a> Reader<'a> {
             placed_tails: vec![],
             unread_elsewhere: vec![],
             mesh: None,
+            mesh_link_bytes: 0,
             mixed_inks: false,
             unset_black_dropped: false,
             clips_shared: types::SharedIn::default(),

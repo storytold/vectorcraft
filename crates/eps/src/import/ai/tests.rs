@@ -901,7 +901,7 @@ fn an_art_styles_ink_defined_in_rgb_takes_its_cmyk_values_in_a_cmyk_document() {
 const RGB_FORM: &str = "0.733333 0 0.078431 /DeviceRGB (Ink Red)";
 
 /// A gradient mesh of one patch in the color space `space`, each corner at `tints`.
-fn mesh_in(space: &str, tints: &str) -> String {
+pub(super) fn mesh_in(space: &str, tints: &str) -> String {
     let corner =
         |x: i32, y: i32, next: (i32, i32), prev: (i32, i32)| format!("%_[{tints} 1 {x} {y} {} {} 1 {} {} 1] /N X#\n", next.0, next.1, prev.0, prev.1);
     format!(
@@ -1005,6 +1005,21 @@ fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_cmyk_mesh() {
     let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
     let styles = type_ink_style(RGB_INK);
     let data = stream(&format!("{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
+    let r = read(data.as_bytes()).unwrap();
+    assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
+}
+
+/// A type color defines the swatch of a name that a mesh corner and a gradient stop have too.
+#[test]
+fn an_rgb_type_color_defines_the_swatch_it_shares_with_a_mesh_and_a_gradient_stop() {
+    let defs = "%AI5_BeginGradient: (Fade)\n(Fade) 0 2 Bd\n[\n<00FF>\n0\n\
+                0.5 0.25 0 0 1 1 6 50 0 %_BS\n\
+                %_0.5 0.25 0 0 (Ink Red) 0 0 5 1 6 50 0 Bs\n\
+                %_0 0 0 0 1 0 0 2 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n";
+    let mesh = mesh_in("[0.5 0.25 0 0 /DeviceCMYK (Ink Red) /Process]", "0.5");
+    let styles = type_ink_style(RGB_INK);
+    let data = stream(&format!("{defs}{styles}{}", layer(&mesh))).replace("%%EndComments", "%AI9_ColorModel: 1\n%%EndComments");
     let r = read(data.as_bytes()).unwrap();
     assert_eq!(r.text_paints.get("Inked").and_then(Paint::color), Some(INK_RGB));
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));

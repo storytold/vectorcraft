@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::super::brush;
-use super::art::{four, sane, two};
+use super::art::{MESH_LINKS_LIMIT, four, sane, two};
 use super::containers::{depth, drop_commented_copies};
 use super::ops::Dictionaries;
 use super::raster::{end_hex, push_hex};
@@ -972,9 +972,9 @@ impl<'a> Reader<'a> {
     }
 
     /// A brush's art (`section`: what follows `%AI8_BeginBrushPattern`, its name as a string, then
-    /// the art), read by a reader of its own as a pattern's is, in a space with y down. Art it can't
-    /// read whole isn't kept: the brushes that use it aren't read. Kept art's colors are kept with
-    /// it, and count as the page's once a brush that is kept uses the art
+    /// the art), read by a reader of its own as a pattern's is, in a space with y down. A brush
+    /// needs its art to be read whole. Meshes that lose swatch links at the limit keep their point
+    /// colors and still count as whole. The art's colors count as the page's once a kept brush uses it
     /// ([`Reader::count_brush_art_colors`]): each name's first definition in the art, at most
     /// [`brush::MAX_BRUSH_ART_COLORS`] names. Art defined again replaces the art, except in
     /// brushes that a path has opened with ([`Reader::set_brush_art_aside`]).
@@ -1015,13 +1015,14 @@ impl<'a> Reader<'a> {
         self.global_names = std::mem::take(&mut sub.global_names);
         self.names.absorb(std::mem::take(&mut sub.names));
         // Images aren't kept: the document's images don't count a brush's art among their users. Art
-        // read with a note (something left out of it) isn't kept either.
+        // read with a note (something left out of it) isn't kept either, unless the note is only that
+        // meshes lose their links to swatches.
         let whole = read.is_ok()
             && sub.unsupported.is_empty()
             && sub.unknown.is_empty()
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
-            && sub.warnings.is_empty()
+            && sub.warnings.iter().all(|w| w == MESH_LINKS_LIMIT)
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
@@ -1043,6 +1044,9 @@ impl<'a> Reader<'a> {
         self.set_brush_art_aside(&name);
         self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
+        if !sub.warnings.is_empty() {
+            self.warn(MESH_LINKS_LIMIT);
+        }
         self.brushes_kept.art.remove(&name);
         let mut colors = BrushArtColors {
             spots: sub.spots,
@@ -1084,9 +1088,10 @@ impl<'a> Reader<'a> {
     /// checking envelopes, aligned dashes, Transform's copies, the colors of drawn looks and groups
     /// with drawn looks put back in them, listing the type beside type that lost its look, finding the
     /// areas that compound paths with type clip to, keeping placed PDFs in symbols, cutting type into
-    /// horizontal blocks and the styles of its runs
+    /// horizontal blocks, the styles of its runs and the swatch names of gradient mesh points
     /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
+        sub.mesh_link_bytes = self.mesh_link_bytes;
         sub.type_state.totals = self.type_state.totals;
         sub.type_beside = self.type_beside;
         sub.blend_budget = self.blend_budget;
@@ -1115,6 +1120,7 @@ impl<'a> Reader<'a> {
         self.type_state.totals = sub.type_state.totals;
         self.type_beside = sub.type_beside;
         self.blend_budget = sub.blend_budget;
+        self.mesh_link_bytes = sub.mesh_link_bytes;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
@@ -1814,6 +1820,56 @@ mod tests {
         let mut reader = Reader::new(b"");
         reader.define_brush_art(format!("(A)\n0 A\n{}", blend()).as_bytes());
         assert!(reader.blend_budget < super::super::types::BLEND_BUDGET, "a brush's blend");
+    }
+
+    /// The points of a file's gradient meshes, those in the art of its symbols, patterns and brushes
+    /// among them, hold up to one limit of swatch names together: a mesh past it is read without links.
+    #[test]
+    fn meshes_in_definitions_and_on_the_page_share_the_limit_of_swatch_names() {
+        use crate::import::ai::mesh::MAX_LINK_BYTES;
+        use crate::import::ai::tests::mesh_in;
+
+        let mesh = mesh_in("[0 1 0 0 /DeviceCMYK (Berry) /Process]", "0.5");
+        // The name at each of the four points.
+        let one = 4 * "Berry".len();
+        /// How many points of the first mesh in `n` are linked.
+        fn links(n: &Node) -> Option<usize> {
+            match &n.kind {
+                NodeKind::Mesh(m) => Some(m.points.iter().filter(|p| p.swatch.as_deref() == Some("Berry")).count()),
+                _ => n.children()?.iter().find_map(|c| links(c)),
+            }
+        }
+        let reader = |left: usize| {
+            let mut reader = Reader::new(b"");
+            reader.template = Some([0.0, 0.0, 100.0, 100.0]);
+            reader.mesh_link_bytes = MAX_LINK_BYTES - left;
+            reader
+        };
+        // Room for the first of two symbols' meshes, and for both.
+        for (left, linked, spent) in [(2 * one - 1, [Some(4), Some(0)], one), (2 * one, [Some(4), Some(4)], 2 * one)] {
+            let mut reader = reader(left);
+            for name in ["One", "Two"] {
+                reader.define_symbol(symbol_section(name, &mesh).as_bytes());
+            }
+            let read: Vec<Option<usize>> = reader.doc.symbols.iter().map(|s| links(&s.art)).collect();
+            assert_eq!(read, linked, "{left} bytes left");
+            assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - left + spent);
+            let warned = reader.warnings.iter().any(|w| w == MESH_LINKS_LIMIT);
+            assert_eq!(warned, spent == one, "{:?}", reader.warnings);
+        }
+        let mut over_limit = reader(0);
+        over_limit.define_brush_art(format!("(Unlinked)\n0 A\n{mesh}").as_bytes());
+        assert_eq!(over_limit.brush_art.get("Unlinked").and_then(links), Some(0));
+        assert!(over_limit.warnings.iter().any(|w| w == MESH_LINKS_LIMIT));
+
+        // A brush's art and a pattern spend from it too, and a mesh after them has what they left.
+        let mut reader = reader(2 * one);
+        reader.define_brush_art(format!("(A)\n0 A\n{mesh}").as_bytes());
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES - one, "the brush's mesh");
+        reader.define_pattern(format!("(P) 0 0 200 100\n0 A\n0 Xw\n0 Ae\n{mesh}E\n").as_bytes());
+        assert_eq!(reader.mesh_link_bytes, MAX_LINK_BYTES, "the pattern's mesh");
+        reader.define_symbol(symbol_section("Last", &mesh).as_bytes());
+        assert_eq!(reader.doc.symbols.last().and_then(|s| links(&s.art)), Some(0));
     }
 
     /// Transform's copies in symbols' definitions are checked within what one import may draw.

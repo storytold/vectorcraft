@@ -1752,9 +1752,9 @@ impl<'a> Reader<'a> {
     /// each color that took a numbered one.
     ///
     /// Color operators and image inks come first, followed by mesh corner colors, gradient stop
-    /// colors, type colors, header custom colors, and style colors. Mesh corner colors are skipped
-    /// for names defined by type colors. The first definition makes its swatch and replaces a default
-    /// of that name when the file has no palette of its own (`own_palette`). A reserved name in
+    /// colors, type colors, header custom colors, and style colors. A type color of a name that a
+    /// mesh corner has too comes before both the mesh's and a gradient stop's. The first definition
+    /// makes its swatch and replaces a default of that name when the file has no palette of its own (`own_palette`). A reserved name in
     /// brackets, such as `[None]`, keeps its swatch. Then each pattern gets a swatch. A color whose
     /// name a gradient or pattern swatch of the palette has, and a pattern whose name another
     /// swatch has, take the first free "Name 2", "Name 3"…
@@ -1770,14 +1770,12 @@ impl<'a> Reader<'a> {
         // The names a swatch of another kind than a gradient or pattern has.
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
-        let mut type_names = std::collections::HashSet::new();
-        if !self.mesh_spots.is_empty() {
-            type_names.extend(type_colors.iter().map(|n| n.name.as_str()));
-        }
+        let mesh_names: std::collections::HashSet<&str> = self.mesh_spots.iter().map(|n| n.name.as_str()).collect();
         let colors = self
             .spots
             .iter()
-            .chain(self.mesh_spots.iter().filter(|n| !type_names.contains(n.name.as_str())))
+            .chain(type_colors.iter().filter(|n| mesh_names.contains(n.name.as_str())))
+            .chain(&self.mesh_spots)
             .chain(&self.stop_spots)
             .chain(type_colors)
             .map(|n| (n, n.spot))

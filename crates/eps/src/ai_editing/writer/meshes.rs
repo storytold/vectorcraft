@@ -58,6 +58,10 @@ pub(in crate::ai_editing) const MESH_LINKS: &str = "some gradient mesh points ar
 
 const MESH_OPACITY_14: &str = "gradient meshes with a see-through point are written as their drawn look in the editing data for other apps: version 14 files hold no opacity for the points of a mesh";
 
+/// The most bytes of named color spaces ([`MeshInk::space`]) written in the record of one mesh, which
+/// writes one again at each change of color space.
+const MAX_SPACE_BYTES: usize = 16 * 1024 * 1024;
+
 /// The most anchors a region that clips a mesh holds before it is cut to where the mesh can paint
 /// ([`region_over`]): many meshes in one clipping group each write their region.
 const MAX_WHOLE_REGION: usize = 1000;
@@ -234,7 +238,8 @@ impl Writer<'_> {
     /// How points linked to the swatch `name` are written. The reader links a corner to a spot or
     /// global process swatch of a CMYK or RGB color by its name ([`mesh_links_swatch`]). In a CMYK
     /// document an RGB swatch is written by its CMYK equivalent, as the reader reads its swatch there. A
-    /// gray one is written as black ink, where the CMYK profile shows its tints as it does.
+    /// gray one is written as black ink, where the CMYK profile shows its tints as it does. The color
+    /// space holds the name as the reader shortens it ([`short_swatch_name`]), which it reads as it is.
     fn mesh_swatch(&self, name: &str) -> MeshSwatch {
         if name == REGISTRATION {
             return MeshSwatch { ink: None, keep: true, global: false };
@@ -266,17 +271,18 @@ impl Writer<'_> {
                 }
             };
             let kind = if spot { "/Spot" } else { "/Process" };
-            let _ = write!(space, "{model} {} {kind}]", ps::bytes(name.as_bytes()));
+            let _ = write!(space, "{model} {} {kind}]", ps::bytes(read_name.as_bytes()));
             MeshInk { space, name: read_name, own, full, spot }
         });
         MeshSwatch { ink, keep: spot, global }
     }
 
-    /// The record of mesh `m` and whether any point loses a global swatch link. Its patches turn
-    /// the positive way (`positive`) or the other way where `to_art` takes them. Returns `None` when
-    /// the reader would read it otherwise, a point's ink can't be written, or the linked points'
-    /// swatch names exceed [`MAX_MESH_LINK_BYTES`] in total and the reader would drop every link.
-    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<(String, bool)> {
+    /// The record of mesh `m`, whose patches turn the positive way (`positive`) or the other way where
+    /// `to_art` takes them. Its points are written without swatches if keeping their links could exceed
+    /// the reader's swatch name budget in some reading order, or if its named color spaces take more
+    /// than [`MAX_SPACE_BYTES`]. Returns `None` if the reader would read the mesh differently or if a
+    /// point's ink can't be written, including a spot ink past those limits.
+    fn mesh_record(&self, m: &GradientMesh, positive: bool, to_art: Affine) -> Option<MeshRecord> {
         #[cfg(test)]
         MESH_RECORDS.with(|c| c.set(c.get() + 1));
         let reversed;
@@ -292,14 +298,24 @@ impl Writer<'_> {
         for name in m.points.iter().filter_map(|p| p.swatch.as_deref()) {
             swatches.entry(name).or_insert_with(|| self.mesh_swatch(name));
         }
+        let swatch_of = |p: &MeshPoint| p.swatch.as_deref().and_then(|name| swatches.get(name));
+        let mut inks: Vec<Option<&MeshInk>> =
+            m.points.iter().map(|p| swatch_of(p).and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p))).collect();
+        let (need, mut link_bytes, space_bytes) = ink_bytes(m, &inks);
+        let mut link_spare = need.saturating_sub(link_bytes);
+        // Any mesh can be read last, so reserve the largest excess over the kept bytes.
+        let total = self.mesh_link_bytes.saturating_add(link_bytes).saturating_add(self.mesh_link_spare.max(link_spare));
+        if total > MAX_MESH_LINK_BYTES || space_bytes > MAX_SPACE_BYTES {
+            inks.fill(None);
+            link_bytes = 0;
+            link_spare = 0;
+        }
         // The points as the reader reads them: in the color of the swatch at the tint, or in the
         // document's color model ([`ai_ops::in_mode`]).
         let mut held = m.clone();
-        let mut inks: Vec<Option<&MeshInk>> = Vec::with_capacity(m.points.len());
         let mut lost_links = false;
-        for (p, held) in m.points.iter().zip(&mut held.points) {
-            let swatch = p.swatch.as_deref().and_then(|name| swatches.get(name));
-            let ink = swatch.and_then(|s| s.ink.as_ref()).filter(|ink| ink.shows(p));
+        for ((p, held), &ink) in m.points.iter().zip(&mut held.points).zip(&inks) {
+            let swatch = swatch_of(p);
             if ink.is_none() && swatch.is_some_and(|s| s.keep) {
                 return None;
             }
@@ -313,11 +329,6 @@ impl Writer<'_> {
                     (held.color, held.swatch, held.tint) = (ai_ops::in_mode(p.color, self.doc.color_mode), None, 1.0);
                 }
             }
-            inks.push(ink);
-        }
-        let link_bytes: usize = held.points.iter().filter_map(|p| p.swatch.as_deref()).map(str::len).sum();
-        if link_bytes > MAX_MESH_LINK_BYTES {
-            return None;
         }
         let (rows, cols) = (m.rows as usize, m.cols as usize);
         let at = |r: usize, c: usize| {
@@ -346,7 +357,8 @@ impl Writer<'_> {
         s.push_str("/End X!\n");
         let read = mesh_reads(s.as_bytes(), to_art.inverse())?;
         let tol = SETTLE_POINT * to_art.inverse().determinant().abs().sqrt().max(1.0);
-        (same_mesh(&read, &held, tol) && same_between(&read, m, &inks, self.doc.color_mode)).then_some((s, lost_links))
+        (same_mesh(&read, &held, tol) && same_between(&read, m, &inks, self.doc.color_mode))
+            .then_some(MeshRecord { text: s, lost_links, link_bytes, link_spare })
     }
 
     /// Mesh `id` written as `art` ([`Self::mesh_art`]): its transparency before it (`xy`), its
@@ -361,14 +373,17 @@ impl Writer<'_> {
     /// Transform effect makes) counts as its patches, so the data of the copies stays bounded. So
     /// does a mesh that stands for a gradient along or across a stroke in distorted art. Nothing is
     /// written when there is no room, or when the mesh reaches none of the region, which hides it.
+    /// Writing a mesh charges its kept swatch name bytes and raises the spare for its temporary need.
     pub(super) fn write_mesh(&mut self, id: NodeId, art: Option<MeshArt>, xy: Xy) -> Option<MeshCut> {
         let MeshArt { region, objects, anchors, first, record } = art?;
         if region.as_ref().is_some_and(|r| r.subpaths.is_empty()) || !self.take_art(objects, anchors) {
             return None;
         }
         // Built whenever there is room ([`Self::mesh_art`]).
-        let (record, lost_links) = record?;
-        if lost_links {
+        let record = record?;
+        self.mesh_link_bytes = self.mesh_link_bytes.saturating_add(record.link_bytes);
+        self.mesh_link_spare = self.mesh_link_spare.max(record.link_spare);
+        if record.lost_links {
             self.warn(MESH_LINKS);
         }
         let place = self.mesh_place();
@@ -385,7 +400,7 @@ impl Writer<'_> {
             MeshCut { region, clip: self.clip.take(), at_q }
         });
         self.set_object_xy(xy.object());
-        self.body.push_str(&record);
+        self.body.push_str(&record.text);
         self.block_start = self.body.len();
         self.line("0 0 Xd\n6 () XW");
         self.block_end = self.body.len();
@@ -435,9 +450,45 @@ pub(super) struct MeshArt {
     anchors: usize,
     /// The document's own mesh, written for the first time.
     first: bool,
-    /// Its record and whether any point loses a global swatch link. `None` when there is no room
-    /// for it, or when it reaches none of its region.
-    record: Option<(String, bool)>,
+    /// `None` when there is no room for it, or when it reaches none of its region.
+    record: Option<MeshRecord>,
+}
+
+/// A mesh as its lines ([`Writer::mesh_record`]).
+struct MeshRecord {
+    text: String,
+    /// A point loses its link to a global swatch.
+    lost_links: bool,
+    /// The bytes of swatch names the reader keeps after stitching the mesh.
+    link_bytes: usize,
+    /// The excess of the per-patch swatch name bound over the kept bytes.
+    link_spare: usize,
+}
+
+/// The swatch name bound while reading the patches of `m`, the name bytes kept at the stitched
+/// points, and the named color space bytes written. The reader counts the longest name of a patch's
+/// corners at each of its four points, then keeps one name per linked point in the stitched mesh.
+/// The record writes a color space where it changes from one corner to the next.
+fn ink_bytes(m: &GradientMesh, inks: &[Option<&MeshInk>]) -> (usize, usize, usize) {
+    let (rows, cols) = (m.rows as usize, m.cols as usize);
+    let kept = inks.iter().flatten().map(|ink| ink.name.len()).fold(0usize, usize::saturating_add);
+    let (mut need, mut spaces) = (0usize, 0usize);
+    let mut space = None;
+    for r in 0..rows {
+        for c in 0..cols {
+            let corners = [(r, c), (r + 1, c), (r + 1, c + 1), (r, c + 1)].map(|(r, c)| inks.get(r * (cols + 1) + c).copied().flatten());
+            let longest = corners.iter().flatten().map(|ink| ink.name.len()).max().unwrap_or_default();
+            need = need.saturating_add(longest.saturating_mul(4));
+            for ink in corners {
+                let written = ink.map(|ink| ink.space.as_str());
+                if written != space {
+                    spaces = spaces.saturating_add(written.map_or(0, str::len));
+                    space = written;
+                }
+            }
+        }
+    }
+    (need, kept, spaces)
 }
 
 /// The clipping group a mesh is written in: the region that clips it, the region the art around it
@@ -611,7 +662,9 @@ fn same_mesh(read: &GradientMesh, m: &GradientMesh, tol: f64) -> bool {
 /// with an ink in `inks` in it, shows the colors of `m`'s patches between their points, as `mode` has
 /// them ([`ai_ops::in_mode`]), within [`SETTLE_SHOWN`] a channel at every eighth of the way along and
 /// across each patch. No patch mixes two spot inks: its points take one ink each, and the colors
-/// between them would be process colors. One whose points are all in one ink, or white, mixes its
+/// between them would be process colors. A point at a tint of 0 paints no ink, so one spot ink beside
+/// another at 0 counts as one ink: the canvas shows process colors between them, and the mesh as
+/// written shows the same. One whose points are all in one ink, or white, mixes its
 /// tints as written. Of the others, three kinds can mix otherwise. In one with a linked point that is
 /// written without its swatch, points linked to one swatch, and white ones beside them, mix in the
 /// swatch's color model, and as written they mix in their own: a dark, saturated Lab swatch beside a

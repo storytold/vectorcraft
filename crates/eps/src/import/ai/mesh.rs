@@ -36,8 +36,9 @@ pub(super) const MAX_SEPARATE: usize = 16_384;
 /// anchors on its edges is cut into cells, up to 34 × 34 points, so the patch cap alone doesn't
 /// bound them.
 const MAX_POINTS: usize = MAX_PATCHES * 4;
-/// The most bytes of swatch names held by the kept patches or the stitched mesh.
-/// If the names would exceed this limit, the whole mesh keeps its colors without links.
+/// The most bytes of swatch names that the points of a file's gradient meshes hold in all, those in
+/// its symbols, patterns and brush art included. A mesh whose points could take more than is left keeps
+/// the colors of all its points without links. VectorCraft's own limit.
 pub(crate) const MAX_LINK_BYTES: usize = 16 * 1024 * 1024;
 
 /// The most inks of an `/NChannel` colour space read.
@@ -280,9 +281,12 @@ pub(super) struct MeshReader {
     pub patches: Vec<GradientMesh>,
     /// The points of [`Self::patches`].
     points: usize,
+    /// The bytes of swatch names that the file's meshes before this one hold ([`MAX_LINK_BYTES`]).
+    spent: usize,
     /// The bytes of swatch names held by points of [`Self::patches`], zero once links are dropped.
     link_bytes: usize,
-    /// All patches are kept without swatch links because of [`MAX_LINK_BYTES`].
+    /// All patches are kept without swatch links because of [`MAX_LINK_BYTES`]. Their
+    /// [`Self::cells`] keep the links, which the colors between linked corners are mixed by.
     pub links_dropped: bool,
     /// The number of the first ink painted or linked in the current patch.
     patch_ink: Option<usize>,
@@ -313,6 +317,11 @@ pub(super) struct MeshReader {
 }
 
 impl MeshReader {
+    /// A reader of a mesh in a file whose meshes so far hold `spent` bytes of swatch names.
+    pub fn after(spent: usize) -> Self {
+        Self { spent, ..Self::default() }
+    }
+
     /// [`Self::entry_in`] outside a document: an ink keeps the color its own entry gives.
     pub fn entry(&mut self, vals: &[V], to_doc: Affine) {
         self.entry_in(vals, to_doc, &mut Names::default());
@@ -343,12 +352,9 @@ impl MeshReader {
                         let color = comps.and_then(|k| self.space.color(n.get(..k)?));
                         let link = comps.and_then(|k| self.space.link(n.get(..k)?)).and_then(|(at, ink, tint)| {
                             self.patch_linked_spot |= ink.spot;
-                            if self.links_dropped {
-                                return None;
-                            }
                             let name = ink.link.clone()?;
                             let bit = 1 << at;
-                            if (self.named_inks | self.pending_named_inks) & bit == 0 {
+                            if !self.links_dropped && (self.named_inks | self.pending_named_inks) & bit == 0 {
                                 self.pending_named_inks |= bit;
                                 self.pending_named.push((name.clone(), ink.color, ink.spot));
                             }
@@ -382,35 +388,24 @@ impl MeshReader {
                 self.patch_spot = false;
                 self.patch_other_ink = false;
                 let linked_spot = std::mem::take(&mut self.patch_linked_spot);
-                let mut corners = std::mem::take(&mut self.corners);
+                let corners = std::mem::take(&mut self.corners);
                 let anchors = std::mem::take(&mut self.anchors);
                 let at = self.at.take();
                 let longest = corners.iter().filter_map(|c| c.link.as_ref().map(|(name, _)| name.len())).max().unwrap_or_default();
                 // Each anchor can add one cut along its edge's direction.
                 let row_cuts = anchors.iter().filter(|(edge, _)| edge.is_multiple_of(2)).count();
                 let max_points = (2 + row_cuts) * (2 + anchors.len() - row_cuts);
-                let drop_links = !self.links_dropped && longest.saturating_mul(max_points) > MAX_LINK_BYTES - self.link_bytes;
+                let left = MAX_LINK_BYTES.saturating_sub(self.spent.saturating_add(self.link_bytes));
+                let drop_links = !self.links_dropped && longest.saturating_mul(max_points) > left;
                 if drop_links {
-                    for corner in &mut corners {
-                        corner.link = None;
-                    }
                     self.pending_named_inks = 0;
                     self.pending_named.clear();
                 }
-                match self.patch(&corners, &anchors, to_doc) {
+                match self.patch(&corners, &anchors, to_doc, !(drop_links || self.links_dropped)) {
                     Some(m) if self.patches.len() < MAX_PATCHES && self.points + m.points.len() <= MAX_POINTS => {
                         self.points += m.points.len();
                         if drop_links {
-                            for patch in &mut self.patches {
-                                for point in &mut patch.points {
-                                    (point.swatch, point.tint) = (None, 1.0);
-                                }
-                            }
-                            for cell in &mut self.cells {
-                                for corner in &mut cell.corners {
-                                    corner.5 = None;
-                                }
-                            }
+                            self.patches.iter_mut().flat_map(|patch| &mut patch.points).for_each(unlink);
                             self.mixed_inks |= self.named.iter().any(|n| n.spot);
                             self.named.clear();
                             self.linked.clear();
@@ -418,7 +413,7 @@ impl MeshReader {
                             self.links_dropped = true;
                             self.link_bytes = 0;
                         }
-                        self.link_bytes += m.points.iter().filter_map(|p| p.swatch.as_ref().map(String::len)).sum::<usize>();
+                        self.link_bytes += name_bytes(&m);
                         self.mixed_inks |= self.links_dropped && linked_spot;
                         self.patches.push(m);
                         self.named_inks |= self.pending_named_inks;
@@ -499,10 +494,11 @@ impl MeshReader {
         Some([read(n0)?, read(n1)?, read(n2)?, read(n3)?])
     }
 
-    fn patch(&self, corners: &[RawCorner], anchors: &[(usize, [f64; 6])], to_doc: Affine) -> Option<GradientMesh> {
+    /// A patch as a mesh of its own, its points linked to their swatches when `links`.
+    fn patch(&self, corners: &[RawCorner], anchors: &[(usize, [f64; 6])], to_doc: Affine, links: bool) -> Option<GradientMesh> {
         let [a, b, c, d] = self.read_corners(corners, to_doc)?;
         if !anchors.is_empty() {
-            return Some(coons([a, b, c, d], anchors, None));
+            return Some(coons([a, b, c, d], anchors, None, links));
         }
         // Rows run from the first corner to the second, columns from the first to the fourth.
         let point = |corner: &Corner, handles: [(usize, Vec2); 2]| {
@@ -514,12 +510,15 @@ impl MeshReader {
             }
             mesh_point(corner, h)
         };
-        let points = vec![
+        let mut points = vec![
             point(&a, [(H_DOWN, a.1), (H_RIGHT, a.2)]),
             point(&d, [(H_LEFT, d.1), (H_DOWN, d.2)]),
             point(&b, [(H_RIGHT, b.1), (H_UP, b.2)]),
             point(&c, [(H_UP, c.1), (H_LEFT, c.2)]),
         ];
+        if !links {
+            points.iter_mut().for_each(unlink);
+        }
         Some(GradientMesh { rows: 1, cols: 1, points })
     }
 }
@@ -530,7 +529,8 @@ impl MeshReader {
     /// line through the whole row or column there (every patch in it cut at the same place), so
     /// each cell's edges stay single cubics. In each patch, rows run from its first corner to its
     /// second and columns from its first to its fourth; which index of `/P` is which is taken from
-    /// the one under which the shared corners meet.
+    /// the one under which the shared corners meet. It has no links when the patches have none, or when
+    /// its points could take more bytes of swatch names than the file's meshes have left.
     pub fn one_mesh(&self) -> Result<GradientMesh, NotOne> {
         if self.unread || self.kind.as_deref().is_some_and(|k| k != "Cartesian") {
             return Err(NotOne::Unplaced);
@@ -556,11 +556,12 @@ impl MeshReader {
             }
             places.push((i, j));
         }
+        let left = if self.links_dropped { None } else { MAX_LINK_BYTES.checked_sub(self.spent) };
         // The first index along the columns (`/P [i j]` at row j, column i), or along the rows.
         for across in [true, false] {
             let (rows, cols) = if across { (b, a) } else { (a, b) };
             let at: Vec<(usize, usize)> = places.iter().map(|&(i, j)| if across { (j, i) } else { (i, j) }).collect();
-            if let Some(mesh) = stitch(&self.cells, &at, rows, cols) {
+            if let Some(mesh) = stitch(&self.cells, &at, rows, cols, left) {
                 return Ok(mesh);
             }
         }
@@ -599,11 +600,47 @@ fn same_color(a: &Color, b: &Color) -> bool {
     }
 }
 
+/// The bytes of the swatch names that the points of `mesh` hold.
+pub(super) fn name_bytes(mesh: &GradientMesh) -> usize {
+    mesh.points.iter().filter_map(|p| p.swatch.as_ref().map(String::len)).sum()
+}
+
+/// Take the link to its swatch off `point`, which keeps its color.
+fn unlink(point: &mut MeshPoint) {
+    (point.swatch, point.tint) = (None, 1.0);
+}
+
+/// The lines of a mesh stitched from patches along one direction: the cuts in each row or column of
+/// patches, and where that row or column starts among the mesh's lines.
+type Lines<'a> = (&'a [Vec<f64>], &'a [usize]);
+
+/// The most bytes of swatch names that the points of a mesh stitched from `cells`, each at `at` (row,
+/// column), can hold: a point of a patch takes at most the longest name its corners are linked to. The
+/// mesh has `count` points, `width` a row, on the lines `rows` and `cols`.
+fn most_name_bytes(cells: &[Cell], at: &[(usize, usize)], rows: Lines<'_>, cols: Lines<'_>, width: usize, count: usize) -> Option<usize> {
+    let mut longest = vec![0usize; count];
+    for (cell, &(r, c)) in cells.iter().zip(at) {
+        let name = cell.corners.iter().filter_map(|corner| corner.5.as_ref().map(|(name, _)| name.len())).max().unwrap_or_default();
+        if name == 0 {
+            continue;
+        }
+        let (first_row, first_col) = (*rows.1.get(r)?, *cols.1.get(c)?);
+        let (high, wide) = (rows.0.get(r)?.len(), cols.0.get(c)?.len());
+        for row in first_row..first_row + high {
+            for held in longest.iter_mut().skip(row * width + first_col).take(wide) {
+                *held = (*held).max(name);
+            }
+        }
+    }
+    Some(longest.iter().sum())
+}
+
 /// The patches `cells`, each at `at` (row, column) of a `rows` × `cols` grid, as one mesh; `None`
 /// when their shared points don't meet or differ in color, swatch or opacity (a mesh point has one of
-/// each), a value isn't finite, or the mesh could exceed the size limit. A mesh whose swatch
-/// names take more than [`MAX_LINK_BYTES`] comes without links.
-fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Option<GradientMesh> {
+/// each), a value isn't finite, or the mesh could exceed the size limit. Its points are linked to their
+/// swatches when the names they could hold take at most `left` bytes. Otherwise, and without `left`,
+/// they have the same colors without links, and their patches needn't share a swatch.
+fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize, left: Option<usize>) -> Option<GradientMesh> {
     // The cuts each row and column of patches takes: those of every patch in it.
     let (mut col_cuts, mut row_cuts) = (vec![vec![0.0, 1.0]; cols], vec![vec![0.0, 1.0]; rows]);
     for (cell, &(r, c)) in cells.iter().zip(at) {
@@ -634,28 +671,21 @@ fn stitch(cells: &[Cell], at: &[(usize, usize)], rows: usize, cols: usize) -> Op
     if point_count > MAX_POINTS {
         return None;
     }
-    let mut link_bytes = 0;
+    // Worked out before a name is copied to a point.
+    let links = match left {
+        Some(left) => most_name_bytes(cells, at, (&row_cuts, &row_at), (&col_cuts, &col_at), width, point_count)? <= left,
+        None => false,
+    };
     let mut points: Vec<Option<MeshPoint>> = vec![None; point_count];
     for (cell, &(r, c)) in cells.iter().zip(at) {
         let (us, vs) = (col_cuts.get(c)?, row_cuts.get(r)?);
-        let part = coons(cell.corners.clone(), &cell.anchors, Some((us, vs)));
+        let part = coons(cell.corners.clone(), &cell.anchors, Some((us, vs)), links);
         let part_width = part.cols as usize + 1;
         for (k, q) in part.points.into_iter().enumerate() {
             let (pr, pc) = (k / part_width, k % part_width);
             let slot = points.get_mut((row_at.get(r)? + pr) * width + col_at.get(c)? + pc)?;
             match slot {
-                None => {
-                    link_bytes += q.swatch.as_ref().map_or(0, String::len);
-                    if link_bytes > MAX_LINK_BYTES {
-                        drop(points);
-                        let mut cells = cells.to_vec();
-                        for corner in cells.iter_mut().flat_map(|cell| &mut cell.corners) {
-                            corner.5 = None;
-                        }
-                        return stitch(&cells, at, rows, cols);
-                    }
-                    *slot = Some(q);
-                }
+                None => *slot = Some(q),
                 Some(had) => {
                     // A point two patches share: where both have it, in the color, swatch and opacity
                     // both give it.
@@ -716,8 +746,9 @@ fn mesh_point((p, _, _, color, opacity, link): &Corner, handles: [Vec2; 4]) -> M
 /// as a mesh cut wherever an edge has an anchor, so each cell's edges are single cubics again.
 ///
 /// `cuts`: the columns and rows (0 to 1) to cut it at instead of its own, which they include: those
-/// of the mesh's whole column and row of patches ([`stitch`]).
-fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&[f64], &[f64])>) -> GradientMesh {
+/// of the mesh's whole column and row of patches ([`stitch`]). `links`: whether its points are linked to
+/// the swatch their color mixes tints of. They have the same colors without the links.
+fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&[f64], &[f64])>, links: bool) -> GradientMesh {
     let runs: Vec<Vec<Cubic>> = (0..4)
         .map(|e| {
             let (p, q) = (&corners[e], &corners[(e + 1) % 4]);
@@ -803,6 +834,9 @@ fn coons(corners: [Corner; 4], anchors: &[(usize, [f64; 6])], cuts_at: Option<(&
                 && let (paint @ Paint::Solid { swatch: Some(_), .. }, _) = m.paint_at(0, 0, u, v)
             {
                 point.set_paint(&paint);
+                if !links {
+                    unlink(&mut point);
+                }
             }
             points.push(point);
         }
@@ -1090,7 +1124,7 @@ mod tests {
         for (n, kept) in [(MAX_LINES, true), (MAX_LINES + 1, false)] {
             let r = Grid::new(n, 1).read([n as f64, 1.0]);
             let at: Vec<(usize, usize)> = (0..n).map(|i| (0, i)).collect();
-            assert_eq!(stitch(&r.cells, &at, 1, n).is_some(), kept, "{n} columns");
+            assert_eq!(stitch(&r.cells, &at, 1, n, Some(MAX_LINK_BYTES)).is_some(), kept, "{n} columns");
         }
     }
 
@@ -1188,14 +1222,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let short: Arc<str> = "x".repeat(200).into();
-        let mesh = stitch(&cells(Some((short.clone(), 1.0))), &at, 8, 8).unwrap();
+        let short_cells = cells(Some((short.clone(), 1.0)));
+        let bytes = 257 * 257 * short.len();
+        let mesh = stitch(&short_cells, &at, 8, 8, Some(bytes)).unwrap();
         assert_eq!(mesh.points.len(), 257 * 257);
         assert!(mesh.points.iter().all(|p| p.swatch.as_deref() == Some(short.as_ref())));
+        assert_eq!(name_bytes(&mesh), bytes);
+        let mesh = stitch(&short_cells, &at, 8, 8, Some(bytes - 1)).unwrap();
+        assert_eq!((mesh.points.len(), name_bytes(&mesh)), (257 * 257, 0), "one byte short");
 
         let long_len = MAX_LINK_BYTES / mesh.points.len() + 1;
         let separate_points = 8 * 33 * 33 + (at.len() - 8) * 4;
         assert!(separate_points * long_len <= MAX_LINK_BYTES);
-        let mesh = stitch(&cells(Some(("x".repeat(long_len).into(), 1.0))), &at, 8, 8).unwrap();
+        let mesh = stitch(&cells(Some(("x".repeat(long_len).into(), 1.0))), &at, 8, 8, Some(MAX_LINK_BYTES)).unwrap();
         assert_eq!((mesh.rows, mesh.cols), (256, 256));
         assert_eq!(mesh.points.len(), 257 * 257);
         assert!(mesh.points.iter().all(|p| p.swatch.is_none() && p.tint == 1.0));
@@ -1204,7 +1243,7 @@ mod tests {
         let name: Arc<str> = "x".repeat(1024).into();
         let mut sparse = cells(None);
         sparse[0].corners[0].5 = Some((name.clone(), 1.0));
-        let mesh = stitch(&sparse, &at, 8, 8).unwrap();
+        let mesh = stitch(&sparse, &at, 8, 8, Some(MAX_LINK_BYTES)).unwrap();
         assert_eq!(mesh.points[0].swatch.as_deref(), Some(name.as_ref()));
         assert!(mesh.points[1..].iter().all(|p| p.swatch.is_none()));
     }
@@ -1436,9 +1475,6 @@ mod tests {
                 assert_color(p.color, Color::cmyk(0.0, 0.5, 0.0, 0.0));
                 assert_eq!((p.swatch.as_deref(), p.tint), (None, 1.0));
             }
-            for corner in reader.cells.iter().flat_map(|cell| &cell.corners) {
-                assert_eq!(corner.5, None);
-            }
             assert!(reader.links_dropped);
             assert_eq!(reader.mixes_inks(), spot);
 
@@ -1558,6 +1594,51 @@ mod tests {
             assert_eq!(p.swatch.as_deref(), Some("Berry"), "point {i}");
             assert!((p.tint - tint).abs() < 1e-6, "point {i}'s tint {}", p.tint);
             assert_color(p.color, Color::cmyk(0.0, tint, 0.0, 0.0));
+        }
+    }
+
+    /// A mesh read without its links has the colors of the linked one, also at the points added at an
+    /// anchor between a swatch and a white of another color model, where the swatch's tints mix.
+    #[test]
+    fn a_mesh_without_its_links_keeps_the_colors_of_its_points() {
+        let read = |spent: usize| {
+            let mut reader = MeshReader::after(spent);
+            let mut entry = |v: V, key: &str| reader.entry(&[v, V::Name(key.into())], Affine::IDENTITY);
+            entry(nums(&[1.0, 1.0]), "Size");
+            entry(nums(&[0.0, 0.0]), "P");
+            entry(magenta_ink("Berry", "Process"), "CS");
+            // From the swatch down to white, then across and up.
+            for (i, (tint, x, y)) in [(1.0, 0.0, 0.0), (1.0, 0.0, 10.0), (1.0, 10.0, 10.0), (0.5, 10.0, 0.0)].into_iter().enumerate() {
+                match i {
+                    1 => {
+                        entry(nums(&[0.0, 5.0, 0.0, 4.0, 0.0, 6.0, 1.0]), "A");
+                        entry(V::Name("DeviceGray".into()), "CS");
+                    }
+                    3 => entry(magenta_ink("Berry", "Process"), "CS"),
+                    _ => {}
+                }
+                entry(nums(&[tint, 1.0, x, y, x, y, 1.0, x, y, 1.0]), "N");
+            }
+            entry(V::Num(0.0), "E");
+            assert!(!reader.unread);
+            reader
+        };
+        // Six points, of which four are linked, and at most six in a patch of three rows and two columns.
+        let linked = read(MAX_LINK_BYTES - 6 * "Berry".len());
+        let mesh = linked.one_mesh().unwrap();
+        let links: Vec<(Option<&str>, f32)> = mesh.points.iter().map(|p| (p.swatch.as_deref(), p.tint)).collect();
+        assert_eq!(links, [(Some("Berry"), 1.0), (Some("Berry"), 0.5), (Some("Berry"), 0.5), (Some("Berry"), 0.25), (None, 1.0), (None, 1.0)]);
+        assert_color(mesh.points[2].color, Color::cmyk(0.0, 0.5, 0.0, 0.0));
+        assert!(!linked.links_dropped);
+
+        let dropped = read(MAX_LINK_BYTES - 6 * "Berry".len() + 1);
+        assert!(dropped.links_dropped && dropped.named.is_empty());
+        let stitched = stitch(&linked.cells, &[(0, 0)], 1, 1, Some(6 * "Berry".len() - 1)).unwrap();
+        for (what, plain) in [("the patch", &dropped.patches[0]), ("one mesh", &dropped.one_mesh().unwrap()), ("stitched", &stitched)] {
+            assert_eq!(plain.points.len(), mesh.points.len(), "{what}");
+            for (i, (p, linked)) in plain.points.iter().zip(&mesh.points).enumerate() {
+                assert_eq!((p.color, p.swatch.as_deref(), p.tint), (linked.color, None, 1.0), "{what}: point {i}");
+            }
         }
     }
 
