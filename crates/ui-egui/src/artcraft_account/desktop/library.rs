@@ -526,8 +526,9 @@ pub(crate) enum Reach {
 /// `id`) is answered, so that it neither reaches a control of the shown panel nor tells that there is one. `clicks` is
 /// whether it is a click. `None` when no control of the panel matches: the request goes on as it is.
 pub(crate) fn reach(app: &VectorcraftApp, ctx: &Context, target: &Value, clicks: bool) -> Option<Reach> {
+    let names_control = ["name", "label", "id"].iter().any(|field| !target[*field].is_null());
     // The lookup refuses an index past its limit whatever matches.
-    if !is_in_tree(app) || target["index"].as_u64().is_some_and(|index| index > MAX_INDEX as u64) {
+    if !names_control || !is_in_tree(app) || target["index"].as_u64().is_some_and(|index| index > MAX_INDEX as u64) {
         return None;
     }
     let tree = WindowHost::of(ctx).access_tree(egui::ViewportId::ROOT)?;
@@ -830,6 +831,8 @@ fn take_list(app: &mut VectorcraftApp, ctx: &Context, page: Option<Result<Librar
             ErrorKind::Auth => return session_refused(app, ctx),
             ErrorKind::Gone if matches!(shelf.view.shown, LibraryShown::Folder(_)) => {
                 shelf.view.folder_gone = true;
+                // A reading that runs can still name the folder.
+                shelf.folders = None;
                 shelf.list_anew(LibraryShown::AllPictures);
                 runtime.first_page(ctx);
                 return runtime.read_folders(ctx);
