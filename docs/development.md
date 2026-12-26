@@ -660,6 +660,12 @@ A test that looks for `"keep the colors they were read with"` repeats a part of 
 
 The rule does not find a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
+### Inexact turns
+
+`inexact-turn` reads the code that ships instead of the tests. It reports `Affine::rotate(angle.to_radians())` and `Affine::rotate_about` with such an angle, a local that holds one, or `PI` and `FRAC_PI_2`. The cosine of 90 degrees in radians is 6e-17 and not 0, so a rectangle that is turned by a quarter turn is no longer square to the page. Use `craft_geom::rotate_deg(angle)`, which is exact at quarter turns. The rule does not report a number that is no quarter turn (`30f64.to_radians()`), an angle from `atan2`, or a transform that the code puts together from `sin_cos()`.
+
+When the angle is never a quarter turn, write `// test-lint: allow inexact-turn <reason>` on the line above.
+
 ### Searches repeated in a loop
 
 Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.

@@ -231,6 +231,10 @@
 //!   change of the message breaks the test, or leaves it looking for words that nothing gives
 //!   ([`copied_message`]).
 //!
+//! One rule reads code that ships, for results that are not exact:
+//! - `inexact-turn`: a rotation by an angle in degrees that is made from radians, which leaves a
+//!   quarter turn a little off ([`inexact_turn`]).
+//!
 //! Two rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
 //!   ([`name_scan`]).
@@ -289,6 +293,7 @@ mod font_scan;
 mod font_skip;
 mod font_version;
 mod held_wait;
+mod inexact_turn;
 mod last_by_name;
 mod link_time;
 mod loops;
@@ -431,6 +436,7 @@ pub enum Rule {
     PrivateGuides,
     CountedRows,
     CopiedMessage,
+    InexactTurn,
     NameScanInLoop,
     PairedSearch,
 }
@@ -502,6 +508,7 @@ impl Rule {
         Rule::PrivateGuides,
         Rule::CountedRows,
         Rule::CopiedMessage,
+        Rule::InexactTurn,
         Rule::NameScanInLoop,
         Rule::PairedSearch,
     ];
@@ -573,6 +580,7 @@ impl Rule {
             Rule::PrivateGuides => "private-guides",
             Rule::CountedRows => "counted-rows",
             Rule::CopiedMessage => "copied-message",
+            Rule::InexactTurn => "inexact-turn",
             Rule::NameScanInLoop => "name-scan-in-loop",
             Rule::PairedSearch => "paired-search",
         }
@@ -728,6 +736,9 @@ impl Rule {
             }
             Rule::CopiedMessage => {
                 "compare with the constant: `w.contains(INKS_KEPT)`, with `pub(crate)` on it when the test is in another module, or `pub` when it is in `tests/`. When the result has only a part of the message, give that part a constant of its own. If the wording is what the test is about, say so in an allow comment"
+            }
+            Rule::InexactTurn => {
+                "use `craft_geom::rotate_deg(degrees)`, between two `Affine::translate` for a turn about a point: it is exact at a quarter turn, and gives the same transform as before at every other angle"
             }
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
@@ -3186,6 +3197,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(private_guides::hits(&file));
     hits.extend(counted_rows::hits(&file));
     hits.extend(copied_message::hits(&file, &ctx.messages));
+    hits.extend(inexact_turn::hits(&file, inherited_cfgs));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
