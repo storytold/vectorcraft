@@ -142,6 +142,45 @@ fn story_ranges_read_from_different_frames_follow_each_others_edits() {
     assert_eq!(out, vec![json!("beta"), json!(2), json!("Q"), json!("Q B gamma\rdelta \u{1F600}")]);
 }
 
+/// The story's ranges keep their places when the text of one of its frames is copied, moved, put in
+/// another case, cut or pasted, whichever frame the story was read from.
+#[test]
+fn story_ranges_follow_the_edits_of_a_frames_text() {
+    let (mut s, a, b) = threaded(STORY);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.textFrames, x = t[0].story.words[3], y = t[1].story.words[1], f = t[0].story.textFrames[0];\
+         function places() { vc.log([x.contents, x.start, y.contents, y.start]); }\
+         places(); f.characters[0].duplicate(); places();\
+         f.characters[0].move(f.characters[3], ElementPlacement.PLACEAFTER); places();\
+         f.characters[0].changeCaseTo(CaseChangeType.UPPERCASE); places();\
+         f.characters[0].select(); app.cut(); places(); app.paste(); places();",
+    );
+    let (before, after) = (json!(["delta", 17, "beta", 6]), json!(["delta", 18, "beta", 7]));
+    assert_eq!(out, [before.clone(), after.clone(), after.clone(), after.clone(), before, after]);
+    assert_eq!(story(&s, &[a, b]), STORY.replacen("alpha", "Alpaha", 1));
+}
+
+/// A move of a frame's text first puts the text in its new place, which can give the story the
+/// text it had before `vc.run` changed it. The ranges made before that change are stale all the same.
+#[test]
+fn a_move_of_a_frames_text_leaves_a_stale_story_range_stale() {
+    let (mut s, a, b) = threaded("abca");
+    let message = failure(
+        &mut s,
+        &format!(
+            "var st = app.activeDocument.textFrames[0].story, r = st.characters[3];\
+             vc.run('text.editRange', {{id: {}, start: 3, end: 4, insert: ''}});\
+             var f = st.textFrames[0]; f.characters[0].move(f.characters[2], ElementPlacement.PLACEAFTER);\
+             if (st.textRange.contents != 'bca') throw new Error('not moved'); r.contents;",
+            a.0
+        ),
+    );
+    assert!(message.contains("Stale text range"), "{message}");
+    // The failed run is taken back.
+    assert_eq!(story(&s, &[a, b]), "abca");
+}
+
 /// A story range that an edit covers holds the edit's new text, as a frame's range does.
 #[test]
 fn a_story_range_an_edit_covers_holds_the_new_text() {
