@@ -1265,11 +1265,15 @@ const MAX_FREEFORM_PX: f64 = 1024.0;
 /// `b`, where the edge cells' colors run on as the canvas pads them: the box they cover can reach
 /// up to a cell past `cover` on each side. Along a side that would take more than
 /// [`MAX_FREEFORM_PX`], that many larger pixels cover `cover` itself. A gradient drawn at `scales`
-/// times its width and height, where those are more than 1, takes the grid of that size.
+/// times its width and height, where those are more than 1, takes the grid of that size, with no
+/// fewer cells along a side than at its own size.
 fn freeform_pixels(g: &GradientPaint, b: Rect, cover: Rect, scales: [f64; 2]) -> (Vec<u8>, u16, u16, Rect) {
     use vectorcraft_color::freeform::{grid_size, spread_scale};
-    let drawn = Rect::new(0.0, 0.0, b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
-    let (cols, rows) = grid_size(drawn, 2.0 * drawn.width().max(drawn.height()));
+    let grid = |w: f64, h: f64| grid_size(Rect::new(0.0, 0.0, w, h), 2.0 * w.max(h));
+    // The drawn size has the most cells along its longer side only: the other keeps its own.
+    let own = grid(b.width(), b.height());
+    let drawn = grid(b.width() * scales[0].max(1.0), b.height() * scales[1].max(1.0));
+    let (cols, rows) = (own.0.max(drawn.0), own.1.max(drawn.1));
     let (cell_w, cell_h) = (b.width() / f64::from(cols), b.height() / f64::from(rows));
     // The centers of the box's edge cells.
     let edge = b.inflate(-cell_w / 2.0, -cell_h / 2.0);
@@ -1613,14 +1617,18 @@ mod freeform_pixel_tests {
     fn a_stretched_gradient_takes_the_cells_of_its_drawn_size() {
         let g = GradientPaint::new(vectorcraft_color::Gradient { kind: GradientKind::Freeform, ..Default::default() });
         let b = Rect::new(0.0, 0.0, 100.0, 1.0);
-        let cells = |scales| {
+        let cells = |b, scales| {
             let (_, cols, rows, covered) = freeform_pixels(&g, b, b, scales);
             assert_eq!(covered, b);
             (cols, rows)
         };
-        assert_eq!(cells([1.0, 1.0]), (64, 2));
-        assert_eq!(cells([1.0, 100.0]), (64, 64));
-        assert_eq!(cells([4.0, 100.0]), (256, 64));
+        assert_eq!(cells(b, [1.0, 1.0]), (64, 2));
+        assert_eq!(cells(b, [1.0, 100.0]), (64, 64));
+        assert_eq!(cells(b, [4.0, 100.0]), (256, 64));
+        // The side that isn't stretched keeps its cells where the other has the most there are.
+        let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(cells(square, [1.0, 1.0]), (64, 64));
+        assert_eq!(cells(square, [100.0, 1.0]), (256, 64));
     }
 
     /// A cover that reaches a fraction of a cell past the box takes whole cells there, so the

@@ -21,6 +21,7 @@ fn shows_stroke<'a>(doc: &'a Document, n: &'a Node) -> bool {
     while !strokes && let Some(art) = left.pop() {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             strokes |= n.appearance.items.iter().any(shows);
+            strokes |= matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(shows)));
             strokes |= n.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none()));
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
                 && seen.insert(symbol.as_str())
@@ -1597,26 +1598,20 @@ impl Exporter<'_> {
     ) -> bool {
         let area = self.area_paint(&st.paint, false) && st.path_gradient().is_none();
         let placement = self.tile_placement;
-        // A tiling pattern stays one when it is enlarged: whole periods bring it near 0 first.
-        let mut near = None;
-        if let Paint::Pattern { pattern, xf } = &st.paint
-            && let Some(def) = self.doc.pattern(pattern).filter(|def| super::paint::writes_tiling(def, *xf))
-        {
-            let xf = self.near_tiling(ctm(s) * text_xf, *xf, def.period());
-            let paint = Paint::Pattern { pattern: pattern.clone(), xf };
-            near = Some((def, StrokeLayer { paint, ..st.clone() }));
-        }
-        let st = near.as_ref().map_or(st, |(_, st)| st);
-        let Some((enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, placement, area) else { return false };
-        let (bp, st) = (&enlarged.path, &enlarged.stroke);
-        if let (Some((def, _)), Paint::Pattern { xf, .. }) = (&near, &st.paint)
-            && !super::paint::writes_tiling(def, *xf)
-        {
-            return false;
-        }
-        let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
+        let Some((mut enlarged, region)) = stroke::enlarged_for_writer(bp, FillRule::NonZero, st, placement, area) else { return false };
         let back = Affine::scale(enlarged.scale.recip());
         let space = text_xf * back;
+        // A tiling pattern stays one when it is enlarged: whole periods bring it near 0 there.
+        if let (Paint::Pattern { pattern, xf: own }, Paint::Pattern { xf, .. }) = (&st.paint, &mut enlarged.stroke.paint)
+            && let Some(def) = self.doc.pattern(pattern).filter(|def| super::paint::writes_tiling(def, *own))
+        {
+            *xf = self.near_tiling(ctm(s) * space, *xf, def.period());
+            if !super::paint::writes_tiling(def, *xf) {
+                return false;
+            }
+        }
+        let (bp, st) = (&enlarged.path, &enlarged.stroke);
+        let bounds = Affine::scale(enlarged.scale).transform_rect_bbox(bounds);
         let transform = xf(space);
         let Some(region) = region else {
             s.push_transform(&transform);
@@ -2519,6 +2514,21 @@ mod tests {
     use vectorcraft_doc::{Appearance, NodeId, Symbol, SymbolOverride};
 
     use super::*;
+
+    /// The stroke of an area type frame is the type path's own, not the object's.
+    #[test]
+    fn a_type_paths_stroke_shows_a_stroke() {
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+        let d = Document::new(10.0, 10.0);
+        let frame = |width| {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), width)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        assert!(shows_stroke(&d, &frame(1.0)));
+        assert!(!shows_stroke(&d, &frame(0.0)));
+    }
 
     #[test]
     fn a_cmyk_mesh_is_cut_into_patches_that_hold_its_mixed_inks() {
