@@ -12575,11 +12575,18 @@ fn a_warped_path_with_aligned_dashes_takes_one_of_their_checks() {
     // The look has no Warp, so the path with one keeps it.
     let object = |style: &str| format!("u\n{}\nU\n9 () XW\n{own}1 ({style}) XW\n", aligned_dash_look(true));
     let (bent, dashed) = (object("Bent"), object("Dashed").repeat(n));
-    for (art, live) in [(format!("{bent}{dashed}"), n - 1), (format!("{dashed}{bent}"), n)] {
+    // In the order of the file, whether each path is live: after the bent path the last dashed one has
+    // no check left, and after the dashed ones the bent path has none.
+    let last = |live: usize| [vec![true; live], vec![false]].concat();
+    let bent_first = [vec![false], last(n - 1)].concat();
+    for (art, live) in [(format!("{bent}{dashed}"), bent_first), (format!("{dashed}{bent}"), last(n))] {
         crate::import::ai::DASH_CHECKS_MADE.set(0);
         let (d, notes) = crate::ai_alone(&private(&native(&format!("{styles}{}", layer("Art", true, &art))))).unwrap();
-        assert_eq!(dashed_paths(&d).len(), live, "{notes:?}");
-        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64, "{live} live");
+        let objects = d.layers[0].children().unwrap();
+        // A path that keeps its look is the group of that look.
+        assert_eq!(objects.iter().map(|o| matches!(o.kind, NodeKind::Path { .. })).collect::<Vec<_>>(), live, "{notes:?}");
+        assert_eq!(dashed_paths(&d).len(), live.iter().filter(|live| **live).count(), "{notes:?}");
+        assert_eq!(crate::import::ai::DASH_CHECKS_MADE.get(), n as u64, "bent first: {}", !live[0]);
     }
 }
 
