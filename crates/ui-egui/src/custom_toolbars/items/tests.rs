@@ -41,7 +41,8 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
+        let looks = crate::custom_toolbars::command_looks(app, ui, id);
+        crate::custom_toolbars::add_menu(app, ui, id, &looks, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -652,6 +653,7 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     }
     let families = [
         "file.openRecent",
+        "file.reopenClosed",
         "type.recentFont",
         "select.recall",
         "view.goto",

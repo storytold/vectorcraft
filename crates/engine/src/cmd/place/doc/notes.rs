@@ -11,7 +11,7 @@
 //!   place of its reference in the main text, and whether the note is numbered automatically. The
 //!   reference of such a note is a U+0002, and so is the place of its number in its own text. The
 //!   mark of any other note is part of the text in both places; a mark that is a symbol
-//!   (`sprmCSymbol`) is left out, as symbols are anywhere.
+//!   (`sprmCSymbol`) is placed as symbols are anywhere.
 //! - Footnotes are numbered 1, 2, 3 and endnotes i, ii, iii through the whole document, counting
 //!   the ones whose references are placed, also a note whose own text is blank or hidden. An endnote
 //!   past 3,999 has its number in digits, as numbered lists have ([`note_number`]). Starting

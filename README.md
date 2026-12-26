@@ -220,10 +220,11 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`:
+(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
+that page copies this command with your install's path in it:
 
 ```sh
-claude mcp add vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
 ```
 
 To run without a window and keep the agent to one project's files, give both folders, as existing absolute
@@ -434,6 +435,9 @@ And [**ArtCraft**](https://getartcraft.com/) itself, our AI image and video stud
 
 VectorCraft is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 Copyright (c) 2026 ArtCraft Team and the VectorCraft contributors. Required notices are in [NOTICE](NOTICE).
+
+Some of VectorCraft's code is written with AI tools. The models credited in its commits are listed under
+About > Models.
 
 Bundled fonts, icons, images and other assets keep their own open licenses; each one is listed
 with its author, source and license in [ASSETS.md](ASSETS.md). Release builds also embed the

@@ -67,7 +67,7 @@ use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, painted_stroke_hit};
+use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping, own_effects_reshape, painted_stroke_hit};
 use vectorcraft_doc::placed_document as placed;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObjectSample, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
@@ -298,7 +298,7 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
             if let Some(children) = part.children_mut() {
                 children.clear();
             }
-            if let Some(c) = live_color_at(s, levels, &part, p) {
+            if let Some(c) = live_color_at(s, levels, &part, false, p) {
                 let l = c.to_rgb().into_iter().zip(vectorcraft_color::blend::MASK_LUM).map(|(c, w)| c * w).sum::<f32>();
                 let a = item.opacity();
                 over(&mut out, (l * a, a));
@@ -458,8 +458,9 @@ fn sample_under(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -
 /// The color the front-most object of `doc` hit at `p` with `opts` shows there, and that object. Where a stroke
 /// gives no color at `p` (a gap between its pattern's tiles), the object's own fill there does;
 /// an object that gives none at all is passed over for the ones below it. A hit on a blend or an
-/// envelope, or on an object it holds, samples the art it draws ([`live_color_at`]), and where
-/// that art leaves `p` empty the whole blend or envelope is passed over. `levels` holds the
+/// envelope, on an object it holds, or on a live object that its own geometry effects reshape
+/// ([`drawn_live`]) samples the art it draws ([`live_color_at`]), and where that art leaves `p` empty
+/// the whole live object is passed over. `levels` holds the
 /// scratch documents for art inside art, one for each level deeper.
 fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>], p: Point, opts: HitOptions) -> Option<(Color, NodeId)> {
     let mut opts = opts;
@@ -481,12 +482,13 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
         let Some(h) = hit_test_visible_skipping(doc, p, opts, &|id| passed.contains(&id)) else {
             return composite_sample(s, &front, None);
         };
+        let live = drawn_live(s, doc, &h.ancestry, opts);
         // Only the first source uses selection tolerance. Backdrops must paint the point,
         // even when the source was chosen in Outline view or on an outline-only layer.
         opts = HitOptions { tol: 0.0, outline: false, ignore_layer_preview: true, ..opts };
-        if let Some(live) = drawn_live(doc, &h.ancestry) {
+        if let Some((live, reshaped)) = live {
             s.alpha = 1.0;
-            if let Some(c) = live_color_at(s, levels, live, p) {
+            if let Some(c) = live_color_at(s, levels, live, reshaped, p) {
                 if s.alpha >= 1.0 {
                     return composite_sample(s, &front, Some((c, live.id)));
                 }
@@ -755,18 +757,34 @@ fn fill_covers(n: &Node, p: Point) -> bool {
     }
 }
 
-/// The outermost blend or envelope (other than one whose contents are being edited) in `ancestry`,
-/// a hit's path through `doc`: the canvas draws its evaluated art, not the objects it holds.
-fn drawn_live<'d>(doc: &'d Document, ancestry: &[NodeId]) -> Option<&'d Node> {
-    ancestry.iter().filter_map(|id| doc.node(*id)).find(|n| matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. }))
+/// The outermost object in `ancestry`, a hit's path through `doc` with `opts`, of which the canvas
+/// draws evaluated art, not the objects it holds: a blend, an envelope (other than one whose contents
+/// are being edited), or a repeat, a mesh or a placed document that geometry effects of its own
+/// reshape. The flag tells whether such effects reshape the art that was hit: not for a source that
+/// isolation mode edits, nor for a placed document that is not read, whose effects draw nothing.
+fn drawn_live<'d>(s: &Sampler, doc: &'d Document, ancestry: &[NodeId], opts: HitOptions) -> Option<(&'d Node, bool)> {
+    let depth = |id: NodeId| ancestry.iter().position(|a| *a == id);
+    // A page can also draw its saved preview, which is not read here.
+    let draws = |n: &Node| {
+        let boxes = s.doc.symbol_boxes();
+        vectorcraft_effects::preview::drawn_own_art(&boxes, n).is_some_and(|art| art.reach_bounds_with(&boxes).is_some())
+    };
+    ancestry.iter().filter_map(|id| doc.node(*id)).find_map(|n| {
+        let edited = ancestry.last() != Some(&n.id) && opts.scope.is_some_and(|scope| depth(scope) >= depth(n.id));
+        let reshaped = !edited
+            && own_effects_reshape(doc, n.id, opts)
+            && !matches!(&n.kind, NodeKind::PlacedDocument(pd) if (s.placed)(s.doc, pd).is_none() && !draws(n));
+        (reshaped || matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. })).then_some((n, reshaped))
+    })
 }
 
 /// The color the art blend or envelope `n` draws shows at `p`, sampled as [`art_color_at`] samples
 /// art: a blend's keys and steps, an envelope's distorted contents, symbol instances in them by
-/// their symbols' art. Evaluating it counts the objects it holds, and the art made counts its
-/// objects. When less work is left than the steps of its blends make in all, the steps that copy
-/// a nested blend included ([`vectorcraft_doc::blend::blend_steps_made`]), it is not evaluated.
-fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<Color> {
+/// their symbols' art. With `reshaped`, the art any live object draws with its own geometry effects.
+/// Evaluating it counts the objects it holds, and the art made counts its objects. When less work is
+/// left than the steps of its blends make in all, the steps that copy a nested blend included
+/// ([`vectorcraft_doc::blend::blend_steps_made`]), it is not evaluated.
+fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, reshaped: bool, p: Point) -> Option<Color> {
     let steps = vectorcraft_doc::blend::blend_steps_made(n);
     if s.work < steps {
         // Too little work is left for the steps the blends make.
@@ -775,9 +793,23 @@ fn live_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: 
     s.spend(n.count())?;
     #[cfg(test)]
     EXPANSIONS.with(|e| e.set(e.get() + 1));
-    let art = vectorcraft_effects::expand_live_deep(Some(s.doc), n);
+    let boxes = s.doc.symbol_boxes();
+    let drawn = if reshaped { vectorcraft_effects::preview::drawn_own_art(&boxes, n) } else { None };
+    let art = drawn.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(s.doc), n));
     s.spend(art.count())?;
-    art_color_at(s, levels, [art], p)
+    // The art made of a placed document, `n` itself or one in it, names the images, symbols and patterns
+    // of its file.
+    let files = if placed::names_file_resources(&art) { boxes.placed_resources() } else { None };
+    match files {
+        Some(files) => {
+            // A placed document that a symbol or a pattern shows is read from the document it is in. Those
+            // of a placed file show their saved previews.
+            let (doc, find) = (s.doc, s.placed);
+            let read = |of: &Document, pd: &PlacedDocument| find(if std::ptr::eq(of, &*files) { doc } else { of }, pd);
+            color_in(s, &files, &read, levels.len(), art, p)
+        }
+        None => art_color_at(s, levels, [art], p),
+    }
 }
 
 #[cfg(test)]
@@ -829,11 +861,23 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
         return None;
     }
     s.spend(read.art.count())?;
-    let file = &*read.doc;
-    let symbol_nodes = file.symbols.iter().map(|x| x.art.count()).sum();
+    color_in(s, &read.doc, s.placed, levels.len(), (*read.art).clone(), to_doc.inverse() * p)
+}
+
+/// [`art_color_at`] of art whose images, symbols and patterns are those of `doc`, not of the sampled
+/// document, and whose placed documents `placed` reads. It uses one of the `levels` left itself.
+fn color_in(
+    s: &mut Sampler,
+    doc: &Document,
+    placed: &dyn Fn(&Document, &PlacedDocument) -> Option<Arc<placed::ReadDocument>>,
+    levels: usize,
+    art: Node,
+    p: Point,
+) -> Option<Color> {
+    let symbol_nodes = doc.symbols.iter().map(|x| x.art.count()).sum();
     let mut inner = Sampler {
-        doc: file,
-        placed: s.placed,
+        doc,
+        placed,
         opts: s.opts,
         raster_sample: s.raster_sample,
         symbol_nodes,
@@ -844,9 +888,9 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
         alpha: 1.0,
         patterns: s.patterns,
     };
-    // The scratch documents hold the sampled document's symbols: the file's art gets its own.
-    let mut deeper: Vec<Option<Document>> = (1..levels.len()).map(|_| None).collect();
-    let c = art_color_at(&mut inner, &mut deeper, [(*read.art).clone()], to_doc.inverse() * p);
+    // The scratch documents hold the sampled document's symbols: this art gets its own.
+    let mut deeper: Vec<Option<Document>> = (1..levels).map(|_| None).collect();
+    let c = art_color_at(&mut inner, &mut deeper, [art], p);
     s.alpha = inner.alpha;
     s.work = inner.work;
     s.exhausted |= inner.exhausted;
@@ -1173,19 +1217,21 @@ fn sample_image_blob(s: &mut Sampler, blob: &ImageBlob, px: Point, object: (u32,
     Some(Color::rgb(r, g, b))
 }
 
-/// The selected, editable gradient mesh and its points that an Eyedropper click at `p` recolors
-/// ([`crate::meshedit::color_points`]): the topmost visible object within reach of `p` (locked art
-/// included, clipping applied) must be that mesh, and the points are its point within reach of
-/// `p`, else the four points around its patch under `p`.
+/// The selected gradient mesh, editable and in isolation mode inside the isolated object, and its
+/// points that an Eyedropper click at `p` recolors ([`crate::meshedit::color_points`]): the topmost
+/// visible object within reach of `p` (locked art included, clipping applied) must be that mesh, or `p`
+/// lies on the grid that the mesh's own effects draw it away from ([`crate::meshedit::moved_grid_at`]),
+/// and the points are its point within reach of `p`, else the four points around its patch under `p`.
 fn selected_mesh_points(cx: &ToolContext, p: Point) -> Option<(NodeId, Vec<usize>)> {
     let tol = cx.tol(5.0);
     let opt = sample_options(cx);
-    let leaf = hit_test_visible(cx.doc, p, HitOptions { tol: opt.tol.max(tol), ..opt })?.leaf;
-    if !cx.selection.contains(leaf) || !cx.doc.editable()(leaf) {
+    let opt = HitOptions { tol: opt.tol.max(tol), ..opt };
+    let hit = hit_test_visible(cx.doc, p, opt).map(|h| h.leaf);
+    let leaf = crate::meshedit::moved_grid_at(cx.doc, cx.selection, p, opt, hit, crate::meshedit::is_gradient_mesh).or(hit)?;
+    if !cx.selection.contains(leaf) || !cx.editable_in_isolation()(leaf) {
         return None;
     }
-    let Some(NodeKind::Mesh(m)) = cx.doc.node(leaf).map(|n| &n.kind) else { return None };
-    Some((leaf, crate::meshedit::color_points(m, p, tol)?))
+    Some((leaf, crate::meshedit::color_points(cx.doc, leaf, p, tol)?))
 }
 
 impl Tool for EyedropperTool {
@@ -4328,6 +4374,201 @@ mod tests {
         assert_eq!(click(&s, &p, 400.0, 400.0, plain), vec![Action::Exec("paint.sampleColor".into(), json!({"color": paper}))]);
         p.fill = Paint::None;
         assert!(matches!(&click(&s, &p, 125.0, 125.0, plain)[0], Action::Exec(c, _) if c == "appearance.copyFrom"));
+    }
+
+    /// A blend, an envelope, a repeat, a mesh and a placed document that a Transform effect of their own
+    /// moves give their color where they are drawn, and the paper shows at their own place.
+    #[test]
+    fn a_moved_live_object_gives_its_color_where_it_is_drawn() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, GradientMesh};
+        use vectorcraft_doc::pattern::{RepeatKind, RepeatSpec, TileType};
+        use vectorcraft_doc::{Document, Effect, PlacedDocument};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_effects::has_geometry(&n.appearance.effects));
+        let red = Color::rgb8(255, 0, 0);
+        let square = |x: f64, y: f64| filled_rect(craft_geom::Rect::new(x, y, x + 50.0, y + 50.0), Paint::solid(red));
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let grid =
+            RepeatKind::Grid { h_spacing: 0.0, v_spacing: 10.0, rows: 2, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        let placed = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/moved-sample.vectorcraft"),
+            key: "eyedropper-moved-sample".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 50.0,
+            height: 50.0,
+            xf: Affine::translate((100.0, 100.0)),
+            placement: Default::default(),
+        };
+        let bytes = Arc::new(b"eyedropper-moved-sample".to_vec());
+        // The page: a red square with a blue image of its own over its bottom right corner.
+        let pixel = craft_image_codecs::Image::from_raw(
+            1,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![0, 0, 255, 255],
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&pixel, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        let mut page = Document::new(50.0, 50.0);
+        page.images.insert("blue".into(), ImageBlob::png(png));
+        let image = vectorcraft_doc::ImageObject {
+            key: "blue".into(),
+            width: 1,
+            height: 1,
+            xf: Affine::translate((35.0, 35.0)) * Affine::scale(15.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = vec![square(0.0, 0.0), Arc::new(Node::new(NodeId(0), NodeKind::Image(Box::new(image))))];
+        let read = (page, Node::group(NodeId(0), art), craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), read);
+        let kinds = [
+            ("blend", NodeKind::Blend { children: vec![square(100.0, 100.0), square(100.0, 200.0)], spec: Default::default() }),
+            (
+                "envelope",
+                NodeKind::Envelope {
+                    content: vec![square(100.0, 100.0)],
+                    kind: Box::new(warp),
+                    fidelity: 100.0,
+                    editing: false,
+                    options: EnvelopeOptions::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                },
+            ),
+            ("repeat", NodeKind::Repeat(RepeatSpec { kind: grid, source: vec![square(100.0, 100.0)] })),
+            ("mesh", NodeKind::Mesh(GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 50.0 * u, 100.0 + 50.0 * v), &|_, _| red))),
+            ("placed document", NodeKind::PlacedDocument(Box::new(placed.clone()))),
+        ];
+        for (name, kind) in kinds {
+            let mut d = Document::new(500.0, 500.0);
+            d.images.insert(
+                placed.key.clone(),
+                ImageBlob { mime: "application/pdf".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+            );
+            let mut live = Node::new(NodeId(0), kind);
+            live.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+            renumber(&mut d, &mut live);
+            let id = d.insert(Some(d.layers[0].id), usize::MAX, live).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            if name == "mesh" {
+                let mut isolated = cx(&d, &s, &p);
+                isolated.isolation = Some(id);
+                let color = sample_at(&isolated, Point::new(325.0, 125.0), false).map(|(c, _)| c.to_hex());
+                assert_eq!(color, Some(red.to_hex()), "an isolated mesh");
+            }
+            let at = |x: f64| sample_at(&cx(&d, &s, &p), Point::new(x, 125.0), false).map(|(c, _)| c.to_hex());
+            assert_eq!(at(325.0), Some(red.to_hex()), "{name}: where it is drawn");
+            assert_eq!(at(125.0), None, "{name}: its own place");
+            if name == "placed document" {
+                let color = sample_at(&cx(&d, &s, &p), Point::new(342.0, 142.0), false).map(|(c, _)| c.to_hex());
+                assert_eq!(color, Some("#0000ff".into()), "the image on the moved page");
+            }
+        }
+        // The page inside another live object, with that object's Transform and, in a blend or an envelope,
+        // without it, and in the art of a symbol.
+        let page = || Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(placed.clone()))));
+        let instance = NodeKind::SymbolInstance { symbol: "Page".into(), xf: Affine::IDENTITY };
+        let below = PlacedDocument { xf: Affine::translate((100.0, 300.0)), ..placed.clone() };
+        let below = Arc::new(Node::new(NodeId(0), NodeKind::PlacedDocument(Box::new(below))));
+        let blend = |first, last| NodeKind::Blend { children: vec![first, last], spec: Default::default() };
+        let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+        let envelope = NodeKind::Envelope {
+            content: vec![page()],
+            kind: Box::new(warp),
+            fidelity: 100.0,
+            editing: false,
+            options: EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let grid =
+            RepeatKind::Grid { h_spacing: 0.0, v_spacing: 10.0, rows: 2, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
+        let holders = [
+            ("blend", blend(square(100.0, 200.0), page())),
+            ("envelope", envelope),
+            ("repeat", NodeKind::Repeat(RepeatSpec { kind: grid, source: vec![page()] })),
+            ("blend of a page and an instance", blend(below, Arc::new(Node::new(NodeId(0), instance)))),
+        ];
+        for (name, kind) in holders {
+            let mut d = Document::new(500.0, 500.0);
+            d.images.insert(
+                placed.key.clone(),
+                ImageBlob { mime: "application/pdf".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+            );
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Page".into(), art: page() });
+            let mut live = Node::new(NodeId(0), kind);
+            live.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+            renumber(&mut d, &mut live);
+            let id = d.insert(Some(d.layers[0].id), usize::MAX, live).unwrap();
+            let (s, p) = (Selection::default(), paint());
+            let at = |d: &Document, x: f64, y: f64| sample_at(&cx(d, &s, &p), Point::new(x, y), false).map(|(c, _)| c.to_hex());
+            assert_eq!(at(&d, 342.0, 142.0), Some("#0000ff".into()), "{name}: the image on the page it draws");
+            assert_eq!(at(&d, 325.0, 125.0), Some(red.to_hex()), "{name}: the page it draws");
+            if name != "repeat" {
+                d.node_mut(id).unwrap().appearance.effects.clear();
+                assert_eq!(at(&d, 142.0, 142.0), Some("#0000ff".into()), "{name}: the image at its own place");
+            }
+        }
+    }
+
+    /// A selected mesh that its own Transform draws elsewhere takes the fill color on its grid.
+    #[test]
+    fn a_click_on_the_grid_of_a_selected_mesh_its_own_transform_moves_recolors_it() {
+        use vectorcraft_doc::{Document, Effect, GradientMesh};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_effects::has_geometry(&n.appearance.effects));
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
+        let mut node = Node::new(id, NodeKind::Mesh(mesh));
+        node.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        d.insert(Some(l), 0, node).unwrap();
+        let mut p = paint();
+        p.fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut s = Selection::default();
+        s.set([id]);
+        let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, 125.0, 125.0));
+        assert!(
+            matches!(&a[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.setPointColor" && v["id"] == json!(id.0) && v["points"] == json!([0, 1, 3, 4])),
+            "{a:?}"
+        );
+        // While another object is isolated the mesh takes no color, moved by effects or not.
+        let other = d.alloc_id();
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0));
+        d.insert(Some(l), 0, Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+        for moved in [true, false] {
+            if !moved {
+                d.node_mut(id).unwrap().appearance.effects.clear();
+            }
+            let points = |isolation| selected_mesh_points(&ToolContext { isolation, ..cx(&d, &s, &p) }, Point::new(125.0, 125.0));
+            assert_eq!(points(None), Some((id, vec![0, 1, 3, 4])), "moved {moved}");
+            assert_eq!(points(Some(id)), Some((id, vec![0, 1, 3, 4])), "isolated itself, moved {moved}");
+            assert_eq!(points(Some(other)), None, "outside the isolated object, moved {moved}");
+        }
+    }
+
+    /// A selected mesh that is the key of a blend, which draws it a quarter turn from where it is
+    /// stored, takes the fill color at the patch drawn under the click.
+    #[test]
+    fn a_click_on_a_turned_blend_key_recolors_the_patch_drawn_there() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let id = d.alloc_id();
+        let mesh = GradientMesh::from_surface(2, 2, &|u, v| Point::new(40.0 + 120.0 * u, 60.0 + 80.0 * v), &|_, _| Color::WHITE);
+        // The middle of the first patch, drawn at (120, 70), where the second patch is stored.
+        let at = add_turned_blend_key(&mut d, Node::new(id, NodeKind::Mesh(mesh))) * Point::new(70.0, 80.0);
+        let mut p = paint();
+        p.fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut s = Selection::default();
+        s.set([id]);
+        let a = EyedropperTool::default().pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        assert!(
+            matches!(&a[..], [Action::Exec(cmd, v)] if cmd == "object.mesh.setPointColor" && v["id"] == json!(id.0) && v["points"] == json!([0, 1, 3, 4])),
+            "{a:?}"
+        );
     }
 
     /// An unselected object on top of a selected mesh's point keeps the click: it copies that

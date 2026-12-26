@@ -1178,6 +1178,40 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
     assert_eq!(members(&copied).len(), 0);
 }
 
+/// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
+/// except with an effect of the stroke that cuts to the outline of what it paints: on a path of its
+/// own that effect would cut the stroke to the path. The image of a fill moves with such an effect
+/// too, as a fill paints its path.
+#[test]
+fn a_stroke_cut_to_its_own_outline_has_no_moved_image() {
+    let rasterize = |params| fx(crate::RASTERIZE, params);
+    let turn = || transform(json!({"rotate": 30}));
+    let mut hidden = fx("stylize.feather", json!({"radius": 2}));
+    hidden.visible = false;
+    let cases = [
+        (vec![rasterize(json!({}))], true),
+        (vec![rasterize(json!({})), hidden], true),
+        (vec![rasterize(json!({"clippingMask": true}))], false),
+        (vec![rasterize(json!({})), fx("stylize.feather", json!({"radius": 2}))], false),
+        (vec![rasterize(json!({})), fx("stylize.innerGlow", json!({}))], false),
+    ];
+    for (own, moves) in cases {
+        for stroke in [true, false] {
+            let object_turns = filled(vec![own.clone()], vec![turn()]);
+            let item_turns = filled(vec![own.iter().cloned().chain([turn()]).collect()], vec![]);
+            for mut n in [object_turns, item_turns] {
+                if stroke {
+                    let effects = std::mem::take(n.appearance.items[0].effects_mut());
+                    let mut layer = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+                    layer.effects = effects;
+                    n.appearance.items = vec![AppearanceItem::Stroke(layer)];
+                }
+                assert_eq!(!members(&n).is_empty(), moves || !stroke, "stroke {stroke}: {own:?}");
+            }
+        }
+    }
+}
+
 /// The fills and strokes of one object place their images within the one limit of 4004 draws, the
 /// draws of the raster effects around them counted: the images past it stay as they were. An object
 /// marked as drawn no times by the images around it counts as drawn once.
@@ -2515,8 +2549,8 @@ fn each_copy_of_combined_members_carries_the_shadow_listed_before_the_transform(
 }
 
 /// Trap keeps the members it adds traps over: each copy holds them all, under one shadow. The
-/// pieces that Divide makes of a clipping layer's members make copies that each clip, and the
-/// layer's art clips nothing.
+/// pieces that Divide makes of a clipping layer's members, its clipping path among them, are all in
+/// each copy, and neither the copies nor the layer's art clip.
 #[test]
 fn copies_of_trapped_and_clipped_pathfinder_results_keep_every_piece() {
     let effects = |id: &str| vec![fx(id, json!({})), shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1}))];
@@ -2532,10 +2566,16 @@ fn copies_of_trapped_and_clipped_pathfinder_results_keep_every_piece() {
     if let NodeKind::Layer { clip, .. } = &mut l.kind {
         *clip = true;
     }
+    let pieces: usize = crate::pathfinder_children(None, &l, None).unwrap().iter().map(|c| paths_in(c)).sum();
+    assert!(pieces >= 2, "{pieces}");
     let art = crate::evaluate_container(None, &l).unwrap();
     assert!(!art.clips());
     let clips: Vec<bool> = art.children().into_iter().flatten().map(|c| c.clips()).collect();
-    assert_eq!(clips, [true, true]);
+    assert_eq!(clips, [false, false]);
+    let made: Vec<usize> = art.children().into_iter().flatten().map(|c| paths_in(c)).collect();
+    assert_eq!(made, [pieces; 2]);
+    let want = [100.0, 0.0].map(|x| Rect::new(x, 0.0, x + 75.0, 50.0));
+    assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
     assert!(near(&shadows_in(&art), &[(10.0, 0.0); 2]), "{:?}", shadows_in(&art));
 }
 

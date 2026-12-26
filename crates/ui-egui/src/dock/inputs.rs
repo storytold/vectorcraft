@@ -182,6 +182,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),
                 app.hover_doc,
+                // A placed file read in the background can bring an ink to the plate list.
+                session.active().filter(|st| !st.doc.images.is_empty()).map(|_| vectorcraft_doc::placed_document::reads_revision()),
             ),
         ),
         "stroke" => {
@@ -240,6 +242,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.fade_region_outside_artboard,
                     prefs.artboard_update_while_dragging,
                     prefs.convert_to_artboards_offset,
+                    prefs.move_locked_with_artboard,
                     (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),

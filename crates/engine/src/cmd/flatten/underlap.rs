@@ -40,14 +40,28 @@ impl RegionFill {
 /// Extends each of `regions` under the opaque regions of its line painted after it, and puts them
 /// in the order this needs: the regions that don't hide what is under them first, then those with
 /// the most anchors. The regions share no area, so the order alone changes nothing they show.
+/// Regions of wrap objects ([`RegionFill::wraps`]) go only under each other, and the others go under
+/// them too: type runs around the area the former cover together, which stays as it is.
 /// Stops where it is when the operation is cancelled.
 pub(super) fn underlap(regions: &mut Regions) {
-    underlap_within(regions, MAX_WORK);
+    let (mut wrapped, others): (Regions, Regions) = std::mem::take(regions).into_iter().partition(|(_, fill)| fill.wraps);
+    let both = !wrapped.is_empty() && !others.is_empty();
+    let work = if both { MAX_WORK / 2 } else { MAX_WORK };
+    if both {
+        underlap_within(&mut wrapped, work);
+    }
+    *regions = others;
+    regions.append(&mut wrapped);
+    underlap_within(regions, work);
 }
 
-/// [`underlap`] with at most `work`, in comparisons.
+/// [`underlap`] with at most `work`, in comparisons. The regions of wrap objects keep their outlines
+/// when there are others.
 fn underlap_within(regions: &mut Regions, mut work: usize) {
-    regions.sort_by_key(|(path, fill)| (fill.covers(), Reverse(path.anchor_count())));
+    let others = regions.iter().any(|(_, fill)| !fill.wraps);
+    // The regions of wrap objects reach under each other in the order they have next to others.
+    let count = |path: &PathData, wraps: bool| if others && wraps { 0 } else { path.anchor_count() };
+    regions.sort_by_key(|(path, fill)| (fill.covers(), fill.wraps, Reverse(count(path, fill.wraps))));
     let first_opaque = regions.partition_point(|(_, fill)| !fill.covers());
     if first_opaque == regions.len() {
         return;
@@ -58,6 +72,9 @@ fn underlap_within(regions: &mut Regions, mut work: usize) {
     for (k, (path, fill)) in regions.iter_mut().enumerate().rev() {
         if work == 0 || vectorcraft_doc::cancel::is_cancelled() {
             return;
+        }
+        if others && fill.wraps {
+            continue;
         }
         // One that takes a lot leaves most of the work to the others, if there are any left.
         let share = work.div_ceil(SHARE.min(k + 1));
@@ -272,7 +289,7 @@ mod tests {
     use super::*;
 
     fn fill() -> RegionFill {
-        RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0 }
+        RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false }
     }
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> PathData {
@@ -329,6 +346,41 @@ mod tests {
         let mut regions = vec![(rect(0.0, 0.0, 50.0, 40.0), fill()), (right.clone(), RegionFill { line: 1, ..fill() })];
         underlap(&mut regions);
         assert_eq!((&regions[0].0, &regions[1].0), (&rect(0.0, 0.0, 50.0, 40.0), &right));
+    }
+
+    /// The regions of a wrap object keep the area type runs around: other regions reach under them,
+    /// whatever the order they come in, and those of wrap objects reach only under each other.
+    #[test]
+    fn regions_of_wrap_objects_keep_their_area() {
+        let (left, right) = (rect(0.0, 0.0, 50.0, 40.0), rect(50.0, 0.0, 100.0, 40.0));
+        let wrapped = || RegionFill { wraps: true, ..fill() };
+        for swapped in [false, true] {
+            let mut regions = vec![(left.clone(), wrapped()), (right.clone(), fill())];
+            if swapped {
+                regions.reverse();
+            }
+            underlap(&mut regions);
+            assert!(is(&regions[0].0, [49.0, 0.0, 100.0, 40.0], 2000.0 + 39.5), "{:?}", regions[0].0);
+            assert_eq!((&regions[1].0, regions[1].1.wraps), (&left, true));
+        }
+        let see_through = || RegionFill { alpha: 0.5, ..wrapped() };
+        let mut regions = vec![(left.clone(), see_through()), (right.clone(), fill())];
+        underlap(&mut regions);
+        assert_eq!((&regions[0].0, &regions[1].0), (&left, &right));
+        // It still reaches under an opaque one of a wrap object next to other art.
+        let far = rect(200.0, 0.0, 250.0, 40.0);
+        let mut regions = vec![(right.clone(), see_through()), (left.clone(), wrapped()), (far.clone(), fill())];
+        underlap(&mut regions);
+        assert!(is(&regions[0].0, [49.0, 0.0, 100.0, 40.0], 2000.0 + 39.5), "{:?}", regions[0].0);
+        assert_eq!((&regions[1].0, &regions[2].0), (&far, &left));
+        // Each one stays under the ones it reaches under, whatever anchors it gets there.
+        let (middle, right) = (rect(50.0, 0.0, 100.0, 40.0), rect(100.0, 0.0, 150.0, 40.0));
+        let below = rect(50.0, 40.0, 90.0, 80.0);
+        let opaque = [&left, &middle, &right, &below].map(|path| (path.clone(), wrapped()));
+        let mut regions: Regions = opaque.into_iter().chain([(far, fill())]).collect();
+        underlap(&mut regions);
+        let corners: Vec<(f64, f64)> = regions.iter().filter_map(|(path, _)| path.bounds()).map(|b| (b.x0.round(), b.y0.round())).collect();
+        assert_eq!(corners, [(200.0, 0.0), (0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (50.0, 40.0)]);
     }
 
     /// A gap narrower than the offsets that join the areas stays open: only what lies under the
