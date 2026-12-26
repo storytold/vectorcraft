@@ -425,10 +425,10 @@ pub struct Session {
     /// The running top-level query command changed the selection and is journaled like any other
     /// command ([`Session::journal_query`]).
     journal_query: bool,
-    /// The running top-level command changed only the paint defaults, as the Live Paint Bucket
-    /// or `defaultsOnly: true` has a paint command do, when new art would have taken this
-    /// appearance (none: nothing selected): unless a later batch step changes it, the selection's
-    /// appearance does not replace the defaults afterwards ([`Session::inherit_new_art`]).
+    /// The selected appearance when a command chose defaults or kept them during a character edit
+    /// (inner None means no selection). Inheritance skips that appearance. After a character edit,
+    /// the next successful batch step can inherit again unless it chooses or keeps the defaults
+    /// itself ([`Session::inherit_new_art`]).
     pub(crate) defaults_only_ran: Option<Option<cmd::newart::NewArtSource>>,
     /// The stroke weight Undo of a weight step gave back to new art, with the appearance new art takes from the
     /// selection then. Until the next top-level command starts, as for `defaults_only_ran`, the weight stays beside that
