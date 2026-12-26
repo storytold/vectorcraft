@@ -478,6 +478,25 @@ fn separations_preview_uses_the_placed_documents_separated_art() {
     assert!(r < 100 && g < 100 && b < 100, "the art marks the Black plate: {r}, {g}, {b}");
 }
 
+/// Separations Preview keeps the inputs read while drawing a placed file's 3D art and clears
+/// their document addresses.
+#[test]
+fn separations_preview_clears_placed_document_input_addresses() {
+    let key = "separations-placed-input-addresses";
+    let d = doc_with(key, b"extrude-low placed input addresses");
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into(), "Magenta".into()]), ..Default::default() };
+    let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+    let mut renderer = Renderer::new();
+    let drawn = renderer.render(&d, 100, 100, Affine::IDENTITY, &opts);
+    assert!(renderer.placed_proof_art.contains_key(key), "the placed file is read and prepared for exact drawing");
+    assert!(drawn.pixels.as_chunks::<4>().0.iter().any(|pixel| *pixel != [255; 4]), "the placed file's art draws");
+
+    // Only the placed file's Extrude reads document inputs.
+    let mut inputs = renderer.doc_inputs.iter().flatten().peekable();
+    assert!(inputs.peek().is_some(), "the placed file's inputs are kept");
+    assert!(inputs.all(|((_, address), _)| *address == 0), "the placed file's input addresses are cleared");
+}
+
 /// Separations Preview separates the 3D art of a placed document that the art of a colorized brush
 /// shows.
 #[test]

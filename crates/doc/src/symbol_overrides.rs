@@ -46,7 +46,7 @@ impl SymbolOverride {
     }
 
     /// Put this override's changes on object `n`.
-    fn apply(&self, n: &mut Node, plate_stroke: Option<&Paint>) {
+    fn apply(&self, n: &mut Node, plate_fill: Option<&Paint>, plate_stroke: Option<&Paint>) {
         if let NodeKind::Text(t) = &mut n.kind {
             for r in &mut t.runs {
                 if let Some(p) = &self.fill {
@@ -63,6 +63,10 @@ impl SymbolOverride {
         } else {
             if let Some(p) = &self.fill {
                 crate::open_fills::set_instance_fill(n, p);
+                if n.extras().plate_stain.is_some() || (plate_fill.is_some() && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
+                    let source = plate_fill.unwrap_or(p);
+                    n.extras_mut().plate_stain = source.color().map(|_| Box::new(source.clone()));
+                }
             }
             if let Some(p) = &self.stroke {
                 // A stroke without paint has no weight; painting it gives it 1 pt.
@@ -150,7 +154,7 @@ pub(crate) fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut No
 
 /// Put `overrides` on symbol art `art`; an override naming no object of it is left out.
 pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
-    apply_with_plate_strokes(art, overrides, &[]);
+    apply_with_plate_paints(art, overrides, &[], &[]);
 }
 
 /// How far symbol art `art` with `overrides` on it ([`apply`]) and placed by `xf` reaches past its
@@ -194,7 +198,7 @@ pub fn reach_past_scaled_art(art: &Node, overrides: &[SymbolOverride], strokes: 
 pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
     overrides.iter().filter_map(|o| {
         let mut n = part(art, &o.path)?.clone();
-        o.apply(&mut n, None);
+        o.apply(&mut n, None, None);
         Some(n)
     })
 }
@@ -249,7 +253,7 @@ pub(crate) fn groups_shown_by_paint(
         let mut n = source.clone();
         for o in overrides {
             if let Some(changed) = part_mut(&mut n, &o.path[at.len()..]) {
-                o.apply(changed, None);
+                o.apply(changed, None, None);
             }
         }
         let paints = if source.clips() { !n.is_clip_without_art() } else { n.appearance.paints_members() };
@@ -283,7 +287,7 @@ impl TypeReach {
                 return;
             }
             let mut n = n.clone();
-            stroked.apply(&mut n, None);
+            stroked.apply(&mut n, None, None);
             if let NodeKind::Text(t) = &n.kind {
                 most.outset = most.outset.max(t.char_paint_outset());
                 most.radius = most.radius.max(t.char_paint_radius(n.projection().as_ref()));
@@ -313,7 +317,7 @@ pub(crate) fn overridden_reach(art: &Node, inst: &Node, typed: TypeReach) -> (f6
         // Only its paint matters, so its members are not copied.
         let mut alone = Node::group(source.id, vec![]);
         alone.appearance = source.appearance.clone();
-        o.apply(&mut alone, None);
+        o.apply(&mut alone, None, None);
         let own = alone.appearance.outset();
         if groups_children(source).is_some() {
             groups += own;
@@ -374,10 +378,10 @@ impl ReachPaints {
     }
 }
 
-fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
+fn apply_with_plate_paints(art: &mut Node, overrides: &[SymbolOverride], plate_fills: &[Option<Paint>], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
-            o.apply(n, plate_strokes.get(i).and_then(Option::as_ref));
+            o.apply(n, plate_fills.get(i).and_then(Option::as_ref), plate_strokes.get(i).and_then(Option::as_ref));
         }
     }
 }
@@ -401,7 +405,12 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
     a.visible = true;
     let extras = inst.extras();
-    apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
+    apply_with_plate_paints(
+        &mut a,
+        &extras.symbol_overrides,
+        extras.plate_override_fills.as_deref().unwrap_or_default(),
+        extras.plate_override_strokes.as_deref().unwrap_or_default(),
+    );
     let k = inst.art_stroke_scale();
     if k != 1.0 {
         scale_strokes_in(&mut a, k, MaskScope::default());
@@ -689,6 +698,29 @@ mod tests {
         let mut group = Node::group(NodeId(2), vec![]);
         group.appearance.effects = effects.clone();
         assert_eq!(art_effects(&group), effects);
+    }
+
+    #[test]
+    fn nested_fill_override_updates_the_plate_stain() {
+        let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let gray = Paint::solid(Color::gray(0.5));
+        let mut inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+        inst.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill: Some(gray.clone()), ..Default::default() });
+        inst.extras_mut().plate_override_fills = Some(Box::new([Some(cyan.clone())]));
+
+        for stain in [Some(magenta), None] {
+            let mut nested = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+            if let Some(stain) = stain {
+                nested.appearance.set_fill(stain.clone());
+                nested.extras_mut().plate_stain = Some(Box::new(stain));
+            }
+            let art = Node::group(NodeId(2), vec![Arc::new(nested)]);
+            let shown = dynamic_art(&art, &inst);
+            let nested = part(&shown, &[0]).unwrap();
+            assert_eq!(nested.appearance.fill_paint(), gray);
+            assert_eq!(nested.extras().plate_stain.as_deref(), Some(&cyan));
+        }
     }
 
     #[test]

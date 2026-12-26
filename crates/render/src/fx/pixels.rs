@@ -1250,8 +1250,8 @@ impl Renderer {
                 })
             }
         };
-        // The entry of an earlier frame for the same inputs gives way first, then the older one.
-        if place != Some(0) || self.doc_inputs[0].as_ref().is_some_and(|(seen, _)| seen.0 == self.stamp) {
+        // Reuse the first slot for matching inputs unless its entry still serves address lookups this frame.
+        if place != Some(0) || self.doc_inputs[0].as_ref().is_some_and(|(seen, _)| seen.0 == self.stamp && seen.1 != 0) {
             self.doc_inputs.swap(0, 1);
         }
         self.doc_inputs[0] = Some((at, d.clone()));

@@ -9,6 +9,28 @@ use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, f
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
 use crate::{RenderOptions, Rendered, Renderer};
 
+#[test]
+fn reusing_placed_document_inputs_keeps_the_host_inputs() {
+    use vectorcraft_color::cms;
+
+    cms::with_active(cms::active(), || {
+        let mut renderer = Renderer::new();
+        let host = Document::new(100.0, 100.0);
+        let mut placed = Document::new(100.0, 100.0);
+        placed.raster_effects_ppi = 144.0;
+
+        let host_inputs = renderer.doc_inputs(&host);
+        let placed_inputs = renderer.doc_inputs(&placed);
+        assert!(!Arc::ptr_eq(&host_inputs, &placed_inputs));
+        // A placed draw clears the address of the inputs it added.
+        let (key, _) = renderer.doc_inputs[0].as_mut().unwrap();
+        key.1 = 0;
+
+        assert!(Arc::ptr_eq(&placed_inputs, &renderer.doc_inputs(&placed)));
+        assert!(Arc::ptr_eq(&host_inputs, &renderer.doc_inputs(&host)));
+    });
+}
+
 /// Placed documents, symbol art and brushed strokes follow progressive bitmap readiness.
 /// Plain images and paths painted only with patterns keep their rasters when a bitmap is ready.
 #[test]
