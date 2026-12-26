@@ -2242,7 +2242,7 @@ pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes 
 
 /// The warning for a knockout group in a filled clipping path whose elements would need soft masks that
 /// can't be made ([`KNOCKOUT_BRUSHES`], [`KNOCKOUT_SHAPES`]): the fill is written below the group.
-pub(crate) const KNOCKOUT_FILL: &str = "fills of clipping paths whose knockout groups have translucent brushed strokes or too many objects are \
+pub(crate) const KNOCKOUT_FILL: &str = "fills of clipping paths whose knockout groups need soft masks with brushed strokes or too many objects are \
      written below the groups: they show through translucent elements";
 
 /// The warning for a knockout group with a partly transparent element whose mask over the elements

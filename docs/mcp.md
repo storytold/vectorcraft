@@ -8410,7 +8410,8 @@ one that defines the element's knockout shape. With such an element, the limit o
 elements overlap and the group needs no masks. In PDF, the masks of the knockout groups inside the art that
 a group's masks draw count toward that group's 65,536 objects. In a knockout clip group, PDF writes the fill of the
 clipping path as the lowest element when an element knocks out more of it than it covers. When the masks can't be written
-then, because of their limits or a translucent brushed stroke, the fill shows through, and the export reports a warning.
+then, because of their limits or a brushed stroke in them, opaque or translucent, the fill is written below the group and
+shows through its translucent elements, and the export reports a warning.
 
 SVG export marks a knockout group that import can restore, and SVG import reads a marked group back as a knockout group
 without its masks. The group can hold paths, compound paths, placed raster images, and groups of them, without effects
