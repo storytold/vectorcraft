@@ -195,6 +195,9 @@ pub struct DocState {
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
     /// whether an interaction is among them. A commit adds nothing. It is not saved.
     canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
+    /// Whether laying the document out after a change of the Language packs failed, so its threads
+    /// flow again the next time it is measured ([`DocState::measuring_failed`]). It is not saved.
+    pub(crate) threads_wait_for_packs: bool,
     /// Advances when a canceled interaction, Exit Symbol Editing Mode taking
     /// back the entering step, Discard Empty Type taking back the step that made the text, a failed
     /// `command.batch`, or a command that panicked puts back an older document snapshot. A canceled plug-in run advances it
@@ -734,6 +737,7 @@ impl DocState {
             symbol_entries_taken_back: Vec::new(),
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
+            threads_wait_for_packs: false,
             rollbacks: 0,
             opened_as_tab: true,
             mask_view: None,

@@ -13,7 +13,7 @@
 //!   a section's first page when the section does (`sprmSFTitlePage`, §2.6.4). The PlcfSed (§2.8.26)
 //!   locates the sections' properties.
 
-use super::boxes::{Owner, anchor_places, clipped, entries};
+use super::boxes::{anchor_places, clipped, entries};
 use super::notes::places;
 use super::{Char, Fib, Piece, Result, bytes_at, each_prl, main_text, spend, text, too_long, u16_at, u32_at};
 
@@ -43,8 +43,7 @@ pub(super) struct Headers {
     /// Where each one's text starts; it ends where the next one or the text does.
     pub(super) starts: Vec<usize>,
     /// The shape anchors of the header document: each one's CP there and its place in the text, or
-    /// None when it is in a story that is not placed. Empty when the document has no text boxes in
-    /// headers and footers.
+    /// None when it is in a story that is not placed.
     pub(super) anchors: Vec<(u32, Option<usize>)>,
     /// The document holds headers or footers with text that no section uses.
     pub(super) unused: bool,
@@ -108,7 +107,7 @@ pub(super) fn append(
         }
     }
     placed.sort_unstable();
-    out.anchors = anchor_places(&chars, Owner::Headers, fib);
+    out.anchors = anchor_places(&chars);
     for (_, place) in &mut out.anchors {
         *place = place.and_then(|at| {
             let story = placed.partition_point(|p| p.0 <= at).checked_sub(1)?;
