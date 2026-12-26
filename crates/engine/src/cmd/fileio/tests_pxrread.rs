@@ -99,6 +99,21 @@ const RGBA: u16 = 15;
 const RGB: u16 = 14;
 const R: u16 = 8;
 
+/// For the question File › Open asks, a color picture is missing an RGB profile, and a gray one,
+/// whose only color channel is R, with or without A, is not asked about.
+#[test]
+fn only_a_color_picture_is_missing_a_profile() {
+    use super::imagepolicy::ImageProfile;
+    for (format, data, missing) in
+        [(RGB, &[1u8, 2, 3][..], true), (0b0110, &[9, 8][..], true), (R, &[128][..], false), (R | 1, &[128, 255][..], false)]
+    {
+        let file = one(head(1, 1, format, 2), data);
+        let loaded = super::load::load_with("art.pxr", &file, &super::pdfimport::LoadOptions::default()).unwrap();
+        let says = loaded.image_profile.unwrap();
+        assert_eq!(matches!(says, ImageProfile::Missing(vectorcraft_doc::ColorMode::Rgb)), missing, "{format:04b}");
+    }
+}
+
 #[test]
 fn every_channel_set_and_dumped_storage_reads() {
     // 8 bits dumped, RGBA unassociated: the samples as they are.
